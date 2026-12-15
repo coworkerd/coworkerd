@@ -78,6 +78,13 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   co_return page;
 }
 
+void NodeFinishReceiver::stopping(DurableLogPort& port, IncomingStop input) {
+  auto& id = input.sender.registration.memberId;
+  KJ_REQUIRE(!input.socket.expired() && input.registrations.current() && port.dataPeer(id) == input.sender,
+      "withdrawn stopping peer");
+  port.dataControl->peers.stopping(input.start, {id, input.sender.epoch}, input.restartBy);
+}
+
 bool NodeFinishReceiver::admitted(DurableLogPort& port, const IncomingWrite& input) {
   auto& node = port.dataControl;
   return node && node->revocations && node->peers.owns(input.start) && node->peers.ready(input.start.local) &&
@@ -176,6 +183,36 @@ std::optional<data::PeerIdentity> DurableLogPort::dataPeer(const std::string& id
   data::PeerIdentity peer{std::move(*admitted), key->epoch};
   if (!peer.matches(dataControl->peers.bucket(), id)) return std::nullopt;
   return peer;
+}
+
+namespace {
+struct StopTarget {
+  data::Member local, owner;
+  data::PeerIdentity peer;
+  data::TransferGate gate;
+  std::optional<uint64_t> restartBy;
+};
+}  // namespace
+template <> inline constexpr bool crossesLoops<StopTarget> = plainStruct<StopTarget>;
+
+kj::Promise<void> DurableLogPort::notifyOwner(
+    data::Member local, data::Member owner, std::optional<uint64_t> restartBy) {
+  auto peer = dataPeer(owner.nodeId);
+  KJ_REQUIRE(peer.has_value() && peer->epoch == owner.nodeEpoch && (!restartBy || *restartBy));
+  auto attempt = std::make_shared<const uint8_t>(0);
+  data::TransferGate gate{dataControl->peers.ticket(local), registrations.pair(local.nodeId, owner.nodeId), attempt};
+  co_await end.ask<void>(shared.toLog, [](LogSide& side, StopTarget target) -> kj::Promise<void> {
+    KJ_REQUIRE(target.gate.current() && side.dataSessions && side.dataStart.local == target.local &&
+        side.log.holdsDataEpoch(target.local.nodeEpoch), "expired stopping registration");
+    capnp::MallocMessageBuilder message;
+    auto notice = message.initRoot<data::rpc::Stopping>();
+    if (target.restartBy) notice.setRestarting(*target.restartBy);
+    else notice.setLeaving();
+    co_await side.dataSessions->notify(target.owner, std::move(target.peer), notice);
+    KJ_REQUIRE(target.gate.current() && side.log.holdsDataEpoch(target.local.nodeEpoch));
+  }, StopTarget{local, owner, *peer, gate, restartBy});
+  KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && dataPeer(owner.nodeId) == *peer,
+      "expired stopping response");
 }
 
 kj::Promise<data::TransferReply> DurableLogPort::transfer(std::shared_ptr<const data::OwnerTransfer> request) {

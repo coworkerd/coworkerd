@@ -2621,6 +2621,11 @@ struct DurableLogChannelTest {
     }, reinterpret_cast<uintptr_t>(task));
     return result.get();
   }
+  static data::ControlPeers::StopWatch watchStops(DurableLogPort& port, data::Member owner,
+      data::ControlPeers::Stop receive) {
+    return port.dataControl->peers.watchStops(owner, std::move(receive));
+  }
+
   static void selectFixtureGeneration(DurableLogPort& port) {
     onSide(port, [](LogSide& side) {
       KJ_REQUIRE(bool(side.dataSessions));
@@ -8566,6 +8571,9 @@ struct DurableLogChannelTest {
 namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
+ControlPeers::StopWatch watchStops(DurableLogPort& port, Member owner, ControlPeers::Stop receive) {
+  return DurableLogChannelTest::watchStops(port, std::move(owner), std::move(receive));
+}
 
 void withDataListener(kj::AsyncIoContext& io,
     std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)> serve) {

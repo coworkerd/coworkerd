@@ -692,6 +692,11 @@ void controlEvents(kj::WaitScope& wait) {
   pair = replacement;
   event(5, true);
   expect(current().reachable && decisions == 7, "missed replacement registration");
+  control.stopping(first, {peer.nodeId, peer.nodeEpoch - 1}, {});
+  expect(!current().announcedStop && decisions == 7, "stale stop changed the shard");
+  control.stopping(first, peer, 7000);
+  control.stopping(first, peer, {});
+  expect(current().announcedStop && decisions == 8, "dropped or repeated a stopping decision");
 
   auto gate = kj::newPromiseAndFulfiller<void>();
   check = [&] { return kj::mv(gate.promise); };
@@ -706,7 +711,9 @@ void controlEvents(kj::WaitScope& wait) {
   control.ended(self.nodeEpoch);
   expect(next.current() && !control.ready(self), "late lease loss affected a replacement");
   control.receive({{{"local", 20}, peer, 6, true}, pair});
-  expect(decisions == 7, "old subscription survived registration change");
+  expect(kj::runCatchingExceptions([&] { control.stopping(first, peer, {}); }) != kj::none,
+      "old registration delivered a stop");
+  expect(decisions == 8, "old subscription survived registration change");
   control.ended(20);
   expect(!next.current() && !control.rotate(20), "resurrected a closed registration");
 }

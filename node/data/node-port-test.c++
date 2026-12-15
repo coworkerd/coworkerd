@@ -931,6 +931,7 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
+ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
 void withDataListener(kj::AsyncIoContext&,
     std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)>);
 
@@ -1068,6 +1069,13 @@ void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const sta
   port.start(1).wait(wait);
   connectHolder(port, true);
   sendTakeoverHistory(wait, port);
+  // Notices are node-wide. Use the existing connection in the other
+  // role too and verify both wire alternatives on the receiving loop.
+  Member sender{"prior", 1};
+  refused(port.notifyOwner(sender, {"peer", 5}, {}), wait);
+  refused(port.notifyOwner(sender, holder, 0), wait);
+  port.notifyOwner(sender, holder, 71000).wait(wait);
+  port.notifyOwner(sender, holder, {}).wait(wait);
   KJ_REQUIRE(port.stop(0).wait(wait));
 }
 
@@ -1224,11 +1232,19 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
       port.start(holder.nodeEpoch, std::move(router)).wait(wait);
       port.setMembers(peers);
       selectFixtureGeneration(port);
+      std::vector<std::optional<uint64_t>> notices;
+      auto watch = watchStops(port, holder, [&](Member sender, std::optional<uint64_t> deadline) {
+        KJ_REQUIRE(sender.nodeId == "prior" && sender.nodeEpoch == 1);
+        notices.push_back(deadline);
+      });
       auto done = io.lowLevelProvider->wrapInputFd(KJ_SYSCALL_FD(dup(STDIN_FILENO)));
       std::cout << endpoint << std::endl;
       // The fixture closes the pipe after the candidate exits.
       char b;
       KJ_REQUIRE(!timer.timeoutAfter(25 * kj::SECONDS, done->tryRead(&b, 1, 1)).wait(wait));
+      if (phase == "seed") {
+        KJ_REQUIRE(notices.size() == 2 && notices[0] == 71000 && !notices[1]);
+      } else KJ_REQUIRE(notices.empty());
       KJ_REQUIRE(admissions && !catalog.pins && port.stop(0).wait(wait));
     });
     return;

@@ -53,8 +53,11 @@ sends the second commit through the forwarding listener and durable log
 router. A made-up term must fail. A gap without prefix evidence must
 request a resend from zero. Two overlapping sends with prefix evidence
 use distinct sinks on one connection. Both must acknowledge position 2.
-The owner then notifies coverage of position 1. After restart the holder
-must still have exactly the second commit for each root, including the
+The owner then notifies coverage of position 1. The same connection
+carries a restart deadline and a departure notice in a separate check
+of the node-wide stop listener. A wrong destination epoch and a zero
+deadline must fail. After restart the holder must still have exactly
+the second commit for each root, including the
 original frames and both checksums. It has no saved predecessor page size.
 
 Each takeover attempt first requests a successor absent from the bucket.
@@ -73,9 +76,8 @@ a new session through the forwarding listener and the node's durable
 log router. LOG accepts a signed connection and binds the sender to
 the original registration pair. CONTROL checks the candidate against
 the bucket for each page. The candidate records both hints before the
-locator and OPEN, and
-passes the same first-open, SQL, integrity and complete bucket listing
-checks as the local case.
+locator and OPEN. The same first-open, SQL, integrity and complete
+bucket listing checks apply in both cases.
 
 ## First open on a disposable bucket
 

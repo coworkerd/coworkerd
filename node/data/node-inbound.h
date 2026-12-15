@@ -20,6 +20,14 @@ struct IncomingPage {
   uint32_t limit;
 };
 
+struct IncomingStop {
+  SessionStart start;
+  PeerIdentity sender;
+  PeerRegistrations::Pair registrations;
+  std::weak_ptr<const uint8_t> socket;
+  std::optional<uint64_t> restartBy;
+};
+
 struct IncomingWrite {
   SessionStart start;
   PeerIdentity sender;
@@ -40,6 +48,7 @@ public:
 
   static kj::Promise<PartnerPage> relay(DurableLogPort&, IncomingPage);
   static bool admitted(DurableLogPort&, const IncomingWrite&);
+  static void stopping(DurableLogPort&, IncomingStop);
   static kj::Promise<PartnerAuthority> authorizeWrite(DurableLogPort&, IncomingWrite);
 
 protected:

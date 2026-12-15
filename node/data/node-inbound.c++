@@ -6,6 +6,7 @@
 
 namespace coworkerd {
 
+template <> inline constexpr bool crossesLoops<data::IncomingStop> = plainStruct<data::IncomingStop>;
 template <> inline constexpr bool crossesLoops<data::IncomingWrite> = plainStruct<data::IncomingWrite>;
 template <> inline constexpr bool crossesLoops<data::PartnerAuthority> = plainStruct<data::PartnerAuthority>;
 template <> inline constexpr bool crossesLoops<data::IncomingPage> = plainStruct<data::IncomingPage>;
@@ -66,6 +67,7 @@ private:
             }
           })) {}
     const PeerIdentity& sender() const { return binding.remote; }
+    bool matches(rpc::Sender::Reader claim) const { return accepts(claim); }
     AppendReceiver appends;
 
   private:
@@ -137,6 +139,25 @@ private:
           return current() && proof.sender.nodeId == selected && proof.partner == start.local.nodeId;
         }, {}, ping};
     receiver = std::make_unique<Receiver>(*this, std::move(source));
+  }
+
+  kj::Promise<void> partnerStopping(PartnerStoppingContext context) override {
+    auto name = context.getParams().getPartner().getNodeId();
+    co_await identify(std::string(name.begin(), name.size()));
+    auto params = context.getParams();
+    KJ_REQUIRE(receiver->matches(params.getPartner()), "unrelated stopping peer");
+    auto notice = params.getNotice();
+    IncomingStop stop{start, receiver->sender(), pair, socket, {}};
+    if (!notice.isLeaving()) {
+      KJ_REQUIRE(notice.isRestarting() && notice.getRestarting(), "invalid restart notice");
+      stop.restartBy = notice.getRestarting();
+    }
+    context.releaseParams();
+    auto charge = side.peers->holdDataCall(selected, 0);
+    co_await side.end.ask<void>(side.shared.toControl, [](DurableLogPort& port, IncomingStop stop) {
+      NodeFinishReceiver::stopping(port, std::move(stop));
+    }, std::move(stop));
+    KJ_REQUIRE(current(), "obsolete stopping peer");
   }
 
   kj::Promise<void> openDataLog(OpenDataLogContext context) override {

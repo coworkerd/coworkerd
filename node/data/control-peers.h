@@ -29,6 +29,8 @@ class ControlPeers {
 public:
   using Check = std::function<kj::Promise<void>()>;
   using Watch = std::shared_ptr<const PeerEvents::Observe>;
+  using Stop = std::function<void(Member, std::optional<uint64_t>)>;
+  using StopWatch = std::shared_ptr<const Stop>;
 
   ControlPeers(std::string node, state::Bucket expected, Check marker, std::function<bool(uint64_t)> held)
       : node(std::move(node)), expected(std::move(expected)), marker(std::move(marker)), held(std::move(held)) {
@@ -48,6 +50,7 @@ public:
     installed = false;
     peers.clear();
     listeners.clear();
+    stops.clear();
     if (epoch) local = std::make_shared<const Member>(Member{node, epoch});
     return true;
   }
@@ -99,6 +102,26 @@ public:
     return watch;
   }
 
+  StopWatch watchStops(const Member& owner, Stop receive) {
+    KJ_REQUIRE(ready(owner) && receive);
+    auto watch = std::make_shared<const Stop>(std::move(receive));
+    std::erase_if(stops, [](const auto& item) { return item.expired(); });
+    stops.emplace_back(watch);
+    return watch;
+  }
+
+  // Each subscribed shard decides whether this peer is one of its
+  // partners. A synchronous decision can release other subscriptions.
+  void stopping(const SessionStart& start, Member sender, std::optional<uint64_t> deadline) {
+    KJ_REQUIRE(owns(start) && ready(start.local) && sender.nodeEpoch && sender.nodeId != node &&
+        !sender.nodeId.empty() && (!deadline || *deadline), "unrelated stopping notice");
+    auto snapshot = stops;
+    for (auto& listener: snapshot) {
+      if (!owns(start) || !ready(start.local)) break;
+      if (auto watch = listener.lock()) (*watch)(sender, deadline);
+    }
+  }
+
   std::vector<PeerEvent> active(const Member& owner) const {
     KJ_REQUIRE(ready(owner));
     std::vector<PeerEvent> result;
@@ -148,6 +171,7 @@ private:
   bool installed = false;
   std::map<std::string, SessionEvent> peers;
   std::vector<std::weak_ptr<const PeerEvents::Observe>> listeners;
+  std::vector<std::weak_ptr<const Stop>> stops;
 
   void deliver(const PeerEvent& event) {
     // A synchronous fence may release this shard or another subscription.

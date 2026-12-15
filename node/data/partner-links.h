@@ -38,6 +38,8 @@ public:
   // shard, so replay current connections on every complete member view.
   void follow(ControlPeers& control, std::vector<Member> members) {
     if (!watch) watch = control.watch(open.owner, [this](PeerEvent event) { connection(event); });
+    if (!stopWatch) stopWatch = control.watchStops(open.owner,
+        [this](Member peer, std::optional<uint64_t> deadline) { stopping(std::move(peer), deadline); });
     membership(std::move(members), control.active(open.owner));
   }
 
@@ -124,6 +126,7 @@ private:
   };
   TermRecord open;
   ControlPeers::Watch watch;
+  ControlPeers::StopWatch stopWatch;
   std::function<uint64_t()> now;
   std::function<void()> reconsider;
   Coverage coverage;
