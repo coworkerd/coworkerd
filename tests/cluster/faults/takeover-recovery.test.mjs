@@ -12,15 +12,21 @@ const history = {
   ]),
 };
 
-async function trace(offsets = [0]) {
+const firstPage = { cursor: '', names: ['root/base', 'root/extra'], next: 'one' };
+const lastPage = { cursor: 'one', names: ['root/log'], next: '' };
+
+async function trace(pages = [{ cursor: '', names: ['root/base', 'root/extra', 'root/log'], next: '' }]) {
   return withBarriers(open.case, async b => {
     const emit = (operation, detail, part = open.position) =>
       b.reach(b.step(open.node, operation, part, open.attempt), { instance: 'new', term: 3n, ...detail });
     const parent = { parent: open.position, openAttempt: 2 };
     await emit('first-open', {});
-    for (const [i, offset] of offsets.entries()) {
-      const count = offsets.length === 1 ? 3 : 1;
-      await emit('listing', { ...parent, key: 'root/', offset, count }, 'page-' + i);
+    let offset = 0;
+    for (const [i, page] of pages.entries()) {
+      if (!page.cursor) offset = 0;
+      const count = page.names.length;
+      await emit('listing', { ...parent, key: 'root/', offset, count, ...page }, 'page-' + i);
+      offset += count;
     }
     await emit('cut-answer', { key: 'root/cut', start: 5n });
     await emit('read', { ...parent, key: 'root/base', etag: '"base"', ifMatch: '"base"',
@@ -48,9 +54,6 @@ test('cold takeover binds the listing, cut and service to the same opening', asy
   for (const count of [0, 1]) {
     assert.throws(() => check(change('listing', { count })), /missing directory/);
   }
-  check(await trace([0, 1]));
-  const repeated = await trace([0, 0]);
-  assert.throws(() => check(repeated), /missing directory/);
   assert.throws(() => check(change('cut-answer', { key: 'other/cut' })), /cut key/);
   for (const start of [4n, 6n]) {
     const wrong = change('cut-answer', { start });
@@ -65,6 +68,33 @@ test('cold takeover binds the listing, cut and service to the same opening', asy
     ['read', 2, /read outside/], ['read', 7, /read outside/],
   ]) {
     assert.throws(() => check(rows.map(e => e.step.operation === op ? { ...e, sequence } : e)), message);
+  }
+});
+
+test('each directory walk follows fresh tokens to its end and the final walk names every replay file', async () => {
+  const check = rows => checkBucketRecovery(rows, open, history);
+  const empty = { cursor: 'one', names: [], next: 'two' };
+  const end = { ...lastPage, cursor: 'two' };
+  check(await trace([firstPage, lastPage]));
+  check(await trace([firstPage, empty, end]));
+  // The same opaque token can occur in a new walk, even at offset zero.
+  check(await trace([firstPage, lastPage, { cursor: '', names: [], next: 'one' },
+    { cursor: 'one', names: ['root/base', 'root/log'], next: '' }]));
+  // Keep all GETs. Two names are insufficient when the second is unrelated.
+  for (const [pages, message] of [
+    [[firstPage], /incomplete directory/],
+    [[{ ...firstPage, next: '' }], /unlisted recovery file/],
+    [[{ ...firstPage, next: '' }, { ...lastPage, cursor: '' }], /unlisted recovery file/],
+    [[firstPage, { ...lastPage, cursor: '' }], /directory cursor/],
+    [[firstPage, end], /directory cursor/],
+    [[firstPage, empty, { cursor: 'two', names: [], next: 'one' }, lastPage], /repeated continuation/],
+    [[firstPage, { ...lastPage, next: 'more' }], /incomplete directory/],
+    [[firstPage, { ...lastPage, next: undefined }], /directory continuation/],
+    [[firstPage, { ...lastPage, names: ['root/base', 'root/log'] }], /directory order/],
+    [[firstPage, { ...lastPage, names: ['root/log', 'wrong/key'] }], /directory name/],
+  ]) {
+    const rows = await trace(pages);
+    assert.throws(() => check(rows), message);
   }
 });
 

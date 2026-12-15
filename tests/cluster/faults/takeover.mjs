@@ -130,6 +130,41 @@ export function checkRetirement(warning, record, decision) {
   return record.nodeId;
 }
 
+// Follow the request cursor, including through empty pages. Only a
+// terminal response allows another walk to start with a fresh token set.
+function checkListing(pages, prefix, files) {
+  let expected = '';
+  const tokens = new Set();
+  const listed = new Set();
+  let previous;
+  for (const { key, cursor, next, offset, count, names } of pages) {
+    assert.equal(key, prefix, 'wrong listing prefix');
+    assert.equal(cursor, expected, 'wrong directory cursor');
+    if (cursor === '') {
+      tokens.clear();
+      listed.clear();
+      previous = undefined;
+    }
+    assert.equal(typeof next, 'string', 'missing directory continuation');
+    if (next !== '') {
+      assert.ok(!tokens.has(next), 'repeated continuation token');
+      tokens.add(next);
+    }
+    expected = next;
+    assert.equal(offset, listed.size, 'missing directory page');
+    assert.ok(Array.isArray(names) && count === names.length, 'missing directory entries');
+    for (const name of names) {
+      assert.ok(typeof name === 'string' && name.startsWith(prefix), 'wrong directory name');
+      const bytes = Buffer.from(name);
+      if (previous) assert.ok(Buffer.compare(previous, bytes) < 0, 'invalid directory order');
+      listed.add(name);
+      previous = bytes;
+    }
+  }
+  assert.ok(pages.length && expected === '', 'incomplete directory walk');
+  for (const key of files.keys()) assert.ok(listed.has(key), 'unlisted recovery file ' + key);
+}
+
 // A cold root with a small, fixed history and no concurrent compaction.
 // The independent probe supplies the selected LTX keys and their HEADs.
 // Use only this attempt's actual pipe receipts. A later attempt can see
@@ -155,7 +190,7 @@ export function checkBucketRecovery(events, open, { prefix, cut, through, files 
   assert.equal(serve.detail.through, through, 'wrong recovery position');
 
   const ranges = new Map();
-  let listed = 0;
+  const pages = [];
   for (const { step, detail, sequence } of rows) {
     assert.equal(step.case, open.case, 'wrong case');
     assert.equal(step.node, open.node, 'wrong node');
@@ -165,12 +200,8 @@ export function checkBucketRecovery(events, open, { prefix, cut, through, files 
     assert.equal(detail.parent, open.position, 'wrong database');
     assert.equal(detail.openAttempt, open.attempt, 'wrong open attempt');
     if (step.operation === 'listing') {
-      assert.equal(detail.key, prefix, 'wrong listing prefix');
       assert.ok(first.sequence < sequence && sequence < answer.sequence, 'listing outside selection');
-      if (detail.offset === 0) listed = 0; // A new pass cannot complete a truncated one.
-      assert.equal(detail.offset, listed, 'missing directory page');
-      assert.ok(Number.isSafeInteger(detail.count) && detail.count > 0, 'missing directory entries');
-      listed += detail.count;
+      pages.push(detail);
       continue;
     }
     assert.ok(answer.sequence < sequence && sequence < serve.sequence, 'read outside replay');
@@ -186,7 +217,7 @@ export function checkBucketRecovery(events, open, { prefix, cut, through, files 
     if (!ranges.has(key)) ranges.set(key, []);
     ranges.get(key).push({ begin, end });
   }
-  assert.ok(listed >= files.size, 'missing directory entries');
+  checkListing(pages, prefix, files);
   assert.ok(files.size > 0, 'expected a nonempty history');
   for (const [key, file] of files) {
     let covered = 0;
