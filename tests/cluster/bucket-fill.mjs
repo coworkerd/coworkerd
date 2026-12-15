@@ -58,6 +58,19 @@ export function unitsThatFit(disk, baseline, filled, reserve = { bytes: 2 * 1024
   return Math.min(room('bytes'), room('inodes'));
 }
 
+// The next chunk: at most `chunk` units, and no more than fit on the disk or, at the last chunk's pace with a
+// fifth to spare, in the time left. `stop` names the limit that cut it short.
+export function planChunk({ filled, target, chunk, room = Infinity, secondsLeft = Infinity, lastChunk }) {
+  let count = Math.min(chunk, target - filled), stop;
+  if (room < count) [count, stop] = [room, 'disk'];
+  if (lastChunk && Number.isFinite(secondsLeft)) {
+    const secondsPerUnit = lastChunk.seconds / (lastChunk.to - lastChunk.from);
+    const left = Math.max(0, Math.floor(secondsLeft / (secondsPerUnit * 1.2)));
+    if (left < count) [count, stop] = [left, 'time'];
+  }
+  return { count, stop };
+}
+
 const number = value => Math.round(value).toLocaleString('en-US');
 const ms = value => value === undefined ? '' : value < 10 ? value.toFixed(2) : value < 100 ? value.toFixed(1)
   : number(value);
@@ -128,7 +141,7 @@ async function main() {
   if (!['seaweedfs', 'rustfs'].includes(values.store) || !settings || !values.out ||
       !['subdirs', 'prefixed'].includes(values.layout)) {
     throw new Error('usage: node tests/cluster/bucket-fill.mjs --store seaweedfs|rustfs --series databases|tenants ' +
-      '--layout subdirs|prefixed --out DIR [--sizes N,N] [--data DIR] [--engine docker|podman] [--concurrency N] ' +
+      '--layout subdirs|prefixed --out DIR [--sizes N,N] [--data DIR|VOLUME] [--engine docker|podman] [--concurrency N] ' +
       '[--samples N] [--pages N] [--chunk N] [--deadline-minutes N] [--label KEY=VALUE] [--keep]');
   }
   const sizes = values.sizes ? values.sizes.split(',').map(Number) : settings.sizes;
@@ -150,7 +163,8 @@ async function main() {
   const labels = ['coworkerd.bucket-fill=' + run, ...values.label].flatMap(label => ['--label', label]);
   const env = { FILL_ACCESS_KEY: randomBytes(10).toString('hex'), FILL_SECRET_KEY: randomBytes(20).toString('hex') };
   const repository = fileURLToPath(new URL('../..', import.meta.url));
-  const data = values.data ? resolve(values.data) : `${name}-data`;
+  // A name with a slash is a host directory; any other name is an existing volume.
+  const data = !values.data ? `${name}-data` : values.data.includes('/') ? resolve(values.data) : values.data;
   const image = values.store === 'rustfs' ? rustfsImage : seaweedImage;
   const command = (args, options) => engineCommand(engine, args, { env, ...options });
 
@@ -223,23 +237,14 @@ async function main() {
       const step = { size: target, written: 0, fillSeconds: 0, retries: 0 };
       let stop;
       while (filled < target && !stop) {
-        let count = Math.min(chunk, target - filled);
-        if (filled) {
-          const room = unitsThatFit((await usage()).disk, report.baseline.disk, filled);
-          if (room < count) {
-            count = room;
-            stop = 'the store\'s file system is nearly full (the runner\'s disk, not a store failure)';
-          }
+        const plan = planChunk({ filled, target, chunk, lastChunk: report.chunks.at(-1),
+          room: filled ? unitsThatFit((await usage()).disk, report.baseline.disk, filled) : Infinity,
+          secondsLeft: deadline ? (deadline - Date.now()) / 1000 : Infinity });
+        const count = plan.count;
+        if (plan.stop === 'disk') {
+          stop = 'the store\'s file system is nearly full (the runner\'s disk, not a store failure)';
         }
-        const lastChunk = report.chunks.at(-1);
-        if (deadline && lastChunk) {
-          const perUnit = lastChunk.seconds / (lastChunk.to - lastChunk.from);
-          const left = Math.floor((deadline - Date.now()) / 1000 / (perUnit * 1.2));
-          if (left < count) {
-            count = Math.max(0, left);
-            stop = `the time budget of ${values['deadline-minutes']} minutes ran out`;
-          }
-        }
+        if (plan.stop === 'time') stop = `the time budget of ${values['deadline-minutes']} minutes ran out`;
         if (!count) break;
         const result = await client('fill', { series: values.series, layout: values.layout, from: filled,
           to: filled + count, concurrency });

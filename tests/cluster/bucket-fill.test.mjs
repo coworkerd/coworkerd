@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseDisk, parseMemory, renderReport, slowSteps, unitsThatFit } from './bucket-fill.mjs';
+import { parseDisk, parseMemory, planChunk, renderReport, slowSteps, unitsThatFit } from './bucket-fill.mjs';
 import { databaseKeys, databasePrefix, namespaceId, parseListing, picker, summary, tenantKeys,
   tenantPrefix } from './storage/bucket-fill-client.mjs';
 
@@ -87,6 +87,19 @@ test('disk usage comes from df lines; the remaining room keeps a reserve of byte
   assert.equal(unitsThatFit({ usedBytes: 1000, usedInodes: 19_000, freeBytes: 100 * gib, freeInodes: 200_475 },
     baseline, 1000), 20);
   assert.equal(unitsThatFit({ usedBytes: gib, usedInodes: 0, freeBytes: gib, freeInodes: 0 }, baseline, 1000), 0);
+});
+
+test('a chunk is cut short by the room on the disk or by the time left, and says which', () => {
+  const lastChunk = { from: 0, to: 1000, seconds: 10 };
+  assert.deepEqual(planChunk({ filled: 0, target: 120_000, chunk: 50_000 }), { count: 50_000, stop: undefined });
+  assert.deepEqual(planChunk({ filled: 100_000, target: 120_000, chunk: 50_000, room: 1e9, secondsLeft: 1e9,
+    lastChunk }), { count: 20_000, stop: undefined });
+  assert.deepEqual(planChunk({ filled: 1000, target: 120_000, chunk: 50_000, room: 7000 }), { count: 7000, stop: 'disk' });
+  // 10 ms per unit and a fifth to spare: 60 s leave room for 5,000 units.
+  assert.deepEqual(planChunk({ filled: 1000, target: 120_000, chunk: 50_000, room: 7000, secondsLeft: 60, lastChunk }),
+    { count: 5000, stop: 'time' });
+  assert.deepEqual(planChunk({ filled: 1000, target: 120_000, chunk: 50_000, secondsLeft: -5, lastChunk }),
+    { count: 0, stop: 'time' });
 });
 
 test('the report has one row per size with rates, medians, usage per unit and the stop point', () => {

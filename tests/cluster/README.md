@@ -198,11 +198,13 @@ with `--concurrency` requests in flight; `report.md` and `report.json` in the `-
 after every chunk, so a stopped run keeps what it measured. SeaweedFS runs with the bundled entrypoint and
 server flags of `docker/docker-compose.yml` (without the gRPC certificates); RustFS runs as one server with one
 drive, with the image of the storage acceptance run. The containers, network and volumes are removed at the end
-unless `--keep` is given; `--data DIR` keeps the store's files in a host directory instead of a volume.
+unless `--keep` is given; `--data` puts the store's files in a host directory (a path with a slash) or an
+existing volume instead.
 
 The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
-workflow, one dispatch per store, series and layout; each run uploads `report.md`, `report.json`, the fill log
-and the runner's details.
+workflow, one dispatch per store, series and layout. It removes preinstalled toolchains, gives the store an XFS
+file system of its own in a file on the runner's largest file system (XFS allocates inodes as files are created),
+stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill log and the runner's details.
 
 ```sh
 gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases -f layout=prefixed
