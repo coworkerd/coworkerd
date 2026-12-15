@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bucket-reader.h"
+#include "namespace-owner.h"
 #include "routed-source.h"
 #include "state/bucket-claim-directory.h"
 
@@ -10,8 +11,8 @@
 
 namespace coworkerd::catalog {
 
-// Pass this source and its contentGraph() to TenantCatalog. The same
-// event loop uses namespaces() for deletion notices and term checks.
+// Construct the source, then the catalog, then the namespace binding.
+// Drain calls before destroying them in reverse order on this event loop.
 template <typename Objects>
 class BucketSource: public RoutedSource {
 public:
@@ -21,7 +22,20 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
   const state::ContentGraph& contentGraph() const { return graph; }
-  state::NamespaceReader& namespaces() { return records; }
+  class NamespaceBinding {
+  public:
+    NamespaceBinding(BucketSource& source, TenantAccess& tenants, data::NamespaceRevocations& revoked)
+        : dispatch(source.records, tenants, revoked), source(source) {
+      KJ_REQUIRE(!source.checked, "namespace dispatch already bound");
+      source.checked = &dispatch.checkedReader();
+    }
+    ~NamespaceBinding() { source.checked = nullptr; }
+    KJ_DISALLOW_COPY_AND_MOVE(NamespaceBinding);
+    NamespaceDispatch dispatch;
+
+  private:
+    BucketSource& source;
+  };
 
   uint64_t monotonicMs() const override {
     using namespace std::chrono;
@@ -29,11 +43,14 @@ public:
   }
 
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) final {
-    auto first = co_await records.registration(id);
-    if (!first || co_await records.deleted(id)) co_return std::nullopt;
+    KJ_REQUIRE(checked, "namespace dispatch not bound");
+    auto first = co_await checked->registration(id);
+    // Even a missing registration can have a surviving mark. Notify
+    // grants and the shared alarm registry in the first observing turn.
+    if (co_await checked->deleted(id) || !first) co_return std::nullopt;
     // Retirement removes the registration before removing the mark.
     // A delayed first GET may otherwise outlive both records.
-    auto last = co_await records.registration(id);
+    auto last = co_await checked->registration(id);
     requireStorage(!last || last == first, "namespace registration changed");
     co_return last;
   }
@@ -121,7 +138,6 @@ private:
       if (!bytes) co_return false;
       auto mark = state::decodeNamespaceDeletion(*bytes);
       requireStorage(mark && mark->namespaceId == id, "invalid namespace deletion mark");
-      noticeDeletion(id);
       co_return true;
     }
 
@@ -139,6 +155,7 @@ private:
   BucketReader<Objects> reader;
   state::BucketClaimDirectory<Objects> claims;
   Records records;
+  state::NamespaceReader* checked = nullptr;
   state::ManifestContentGraph graph;
 
   kj::Promise<bool> append(std::vector<state::CodeObject>& result, state::CodeKey name) {

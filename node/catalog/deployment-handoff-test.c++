@@ -158,7 +158,12 @@ void transport(kj::WaitScope& wait) {
   check(io.pages == 3, "cycle did not stop at first repeat");
 }
 
-struct Registrations final: NamespaceReader {
+struct Registrations final: NamespaceReader, TenantAccess {
+  data::NamespaceRevocations revoked;
+  NamespaceDispatch dispatch{*this, *this, revoked};
+  kj::Promise<Lookup> byId(std::string) override { KJ_UNREACHABLE; }
+  void pin(const Tenant&) override { KJ_UNREACHABLE; }
+  void unpin(std::string) override { KJ_UNREACHABLE; }
   unsigned reads = 0;
   kj::Promise<void>* pause = nullptr;
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
@@ -214,7 +219,7 @@ void delivery(kj::WaitScope& wait, bool claim) {
   cache.filling = last;
   auto gate = kj::newPromiseAndFulfiller<void>();
   registrations.pause = &gate.promise;
-  auto term = createNamespaceTerm(registrations, ns, "a", []() -> kj::Promise<bool> { return true; });
+  auto term = createNamespaceTerm(registrations.dispatch.checkedReader(), ns, "a", []() -> kj::Promise<bool> { return true; });
   check(!term.poll(wait) && registrations.reads == 4, "not waiting for last term check");
 
   auto old = progress.begin("loading");
@@ -231,7 +236,7 @@ void delivery(kj::WaitScope& wait, bool claim) {
   io.records[key(b2)] = encodeChange(Change{{{"cold", 2}}, {}, {}});
   auto version = progress.batchVersion();
   ChangeReader reader(changes, heads, [&](Changes part) -> kj::Promise<void> {
-    auto reads = deliverChanges(progress, registrations, cache, version, std::move(part));
+    auto reads = deliverChanges(progress, registrations.dispatch, cache, version, std::move(part));
     KJ_REQUIRE(reads.has_value(), "invalidation paused");
     check(reads->empty(), "loaded cold tenant");
     version = progress.batchVersion();
@@ -243,6 +248,8 @@ void delivery(kj::WaitScope& wait, bool claim) {
   if (!cache.filling.empty()) cache.answers[cache.filling] = true;
   check(cache.answers.size() == 1 && cache.answers.contains("other"), "stale hit, miss or late fill");
   check(claim ? cache.released.empty() : cache.released == std::vector{ns, second}, "release not started");
+  check(registrations.revoked.isNamespaceDeleted(ns) == !claim &&
+      registrations.revoked.isNamespaceDeleted(second) == !claim, "missed node-wide revocation");
   gate.fulfiller->fulfill();
   check(term.wait(wait) == claim, "deletion failed to fence last term read");
   cache.paused = false;
@@ -252,7 +259,7 @@ void delivery(kj::WaitScope& wait, bool claim) {
 
   // An exact advance and an unchanged cursor see the same empty listing.
   Changes exact{{{A, 3}, {B, 2}}, {Change{}}, false, {{A, 3}}, Cursor{}};
-  check(deliverChanges(progress, registrations, cache, version, exact).has_value() &&
+  check(deliverChanges(progress, registrations.dispatch, cache, version, exact).has_value() &&
       report(progress).through == Cursor{{A, 3}}, "misclassified exact and copied positions");
 }
 
@@ -262,24 +269,24 @@ void recovery() {
   DeploymentProgress progress({{A, 1}, {B, 1}});
   auto version = progress.batchVersion();
   Changes partial{{{A, 2}}, {Change{}}, false};
-  check(!deliverChanges(progress, registrations, cache, version, partial) &&
-      !deliverChanges(progress, registrations, cache, version, {}) &&
+  check(!deliverChanges(progress, registrations.dispatch, cache, version, partial) &&
+      !deliverChanges(progress, registrations.dispatch, cache, version, {}) &&
       progress.batchVersion() == version, "accepted incomplete fetch");
   Changes gap{{{A, 3}}, {}, true};
   cache.answers[miss] = false;
-  check(!deliverChanges(progress, registrations, cache, version, gap) && cache.answers.empty() &&
+  check(!deliverChanges(progress, registrations.dispatch, cache, version, gap) && cache.answers.empty() &&
       cache.gaps == 1 && !report(progress).took(a2, "cold"), "gap confirmed before invalidation");
   cache.paused = false;
-  check(deliverChanges(progress, registrations, cache, version, gap).has_value() &&
+  check(deliverChanges(progress, registrations.dispatch, cache, version, gap).has_value() &&
       progress.through().contains(B), "timer retired a writer");
   gap.observedHeads = Cursor{{A, 10}};
-  check(!deliverChanges(progress, registrations, cache, version, gap) && cache.gaps == 2,
+  check(!deliverChanges(progress, registrations.dispatch, cache, version, gap) && cache.gaps == 2,
       "late delivery invalidated again");
-  check(deliverChanges(progress, registrations, cache, progress.batchVersion(), gap).has_value() &&
+  check(deliverChanges(progress, registrations.dispatch, cache, progress.batchVersion(), gap).has_value() &&
       report(progress).through == Cursor{{A, 3}}, "discovery acknowledged unread head or kept retired writer");
   gap.through.clear();
   gap.observedHeads = Cursor{};
-  check(deliverChanges(progress, registrations, cache, progress.batchVersion(), gap).has_value() &&
+  check(deliverChanges(progress, registrations.dispatch, cache, progress.batchVersion(), gap).has_value() &&
       progress.through().empty(), "empty discovery ignored");
 }
 
@@ -300,7 +307,7 @@ void resident(kj::WaitScope& wait) {
   auto version = progress.batchVersion();
   std::optional<RefreshTicket> retry;
   ChangeReader reader(changes, progress.through(), [&](Changes delivery) -> kj::Promise<void> {
-    auto tickets = deliverChanges(progress, registrations, cache, version, std::move(delivery));
+    auto tickets = deliverChanges(progress, registrations.dispatch, cache, version, std::move(delivery));
     check(tickets && tickets->size() == 1 && tickets->front().tenant == "a", "wrong tenant refresh");
     retry = tickets->front();
     co_return;

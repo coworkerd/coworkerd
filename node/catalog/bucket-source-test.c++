@@ -330,6 +330,8 @@ void claimedRoute(kj::WaitScope& wait) {
 void namespaceReads(kj::WaitScope& wait) {
   Store store;
   BucketSource source("entry.test", store, ManifestLimits{}.encodedBytes);
+  TenantCatalog catalog(source, {4, 8, 100, 100, 1000, 200}, "entry.test", source.contentGraph());
+  data::NamespaceRevocations revoked;
   const std::string id(64, 'a'), other(64, 'b');
   const auto reg = key(NamespaceKey{id, false}), mark = key(NamespaceKey{id, true});
   NamespaceRegistration record{id, "a", NamespaceRegistration::DATABASE, 1024, 1};
@@ -339,9 +341,11 @@ void namespaceReads(kj::WaitScope& wait) {
     catch (const kj::Exception&) { return; }
     throw std::runtime_error("uncertain namespace accepted");
   };
-  check(!read() && !store.reads.contains(mark), "absent registration");
+  reject();
+  BucketSource<Store>::NamespaceBinding binding(source, catalog, revoked);
+  check(!read() && store.reads[mark] == 1 && !revoked.isNamespaceDeleted(id), "absent registration");
   store.data[reg] = encodeRegistration(record);
-  check(read() == record && store.reads[mark] == 1, "missing live registration");
+  check(read() == record && store.reads[mark] == 2, "missing live registration");
   for (auto path: {reg, mark}) {
     for (auto response: {ObjectResponse{404, "unknown"}, ObjectResponse{503, "<Error><Code>NoSuchKey</Code></Error>"},
                          ObjectResponse{206, path == reg ? encodeRegistration(record) :
@@ -369,17 +373,55 @@ void namespaceReads(kj::WaitScope& wait) {
   store.data[reg] = encodeRegistration(record);
   auto gate = kj::newPromiseAndFulfiller<bool>();
   bool started = false;
-  auto term = createNamespaceTerm(source.namespaces(), id, "a", [&] {
+  auto term = createNamespaceTerm(binding.dispatch.checkedReader(), id, "a", [&] {
     started = true;
     return kj::mv(gate.promise);
   });
   check(!term.poll(wait) && started, "term never started");
   store.data[mark] = encodeDeletion(NamespaceDeletion{id, 3});
-  check(!read(), "deleted registration returned to catalog");
+  check(!read() && revoked.isNamespaceDeleted(id), "deleted registration returned to catalog");
   // Even stale successful replies to the last checks cannot revive the grant.
   store.data.erase(mark);
   gate.fulfiller->fulfill(true);
   check(!term.wait(wait), "catalog observation failed to cancel term");
+  store.data[key(NamespaceKey{other, true})] = encodeDeletion(NamespaceDeletion{other, 4});
+  check(!source.registration(other).wait(wait) && revoked.isNamespaceDeleted(other),
+      "surviving mark not propagated");
+}
+
+void namespacePins(kj::WaitScope& wait) {
+  Fixture f;
+  const std::string id(64, 'c');
+  auto reg = key(NamespaceKey{id, false});
+  f.store.publish(active("default"));
+  f.tenant.workers["site"].namespaces["Paused"] = {id, 1, "active", 1024};
+  f.store.publish(f.tenant);
+  f.store.publish(active("b"));
+  f.store.data[reg] = encodeRegistration(NamespaceRegistration{id, "a", NamespaceRegistration::CLASS, 1024, 1});
+  TenantCatalog catalog(f.source, {2, 8, 100, 100, 1000, 200}, "entry.test", f.source.contentGraph());
+  data::NamespaceRevocations revoked;
+  BucketSource<Store>::NamespaceBinding binding(f.source, catalog, revoked);
+  auto& dispatch = binding.dispatch;
+  catalog.start({}).wait(wait);
+  check(catalog.loadedIds() == std::vector<std::string>{"default"}, "eager namespace load");
+  auto resolved = dispatch.resolveRegistration(id).wait(wait);
+  check(resolved && resolved->tenantId == "a", "cold alarm attribution");
+  data::Shard first{id, 2}, second{id, 3};
+  data::Term term{1, 3};
+  for (auto shard: {first, second}) {
+    check(dispatch.createTerm(shard, "a", [] { return kj::Promise<bool>(true); }).wait(wait),
+        "paused namespace cannot recover");
+    auto owner = std::get<NamespaceOwner>(dispatch.adopt(shard, term, [] { return true; }).wait(wait));
+    check(owner.worker == "a/site" && !owner.active(), "paused namespace admitted");
+  }
+  dispatch.release(first, term);
+  check(dispatch.loadedTenant(id) == "a" &&
+      std::get<LookupError>(catalog.byId("b").wait(wait)) == LookupError::CACHE_FULL, "lost last shard pin");
+  f.store.data[key(NamespaceKey{id, true})] = encodeDeletion(NamespaceDeletion{id, 3});
+  check(!f.source.registration(id).wait(wait) && revoked.isRevoked(second, term) && !dispatch.loadedTenant(id),
+      "mark did not revoke all shards");
+  check(std::holds_alternative<Tenant>(catalog.byId("b").wait(wait)), "mark did not unpin");
+  dispatch.release(second, term);
 }
 
 void residentContent(kj::WaitScope& wait) {
@@ -416,5 +458,6 @@ int main() {
   invalid(wait);
   claimedRoute(wait);
   namespaceReads(wait);
+  namespacePins(wait);
   residentContent(wait);
 }
