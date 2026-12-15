@@ -21,6 +21,28 @@ function attempt(owner, number) {
   return { owner, number, op: 'term', cursor: number - 1, uploaded: [], delivered: [], replies: [] };
 }
 
+// The scheduler records delivery on the original request. The active
+// successor may see a delayed reply from a different pair of terms.
+function countReply(s, { node, term, candidate }) {
+  const lane = s.lanes.at(-1);
+  if (lane.op !== 'finish' || lane.asked !== term || lane.number !== candidate) return;
+  const old = s.terms[term - 1];
+  insert(lane.replies, node);
+  if (lane.replies.length === old.partners.length - old.confirmations + 1) lane.op = 'hints';
+}
+
+function verifyVotes(s) {
+  for (const lane of s.lanes) {
+    if (!lane.asked) continue;
+    const old = s.terms[lane.asked - 1];
+    const delivered = new Set(lane.delivered.filter(r =>
+      r.term === old.number && r.candidate === lane.number).map(r => r.node));
+    for (const node of lane.replies) assert.ok(delivered.has(node), 'vote without matching delivery');
+    if (lane !== s.lanes.at(-1)) continue;
+    assert.equal(lane.op !== 'finish', covers(old, delivered), 'wrong first sufficient reply');
+  }
+}
+
 function verify(s, lane) {
   const history = s.terms.slice(0, lane.number - 1);
   const answers = lane.replies.map(node => ({
@@ -52,7 +74,7 @@ function* moves(s, i) {
     const old = s.terms[lane.cursor - 1];
     for (const id of old.partners) {
       if (!lane.uploaded.includes(id)) yield ['upload', id];
-      else if (!lane.delivered.includes(id)) yield ['reply', id];
+      else if (!lane.delivered.some(r => r.node === id)) yield ['reply', id];
     }
   }
   if (['term', 'void', 'hints', 'open'].includes(lane.op)) {
@@ -88,16 +110,16 @@ function advance(s, i, op, id, seen) {
       insert(s.bucket, ...records(s, old.number, id));
       insert(lane.uploaded, id);
       return;
-    case 'reply':
-      insert(lane.delivered, id);
+    case 'reply': {
+      const receipt = { node: id, term: old.number, candidate: lane.number };
+      lane.delivered.push({ ...receipt });
+      lane.delivered.sort((a, b) => a.node.localeCompare(b.node));
       for (const write of records(s, old.number, id)) {
         assert.ok(s.bucket.includes(write), 'reply before upload');
       }
-      if (late || lane.op !== 'finish') return;
-      insert(lane.replies, id);
-      if (lane.replies.length === old.partners.length - old.confirmations + 1) lane.op = 'hints';
-      assert.equal(lane.op === 'hints', covers(old, new Set(lane.replies)), 'wrong first sufficient reply');
+      countReply(s, receipt);
       return;
+    }
     case 'hints':
       if (late) break;
       for (const node of lane.replies) {
@@ -173,6 +195,7 @@ test('two successors, three independent uploads and replies, late term, VOID and
       for (const [op, id] of moves(s, i)) {
         const next = structuredClone(s);
         advance(next, i, op, id, seen);
+        verifyVotes(next);
         if (op === 'open') checkStart(next, i, seen);
         enabled = true;
         ++edges;
@@ -183,6 +206,7 @@ test('two successors, three independent uploads and replies, late term, VOID and
       const winner = s.terms.at(-1);
       assert.equal(winner.owner, 'y');
       assert.equal(winner.start, 'open');
+      assert.equal(s.lanes[1].op, 'served', 'second successor never served');
     }
   }
   for (const shrink of [false, true]) {
@@ -195,8 +219,56 @@ test('two successors, three independent uploads and replies, late term, VOID and
   t.diagnostic(visited.size + ' states, ' + edges + ' transitions');
 });
 
+test('uploads and delayed replies from another finish cannot supply a vote', () => {
+  const seen = new Set();
+  for (const opened of [false, true]) {
+    const s = { shrink: true, terms: [term, proposal('abandoned', 2)], lanes: [attempt('x', 3)],
+      bucket: [], hints: [], confirmed };
+    const step = (i, op, id) => {
+      assert.ok([...moves(s, i)].some(([move, node]) => move === op && node === id));
+      advance(s, i, op, id, seen);
+      verifyVotes(s);
+    };
+    step(0, 'term');
+    step(0, 'void');
+    step(0, 'void');
+    step(0, 'upload', 'b');
+    if (opened) {
+      for (const node of ['a', 'c']) {
+        step(0, 'upload', node);
+        step(0, 'reply', node);
+      }
+      step(0, 'hints');
+      step(0, 'open');
+    }
+    s.lanes.push(attempt('y', 4));
+    step(1, 'term');
+    step(1, 'void');
+    if (!opened) {
+      assert.equal(s.terms[2].start, 'void');
+      step(1, 'void');
+      step(1, 'void');
+      step(1, 'upload', 'a');
+      step(1, 'upload', 'b');
+      assert.deepEqual(s.bucket, confirmed);
+    }
+    const y = s.lanes[1];
+    assert.equal(y.asked, opened ? 3 : 1);
+    assert.deepEqual(y.delivered, []);
+    step(0, 'reply', 'b'); // (1, 3), never (1, 4) or (3, 4)
+    if (opened) countReply(s, { node: 'b', term: 1, candidate: 4 });
+    assert.deepEqual(y.replies, []);
+    assert.equal(y.op, 'finish');
+    assert.equal(s.terms[3].start, undefined);
+    if (opened) step(1, 'upload', 'b');
+    else step(1, 'reply', 'a');
+    step(1, 'reply', 'b');
+    assert.equal(y.op, 'hints');
+  }
+});
+
 test('all recorded partner subsets, including a local answer, a duplicate and an outsider', () => {
-  for (const [count, confirmations, needed] of [[1, 1, 1], [2, 1, 2], [3, 2, 2], [3, 1, 3], [3, 3, 1]]) {
+  for (const [count, confirmations, needed] of [[1, 1, 1], [2, 1, 2], [2, 2, 1], [3, 2, 2], [3, 1, 3], [3, 3, 1]]) {
     const old = { ...term, partners: partners.slice(0, count), confirmations };
     for (let mask = 0; mask < 1 << count; ++mask) {
       const replies = old.partners.filter((_, i) => mask & 1 << i);
