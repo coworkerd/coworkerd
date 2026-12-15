@@ -59,7 +59,8 @@ test('a recorded permanent loss is distinct from a missing reply', () => {
   // second copy of T. The previously published prefix must also survive.
   const copies = new Map([['W', ['node-b']], ['S', ['a']], ['T', ['a', 'node-b']]]);
   const lost = { ...opening, history: [{ ...old, partners: ['a', 'node-b'] }],
-    copies, confirmed: ['prior', 'W', 'S', 'T'], bucket: new Set(['prior', 'S', 'T']) };
+    copies, laterFlushes: [], published: new Set(['prior']),
+    confirmed: ['prior', 'W', 'S', 'T'], bucket: new Set(['prior', 'S', 'T']) };
   assert.throws(() => checkOpening(lost), /uncovered/);
   const retired = [checkRetirement(warning, record, decision)];
   checkOpening({ ...lost, retired });
@@ -71,6 +72,23 @@ test('a recorded permanent loss is distinct from a missing reply', () => {
   assert.throws(() => checkOpening({ ...lost, retired, copies: new Map() }), /missing confirmed write W/);
   const returned = { ...lost, answers: [...lost.answers, { node: 'node-b', databases: [] }] };
   assert.throws(() => checkOpening(returned), /missing confirmed write W/);
+
+  // B alone confirmed W. In one history A's pending append reached disk
+  // before the owner and B disappeared. In the other, a background PUT
+  // completed first. Neither observation depends on the final bucket.
+  for (const evidence of [
+    { laterFlushes: [{ node: 'a', write: 'W' }] },
+    { published: new Set(['prior', 'W']) },
+  ]) {
+    const required = { ...lost, retired, ...evidence };
+    checkOpening({ ...required, bucket: new Set([...lost.bucket, 'W']) });
+    assert.throws(() => checkOpening(required), /missing confirmed write W/);
+  }
+  // A flush of some other write cannot bring back B's only copy of W.
+  checkOpening({ ...lost, retired, laterFlushes: [{ node: 'a', write: 'T' }] });
+  for (const missing of [{ laterFlushes: undefined }, { published: undefined }]) {
+    assert.throws(() => checkOpening({ ...lost, retired, ...missing }), /missing confirmed write W/);
+  }
 });
 
 test('a delayed release does not invalidate an earlier partner round', () => {

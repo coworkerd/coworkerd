@@ -33,7 +33,7 @@ function dueNow(hints, candidate) {
 // Check the bucket at the OPEN boundary. An upload by an unrelated partner
 // can make all data visible even though the successor still lacks answers.
 export function checkOpening({ history, candidate, asked, answers, retired = [], confirmed, bucket, hints,
-  copies = new Map(), releasedAtCheck, returningHolder }) {
+  copies = new Map(), laterFlushes, published, releasedAtCheck, returningHolder }) {
   const old = lastOpen(history);
   const votes = new Set(retired);
   const released = releasedAtCheck ?? old.released;
@@ -61,12 +61,14 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
     }
   }
   assert.ok(covers({ ...old, released }, votes), 'uncovered confirmation set');
-  // The fixture records all holders at confirmation, before any failure.
-  // A missing receipt, a lost reply or a surviving copy cannot excuse loss.
+  // Keep the confirming disks separate from subsequent durable receipts.
+  // A completed upload is evidence even if the final bucket omits the file.
   const holders = old.partners.length ? old.partners : [old.owner];
   for (const write of confirmed) {
     const nodes = copies.get(write);
-    if (!old.released && nodes && new Set(nodes).size >= (old.confirmations || 1) &&
+    if (!old.released && published && !published.has(write) && laterFlushes &&
+        !laterFlushes.some(copy => copy.write === write && !retired.includes(copy.node)) &&
+        nodes && new Set(nodes).size >= (old.confirmations || 1) &&
         nodes.every(node => holders.includes(node) && retired.includes(node))) continue;
     assert.ok(bucket.has(write), 'missing confirmed write ' + write);
   }
