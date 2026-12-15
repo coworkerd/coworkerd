@@ -101,6 +101,12 @@ struct PartnerNamespace {
   uint32_t shardCount = 0;  // required for REGISTERED
 };
 
+// The bucket's verified image ending at one exact position.
+struct PartnerImage {
+  uint64_t checksum;  // post-apply checksum
+  uint32_t pageSize;
+};
+
 class PartnerIO {
 public:
   virtual ~PartnerIO() = default;
@@ -114,13 +120,22 @@ public:
   // never-reused ID. Return UNVERIFIED on a cache miss or incomplete list.
   // Propagate read failures. Never reopen a deleted ID on a stale reply.
   virtual PartnerNamespace namespaceState(std::string_view namespaceId) const = 0;
-  // Only for MARKED_DELETED or REMOVED. Durably forget one exact local
-  // stream (ignore through), including frames, prefixes and roster, without
+  // Only for MARKED_DELETED or REMOVED, or for a facet whose permanent
+  // mark facetDeleted() confirmed. Durably forget one exact local stream
+  // (ignore through), including frames, prefixes and roster, without
   // recording upload or touching the bucket. Idempotent across restart.
   // Settle or fence all admitted disk work, even worker-owned copies for
   // a stream with no row in recovery. Success prevents a later write
   // from recreating it. Cancelling an append wait alone cannot do so.
   virtual kj::Promise<void> discardDeleted(PartnerPosition) = 0;
+  // Durable §§2.1, 4.1, 6.1. Read the permanent deletion mark of this exact
+  // facet number (never database zero) in the bucket. Resolve true only for
+  // a confirmed mark and false only for its confirmed absence. Propagate a
+  // failed or uncertain read, never report it as absence. Read before each
+  // create of a facet's small log, so also before a finish answer that
+  // includes it. A confirmed mark settles the stream through
+  // discardDeleted() instead of publishing it.
+  virtual kj::Promise<bool> facetDeleted(Database) = 0;
   // Charge totalBytes of WAL plus framing and metadata against the configured
   // record limit, with overflow checked. Use the owner's accounting rules,
   // independently injectable without linking the owner or commit guard.
@@ -174,6 +189,17 @@ public:
   virtual RecoveryPage recover(const std::optional<PartnerScope>& scope,
       std::string cursor, uint32_t limit) const = 0;
   virtual Commit readCommit(const PartnerPosition&) const = 0;
+  // Durable §6.3, outstanding uploads. Called before a create whose
+  // predecessor (this position) has no page size known locally, for
+  // example after a notice or a prefix proof alone. Read this database as
+  // a non-owner under §3: two successive complete listings with the same
+  // names (page breaks may differ), then the eligible chain verified
+  // through exactly this position. Return the checksum and page size of
+  // the verified image ending there. Fail on a failed read, a gap, a
+  // conflict or no verified image ending here. The caller compares the
+  // checksum with its record. Until a retry succeeds, a failure blocks
+  // the create and so the first page of a finish answer.
+  virtual kj::Promise<PartnerImage> verifiedImage(PartnerPosition) = 0;
   // For both bucket operations recheck namespaceState at actual send
   // if queued. Never issue another write after observing deletion.
   // Before each self-upload of database zero create a due-now hint under

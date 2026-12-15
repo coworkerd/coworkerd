@@ -794,33 +794,55 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         auto last = range.back().number;
         FileKey key{id.database, {File::SMALL_LOG, first, last, id.term}};
         auto& ns = id.database.object.namespaceId;
+        if (!live(ns)) {
+          co_await discardDeleted(id.position(0));
+          co_return;
+        }
+        if (id.database.number && co_await io.facetDeleted(id.database)) {
+          // A permanently deleted facet settles instead of publishing.
+          co_await discardDeleted(id.position(0));
+          co_return;
+        }
+        // A covered predecessor can reach disk during a bucket request,
+        // even without a successful flush reply. Check after each one.
+        auto pending = [&] {
+          auto row = io.lookup(id.position(0));
+          KJ_REQUIRE(row.has_value(), "missing partner position");
+          stream.observe(*row);
+          return first > stream.bucket;
+        };
+        if (!pending()) continue;
+        auto& front = range.front();
+        // A notice or a prefix proof gives no page size. Neither a matching
+        // checksum nor a complete image proves the size before the range.
+        if (first > 1 && !stream.uploadedPageSize) {
+          auto image = co_await io.verifiedImage(id.position(first - 1));
+          if (!pending()) continue;
+          KJ_REQUIRE(first - 1 == stream.bucket && image.checksum == front.preChecksum,
+              "broken partner chain");
+          stream.covered(first - 1, image.checksum, image.pageSize);
+        }
         if (id.database.number == 0) {
           if (!live(ns)) {
             co_await discardDeleted(id.position(0));
             co_return;
           }
           co_await io.ensureHint({id.scope(), id.database.object.objectId, id.term, last, 0});
+          if (!pending()) continue;
         }
         // No await between this check and the conditional create. An
-        // earlier hint, trim or create may have spanned deletion.
+        // earlier hint, read, trim or create may have spanned deletion.
         if (!live(ns)) {
           co_await discardDeleted(id.position(0));
           co_return;
         }
-        if (id.database.number == 0) {
-          // A covered predecessor can reach disk during the hint, even
-          // without a successful flush reply. Check again at publication.
-          auto row = io.lookup(id.position(0));
-          KJ_REQUIRE(row.has_value());
-          stream.observe(*row);
-          if (first <= stream.bucket) continue;
-        }
         KJ_REQUIRE(first - 1 == stream.bucket &&
-            (!stream.uploadedChecksum || *stream.uploadedChecksum == range.front().preChecksum),
+            (!stream.uploadedChecksum || *stream.uploadedChecksum == front.preChecksum),
             "broken partner chain");
         // A delayed boundary record can reveal a size change after admission.
-        auto& payload = range.front().payload;
-        if (stream.uploadedPageSize && *stream.uploadedPageSize != payload.pageSize) {
+        auto& payload = front.payload;
+        KJ_REQUIRE(first == 1 || stream.uploadedPageSize, "unverified partner layout");
+        if (first > 1 && *stream.uploadedPageSize != payload.pageSize) {
           auto image = decode(payload.pageSize, payload.frames);
           KJ_REQUIRE(image.has_value() && completeImage(*image, payload.pageSize), "incomplete partner layout");
         }

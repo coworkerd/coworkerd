@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <tuple>
@@ -268,6 +269,42 @@ struct Fake final: PartnerIO, TestCodec {
     refresh(s);
   }
 
+  // The bucket's permanent facet marks and verified chain. By default the
+  // chain matches Record's defaults. Listings are complete scans in pages.
+  std::set<uint32_t> deletedFacets;
+  Gate imageRead;
+  bool failMarkRead = false, failImageRead = false;
+  unsigned markReads = 0, imageReads = 0, listed = 0;
+  std::map<uint64_t, PartnerImage> images;
+  std::deque<std::vector<std::vector<std::string>>> listings;
+
+  kj::Promise<bool> facetDeleted(Database database) override {
+    KJ_REQUIRE(database.number != 0, "mark read for database zero");
+    ++markReads;
+    KJ_REQUIRE(!failMarkRead, "facet mark read failed");
+    co_return deletedFacets.contains(database.number);
+  }
+
+  kj::Promise<PartnerImage> verifiedImage(PartnerPosition pos) override {
+    ++imageReads;
+    co_await imageRead.pass();
+    KJ_REQUIRE(!failImageRead, "bucket read failed");
+    // §3: a reader without a term needs two successive complete listings
+    // with the same names. Page breaks may differ.
+    std::optional<std::vector<std::string>> previous;
+    while (!listings.empty()) {
+      std::vector<std::string> names;
+      for (auto& page : listings.front()) names.insert(names.end(), page.begin(), page.end());
+      listings.pop_front();
+      ++listed;
+      if (previous == names) break;
+      KJ_REQUIRE(!listings.empty(), "no stable listing");
+      previous = std::move(names);
+    }
+    auto it = images.find(pos.through);
+    co_return it == images.end() ? PartnerImage{checksumBit | pos.through, pageSize} : it->second;
+  }
+
   bool diskFull() const override { return full; }
   PartnerNamespace::Status status = PartnerNamespace::REGISTERED;
   bool uncertain = false, failDiscard = false, loseDiscardReply = false;
@@ -282,7 +319,8 @@ struct Fake final: PartnerIO, TestCodec {
   kj::Promise<void> discardDeleted(PartnerPosition pos) override {
     ++discardRequests;
     auto proof = namespaceState(pos.database.object.namespaceId).status;
-    KJ_REQUIRE(proof == PartnerNamespace::MARKED_DELETED || proof == PartnerNamespace::REMOVED);
+    KJ_REQUIRE(proof == PartnerNamespace::MARKED_DELETED || proof == PartnerNamespace::REMOVED ||
+        (pos.database.number && deletedFacets.contains(pos.database.number)));
     co_await discardGate.pass();
     KJ_REQUIRE(!failDiscard, "discard failed");
     if (worker && worker->database == pos.database && worker->term == pos.term && worker->shard == pos.shard)
@@ -1805,6 +1843,8 @@ void learnedDuringHint(kj::WaitScope& wait) {
   Record wrong{2};
   ++wrong.pre;
   confirmed(wrong.send(log).wait(wait), 2);
+  // The bucket read agrees, so publication reaches the hint.
+  io.images[1] = {wrong.pre, pageSize};
   io.hint.hold = true;
   auto pending = log.tick(90000);
   KJ_REQUIRE(!pending.poll(wait) && io.attempts.empty());
@@ -1830,7 +1870,12 @@ void proofAtBoundary(kj::WaitScope& wait) {
   }
   KJ_REQUIRE(io.streams.front().uploadedChecksum == next.pre);
   PartnerLog recovered("peer", io, 30000, io.limit, io);
-  recovered.leavePermanently().wait(wait);
+  // The proof carries no page size at 1. No PUT before the bucket read.
+  io.imageRead.hold = true;
+  auto leaving = recovered.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.imageReads == 1 && io.attempts.empty());
+  io.imageRead.release();
+  leaving.wait(wait);
   KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first.file.start == 2);
 }
 
@@ -2450,6 +2495,7 @@ void referenceInputs(kj::WaitScope& wait) {
     boundary.frames.append(65536, n == 16384 ? 'L' : 'R');
   }
   confirmed(boundary.send(log).wait(wait), 7, facet);
+  io.images[6] = {boundary.pre, 65536};
   log.tick(90000).wait(wait);
   auto& file = io.bucket.back().second;
   std::vector<uint32_t> pages;
@@ -3372,7 +3418,11 @@ void provenPrefix(kj::WaitScope& wait) {
   confirmed(Record{8}.send(log).wait(wait), 8);
   confirmed(jump.send(log).wait(wait), 8);
   KJ_REQUIRE(io.appends == 3);
-  auto answer = log.finish(shard, old, successor, {}, 1).wait(wait);
+  io.imageRead.hold = true;
+  auto pending = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!pending.poll(wait) && io.imageReads == 1 && io.attempts.empty());
+  io.imageRead.release();
+  auto answer = pending.wait(wait);
   KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.bucket.size() == 1);
   auto& file = io.bucket.front().first.file;
   KJ_REQUIRE(file.start == 7 && file.end == 8 && file.term == old);
@@ -3586,6 +3636,268 @@ void schedules(kj::WaitScope& wait) {
   KJ_REQUIRE(count == 5040);
 }
 
+// Frames of one commit with pages of any size. The last frame commits.
+std::string pagesOf(uint32_t size, std::initializer_list<uint32_t> numbers, uint32_t count) {
+  std::string bytes;
+  for (auto n : numbers) {
+    put32(bytes, n);
+    put32(bytes, n == *std::prev(numbers.end()) ? count : 0);
+    bytes.append(16, 's');
+    bytes.append(size, char('a' + n));
+  }
+  return bytes;
+}
+
+// Durable §6.1: a permanently deleted facet settles instead of publishing.
+// The root database keeps the namespace check alone.
+void deletedFacet(kj::WaitScope& wait, bool silence, bool failRead) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+  confirmed(Record{2, facet}.send(log).wait(wait), 2, facet);
+  io.deletedFacets.insert(facet.number);
+  io.failMarkRead = failRead;
+  auto settle = [&] {
+    if (silence) {
+      log.tick(90000).wait(wait);
+    } else {
+      auto answer = log.finish(shard, old, successor, {}, 4).wait(wait);
+      KJ_REQUIRE(answer.databases == std::vector<Database>{db} && answer.next.empty());
+    }
+  };
+  if (failRead) {
+    if (silence) fails(log.tick(90000), wait, "facet mark read failed");
+    else fails(log.finish(shard, old, successor, {}, 4), wait, "facet mark read failed");
+    // Neither published nor settled.
+    KJ_REQUIRE(io.markReads == 1 && io.discardRequests == 0);
+    KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == db);
+    KJ_REQUIRE(io.durable.size() == 2 && io.rows.size() == 2);
+    io.failMarkRead = false;
+  }
+  settle();
+  KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == db);
+  KJ_REQUIRE(io.markReads == (failRead ? 2 : 1));
+  KJ_REQUIRE(io.discards == 1 && io.durable.empty() && io.rows.size() == 1);
+  auto activity = log.activity();
+  KJ_REQUIRE(activity.liveStreams == 0 && activity.retainedAppends == 0 && activity.retainedBytes == 0);
+}
+void deletedFacetOnFinish(kj::WaitScope& wait) { deletedFacet(wait, false, false); }
+void deletedFacetOnSilence(kj::WaitScope& wait) { deletedFacet(wait, true, false); }
+void deletedFacetReadFails(kj::WaitScope& wait) {
+  deletedFacet(wait, false, true);
+  deletedFacet(wait, true, true);
+}
+
+// Durable §§3, 6.3: after a restart with proof through 1 and no size there,
+// only a verified bucket image at 1 lets record 2 go up. The read needs
+// two successive complete listings with the same names.
+void predecessorListings(kj::WaitScope& wait) {
+  Fake io;
+  Record next{2};
+  next.proven = true;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(next.send(log).wait(wait), 2);
+  }
+  KJ_REQUIRE(io.streams.front().uploadedThrough == 1 && !io.streams.front().uploadedPageSize);
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.failImageRead = true;
+  fails(log.tick(90000), wait, "bucket read failed");
+  fails(log.finish(shard, old, successor, {}, 1), wait, "bucket read failed");
+  io.failImageRead = false;
+  io.images[1] = {next.pre ^ 1, pageSize};
+  fails(log.finish(shard, old, successor, {}, 1), wait, "broken partner chain");
+  KJ_REQUIRE(io.imageReads == 3 && io.attempts.empty());
+
+  io.images.clear();
+  using Listing = std::vector<std::vector<std::string>>;
+  Listing a{{"1-1", "2-2"}}, b{{"1-1", "2-2", "3-3"}};
+  io.listings = {a, b, Listing{{"1-1"}, {"2-2"}}, Listing{{"1-1", "2-2"}, {}}};
+  io.create.hold = true;
+  auto pending = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!pending.poll(wait) && io.listed == 4 && io.listings.empty());
+  KJ_REQUIRE(io.imageReads == 4 && io.attempts.size() == 1);
+  io.create.release();
+  auto answer = pending.wait(wait);
+  KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.bucket.size() == 1);
+  KJ_REQUIRE(io.bucket.front().first.file.start == 2 && io.bucket.front().first.file.end == 2);
+}
+
+// Commit 2 brings both 8 KiB pages and a matching checksum. Neither proves
+// the size at 1. While the read waits or after it fails nothing goes up.
+void unverifiedFullImage(kj::WaitScope& wait) {
+  Fake io;
+  io.limit = 40000;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record whole{2};
+  whole.proven = true;
+  whole.wirePageSize = 8192;
+  whole.frames = pagesOf(8192, {1, 2}, 2);
+  confirmed(whole.send(log).wait(wait), 2);
+  io.imageRead.hold = true;
+  auto silence = log.tick(90000);
+  auto answer = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!silence.poll(wait) && !answer.poll(wait));
+  KJ_REQUIRE(io.imageReads == 1 && io.attempts.empty());
+  io.failImageRead = true;
+  io.imageRead.release();
+  fails(kj::mv(silence), wait, "bucket read failed");
+  fails(kj::mv(answer), wait, "bucket read failed");
+  KJ_REQUIRE(io.attempts.empty() && io.bucket.empty());
+}
+
+// The bucket holds the predecessor with 4 KiB pages. A record with 8 KiB
+// pages and only page 2 is incomplete. A failed read proves nothing either.
+void verifiedSizeChange(kj::WaitScope& wait) {
+  for (uint64_t at : {1, 6}) {
+    for (uint32_t size : {4096u, 8192u}) {
+      for (bool failing : {false, true}) {
+        Fake io;
+        io.limit = 40000;
+        io.images[at] = {checksumBit | at, size};
+        io.failImageRead = failing;
+        PartnerLog log("peer", io, 30000, io.limit, io);
+        Record partial{at + 1};
+        partial.proven = true;
+        partial.wirePageSize = 8192;
+        partial.frames = pagesOf(8192, {2}, 2);
+        confirmed(partial.send(log).wait(wait), at + 1);
+        if (size == 8192 && !failing) {
+          log.tick(90000).wait(wait);
+          KJ_REQUIRE(io.imageReads == 1 && io.bucket.size() == 1);
+          continue;
+        }
+        auto reason = failing ? "bucket read failed"_kj : "incomplete partner layout"_kj;
+        fails(log.tick(90000), wait, reason);
+        fails(log.finish(shard, old, successor, {}, 1), wait, reason);
+        KJ_REQUIRE(io.imageReads >= 1 && io.attempts.empty());
+      }
+    }
+  }
+}
+
+// Proof arriving while the read waits settles the record without a PUT.
+void proofDuringVerification(kj::WaitScope& wait) {
+  {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    for (auto& database : {db, facet}) {
+      Record next{2, database};
+      next.proven = true;
+      confirmed(next.send(log).wait(wait), 2, database);
+    }
+    io.imageRead.hold = true;
+    auto silence = log.tick(90000);
+    KJ_REQUIRE(!silence.poll(wait) && io.imageReads == 2 && io.attempts.empty());
+    // The owner's notice covers record 2 of the root. A later record's
+    // prefix proof shows the facet's record 2 published by someone else.
+    log.uploaded({db, shard.number, old, 2}, 1000).wait(wait);
+    Record later{3, facet};
+    later.proven = true;
+    confirmed(later.send(log, 1000).wait(wait), 3, facet);
+    io.imageRead.release();
+    silence.wait(wait);
+    KJ_REQUIRE(io.attempts.empty() && io.hints.empty());
+    // The late reads neither published record 2 nor dropped the facet,
+    // which still owes record 3, from the answer.
+    auto answer = log.finish(shard, old, successor, {}, 4).wait(wait);
+    KJ_REQUIRE(answer.databases == std::vector<Database>{facet} && answer.next.empty());
+    KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == facet);
+    KJ_REQUIRE(io.attempts.front().file.start == 3 && io.attempts.front().file.end == 3);
+  }
+  {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    Record next{2};
+    next.proven = true;
+    confirmed(next.send(log).wait(wait), 2);
+    io.imageRead.hold = true;
+    auto silence = log.tick(90000);
+    KJ_REQUIRE(!silence.poll(wait) && io.imageReads == 1);
+    io.status = PartnerNamespace::MARKED_DELETED;
+    io.imageRead.release();
+    silence.wait(wait);
+    KJ_REQUIRE(io.attempts.empty() && io.hints.empty() && io.fences.empty());
+    KJ_REQUIRE(io.discards == 1 && io.durable.empty() && io.rows.empty());
+  }
+}
+
+// No bucket read at admission, before the deadline or with a size known
+// locally. Root databases never read a facet mark.
+void predecessorReadCounts(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record next{2};
+  next.proven = true;
+  confirmed(next.send(log).wait(wait), 2);
+  KJ_REQUIRE(io.imageReads == 0);
+  log.tick(89999).wait(wait);
+  KJ_REQUIRE(io.imageReads == 0 && io.attempts.empty());
+  log.tick(90000).wait(wait);
+  KJ_REQUIRE(io.imageReads == 1 && io.attempts.size() == 1);
+  confirmed(Record{3}.send(log, 90000).wait(wait), 3);
+  log.tick(180000).wait(wait);
+  KJ_REQUIRE(io.imageReads == 1 && io.attempts.size() == 2);
+
+  Fake local;
+  PartnerLog ordinary("peer", local, 30000, local.limit, local);
+  confirmed(Record{1}.send(ordinary).wait(wait), 1);
+  confirmed(Record{2}.send(ordinary).wait(wait), 2);
+  ordinary.uploaded({db, shard.number, old, 1}, 0).wait(wait);
+  ordinary.tick(90000).wait(wait);
+  KJ_REQUIRE(local.imageReads == 0 && local.attempts.size() == 1);
+  KJ_REQUIRE(local.attempts.front().file.start == 2);
+  KJ_REQUIRE(io.markReads == 0 && local.markReads == 0);
+}
+
+// Each trigger starts the read with the owner online but silent, the disk
+// not full and the clock in the first interval. Nothing completes first.
+void predecessorTriggers(kj::WaitScope& wait) {
+  enum Trigger { SILENCE, FULL_DISK, FINISH, REFUSED, DEPARTURE };
+  for (auto trigger : {SILENCE, FULL_DISK, FINISH, REFUSED, DEPARTURE}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    Record next{2};
+    next.proven = true;
+    confirmed(next.send(log).wait(wait), 2);
+    log.tick(1).wait(wait);
+    KJ_REQUIRE(io.imageReads == 0);
+    io.imageRead.hold = true;
+    kj::Promise<void> work = nullptr;
+    switch (trigger) {
+      case SILENCE:
+        work = log.tick(90000);
+        break;
+      case FULL_DISK:
+        io.full = true;
+        work = log.tick(2);
+        break;
+      case FINISH:
+        io.fence.hold = true;
+        work = log.finish(shard, old, successor, {}, 1).then([](PartnerPage page) {
+          KJ_REQUIRE(page.databases == std::vector<Database>{db});
+        });
+        KJ_REQUIRE(!work.poll(wait) && io.fenceCalls == 1 && io.imageReads == 0);
+        // The read starts as soon as the refusal is durable.
+        io.fence.release();
+        break;
+      case REFUSED:
+        // A refusal made durable without a finish request here.
+        io.fences.emplace_back(shard, old);
+        work = log.tick(2);
+        break;
+      case DEPARTURE:
+        work = log.leavePermanently();
+        break;
+    }
+    KJ_REQUIRE(!work.poll(wait) && io.imageReads == 1 && io.attempts.empty(), int(trigger));
+    io.imageRead.release();
+    work.wait(wait);
+    KJ_REQUIRE(io.attempts.size() == 1 && io.bucket.size() == 1, int(trigger));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3690,4 +4002,13 @@ int main() {
   proofDurability(wait);
   hintsBeforeLogs(wait);
   schedules(wait);
+  deletedFacetOnFinish(wait);
+  deletedFacetOnSilence(wait);
+  deletedFacetReadFails(wait);
+  predecessorListings(wait);
+  unverifiedFullImage(wait);
+  verifiedSizeChange(wait);
+  proofDuringVerification(wait);
+  predecessorReadCounts(wait);
+  predecessorTriggers(wait);
 }
