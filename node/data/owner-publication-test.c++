@@ -189,24 +189,40 @@ struct Answers {
   }
 };
 
-struct SplitWriter {
-  OwnerPublication& source;
-  Answers& store;
-  void firstOpen(std::span<const ListedObject>, const ReadPlan& plan) {
-    expect(plan.cutChain == std::vector{cut}, "omitted cut");
+struct ConditionalStore final: UploadStore {
+  Answers& answers;
+  explicit ConditionalStore(Answers& answers): answers(answers) {}
+
+  kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
+    expect(bytes.size() <= 696, "conditional request exceeded the old limit");
+    auto decoded = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t size) {
+      return bytes.substr(offset, size);
+    }, [](uint32_t, std::string_view) {});
+    expect(decoded.header.first == file.file.start && decoded.header.last == file.file.end,
+        "wrong LTX range in split upload");
+    co_await answers.create(file);
+    co_return CreateResult{true, 200};
   }
-  kj::Promise<void> upload(FileKey file, std::vector<File>) {
-    expect(file.file.start == 1 && file.file.end == 2, "missed late flush");
-    for (auto& part: {one, two}) {
-      source.commits(part, [](const Commit&) {});
-      co_await store.create(part);
-      source.published(part);
-    }
-  }
+  kj::Promise<ObjectListingPage> list(Database, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<ListedObject>> probe(FileKey) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<ListedObject>> replacement(FileKey) override { KJ_UNREACHABLE; }
+  kj::Promise<std::string> range(FileKey, uint64_t, uint64_t, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::string> begin(FileKey) override { KJ_UNREACHABLE; }
+  kj::Promise<std::string> part(FileKey, std::string, uint32_t, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<void> complete(FileKey, std::string, std::vector<std::string> etags) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> abort(FileKey, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<MultipartCandidates> multipart(Database, std::string,
+      std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<void> remove(FileKey) override { KJ_UNREACHABLE; }
+  kj::Promise<CreateResult> markFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> facetIntentPresent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<void> removeFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<CreateResult> markFacetDeleted(FacetKey) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> facetDeleted(FacetKey) override { KJ_UNREACHABLE; }
+  kj::Promise<void> removeFacetObject(Database, std::string) override { KJ_UNREACHABLE; }
 };
 
-template <class Publisher>
-void switchWriter(Stream& s, Publisher& writer, Answers& store, kj::WaitScope& wait) {
+void switchWriter(Stream& s, Uploader& writer, Answers& store, kj::WaitScope& wait) {
   ReadPlan plan{};
   plan.cutChain = {cut};
   s.source.firstOpen(writer, {}, plan);
@@ -245,7 +261,9 @@ void switchWriter(Stream& s, Publisher& writer, Answers& store, kj::WaitScope& w
 void pendingFlush(kj::WaitScope& wait) {
   Stream s;
   Answers answers;
-  SplitWriter writer{s.source, answers};
+  ConditionalStore store(answers);
+  UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 696};
+  Uploader writer(db, term, policy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
   switchWriter(s, writer, answers, wait);
 }
 }  // namespace
