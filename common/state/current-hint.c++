@@ -1,10 +1,8 @@
 #include "current-hint.h"
 
-#include "json-version.h"
-#include "json.h"
+#include "record-json.h"
 
 #include <capnp/message.h>
-#include <kj/encoding.h>
 
 #include <charconv>
 #include <stdexcept>
@@ -23,13 +21,10 @@ std::string encodeCurrentHint(CurrentHint kind, uint64_t position) {
 
 std::optional<uint64_t> decodeCurrentHint(CurrentHint kind, std::string_view bytes) {
   try {
-    if (bytes.empty() || bytes.find('\0') != bytes.npos) return std::nullopt;
-    auto input = kj::arrayPtr(bytes.data(), bytes.size());
-    if (kj::encodeUtf16(input).hadErrors) return std::nullopt;
     capnp::MallocMessageBuilder message;
     auto root = message.initRoot<json::Json>();
-    capnp::JsonCodec().decodeRaw(input, root);
-    if (!root.isObject()) return std::nullopt;
+    auto tokens = decodeRecordJson(bytes, root);
+    if (!tokens) return std::nullopt;
     auto fields = root.asReader().getObject();
     bool version = false;
     std::optional<uint64_t> position;
@@ -38,7 +33,7 @@ std::optional<uint64_t> decodeCurrentHint(CurrentHint kind, std::string_view byt
       std::string_view key(name.begin(), name.size());
       auto value = fields[i].getValue();
       if (key == "format") {
-        if (version || !value.isNumber() || !jsonVersion::versionOne(bytes, i)) return std::nullopt;
+        if (version || !value.isNumber() || exactInteger((*tokens)(value)) != 1) return std::nullopt;
         version = true;
       } else if (key == field(kind)) {
         if (position || !value.isString()) return std::nullopt;

@@ -1,11 +1,9 @@
 #include "usage-records.h"
 
-#include "json-version.h"
-#include "json.h"
 #include "object-store.h"
+#include "record-json.h"
 
 #include <capnp/message.h>
-#include <kj/encoding.h>
 
 #include <charconv>
 #include <cmath>
@@ -52,17 +50,10 @@ double milliseconds(json::Json::Reader value) {
 template <typename Id>
 UsageCounts decode(const Id& id, std::string_view bytes) {
   key(id);
-  requireStorage(!bytes.empty() && bytes.find('\0') == bytes.npos, "invalid usage record");
-  auto input = kj::arrayPtr(bytes.data(), bytes.size());
-  requireStorage(!kj::encodeUtf16(input).hadErrors, "invalid usage encoding");
   capnp::MallocMessageBuilder message;
   auto root = message.initRoot<json::Json>();
-  try {
-    capnp::JsonCodec().decodeRaw(input, root);
-  } catch (const kj::Exception&) {
-    failStorage("invalid usage JSON");
-  }
-  requireStorage(root.isObject(), "expected usage record");
+  auto tokens = decodeRecordJson(bytes, root);
+  requireStorage(tokens.has_value(), "invalid usage JSON");
   auto fields = root.asReader().getObject();
   auto index = [&](std::string_view field, bool required = true) {
     auto found = fields.size();
@@ -76,9 +67,8 @@ UsageCounts decode(const Id& id, std::string_view bytes) {
     return found;
   };
   auto get = [&](std::string_view name) { return fields[index(name)].getValue(); };
-  auto version = index("format");
-  requireStorage(fields[version].getValue().isNumber() && jsonVersion::versionOne(bytes, version),
-      "unsupported usage format");
+  auto version = get("format");
+  requireStorage(version.isNumber() && exactInteger((*tokens)(version)) == 1, "unsupported usage format");
   requireStorage(text(get("nodeId")) == id.nodeId && text(get("tenantId")) == id.tenantId &&
       text(get("hour")) == id.hour, "wrong usage identity");
   if constexpr (requires { id.revision; }) {

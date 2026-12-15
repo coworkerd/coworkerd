@@ -42,6 +42,14 @@ void hints() {
     check(!decodeCurrentHint(host, bytes), "accepted version " + version);
   }
   check(decodeCurrentHint(host, R"({"sequence":"2","format":1,"q":0,"q":1})") == 2, "unknown duplicates");
+  check(decodeCurrentHint(host, R"({"q":[1e400,"\n\"1."],"sequence":"2","format":100e-2})") == 2,
+      "ignored value displaced the version token");
+  check(!decodeCurrentHint(host, R"({"q":[1],"sequence":"2","format":1.00000000000000001})"),
+      "borrowed a nested version");
+  check(!decodeCurrentHint(host, R"({"format":1,"sequence":"2","q":[0.]})"),
+      "malformed number in ignored field");
+  check(!decodeCurrentHint(host, "{\"format\":1,\"sequence\":\"2\",\"q\":\"\n\"}"),
+      "literal control in ignored string");
   for (std::string bad: {R"({"format":1,"sequence":"2","sequence":"2"})", R"({"rev":2})",
       R"({"format":1,"sequence":"2","for\u006dat":1})", R"({"format":1,"sequence":2})",
       R"({"sequence":"2"})", R"({"format":1})", R"({"format":1,"sequence":"2"}!)", "[]", "{"}) {

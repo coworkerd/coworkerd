@@ -55,6 +55,11 @@ void codec() {
     return std::string(body).replace(start, body.find_first_of(",}", start) - start, value);
   };
   verify(row, edit("format", "10e-1"));
+  verify(proof, R"({"more":[1e400,{"format":2}],"more":"\n\"1.",)" + evidence.substr(1));
+  fails([&] { decodeUsageRecord(proof, R"({"extra":[0.],)" + evidence.substr(1)); });
+  fails([&] { decodeUsageRecord(row, "{\"extra\":\"\n\"," + body.substr(1)); });
+  fails([&] { decodeUsageRecord(proof, evidence + '\0'); });
+  fails([&] { decodeUsageRecord(row, R"({"extra":[1],)" + edit("format", "1.00000000000000001").substr(1)); });
   for (auto bad: {"2", "1.00000000000000001", "\"1\"", "1e1", "true"})
     fails([&] { decodeUsageRecord(row, edit("format", bad)); });
   for (auto name: {"format", "nodeId", "tenantId", "hour", "revision", "requests", "logLines", "egressBytes",
