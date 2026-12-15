@@ -109,6 +109,10 @@ needs a fan-out level.
 
 These JSON objects have numeric `format` 1 for this encoding. Here `1.0` and `1e0`
 equal 1, while `1.00000000000000001` does not.
+Check the exact value of each protocol number before conversion can round it.
+For example, a namespace with `shards` equal to `1024.00000000000001`
+is invalid even if conversion to binary64 would give 1024. Section 4 gives the
+separate rule for numbers in embedded application JSON.
 A 64-bit integer in a manifest is a decimal string without padding. A sequence in a key
 still has 20 digits. A 32-bit integer is a JSON number. Maps are objects ordered by name,
 routes are sorted by host then path, and a missing optional value is written as `null`.
@@ -145,8 +149,19 @@ both positions is `sourceNamespaceId`. The client supplies `operationId` as 16 t
 ASCII letters, digits or hyphens, as in the [restore API](control-plane-api.md).
 Compare ids byte for byte. On read and write, require each operation id to
 be unique across all reservations and receipts in the tenant.
-Only the Restore object contains `operationId`. A database entry cannot
-carry a separate `operationId` alongside the two required fields below.
+
+`operationId` is a reserved field name in every defined manifest record.
+Every object the format names inside a manifest is a defined record,
+including the `deletion` progress object whose fields are still unspecified.
+Only the Restore object carries it. Readers and writers reject it in every
+other record, including the database entry, the requested bookmark and the
+resolved position, even if its value matches the id in Restore. The rule
+exempts map keys, user-defined names and embedded application JSON (only
+values the application supplies and the platform stores without interpreting,
+such as `outbound.params`).
+Using the field in another record requires a new format number.
+
+Both fields below are required on every database entry.
 
 | Database entry | `restore` | `restoreReceipt` |
 | --- | --- | --- |
@@ -157,6 +172,8 @@ carry a separate `operationId` alongside the two required fields below.
 Activation moves the object unchanged into the receipt in the same revision
 that sets the entry active. Readers and writers reject every other combination,
 including two non-null fields. Both forms count in full against the manifest budget.
+After a restart, match a retry against the receipt in the current active
+entry, even if the restoring revision has been pruned (section 9).
 
 Worker names, version labels and service or asset binding names consist of letters, digits, hyphens,
 underscores and dots. Empty names, `.` and `..` are invalid. An active pointer names a retained label
@@ -223,13 +240,24 @@ the write limit falls. Both budgets default to 8 MiB.
    directory when that hint is absent or names a sequence that does not exist, and never by reading one sequence
    after another from the first. Claims are never removed (section 6.2), so a claim that was read is the one
    created under its sequence. The name `current` is not a sequence.
+   Observing a new claim also invalidates a cached miss for that hostname
+   immediately, even when the claim turns up while loading a tenant by id.
+   For example, a request for H is waiting for the path tenant. A load of
+   red by id finds H's first claim and pauses before confirming red's
+   manifest. Neither the waiting request nor a new request may use the
+   cached miss to dispatch. A failed confirmation cannot revive that miss.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
 6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
    know, stops (section 11). A change-list entry has its own version and follows section 7.1.
-   Read-only clients ignore unknown fields, even when repeated. A second occurrence of
-   a known field is invalid. The stricter rule for hash-addressed objects still applies (4.1).
+   Read-only clients ignore unknown fields, even when repeated. A second
+   occurrence of a known field is invalid. For example, repeating an unknown
+   extension in a manifest's restore position leaves the decoded position
+   unchanged. A second `checksum` is invalid even if both values agree.
+   The reserved field `operationId` is an exception to the unknown-field
+   rule and is rejected outside Restore in defined manifest records (4.1).
+   The stricter rule for hash-addressed objects still applies (4.1).
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
@@ -513,14 +541,42 @@ come from the key. Empty maps and arrays are present.
 
 A node holds the tenants it serves, not all tenants.
 
-After waiting for an outbound provider, a trial rechecks its tenant before using
-the result. Before each repair or sweep page, check the tenant again under section 5.
+A forwarded call carries the [version lock table](cluster-state.md#5-one-call-tree-sees-one-deployment-state)
+for the whole call tree. Even if the receiving manifest lacks the root
+Worker or a binding target, use its locked definition and verify its hash.
+The lock selects the definition. Fetch it under the section 4 key
+`tenants/<tenant id>/definitions/<hash>`. Never try the old shared
+`definitions/` prefix.
+Do not install the missing Worker in the manifest. Refuse an incomplete
+lock table, a conflicting label or an unavailable required secret before
+dispatch.
+
+For a locked Worker missing from the receiving manifest, use the receiving
+tenant's CPU and memory limits, falling back to the node for each unset
+limit. Use the locked definition's subrequest limit if present, otherwise
+the receiving tenant's limit, then the node's. Use the receiving tenant's
+D1 query limit or the default for D1. The lock table carries no extra
+limits. For example, revision 8 adds a Worker with a 256 MiB override.
+A node still on revision 7 with a 128 MiB tenant default uses 128 MiB for
+that Worker. Once it applies revision 8, it uses 256 MiB.
+
+An activation trial binds against one immutable proposed tenant view tied
+to the base revision. The view contains the proposed active pointer, limits,
+definition and content, even for an unpublished version. Use the supplied
+Worker limits or inherit the current ones, applying tenant and node defaults
+to unset fields. The trial follows the same resolution path as activation.
+Never install the trial view. A failed trial leaves the active pointer and
+limits unchanged ([control plane API](control-plane-api.md)).
+
+After waiting for an outbound provider, a trial rechecks its tenant under
+section 5 before using the result. Discard the trial if the base revision changed.
+Before each repair or sweep page, check the tenant again under section 5.
 Observing a deleting revision stops ordinary work even before the permanent
 mark exists. A concurrent commit after a successful check does not cancel the
-page or trial already admitted. Its writes still require their own checks. Discard
-a trial that no longer matches its input revision. The deletion flow and its
-retries continue under sections 6.3 and 9. Each further control-plane
-page costs another tenant check. Ordinary requests need no extra check.
+page or trial already admitted. Its writes still require their own checks.
+The deletion flow and its retries continue under sections 6.3 and 9.
+Each further control-plane page costs another tenant check.
+Ordinary requests need no extra check.
 
 An administrator can request repair of the system tenant's `current` hint from
 a verified latest revision. An old repair can leave a stale hint, so readers
@@ -532,9 +588,101 @@ Only the internal tool changes the system tenant's manifest.
   path segment is the tenant id; on any other hostname the claim decides (section 5). Then the node reads that
   tenant's manifest, definitions and code. The result is cached; so is "not found", with an expiry. The cache is
   bounded.
-- A tenant whose objects the node owns is not evicted.
-- Reads caused by names that do not exist are bounded per node: beyond the bound the node answers without
-  reading the store.
+- Pin a tenant in the cache while the node owns any of its shards.
+  For a live class namespace, treat the class as paused unless the
+  Worker's active version has code and declares the class. An assets-only
+  version cannot handle an alarm even if it declares the class.
+  Takeover, adoption and data recovery still proceed after the usual term,
+  registration and deletion checks (section 9 and durable-data-format.md,
+  section 6).
+  Keep the tenant pinned through release of its last shard, even if the
+  Worker stays paused throughout. This costs one cache slot per such tenant,
+  however many shards it owns.
+  Keep pending alarms and withhold event delivery while paused. On resume,
+  recheck the active class, namespace and term before dispatch. Never
+  acquire a shard of a deleting namespace or a restoring database.
+- Cache hits and callers joining an existing load spend no miss allowance.
+  Check tenant capacity only when a new slot is known to be needed.
+  If a lookup starts with a tenant id that needs a slot and none is
+  available or evictable, return HTTP 503 with `CACHE_FULL`, `retryable: true` and
+  `dispatched: false` before reading the store or charging a miss.
+  This takes precedence even when the node's miss allowance is exhausted.
+  Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
+- Pending hostname decisions have their own table. A caller joining a
+  claim read in progress needs no new slot or reservation.
+  If the table has no room for another distinct hostname, return
+  `CACHE_FULL` before checking the miss allowance, reading the store or
+  dispatching. A slot frees when its decision finishes.
+  For example, let two pending claims fill the table and
+  spend the last two reservations. A third hostname gets `CACHE_FULL`.
+  Finish one decision and retry the third hostname in the same exhausted
+  window to get `MISS_LIMIT`.
+- With room for a hostname decision, a cold lookup can lead to a resident
+  tenant even when every tenant slot is pinned. With no allowance left, return
+  `MISS_LIMIT` before any read. Otherwise spend one reservation to resolve
+  the claim and manifest under section 5. A resident owner can serve
+  without a new slot. If the confirmed owner needs a slot and none is
+  available or evictable, return `CACHE_FULL` before dispatch. Neither
+  charge a second reservation nor refund the first.
+- A caller can join a hostname's claim read for free while it is in
+  progress. Once that read ends, a second request can reuse the
+  hostname's slot while path fallback waits. The slot alone shares no
+  result. Each request needs its own reservation to start an independent
+  cold read, even if it joined an earlier read for free.
+  For example, disable negative caching and allow one miss. A spends it
+  checking hostname H, finds no owner and waits for the path tenant.
+  B requests the same host and path. The completed miss cannot be reused,
+  so B gets `MISS_LIMIT` without a read or dispatch. With one miss to
+  spare, B reads H again and, if still unowned, joins the pending tenant
+  load. The two requests then make two claim reads and one tenant load.
+  Starting a separate cold load for a different path tenant still
+  requires admission.
+- On observing a new claim, immediately discard any cached miss and
+  invalidate any pending path fallback for that hostname. This includes
+  the first claim, when there is no previous owner to evict. Neither
+  action waits for a change-list entry or manifest confirmation. Verify
+  ownership under section 5 before dispatching.
+  With negative caching disabled, A requests `/blue` on H, finds no
+  claim and waits for blue's manifest listing.
+  B reads the first claim for H, naming red, and waits for red's manifest.
+  Give blue a wildcard route for `/blue` and resume A. Neither request can dispatch
+  to blue during verification. Once red's active manifest confirms the
+  sequence and claim number, only red's routes apply. A failed read
+  cannot establish that H is unowned.
+- An admitted request keeps its reservation through any required ownership
+  recheck for that hostname. For example, let A and B above spend the last
+  two reservations. B sees red's first claim and cancels before verification.
+  With no cached answer or read to join, A discards the stale fallback and
+  rereads H under A's original reservation, even in the exhausted window.
+  B's charge stands. A checks the exact sequence and claim number in red's
+  active manifest and selects red on success. That makes three claim reads
+  for two reservations. A first claim arriving while A waits ordinarily
+  causes one recheck.
+- A new announcement can invalidate a recheck even when the claim is
+  unchanged. For example, let A alone check H and wait for blue. Announce
+  red's first claim, then pause A's recheck while it reads red's manifest.
+  Repeat the add under section 6.2, step 6. The claim keeps its sequence
+  and number. When the node sees H announced again at a new change-list
+  position (section 7.1), discard the pending result and read H again.
+  A makes three claim reads in all under its original reservation.
+- Each admitted cold lookup, including one for an existing tenant, draws
+  on the node's miss allowance. With room in the cache and two lookups left,
+  start a load for A, join it while its read waits, then load B. B gets
+  the second lookup. Refuse a cold lookup for C in the same window.
+  If a cold lookup reaches admission with no allowance left, refuse it
+  before reading the store or dispatching. Return HTTP 503 with `MISS_LIMIT`,
+  `retryable: true` and `dispatched: false`.
+- Prepare `Retry-After` for `MISS_LIMIT` from the node's current miss
+  budget at reply time. Spend no reservation and keep no deadline per
+  refusal. If the current window is exhausted and still running, round
+  its remaining time up to whole seconds, with a minimum of 1. Return 1
+  if the window has expired or a reservation is available.
+  For example, with zero allowance and a 2,500 ms window starting at 0,
+  refuse A at 1 ms. An immediate reply gives 3. Delay the reply until
+  3,000 ms with no intervening lookup and it gives 1. If B starts a new
+  window at 3,000 ms just before A's reply, that window is already
+  exhausted and A gets 3. Neither lookup reads the store. Warm hits
+  still work and the delay promises no future admission.
 - Only the internal tool writes the manifest of the system tenant `default`, which every node keeps loaded.
   An ordinary tenant can specify an exact hostname it holds. For the default host or the
   wildcard `*`, the first complete path segment must be its tenant id. Turning off
@@ -549,8 +697,26 @@ Only the internal tool changes the system tenant's manifest.
   or end in a slash.
   Choose the longest matching prefix, then an exact host over `*`, then the system tenant
   for an equal match. Candidate order never decides.
-- A tenant whose outbound policy is a Worker of another tenant: the node loads both, and recomputes the first
-  when the second changes.
+- When a tenant uses another tenant's Worker for its outbound policy, load
+  both. Keep the selected pair of immutable revisions through the request's
+  last use. A pin by tenant id keeps the tenant resident across revision
+  changes. Before adding a caller to a provider's dependents, check that
+  the resident caller still has the selected revision and policy.
+  For example, select revision 1 of A with provider P. Install revision 2
+  with provider Q before the lookup for revision 1 takes its pin. The pin
+  can succeed against revision 2. Discard the obsolete lookup, release any
+  pin held solely for it and leave A out of P's dependents.
+- Recompute the affected loaded callers when a provider changes, including
+  on a periodic recheck. A withdrawn provider can still occupy a cache
+  slot. Once withdrawn, it cannot serve a new request, even one that
+  joins a lookup started earlier. If no verified replacement is
+  available, refuse the request before dispatch. Never bypass a required
+  policy by sending traffic directly.
+  On every withdrawal, even without eviction, notify the dependency
+  resolver synchronously. Before returning, invalidate pending reads and
+  cached policy results for that provider without I/O or a call back into
+  the catalog. Recompute linked callers afterwards. An inconclusive read
+  alone does not withdraw a provider. A late reply cannot reinstate it.
 - While the store cannot be reached, loaded tenants keep serving and others are refused with a named error.
 
 ## 8. Identities
@@ -618,17 +784,39 @@ Deleting a class, a database or a tenant uses one flow:
    an inconclusive read prevents acquisition. The mark lookup orders the check against deletion.
    A later mark stops the owner when observed. Observing deletion cancels pending grants immediately,
    even while a final read is in flight. Check that cancellation locally at the grant.
+
+   One observer handles all namespace checks for terms and grants on the
+   node and all namespace deletion notices. A notice, a mark read or a
+   conditional create can confirm deletion. For an id previously known to
+   be registered, a fresh exact read confirming the registration is gone
+   proves the same thing, even after the mark has gone (step 6 and
+   durable-data-format.md section 10). Absence on first lookup of an
+   unknown id, a cache miss, an incomplete listing or a failed read
+   gives no such proof.
+   On the first confirmation of deletion, revoke authority for every
+   shard of that namespace and release its ownership pin before returning
+   to the caller. A late, failed or conflicting read cannot undo the revocation.
+   Keep local tracking bounded as namespaces are deleted and terms released.
+   With a fixed number of pending checks and held shards, local history
+   must not grow with every retired namespace or term. Even after local
+   cleanup, a late grant for a released term must fail. Section 6.1 of
+   durable-data-format.md governs the records retained in the bucket.
 4. The control plane removes everything below `do/<namespace id>/` and abandons unfinished multipart uploads
    there.
 5. A manifest revision removes the entry. The name can be used again and the quota is returned.
 6. The registration and the mark are kept for a time, longer than a node can go on without seeing the mark (its
    recheck period, a partner's wait before it uploads, and its lease); before they are removed, late objects are
    removed once more. Remove the registration first and confirm its absence by
-   exact lookup before removing the mark. On uncertainty retain the mark.
+   exact lookup before removing the mark. Even a successful registration
+   delete needs this lookup. If it finds the registration or the answer
+   is uncertain, keep the mark. After a restart between the deletes, the
+   same exact check applies.
 
-Restoring a database to a point in time writes into a new namespace. The control plane draws the id, creates the
-registration and commits a manifest revision that holds the target's entry marked as restoring; only then is
-data written below the new namespace. The entry records the source namespace id, original timestamp or bookmark,
+Restoring a database to a point in time writes into a new namespace. Never
+derive a namespace id from the requested destination name. The control plane
+draws the id, creates the registration and commits a manifest revision that
+marks the target as restoring before writing data below the new namespace.
+The entry records the source namespace id, original timestamp or bookmark,
 operation id, destination id and resolved position.
 A retry of the same operation and request resumes with the same destination.
 While a reservation or receipt exists, reject use of that operation id for another
@@ -643,6 +831,13 @@ durable-data-format.md section 10. A timestamp also resolves to a position
 containing that digest. Reject a disagreement on both writing and reading the
 manifest. Only a timestamp request chooses a position by time.
 
+For D1, derive the source root from `sourceNamespaceId` and the destination
+root from the database entry's `id` (durable-data-format.md, section 2).
+Both use database number 0. On reading and writing a reservation or receipt,
+check each source position against the derived source root and number.
+Reject a different object or a facet even if the requested bookmark and
+resolved position agree with each other.
+
 A restore reservation fixes the target and resolved source bookmark. Source pruning continues.
 Activation moves the reservation into the immutable `restoreReceipt` of section 4.1
 on the active database entry. Retain the operation id, original request, source identity, resolved
@@ -652,6 +847,13 @@ and match the receipt exactly before returning the completed result. A later
 write to the active database leaves its receipt intact and requires no recopy.
 Each live restored database therefore takes extra manifest space.
 
+For example, reserve at revision 7, activate at 8 and lose the reply.
+Write to the active destination. Commit unrelated changes at 9 and 10,
+then prune 7 and 8 in order (section 6.1). Let the source restore point
+expire and restart. Match the operation id and original request against
+the live receipt in revision 10. Return the same destination without
+selecting the source point again or copying over the intervening write.
+
 An operation id stays bound only while a reservation or receipt holds it. The
 revision that marks a database as deleting clears both fields and releases
 the id. The deleting entry keeps no operation id. Its name remains reserved
@@ -660,6 +862,26 @@ a different name and a fresh destination. Refuse a late retry for the old
 name whether the id is free or held by that other request. Never return the
 other destination. Once step 5 frees the name, an identical request with a
 free id creates a new destination. Retries of that request share that destination.
+
+If `current` still names revision 9 after revision 10 commits, follow
+section 5 through revision 10 before accepting a receipt. If 10 keeps
+the same live receipt, the retry can succeed even after the source point
+expires. If 10 marks the destination deleting, the receipt in 9 cannot
+authorize success.
+
+After the namespace checks and before authorizing a copy, read the live
+manifest under section 5 and verify the same reservation again. Activation
+can leave the registration intact while the node still holds an older
+revision and the change notice has yet to arrive.
+
+Activation ends permission to start copying. Before publishing activation,
+prevent older attempts from starting new writes to the destination. If a
+retry overlaps a copy already writing, activation waits for those writes
+to settle or be fenced so they can no longer affect the destination.
+A successful section 5 read alone cannot exclude a later activation.
+If another writer activates after that read but before the copy starts,
+match the live receipt and return without copying. Preserve any writes
+made to the active database.
 
 For a pending reservation, check first for a complete, verified copy. If copying
 still needs source data, resume only at the recorded bookmark. If that history is
@@ -807,6 +1029,21 @@ feature by that name. An unrelated optional registration does not prevent readin
 
 ## 12. What nodes write about themselves
 
+The node samples each tenant's count of accepted Worker console lines
+since the log drainer started. Charge each increase once to the UTC hour
+of the sample, starting from zero for each new drainer. A line
+accepted at 12:59:59 and first sampled at 13:00:01 belongs to the 13:00
+hour. A second sample with the same count adds nothing.
+
+An accepted line counts as kept even if it never reaches disk or is
+evicted later. Count the loss once as an eviction. A line refused by the
+queue or the tenant's rate check counts only as a drop.
+
+A draining node takes a final sample and writes its last counts before
+leaving. If the node stops without draining, accepted lines it has not
+yet sampled go uncounted, even if they reached disk. The history stays
+on the node. Recovering it after restart adds no usage.
+
 In 0.7.0 the maximum retention period for both forms of hourly usage is
 744 hours (31 days). The node treats zero and any value above 744 as
 744 hours and reports the effective period at startup. The configuration reference
@@ -942,9 +1179,10 @@ compatibility window. Three rules hold:
    with a retired id is ignored, and a node that finds its own id retired stops for good. Only after that record
    exists are the node's membership record and its `nodes/<node id>/durable-usage` removed; this order makes a
    late delete harmless. Hourly usage objects stay for their retention time. Before permanent departure the
-   node closes partner append admission across restarts, settles admitted appends, uploads all outstanding
-   live data and completes durable settlement for permanently deleted facets and
-   namespaces before retirement (durable-data-format.md, sections 6.1 and 6.4). An operator can retire an unreachable node only
+   node closes partner append admission across restarts, settles admitted appends,
+   uploads all live data still owed and completes durable settlement for superseded
+   partner records, permanently deleted facets and deleted namespaces
+   (durable-data-format.md, sections 6.1, 6.3 and 6.4). An operator can retire an unreachable node only
    after preventing further activity under that id and waiting out its membership leases (section 6.4
    of the same document). A node checks retirement after registration and before using a new epoch.
    Require a confirmed create of a valid record or a verified read of the exact key,
@@ -955,6 +1193,25 @@ compatibility window. Three rules hold:
    usage object. Leave probes, unknown names, retention markers, hourly history
    and its supporting evidence alone.
 3. A tenant id, a namespace id and a node id in these objects are the identifiers of sections 8 and 9.
+
+`cluster/retired-nodes/<node id>` is a JSON object. Each listed field is required exactly once; readers ignore
+unknown fields, even repeated ones.
+
+| Field | Value |
+| --- | --- |
+| `format` | The bucket format number as a decimal integer from 0 through 2^64 − 1 |
+| `nodeId` | String matching `<node id>` in the key, in the form of section 4 |
+| `unixMs` | Time of retirement in Unix milliseconds, written as a decimal string without leading zeros (except `"0"`) representing an unsigned 64-bit integer |
+| `reason` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, recording why the node was retired |
+| `requestedBy` | Non-empty UTF-8 string without NUL, at most 1,024 bytes, identifying who asked for retirement |
+
+The retirement reader accepts up to 64 levels of nested objects and arrays, counting the outer object itself.
+Ordinary traffic reaches the 1,024-byte text bound when an operator supplies a long explanation or requester
+identifier, and reaches the 64-level nesting bound only when a future extension nests 63 containers inside this
+otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 1,000 keys per page; assuming full 1,000-key pages
+(more pages if the store returns shorter pages), ordinary traffic reaches a second page when a long-lived node
+accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
+after tens of millions of uncleaned epochs.
 
 ## 13. What is policy
 

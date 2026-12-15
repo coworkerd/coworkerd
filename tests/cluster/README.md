@@ -76,7 +76,9 @@ synchronous error from `child_process.spawn()`.
 32 MiB text and binary deliveries to an active Durable Object and again after its socket parks.
 The tests verify the actual ordinary and Durable execution nodes, every text chunk, the binary
 SHA-256, normal closing, and released frame reservations. Each case sends four messages with
-one outstanding at a time; it is a functional delivery check, not a throughput measurement.
+one outstanding at a time. The forwarded and two-peers cases share one project. Each records
+the refusal counter on every node before deployment and checks that it stays unchanged.
+Parked socket and reserved byte counts must return to zero.
 
 Each node has a two-CPU quota and a 4 GiB container memory bound. The message, isolate, mailbox and node frame
 limits keep their defaults. The node derives each child memory allowance from its container
@@ -97,7 +99,12 @@ All twelve cases below run in the default suite:
   `websocket-parked-busy-home-peer-client`, and `websocket-parked-busy-home-peer-object` close from
   either end during deferral; `websocket-parked-busy-two-peers-lost-leg` loses the forwarded ingress.
 
-The per-test lifecycle scratch directory is mounted writable for these cases and permits writes
+Forwarded and two-peers share a project in that order. Their tenants differ and their handoff
+counters live on node-2 and node-3 respectively. Each case checks that socket and frame charges
+return to zero and removes its gate files. Local and home-peer variants reuse their route's
+tenant and require fresh counters. Lost-leg also stops the ingress node.
+
+The project's lifecycle scratch directory is mounted writable for these cases and permits writes
 from the container UID (10001), which may differ from the host runner UID. When the node holds an actual relay write
 at `hold-socket-handoff-write`, it writes `socket-handoff-write-held` and removes
 `hold-socket-handoff-ack` in the same event-loop turn. The harness observes that marker; it does not

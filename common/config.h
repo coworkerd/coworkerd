@@ -121,9 +121,9 @@ struct MembershipConfig {
 // membership; refused (naming the values) otherwise. The node checks it at startup; the control plane does not.
 void checkNodeLeaseMargin(const MembershipConfig& membership);
 
-// The Workers' logs (ServerConfig.logs). The drainer keeps every tenant line it can attribute in
-// memory, per tenant, within the quota; the sink file keeps every line and rotates
-// by size. A tenant's own quota (its record's logLinesPerSecond and logBufferBytes) replaces the first two.
+// The drainer keeps attributed Worker lines on local disk. A tenant's logBufferBytes
+// and logLinesPerSecond override the per-tenant settings. The node-wide disk
+// budget and the rotating process output sink are independent of these overrides.
 struct WorkerLogSettings {
   uint64_t tenantBufferBytes = 1 << 20;
   uint64_t totalBufferBytes = 64ull << 20;

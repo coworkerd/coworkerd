@@ -3,6 +3,7 @@ import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -59,6 +60,7 @@ import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { remoteCallerLease } from './remote-caller-lease.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
+import { workerHistory } from './worker-history.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
 
@@ -531,6 +533,7 @@ function defaultSuites() {
     })),
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    { selected: [['worker-history', workerHistory]], options: { nodeComposeResources: { cpus: 2 } } },
     { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -552,7 +555,8 @@ function defaultSuites() {
       { routes: ['home-peer'] },
     ].map(({ routes, singleNode = false, ingressPlacement = false }) => ({
       selected: routes.map(route =>
-        [`websocket-maximum-message-${route}`, cluster => webSocketMaximumMessage(cluster, route)]),
+        [`websocket-maximum-message-${route}`,
+          (cluster, fixture) => webSocketMaximumMessage(cluster, route, fixture)]),
       options: {
         singleNode,
         // The default child budget scales with node memory. Keep room for the
@@ -565,19 +569,29 @@ function defaultSuites() {
         }),
       },
     })),
-    ...[['local', 0], ['forwarded', 0], ['home-peer', 0], ['two-peers', 0],
-      ['local', 35000], ['home-peer', 35000], ['local', 0, true],
-      ['local', 0, false, 'client'], ['local', 0, false, 'object'],
-      ['home-peer', 0, false, 'client'], ['home-peer', 0, false, 'object'],
-      ['two-peers', 0, false, 'lost-leg']].map(([route, holdMs, park, ending]) => ({
-      selected: [[`websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
-        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending })]],
+    ...[
+      // Each local or home-peer variant reuses its route's tenant and expects fresh handoff counters.
+      { routes: ['local'] },
+      // Distinct tenants and execution counters on node-2 and node-3. Each case removes its gates.
+      { routes: ['forwarded', 'two-peers'] },
+      { routes: ['home-peer'] },
+      { routes: ['local'], holdMs: 35000 }, { routes: ['home-peer'], holdMs: 35000 },
+      { routes: ['local'], park: true },
+      { routes: ['local'], ending: 'client' }, { routes: ['local'], ending: 'object' },
+      { routes: ['home-peer'], ending: 'client' }, { routes: ['home-peer'], ending: 'object' },
+      // This case kills the ingress and needs fresh two-peers counters.
+      { routes: ['two-peers'], ending: 'lost-leg' },
+    ].map(({ routes, holdMs, park, ending }) => ({
+      selected: routes.map(route => [
+        `websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
+        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending }),
+      ]),
       options: {
-        singleNode: route === 'local', controlDurableLifecycle: true, writableDurableLifecycle: true,
+        singleNode: routes.includes('local'), controlDurableLifecycle: true, writableDurableLifecycle: true,
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
         durableFixtureNodes: ['node-1', 'node-2', 'node-3'],
         configureNode: node => ({
-          ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
+          ingressPlacement: (routes.includes('forwarded') || routes.includes('two-peers')) && node === 'node-1',
           placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
@@ -714,7 +728,7 @@ function defaultSuites() {
   ];
 }
 
-async function main(args) {
+export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER ??= '1';
@@ -850,8 +864,11 @@ async function main(args) {
   if (list) return console.log(selectedNames.join('\n'));
 
   const controller = new AbortController();
+  const handlers = new Map();
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.once(signal, () => controller.abort(new Error(`Interrupted by ${signal}`)));
+    const abort = () => controller.abort(new Error(`Interrupted by ${signal}`));
+    handlers.set(signal, abort);
+    process.once(signal, abort);
   }
   const start = performance.now();
   const kernel = resolve(kernelDirectory);
@@ -860,16 +877,24 @@ async function main(args) {
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
     for (const { selected, options } of suites) {
       controller.signal.throwIfAborted();
-      failed += await runSuite(selected, kernel, controller.signal, options);
+      failed += await executeSuite(selected, kernel, controller.signal, options);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
   } finally {
+    for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);
   }
   if (failed) process.exitCode = 1;
 }
 
-main(process.argv.slice(2)).catch(error => {
-  console.error(error.stack);
-  process.exitCode = 1;
-});
+// Older Node 22 releases lack import.meta.main. The command path may
+// include a symlink even when the loader has resolved the module path.
+const entry = process.argv[1];
+const isMain = import.meta.main ??
+  (entry && existsSync(entry) && realpathSync(entry) === realpathSync(import.meta.filename));
+if (isMain) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(error.stack);
+    process.exitCode = 1;
+  });
+}
