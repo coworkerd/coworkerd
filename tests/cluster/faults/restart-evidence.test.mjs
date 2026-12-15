@@ -49,7 +49,8 @@ const current = { instance: 'new', term: 8n };
 const old = { instance: 'old', boot: 'boot1', directoryId: 'original', term: 7n,
   pending: 'withheld', partners: ['node-2', 'node-3'] };
 
-async function trace(kind, { rebuild = false, prefix = false, refusal = false, ok = true } = {}) {
+async function trace(kind, { rebuild = false, prefix = false, refusal = false, ok = true,
+  position = match.position, repair = true } = {}) {
   return withBarriers('restart-' + kind, async barriers => {
     const step = (operation, position = 'shard', id = node) => barriers.step(id, operation, position, 1);
     barriers.observe(step('owner'), old);
@@ -101,9 +102,10 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     const matching = !prefix && !rebuild;
     const open = { openId: 23n };
     const source = rebuild ? 'bucket' : 'local';
-    if (kind === 'process') {
-      record('position-read', { ...open, recordedTerm: 7n, through: 1n, checksum: base.after, frames: 2, pageSize: 512 });
-      record('reopen-verified', { ...open, ok });
+    if (kind === 'process' && position) {
+      const { term, ...fields } = position;
+      record('position-read', { ...open, recordedTerm: term, ...fields });
+      if (repair) record('reopen-verified', { ...open, ok });
     }
     range('base', 0, rebuild ? 206 : 110);
     if (prefix) {
@@ -284,7 +286,7 @@ test('a matching position needs the selected file and its retained proof', async
   for (const proof of [null, { ...endpoint, key: 'replaced' }, { ...endpoint, etag: 'v0' },
     { ...endpoint, bytes: 205 }, { ...endpoint, checksum: 0n }]) {
     check(skipped, proof);
-    assert.throws(() => check(reused, proof), /missing page bytes/);
+    assert.throws(() => check(reused, proof), /ineligible repair/);
   }
   // Geometry is checked on a returned pin. A failed repair also rebuilds,
   // but the same-open attempt must be visible in either case.
@@ -315,11 +317,17 @@ test('the first write on a matching WAL delivers just the new frames and waits f
     /missing recorded cursor/);
   assert.throws(() => checkOpen(events, owner, { ...match, position: { ...match.position, frames: 1 } }),
     /recorded position/);
-  const checkpointed = change(replace('shipper-prepared', { frames: 0 }), 'position-read',
-    e => ({ ...e, detail: { ...e.detail, frames: 0 } }))
+  const checkpointed = events.map(e => ['shipper-prepared', 'position-read', 'position-saved'].includes(e.step.operation)
+    ? { ...e, detail: { ...e.detail, frames: 0 } } : e)
     .filter(e => !['confirmed', 'wal-published'].includes(e.step.operation));
   const noWal = { ...match, position: { ...match.position, frames: 0 }, wal: undefined };
   checkOpen(checkpointed, owner, noWal);
+  for (const [rows, fixture, frames] of [[events, match, 0], [checkpointed, noWal, 2]]) {
+    for (const bad of [{ frames }, { pageSize: 1024 }]) {
+      const wrong = change(rows, 'position-saved', e => ({ ...e, detail: { ...e.detail, ...bad } }));
+      assert.throws(() => checkOpen(wrong, owner, fixture), /saved geometry/);
+    }
+  }
   const stale = change(checkpointed, 'shipper-prepared', e => ({ ...e, detail: { ...e.detail, frames: 2 } }));
   assert.throws(() => checkOpen(stale, owner, noWal), /prepared frame count/);
   assert.throws(() => check(events, null), /missing WAL/);
@@ -448,16 +456,40 @@ test('a term 7 snapshot excludes a late term 6 alarm suffix before choosing the 
   checkOpen(expected, owner, { ...match, trigger: 'alarm', files, published: { ...match.published, files } });
 });
 
-test('same number with wrong term, wrong checksum, corrupt bytes or absent position needs a rebuild', async () => {
-  const rebuilt = await trace('process', { rebuild: true });
+test('fallback still needs the actual recorded position or evidence consistent with absence', async () => {
+  const contradictory = await trace('process', { rebuild: true });
+  for (const position of [null, { ...match.position, term: 6n }, { ...match.position, checksum: 1n },
+    { ...match.position, through: 3n }]) {
+    const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, position });
+    const rows = await trace('process', { rebuild: true, position, repair: false });
+    check(rows);
+    assert.throws(() => check(contradictory), /recorded position|absent position/);
+    assert.throws(() => check(change(contradictory, 'reopen-verified', () => [])),
+      /recorded position|absent position/);
+    if (!position) {
+      assert.throws(() => check(change(contradictory, 'position-read', () => [])), /ineligible repair/);
+      continue;
+    }
+    assert.throws(() => check(change(rows, 'position-read', () => [])), /expected one position-read/);
+    assert.throws(() => check(change(rows, 'position-read', e =>
+      ({ ...e, detail: { ...e.detail, openId: 24n } }))), /position open/);
+    const unexpected = await trace('process', { rebuild: true, position });
+    assert.throws(() => check(unexpected), /ineligible repair/);
+  }
+});
+
+test('corrupt local pages cannot hide a skipped or unrelated exclusive repair', async () => {
+  const rebuilt = await trace('process', { rebuild: true, ok: false });
+  const pinned = await trace('process', { rebuild: true });
   const reused = await trace('process');
-  for (const change of [
-    { position: { ...match.position, term: 6n } }, { position: { ...match.position, checksum: 1n } },
-    { local: Buffer.concat([a, c]) }, { local: Buffer.concat([b, a]) }, { position: undefined },
-  ]) {
-    const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, ...change });
+  for (const local of [Buffer.concat([a, c]), Buffer.concat([b, a])]) {
+    const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, local });
     check(rebuilt);
+    check(pinned);
     assert.throws(() => check(reused), /missing page bytes/);
+    assert.throws(() => check(change(rebuilt, 'reopen-verified', () => [])), /expected one reopen-verified/);
+    assert.throws(() => check(change(rebuilt, 'reopen-verified', e =>
+      ({ ...e, detail: { ...e.detail, openId: 24n } }))), /verification open/);
   }
 });
 

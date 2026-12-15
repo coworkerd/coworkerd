@@ -99,18 +99,28 @@ function eligibleForRepair(file, endpoint) {
     endpoint.bytes === file.bytes && endpoint.checksum === file.after;
 }
 
-// An independently reconstructed prefix can match even if the node
-// failed to truncate or verify its own WAL under the exclusive lock.
-function reopenSucceeded(rows, first, cursor, position) {
+// A stale record is still observable. Absence or a zero position can
+// instead yield no record from the local slot.
+function checkPosition(rows, first, cursor, position) {
+  const observed = rows.some(e => e.step.operation === 'position-read');
+  if (!position) assert.ok(!observed, 'read of absent position');
+  if (!observed && !position?.through) return;
   const read = one(rows, 'position-read');
-  const verification = one(rows, 'reopen-verified');
-  ordered(first, read, verification, cursor);
+  ordered(first, read, cursor);
   assert.equal(read.detail.openId, cursor.detail.openId, 'position open');
-  assert.equal(verification.detail.openId, cursor.detail.openId, 'verification open');
   assert.ok(Number.isSafeInteger(position.frames) && position.frames >= 0, 'missing recorded cursor');
   const { recordedTerm, through, checksum, pageSize, frames } = read.detail;
   assert.deepEqual({ term: recordedTerm, through, checksum, pageSize, frames },
     position, 'recorded position');
+  return read;
+}
+
+// Only after an eligible attempt returns a pin can the opener inspect
+// its geometry and recovered image.
+function reopenSucceeded(rows, read, cursor) {
+  const verification = one(rows, 'reopen-verified');
+  ordered(read, verification, cursor);
+  assert.equal(verification.detail.openId, cursor.detail.openId, 'verification open');
   assert.equal(typeof verification.detail.ok, 'boolean', 'verification outcome');
   return verification.detail.ok;
 }
@@ -217,6 +227,7 @@ function checkSavedPosition(rows, first, written, cut, serve, tip) {
       e.detail.openAttempt === first.step.attempt && e.detail.offset === 0 && e.detail.count === 0),
       'missing empty listing');
   }
+  return saved;
 }
 
 // The fixture captures the position and recovered local bytes separately
@@ -278,14 +289,14 @@ export function checkOpen(events, owner, {
   if (position?.through === 0n || !files.length) {
     assert.ok(!rows.some(e => e.step.operation === 'reopen-verified'), 'repair at zero');
   }
-  checkSavedPosition(rows, first, written, cut, serve, history.positions.at(-1));
+  const saved = checkSavedPosition(rows, first, written, cut, serve, history.positions.at(-1));
+  const read = owner.kind === 'process' && checkPosition(rows, first, cursor, position);
   const file = files.find(f => f.last === position?.through);
-  const eligible = owner.kind === 'process' && positionMatches && eligibleForRepair(file, endpoint) && local &&
+  const eligible = read && positionMatches && eligibleForRepair(file, endpoint);
+  if (!eligible) assert.ok(!rows.some(e => e.step.operation === 'reopen-verified'), 'ineligible repair');
+  const reuse = eligible && reopenSucceeded(rows, read, cursor) &&
+    endpoint.pageSize === file.size && endpoint.pageCount === file.count && local &&
     Buffer.concat(replay(files.filter(f => f.last <= position.through)).pages).equals(local);
-  // Only a returned pin exposes its geometry. A mismatch here cannot
-  // excuse a missing exclusive repair outcome on an eligible attempt.
-  const reuse = eligible && reopenSucceeded(rows, first, cursor, position) &&
-    endpoint.pageSize === file.size && endpoint.pageCount === file.count;
   const reads = rows.filter(e => e.step.operation === 'read');
   for (const read of reads) {
     assert.equal(read.detail.parent, database, 'wrong read parent');
@@ -306,6 +317,8 @@ export function checkOpen(events, owner, {
   // Only the matching, WAL-backed fixture holds this generation. A
   // checkpointed base or a replayed suffix can start with a fresh WAL.
   if (reuse && position.through === history.next - 1n) {
+    assert.equal(saved.detail.pageSize, file.size, 'saved geometry');
+    assert.equal(saved.detail.frames, position.frames, 'saved geometry');
     assert.equal(cursor.detail.frames, position.frames, 'prepared frame count');
     if (position.frames) checkDelivery(rows, wal, position, cursor, serve, commit, client);
   }
