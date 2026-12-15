@@ -289,7 +289,7 @@ async function webSocketAdmission(cluster, { handshakesOnly = false } = {}) {
     assert.equal(hard, 524288);
     assert.equal(otherState.processes.invocationDescriptors.limit, soft - fixed);
     if (handshakesOnly) {
-      const limitedFixed = fixedDescriptors(node, limitedState);
+      const limitedFixed = await fixedDescriptors(node, limitedState);
       const { count, quarantineProcesses } = limitedState.processes.configuration;
       const limitedSoft = Math.max(1024, limitedFixed + count + quarantineProcesses + 2 * limitedState.webSockets.limitPerNode);
       assert.deepEqual(await descriptorLimits(node, limitedState), [limitedSoft, hard]);

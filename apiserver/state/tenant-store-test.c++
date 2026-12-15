@@ -215,6 +215,8 @@ struct Storage final: TenantStorage {
   }
   std::vector<uint64_t> starts;
   size_t pageSize = 100;
+  bool includeUnrelatedKeys = true;
+  size_t lastPageSize = 0;
   std::optional<uint64_t> cycleAfter;
   unsigned cyclePages = 0;
   kj::Promise<ObjectListingPage> listRevisions(std::string id, uint64_t after, std::string cursor) override {
@@ -236,8 +238,11 @@ struct Storage final: TenantStorage {
       if (it != history.end()) page.nextToken = std::to_string(n);
       else page.nextToken.clear();
     }
-    page.objects.push_back({key(ManifestKey{"other", 1000})});
-    page.objects.push_back({key(ManifestKey{id, {}})});
+    if (includeUnrelatedKeys) {
+      page.objects.push_back({key(ManifestKey{"other", 1000})});
+      page.objects.push_back({key(ManifestKey{id, {}})});
+    }
+    lastPageSize = page.objects.size();
     co_return page;
   }
   kj::Promise<TenantPage> list(std::string cursor, uint32_t limit) override {
@@ -1191,6 +1196,7 @@ void receiptTransitions(kj::WaitScope& wait) {
     auto& db = r.manifest.databases.at("target");
     db.status = "active";
     db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+    db.restoredAtUnixMs = 100;
     return r;
   };
   // Neither activation nor a later edit may drop or replace the proof.
@@ -1207,8 +1213,14 @@ void receiptTransitions(kj::WaitScope& wait) {
     if (!activated) c.commit("a", activate).wait(wait);
   }
   auto next = c.commit("a", append("note")).wait(wait);
-  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent,
-      "lost the receipt on an unrelated edit");
+  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent &&
+      next.databases.at("target").restoredAtUnixMs == 100u, "lost the receipt on an unrelated edit");
+  // Nor may a later edit move the restore time recorded with it (decision 136).
+  fails(c.commit("a", [](const Manifest& base) {
+    auto r = append("note")(base);
+    r.manifest.databases.at("target").restoredAtUnixMs = 99;
+    return r;
+  }), wait);
   // The first draw is already the seeded destination. A registration
   // collision must not mask acceptance of a fabricated receipt.
   b.ids = 1;
@@ -1229,6 +1241,7 @@ void receiptTransitions(kj::WaitScope& wait) {
     auto& db = r.manifest.databases.at("target");
     db.status = "deleting";
     db.restoreReceipt.reset();
+    db.restoredAtUnixMs.reset();
     return r;
   }).wait(wait);
   check(deleted.revision == 4 && !deleted.databases.at("target").restoreReceipt,
@@ -2644,6 +2657,48 @@ kj::Promise<Manifest> erase(Client& c) {
   co_return m;
 }
 
+// The winning revision and its successor both disappear. The delayed
+// conditional create really succeeds at the old number, so no successor
+// count or collision can substitute for the final permanent mark read.
+void createAfterPurge(kj::WaitScope& wait, bool extraKeys) {
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client slow(b), other(b, secondId);
+  slow.io.paused = true;
+  std::optional<Publication> attempt;
+  auto add = slow.store.commit("a", [](const Manifest& base) {
+    Revision edit{base};
+    edit.manifest.hostnames[host] = {"late", 0};
+    edit.claims.push_back({host, "a", "late", 0});
+    return edit;
+  }, attempt);
+  for (;;) {
+    check(!add.poll(wait), "add finished before manifest dispatch");
+    auto& step = slow.io.steps.back();
+    if (step.write && step.name == key(ManifestKey{"a", 2})) break;
+    slow.io.resume();
+  }
+  check(other.commit("a", append("winner")).wait(wait).revision == 2 &&
+      erase(other).wait(wait).revision == 3 && b.deleted.contains("a") &&
+      !b.history.contains("a") && !b.hints.contains("a"), "missing competing commit or purge");
+  auto changes = b.changes.size();
+  // Exercise both a truly empty final page and one with no successors
+  // after the unrelated keys are filtered out.
+  slow.storage.includeUnrelatedKeys = extraKeys;
+  slow.io.paused = false;
+  slow.io.resume();
+  auto error = fails(kj::mv(add), wait);
+  auto& history = b.history.at("a");
+  check(history.size() == 1 && history.at(2).hostnames.at(host) == HostnamePair{"late", 1} &&
+      slow.storage.starts == std::vector<uint64_t>{1, 2} &&
+      slow.storage.lastPageSize == (extraKeys ? 2u : 0u) &&
+      slow.io.steps.back().name == key(TenantIdKey{"a", true}) &&
+      attempt && !attempt->confirmed && !isWriteOutcomeUnknown(error),
+      "late create did not fail at the mark after the empty listing");
+  check(b.claims[host].empty() && slow.claims.published.empty() && !b.hints.contains("a") &&
+      b.changes.size() == changes && !other.store.read("a").wait(wait), "published after tenant deletion");
+}
+
 size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "", bool sleeping = false) {
   BucketFacts b;
   auto initialA = initial("a");
@@ -3541,6 +3596,7 @@ int main() {
   retries(wait);
   retryAfterSuccessor(wait);
   lateCreates(wait);
+  for (bool extraKeys: {false, true}) createAfterPurge(wait, extraKeys);
   confirmationRaces(wait);
   readBackPosition(wait);
   uncertainConflict(wait);
