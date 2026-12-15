@@ -1,6 +1,7 @@
 #pragma once
 
 #include "append-transfer.h"
+#include "peer-events.h"
 #include "../membership.h"
 #include "../peer-session-pool.h"
 
@@ -15,12 +16,14 @@ public:
     std::function<const MemberTable&()> table;
     std::function<kj::Promise<kj::Rc<PeerSession>>(std::string, std::string, std::string)> dial;
     std::function<bool(const std::string&, const PeerSession&)> retained;
+    std::function<PeerEvents&(const std::string&)> events;
   };
 
   NodeSessions(state::Bucket expected, Member local, std::string instance, Hooks hooks,
-      uint32_t generation = INTER_NODE_GENERATION)
+      PeerEvents::Observe observe, uint32_t generation = INTER_NODE_GENERATION)
       : binding(std::make_shared<Binding>(Binding{std::move(expected), std::move(local),
-            std::move(instance), std::move(hooks), generation})) {}
+            std::move(instance), std::move(hooks), generation,
+            std::make_shared<PeerEvents::Observe>(std::move(observe))})) {}
   KJ_DISALLOW_COPY_AND_MOVE(NodeSessions);
 
   kj::Promise<DataSession> connect(PeerIdentity target) const {
@@ -61,6 +64,7 @@ private:
     std::string instance;
     Hooks hooks;
     uint32_t generation;
+    std::shared_ptr<PeerEvents::Observe> observer;
 
     const coworkerd::Member* lookup(const Member& member) const {
       auto& table = hooks.table().members;
@@ -103,8 +107,11 @@ private:
           active->hooks.retained(remote.nodeId, **session);
     };
     KJ_REQUIRE(current(), "superseded peer connection");
+    b = origin.lock();
+    auto token = b->hooks.events(remote.nodeId).connected(b->observer,
+        {b->local, remote, (*session)->getGeneration(), true});
     co_return DataSession{std::move(target), (*session)->client().castAs<rpc::DataPeer>(),
-        generations, std::move(current)};
+        generations, [token, current = std::move(current)] { return !token.expired() && current(); }};
   }
 };
 

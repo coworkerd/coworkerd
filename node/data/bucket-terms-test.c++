@@ -1,6 +1,7 @@
 #include "node-grant.h"
 #include "bucket-terms.h"
 #include "partner-switch.h"
+#include "partner-links.h"
 #include "bucket-members.h"
 #include "append-transfer.h"
 #include "data-peer.h"
@@ -13,6 +14,7 @@
 #include "state/bucket-marker.h"
 #include "test-listing-progress.h"
 
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
@@ -22,6 +24,7 @@
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
+using coworkerd::data::Member;
 
 const Shard shard{std::string(64, 'a'), 3}, other{std::string(64, 'b'), 3};
 const Member self{"local", 19};
@@ -432,6 +435,173 @@ void liveDrain(kj::WaitScope& wait) {
     expect(run(replace).wait(wait) && worker.stops == 2 && worker.drains == 1 &&
         owner.fence() == PartnerFence{{"peer"}} && store.writes == 2,
         "lost the original fence or stopped a different term");
+  }
+}
+
+void linkNotices() {
+  MemberTable timing{.grantedTtlSeconds = 1, .livenessGraceMs = 4, .listIntervalMs = 800};
+  TermRecord open{shard, 1, self, "instance", std::string(32, 'a'), "first", 10,
+      {}, 0, {"peer", "second"}, 1};
+  uint64_t now = 50;
+  auto peer = original[1];
+  Member second{"second", 3};
+  auto complete = original;
+  complete.push_back(second);
+  PartnerLinks links(open, timing, [&] { return now; }, [] {});
+  auto view = links.bind(4, [](auto&) {});
+  auto current = [&]() -> PartnerView& { return view.sample(); };
+  // Both handshakes can precede the initial membership callback.
+  std::array active{PeerEvent{self, peer, 1, true}, PeerEvent{self, second, 1, true}};
+  links.membership(complete, active);
+  links.stopping(peer, {});
+  links.connection({self, second, 1, false});
+  links.stopping(peer, 5);
+  expect(current().links[0].notice == Connection::Notice::DISPENSABLE &&
+      planPartners(open, current()).change == PartnerChange::KEEP, "reclassified an old stop");
+  ++now;
+  links.connection({self, second, 2, true});
+  now += 1004;
+  links.connection({self, second, 3, true});
+  expect(current().links[1].unchangedMs == 0, "replacement inherited continuous reachability");
+  links.stopping(second, 73);
+  expect(current().links[1].notice == Connection::Notice::REQUIRED &&
+      planPartners(open, current()).change == PartnerChange::REPLACE, "failed to classify a fresh stop");
+  bool rejected = false;
+  auto stale = complete;
+  --stale.back().nodeEpoch;
+  try { links.membership(stale); } catch (const kj::Exception&) { rejected = true; }
+  expect(rejected && current().members == complete, "a stale refresh replaced the active view");
+
+  auto alone = open;
+  alone.partners.clear();
+  alone.confirmations = 0;
+  PartnerLinks joining(alone, timing, [&] { return now; }, [] {});
+  joining.membership(original);
+  joining.stopping(peer, 97);
+  expect(joining.bind(4, {}).sample().links.at(0).notice == Connection::Notice::FRESH,
+      "premature decision on a future partner");
+  auto next = open;
+  ++next.number;
+  next.partners.pop_back();
+  joining.adopted(next);
+  expect(joining.bind(4, {}).sample().links.at(0).notice == Connection::Notice::REQUIRED,
+      "lost a new partner's stop before OPEN");
+
+  PartnerLinks recovering(next, timing, [&] { return now; }, [] {});
+  recovering.membership({self});
+  now += 1004;
+  recovering.membership({self});
+  auto pending = recovering.bind(4, {}).sample();
+  pending.writesPending = true;
+  expect(planPartners(next, pending).change == PartnerChange::KEEP,
+      "treated an unobserved partner as long silent");
+  ++now;
+  pending.links = recovering.bind(4, {}).sample().links;
+  expect(planPartners(next, pending).change == PartnerChange::REPLACE,
+      "forgot silence across membership reads");
+  recovering.membership(original);
+  recovering.connection({self, peer, 8, true}, true);
+  expect(!recovering.bind(4, {}).sample().links.at(0).newToShard,
+      "treated a missing recorded partner as a newcomer");
+}
+
+void liveLinks(kj::WaitScope& wait) {
+  MemberTable timing{.grantedTtlSeconds = 2, .livenessGraceMs = 7, .listIntervalMs = 800};
+  auto peer = original[1];
+  auto nonce = std::string(32, 'd');
+  uint64_t now = 90;
+  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), "first", 10, {}, 0, {"peer"}, 1};
+  unsigned decisions = 0;
+  PartnerLinks links(old, timing, [&] { return now; }, [&] { ++decisions; });
+  links.membership(original);
+  auto refresh = links.bind(4, [](auto&) {});
+  auto current = [&] { return refresh.sample().links.at(0); };
+  auto action = [&](bool pending) {
+    auto view = refresh.sample();
+    view.writesPending = pending;
+    return planPartners(old, view).change;
+  };
+  links.connection({self, peer, 1, true});
+  links.connection({self, peer, 1, false});
+  now += 2007;
+  links.membership(original);
+  links.connection({self, peer, 1, true});
+  links.connection({self, peer, 1, false});
+  links.connection({{"local", 18}, peer, 2, true});
+  links.connection({self, {"peer", 25}, 2, true});
+  expect(decisions == 4 && !current().reachable && current().unchangedMs == 2007 &&
+      action(true) == PartnerChange::KEEP, "reset silence or counted an obsolete session");
+  ++now;
+  expect(action(false) == PartnerChange::KEEP && action(true) == PartnerChange::REPLACE,
+      "missed pending write or changed partners while idle");
+  links.connection({self, peer, 2, true});
+  links.stopping(peer, 5000);
+  expect(action(false) == PartnerChange::REPLACE && current().notice == Connection::Notice::REQUIRED,
+      "idle owner missed a required restart notice");
+  auto later = original;
+  ++later[1].nodeEpoch;
+  links.membership(later);
+  links.stopping(peer, {});
+  links.connection({self, later[1], 3, true}, true);
+  links.connection({self, peer, 2, false});
+  expect(!current().announcedStop && current().reachable && current().vacated &&
+      !current().newToShard, "a stale stop crossed registration");
+  now += 2006;
+  PartnerFence vacated{{peer.nodeId}};
+  expect(planPartners(old, refresh.sample(), vacated).partners.empty(), "restored slot too soon");
+  ++now;
+  expect(planPartners(old, refresh.sample(), vacated).partners == old.partners &&
+      action(false) == PartnerChange::KEEP, "late stable readmission or unnecessary term");
+  links.stopping(later[1], {});
+  expect(action(false) == PartnerChange::REPLACE, "ignored a new epoch's stop");
+  auto next = old;
+  ++next.number;
+  links.adopted(next);
+  bool expired = false;
+  try { refresh.sample(); } catch (const kj::Exception&) { expired = true; }
+  expect(expired && links.bind(4, {}).sample().links[0].announcedStop, "reused an old OPEN");
+  links.membership({self});
+  expect(links.bind(4, {}).sample().links[0].vacated, "forgot removed member");
+
+  // The decision callback sees the new eligibility before returning to
+  // the log. A queued proposal is rechecked against the same live input.
+  for (bool first: {false, true}) {
+    Switching f;
+    std::function<void()> check;
+    PartnerLinks sessions(f.old, timing, [&] { return now; }, [&] { check(); });
+    PartnerSwitch owner(f.worker, sessions.bind(4, [](auto&) {}), [] { return false; }, f.codec.format);
+    auto terms = f.store.terms(f.codec, self, &owner);
+    check = [&] { owner.growth(terms); };
+    sessions.membership(original);
+    expect(!f.worker.stops, "missing session treated as reachable");
+    PeerEvents events;
+    auto watch = std::make_shared<PeerEvents::Observe>([&](PeerEvent e) { sessions.connection(e, first); });
+    events.connected(watch, {self, peer, 1, true});
+    if (!first) {
+      now += 2006;
+      sessions.changed();
+      expect(!f.worker.stops, "unknown connection skipped the stability window");
+      ++now;
+      sessions.changed();
+    }
+    expect(f.worker.stops == 1 && terms.fenced(f.old), "idle owner did not fence synchronously");
+    auto proposal = owner.propose(nonce, 12).value();
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.store.queued = [&] { return kj::mv(gate.promise); };
+    auto attempt = owner.withoutRelease(terms, proposal);
+    expect(!attempt.poll(wait) && !f.store.writes && f.worker.drains == 1, "missed final dispatch wait");
+    events.lost();
+    events.connected(watch, {self, peer, 2, true});
+    sessions.connection({self, peer, 1, false});
+    gate.fulfiller->fulfill();
+    bool won = false;
+    try { won = attempt.wait(wait).status == PartnerSwitchResult::OPEN; } catch (const kj::Exception&) {}
+    expect(!won && !f.store.writes, "reconnected partner passed the final check");
+    now += 2007;
+    f.store.queued = [] { return kj::READY_NOW; };
+    auto retry = owner.withoutRelease(terms, proposal).wait(wait);
+    expect(retry.status == PartnerSwitchResult::OPEN && f.store.writes == 2,
+        "old disconnect or failed dispatch stopped a stable return");
   }
 }
 
@@ -1551,6 +1721,8 @@ int main() {
   guardedSwitches(wait);
   retainedSwitch(wait);
   liveDrain(wait);
+  linkNotices();
+  liveLinks(wait);
   membershipAtUpload(wait);
   joinAfterDispatch(wait);
   releases(wait);

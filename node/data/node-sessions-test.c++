@@ -46,9 +46,11 @@ struct Fixture {
   CoarseTwoPartyServer server{kj::heap<Service>(notices)};
   kj::Promise<void> serving = server.accept(*pipe.ends[0]).eagerlyEvaluate(nullptr);
   kj::Maybe<kj::Rc<PeerSession>> session;
-  std::function<void()> dialing;
+  std::function<void()> dialing, onLoss;
   bool retained = true, wrongIdentity = false;
   unsigned calls = 0;
+  PeerEvents events;
+  std::vector<PeerEvent> changes;
   std::unique_ptr<NodeSessions> peers;
   coworkerd::Member& target() { return table.members.at(other.nodeId); }
   coworkerd::Member& self() { return table.members.at(local.nodeId); }
@@ -73,7 +75,14 @@ struct Fixture {
       },
       [this](const std::string& id, const PeerSession& peer) {
         return retained && id == "peer" && &*KJ_ASSERT_NONNULL(session) == &peer;
-      }}, generation);
+      },
+      [this](const std::string& id) -> PeerEvents& {
+        KJ_REQUIRE(id == other.nodeId);
+        return events;
+      }}, [this](PeerEvent event) {
+        if (!event.connected && onLoss) onLoss();
+        changes.push_back(std::move(event));
+      }, generation);
   }
 };
 
@@ -130,7 +139,42 @@ void sessionLifetime(kj::WaitScope& wait) {
   Fixture stale;
   stale.dialing = [&] { stale.target().instance = "other"; };
   reject(stale.peers->connect(remote), wait);
-  KJ_REQUIRE(stale.calls == 1);
+  KJ_REQUIRE(stale.calls == 1 && stale.changes.empty());
+  Fixture f;
+  auto first = f.peers->connect(remote).wait(wait);
+  auto second = f.peers->connect(remote).wait(wait);
+  KJ_REQUIRE(first.current() && second.current() &&
+      f.changes == std::vector<PeerEvent>({{local, other, 1, true}}));
+  auto update = f.table;
+  ++update.members.at(other.nodeId).heartbeatUnixMs;
+  KJ_REQUIRE(!f.events.changed(f.table, update) && first.current() && second.current());
+  update.members.erase(other.nodeId);
+  f.onLoss = [&] { KJ_REQUIRE(!first.current() && !second.current()); };
+  KJ_REQUIRE(f.events.changed(f.table, update));
+  // No member is missing now. The original calls still have to fail.
+  KJ_REQUIRE(!first.current() && !second.current());
+  f.events.lost();
+  KJ_REQUIRE(f.changes == std::vector<PeerEvent>({{local, other, 1, true}, {local, other, 1, false}}));
+  for (auto change: {"epoch", "identity", "instance", "address", "generation", "count", "local"}) {
+    Fixture active;
+    auto session = active.peers->connect(remote).wait(wait);
+    auto next = active.table;
+    auto& member = next.members.at(other.nodeId);
+    auto kind = std::string_view(change);
+    if (kind == "epoch") member.epoch = "42";
+    if (kind == "identity") member.id = "another";
+    if (kind == "instance") member.instance = "other";
+    if (kind == "address") member.address = "changed";
+    if (kind == "generation") ++member.interNodeGeneration;
+    if (kind == "count") member.durableProcesses = 0;
+    if (kind == "local") next.members.erase(local.nodeId);
+    KJ_REQUIRE(active.events.changed(active.table, next) && !session.current(), change);
+  }
+  Fixture closed;
+  auto connection = closed.peers->connect(remote).wait(wait);
+  closed.peers.reset();
+  closed.events.lost();
+  KJ_REQUIRE(!connection.current() && closed.changes.size() == 1);
 }
 
 void notify(kj::WaitScope& wait) {

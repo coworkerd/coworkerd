@@ -1,6 +1,7 @@
 #pragma once
 
 #include "durable-log.h"
+#include "data/peer-events.h"
 #include "peer-liveness.h"
 #include "peer-purpose-router.h"
 #include "peer-session-pool.h"
@@ -62,7 +63,9 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(DurableLogPeers);
 
   // One binding per registered epoch, destroyed before this transport.
-  data::NodeSessions dataSessions(state::Bucket expected, uint64_t epoch);
+  data::NodeSessions dataSessions(state::Bucket expected, uint64_t epoch, data::PeerEvents::Observe);
+
+  void membersChanging(const MemberTable& next);
 
   // ---- As an owner, and as a node that takes a shard over (DurableLog::Hooks) ----
   // A stream to a member's current epoch. It keeps its session, also when a newer one replaces it for later streams.
@@ -109,6 +112,7 @@ private:
     std::array<std::shared_ptr<Load>, 2> loads;
   };
   struct PeerState: PeerConnectionReuse<PeerSession> {
+    data::PeerEvents dataEvents;
     kj::Maybe<kj::ForkedPromise<kj::Rc<PeerSession>>> connecting;
     // The attempt in `connecting` has settled. Its fork is released by the next session() or by a cleanup in a later
     // turn, never from the fork's own continuation: when every caller waiting on it was cancelled, that would destroy

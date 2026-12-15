@@ -234,7 +234,10 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
     const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooksParam, PeerSessions peers)
     : nodeId(settings.nodeId), config(settings.config), logEnabled(DurableLog::enabled(settings, store)), timer(timer),
       hooks(std::move(hooksParam)), peerSessions(std::move(peers)), heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
-      table(shared.toLog, [](LogSide& side, MemberTable&& members) { side.log.setMembers(std::move(members)); }),
+      table(shared.toLog, [](LogSide& side, MemberTable&& members) {
+        if (side.peers) side.peers->membersChanging(members);
+        side.log.setMembers(std::move(members));
+      }),
       catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) { side.log.setCatalog(std::move(applied)); }),
       end(*this, shared.toControl, timer, *this), watching(watchTurns().eagerlyEvaluate(nullptr)),
       thread([&shared = shared, start = Start{std::move(settings), store, members, std::move(lease),

@@ -137,7 +137,11 @@ public:
           [this](const std::string& id, const PeerSession& peer) {
             KJ_IF_SOME(saved, session) return id == partner.nodeId && &*saved == &peer;
             return false;
-          }
+          },
+          [this](const std::string&) -> PeerEvents& { return events; }
+        }, [this](PeerEvent event) {
+          KJ_REQUIRE(event.remote == partner);
+          if (event.connected) ++connections;
         }, 2) {
     table.members[open.owner.nodeId] = {open.owner.nodeId, "first", std::to_string(open.owner.nodeEpoch),
         1, "active", 0, 0, 1, open.instance, 0, 2};
@@ -147,7 +151,9 @@ public:
 
   kj::Promise<DataSession> connect(std::string id) {
     KJ_REQUIRE(id == partner.nodeId);
-    return sessions.connect(remote);
+    auto peer = co_await sessions.connect(remote);
+    KJ_REQUIRE(connections == 1, "reused socket reported another connection");
+    co_return kj::mv(peer);
   }
 
 private:
@@ -161,13 +167,15 @@ private:
   MemberTable table;
   PeerIdentity remote;
   kj::Maybe<kj::Rc<PeerSession>> session;
+  PeerEvents events;
+  unsigned connections = 0;
   NodeSessions sessions;
 
   kj::Promise<kj::Rc<PeerSession>> dial(std::string id, std::string address, std::string identity) {
     KJ_IF_SOME(saved, session) co_return saved.addRef();
     auto result = co_await dialPeerSession(network, timer, headers, signer, {}, PEER_PURPOSE_DURABLE_LOG,
         0, messages, std::move(id), std::move(address), std::move(identity), 1);
-    result->watchDisconnect(clock, [] {});
+    result->watchDisconnect(clock, [this] { events.lost(); });
     session = result.addRef();
     co_return kj::mv(result);
   }

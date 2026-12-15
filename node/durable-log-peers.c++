@@ -65,6 +65,12 @@ DurableLogPeers::~DurableLogPeers() noexcept(false) {
   cleanup.clear();
 }
 
+void DurableLogPeers::membersChanging(const MemberTable& next) {
+  for (auto& [_, state]: states) {
+    if (state.dataEvents.changed(log.members(), next)) state.stale = true;
+  }
+}
+
 kj::Promise<kj::Rc<PeerSession>> DurableLogPeers::session(const std::string& nodeId, const std::string& address,
     const std::string& identity) {
   auto& state = states[nodeId];
@@ -72,6 +78,7 @@ kj::Promise<kj::Rc<PeerSession>> DurableLogPeers::session(const std::string& nod
   // it closes once they have.
   const auto signing = control.currentSigningGeneration();
   if (state.memberIdentity != identity || state.signingGeneration != signing) {
+    state.dataEvents.lost();
     state.connection = kj::none;
     state.connecting = kj::none;
     state.connectingSettled = false;
@@ -82,6 +89,7 @@ kj::Promise<kj::Rc<PeerSession>> DurableLogPeers::session(const std::string& nod
   }
   KJ_IF_SOME(connection, state.connection) {
     if (!state.stale && !connection->isDisconnected()) return connection.addRef();
+    state.dataEvents.lost();
     state.connection = kj::none;
   }
   state.stale = false;
@@ -114,7 +122,10 @@ kj::Promise<kj::Rc<PeerSession>> DurableLogPeers::dial(std::string nodeId, std::
       auto found = states.find(nodeId);
       if (found == states.end()) return;
       ++found->second.disconnects;
-      if (found->second.generation == generation) dropLater(nodeId, generation);
+      if (found->second.generation == generation) {
+        found->second.dataEvents.lost();
+        dropLater(nodeId, generation);
+      }
     });
     return kj::mv(session);
   }, [this, nodeId, generation](kj::Exception&& error) -> kj::Promise<kj::Rc<PeerSession>> {
