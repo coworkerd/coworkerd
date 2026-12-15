@@ -266,7 +266,7 @@ const refusedNames = create => ['objectRefused', 'uploadRefused']
   .join(' ');
 
 // A refused create (decision 126): only of a spelling the builders never produce, with a listed answer, the same answer
-// to the identical request, and the same operation on the ordinary name served just before and just after.
+// to the identical request, and the same operation on a/x and x served just before and just after.
 function refusalReasons(create) {
   const reasons = [];
   for (const [kind, refused] of [['object', create?.objectRefused ?? {}], ['upload', create?.uploadRefused ?? {}]]) {
@@ -276,7 +276,7 @@ function refusalReasons(create) {
       if (!refusedAs(why?.answer, 'name')) reasons.push(`${where} failed with ${why?.answer}, not a refusal of the name`);
       else if (why.repeat !== why.answer) reasons.push(`${where} was refused once, then answered ${why.repeat}`);
       if (why?.controlBefore !== 'ok' || why?.controlAfter !== 'ok')
-        reasons.push(`${where}: the same operation on a/x around it answered ${why?.controlBefore}, ${why?.controlAfter}`);
+        reasons.push(`${where}: the same operation on a/x and x around it answered ${why?.controlBefore}, ${why?.controlAfter}`);
     }
   }
   return reasons;

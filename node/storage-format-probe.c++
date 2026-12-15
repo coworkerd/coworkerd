@@ -742,11 +742,11 @@ std::string answerOf(const ObjectResponse& response) {
 
 // Each name an object of its own content and two uploads, through the endpoint as a listed name is sent. An upload
 // id is read as the client reads its own initiations. A refused create of a spelling the builders never produce is sent
-// once more, between the same operation on `a/x` before and after.
+// once more, between the same operation on `a/x` and `x` before and after.
 LiteralFixture createFixture(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix,
     const std::map<std::string, std::string>& contents) {
   LiteralFixture fixture;
-  const std::string control = "a/x";
+  const std::vector<std::string> controls = {"a/x", "x"};
   auto initiate = [&](const std::string& name) {
     return store.probe(kj::HttpMethod::POST, prefix, {{"uploads", ""}}, {}, prefix + name).wait(wait);
   };
@@ -759,21 +759,30 @@ LiteralFixture createFixture(ObjectStore& store, kj::WaitScope& wait, const std:
           kj::str("the initiation of ", name.c_str(), " was answered for another name or without an id"));
     }
   };
-  // The same operation on the ordinary name: its object rewritten with its own bytes, or an upload started and
-  // discarded again.
+  // The same operation on each ordinary name: its object rewritten with its own bytes, or an upload started and
+  // discarded again. "ok" when every one is served, else the first name with its answer.
   auto controlled = [&](bool object) -> std::string {
-    try {
-      if (object) {
-        auto put = store.probe(kj::HttpMethod::PUT, prefix, {}, contents.at(control), prefix + control).wait(wait);
-        return put.status == 200 ? "ok" : answerOf(put);
+    for (const auto& control : controls) {
+      std::string result;
+      try {
+        if (object) {
+          auto put = store.probe(kj::HttpMethod::PUT, prefix, {}, contents.at(control), prefix + control).wait(wait);
+          result = put.status == 200 ? "ok" : answerOf(put);
+        } else {
+          auto started = initiate(control);
+          if (started.status != 200) {
+            result = answerOf(started);
+          } else {
+            const auto id = idOf(started, control);
+            result = store.abortMultipart(prefix + control, id).wait(wait) ? "ok" : "the upload was not discarded";
+          }
+        }
+      } catch (const kj::Exception& error) {
+        result = describe(error);
       }
-      auto started = initiate(control);
-      if (started.status != 200) return answerOf(started);
-      const auto id = idOf(started, control);
-      return store.abortMultipart(prefix + control, id).wait(wait) ? "ok" : "the control upload was not discarded";
-    } catch (const kj::Exception& error) {
-      return describe(error);
+      if (result != "ok") return control + ": " + result;
     }
+    return "ok";
   };
   for (const auto& name : LITERAL_NAMES) {
     const bool unusual = !builderSpelling(name);

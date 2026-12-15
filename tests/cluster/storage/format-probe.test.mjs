@@ -291,12 +291,12 @@ test('decision 126: a refusal counts only for a spelling the builders never prod
   violates('literalKeys', c => { c.builderSpellings['a//x'] = true; }, /the builder spellings differ/);
   violates('literalKeys', c => { c.create.uploadRefused['a/./x'].repeat = '200 '; },
     /the upload a\/.\/x was refused once, then answered 200/);
-  violates('literalKeys', c => { c.create.objectRefused['a//x'].controlAfter = '503 ServiceUnavailable'; },
-    /the object a\/\/x: the same operation on a\/x around it answered ok, 503 ServiceUnavailable/);
+  violates('literalKeys', c => { c.create.objectRefused['a//x'].controlAfter = 'x: 503 ServiceUnavailable'; },
+    /the object a\/\/x: the same operation on a\/x and x around it answered ok, x: 503 ServiceUnavailable/);
   violates('literalKeys', c => {
     const entry = c.targets.find(target => target.target === 'x');
-    entry.create.objectRefused['a/../x'].controlBefore = '429 SlowDown';
-  }, /x rebuilt: the object a\/..\/x: the same operation on a\/x around it answered 429 SlowDown, ok/);
+    entry.create.objectRefused['a/../x'].controlBefore = 'a/x: 429 SlowDown';
+  }, /x rebuilt: the object a\/..\/x: the same operation on a\/x and x around it answered a\/x: 429 SlowDown, ok/);
   for (const code of ['400 InvalidURI', '403 AccessDenied']) {
     violates('literalKeys', c => {
       for (const create of [c.create, ...c.targets.map(entry => entry.create)])
