@@ -863,6 +863,8 @@ void catalogTimer(kj::WaitScope& wait) {
   stopped.live.drain().wait(wait);
   check(std::get<Refusal>(stopped.route(wait)).status == 503 && admitted.worker() == "site",
       "shutdown admitted work or revoked a held version");
+  check(std::get<LookupError>(stopped.live.tenants().byId("c").wait(wait)) == LookupError::STORAGE_UNAVAILABLE &&
+      !stopped.store.reads.contains(key(TenantIdKey{"c", false})), "started a tenant load after shutdown");
   stopped.expectWatch(false, 0);
 }
 
@@ -924,6 +926,50 @@ void markerChecks(kj::WaitScope& wait) {
   refusedBucket([&] { old.wait(wait); });
   refusedBucket([&] { race.bucket.checked(); });
   check(race.live.health().status() == AvailabilityStatus::STOPPED, "late check revived the catalog");
+}
+
+void stoppedLookups(kj::WaitScope& wait) {
+  for (bool fenced: {false, true}) {
+    Node n(wait);
+    auto held = std::get<RuntimeRequest>(n.route(wait));
+    n.store.publish(active("b"));
+    auto slow = kj::newPromiseAndFulfiller<void>();
+    n.store.delay = key(TenantIdKey{"b", false});
+    n.store.gate = &slow.promise;
+    auto load = n.live.tenants().byId("b");
+    check(!load.poll(wait) && !n.store.gate, "tenant load did not wait");
+
+    auto miss = kj::newPromiseAndFulfiller<void>();
+    n.store.delay = key(TenantIdKey{"absent", false});
+    n.store.gate = &miss.promise;
+    auto request = n.live.prepare("entry.test", "/absent");
+    check(!request.poll(wait) && !n.store.gate, "path lookup did not wait");
+
+    if (fenced) {
+      // A separate term check can fence the shared bucket before the
+      // control loop has observed its failure or cancelled the driver.
+      n.store.data[key(Marker::BUCKET)] = encodeBucket(newBucket(integration::FORMAT));
+      refusedBucket([&] { n.bucket.checkMarker().wait(wait); });
+    }
+    slow.fulfiller->fulfill();
+    auto result = load.wait(wait);
+    if (fenced) {
+      check(std::get<LookupError>(result) == LookupError::STORAGE_UNAVAILABLE && !n.live.consumers().current("b"),
+          "tenant publication ignored the shared bucket fence");
+    } else {
+      check(std::holds_alternative<Tenant>(result) && n.live.consumers().current("b"),
+          "lost a tenant publication without a fence");
+    }
+    miss.fulfiller->fulfill();
+    auto reply = std::get<Refusal>(request.wait(wait));
+    check(reply.code == (fenced ? "STORAGE_UNAVAILABLE" : "ROUTE_NOT_FOUND") &&
+        held.worker() == "site", "late route miss hid a stop or changed an admitted view");
+
+    auto next = n.live.tenants().byId("c").wait(wait);
+    check(std::get<LookupError>(next) == (fenced ? LookupError::STORAGE_UNAVAILABLE : LookupError::NOT_FOUND) &&
+        n.store.reads.contains(key(TenantIdKey{"c", false})) == !fenced,
+        "new cold load crossed the shared bucket fence");
+  }
 }
 
 void delayedRefresh(kj::WaitScope& wait) {
@@ -1866,6 +1912,7 @@ int main(int argc, char** argv) {
   usageAdmission(wait);
   stoppedStartup(wait);
   markerChecks(wait);
+  stoppedLookups(wait);
   discoveryWatch(wait);
   catalogTimer(wait);
   delayedRefresh(wait);

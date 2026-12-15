@@ -184,16 +184,20 @@ public:
   // Use at the accepting loop before selecting an asset or dispatching
   // directly. Forward the prepared request itself through subsequent waits.
   kj::Promise<Prepared> prepare(std::string authority, std::string path) {
-    RuntimeSelection selection = LookupError::STORAGE_UNAVAILABLE;
     if (running()) {
       auto checked = progress.hostname(runtimeHostname(authority), source.monotonicMs());
-      selection = co_await selectRuntimeRoute(std::move(authority), std::move(path), defaultHost,
+      auto selection = co_await selectRuntimeRoute(std::move(authority), std::move(path), defaultHost,
           std::move(checked), [this](std::string host, std::string path) {
         return catalog.route(std::move(host), std::move(path));
       });
+      auto prepared = co_await prepareRuntimeRequest<Refusal>(runtime, std::move(selection),
+          [this](Lookup selected) { return availability.prepare(std::move(selected)); });
+      // A concurrent term check can fence the node during either lookup.
+      // Even a route miss must not certify absence after that point.
+      if (running()) co_return prepared;
     }
-    co_return co_await prepareRuntimeRequest<Refusal>(runtime, std::move(selection),
-        [this](Lookup selected) { return availability.prepare(std::move(selected)); });
+    auto unavailable = co_await availability.prepare(LookupError::STORAGE_UNAVAILABLE);
+    co_return std::get<Refusal>(std::move(unavailable));
   }
 
   kj::Promise<void> drain() {
@@ -243,9 +247,13 @@ private:
     co_await catalog.recheckDue();
   }
 
-  bool admitsLoad() const override { return ledger.admitsLoad(); }
-
-  bool running() const { return ready && !bucket.stopped() && availability.status() != AvailabilityStatus::STOPPED; }
+  // Startup loads default before ready. Once the driver exits even
+  // already-issued loads lose permission to install a view.
+  bool stopped() const {
+    return bucket.stopped() || (driving && !ready) || availability.status() == AvailabilityStatus::STOPPED;
+  }
+  bool admitsLoad() const override { return !stopped() && ledger.admitsLoad(); }
+  bool running() const { return ready && !stopped(); }
 
   kj::Promise<void> deliver(state::Changes part) {
     KJ_REQUIRE(running(), "catalog stopped during poll");
@@ -304,8 +312,7 @@ private:
 
   Tenant accept(uint64_t serial, Tenant candidate, uint64_t checkedAt) override {
     RefreshTicket ticket{candidate->manifest.tenantId, serial};
-    if (!progress.pending(ticket) || (driving && !ready) ||
-        availability.status() == AvailabilityStatus::STOPPED) return {};
+    if (!progress.pending(ticket) || stopped()) return {};
     const auto next = checkedAt > UINT64_MAX - limits.recheckMs ? UINT64_MAX : checkedAt + limits.recheckMs;
     DeploymentProgress::Deadlines due;
     for (auto& proof: candidate->verified) due.emplace(proof.hostname, next);
