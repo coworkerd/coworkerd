@@ -46,6 +46,25 @@ public:
     return {first, slots[{db.object.objectId, db.number}].deletion};
   }
 
+  // The database can be evicted while the first conditional create is
+  // still in flight. Retain the exact intent on the shard until answered.
+  void remember(const FileKey& intent) {
+    (void)data::key(intent);
+    const auto& db = intent.database;
+    const auto& cut = intent.file;
+    KJ_REQUIRE(cut.kind == File::CUT && owns(db, cut.term));
+    auto& slot = slots[{db.object.objectId, db.number}];
+    KJ_REQUIRE(!slot.deletion && (!slot.cut || slot.cut == cut) &&
+        (!slot.pending || slot.pending->term < current || slot.pending == cut), "competing cut intent");
+    slot.pending = cut;
+  }
+  std::optional<File> pendingCut(const Database& db, Term epoch) const {
+    KJ_REQUIRE(owns(db, epoch));
+    auto it = slots.find({db.object.objectId, db.number});
+    if (it == slots.end() || !it->second.pending || it->second.pending->term != epoch) return {};
+    return it->second.pending;
+  }
+
   // Called by LocalDatabase::acknowledgeCut only upon verification of
   // the exact create or its listed key. Never infer an answer from the
   // oldest remaining cut or a replacement snapshot.
@@ -56,7 +75,9 @@ public:
     KJ_REQUIRE(cut.kind == File::CUT && owns(db, cut.term), "unrelated cut reply");
     auto& slot = slots[{db.object.objectId, db.number}];
     KJ_REQUIRE(!slot.deletion && (!slot.cut || *slot.cut == cut), "contradictory cut reply");
+    KJ_REQUIRE(!slot.pending || slot.pending->term < current || slot.pending == cut, "wrong cut answer");
     slot.cut = cut;
+    slot.pending.reset();
   }
   std::optional<File> answeredCut(const Database& db) const {
     if (!owns(db, current)) return {};
@@ -72,7 +93,7 @@ public:
 private:
   struct Slot {
     std::optional<FacetIntentKey> deletion;
-    std::optional<File> cut;
+    std::optional<File> cut, pending;
   };
   Shard shard;
   uint32_t count;
@@ -198,6 +219,7 @@ public:
     KJ_REQUIRE(local.sentCut(term) == cut.file, "cut differs from the recorded intent");
     // Only lazy open can decide to retry. Preserve 409, 412 and unknown
     // outcomes so it can look for this exact name under a live lease.
+    openings.remember(cut);
     auto result = co_await objects.createOnce(key(cut), formatBody);
     checkLive();
     co_return result;

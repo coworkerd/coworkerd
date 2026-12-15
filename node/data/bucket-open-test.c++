@@ -1,4 +1,4 @@
-#include "bucket-open.h"
+#include "open-boundary.h"
 #include "test-listing-progress.h"
 
 #include <map>
@@ -42,14 +42,18 @@ struct Local final: LocalDatabase {
     return candidate == current ? sent : std::nullopt;
   }
   void rememberCut(File file) override { sent = file; }
-  void acknowledgeCut(File) override { KJ_FAIL_REQUIRE("unexpected acknowledgement"); }
+  bool ack = false, served = false;
+  void acknowledgeCut(File cut) override {
+    expect(sent == cut, "answered a different intent");
+    ack = true;
+  }
   bool continuousSinceCut() const override { return false; }
   std::optional<LocalPosition> recorded() override { return std::nullopt; }
   bool truncateAndVerify(LocalPosition) override { return false; }
   void reset() override { KJ_FAIL_REQUIRE("unexpected reset"); }
   kj::Promise<Verification> apply(FileKey, const ltx::Codec&) override { KJ_FAIL_REQUIRE("unexpected apply"); }
   void save(LocalPosition) override { KJ_FAIL_REQUIRE("unexpected save"); }
-  void serve() override { KJ_FAIL_REQUIRE("unexpected serve"); }
+  void serve() override { served = true; }
 };
 
 struct Store {
@@ -361,6 +365,70 @@ void reacquire(kj::WaitScope& wait) {
   }
 }
 
+void stagedOpen(kj::WaitScope& wait) {
+  for (auto pause: {"cut-before", "cut-after", "serve"}) {
+    FacetObjects store;
+    Local local;
+    ShardOpenings holder(shard, 4, term);
+    bool current = true;
+    auto latest = [&](Term t) -> kj::Promise<bool> { return current && t == term; };
+    BucketOpenStore open(store, local, root, term, expected, latest, holder);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    std::vector<std::string> events;
+    unsigned checked = 0;
+    OpenBoundary worker(root, term, holder, local, [&] { ++checked; return kj::READY_NOW; },
+        [&](OpenEvent event) -> kj::Promise<void> {
+      events.push_back(event.operation);
+      if (event.operation == pause) return kj::mv(gate.promise);
+      return kj::READY_NOW;
+    });
+    auto selected = worker.select(open);
+    if (std::string_view(pause) == "serve") {
+      auto result = selected.wait(wait);
+      auto history = VerifiedHistory::resolve(root, result.objects, {});
+      auto pending = worker.serve(open, std::get<VerifiedHistory>(history));
+      expect(!pending.poll(wait) && !local.served && local.ack, "early service");
+      current = false;
+      gate.fulfiller->fulfill();
+      reject(kj::mv(pending), wait);
+    } else {
+      expect(!selected.poll(wait) && !local.ack && !holder.cutAnswered(root, term),
+          "cut answered before release");
+      expect(store.sends.size() == (std::string_view(pause) == "cut-before" ? 0 : 1), "wrong dispatch");
+      current = false;
+      gate.fulfiller->fulfill();
+      reject(kj::mv(selected), wait);
+      expect(!local.ack && store.sends.size() == (std::string_view(pause) == "cut-before" ? 0 : 1),
+          "lost authority while paused");
+    }
+    expect(checked == 1 && !local.served && events.front() == "first-open", "missing open check");
+  }
+}
+
+void lostOpen(kj::WaitScope& wait) {
+  FacetObjects store;
+  Local local;
+  ShardOpenings holder(shard, 4, term);
+  unsigned checks = 0;
+  OpenBoundary worker(root, term, holder, local, [&] { ++checks; return kj::READY_NOW; });
+  BucketOpenStore open(store, local, root, term, expected,
+      [](Term) -> kj::Promise<bool> { return true; }, holder);
+  auto path = key(FileKey{root, first});
+  store.lose = path;
+  reject(worker.select(open), wait);
+  expect(!local.ack && local.sent == first, "lost the first cut intent");
+  expect(holder.pendingCut(root, term) == first, "lost shard intent");
+  local.sent.reset();  // The local image and its adapter can be evicted.
+  store.objects.emplace(key(FileKey{root, {File::SMALL_LOG, 1, 1, {1, 7}}}), "late");
+  auto selected = worker.select(open).wait(wait);
+  expect(selected.plan.through == 0 && selected.plan.cutChain == std::vector{first} &&
+      local.ack && !holder.pendingCut(root, term) && store.sends == std::vector{path, path} && checks == 2,
+      "changed the cut or served a late suffix");
+  auto verified = VerifiedHistory::resolve(root, selected.objects, {});
+  worker.serve(open, std::get<VerifiedHistory>(verified)).wait(wait);
+  expect(local.served, "failed to serve after the exact answer");
+}
+
 void facetGate(kj::WaitScope& wait) {
   using Open = BucketOpenStore<FacetObjects>;
   const Term oldTerm{1, 7}, nextTerm{1, 9};
@@ -523,6 +591,8 @@ int main() {
   deletion(wait);
   cuts(wait);
   authority(wait);
+  stagedOpen(wait);
+  lostOpen(wait);
   facetGate(wait);
   reacquire(wait);
 }

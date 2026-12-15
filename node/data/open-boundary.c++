@@ -1,0 +1,53 @@
+#include "open-boundary.h"
+
+namespace coworkerd::data {
+
+kj::Promise<OpenBoundary::Directory> OpenBoundary::capture(OpenStore& store) {
+  const auto prefix = databasePrefix(db);
+  for (unsigned pass = 0;; ++pass) {
+    std::vector<ListedObject> objects;
+    std::string cursor;
+    do {
+      live();
+      auto page = co_await store.list(db, std::move(cursor));
+      co_await emit({"listing", prefix, {}, objects.size(), page.objects.size()});
+      for (auto& object: page.objects) {
+        requireStorage(object.key.starts_with(prefix) &&
+            (objects.empty() || objects.back().key < object.key), "invalid directory order");
+        auto file = parseFileName(std::string_view(object.key).substr(prefix.size()));
+        if (!file) continue;
+        requireStorage(file->term <= term, "newer term in database directory");
+        object.pageDateUnixMs = page.dateUnixMs;
+        objects.push_back(std::move(object));
+      }
+      cursor = std::move(page.nextToken);
+    } while (!cursor.empty());
+    auto planner = bucketReadRules().newPlanner();
+    do {
+      for (auto& object: objects) {
+        auto relative = std::string_view(object.key).substr(prefix.size());
+        planner->add({&relative, 1});
+      }
+    } while (planner->repeat());
+    auto selected = planner->finish();
+    if (auto failure = std::get_if<ReadFailure>(&selected)) {
+      if (failure->reason == ReadFailure::GAP && !pass) continue;
+      failStorage("cannot resolve database history");
+    }
+    co_return Directory{std::move(objects), std::get<ReadPlan>(std::move(selected))};
+  }
+}
+
+kj::Promise<std::string> OpenBoundary::range(ObjectStore& objects, const ListedObject& item,
+    uint64_t offset, uint64_t size) const {
+  live();
+  requireStorage(item.key.starts_with(databasePrefix(db)) && ObjectStore::strongETag(item.etag) &&
+      size && offset <= item.size && size <= item.size - offset, "invalid pinned range");
+  auto response = co_await objects.getRange(item.key, offset, size, item.etag);
+  requireStorage(response.status == 206 && response.etag == item.etag && response.bytes.size() == size,
+      "changed object during recovery");
+  co_await emit({"read", item.key, item.etag, offset, size});
+  co_return std::move(response.bytes);
+}
+
+}  // namespace coworkerd::data
