@@ -748,6 +748,48 @@ size_t explore(kj::WaitScope& wait, bool sameTenant, bool reacquire, Loss loss) 
   return visited.size();
 }
 
+void delayCreates(Store& a, Store& peer, const std::string& second, kj::WaitScope& wait) {
+  auto& b = a.b;
+  seed(b);
+  auto initial = b.claims.at(1);
+  releaseHostname(a, initial).wait(wait);
+  check(b.claims.contains(1) && describe(b.claims.at(1)) == describe(initial),
+      "release lost the first claim");
+  a.loss = peer.loss = Loss::BEFORE_CREATE;
+  check(addHostname(a, "a", host).wait(wait) == Result::PENDING, "first create not delayed");
+  auto first = a.late.value();
+  if (second == "a") releaseHostname(a, first).wait(wait);
+  check(addHostname(peer, second, host).wait(wait) == Result::PENDING, "second create not delayed");
+  auto next = peer.late.value();
+  check(first.sequence == 2 && next.sequence == 2 && first.number != next.number,
+      "did not compete with fresh pairs in the same slot");
+  verify(b, wait);
+}
+
+void releaseDuringRetry(kj::WaitScope& wait) {
+  Bucket b;
+  Store a(b, "a"), peer(b, "peer");
+  delayCreates(a, peer, "b", wait);
+  auto first = a.late.value();
+  auto winner = peer.late.value();
+  Actor retry(b, first);
+  retry.settle(wait);
+  retry.until(wait, "create");
+  check(retry.store.reads == std::vector<uint64_t>{2} && !b.claims.contains(2),
+      "retry did not read the empty slot");
+  deliver(peer, wait);
+  releaseHostname(a, first).wait(wait);
+  check(b.tenants.at("a").hostnames.empty(), "release did not withdraw the first pair");
+  verify(b, wait);
+  check(retry.finish(wait) == Result::TAKEN, "racing retry did not lose");
+  auto& pairs = b.tenants.at("b").hostnames;
+  check(pairs.contains(host) && pairs.at(host) == HostnamePair{winner.number, winner.sequence} &&
+      b.tenants.at("a").hostnames.empty(), "retry disturbed the winning pair");
+  deliver(a, wait);
+  check(b.claims.size() == 2 && describe(b.claims.at(2)) == describe(winner),
+      "retry or late delivery overwrote the winning claim");
+}
+
 // Both conditional creates can outlive their callers. Start after both
 // read-backs missed. Deliver either request independently of each retry
 // and a release of the first pair. For one tenant the second add needs
@@ -758,21 +800,9 @@ void outstandingCreates(kj::WaitScope& wait) {
     std::string order = "ABRXY";
     do {
       Bucket b;
-      seed(b);
       Store a(b, "a"), peer(b, "peer"), retry(b, "retry");
-      auto initial = b.claims.at(1);
-      releaseHostname(a, initial).wait(wait);
-      check(b.claims.contains(1) && describe(b.claims.at(1)) == describe(initial),
-          "release lost the first claim");
-      a.loss = peer.loss = Loss::BEFORE_CREATE;
-      check(addHostname(a, "a", host).wait(wait) == Result::PENDING, "first create not delayed");
+      delayCreates(a, peer, second, wait);
       auto first = a.late.value();
-      if (second == "a") releaseHostname(a, first).wait(wait);
-      check(addHostname(peer, second, host).wait(wait) == Result::PENDING, "second create not delayed");
-      auto next = peer.late.value();
-      check(first.sequence == 2 && next.sequence == 2 && first.number != next.number,
-          "did not compete with fresh pairs in the same slot");
-      verify(b, wait);
       bool refused = false;
       for (char event: order) {
         auto history = b.claims;
@@ -1151,6 +1181,7 @@ int main() {
   retryDuringRepair(wait, true);
   staleRetry(wait);
   outstandingCreates(wait);
+  releaseDuringRetry(wait);
   lateManifest(wait);
   schedules(wait);
 }
