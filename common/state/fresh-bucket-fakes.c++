@@ -48,12 +48,15 @@ kj::Promise<std::optional<BucketError>> checkBucket(MarkerStore& store, uint64_t
     co_return BucketError::WRONG_CLUSTER;
   if (co_await store.exists(Marker::LEGACY_CLUSTER)) co_return BucketError::LEGACY_MARKER;
   if (co_await store.exists(Marker::LEGACY_ROOT)) co_return BucketError::LEGACY_MARKER;
-  bool unknown = false;
+  std::optional<BucketError> error;
   co_await store.visitFeatures([&](const Feature& feature) {
-    if (!local.known.contains(feature.name) && (access == Access::REWRITE || feature.kind == Feature::MUST_UNDERSTAND))
-      unknown = true;
+    if (error) return;
+    if (feature.format != marker->format) error = BucketError::FORMAT;
+    else if (!local.known.contains(feature.name) &&
+        (access == Access::REWRITE || feature.kind == Feature::MUST_UNDERSTAND))
+      error = BucketError::UNKNOWN_FEATURE;
   });
-  if (unknown) co_return BucketError::UNKNOWN_FEATURE;
+  if (error) co_return error;
   store.rememberClusterId(marker->clusterId);
   co_return std::nullopt;
 }

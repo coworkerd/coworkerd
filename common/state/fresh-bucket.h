@@ -45,8 +45,16 @@ public:
       : objects(objects), exclusion(&exclusion) {}
 
   kj::Promise<bool> clusterEmpty() override {
-    requireExclusion();
-    co_return !(co_await objects.hasAny(clusterPrefix()));
+    ListingProgress progress;
+    std::string token;
+    do {
+      requireExclusion();
+      auto page = co_await objects.listPage(clusterPrefix(), 1000, std::move(token));
+      progress.advance(page.nextToken);
+      if (!page.objects.empty() || !page.commonPrefixes.empty()) co_return false;
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+    co_return true;
   }
   kj::Promise<bool> createOnce(Bucket bucket) override {
     // Recheck at dispatch in case another entry appeared while suspended.
@@ -55,6 +63,8 @@ public:
     requireExclusion();
     // Preserve the transport's write-outcome detail for the marker reader.
     auto result = co_await objects.createOnce(key(Marker::BUCKET), encodeBucket(bucket));
+    // Only 412 proves presence. A competing create behind a 409 can still fail.
+    requireStorage(result.created || result.status == 412, "bucket marker creation unresolved");
     co_return result.created;
   }
   kj::Promise<std::optional<Bucket>> read() override {
@@ -66,7 +76,11 @@ public:
     co_return marker;
   }
   kj::Promise<bool> exists(Marker legacy) override {
-    return objects.exists(key(legacy));
+    // A HEAD 404 cannot distinguish a missing key from a missing bucket.
+    auto response = co_await objects.get(key(legacy));
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
+    requireStorage(response.status == 200, "cannot read legacy marker");
+    co_return true;
   }
   kj::Promise<void> visitFeatures(std::function<void(const Feature&)> visit) override {
     ListingProgress progress;
