@@ -29,13 +29,14 @@ let index = 0;
 const ops = ['first-open', 'cut-before', 'cut-after', 'cut-answer', 'read', 'serve'];
 if (mode === 'early') ops.splice(4, 0, 'commit');
 if (mode === 'unanswered') ops.splice(3, 1);
-if (input[10] === 'guarded') ops.push('admission-before', 'admission-granted', 'admission-live', 'local-commit');
+if (mode === 'paired') assert.equal(input[10], 'paired');
+if (['guarded', 'paired'].includes(input[10])) ops.push('admission-before', 'admission-granted', 'admission-live', 'local-commit');
 if (input[10] !== 'open') ops.push('commit', 'confirmed', 'small-log-before', 'small-log-after');
 if (mode === 'missing') ops.pop();
 for (const operation of ops) {
   const receiptId = String(++index);
   const detail = {instance:input[8],term:input[9],key:'cut',through:'3',etag:'"exact"',offset:'7',size:'19'};
-  if (index > 6 && input[10] === 'guarded') {
+  if (index > 6 && ['guarded', 'paired'].includes(input[10])) {
     detail.walOpen = mode === 'stale' && operation === 'admission-live' ? '1' : '18446744073709551614';
     detail.walSequence = mode === 'replaced' && operation === 'confirmed' ? '8' : '7';
   }
@@ -108,11 +109,11 @@ test('the write attempt requires a complete publication response after service',
 });
 
 test('guarded delivery stays bound to the original WAL open and proposal', async t => {
-  for (const mode of ['guarded', 'stale', 'replaced']) {
+  for (const mode of ['guarded', 'paired', 'stale', 'replaced']) {
     const { worker, options } = await fixture(t, mode);
     await withBarriers(mode, async b => {
-      const run = oxOpen(worker, b, { ...options, write: 'guarded' });
-      if (mode !== 'guarded') {
+      const run = oxOpen(worker, b, { ...options, write: mode === 'paired' ? 'paired' : 'guarded' });
+      if (mode !== 'guarded' && mode !== 'paired') {
         await assert.rejects(run, /different WAL attempt/);
         assert.ok(!b.events.some(e => e.step.operation === 'small-log-before'));
         return;

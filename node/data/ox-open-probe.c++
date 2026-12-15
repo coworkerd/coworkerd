@@ -1,6 +1,7 @@
 // Isolated worker for the cluster fixture. The parent owns the disposable
 // bucket and the image directory. The node executable has no test channel.
 #include "open-image.h"
+#include "ox-peer-probe.h"
 #include "owner-stream.h"
 #include "owner-writes.h"
 #include "bucket-terms.h"
@@ -53,7 +54,7 @@ struct Disk final: LocalDatabase {
   }
 };
 
-// One actual kernel delivery in the isolated single-owner fixture. The
+// One actual kernel delivery in the isolated fixture. The
 // frame copy is private to the case and never goes on the event pipe.
 struct Delivery final: OwnerIO {
   Disk& local;
@@ -92,8 +93,16 @@ struct Delivery final: OwnerIO {
     return bytes;
   }
   kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
-  kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_UNREACHABLE; }
-  void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
+  AppendSender* sender = nullptr;
+  std::optional<kj::Promise<void>>* notification = nullptr;
+  kj::Promise<void> send(std::string peer, const Commit& commit, bool prefixInBucket) override {
+    KJ_REQUIRE(sender != nullptr);
+    return sender->send(std::move(peer), commit, prefixInBucket);
+  }
+  void uploaded(std::string peer, const Database& db, Term term, uint64_t n) override {
+    KJ_REQUIRE(sender != nullptr && notification != nullptr && n == number);
+    notification->emplace(sender->uploaded(std::move(peer), db, term, n).eagerlyEvaluate(nullptr));
+  }
 };
 
 // A guarded test starts the writer separately. Its synchronous WAL
@@ -160,8 +169,6 @@ struct GuardedWrite {
 };
 
 void run() {
-  auto io = kj::setupAsyncIo();
-  auto& wait = io.waitScope;
   ObjectStoreConfig config;
   auto port = line();
   KJ_REQUIRE(port.find_first_not_of("0123456789") == std::string::npos);
@@ -177,7 +184,12 @@ void run() {
   auto instance = line();
   Term epoch{WRITE_GENERATION, std::stoull(line())};
   auto action = line();
-  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded");
+  bool paired = action == "paired";
+  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired);
+  std::optional<probe::PartnerProcess> partner;
+  if (paired) partner.emplace(expected, db, instance, epoch);
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
   KJ_REQUIRE(expected.format == state::integration::FORMAT, "unexpected fixture bucket format");
   state::integration::SetupStore<ObjectStore> reader(objects);
@@ -234,8 +246,12 @@ void run() {
   local.save({epoch, image.plan().through, image.checksum()});
   if (action != "open") {
     auto record = terms.latest(shard).wait(wait);
-    KJ_REQUIRE(record.has_value() && record->partners.empty() && !record->confirmations &&
-        latest(epoch).wait(wait) && image.boundary());
+    KJ_REQUIRE(record.has_value() && latest(epoch).wait(wait) && image.boundary());
+    if (paired) {
+      KJ_REQUIRE(record->partners == std::vector{probe::partner.nodeId} && record->confirmations == 1);
+    } else {
+      KJ_REQUIRE(record->partners.empty() && !record->confirmations);
+    }
     auto prefix = *image.boundary();
     prefix.term = epoch;
     Delivery delivery(local, fs->getCurrent(), nextImage->get(), boundary, {prefix, image.checksum()});
@@ -254,11 +270,33 @@ void run() {
     };
     hooks.latest = latest;
     UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
+    kj::Own<kj::AsyncIoStream> socket;
+    std::optional<CoarseTwoPartyClient> client;
+    std::optional<AppendSender> sender;
+    std::optional<kj::Promise<void>> notification;
     OwnerStream stream(image, *record, {}, holder, objects, expected, delivery, *budget,
         defaultPendingLimits(1000), policy, std::move(hooks), std::move(recovered), directory.objects);
+    if (paired) {
+      socket = io.lowLevelProvider->wrapSocketFd(partner->takeSocket());
+      client.emplace(*socket);
+      sender.emplace(*record, expected, AppendSender::Hooks{
+        [&](std::string id) -> kj::Promise<AppendSender::Peer> {
+          KJ_REQUIRE(id == probe::partner.nodeId);
+          return AppendSender::Peer{{{id, expected.clusterId, {}}, probe::partner.nodeEpoch},
+              client->bootstrap().castAs<rpc::DataPeer>(), {2, 2}};
+        },
+        [&](const TermRecord& owner, const Member& target) {
+          return owner == *record && target == probe::partner && delivery.openAndLeased(owner);
+        },
+        [&](std::string id, rpc::Position::Reader pos) { stream.owner().confirm(std::move(id), pos); },
+        [&](std::string id, rpc::Position::Reader pos) { stream.owner().resume(std::move(id), pos); }
+      });
+      delivery.sender = &*sender;
+      delivery.notification = &notification;
+    }
     boundary.serve(store, image).wait(wait);
     std::optional<GuardedWrite> guard;
-    if (action == "guarded") {
+    if (action == "guarded" || paired) {
       auto cut = holder.answeredCut(db);
       KJ_REQUIRE(cut.has_value());
       guard.emplace(image, FileKey{db, *cut}, holder, stream, policy, wait);
@@ -289,9 +327,14 @@ void run() {
     FileKey file{db, {File::SMALL_LOG, delivery.number, delivery.number, epoch}};
     stream.publish(file, [&](OpenEvent event) { return boundary.emit(std::move(event)); }).wait(wait);
     KJ_REQUIRE(stream.owner().unuploaded(0, 1).empty());
+    if (paired) {
+      KJ_REQUIRE(notification.has_value());
+      notification->wait(wait);
+    }
   } else {
     boundary.serve(store, image).wait(wait);
   }
+  if (partner) partner->finish();
   KJ_REQUIRE(local.served);
   nextImage->commit();
 }

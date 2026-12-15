@@ -12,13 +12,13 @@ export async function oxOpen(binary, barriers, {
   node, requestId, database, attempt, instance, term, directory, bucket, write = false,
 }) {
   assert.equal(database.number, 0, 'this probe opens a root');
-  assert.ok(write === true || write === false || write === 'guarded', 'unknown write mode');
-  const guarded = write === 'guarded';
+  assert.ok(write === true || write === false || write === 'guarded' || write === 'paired', 'unknown write mode');
+  const guarded = write === 'guarded' || write === 'paired';
   const work = { requestId, database };
   const parent = oxPosition(work);
   const input = [bucket.port, bucket.name, bucket.accessKey, bucket.secretKey, bucket.format,
     bucket.clusterId, database.namespaceId, database.objectId, instance, term,
-    guarded ? 'guarded' : write ? 'write' : 'open'];
+    guarded ? write : write ? 'write' : 'open'];
   assert.ok(input.every(v => v != null && String(v) && !/[\r\n\0]/.test(v)), 'invalid worker input');
   assert.ok(/^ox-[a-z0-9-]+$/.test(bucket.name), 'expected disposable bucket');
   const channel = oxReceiver(barriers, node);

@@ -77,6 +77,24 @@ The isolated test driver owns the writer process and its cleanup. The
 worker exits on refusal or uncertainty. Testing recovery of an uncertain
 reservation uses the longer-lived owner ledger in `data-owner-publication`.
 
+### One partner in a separate process
+
+Pass `write: 'paired'` with the same files and holds. Seed an OPEN term
+for `owner` at epoch 1 with one partner `second` and one required vote.
+The fixture supplies the partner identity at epoch 2 and a compatible
+generation on a private socket. It runs the partner log in another process.
+The partner accepts one guarded root commit with a verified prior prefix.
+The fixture uses the 64 MiB record ceiling. A two-frame write on 4 KiB
+pages sends 8,240 bytes including both frame headers.
+
+At `confirmed`, compare `partner.frames` with `next.frames`. The partner
+flushes the copy and its directory before answering. Keep the owner upload
+held and check that `partner.notice` is absent. After successful exit its
+two decimal fields are the uploaded commit number and the post-checksum
+that the partner saved for that commit. This tests the existing Cap’n Proto
+transport with fixed session identities. It does not test cluster sign-in,
+partner restart or the daemon’s disk journal.
+
 ## Inspecting names
 
 Build the test target `coworkerd-data-ox-keys`. Give `oxKeys(binary, names,
