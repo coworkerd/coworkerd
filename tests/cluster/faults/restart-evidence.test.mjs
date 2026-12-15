@@ -286,22 +286,29 @@ test('the first write on a matching WAL delivers just the new frames and waits f
 test('the published WAL determines the owner checksum through the final commit marker', async () => {
   const events = await trace('process');
   const owner = checkRestart(events, 'shard', 'process');
-  function check(first, last, postChecksum = after) {
-    const bytes = Buffer.concat([first, last]);
+  function check(parts, postChecksum = after) {
+    const bytes = Buffer.concat(parts);
     const capture = { prepared: wal.prepared, file: Buffer.concat([wal.prepared, bytes]),
       receiver: { takeFrames: () => Buffer.from(bytes) } };
-    const rows = change(events, 'commit', e => ({ ...e, detail: { ...e.detail, postChecksum } }));
+    const published = change(events, 'wal-published', e =>
+      ({ ...e, detail: { ...e.detail, endFrame: match.position.frames + parts.length } }));
+    const rows = change(published, 'commit', e => ({ ...e, detail: { ...e.detail, postChecksum } }));
     checkOpen(rows, owner, { ...match, wal: capture });
   }
   const page = (number, count) => frame(number, count, 4);
-  check(updated, page(2, 2), checksum([a, Buffer.alloc(512, 4)]));
-  check(updated, page(1, 1), checksum([Buffer.alloc(512, 4)]));
-  assert.throws(() => check(updated, page(1, 1)), /commit result/);
-  assert.throws(() => check(updated, page(3, 0)), /invalid commit size/);
-  assert.throws(() => check(updated, page(3, 5)), /invalid commit size/);
-  assert.throws(() => check(recovered[1], added), /multiple commits/);
-  assert.throws(() => check(updated, page(0, 3)), /invalid page number/);
-  assert.throws(() => check(updated, page(4, 4)), /missing commit page/);
+  const replaced = checksum([a, Buffer.alloc(512, 4)]);
+  check([frame(1, 0, 'A'), updated, added]);
+  check([page(2, 2)], replaced);
+  check([updated, page(2, 2)], replaced);
+  check([updated, page(1, 1)], checksum([Buffer.alloc(512, 4)]));
+  assert.throws(() => check([updated, page(1, 1)]), /commit result/);
+  assert.throws(() => check([updated, page(3, 0)]), /invalid commit size/);
+  assert.throws(() => check([updated, page(3, 5)]), /invalid commit size/);
+  assert.throws(() => check([recovered[1], added]), /multiple commits/);
+  // The extra marker leaves the final page image unchanged.
+  assert.throws(() => check([updated, frame(2, 2, 3), added]), /multiple commits/);
+  assert.throws(() => check([updated, page(0, 3)]), /invalid page number/);
+  assert.throws(() => check([updated, page(4, 4)]), /missing commit page/);
 });
 
 test('alarm reads only the needed suffix, including every byte across overlapping responses', async () => {
