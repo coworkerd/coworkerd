@@ -111,7 +111,8 @@ test('two-peers shares a clean project and runs once in a fresh one after a forw
     this.reserved = 0;
   });
   t.mock.method(Cluster.prototype, 'reportMemory', async () => {});
-  t.mock.method(Cluster.prototype, 'diagnostics', async (name, error) => failures.push([name, error.code]));
+  t.mock.method(Cluster.prototype, 'diagnostics', async (name, error) =>
+    failures.push([name, error.code, error.actual, error.expected]));
   t.mock.method(Cluster.prototype, 'state', async function (node) {
     return { webSockets: { inUse: 0, execution: { open: 0 },
       homeFrames: { reservedBytes: node === 'node-2' ? this.reserved : 0 } } };
@@ -137,7 +138,7 @@ test('two-peers shares a clean project and runs once in a fresh one after a forw
   assert.deepEqual(releases.splice(0), ['/forwarded/release', '/two-peers/release']);
   leak = true;
   assert.equal(await run(), 1);
-  assert.deepEqual(failures, [[first, 'ERR_ASSERTION']]);
+  assert.deepEqual(failures, [[first, 'ERR_ASSERTION', 1, 0]]);
   assert.equal(starts.length, 3);
   assert.deepEqual(calls, [['forwarded', starts[1]], ['two-peers', starts[2]]]);
   assert.deepEqual(releases, ['/forwarded/release', '/two-peers/release']);
@@ -147,13 +148,16 @@ test('two-peers shares a clean project and runs once in a fresh one after a forw
 test('busy handoffs reject an unreleased hold and stale gates before the next upgrade', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'handoff-gates-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const cluster = { nodes, durableLifecycleGate: dir, signal: new AbortController().signal };
+  const cluster = {
+    nodes, durableLifecycleGate: dir, signal: new AbortController().signal,
+    async state() { return { webSockets: { inUse: 0, execution: { open: 0 }, homeFrames: { reservedBytes: 0 } } }; },
+  };
   const { selected } = (await projects()).find(p => p.names.includes('websocket-parked-busy-forwarded'));
   const [[, first], [, second]] = selected;
   let upgrades = 0;
   const fixture = { exercise() { ++upgrades; return new URL('ws://fixture.test/busy/'); } };
   t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 409 }));
-  await assert.rejects(first(cluster, fixture), /release the home/);
+  await assert.rejects(first(cluster, fixture), { code: 'ERR_ASSERTION', actual: 409, expected: 204 });
   for (const name of ['hold-socket-handoff-ack', 'hold-socket-handoff-write', 'socket-handoff-write-held',
     'signal-socket-handoff-write', 'hold-socket-handoff-client-write']) {
     const path = join(dir, name);
