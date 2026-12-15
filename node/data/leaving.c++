@@ -361,7 +361,10 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
   }
 
   // Step 2: Notify owners we are a partner of so affected owners switch promptly.
-  co_await notifyOwners(io, plan, 0);
+  // A delayed reply must not hold up the partner drain, which may first read
+  // a missing predecessor page size from the bucket (§§6.3, 6.4). Retirement
+  // still waits for every notice.
+  auto notified = notifyOwners(io, plan, 0).eagerlyEvaluate(nullptr);
 
   // Step 3: Settle every partner append admitted prior to closure before uploading.
   co_await io.settleAdmittedAppends();
@@ -377,6 +380,7 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
   // Step 5: Drain all records held as a partner for other owners (checking
   // namespace deletion, publishing partner due-now alarm hints first, then uploading).
   co_await drainPartnerRecordsForDeparture(io, self);
+  co_await notified;
 
   // Step 6: Drain and release post-exclusion currently owned shards AND any
   // retained owner logs / unsettled release obligations from prior terms.
