@@ -1,6 +1,7 @@
 #pragma once
 
 #include "locator-recovery.h"
+#include "partner-log.h"
 #include "term-membership.h"
 #include "object-store.h"
 
@@ -11,6 +12,42 @@
 #include <utility>
 
 namespace coworkerd::data {
+
+struct TermCodecs {
+  uint64_t format;
+  auto encodeTerm(const TermRecord& record) const { return data::encodeTerm(record, format); }
+  auto encodeStart(Start start) const { return data::encodeStart(start, format); }
+  auto decodeTerm(std::string_view bytes) const { return data::decodeTerm(bytes, format); }
+  auto decodeStart(std::string_view bytes) const { return data::decodeStart(bytes, format); }
+  auto decodeRelease(std::string_view bytes) const { return data::decodeRelease(bytes, format); }
+};
+
+// Local recovery must go through the same durable append fence as remote
+// finish. Reading the list of uploaded databases directly would skip it.
+class TermLogPages final: public PagedTermPartners {
+public:
+  using Remote = std::function<kj::Promise<std::optional<PartnerPage>>(
+      std::string, Shard, Term, Term, std::string)>;
+  TermLogPages(std::string self, PartnerLog& log, uint32_t shardCount, uint32_t limit, Remote remote)
+      : PagedTermPartners([shardCount](const Object& object, const Shard& scope) {
+          return object.namespaceId == scope.namespaceId && shardOf(object.objectId, shardCount) == scope.number;
+        }), self(std::move(self)), log(log), limit(limit), remote(std::move(remote)) {
+    KJ_REQUIRE(!this->self.empty() && shardCount && limit, "invalid partner page binding");
+  }
+
+  kj::Promise<std::optional<PartnerPage>> finishPage(
+      std::string id, Shard shard, Term old, Term successor, std::string cursor) override {
+    if (id != self) return remote(std::move(id), std::move(shard), old, successor, std::move(cursor));
+    return log.finish(std::move(shard), old, successor, std::move(cursor), limit)
+        .then([](PartnerPage page) { return std::optional{std::move(page)}; });
+  }
+
+private:
+  std::string self;
+  PartnerLog& log;
+  uint32_t limit;
+  Remote remote;
+};
 
 // Bind one acquisition to its namespace, tenant mapping, cluster and local
 // membership epoch. The same bindings apply to background acquisitions.

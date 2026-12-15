@@ -1,4 +1,7 @@
 #include "bucket-terms.h"
+#include "append-transfer.h"
+
+#include <capnp/message.h>
 #include "departure.h"
 #include "state/bucket-marker.h"
 #include "test-listing-progress.h"
@@ -17,26 +20,7 @@ const Shard shard{std::string(64, 'a'), 3}, other{std::string(64, 'b'), 3};
 const Member self{"local", 19};
 const std::vector<Member> original{self, {"peer", 26}};
 
-// The standalone target uses the public data types and the incoming
-// term-store contract until the term implementation lands.
-struct TestTermStore {
-  enum class Creation { MATCH, CONFLICT, STALE_MEMBERSHIP, STALE_PARTNERS };
-  using CheckPartners = std::function<bool()>;
-  virtual ~TestTermStore() = default;
-  virtual kj::Promise<bool> active(Shard) = 0;
-  virtual kj::Promise<void> checkMarker() = 0;
-  virtual kj::Promise<std::optional<TermRecord>> latest(Shard) = 0;
-  virtual kj::Promise<std::optional<TermRecord>> previous(Shard, uint64_t) = 0;
-  virtual kj::Promise<bool> membershipCurrent(Shard, std::span<const Member>) = 0;
-  virtual kj::Promise<Creation> createTerm(
-      TermRecord, std::optional<std::span<const Member>>, CheckPartners) = 0;
-  virtual kj::Promise<Start> createStart(Shard, uint64_t, Start) = 0;
-  virtual kj::Promise<std::optional<Start>> start(Shard, uint64_t) = 0;
-  virtual kj::Promise<std::optional<Release>> release(Shard, uint64_t) = 0;
-  virtual bool fenced(const TermRecord&) const = 0;
-  virtual kj::Promise<bool> declaredLost(std::string) = 0;
-};
-using Creation = TestTermStore::Creation;
+using Creation = TermStore::Creation;
 
 void expect(bool ok, const char* reason) {
   if (!ok) throw std::runtime_error(reason);
@@ -56,7 +40,7 @@ TermRecord proposal() {
       Member{"previous", 8}, 8, {"peer"}, 1};
 }
 
-// Keep the test independent of the term module. The decoder deliberately
+// For the byte identity tests this decoder deliberately
 // ignores suffixes so a decoded identity alone cannot prove a create.
 struct Records {
   std::string encodeTerm(const TermRecord& record) const { return "proposal-" + record.nonce; }
@@ -149,7 +133,7 @@ struct Store {
   std::function<kj::Promise<void>()> marker = [] { return kj::READY_NOW; };
   template <class Codec = Records>
   auto terms(Codec codec = {}, Member owner = self) {
-    return BucketTerms<Store, Codec, TestListingProgress, TestTermStore>(*this, std::move(codec), shard, owner, {
+    return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, {
       [this] { return live; },
       [this]() -> kj::Promise<void> { ++markers; return marker(); },
       [this]() -> kj::Promise<bool> { ++checks; return active; },
@@ -169,6 +153,148 @@ struct Store {
 
 // Only the store and the binding normally supplied by the node are
 // substitutes. The bucket checks and the term adapter are the real ones.
+struct FinishDisk final: PartnerIO {
+  Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
+  Term epoch{WRITE_GENERATION, 1};
+  bool closed = false, pageSent = false, hint = false, uploaded = false;
+  unsigned writes = 0;
+  std::optional<Commit> held;
+  PartnerPosition first{db, shard.number, epoch, 1};
+  bool diskFull() const override { return false; }
+  bool membershipValid() const override { return true; }
+  PartnerNamespace namespaceState(std::string_view id) const override {
+    KJ_REQUIRE(id == shard.namespaceId);
+    return {PartnerNamespace::REGISTERED, 4};
+  }
+  bool acceptsRecord(rpc::Append::Reader) const override { return true; }
+  kj::Promise<void> appendAndFlush(const Commit& commit, bool, uint64_t) override {
+    ++writes;
+    held = commit;
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> fenceAndFlush(Shard scope, Term t) override {
+    KJ_REQUIRE(scope == shard && t == epoch);
+    closed = true;
+    return kj::READY_NOW;
+  }
+  bool fenced(const Shard& scope, Term t) const override { return scope == shard && t == epoch && closed; }
+  bool admissionClosed() const override { return false; }
+  std::optional<PartnerRecovery> lookup(const PartnerPosition&) const override {
+    if (!held) return {};
+    return PartnerRecovery{first, 0, 0, 1, 1};
+  }
+  RecoveryPage recover(const std::optional<PartnerScope>& scope, std::string, uint32_t) const override {
+    if (scope) { KJ_REQUIRE(scope->first == shard && scope->second == epoch); }
+    if (held) return {{{first, 0, 0, 1, 1}}, {}};
+    return {};
+  }
+  Commit readCommit(const PartnerPosition& pos) const override {
+    KJ_REQUIRE(held.has_value() && pos.database == db && pos.through == 1);
+    return *held;
+  }
+  kj::Promise<void> ensureHint(AlarmHint) override {
+    hint = true;
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> createSmallLog(FileKey file, std::string bytes) override {
+    KJ_REQUIRE(closed && hint && file.database == db && file.file.term == epoch && !bytes.empty());
+    uploaded = true;
+    return kj::READY_NOW;
+  }
+  kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool notice, uint64_t) override {
+    KJ_REQUIRE(uploaded && !notice && held.has_value() && pos.through == 1);
+    auto sum = held->postChecksum;
+    held.reset();
+    PartnerRecovery saved{first, 1, 0, 0, 0, sum};
+    saved.uploadedPageSize = 512;
+    return saved;
+  }
+  kj::Promise<PartnerPage> uploadedFor(Shard scope, Term t, std::string cursor, uint32_t limit) override {
+    KJ_REQUIRE(scope == shard && t == epoch && cursor.empty() && limit == 1 && uploaded && !held);
+    pageSent = true;
+    return PartnerPage{self.nodeId, shard, epoch, {db}, {}};
+  }
+  kj::Promise<void> discardDeleted(PartnerPosition) override { KJ_FAIL_REQUIRE("unexpected deletion"); }
+  kj::Promise<void> settleFailedAppend(PartnerPosition) override { KJ_FAIL_REQUIRE("unexpected failure"); }
+  kj::Promise<void> closeAdmissionAndFlush() override { KJ_FAIL_REQUIRE("unexpected departure"); }
+};
+
+void finishBeforeOpen(kj::WaitScope& wait) {
+  Store store;
+  store.current = {self};
+  store.listed = 1;
+  TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), "first", 10,
+      {}, 0, {self.nodeId}, 1};
+  TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), "takeover", 12, old.owner, 1, {}, 0};
+  state::Bucket expected{37, std::string(32, 'a')};
+  TermCodecs codec{expected.format};
+  store.bucket[name(1)] = codec.encodeTerm(old);
+  store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
+  store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
+  auto terms = store.terms(codec);
+  FinishDisk disk;
+  PartnerLog log(self.nodeId, disk, 30000, 68ull << 20, ltx::codec());
+  TermLogPages pages(self.nodeId, log, 4, 1, {});
+  auto receiver = AppendReceiver::bind(log, {expected, {{old.owner.nodeId, expected.clusterId, {}},
+      old.owner.nodeEpoch}, [](rpc::Sender::Reader) { return true; },
+      [&](const PartnerPosition& pos) { return pos.database == disk.db && pos.term == disk.epoch; },
+      [] { return 1; }, {2, 2}});
+  uint64_t previous = 0;
+  auto append = [&](uint64_t n) {
+    capnp::MallocMessageBuilder message;
+    auto sender = message.initRoot<rpc::Sender>();
+    sender.setNodeId(old.owner.nodeId.c_str());
+    sender.setNodeEpoch(old.owner.nodeEpoch);
+    sender.setClusterId(expected.clusterId.c_str());
+    auto sink = receiver.open(sender);
+    auto call = sink.appendRequest();
+    auto part = call.initPart();
+    auto pos = part.initPosition();
+    auto scope = pos.initShard();
+    scope.setNamespaceId(shard.namespaceId.c_str());
+    scope.setGeneration(disk.epoch.generation);
+    scope.setTerm(disk.epoch.number);
+    scope.setShard(shard.number);
+    auto db = pos.initDatabase();
+    db.setObjectId(disk.db.object.objectId.c_str());
+    db.setNumber(disk.db.number);
+    pos.setCommit(n);
+    std::string frame(24, 0);
+    frame[3] = frame[7] = 1;
+    frame.append(512, char(n));
+    auto sum = ltx::pageChecksum(1, std::string_view(frame).substr(24));
+    part.setPageSize(512);
+    part.setUnixMs(12);
+    part.setPreChecksum(previous);
+    previous = ltx::databaseChecksum(512, {&sum, 1});
+    part.setPostChecksum(previous);
+    part.setPrefixInBucket(true);
+    part.setTotalBytes(frame.size());
+    part.setFrames(kj::arrayPtr(frame.data(), frame.size()).asBytes());
+    return call.send().wait(wait).getResult().which();
+  };
+  expect(append(1) == rpc::AppendResult::CONFIRMED && disk.writes == 1, "control write failed");
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  bool atOpen = false, due = false;
+  store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+    atOpen = true;
+    co_await gate.promise;
+    co_return clue;
+  };
+  auto takeover = takeOver(terms, pages, next, store.current,
+      [&](Shard scope, Term t, std::vector<Database> dbs) -> kj::Promise<void> {
+        due = disk.pageSent && scope == shard && t.number == next.number && dbs == std::vector{disk.db};
+        return kj::READY_NOW;
+      });
+  expect(!takeover.poll(wait) && due && atOpen && !store.bucket.contains(name(2, EpochKey::START)),
+      "did not hold OPEN after the final page");
+  expect(append(2) == rpc::AppendResult::REFUSED && disk.writes == 1 && disk.closed &&
+      !store.bucket.contains(name(2, EpochKey::START)), "old partner confirmed after finish");
+  gate.fulfiller->fulfill();
+  expect(takeover.wait(wait).status == Takeover::OPEN && terms.start(shard, 2).wait(wait) == Start::OPEN,
+      "successor failed to open");
+}
+
 struct MarkerReader final: state::MarkerStore {
   const state::Bucket expected{37, std::string(32, 'a')};
   state::Bucket visible = expected;
@@ -779,6 +905,7 @@ int main() {
   kj::WaitScope wait(loop);
   evidence(wait);
   locatorBeforeOpen(wait);
+  finishBeforeOpen(wait);
   markerBeforeTerm(wait);
   locatorRaces(wait);
   restartBeforeOpen(wait, true);
