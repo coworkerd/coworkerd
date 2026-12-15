@@ -131,23 +131,51 @@ void run() {
     hooks.latest = latest;
     UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
     std::optional<probe::Link> link;
-    std::optional<AppendSender> sender;
-    std::optional<kj::Promise<void>> notification;
-    OwnerStream stream(image, *record, {}, holder, objects, expected, delivery, *budget,
-        defaultPendingLimits(1000), policy, std::move(hooks), std::move(recovered), directory.objects);
+    auto failed = kj::newPromiseAndFulfiller<Confirmation>();
+    auto notification = kj::newPromiseAndFulfiller<void>();
+    std::shared_ptr<OwnerDelivery> outbound;
+    OwnerLog* log = nullptr;
     if (paired) {
       link.emplace(io, partner->takeSocket(), expected, *record);
-      sender.emplace(*record, expected, AppendSender::Hooks{
-        [&](std::string id) { return link->connect(std::move(id)); },
-        [&](const TermRecord& owner, const data::Member& target) {
-          return owner == *record && target == probe::partner && delivery.openAndLeased(owner);
+      outbound = std::make_shared<OwnerDelivery>(db, *record, expected, OwnerDelivery::Hooks{
+        [&](const std::string& name) { return link->resolve(name); },
+        [&](bool) { return delivery.openAndLeased(*record); },
+        [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
+          auto reply = co_await link->transfer(job, [&] { return delivery.openAndLeased(*record); })
+              .catch_([&](kj::Exception&& error) -> kj::Promise<TransferReply> {
+            if (failed.fulfiller->isWaiting()) failed.fulfiller->reject(error.clone());
+            return kj::mv(error);
+          });
+          if (std::holds_alternative<OwnerTransfer::Append>(job->message) &&
+              reply.kind != TransferReply::CONFIRMED && failed.fulfiller->isWaiting()) {
+            failed.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired append did not confirm"));
+          }
+          if (auto notice = std::get_if<PartnerPosition>(&job->message)) {
+            KJ_REQUIRE(reply.kind == TransferReply::NONE);
+            if (notice->through == prefix.through) {
+              KJ_REQUIRE(notice->through + 1 == delivery.number);
+            } else {
+              KJ_REQUIRE(notice->through == delivery.number);
+              notification.fulfiller->fulfill();
+            }
+          }
+          co_return reply;
         },
-        [&](std::string id, rpc::Position::Reader pos) { stream.owner().confirm(std::move(id), pos); },
-        [&](std::string id, rpc::Position::Reader pos) { stream.owner().resume(std::move(id), pos); }
+        [&](std::string id, TransferReply::Kind kind, rpc::Position::Reader pos) {
+          KJ_REQUIRE(log);
+          if (kind == TransferReply::CONFIRMED) log->confirm(std::move(id), pos);
+          else if (kind == TransferReply::RESUME) log->resume(std::move(id), pos);
+        },
+        [&]() -> kj::Promise<void> {
+          notification.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired notice failed"));
+          return kj::NEVER_DONE;
+        }
       });
-      delivery.sender = &*sender;
-      delivery.notification = &notification;
     }
+    OwnerStream stream(image, *record, {}, holder, objects, expected, delivery, *budget,
+        defaultPendingLimits(1000), policy, std::move(hooks), std::move(recovered), directory.objects,
+        {}, {}, std::move(outbound));
+    log = &stream.owner();
     boundary.serve(store, image).wait(wait);
     std::optional<GuardedWrite> guard;
     if (action == "guarded" || paired) {
@@ -171,7 +199,10 @@ void run() {
     auto ticket = guard
         ? guard->writes.take(*attempt, guard->request.firstFrame, payload.pageSize, payload.frames)
         : std::get<Ticket>(stream.owner().reserve(delivery.recordBytes(payload)));
-    auto answer = stream.owner().append(std::move(ticket), std::move(payload), 1000).wait(wait);
+    // The fixture has exactly one attempt and no retry clock. Surface
+    // a transport refusal immediately instead of hanging on the timer.
+    auto answer = stream.owner().append(std::move(ticket), std::move(payload), 1000)
+        .exclusiveJoin(kj::mv(failed.promise)).wait(wait);
     KJ_REQUIRE(answer == Confirmation::CONFIRMED);
     if (guard) {
       KJ_REQUIRE(guard->history.confirmed(db, epoch, delivery.number));
@@ -181,10 +212,7 @@ void run() {
     FileKey file{db, {File::SMALL_LOG, delivery.number, delivery.number, epoch}};
     stream.publish(file, [&](OpenEvent event) { return boundary.emit(std::move(event)); }).wait(wait);
     KJ_REQUIRE(stream.owner().unuploaded(0, 1).empty());
-    if (paired) {
-      KJ_REQUIRE(notification.has_value());
-      notification->wait(wait);
-    }
+    if (paired) notification.promise.wait(wait);
   } else {
     boundary.serve(store, image).wait(wait);
   }

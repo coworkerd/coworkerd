@@ -82,13 +82,19 @@ reservation uses the longer-lived owner ledger in `data-owner-publication`.
 Pass `write: 'paired'` with the same files and holds. Seed an OPEN term
 for `owner` at epoch 1 with one partner `second` and one required vote.
 The fixture supplies the partner identity at epoch 2 and a compatible
-generation. The owner uses the node session adapter and the durable-log
-HTTP CONNECT dialer on a private socket pair. The partner process checks
-the requested purpose and protocol before starting Cap’n Proto. The
-fixture uses no signing keys or network listener.
+generation. OwnerDelivery and NodeSessions use the durable-log HTTP
+CONNECT dialer on a private socket pair. Both adapters run on the same
+loop in this fixture. The partner process checks the requested purpose
+and protocol before starting Cap’n Proto. The fixture uses no signing
+keys or network listener.
 The partner accepts one guarded root commit with a verified prior prefix.
 The fixture uses the 64 MiB record ceiling. A two-frame write on 4 KiB
 pages sends 8,240 bytes including both frame headers.
+
+The recovered prefix notice and the append share the pending CONNECT.
+Each opens its own sink. Inspect `partner.prefix` after exit for the
+opening position. It must be exactly one below the new commit. A
+refusal fails this single-attempt case immediately.
 
 At `confirmed`, compare `partner.frames` with `next.frames`. The partner
 flushes the copy and its directory before answering. Keep the owner upload
@@ -97,6 +103,13 @@ two decimal fields are the uploaded commit number and the post-checksum
 that the partner saved for that commit. This tests the existing Cap’n Proto
 transport with fixed session identities. It does not test cluster sign-in,
 partner restart or the daemon’s disk journal.
+
+In `data-node-sessions`, revoke a registration and restore the identical
+member before consuming the queued answer. Also cancel a dial, fence the
+owner between pieces and lose the session after the reply. None may
+deliver a vote. A gap must request a resend at its own position even
+when that callback cancels the original send. Hold a failed notice at 7
+and publish 9 then 8 during backoff. Only 9 should leave on retry.
 
 ## Inspecting names
 

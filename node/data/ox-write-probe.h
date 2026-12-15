@@ -51,16 +51,8 @@ struct Delivery final: OwnerIO {
     return bytes;
   }
   kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
-  AppendSender* sender = nullptr;
-  std::optional<kj::Promise<void>>* notification = nullptr;
-  kj::Promise<void> send(std::string peer, const Commit& commit, bool prefixInBucket) override {
-    KJ_REQUIRE(sender != nullptr);
-    return sender->send(std::move(peer), commit, prefixInBucket);
-  }
-  void uploaded(std::string peer, const Database& db, Term term, uint64_t n) override {
-    KJ_REQUIRE(sender != nullptr && notification != nullptr && n == number);
-    notification->emplace(sender->uploaded(std::move(peer), db, term, n).eagerlyEvaluate(nullptr));
-  }
+  kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_UNREACHABLE; }
+  void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
 };
 
 // A guarded test starts the writer separately. Its synchronous WAL

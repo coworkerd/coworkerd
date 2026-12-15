@@ -19,7 +19,11 @@ public:
   Receipt(Database db, Term term, const kj::Directory& directory)
       : db(std::move(db)), term(term), directory(directory) {}
 
-  bool complete() const { return number && notified; }
+  bool complete() const {
+    if (!number || prefix != number - 1 || !notified) return false;
+    auto stored = directory.openFile(kj::Path({"partner.prefix"}))->readAllText();
+    return stored == kj::str(number - 1);
+  }
   bool diskFull() const override { return false; }
   bool membershipValid() const override { return true; }
   PartnerNamespace namespaceState(std::string_view ns) const override {
@@ -31,6 +35,7 @@ public:
   }
   kj::Promise<void> appendAndFlush(const Commit& commit, bool prefix, uint64_t) override {
     KJ_REQUIRE(commit.database == db && commit.term == term && prefix && !number && commit.number);
+    KJ_REQUIRE(!this->prefix || this->prefix == commit.number - 1);
     save("partner.frames", commit.payload.frames);
     number = commit.number;
     before = commit.preChecksum;
@@ -38,7 +43,7 @@ public:
     return kj::READY_NOW;
   }
   std::optional<PartnerRecovery> lookup(const PartnerPosition&) const override {
-    if (!number) return {};
+    if (!number && !prefix) return {};
     return progress();
   }
   RecoveryPage recover(const std::optional<PartnerScope>&, std::string, uint32_t) const override {
@@ -46,15 +51,21 @@ public:
     return {{progress()}, {}};
   }
   kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool notice, uint64_t) override {
-    KJ_REQUIRE(number && pos.database == db && pos.shard == 0 && pos.term == term);
-    if (notice) {
+    KJ_REQUIRE(pos.database == db && pos.shard == 0 && pos.term == term && pos.through);
+    // The recovered prefix notice can race the first append. Persist
+    // it separately so it cannot impersonate the new upload.
+    if (notice && (!number || pos.through == number - 1)) {
+      KJ_REQUIRE(!prefix || prefix == pos.through);
+      if (!prefix) save("partner.prefix", std::to_string(pos.through));
+      prefix = pos.through;
+    } else if (notice) {
       KJ_REQUIRE(pos.through == number);
       if (!notified) {
         save("partner.notice", std::to_string(number) + " " + std::to_string(after));
         notified = true;
       }
     } else {
-      KJ_REQUIRE(pos.through == number - 1);
+      KJ_REQUIRE(number && pos.through == number - 1);
     }
     return progress();
   }
@@ -76,13 +87,14 @@ private:
   Database db;
   Term term;
   const kj::Directory& directory;
-  uint64_t number = 0, before = 0, after = 0;
+  uint64_t number = 0, before = 0, after = 0, prefix = 0;
   bool notified = false;
 
   PartnerRecovery progress() const {
+    if (!number) return {{db, 0, term, prefix}, prefix, prefix};
     PartnerPosition pos{db, 0, term, number};
     if (notified) return {pos, number, number, 0, 0, after};
-    PartnerRecovery held{pos, number - 1, 0, number, number};
+    PartnerRecovery held{pos, number - 1, prefix, number, number};
     if (number > 1) held.uploadedChecksum = before;
     return held;
   }
@@ -128,6 +140,7 @@ public:
   Link(kj::AsyncIoContext& io, kj::AutoCloseFd socket, const state::Bucket& expected, const TermRecord& open)
       : network(io.lowLevelProvider->wrapSocketFd(kj::mv(socket))), timer(io.provider->getTimer()),
         auth({}, open.owner.nodeId, timer), signer(auth, headers), clock(timer),
+        epoch(std::make_shared<const Member>(open.owner)),
         remote{{partner.nodeId, expected.clusterId, {}}, partner.nodeEpoch},
         sessions(expected, open.owner, open.instance, {
           [this]() -> const MemberTable& { return table; },
@@ -155,11 +168,17 @@ public:
     view = registrations.update(table);
   }
 
-  kj::Promise<DataSession> connect(std::string id) {
+  PeerIdentity resolve(const std::string& id) const {
     KJ_REQUIRE(id == partner.nodeId);
-    auto peer = co_await sessions.connect(remote);
-    KJ_REQUIRE(connections == 1, "reused socket reported another connection");
-    co_return kj::mv(peer);
+    return remote;
+  }
+
+  kj::Promise<TransferReply> transfer(std::shared_ptr<const OwnerTransfer> job, std::function<bool()> held) {
+    auto attempt = std::make_shared<const uint8_t>(0);
+    TransferGate gate{epoch, registrations.pair(epoch->nodeId, partner.nodeId), attempt};
+    auto reply = co_await sessions.transfer(std::move(job), gate, std::move(held));
+    KJ_REQUIRE(connections == 1 && gate.current() && reply.current(), "lost paired socket");
+    co_return reply;
   }
 
 private:
@@ -173,14 +192,24 @@ private:
   MemberTable table;
   PeerRegistrations registrations;
   PeerRegistrations::View view;
+  std::shared_ptr<const Member> epoch;
   PeerIdentity remote;
   kj::Maybe<kj::Rc<PeerSession>> session;
+  kj::Maybe<kj::ForkedPromise<kj::Rc<PeerSession>>> connecting;
   PeerEvents events;
   unsigned connections = 0;
   NodeSessions sessions;
 
   kj::Promise<kj::Rc<PeerSession>> dial(std::string id, std::string address, std::string identity) {
-    KJ_IF_SOME(saved, session) co_return saved.addRef();
+    // Match DurableLogPeers::session. A recovered-prefix notice and
+    // its first append share the pending CONNECT, never a sink.
+    KJ_IF_SOME(saved, session) return saved.addRef();
+    KJ_IF_SOME(pending, connecting) return pending.addBranch();
+    connecting = open(std::move(id), std::move(address), std::move(identity)).fork();
+    return KJ_ASSERT_NONNULL(connecting).addBranch();
+  }
+
+  kj::Promise<kj::Rc<PeerSession>> open(std::string id, std::string address, std::string identity) {
     auto result = co_await dialPeerSession(network, timer, headers, signer, {}, PEER_PURPOSE_DURABLE_LOG,
         0, messages, std::move(id), std::move(address), std::move(identity), 1);
     result->watchDisconnect(clock, [this] { events.lost(); });
