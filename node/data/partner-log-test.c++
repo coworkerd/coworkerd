@@ -3123,6 +3123,11 @@ void suffixAfterSnapshot(kj::WaitScope& wait) {
     trim.release();
     KJ_REQUIRE(answer.wait(wait).databases == std::vector<Database>{db});
     KJ_REQUIRE(io.streams.front().uploadedThrough == 3 && io.durable.empty());
+    // The snapshot covers 2, but this partner published 3 itself.
+    log.uploaded({db, shard.number, old, 2}, 1).wait(wait);
+    KJ_REQUIRE(log.finish(shard, old, successor, {}, 1).wait(wait).databases == std::vector<Database>{db});
+    log.uploaded({db, shard.number, old, 3}, 2).wait(wait);
+    KJ_REQUIRE(log.finish(shard, old, successor, {}, 1).wait(wait).databases.empty());
     KJ_REQUIRE(io.attempts.size() == 1);
   }
 }
@@ -3196,12 +3201,15 @@ void settledContinuationAtCapacity(kj::WaitScope& wait) {
   limits.pendingScopes = 1;
   auto root = otherTenant();
   auto child = otherTenant(1);
+  auto sibling = otherTenant(2);
+  io.pageSizeLimit = 1;
   std::string cursor;
   {
     PartnerLog log("peer", io, 30000, io.limit, io, limits);
-    for (auto& database : {root, child})
+    for (auto& database : {root, child, sibling})
       confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
     io.deletedFacets.insert(Fake::markOf(child));
+    io.deletedFacets.insert(Fake::markOf(sibling));
     io.loseDiscardReply = true;
     fails(log.tick(90000), wait, "lost settlement reply");
     io.loseDiscardReply = false;
@@ -3210,7 +3218,7 @@ void settledContinuationAtCapacity(kj::WaitScope& wait) {
     cursor = first.next;
   }
   auto settlements = io.settles;
-  KJ_REQUIRE(settlements >= 1 && io.attempts.size() == 1 && io.attempts.front().database == root);
+  KJ_REQUIRE(settlements >= 2 && io.attempts.size() == 1 && io.attempts.front().database == root);
   PartnerLog restarted("peer", io, 30000, io.limit, io, limits);
   confirmed(Record{1}.send(restarted).wait(wait), 1);
   io.create.hold = true;
@@ -3219,8 +3227,23 @@ void settledContinuationAtCapacity(kj::WaitScope& wait) {
   io.failMarkRead = true;
   fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "facet mark read failed");
   io.failMarkRead = false;
-  auto last = restarted.finish(tenantB, old, successor, cursor, 1).wait(wait);
-  KJ_REQUIRE(last.databases == std::vector<Database>{child} && last.next.empty());
+  // A later metadata page with an incomplete settlement still needs a
+  // reservation, even though the next answer page names only the child.
+  auto& later = io.streams.at(io.rows.at(Fake::key({sibling, tenantB.number, old, 0})));
+  KJ_REQUIRE(later.settledThrough == 1);
+  later.settledThrough.reset();
+  fails(restarted.finish(tenantB, old, successor, cursor, 1), wait, "outstanding partner finishes");
+  later.settledThrough = 1;
+  // Check both closed rows, then the mark on the named page itself.
+  io.holdMark = io.markReads + 3;
+  io.markGate.hold = true;
+  auto page = restarted.finish(tenantB, old, successor, cursor, 1);
+  KJ_REQUIRE(!page.poll(wait) && io.markGate.waiting.size() == 1);
+  io.markGate.release();
+  auto next = page.wait(wait);
+  KJ_REQUIRE(next.databases == std::vector<Database>{child} && !next.next.empty());
+  auto last = restarted.finish(tenantB, old, successor, next.next, 1).wait(wait);
+  KJ_REQUIRE(last.databases == std::vector<Database>{sibling} && last.next.empty());
   KJ_REQUIRE(!busy.poll(wait));
   KJ_REQUIRE(io.settles == settlements);
   KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().database == db);
@@ -5040,7 +5063,10 @@ void deletionDuringDeparture(kj::WaitScope& wait) {
     }
     auto leaving = log.leavePermanently();
     KJ_REQUIRE(!leaving.poll(wait), int(step));
-    if (step == HINT) log.uploaded({db, shard.number, old, 1}, 1000).wait(wait);
+    if (step == HINT) {
+      log.uploaded({db, shard.number, old, 1}, 1000).wait(wait);
+      KJ_REQUIRE(!leaving.poll(wait));
+    }
     io.status = PartnerNamespace::MARKED_DELETED;
     io.markGate.release();
     io.hint.release();
