@@ -155,11 +155,13 @@ public:
   }
 };
 
-kj::Promise<std::optional<Registration>> live(NamespaceReader& reader, std::string id, std::string tenant) {
+kj::Promise<std::optional<Registration>> live(NamespaceReader& reader, std::string id,
+    std::string tenant, std::function<void()> onDeleted = {}) {
   auto record = co_await reader.registration(id);
   if (!record || record->namespaceId != id || record->tenantId != tenant) co_return std::nullopt;
   if (co_await reader.deleted(id)) {
     reader.noticeDeletion(id);
+    if (onDeleted) onDeleted();
     co_return std::nullopt;
   }
   // A reader paused between the two reads could miss a mark that has
@@ -232,14 +234,15 @@ void NamespaceReader::noticeDeletion(std::string_view id) {
 }
 
 kj::Promise<bool> NamespaceReader::confirm(std::string id, std::string tenant,
-    std::function<kj::Promise<bool>()> create) {
+    std::function<kj::Promise<bool>()> create, std::optional<NamespaceRegistration> expected,
+    std::function<void()> onDeleted) {
   auto check = pending.insert(pending.end(), Pending{id, false});
   KJ_DEFER(pending.erase(check));
-  auto before = co_await live(*this, id, tenant);
-  if (!before || check->cancelled) co_return false;
+  auto before = co_await live(*this, id, tenant, onDeleted);
+  if (!before || (expected && before != expected) || check->cancelled) co_return false;
   if (!create) co_return true;
   if (!(co_await create()) || check->cancelled) co_return false;
-  auto confirmed = co_await live(*this, id, tenant);
+  auto confirmed = co_await live(*this, id, tenant, std::move(onDeleted));
   co_return confirmed == before && !check->cancelled;
 }
 

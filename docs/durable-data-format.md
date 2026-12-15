@@ -11,7 +11,9 @@ Ownership is kept per shard; data is kept per database. Every database has one d
 Three policies write these files (the numbers are defaults):
 
 - **Upload**: every 30 seconds, each database that was written gets one small log.
-- **Merge**: when a database has 64 small logs or 32 MiB of them, they become one merged log.
+- **Merge**: when replay selects at least 64 small logs or at least 32 MiB of them, the owner combines them
+  into one merged log unless a snapshot is also due. In that case publish the snapshot first and check
+  the thresholds again using only the remaining replay inputs (section 4.2).
 - **Snapshot**: when the logs a reader needs besides the snapshot reach max(database size, 4 MiB), a new snapshot is written.
 
 Four things keep the format stable:
@@ -50,6 +52,12 @@ do/<namespace>/
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
 - Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Sorting by name is sorting by position, and a listing can start from a position. The shard number is decimal without padding, as in 0.6.
 - An object id is 64 lowercase hexadecimal digits. Its shard is the number its first 16 digits spell, modulo the namespace's number of shards, as in 0.6.
+- D1 uses database number 0 of the root object named `database`. To derive
+  its object id, decode the namespace id from hexadecimal to 32 bytes. Append
+  the ASCII bytes of `name` followed by `database`, without separators or a
+  terminator. The object id is the SHA-256 of these 44 bytes, written in
+  lowercase hexadecimal. For namespace bytes `00` through `1f` in order, it is
+  `6b1d5035c91891582ce47ec249b3401a4cea4af35f2f30d0e499c413691e6fc5`.
 - A file holding LTX content ends in `.ltx`. Other content, if it ever comes, gets another ending; a node skips names it does not recognise.
 - The generation is reserved for moving a namespace between clusters and is 1 in 0.7. "A higher term" below always means: compare the generation first, then the term.
 - There is no manifest, no directory per node, and no file that holds data of two databases.
@@ -79,7 +87,13 @@ Reading needs only a listing of the database's directory.
 
 1. **Start.** Of the snapshots that count, take the one with the largest end. At equal ends take the higher term for replay and restore. Choosing it does not change retention or allow deletion of either snapshot (section 5). With no snapshot, start from an empty database.
 2. **Continue.** Find a log that covers the next position (its start is not after it and its end is at or after it) and apply it; repeat until none is found. Normally the start equals the next position. A log holds the last version of every page it changed, so applying it from the middle gives the same result.
-3. **Several candidates.** Prefer the higher term, then the log that reaches further. If term and end tie, choose a log starting at the next position when one exists, regardless of merge level. A checksum failure ends the read without falling back to an overlapping log.
+3. **Several candidates.** Prefer the higher term, then the log that reaches further.
+   If term and end tie, choose a log starting at the next position when one
+   exists. Otherwise, among the tied logs covering that position, choose
+   the one with the latest start. Both choices take precedence over merge
+   level. If a small log and a verified merged log have the same term and
+   identical start and end, choose the merged log. A checksum failure ends
+   the read without falling back to an overlapping log.
 4. **The higher term decides.** Two distinct cut markers of one term fail the read, even if excluded below. Consider terms from highest to lowest. Each snapshot that counts draws a line after its end, including a snapshot not chosen for replay. A cut on the chain draws a line at its start. A lower-term file reaching a line or beyond it does not count. This applies to cuts too. A cut starting beyond a higher-term snapshot’s end cannot head the chain or imply a gap. Start with the highest remaining cut, even if the excluded cut did not name it. From that head follow only its named predecessors, stopping at zero, a missing marker or an excluded one (6.5). A cut outside that chain does not count (6.5).
 5. **Checks.** Every file is verified on its own first. When a log's start equals the next position, its pre-apply checksum must equal the post-apply checksum of the file before it. In every case, after applying a file the checksum of the whole database must equal that file's post-apply checksum.
 6. **A broken chain is an error.** If the directory holds a file that counts and lies further on, and the chain does not reach it, the read fails. The reader does not guess and does not treat the database as empty. A listing comes in pages and is not one moment: a file created behind a page that was already read is missing from it, while a later one is seen. So a reader that finds a gap lists the directory again from the start, and it fails only on a gap that the fresh listing shows as well.
@@ -88,6 +102,8 @@ Reading needs only a listing of the database's directory.
 These seven rules are the whole meaning of the format. Who wrote a file, when, and through how many merges is of no concern to a reader.
 
 The rules are applied to one state of the directory, and a listing in pages is not one moment. An owner's read is settled by its own cut marker (6.5). A reader that holds no term of the database, such as a restore or a tool, reads from a listing only when a second listing, started after the first ended, shows the same names, and lists again otherwise.
+Compare the names across the two complete listings. Page boundaries may
+differ. Restore also checks validators and modification times (section 4.2).
 
 ## 4. Writing
 
@@ -171,8 +187,19 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   coverage as it arrives. Neither waits for the deletion lookup. Keep the stream closed
   and retain every uncovered charge until its own obligation is resolved.
 - Uploading is not on this path. Once an upload is in the bucket, the owner tells the partners "uploaded up to here" and they drop that part. An owner that has the store's answer for a file holding a commit, while its epoch has not expired (6.5), counts that commit as confirmed as well. A file that reaches the bucket after its owner was replaced confirms nothing: the commits a successor's listing reaches when it opens the database are the history it continues, and its cut marker decides about a file that arrives after that (6.5). Before a commit that sets an alarm first reaches the bucket in any file, its hint is in the bucket (section 11). A partner uploading on its own first writes a hint due at once for each object whose own database it uploads commits of. A partner remembers which databases it holds or uploaded commits of in a term until the notice covers them or a later term of the shard is open.
-- A partner that does not get this notice for 3 upload intervals (90 seconds) uploads what it holds itself: in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
+- A partner that does not get this notice for 3 upload intervals (90 seconds) uploads the records it still owes (section 6.3) in small logs that each fit one request, under the name the records' term gives, created only if absent, and "exists already" counts as success. A partner whose disk is full takes no more records and uploads at once. Partners never merge, never write snapshots and never delete from the bucket.
 - The logs of a database go up in order, whoever uploads them: a log is created only after the create of the one before it has succeeded, or after the uploader was told that everything before it is in the bucket. So the bucket never holds a commit of a term without the commits before it, and an upload that stopped half-way leaves no gap for a reader to meet (section 3, rule 6).
+  A notice that the prefix is in the bucket gives no page size. Whenever
+  a partner owes an upload and cannot verify the predecessor's page size
+  locally, it reads the bucket under section 6.3. This applies even if the
+  owner remains a member. After three upload intervals without a notice,
+  on a full disk or during permanent departure (section 6.4), the partner
+  performs this check without waiting for the owner to answer. For
+  example, let the partner leave during the first interval with commit 2
+  still owed and no verified size at 1. Start recovery while the reply
+  to the departure notification is pending, even before the three
+  intervals elapse. These extra reads occur only during upload. Append
+  admission is unchanged.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
 **Object size before growth.** Count the root and every live facet of this object, including
@@ -210,16 +237,54 @@ database of this object. The check needs no scan of other objects.
 | Rule | When | What |
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
-| Merge | A database has 64 small logs or 32 MiB of them | The owner builds one merged log from its local copies, uploads it, then deletes those small logs |
-| Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | A new snapshot is uploaded, then the snapshots and logs it covers are deleted |
+| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from its local copies, uploads it and prunes eligible files under sections 5 and 10 |
+| Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
+- If a snapshot and a merge are both due, take the snapshot first.
+  Verify it before publication. After publishing it, recompute what is
+  due from the remaining replay inputs. Never build a merge for logs
+  the snapshot already covers. Keep each input until sections 5 and 10
+  permit deletion.
+- The merge thresholds bound replay cost. Count only the small logs
+  selected under section 3. A skipped small log contributes neither a file
+  nor bytes, even if it has never been merged. Count each selected file
+  once at its full encoded size, even when replay uses only its suffix.
+  For example, if replay selects [1,2] and 62 single-commit logs from
+  3 through 64, a late [1,1] in the same term leaves the count at 63
+  and adds no bytes.
+  Even a first upload can arrive late. A partner with a full disk starts
+  uploading [1,1]. Other partners confirm commit 2 and the owner uploads
+  [1,2] before [1,1] arrives. Replay skips [1,1] just as it would a late
+  retry. If it arrives after the opening sweep, the next covering merge
+  or snapshot prunes it when retention permits (sections 5 and 10).
+- After a snapshot through 3, small logs [2,4] and [3,4] in the same
+  term both cover position 4. Neither starts there. In either listing
+  order replay selects [3,4], even if it is larger. Suppose the remaining
+  replay inputs are 31 MiB of later small logs, with fewer than 64 small
+  logs selected in all. A 512 KiB [3,4] brings the total to 31.5 MiB.
+  A 2 MiB [3,4] brings it to 33 MiB. At 33 MiB a 128 MiB database needs
+  only a merge. A 16 MiB database meets both thresholds, so the owner
+  takes a snapshot first.
+- Suppose a small log and a verified merge both cover [1,2] in the same
+  term, followed by 63 single-commit small logs. Replay selects the merge
+  in either listing order. Count only the 63 selected small logs and
+  their encoded bytes. If they total less than 32 MiB, neither threshold
+  is met. The tie gives no permission to delete either file (sections 5
+  and 10).
 - The snapshot threshold measures replay bytes. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
 - The owner keeps each database's unmerged small logs in memory. It lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
 - The snapshot rule bounds the total upload: when a snapshot is written, at least as many bytes of logs as the database is large were uploaded since the last one.
-- Idle databases are finished: some time after a database's last write, the owner merges its remaining small logs or writes a snapshot, so that a cold database is one or two files in the bucket.
+- After a database goes idle, the owner merges the remaining logs or writes
+  a snapshot so that a cold read normally needs one or two data files.
+  Count the files used for replay under section 3. For example, after a
+  snapshot through 10, combine merged logs [11,12] and [13,14] into
+  [11,14], all in the same term.
+  Four files remain in the directory. The snapshot and the new merge
+  meet the two-file replay target. Both older merges stay until a snapshot
+  covers them and sections 5 and 10 permit deletion.
 - A large, busy database whose merged logs pile up merges them once more inside `log/1/`. Listings are paged.
 
 **Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
@@ -300,9 +365,11 @@ The directory decides which files may be removed. The shard's latest term decide
 
 A holder answering `finish`, releasing a term or changing partners
 first settles admitted work and publishes the records it owes for every live
-database. For a permanently deleted facet, verify the permanent mark for
-that exact number and finish durable settlement under section 4.1 instead. This
-applies also to a returning sole holder. A pending deletion request or an empty
+database. A partner may settle a superseded record locally under
+section 6.3 once a later term is open. For a permanently deleted facet,
+verify the permanent mark for that exact number and finish durable
+settlement under section 4.1 instead. The deletion check also applies
+to a returning sole holder. A pending deletion request or an empty
 directory cannot discharge the obligation. A new facet with the same name has a
 different number. Settlement alone proves neither publication nor a vote.
 
@@ -381,11 +448,77 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
+**Superseded records.** Once a later term of the shard is open, a partner
+may settle an old record locally if a non-owner read of that database under
+section 3 proves that the record can no longer affect replay. The same read
+and evidence apply whether the partner stayed online or returned. No
+disconnection, restart or recovery of the old stream is required.
+Require one of the following proofs for each record.
+
+- A higher-term cut on the selected chain starts at or before the record.
+- A verified, eligible higher-term snapshot on the selected chain covers
+  the record's position.
+- The record lies after the end of a verified higher-term snapshot that
+  counts under section 3, rule 4. The snapshot's line excludes the old
+  record even if replay starts from another snapshot.
+
+A later term alone, a cut outside the chain, a matching commit number
+or a missing file is insufficient.
+
+For example, term T has three partners and requires two confirmations.
+Only partner P holds unpublished commits 2 and 3, without the page size
+at 1. The other two partners complete the handover. The successor opens
+term U, cuts at 2, writes a different commit 2 and takes a snapshot
+through 2. The selected cut excludes both old records. After retention,
+the files ending at 1 and the cut are pruned. P returns, verifies U's
+snapshot, persists settlement for T's 2, reclaims it and restarts.
+The snapshot covers position 2 and its line excludes T's 3. After
+repeating the read, P can settle 3 without reconstructing 1, publishing
+either old record or waiting for U to write again.
+
+If P stays online throughout, it can settle both records on the selected
+cut or, after pruning, on the verified snapshot while U stays idle.
+Neither settlement can supply an answer needed to open U.
+
+Persist the settlement for that database, term and position locally before
+reclaiming the record. This creates no bucket object, proves no publication
+of the old record, advances no upload acknowledgement and supplies no
+`finish` vote. All other departure duties still apply (section 6.4).
+
+**Outstanding uploads.** For every record a partner still owes, including
+under sections 4.1 and 6.4, proof that the same record was published lets
+the partner settle it without another PUT. Otherwise, if the record has a
+predecessor whose page size the partner cannot verify locally, it reads
+that database as a non-owner under section 3. Obtain two successive
+complete listings with the same names. Verify the eligible chain through
+the exact predecessor, including its checksum, and take the page size from
+the verified image ending there. While that evidence is missing or
+conflicting, send neither the log PUT nor the first page of the `finish` answer.
+
+For example, the partner first receives commit 2 and restarts with proof
+only through commit 1. Suppose four complete listings give sets of names
+A, B, A, A, where B differs from A. Only the last two agree in succession.
+The partner must still verify the chain through 1. A failed read or a
+checksum mismatch blocks both the upload and the first answer page.
+If another uploader has already published the same commit 2, proof of
+that publication lets the partner settle it without a second PUT.
+
+Neither a matching checksum nor a complete image at 2 proves the page
+size at 1. Verify that size before publishing even if commit 2 supplies
+every page. If the verified image at 1 has 4 KiB pages and commit 2
+changes to a two-page image with 8 KiB pages, reject page 2 alone.
+Require both pages and all the usual checks before uploading (section 8).
+
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
 with a newer term. A partner repeats its answer from its records. A database stays
 on that list until the owner's notice covers it or a later term of the shard is open
 (4.1). A successor that stops after step 6 leaves its hints for the next owner.
+
+If publication of the same commit is proven while a partner checks its
+predecessor, a late read cannot trigger a second upload or shorten the
+time the database stays in the answer. If namespace deletion is proven
+instead, reclaim the records without a vote under section 10.
 
 Asking one term's partners suffices because section 6.1 carries the publication
 obligation for every live database through each handover. For a permanently deleted
@@ -492,6 +625,11 @@ recovery. Departure need not wait for removal of the registration.
 
 A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record. It keeps admission closed even if the reply is lost.
 
+When a departing partner notifies an owner, a delayed reply must not
+hold up recovery of a missing predecessor page size (section 6.3).
+The partner can start that read while the reply is pending. Retirement
+still waits for settlement.
+
 For an unreachable node the operator first prevents the node from running or restarting under that id, then waits for all its membership leases to expire (6.5). The exclusion stays in force through any uncertain outcome, until retirement is durable and startup rejects the id. Without that guarantee the successor keeps waiting. The loss of data described in 6.3 remains possible.
 
 Not letting go on restart means that the node's databases are unavailable for the length of the restart, and in exchange nothing is downloaded again and ownership does not move at every upgrade. This is policy, not format.
@@ -554,6 +692,22 @@ suffices after the previous file is pruned. A checksum alone cannot establish
 that size. For an overlap (section 3), compare with the image being advanced.
 A change requires the complete new page set in either case. Checking one
 file alone cannot certify a transition.
+
+This check also applies to a partner uploading a batch after an already
+covered prefix. Coverage alone supplies no page size. If the first commit
+of the batch has a predecessor, verify the predecessor's page size before
+publishing the log. Recover missing local evidence under section 6.3.
+Withhold the upload while that evidence is missing or conflicting, even
+when the pre-apply checksum matches. A partner can still settle a published
+or superseded record under section 6.3 or reclaim it after namespace
+deletion under section 10.
+
+For example, after a commit with 4 KiB pages, a commit with two 8 KiB
+pages in its final image starts a new small log. It must supply both
+pages. Supplying just the second page fails even if the old image had
+a first page and the checksums agree. Even if the local owner rejects
+page-size changes before upload, readers and uploaders still check the
+transition whenever they encounter it.
 
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
@@ -643,8 +797,10 @@ Local files; the protocol and the tail log between owner and partners, which onl
   limits or request limits, establish this for all outstanding records and all writes admitted through
   the switch, including flushes still in flight. Otherwise stop admission, settle those writes
   and upload them before switching. If recovery cannot produce a fitting encoding, keep the
-  record. For a live database a partner cannot answer `finish` until it has proof of publication. Confirmed
-  namespace deletion requires local settlement under section 10 and gives no such proof.
+  record. For a live database a partner needs proof of publication for every
+  record it still owes before answering `finish`. Local settlement of a
+  superseded record under section 6.3 supplies no vote. Confirmed namespace
+  deletion requires local settlement under section 10 and gives no such proof.
 - Every LTX file has a format version and flags in its header. The features a bucket uses are registered beside its marker, one object each (bucket-format.md, section 11).
 - A feature is of one of two kinds: a node that does not know it can work as before, or must stop. A node checks at start and does not start on an unknown feature of the second kind. Every member states the features it knows in its membership record; whoever registers a new feature first checks that all members know it; a node reads the registered features again whenever it creates a term.
 - Install readers throughout the cluster before registering a feature. The writer follows
@@ -714,8 +870,16 @@ Local files; the protocol and the tail log between owner and partners, which onl
   requested time or bookmark. Never fall back to a lower term at the same end.
   Evidence for an expired end must identify a file that actually proves expiry,
   even if a younger replacement reaches further.
+- For a D1 restore, check the source address before timestamp selection or
+  bookmark lookup. Require the root derived from the source namespace and
+  database 0 (section 2). Copy to database 0 of the root derived separately
+  from the new destination namespace. These address checks apply only to D1.
 - A bookmark binds the source namespace, object, database number, commit, database
   checksum and ordered image digest. Require an eligible end with all these values.
+  A timestamp lookup also resolves to a position in the source namespace.
+  Record that source position in the reservation and preserve it in the
+  activation receipt (bucket-format.md, sections 4.1 and 9). The new namespace
+  identifies the destination. It never replaces the source in the bookmark.
   Stream the verified source image once when selecting the point. Hash the page size
   in bytes and final page count, then each page number followed by its full page
   bytes in increasing page order from 1, skipping the SQLite lock page. Each integer
