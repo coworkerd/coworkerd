@@ -26,7 +26,11 @@ public:
       PeerEvents::Observe observe, uint32_t generation = INTER_NODE_GENERATION)
       : binding(std::make_shared<Binding>(Binding{std::move(expected), std::move(local),
             std::move(instance), std::move(hooks), generation,
-            std::make_shared<PeerEvents::Observe>(std::move(observe))})) {}
+            std::make_shared<PeerEvents::Observe>(std::move(observe))})) {
+    const auto& installed = binding->hooks;
+    KJ_REQUIRE(bool(installed.table) && installed.dial && installed.retained && installed.events &&
+        installed.registrations && installed.currentEpoch, "incomplete data session binding");
+  }
   KJ_DISALLOW_COPY_AND_MOVE(NodeSessions);
 
   kj::Promise<DataSession> connect(PeerIdentity target) const {

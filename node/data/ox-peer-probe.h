@@ -138,7 +138,12 @@ public:
             KJ_IF_SOME(saved, session) return id == partner.nodeId && &*saved == &peer;
             return false;
           },
-          [this](const std::string&) -> PeerEvents& { return events; }
+          [this](const std::string&) -> PeerEvents& { return events; },
+          [this, owner = open.owner.nodeId](const std::string& id) { return view.pair(owner, id); },
+          [this, owner = open.owner] {
+            auto it = table.members.find(owner.nodeId);
+            return it != table.members.end() && it->second.epoch == std::to_string(owner.nodeEpoch);
+          }
         }, [this](PeerEvent event) {
           KJ_REQUIRE(event.remote == partner);
           if (event.connected) ++connections;
@@ -147,6 +152,7 @@ public:
         1, "active", 0, 0, 1, open.instance, 0, 2};
     table.members[partner.nodeId] = {partner.nodeId, "second", std::to_string(partner.nodeEpoch),
         1, "active", 0, 0, 1, "other", 0, 2};
+    view = registrations.update(table);
   }
 
   kj::Promise<DataSession> connect(std::string id) {
@@ -165,6 +171,8 @@ private:
   PeerLivenessClock clock;
   RpcMessageCounts messages;
   MemberTable table;
+  PeerRegistrations registrations;
+  PeerRegistrations::View view;
   PeerIdentity remote;
   kj::Maybe<kj::Rc<PeerSession>> session;
   PeerEvents events;
