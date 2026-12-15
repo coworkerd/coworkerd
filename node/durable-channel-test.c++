@@ -4,6 +4,7 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/partner-disk.h"
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
@@ -2624,6 +2625,20 @@ struct DurableLogChannelTest {
   static data::ControlPeers::StopWatch watchStops(DurableLogPort& port, data::Member owner,
       data::ControlPeers::Stop receive) {
     return port.dataControl->peers.watchStops(owner, std::move(receive));
+  }
+
+  // Observe the worker's published index. An additional marker read is
+  // no guarantee that an earlier page of discards has reached disk.
+  static bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
+    return onSide(port, [uploaded](LogSide& side) {
+      auto page = side.log.partnerQueue().view->recover({}, {}, 3);
+      if (!page.next.empty() || page.positions.size() != 2) return false;
+      for (auto& row: page.positions) {
+        if (row.uploadedThrough != uploaded || row.notifiedThrough ||
+            row.firstRetained != (uploaded ? 0 : 1)) return false;
+      }
+      return true;
+    });
   }
 
   static void selectFixtureGeneration(DurableLogPort& port) {
@@ -8570,6 +8585,9 @@ struct DurableLogChannelTest {
 
 namespace coworkerd::data {
 void nodePortTest(std::string_view mode);
+bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
+  return DurableLogChannelTest::idleJournal(port, uploaded);
+}
 void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
 ControlPeers::StopWatch watchStops(DurableLogPort& port, Member owner, ControlPeers::Stop receive) {
   return DurableLogChannelTest::watchStops(port, std::move(owner), std::move(receive));

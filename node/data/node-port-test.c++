@@ -934,6 +934,7 @@ void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
 void selectFixtureGeneration(DurableLogPort&);
+bool idleJournal(DurableLogPort&, uint64_t uploaded);
 ControlPeers::StopWatch watchStops(DurableLogPort&, Member, ControlPeers::Stop);
 void withDataListener(kj::AsyncIoContext&,
     std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)>);
@@ -1035,8 +1036,8 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
           names.reads.at('a') == 1 && paused.fulfiller->isWaiting() &&
           !registry->isNamespaceDeleted(std::string(64, 'a')), "stalled lookup blocked independent recovery");
       paused.fulfiller->fulfill();
-      auto target = names.marks.at('b') + 2;
-      while (names.marks.at('b') < target) co_await step();
+      // The journal can limit each timer to a page of cleanups.
+      while (!idleJournal(port, 0)) co_await step();
     };
     timer.timeoutAfter(5 * kj::SECONDS, exercise()).wait(io.waitScope);
     KJ_REQUIRE(port.stop(0).wait(io.waitScope));
@@ -1527,21 +1528,18 @@ void nodePortTest(std::string_view mode) {
       DurableLog::Settings settings{"owner", "one", root, {}};
       settings.config.segmentIntervalMs = 100;
       DurableLogPort idle(settings, config, timer, membership, lease, {});
-      unsigned markers = 0;
       bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
         KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
-        ++markers;
       }, observed, catalog, recovery, {}, registry});
       idle.start(1).wait(wait);
       timer.timeoutAfter(10 * kj::SECONDS, awaitIdleLogs(objects, timer, expected.format)).wait(wait);
       KJ_REQUIRE(retry.live >= 2 && retry.checked && retry.waiting == 1 && delayed.fulfiller->isWaiting(),
           "independent logs did not precede registration release");
       delayed.fulfiller->fulfill();
-      // Wait for another inventory pass after both successful creates.
-      auto another = [&, target = markers + 2]() -> kj::Promise<void> {
-        while (markers < target) co_await timer.afterDelay(20 * kj::MILLISECONDS);
+      auto trimmed = [&]() -> kj::Promise<void> {
+        while (!idleJournal(idle, 2)) co_await timer.afterDelay(20 * kj::MILLISECONDS);
       };
-      timer.timeoutAfter(5 * kj::SECONDS, another()).wait(wait);
+      timer.timeoutAfter(5 * kj::SECONDS, trimmed()).wait(wait);
       KJ_REQUIRE(!catalog.pins && idle.stop(0).wait(wait));
     }
     checkIdleLogs(root);
