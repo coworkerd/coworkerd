@@ -188,8 +188,15 @@ The complete encoded manifest has a separate 8 MiB limit (8,388,608 bytes by def
 Ordinary traffic reaches this bound when retained versions, routes and sealed values
 together fill a revision. For `413 MANIFEST_TOO_LARGE` with
 `manifest bytes: attempted 8388609, limit 8388608`, remove unused versions, routes or
-secrets first. Raising a quota cannot lift this bound. API and tool writers check the
-complete candidate on every retry. A refusal leaves the previous revision readable.
+secrets first. Raising a quota cannot lift this bound.
+
+On each attempt, including a retry after a conflict, API and tool writers also size the
+first deletion revision for an ordinary active tenant. It advances the revision number,
+sets the status to `deleting` and releases the hostnames. Both encodings must fit.
+An exact fit succeeds. If only the deletion revision would exceed the limit, the same
+413 error reports its required size, for example
+`deleting manifest bytes: attempted 8388609, limit 8388608`. A refusal leaves the
+previous revision readable. The permanent system tenant needs no deletion reservation.
 
 **Worker limits.** A Worker's CPU milliseconds per request and memory MiB per isolate are properties of the Worker,
 within the tenant's `maxWorkerCpuMs` and `maxWorkerMemoryMiB`. Set them alone with

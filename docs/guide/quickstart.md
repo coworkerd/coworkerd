@@ -83,7 +83,7 @@ to inspect the system tenant and its hourly usage. Tenant credentials cannot rea
 
 A `422 QUOTA_EXCEEDED` reason names the count or sealed-byte budget. For
 `413 MANIFEST_TOO_LARGE`, remove unused versions, routes or secrets to fit the encoded
-revision. See [quotas and limits](../control-plane-api.md#5-quotas-and-limits).
+revision and its deletion successor. See [quotas and limits](../control-plane-api.md#5-quotas-and-limits).
 
 ## 3. Deploy the first Worker
 

@@ -408,6 +408,7 @@ kj::Promise<std::vector<CodeObject>> stage(TenantStorage& storage, const Content
     reportTenantLimit(*error, edit.manifest, limits);
     KJ_FAIL_REQUIRE("invalid tenant content graph or manifest");
   }
+  checkDeletionSize(edit.manifest, limits);
   std::vector<CodeObject> introduced;
   for (auto& [name, object]: verified) {
     if (!prior.contains(name)) introduced.push_back(std::move(object));

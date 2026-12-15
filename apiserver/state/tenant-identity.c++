@@ -194,12 +194,31 @@ void reportTenantLimit(state::ManifestError error, const state::Manifest& m, sta
   if (bytes > m.quotas.secretBytes) refuse(QUOTA, "secretBytes", bytes, m.quotas.secretBytes);
 }
 
+void checkDeletionSize(const state::Manifest& m, state::ManifestLimits limits) {
+  if (m.tenantId == DEFAULT_TENANT) {
+    KJ_REQUIRE(m.status == "active", "cannot delete the system tenant");
+    return;
+  }
+  if (m.status == "deleting") return;
+  KJ_REQUIRE(m.revision != UINT64_MAX, "no revision left for tenant deletion");
+  // Use the registry's actual first edit. Writer and computation have
+  // fixed widths, but releasing hostnames can more than offset the growth.
+  auto next = m;
+  state::markTenantDeleting(next);
+  ++next.revision;
+  auto required = state::encodedManifestSize(next);
+  if (required > limits.encodedBytes) {
+    refuse(MANIFEST_SIZE, "deleting manifest bytes", required, limits.encodedBytes);
+  }
+}
+
 std::string encodeTenantWrite(const state::Manifest& m, state::ManifestLimits limits) {
   auto result = state::tryEncodeManifest(m, limits);
   if (auto error = std::get_if<state::ManifestError>(&result)) {
     reportTenantLimit(*error, m, limits);
     KJ_FAIL_REQUIRE("tenant manifest cannot be published");
   }
+  checkDeletionSize(m, limits);
   return std::get<std::string>(std::move(result));
 }
 }  // namespace coworkerd::control

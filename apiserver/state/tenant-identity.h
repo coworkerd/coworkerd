@@ -30,6 +30,8 @@ std::optional<TenantRefusal> tenantRefusal(const kj::Exception&);
 // API and tool writers use this on the final revision (also for revision one).
 // TenantStore can reject during staging before the writer gets to encode.
 std::string encodeTenantWrite(const state::Manifest&, state::ManifestLimits);
+// Also check during staging, before registration or a custom storage encoder.
+void checkDeletionSize(const state::Manifest&, state::ManifestLimits);
 void reportTenantLimit(state::ManifestError, const state::Manifest&, state::ManifestLimits);
 
 }  // namespace coworkerd::control

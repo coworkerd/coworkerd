@@ -1793,7 +1793,8 @@ Edit addSecret(std::string name) {
 void checkRefusal(const kj::Exception& error, unsigned status, const std::string& reason) {
   auto refusal = tenantRefusal(error);
   check(refusal && refusal->status == status && refusal->reason == reason &&
-      refusal->code == (status == 422 ? "QUOTA_EXCEEDED" : "MANIFEST_TOO_LARGE"), "wrong tenant refusal");
+      refusal->code == (status == 422 ? "QUOTA_EXCEEDED" : "MANIFEST_TOO_LARGE"), "expected " + reason +
+      ", got " + (refusal ? refusal->reason : error.getDescription().cStr()));
 }
 
 void budgets(kj::WaitScope& wait) {
@@ -1826,7 +1827,41 @@ void budgets(kj::WaitScope& wait) {
   check(encodeTenantWrite(m, {}) == accepted, "lost exact fit");
   m.note = std::string(5000, '"');
   auto size = encodeManifest(m, {}).size();
-  check(encodeTenantWrite(m, {size}).size() == size, "rejected exact encoded fit");
+  auto mark = m;
+  markTenantDeleting(mark);
+  ++mark.revision;
+  auto required = encodeManifest(mark, {}).size();
+  check(required == size + 3, "deletion status and revision width");
+  check(encodeTenantWrite(m, {required}).size() == size &&
+      encodeTenantWrite(mark, {required}).size() == required, "rejected exact deletion fit");
+  refused(m, {required - 1}, 413, "deleting manifest bytes: attempted " + std::to_string(required) +
+      ", limit " + std::to_string(required - 1));
+  auto claimed = m;
+  claimed.hostnames[host] = {"request", 1};
+  auto claimedSize = encodeManifest(claimed, {}).size();
+  check(encodeTenantWrite(claimed, {claimedSize}).size() == claimedSize,
+      "reserved released hostnames in the deletion revision");
+  auto system = initial("default", 9);
+  auto systemSize = encodeManifest(system, {}).size();
+  check(encodeTenantWrite(system, {systemSize}).size() == systemSize,
+      "reserved a deletion for the permanent system tenant");
+  markTenantDeleting(system);
+  try {
+    encodeTenantWrite(system, {});
+    throw std::runtime_error("tool accepted deletion of the system tenant");
+  } catch (const kj::Exception&) {}
+  auto last = initial("a", UINT64_MAX);
+  try {
+    encodeTenantWrite(last, {});
+    throw std::runtime_error("deletion revision wrapped around");
+  } catch (const kj::Exception&) {}
+  markTenantDeleting(last);
+  check(encodeTenantWrite(last, {}) == encodeManifest(last, {}), "reserved a second deletion");
+  auto first = initial("a");
+  first.deletion = R"({"steps":[]})";
+  auto initialSize = encodeManifest(first, {}).size();
+  refused(first, {initialSize}, 413, "deleting manifest bytes: attempted " + std::to_string(initialSize + 2) +
+      ", limit " + std::to_string(initialSize));
   ++m.revision;
   refused(m, {size}, 413, "manifest bytes: attempted " + std::to_string(size + 1) +
       ", limit " + std::to_string(size));
@@ -1903,43 +1938,51 @@ void versionAndRouteLimits(kj::WaitScope& wait) {
   }, "routes: attempted 5, limit 3");
 }
 
-void encodedRetry(kj::WaitScope& wait) {
-  // A conflict at revision 9 costs one more decimal digit on the retry.
-  auto base = initial("a", 8);
+void encodedRetry(kj::WaitScope& wait, bool successorOnly) {
+  // At revision 8 the first mark fits exactly. After a conflict the
+  // candidate still fits at 9, but its deletion would need revision 10.
+  // Also exercise the original candidate check against a legacy winner.
+  const uint64_t contested = successorOnly ? 8 : 9;
+  auto base = initial("a", contested - 1);
   base.workers["w"].secrets["NEW"] = sealed("α");
   base.note = "";
-  base.note->assign(8192 - encodeManifest(base, {}).size(), 'x');
+  const size_t firstSize = successorOnly ? 8190 : 8189;
+  base.note->assign(firstSize - encodeManifest(base, {}).size(), 'x');
   BucketFacts b;
   b.seed(base);
   Client c(b);
   c.storage.useManifestCodec = true;
   auto winner = base;
-  winner.revision = 9;
+  winner.revision = contested;
+  if (!successorOnly) winner.note->append("xxx");
   auto winnerBytes = encodeManifest(winner, {});
-  check(winnerBytes.size() == 8192, "unexpected winner size");
+  check(winnerBytes.size() == (successorOnly ? 8190 : 8192), "unexpected winner size");
+  ManifestKey slot{"a", contested};
   c.io.before = [&](const Step& step) {
-    if (step.write && step.name == key(ManifestKey{"a", 9})) b.history["a"].emplace(9, winner);
+    if (step.write && step.name == key(slot)) b.history["a"].emplace(contested, winner);
   };
   unsigned edits = 0;
   auto error = fails(c.commit("a", [&](const Manifest& m) {
     ++edits;
     return Revision{m};
   }), wait);
-  checkRefusal(error, 413, "manifest bytes: attempted 8193, limit 8192");
+  const auto reason = successorOnly ? "deleting manifest bytes: attempted 8193, limit 8192"
+                                    : "manifest bytes: attempted 8193, limit 8192";
+  checkRefusal(error, 413, reason);
   check(edits == 2 && c.storage.creates.size() == 1 && c.store.read("a").wait(wait) == winner,
       "encoded limit retry changed the winner");
   check(c.storage.manifestEncodes == 1, "over-budget retry escaped staging");
-  auto stored = c.storage.read(ManifestKey{"a", 9}).wait(wait);
-  check(stored && stored->bytes == winnerBytes && c.storage.creates.front().size() == 8192 &&
-      decodeManifest(c.storage.creates.front(), "a", 9).workers == base.workers, "wrong conflict bytes");
-  // Staging rejects revision 10 first. Independently check the storage
+  auto stored = c.storage.read(slot).wait(wait);
+  check(stored && stored->bytes == winnerBytes && c.storage.creates.front().size() == firstSize &&
+      decodeManifest(c.storage.creates.front(), "a", contested).workers == base.workers, "wrong conflict bytes");
+  // Staging rejects the retry first. Independently check the storage
   // encoder with the same candidate and caller-supplied write limit.
   ++winner.revision;
   try {
     c.storage.encode(winner, {8192});
     throw std::runtime_error("storage encoder ignored write limit");
   } catch (const kj::Exception& error) {
-    checkRefusal(error, 413, "manifest bytes: attempted 8193, limit 8192");
+    checkRefusal(error, 413, reason);
   }
 }
 
@@ -3172,7 +3215,8 @@ int main() {
   retiredRegistration(wait);
   budgets(wait);
   versionAndRouteLimits(wait);
-  encodedRetry(wait);
+  encodedRetry(wait, false);
+  encodedRetry(wait, true);
   conflicts(wait);
   concurrentSameTenantClaim(wait);
   forgedDeletion(wait);
