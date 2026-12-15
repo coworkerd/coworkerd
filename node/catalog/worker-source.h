@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../root-objects.h"
 #include "runtime-consumers.h"
 #include "code-package.h"
 #include "state/manifest.h"
@@ -30,6 +31,27 @@ public:
   }
 
   const VersionPin& loaderPin() const { return loader; }
+
+  const VersionDefinition& version() const { return closure->definition(loader.workerId); }
+
+  RootDispatch plainDispatch(uint32_t cpuMs, uint32_t memoryMiB) const {
+    VersionPins pins;
+    for (const auto& binding: version().bindings) {
+      if (binding.assets) continue;
+      const auto it = closure->workers.find(binding.workerId);
+      KJ_REQUIRE(it != closure->workers.end() && it->second.pin.workerId == binding.workerId,
+          "missing service pin");
+      pins.emplace(binding.workerId, it->second.pin);
+    }
+    return preparePlainDispatch(closure->revision->view()->manifest, version(), pins, cpuMs, memoryMiB);
+  }
+
+  std::optional<RootDispatch> rootDispatch(uint32_t cpuMs, uint32_t memoryMiB,
+      const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
+      uint64_t alarmAtUnixMs, uint32_t alarmFacetId) const {
+    return prepareRootDispatch(closure->revision->view()->manifest, version(), cpuMs, memoryMiB,
+        namespaceId, objectId, dataEpoch, alarmAtUnixMs, alarmFacetId);
+  }
 
   // Invoke only after matching the requesting process and generation to
   // the execution. Keep module encoding off the warm dispatch path.

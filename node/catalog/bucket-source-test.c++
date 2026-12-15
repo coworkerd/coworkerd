@@ -2234,6 +2234,8 @@ void workerSources(kj::WaitScope& wait) {
   auto remote = std::make_shared<RuntimeClosure>(
       bindRuntime(local->revision, "site", {}, {}, {{pin.workerId, pin}}, read));
   WorkerSource forwarded(remote, pin);
+  check(forwarded.plainDispatch(7, 128).selection.contains("\"activePlan\":false"),
+      "forwarded version became the active plan");
   auto payload = packageSource(packageJson(sent.contents),
       {{sent.script.key.hash, sent.script.bytes}, {sent.asset.key.hash, sent.asset.bytes}});
   check(loaderPayload(forwarded) == payload && !local->revision->version("site", "future"),
@@ -2268,6 +2270,111 @@ void workerSources(kj::WaitScope& wait) {
   refuse([&] { loaderPayload(WorkerSource(wrongSize, pin)); });
   remote.reset();
   check(loaderPayload(forwarded) == payload, "forwarded request lost its private package");
+}
+
+void dispatchPlans() {
+  Fixture f;
+  f.withAssets();
+  auto directory = package("a", f.contents);
+  auto child = f.add("child", "target", directory, true);
+  VersionDefinition v;
+  v.versionId = "root";
+  v.compatibilityDate = "2025-01-01";
+  v.mainModule = "main.js";
+  v.contentHash = directory.key.hash;
+  v.assets = true;
+  v.assetsNotFoundHandling = "none";
+  v.bindings = {{"NEXT", "a/child", "run"}, {"STATIC", "", "", true}};
+  v.declaredClasses = {"Owner"};
+  v.durableObjects = {{"OBJECT", "Owner", ""}, {"DB", DATABASE_CLASS_NAME, "orders"}};
+  v.secrets = {"CONFIG"};
+  auto code = definition("a", "site", v);
+  auto selected = versionPin(readDefinition(code));
+  auto& w = f.tenant.workers["site"];
+  w.versions["root"] = {code.key.hash, 1};
+  w.active = ManifestPointer{"root", code.key.hash, {}};
+  w.secrets["CONFIG"] = {"aaaaaaaaaaaa", {"nonce", "first-sealed-value", 19}};
+  std::string ns(64, 'b'), db(64, 'c'), object(64, 'd');
+  w.namespaces["Owner"] = {ns, 1};
+  f.tenant.databases["orders"].id = db;
+  f.tenant.generation = 37;
+  auto objects = std::make_shared<const std::vector<CodeObject>>(
+      std::vector{directory, f.asset, f.script, code, child});
+  auto bind = [&] {
+    auto view = std::make_shared<const LoadedTenant>(LoadedTenant{f.tenant, {}, objects});
+    auto revision = std::make_shared<const RuntimeRevision>(view);
+    return std::make_shared<RuntimeClosure>(bindRuntime(revision, "site", {7, 128},
+        [](const auto&, const auto& sealed) {
+      return sealed.value.ciphertext == "first-sealed-value" ? "original" : "replacement";
+    }));
+  };
+  auto bound = bind();
+  WorkerSource source(bound, selected);
+  auto plain = source.plainDispatch(7, 128);
+  auto root = source.rootDispatch(7, 128, ns, object, 12, 44, 3);
+  check(root && root->selection.contains("\"dataEpoch\":\"12\"") &&
+      root->selection.contains("\"alarmFacetId\":3") && root->selection.contains(object) &&
+      !source.rootDispatch(7, 128, ns, object, 12, 0, 3)->selection.contains("alarmFacetId") &&
+      root->plan.contains(ns) && root->plan.contains(db) && root->plan.contains(databaseRootId(db)) &&
+      !source.rootDispatch(7, 128, db, object, 12, 0, 0), "incorrect Durable Object dispatch");
+  const std::string base = R"({"workerId":"a/site"})";
+  auto wire = plain.descriptor(base);
+  capnp::MallocMessageBuilder message;
+  auto descriptor = message.initRoot<json::Json>();
+  capnp::JsonCodec().decodeRaw(kj::arrayPtr(wire.data(), wire.size()), descriptor);
+  auto selection = json::field(descriptor, "rootSelection");
+  auto versions = json::field(selection, "serviceVersions");
+  auto spaces = json::field(selection, "durableObjectBindings");
+  check(json::boolean(selection, "activePlan") && json::field(selection, "catalogGeneration").getNumber() == 37 &&
+      json::text(json::field(versions, "NEXT"), "definitionHash") == child.key.hash &&
+      json::text(json::field(versions, "STATIC"), "contentHash") == selected.contentHash &&
+      json::text(json::field(spaces, "OBJECT"), "namespaceId") == ns &&
+      json::text(json::field(spaces, "DB"), "objectId") == databaseRootId(db) &&
+      !wire.contains("original") && !wire.contains("first-sealed-value"), "mixed dispatch plans");
+
+  w.secrets.at("CONFIG").value.ciphertext = "second-sealed-value";
+  WorkerSource updated(bind(), selected);
+  check(plainPlanFingerprint(plain.plan) != plainPlanFingerprint(updated.plainDispatch(7, 128).plan) &&
+      root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
+      "same-time secret change reused a running isolate");
+  w.namespaces.at("Owner").status = "deleting";
+  f.tenant.databases.at("orders").status = "restoring";
+  WorkerSource closing(bind(), selected);
+  auto stale = closing.plainDispatch(7, 128);
+  check(!closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
+      !stale.selection.contains(db) && !stale.selection.contains(ns), "inactive namespace still bound");
+  check(source.plainDispatch(7, 128).descriptor(base) == wire &&
+      source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
+      "an admitted request switched revisions");
+  auto refuse = [](auto action) {
+    try { action(); } catch (const kj::Exception&) { return; }
+    throw std::runtime_error("incomplete dispatch accepted");
+  };
+  auto bad = std::make_shared<RuntimeClosure>(*bound);
+  bad->workers.erase("a/child");
+  refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });
+  bad->workers = bound->workers;
+  bad->workers.at("a/child").pin = selected;
+  refuse([&] { WorkerSource(bad, selected).plainDispatch(7, 128); });
+  auto detached = f.tenant;
+  auto trial = preparePlainDispatch(detached, source.version(), {}, 7, 128);
+  check(!trial.selection.contains("a/child") && trial.selection.contains(selected.contentHash), "trial pins");
+  auto& pointer = *detached.workers.at("site").active;
+  pointer.definitionHash = child.key.hash;
+  check(preparePlainDispatch(detached, source.version(), {}, 7, 128).selection.contains("\"activePlan\":false"),
+      "reused a label with another definition");
+  pointer.definitionHash = selected.definitionHash;
+  pointer.versionId = "other";
+  check(preparePlainDispatch(detached, source.version(), {}, 7, 128).selection.contains("\"activePlan\":false"),
+      "reused a different label");
+  detached.tenantId = "b";
+  refuse([&] { preparePlainDispatch(detached, source.version(), {}, 7, 128); });
+  detached = f.tenant;
+  detached.status = "deleting";
+  refuse([&] { prepareRootDispatch(detached, source.version(), 7, 128, ns, object, 12, 0, 0); });
+  detached = f.tenant;
+  detached.workers.at("site").secrets.clear();
+  refuse([&] { preparePlainDispatch(detached, source.version(), {}, 7, 128); });
 }
 
 void residentContent(kj::WaitScope& wait) {
@@ -2343,6 +2450,7 @@ int main(int argc, char** argv) {
   gatewayHandoff(wait);
   httpAdmission(wait);
   workerSources(wait);
+  dispatchPlans();
   outageStatus(wait);
   residentContent(wait);
 }

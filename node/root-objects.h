@@ -13,6 +13,7 @@
 namespace coworkerd {
 
 class DeploymentState;
+namespace state { struct Manifest; }
 
 constexpr const char* DURABLE_ROOT_UNIQUE_KEY_PREFIX = "coworkerd-do-root-v1-";
 
@@ -60,6 +61,15 @@ RootDispatch preparePlainDispatch(const DeploymentState& catalog, const VersionD
     PlainPlanCache* cache = nullptr);
 
 std::optional<RootDispatch> prepareRootDispatch(const DeploymentState& catalog,
+    const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
+    const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
+    uint64_t alarmAtUnixMs, uint32_t alarmFacetId);
+
+// Use the admitted manifest and the original stored pins. Only the
+// descriptor sent to the v2 source loader uses the inner directory hash.
+RootDispatch preparePlainDispatch(const state::Manifest& tenant, const VersionDefinition& version,
+    const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib);
+std::optional<RootDispatch> prepareRootDispatch(const state::Manifest& tenant,
     const VersionDefinition& version, uint32_t cpuLimitMs, uint32_t memoryLimitMib,
     const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
     uint64_t alarmAtUnixMs, uint32_t alarmFacetId);
