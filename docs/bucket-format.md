@@ -134,7 +134,7 @@ Each defined field occurs once.
 | Hostname by name | `number` (nonempty string without NUL), `sequence` (positive 64-bit), including pending attempts |
 | Worker by name | Optional `active` (`versionId`, `definitionHash`, `limits`), `versions` by label (`definitionHash`, `uploadedRevision`), `routes` (list of `host`, `pathPrefix`), `secrets` by name, `namespaces` by class |
 | Sealed secret | `keyFingerprint` (first 12 hex digits of SHA-256 of `coworkerd-secrets-key` followed by the key), `nonce`, `ciphertext`, `setAtUnixMs`. AES-256-GCM authenticates `tenantId/worker/name`. The 12-byte nonce and the ciphertext with its 16-byte tag are base64 strings |
-| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore` and `restoreReceipt`, each a Restore object or `null` |
+| Class or database by name | `id`, `createdRevision`, `status`, `shards` (32-bit). A database also has `restore` and `restoreReceipt`, each a Restore object or `null`, and `restoredAtUnixMs`, a decimal string or `null` |
 | Restore | `operationId` (string), `sourceNamespaceId`, `requested` (signed 64-bit Unix milliseconds as a decimal string or a bookmark), `resolved` (position). Both positions have `objectId`, `database` (32-bit), `through`, `checksum`, `imageSha256` (64 lowercase hexadecimal digits) |
 | Definition | `format`, `workerId` (tenant id and Worker name joined by a slash), `versionId`, `compatibilityDate`, `compatibilityFlags`, `mainModule`, `package` (directory hash), `bindings`, `variables`, `assets`, `assetsNotFoundHandling`, `assetsRunWorkerFirst`, `assetsRunWorkerFirstRules`, `secrets` (names), `durableObjects`, `declaredClasses`, `deletedClasses`, `renamedClasses`, optional 32-bit `subrequestLimit` |
 | Definition lists | Bindings have `name`, `workerId`, `entrypoint`, `assets`. Variables have `name`, `type`, `value`. Durable Object bindings have `binding`, `className`, `database`. Renames have `from`, `to` in migration order. Other lists sort by name or value |
@@ -169,17 +169,22 @@ values the application supplies and the platform stores without interpreting,
 such as `outbound.params`).
 Using the field in another record requires a new format number.
 
-Both fields below are required on every database entry.
+The three fields below are required on every database entry.
 
-| Database entry | `restore` | `restoreReceipt` |
-| --- | --- | --- |
-| Restoring | Restore object | `null` |
-| Active after restore | `null` | Restore object |
-| Ordinary or deleting | `null` | `null` |
+| Database entry | `restore` | `restoreReceipt` | `restoredAtUnixMs` |
+| --- | --- | --- | --- |
+| Restoring | Restore object | `null` | `null` |
+| Active after restore | `null` | Restore object | Time of the destination's first file |
+| Ordinary or deleting | `null` | `null` | `null` |
 
 Activation moves the object unchanged into the receipt in the same revision
-that sets the entry active. Readers and writers reject every other combination,
-including two non-null fields. Both forms count in full against the manifest budget.
+that sets the entry active. It records the header time of the destination's
+first file, in Unix milliseconds above zero, in `restoredAtUnixMs`, and later
+edits keep it unchanged while the receipt remains. Readers and writers reject
+every other combination, including two non-null Restore fields. Both forms count
+in full against the manifest budget. A time request below `restoredAtUnixMs`
+for that database is refused before timestamp selection, whatever later owners'
+clocks say and whichever files are pruned (durable-data-format.md, section 10).
 After a restart, match a retry against the receipt in the current active
 entry, even if the restoring revision has been pruned (section 9).
 

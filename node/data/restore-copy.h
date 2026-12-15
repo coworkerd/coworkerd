@@ -59,6 +59,7 @@ public:
     std::optional<RestoreImage> image;  // declared by the staged page 1
     uint32_t next = 1;  // first page number not staged, after the lock page
     bool complete = false;  // finish succeeded for the declared image
+    int64_t timestampMs = 0;  // once complete: the first file's header time
   };
   // Settled state only. A write still in flight is not part of it.
   virtual kj::Promise<Progress> progress(const Database&) = 0;
@@ -93,8 +94,10 @@ public:
   virtual kj::Promise<state::Manifest> live(std::string tenantId) = 0;
   // One change computed against the latest revision (§6.1). Only while
   // that name still has this id, status restoring and exactly this Restore
-  // object, move it unchanged into restoreReceipt, set restore to null and
-  // the status to active. In any other state commit nothing. When the entry
+  // object, and only with a first file's time above zero, move the object
+  // unchanged into restoreReceipt, record that time in restoredAtUnixMs
+  // (decision 136), set restore to null and the status to active. In any
+  // other state commit nothing. When the entry
   // holds this receipt, resolve only once it is published (§6.1 step 3:
   // current and the change entry). Keep publication state per binding (name,
   // id and Restore object): a receipt this process failed to publish is
@@ -103,7 +106,7 @@ public:
   // publish its activation again. Throw when uncertain or when publication
   // fails.
   virtual kj::Promise<void> activate(std::string tenantId, std::string name, std::string targetId,
-      state::RestoreIntent) = 0;
+      state::RestoreIntent, int64_t firstFileMs) = 0;
 };
 
 // Reserve, then answer only from the live entry. A receipt matching the call,
@@ -114,14 +117,15 @@ public:
 // finish only when that prefix and the rest of the reserved image match the
 // recorded digest. Then, also for a target found complete, take another grant,
 // which settles or fences delayed writes under every earlier grant. Read the
-// complete target, recheck the destination and the live reservation, then
-// activate. Any failure returns success only for a matching live receipt once
-// published. A failed read of the live state leaves the outcome unknown and is
-// the error returned. Never reselect a point or write another binding. Missing
-// history fails and leaves the target unserved. Abandonment is the namespace
-// deletion flow. Each finish reads wallClockMs (milliseconds since the epoch)
-// just before it writes, so timestamp selection never selects the destination's
-// first file for a time before the restore.
+// complete target and its first file's time, recheck the destination and the
+// live reservation, then activate with that time. Any failure returns success
+// only for a matching live receipt once published. A failed read of the live
+// state leaves the outcome unknown and is the error returned. Never reselect a
+// point or write another binding. Missing history fails and leaves the target
+// unserved. Abandonment is the namespace deletion flow. Each finish reads
+// wallClockMs (milliseconds since the epoch) just before it writes. Activation
+// records the first file's time, and a time request on the destination below it
+// is refused (decision 136).
 kj::Promise<Database> restore(RestoreIO&, RestoreCopy&, RestoreActivation&, state::NamespaceReader&,
     RestoreCall, std::function<int64_t()> wallClockMs);
 

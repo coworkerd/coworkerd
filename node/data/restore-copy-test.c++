@@ -297,12 +297,16 @@ struct World {
     ++selections;
     Bookmark point;
     if (c.source != source) {
-      // A restored destination: its first file holds the copied commit at
-      // its header time. Timestamp selection admits it at or after that time.
+      // A restored destination: the reservation module refuses a time below
+      // the restore time its entry records (decision 136). Its first file
+      // holds the copied commit at that time.
       auto t = targets.find(c.source.object.namespaceId);
       auto time = std::get_if<int64_t>(&c.requested);
-      KJ_REQUIRE(time && t != targets.end() && t->second.firstFile && t->second.timestampMs <= *time,
-          "no restore point");
+      KJ_REQUIRE(t != targets.end() && time, "no restore point");
+      auto held = std::ranges::find_if(m.databases, [&](const auto& e) { return e.second.id == t->first; });
+      KJ_REQUIRE(held != m.databases.end() && held->second.restoredAtUnixMs.has_value(), "the source has no restore time");
+      KJ_REQUIRE(*time >= int64_t(*held->second.restoredAtUnixMs), "no restore point");
+      KJ_REQUIRE(t->second.firstFile.has_value() && t->second.timestampMs <= *time, "no restore point");
       point = *t->second.firstFile;
     } else if (auto time = std::get_if<int64_t>(&c.requested)) {
       auto it = history.upper_bound(*time / 10);
@@ -320,16 +324,17 @@ struct World {
   }
   // The activation commit against the latest revision. Its revision, or 0
   // when nothing was committed. Publication is the adapter's next step.
-  uint64_t activate(const std::string& name, const std::string& id, const RestoreIntent& intent) {
+  uint64_t activate(const std::string& name, const std::string& id, const RestoreIntent& intent, int64_t firstFileMs) {
     auto m = latest();
     auto it = m.databases.find(name);
     if (it == m.databases.end() || it->second.id != id || it->second.status != "restoring" ||
-        it->second.restore != intent) {
+        it->second.restore != intent || firstFileMs <= 0) {
       return 0;
     }
     auto revision = edit([&](Manifest& m) {
       auto& db = m.databases.at(name);
       db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+      db.restoredAtUnixMs = uint64_t(firstFileMs);
       db.status = "active";
     }, false);
     activatedAt[id] = revision;
@@ -350,6 +355,7 @@ struct World {
       db.status = "deleting";
       db.restore.reset();
       db.restoreReceipt.reset();
+      db.restoredAtUnixMs.reset();
     });
     if (mark) marks.insert(id);
   }
@@ -499,7 +505,7 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     auto id = db.object.namespaceId;
     co_await step("progress");
     const auto& t = w.targets[id];
-    co_return Progress{t.declared, t.next, t.complete};
+    co_return Progress{t.declared, t.next, t.complete, t.complete ? t.timestampMs : 0};
   }
 
   kj::Promise<void> readTarget(const Database& db, uint32_t past, RestorePages& sink) override {
@@ -577,11 +583,12 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     co_return *lastLive;
   }
 
-  kj::Promise<void> activate(std::string tenant, std::string name, std::string id, RestoreIntent intent) override {
+  kj::Promise<void> activate(std::string tenant, std::string name, std::string id, RestoreIntent intent,
+      int64_t firstFileMs) override {
     ++w.activateCalls;
     co_await step("activate");
     KJ_REQUIRE(tenant == TENANT, "another tenant");
-    if (auto revision = w.activate(name, id, intent)) {
+    if (auto revision = w.activate(name, id, intent, firstFileMs)) {
       unpublished[id] = revision;
       w.log.push_back(who + " activated");
     } else if (!w.holds(name, id, intent)) {
@@ -1041,6 +1048,8 @@ void restoreTime(kj::WaitScope& wait) {
     const auto& t = w.targets.at(id);
     check(t.complete && t.timestampMs == t.finishedAt && t.finishedAt > (staged ? 2000 : 1000),
         "the first file carries the time of the finish");
+    check(w.live().databases.at("copy").restoredAtUnixMs == uint64_t(t.timestampMs),
+        "activation records the first file's time");
     // The restored point is through 3, committed at 30.
     for (int64_t asked: {int64_t{30}, int64_t{40}, t.finishedAt - 1}) {
       auto again = call("again", "Restore-00000009", asked);

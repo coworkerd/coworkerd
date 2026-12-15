@@ -109,6 +109,7 @@ struct Attempt {
   RestoreIO::Reservation r;
   state::RestoreIntent expected;
   std::function<int64_t()> wallClockMs;
+  int64_t firstFileMs = 0;  // read back by verify
 
   const std::string& targetId() const { return r.target.object.namespaceId; }
 
@@ -118,8 +119,9 @@ struct Attempt {
 
   // A receipt answers only once published (§6.1 step 3). For an entry that
   // already holds it, activate commits nothing and completes publication.
+  // Before verify, firstFileMs is 0 and activate commits nothing.
   kj::Promise<Database> done() {
-    co_await activation.activate(call.tenantId, call.name, targetId(), expected);
+    co_await activation.activate(call.tenantId, call.name, targetId(), expected, firstFileMs);
     auto state = co_await current();
     KJ_REQUIRE(state == Live::ACTIVE, "restore activation unconfirmed");
     co_return r.target;
@@ -198,13 +200,14 @@ struct Attempt {
   // The final check reads the complete destination.
   kj::Promise<void> verify() {
     auto progress = co_await copy.progress(r.target);
-    KJ_REQUIRE(progress.complete && progress.image, "restore target incomplete");
+    KJ_REQUIRE(progress.complete && progress.image && progress.timestampMs > 0, "restore target incomplete");
     Whole whole;
     co_await copy.readTarget(r.target, UINT32_MAX, whole);
     const auto& point = r.resolved;
     KJ_REQUIRE(whole.image == progress.image && whole.image->through == point.through &&
         whole.image->checksum == point.checksum && whole.digest.finish() == point.imageSha256,
         "restore target changed");
+    firstFileMs = progress.timestampMs;
   }
 
   kj::Promise<Database> run() {
