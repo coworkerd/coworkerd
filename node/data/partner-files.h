@@ -32,6 +32,7 @@ public:
   void discard(const PartnerPosition&, PartnerNamespace::Status);
 
 private:
+  friend class PartnerFileIndex;
   struct Stream {
     PartnerRecovery row;
     // Rebuilt from the last retained file, never from an owner notice.

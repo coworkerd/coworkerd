@@ -822,6 +822,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 }  // namespace
 
+void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
+
 void nodePortTest(std::string_view mode) {
   bool bucket = mode != "data-port";
   bool race = mode == "data-port-race";
@@ -853,6 +855,7 @@ void nodePortTest(std::string_view mode) {
     config.secretKey = line();
   } else {
     config.backend = "directory";
+    partnerDiskTest(io, std::filesystem::path(root) / "peer");
     config.directory = std::filesystem::path(root) / "objects";
     config.endpoint = "unused";
   }

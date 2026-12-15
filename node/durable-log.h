@@ -45,6 +45,7 @@ class DurableRootGuard;
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
+namespace data { struct PartnerQueue; }
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
   uint32_t number;         // zero-based within the transaction
@@ -415,6 +416,7 @@ public:
       std::shared_ptr<const data::ReplayJob> job);
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> restoreJournals();
   bool holdsDataEpoch(uint64_t epoch) const;
+  data::PartnerQueue partnerQueue();
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   // Reads this machine's Durable Object directory: the files are reused when the machine did not restart unclean
   // (the boot id beside them, and the marker a clean exit writes), and otherwise thrown away. Then this node's own

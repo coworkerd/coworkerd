@@ -1,4 +1,4 @@
-#include "partner-files.h"
+#include "partner-disk.h"
 
 #include <algorithm>
 #include <bit>
@@ -370,9 +370,9 @@ std::optional<PartnerRecovery> PartnerFiles::lookup(const PartnerPosition& pos) 
   return found->second.row;
 }
 
-RecoveryPage PartnerFiles::recover(const std::optional<PartnerScope>& filter,
-    std::string cursor, uint32_t limit) const {
-  KJ_REQUIRE(ready && limit);
+template <typename Streams, typename Row>
+static RecoveryPage recoveryPage(const Streams& streams, const std::optional<PartnerScope>& filter,
+    std::string cursor, uint32_t limit, Row row) {
   auto prefix = filter ? scope(filter->first, filter->second) : std::string();
   if (!cursor.empty()) {
     (void)position(cursor);
@@ -387,10 +387,17 @@ RecoveryPage PartnerFiles::recover(const std::optional<PartnerScope>& filter,
       break;
     }
     cursor = it->first;
-    page.positions.push_back(it->second.row);
+    page.positions.push_back(row(it->second));
     ++it;
   }
   return page;
+}
+
+RecoveryPage PartnerFiles::recover(const std::optional<PartnerScope>& filter,
+    std::string cursor, uint32_t limit) const {
+  KJ_REQUIRE(ready && limit);
+  return recoveryPage(streams, filter, std::move(cursor), limit,
+      [](const Stream& item) -> const PartnerRecovery& { return item.row; });
 }
 
 PartnerPage PartnerFiles::uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) const {
@@ -459,6 +466,90 @@ void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status 
   pending.erase(id);
   streams.erase(id);
   ready = true;
+}
+
+void PartnerFileIndex::install(const PartnerFiles& files) {
+  KJ_REQUIRE(files.ready);
+  std::map<std::string, PartnerRecovery> replacement;
+  for (auto& [id, item]: files.streams) replacement.emplace(id, item.row);
+  auto refused = files.fences;
+  // The directory never changes during recovery. A read can finish
+  // outside the lock even if the index is invalidated meanwhile.
+  if (!directory) directory = files.directory.clone();
+  std::lock_guard lock(mutex);
+  rows.swap(replacement);
+  fences.swap(refused);
+  closed = files.closed;
+  ready = true;
+}
+
+void PartnerFileIndex::invalidate() {
+  std::lock_guard lock(mutex);
+  ready = false;
+}
+
+void PartnerFileIndex::publish(const PartnerFiles& files, const PartnerPosition& pos) {
+  auto id = stream(pos);
+  auto row = files.lookup(pos);
+  std::lock_guard lock(mutex);
+  if (row) rows.insert_or_assign(id, std::move(*row));
+  else rows.erase(id);
+}
+
+void PartnerFileIndex::publish(const PartnerScope& refusal) {
+  auto name = scope(refusal.first, refusal.second);
+  std::lock_guard lock(mutex);
+  fences.insert(std::move(name));
+}
+
+void PartnerFileIndex::close() {
+  std::lock_guard lock(mutex);
+  closed = true;
+}
+
+std::optional<PartnerRecovery> PartnerFileIndex::lookup(const PartnerPosition& pos) const {
+  auto id = stream(pos);
+  std::lock_guard lock(mutex);
+  KJ_REQUIRE(ready, "partner worker needs recovery");
+  auto it = rows.find(id);
+  if (it == rows.end()) return {};
+  return it->second;
+}
+
+RecoveryPage PartnerFileIndex::recover(const std::optional<PartnerScope>& filter,
+    std::string cursor, uint32_t limit) const {
+  std::lock_guard lock(mutex);
+  KJ_REQUIRE(ready && limit, "partner inventory unavailable");
+  return recoveryPage(rows, filter, std::move(cursor), limit,
+      [](const PartnerRecovery& row) -> const PartnerRecovery& { return row; });
+}
+
+bool PartnerFileIndex::fenced(const Shard& shard, Term term) const {
+  auto name = scope(shard, term);
+  std::lock_guard lock(mutex);
+  KJ_REQUIRE(ready, "partner fence unavailable");
+  return fences.contains(name);
+}
+
+bool PartnerFileIndex::admissionClosed() const {
+  std::lock_guard lock(mutex);
+  KJ_REQUIRE(ready, "partner gate unavailable");
+  return closed;
+}
+
+Commit PartnerFileIndex::read(const PartnerPosition& pos) const {
+  auto check = [&] {
+    auto row = lookup(pos);
+    KJ_REQUIRE(row.has_value() && row->firstRetained && row->firstRetained <= pos.through &&
+        pos.through <= row->lastRetained, "partner record no longer retained");
+  };
+  // O6 requests the exact immutable file synchronously. Only that file
+  // is opened. Never wait for a flush or walk the journal here.
+  check();
+  bool prefix;
+  auto result = record(*directory, stream(pos), pos, pos.through, prefix);
+  check();
+  return result;
 }
 
 }  // namespace coworkerd::data

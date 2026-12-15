@@ -1,7 +1,7 @@
 #include "durable-log.h"
 #include "data/replay-job.h"
 #include "data/owner-files.h"
-#include "data/partner-files.h"
+#include "data/partner-disk.h"
 #include "durable-root-guard.h"
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
@@ -1182,6 +1182,7 @@ class DurableLog::FileWorker {
 public:
   FileWorker(): thread([this] { run(); }) {}
   ~FileWorker() {
+    lifetime.reset();
     {
       std::lock_guard lock(mutex);
       stopping = true;
@@ -1217,27 +1218,36 @@ public:
   // Install both inventories before any peer can use this worker.
   // A cancelled caller cannot let a second scan overtake disk writes.
   auto restoreJournals(std::filesystem::path stack) {
+    KJ_REQUIRE(!partnerView, "partner journal already requested");
+    partnerView = std::make_shared<data::PartnerFileIndex>();
     return submit([this, stack = std::move(stack)](int&) {
-      KJ_REQUIRE(!partners, "partner journal already installed");
       auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
       auto directory = root->openSubdir(kj::Path({"partner-records"}),
           kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
       root->sync();
-      partners = std::make_unique<PartnerStore>(kj::mv(directory));
-      return std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
+      auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
+      partners = std::make_unique<data::PartnerWorker>(kj::mv(directory), partnerView);
+      return inventory;
     });
   }
 
-private:
-  struct PartnerStore {
-    kj::Own<const kj::Directory> directory;
-    data::PartnerFiles files;
+  data::PartnerQueue partnerQueue() {
+    KJ_REQUIRE(bool(partnerView), "partner journal before startup");
+    (void)partnerView->admissionClosed();  // Require a complete, recovered view.
+    return {partnerView, [this, ticket = std::weak_ptr(lifetime)](data::PartnerMutation mutation) {
+      KJ_REQUIRE(!ticket.expired(), "partner file worker stopped");
+      return submit([this, mutation = std::move(mutation)](int&) mutable {
+        return partners->run(std::move(mutation));
+      });
+    }};
+  }
 
-    explicit PartnerStore(kj::Own<const kj::Directory> directory)
-        : directory(kj::mv(directory)), files(*this->directory) {}
-  };
-  // Opened, accessed and closed on this worker alone.
-  std::unique_ptr<PartnerStore> partners;
+private:
+  // The queue and ticket belong to LOG. Only the file worker uses the
+  // writable journal, including during startup and shutdown.
+  std::shared_ptr<const uint8_t> lifetime = std::make_shared<const uint8_t>(0);
+  std::shared_ptr<data::PartnerFileIndex> partnerView;
+  std::unique_ptr<data::PartnerWorker> partners;
 
   void run() {
     int fd = -1;
@@ -6785,6 +6795,11 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work,
   // Keep the completion gate alive when ownership cancels the caller's branch.
   tasks.add(result.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
   return result.addBranch();
+}
+
+data::PartnerQueue DurableLog::partnerQueue() {
+  KJ_REQUIRE(!stopped && logWorker, "partner queue outside log lifetime");
+  return logWorker->partnerQueue();
 }
 
 kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::restoreJournals() {
