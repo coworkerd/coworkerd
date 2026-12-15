@@ -37,6 +37,9 @@ struct PartnerRecovery {
   // Size at uploadedThrough when known from a local boundary record.
   // A checksum or a prefix proof alone supplies no page size.
   std::optional<uint32_t> uploadedPageSize = std::nullopt;
+  // Durable §§4.1, 6.1. Set by settleDeleted() for a permanently deleted
+  // facet: its durable settlement position. The stream stays closed.
+  std::optional<uint64_t> settledThrough = std::nullopt;
 };
 using PartnerScope = std::pair<Shard, Term>;
 struct PartnerLimits {
@@ -103,10 +106,15 @@ struct PartnerNamespace {
   uint32_t shardCount = 0;  // required for REGISTERED
 };
 
-// The bucket's verified image ending at one exact position.
+// The bucket's verified image ending at one position.
 struct PartnerImage {
-  uint64_t checksum;  // post-apply checksum
+  uint64_t through;
+  uint64_t checksum;  // post-apply checksum at through
   uint32_t pageSize;
+};
+struct PartnerListingPage {
+  std::vector<std::string> names;  // relative to the database, in key order
+  std::string next;  // empty at end
 };
 
 class PartnerIO {
@@ -122,22 +130,28 @@ public:
   // never-reused ID. Return UNVERIFIED on a cache miss or incomplete list.
   // Propagate read failures. Never reopen a deleted ID on a stale reply.
   virtual PartnerNamespace namespaceState(std::string_view namespaceId) const = 0;
-  // Only for MARKED_DELETED or REMOVED, or for a facet whose permanent
-  // mark facetDeleted() confirmed. Durably forget one exact local stream
-  // (ignore through), including frames, prefixes and roster, without
+  // Only for MARKED_DELETED or REMOVED. Durably forget one exact local
+  // stream (ignore through), including frames, prefixes and roster, without
   // recording upload or touching the bucket. Idempotent across restart.
   // Settle or fence all admitted disk work, even worker-owned copies for
   // a stream with no row in recovery. Success prevents a later write
   // from recreating it. Cancelling an append wait alone cannot do so.
   virtual kj::Promise<void> discardDeleted(PartnerPosition) = 0;
   // Durable §§2.1, 4.1, 6.1. Read the permanent deletion mark of this exact
-  // facet number (never database zero) in the bucket. Resolve true only for
+  // facet, object and number (never database zero), in the bucket. Resolve true only for
   // a confirmed mark and false only for its confirmed absence. Propagate a
-  // failed or uncertain read, never report it as absence. Read before each
-  // create of a facet's small log, so also before a finish answer that
-  // includes it. A confirmed mark settles the stream through
-  // discardDeleted() instead of publishing it.
+  // failed or uncertain read, never report it as absence. Called right
+  // before each create of a facet's small log, with no other bucket request
+  // in between, and before each finish page that names the facet.
   virtual kj::Promise<bool> facetDeleted(Database) = 0;
+  // Only for a facet whose mark facetDeleted() confirmed in a live
+  // namespace. Settle or fence all admitted disk work of this exact stream,
+  // even worker-owned copies, then persist settledThrough: through or the
+  // journal's last admitted position, whichever is higher. Reclaim the
+  // frames. Keep the row with its admission bound and its entry in
+  // uploadedFor() as evidence of possible exposure. Never admit to the
+  // stream again. Idempotent across restart. Never touch the bucket.
+  virtual kj::Promise<void> settleDeleted(PartnerPosition) = 0;
   // Charge totalBytes of WAL plus framing and metadata against the configured
   // record limit, with overflow checked. Use the owner's accounting rules,
   // independently injectable without linking the owner or commit guard.
@@ -191,17 +205,24 @@ public:
   virtual RecoveryPage recover(const std::optional<PartnerScope>& scope,
       std::string cursor, uint32_t limit) const = 0;
   virtual Commit readCommit(const PartnerPosition&) const = 0;
-  // Durable §6.3, outstanding uploads. Called before a create whose
-  // predecessor (this position) has no page size known locally, for
-  // example after a notice or a prefix proof alone. Read this database as
-  // a non-owner under §3: two successive complete listings with the same
-  // names (page breaks may differ), then the eligible chain verified
-  // through exactly this position. Return the checksum and page size of
-  // the verified image ending there. Fail on a failed read, a gap, a
-  // conflict or no verified image ending here. The caller compares the
-  // checksum with its record. Until a retry succeeds, a failure blocks
-  // the create and so the first page of a finish answer.
-  virtual kj::Promise<PartnerImage> verifiedImage(PartnerPosition) = 0;
+  // Durable §§3, 6.3, outstanding uploads. Before a create whose
+  // predecessor has no page size known locally, for example after a
+  // notice or a prefix proof alone, the caller reads the database as a
+  // non-owner. It lists the directory until two successive complete
+  // listings show the same names. One page of one listing, following the
+  // cursor; propagate failures.
+  virtual kj::Promise<PartnerListingPage> listDatabase(Database, std::string cursor) = 0;
+  // Only with names that two successive complete listings agreed on.
+  // Verify the eligible chain among exactly these names through this
+  // position, including checksums. Return the verified image ending there.
+  // If none ends there but a file of the same term on the selected chain
+  // covers the next position, return that file's end instead: the bucket
+  // already holds those records. Return nothing if neither exists. Fail on
+  // a failed read, a gap or a conflict. The caller compares checksums with
+  // its records. Until a retry succeeds, a failure or an empty result
+  // blocks the create and so the first page of a finish answer.
+  virtual kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition,
+      std::vector<std::string> names) = 0;
   // For both bucket operations recheck namespaceState at actual send
   // if queued. Never issue another write after observing deletion.
   // Before each self-upload of database zero create a due-now hint under

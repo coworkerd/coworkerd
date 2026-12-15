@@ -201,7 +201,8 @@ struct Stream: Prefix {
   std::map<PartnerAttempt*, Partial> parts;
   std::map<uint64_t, Writing> writing;
   kj::Canceler pendingWrites;
-  bool deleted = false, needsDiscard = false;
+  // A marked facet settles instead of publishing and stays closed (§4.1).
+  bool deleted = false, needsDiscard = false, facetMarked = false;
   // A worker may own a copy after the flush wait ends. Keep its
   // reservation, including across failed discard retries.
   std::map<uint64_t, Charge> workerCharges;
@@ -218,11 +219,23 @@ struct Stream: Prefix {
   uint64_t target = 0;
   uint64_t notified = 0;
   Prefix published;
+  // Coverage reaching this record ends its predecessor read early.
+  uint64_t verifying = 0;
+  kj::Own<kj::PromiseFulfiller<void>> bypass;
+
+  void covered(uint64_t n, std::optional<uint64_t> checksum, std::optional<uint32_t> size = {}) {
+    Prefix::covered(n, checksum, size);
+    if (bypass && bucket >= verifying) {
+      bypass->fulfill();
+      bypass = nullptr;
+    }
+  }
 
   void observe(const PartnerRecovery& row, bool independent = true) {
     covered(row.uploadedThrough, row.uploadedChecksum, row.uploadedPageSize);
     notified = std::max(notified, row.notifiedThrough);
     through = std::max(through, row.durable.through);
+    if (row.settledThrough) deleted = facetMarked = true;
     if (independent && proof.get() && bucket >= target) {
       proof->fulfill();
       proof = nullptr;
@@ -270,8 +283,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   bool pressureActive = false;
   bool pressureAgain = false;
   // A queued reply may be consumed after the log was destroyed.
-  struct Epoch { PartnerIO& io; };
-  std::shared_ptr<Epoch> epoch = std::make_shared<Epoch>(io);
+  struct Epoch { PartnerIO& io; State& state; };
+  std::shared_ptr<Epoch> epoch = std::make_shared<Epoch>(io, *this);
   kj::TaskSet tasks{*this};
   kj::Canceler canceler;
 
@@ -359,19 +372,73 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   // A disk worker can own a copy before there is any recovery row.
   // Keep its write visible to settlement until the disk has fenced it.
+  // A marked facet stays in memory, closed, until its settlement is durable.
   kj::Promise<void> retire(const StreamId& id, Stream& stream) {
     KJ_DEFER(stream.discarding.reset(); release(id, stream));
     stream.deleted = true;
     discardThrough(stream, UINT64_MAX);
-    if ((!stream.writing.empty() || !stream.workerCharges.empty()) && !stream.needsDiscard) {
+    if ((!stream.writing.empty() || !stream.workerCharges.empty() || stream.facetMarked) &&
+        !stream.needsDiscard) {
       stream.needsDiscard = true;
       ++pendingDiscards;
     }
-    co_await io.discardDeleted(id.position(0));
+    // Namespace deletion forgets the stream (§10). A deleted facet keeps
+    // its row as evidence of possible exposure, settled through the last
+    // admitted record (§4.1).
+    if (stream.facetMarked && live(id.database.object.namespaceId)) {
+      auto last = stream.through;
+      if (!stream.writing.empty()) last = std::max(last, stream.writing.rbegin()->first);
+      if (!stream.workerCharges.empty()) last = std::max(last, stream.workerCharges.rbegin()->first);
+      co_await io.settleDeleted(id.position(last));
+    } else {
+      co_await io.discardDeleted(id.position(0));
+    }
     stream.workerCharges.clear();
     if (std::exchange(stream.needsDiscard, false)) --pendingDiscards;
-    stream.pendingWrites.cancel("deleted namespace");
+    stream.pendingWrites.cancel("deleted database");
     removeWaiter(stream);
+  }
+
+  // Durable §4.1: a confirmed facet mark settles the stream instead of
+  // publishing it. Retry until the settlement is durable.
+  kj::Promise<void> settleFacet(const StreamId& id, Stream& stream) {
+    stream.facetMarked = true;
+    if (!stream.needsDiscard) {
+      stream.needsDiscard = true;
+      ++pendingDiscards;
+    }
+    return discardDeleted(id.position(0));
+  }
+
+  // Durable §§6.1, 6.3: every finish page reads the mark of each facet it
+  // names. A marked facet answers only once its settlement covers the
+  // last admitted record, even if the bucket already holds its records.
+  kj::Promise<void> checkFacet(StreamId key) {
+    auto marked = co_await io.facetDeleted(key.database);
+    auto& [id, stream] = lookup(std::move(key));
+    ++stream.users;
+    KJ_DEFER(--stream.users; release(id, stream));
+    if (!marked) {
+      KJ_REQUIRE(!stream.facetMarked, "settled facet without its mark");
+      co_return;
+    }
+    auto row = io.lookup(id.position(0));
+    if (!row || !row->settledThrough || *row->settledThrough < row->durable.through ||
+        stream.needsDiscard || !stream.writing.empty() || !stream.workerCharges.empty()) {
+      co_await settleFacet(id, stream);
+      row = io.lookup(id.position(0));
+      KJ_REQUIRE(!row || (row->settledThrough && *row->settledThrough >= row->durable.through),
+          "incomplete facet settlement");
+    }
+  }
+
+  // A reply flushed before its facet's mark was found must not reach the owner.
+  bool closedFacet(const PartnerPosition& pos) const {
+    if (!pos.database.number) return false;
+    auto it = streams.find({pos.database, pos.shard, pos.term});
+    if (it != streams.end()) return it->second.deleted;
+    auto row = io.lookup({pos.database, pos.shard, pos.term, 0});
+    return row && row->settledThrough;
   }
 
   kj::Promise<void> discardDeleted(const PartnerPosition& pos) {
@@ -505,6 +572,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto& [id, stream] = lookup(std::move(key));
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
+    // A marked facet stays closed, also after a lost settlement reply or a
+    // restart. Neither a repeat nor a later record gets an answer (§6.1).
+    if (stream.deleted) return invalid;
     discardThrough(stream, stream.bucket);
     // A held record must still match the whole logical retry. Only
     // covered positions may be answered without retaining the payload.
@@ -850,6 +920,40 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     return result;
   }
 
+  // Durable §3: a reader holding no term of the database reads only names
+  // that two successive complete listings agree on. Page breaks may differ.
+  kj::Promise<std::optional<PartnerImage>> readPredecessor(StreamId id, uint64_t n) {
+    std::optional<std::vector<std::string>> previous;
+    for (;;) {
+      std::vector<std::string> names;
+      std::string cursor;
+      do {
+        auto page = co_await io.listDatabase(id.database, cursor);
+        KJ_REQUIRE(page.next.empty() || page.next != cursor, "stalled database listing");
+        names.insert(names.end(), std::make_move_iterator(page.names.begin()),
+            std::make_move_iterator(page.names.end()));
+        cursor = std::move(page.next);
+      } while (!cursor.empty());
+      if (previous == names) co_return co_await io.verifyChain(id.position(n), std::move(names));
+      previous = std::move(names);
+    }
+  }
+
+  // Durable §6.3. Coverage of the record ends the read and frees the slot.
+  // The late result can then neither publish nor shorten the answer list.
+  kj::Promise<std::optional<PartnerImage>> verifyPredecessor(const StreamId& id, Stream& stream,
+      uint64_t first) {
+    auto wake = kj::newPromiseAndFulfiller<void>();
+    stream.verifying = first;
+    stream.bypass = kj::mv(wake.fulfiller);
+    KJ_DEFER(stream.bypass = nullptr);
+    std::optional<PartnerImage> image;
+    co_await readPredecessor(id, first - 1).then([&image](std::optional<PartnerImage> result) {
+      image = result;
+    }).exclusiveJoin(kj::mv(wake.promise));
+    co_return image;
+  }
+
   kj::Promise<void> publish(const StreamId& id, Stream& stream, Prefix& published,
       std::optional<kj::Promise<void>>& firstTrim) {
     if (!live(id.database.object.namespaceId)) {
@@ -899,13 +1003,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           co_await discardDeleted(id.position(0));
           co_return;
         }
-        if (id.database.number && co_await io.facetDeleted(id.database)) {
-          // A permanently deleted facet settles instead of publishing.
-          co_await discardDeleted(id.position(0));
-          co_return;
-        }
         // A covered predecessor can reach disk during a bucket request,
-        // even without a successful flush reply. Check after each one.
+        // even without a successful flush reply. Check after each one,
+        // after the namespace: proven deletion reclaims even covered rows.
         auto pending = [&] {
           auto row = io.lookup(id.position(0));
           KJ_REQUIRE(row.has_value(), "missing partner position");
@@ -918,11 +1018,37 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         // A notice or a prefix proof gives no page size. Neither a matching
         // checksum nor a complete image proves the size before the range.
         if (first > 1 && !published.uploadedPageSize) {
-          auto image = co_await io.verifiedImage(id.position(first - 1));
+          // Cleanup may already have removed a deleted facet's files.
+          if (id.database.number && co_await io.facetDeleted(id.database)) {
+            co_await settleFacet(id, stream);
+            co_return;
+          }
+          std::optional<PartnerImage> image;
+          std::exception_ptr failure;
+          try {
+            image = co_await verifyPredecessor(id, stream, first);
+          } catch (...) {
+            failure = std::current_exception();
+          }
+          if (!live(ns)) {
+            co_await discardDeleted(id.position(0));
+            co_return;
+          }
           if (!pending()) continue;
-          KJ_REQUIRE(first - 1 == published.bucket && image.checksum == front.preChecksum,
+          if (failure) std::rethrow_exception(failure);
+          KJ_REQUIRE(image.has_value() && image->through >= first - 1, "unverified partner layout");
+          if (image->through >= first) {
+            // The bucket already holds this term's records past the
+            // predecessor. Settle them without another PUT.
+            KJ_REQUIRE(image->through > stream.through ||
+                read(id, image->through).postChecksum == image->checksum, "broken partner chain");
+            if (!firstTrim) firstTrim.emplace(cover(id, stream, image->through, false));
+            published.covered(image->through, image->checksum, image->pageSize);
+            continue;
+          }
+          KJ_REQUIRE(first - 1 == published.bucket && image->checksum == front.preChecksum,
               "broken partner chain");
-          published.covered(first - 1, image.checksum, image.pageSize);
+          published.covered(first - 1, image->checksum, image->pageSize);
         }
         if (id.database.number == 0) {
           if (!live(ns)) {
@@ -930,6 +1056,18 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
             co_return;
           }
           co_await io.ensureHint({id.scope(), id.database.object.objectId, id.term, last, 0});
+          if (!pending()) continue;
+        } else {
+          // Read the mark after every other bucket request. A deletion made
+          // meanwhile, even one found under a later term, wins (§2.1).
+          if (co_await io.facetDeleted(id.database)) {
+            co_await settleFacet(id, stream);
+            co_return;
+          }
+          if (!live(ns)) {
+            co_await discardDeleted(id.position(0));
+            co_return;
+          }
           if (!pending()) continue;
         }
         // No await between this check and the conditional create. An
@@ -1140,6 +1278,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     KJ_REQUIRE(answer.shard == shard && answer.term == term && answer.databases.size() <= pageLimit);
     for (auto& db : answer.databases)
       KJ_REQUIRE(db.object.namespaceId == shard.namespaceId && placed(db, shard.number), "misplaced database");
+    kj::Vector<kj::Promise<void>> facets;
+    for (auto& db : answer.databases)
+      if (db.number) facets.add(checkFacet({db, shard.number, term}));
+    co_await kj::joinPromises(facets.releaseAsArray());
+    KJ_REQUIRE(live(shard.namespaceId), "inactive namespace");
     answer.nodeId = nodeId;
     if (!answer.next.empty()) answer.next = prefix + answer.next;
     co_return answer;
@@ -1404,6 +1547,7 @@ kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, Partne
     if (!current) return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
     if (current->io.namespaceState(reply.cumulative->database.object.namespaceId).status
         != PartnerNamespace::REGISTERED) return PartnerReply{PartnerReply::INVALID, {}};
+    if (current->state.closedFacet(*reply.cumulative)) return PartnerReply{PartnerReply::INVALID, {}};
     // Even a synchronous namespace lookup can cross the lease boundary.
     if (!current->io.membershipValid()) return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
     return reply;
