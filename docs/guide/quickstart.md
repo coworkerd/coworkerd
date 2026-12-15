@@ -103,9 +103,10 @@ cowctl logs --follow
 ```
 
 Each line is one `console.log`/`info`/`debug`/`warn`/`error` in the Worker: the time, the node that ran it, the level, the version, the content. The control plane fetches this Worker's logs from each node and
-merges them by time. `--since 10m` (or `2h`, or an ISO time) shows only the recent ones; `--json` prints one JSON object per line. Log quotas are per **tenant** and per node: each node keeps the latest 1 MiB in memory for each tenant,
+merges them by time. `--since 10m` (or `2h`, or an ISO time) shows only the recent ones; `--json` prints one JSON object per line. Log quotas are per **tenant** and per node: each node keeps the latest 1 MiB on its local disk for each tenant,
 and each tenant may record at most 100 lines per second on each node (the administrator can adjust both per tenant); lines over the per-second rate are not recorded and a `[dropped]` line counts them, the buffer keeps the newest 1 MiB, and a line over 4 KiB is cut;
-all tenants' lines on a node together are kept up to 64 MiB, past which the oldest line of any tenant goes first (none of this affects the requests themselves).
+all tenants' lines on a node together are kept up to 64 MiB by default. At that limit, or when the disk fills, the oldest lines go first.
+History survives a restart with the same node volume. Removing the volume removes its history.
 
 ## 5. A new version, and a rollback
 

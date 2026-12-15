@@ -142,7 +142,7 @@ add_library(coworkerd-node OBJECT
   node/process-pool.c++
   node/native-execution-transport.c++
   node/secret-dictionary.c++
-  node/async-log.c++
+  node/async-log.c++ node/worker-history.c++
   node/memory-watermark.c++
   node/host-check.c++
   node/suspects.c++
@@ -311,7 +311,14 @@ target_link_libraries(coworkerd-process-culprit-test PRIVATE common)
 add_test(NAME node-threaded-cpu-culprit COMMAND coworkerd-process-culprit-test cpu)
 add_test(NAME node-threaded-memory-culprit COMMAND coworkerd-process-culprit-test memory)
 add_test(NAME node-threaded-fatal-culprit COMMAND coworkerd-process-culprit-test fatal)
-add_executable(coworkerd-log-cleaning-test EXCLUDE_FROM_ALL node/log-cleaning-test.c++ node/async-log.c++
+add_executable(coworkerd-worker-history-test EXCLUDE_FROM_ALL node/worker-history-test.c++
+  node/async-log.c++ node/worker-history.c++)
+target_link_libraries(coworkerd-worker-history-test PRIVATE common)
+add_test(NAME node-worker-history COMMAND coworkerd-worker-history-test)
+add_test(NAME node-worker-history-process COMMAND coworkerd-worker-history-test process)
+add_test(NAME node-worker-history-slow COMMAND coworkerd-worker-history-test slow)
+set_tests_properties(node-worker-history node-worker-history-process node-worker-history-slow PROPERTIES TIMEOUT 60)
+add_executable(coworkerd-log-cleaning-test EXCLUDE_FROM_ALL node/log-cleaning-test.c++ node/async-log.c++ node/worker-history.c++
   node/secret-dictionary.c++)
 target_link_libraries(coworkerd-log-cleaning-test PRIVATE common)
 set(COWORKERD_TEST_WORKERD "auto" CACHE STRING
@@ -530,7 +537,7 @@ foreach(case nonce-replay key-retirement peer-replacement loss-and-avoidance pur
 endforeach()
 add_executable(coworkerd-loop-mailbox-test EXCLUDE_FROM_ALL node/loop-mailbox-test.c++)
 target_link_libraries(coworkerd-loop-mailbox-test PRIVATE common)
-foreach(case order turns closed signal value question question-closed second-asker ended object in-flight)
+foreach(case order turns closed signal value question question-closed second-asker ended object in-flight caller-lease)
   add_test(NAME node-loop-mailbox-${case} COMMAND coworkerd-loop-mailbox-test ${case})
   set_tests_properties(node-loop-mailbox-${case} PROPERTIES TIMEOUT 10)
 endforeach()
@@ -603,7 +610,7 @@ if(COWORKERD_TEST_JUNIT)
 endif()
 add_custom_target(check
   COMMAND "${CMAKE_CTEST_COMMAND}" --output-on-failure --no-tests=error -C $<CONFIG> ${COWORKERD_TEST_REPORT_ARGS}
-  DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-config-test
+  DEPENDS coworkerd-egress-outbound-test coworkerd-activation-deletion-test coworkerd-deployment-limits-test coworkerd-durable-channel-test coworkerd-node-contract-test coworkerd-process-culprit-test coworkerd-log-cleaning-test coworkerd-worker-history-test coworkerd-config-test
     coworkerd-websocket-transport-test coworkerd-http-relay-test coworkerd-object-store-test coworkerd-membership-test coworkerd-v8-sandbox-test coworkerd-platform-definition-test coworkerd-platform-test coworkerd-tenancy-test
     coworkerd coworkerd-apiserver coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test coworkerd-ingress-control-test coworkerd-peer-sessions-test coworkerd-native-rpc-session-test coworkerd-binding-rpc-test coworkerd-native-grant-test coworkerd-durable-parent-control-test
   USES_TERMINAL)
@@ -789,6 +796,8 @@ foreach(case export import migrations project-config wrangler-environment deploy
 endforeach()
 add_test(NAME node-error-contract COMMAND "${COWORKERD_TEST_NODE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/node/error-contract.test.mjs")
 include(tests/cluster/faults/tests.cmake)
+add_test(NAME cluster-project-selection COMMAND "${COWORKERD_TEST_NODE}" --test
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/run.test.mjs")
 add_test(NAME accepting-http-cpu-profile COMMAND "${COWORKERD_TEST_NODE}" --test
   "${CMAKE_CURRENT_SOURCE_DIR}/tests/cluster/main-thread-profile/accepting-perf.test.mjs")
 add_test(NAME node-compact-invocation-json COMMAND coworkerd-node-contract-test compact-invocation-json)

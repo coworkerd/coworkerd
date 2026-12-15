@@ -877,7 +877,9 @@ public:
       capnp::HttpOverCapnpFactory& factory,
       NativeExecutionOwner& native,
       std::shared_ptr<PeerInvocationMailbox> mailbox,
-      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox, std::shared_ptr<BindingFrameRoute> frameRoute,
+      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox,
+      PeerCallerLeaseSource* peerCallerLeases,
+      std::shared_ptr<BindingFrameRoute> frameRoute,
       std::shared_ptr<NativeExecutionByteBudget> memory,
       kj::Timer& timer,
       kj::TaskSet& background,
@@ -891,7 +893,7 @@ public:
       std::atomic<uint64_t>& peerBindingRefusals)
       : peerControl(kj::mv(peerControl)), factory(factory), native(native),
         mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)),
-        frameRoute(std::move(frameRoute)), memory(std::move(memory)), timer(timer),
+        peerCallerLeases(peerCallerLeases), frameRoute(std::move(frameRoute)), memory(std::move(memory)), timer(timer),
         background(background), liveness(std::move(liveness)),
         authenticated(authenticated), peerCapabilities(peerCapabilities),
         rpcMessages(rpcMessages), sentCounter(sentCounter), receivedCounter(receivedCounter),
@@ -1006,13 +1008,16 @@ public:
     if (remote.hasCallerLease()) {
       loopLease = watchCallerLease(timer, remote.getCallerLease(), callerState);
       request->callerLeaseState = callerState;
+      if (peerCallerLeases != nullptr) {
+        request->callerLease = peerCallerLeases->mirror(loopLease);
+      }
     }
 
     const auto ticket = mailbox->put(request);
     KJ_DEFER(mailbox->cancel(ticket));
     auto prepReq = peerControl.preparePeerInvocationRequest();
     prepReq.setTicket(ticket);
-    if (loopLease) {
+    if (loopLease && peerCallerLeases == nullptr) {
       prepReq.setCallerLease(kj::heap<CallerLeaseServer>(loopLease));
     }
     auto reply = co_await prepReq.send();
@@ -1146,6 +1151,7 @@ private:
   NativeExecutionOwner& native;
   std::shared_ptr<PeerInvocationMailbox> mailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  PeerCallerLeaseSource* peerCallerLeases;
   std::shared_ptr<BindingFrameRoute> frameRoute;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   kj::Timer& timer;
@@ -1168,7 +1174,9 @@ public:
       capnp::HttpOverCapnpFactory& factory,
       NativeExecutionOwner& native,
       std::shared_ptr<PeerInvocationMailbox> mailbox,
-      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox, std::shared_ptr<BindingFrameRoute> frameRoute,
+      std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox,
+      PeerCallerLeaseSource* peerCallerLeases,
+      std::shared_ptr<BindingFrameRoute> frameRoute,
       std::shared_ptr<NativeExecutionByteBudget> memory,
       kj::Timer& timer,
       kj::TaskSet& background,
@@ -1181,7 +1189,7 @@ public:
       std::unique_ptr<PeerInboundSessionBudget::Slot> slot)
       : peerControl(kj::mv(peerControl)), headerTable(headerTable), factory(factory),
         native(native), mailbox(std::move(mailbox)), peerObjectMailbox(std::move(peerObjectMailbox)),
-        frameRoute(std::move(frameRoute)), memory(std::move(memory)),
+        peerCallerLeases(peerCallerLeases), frameRoute(std::move(frameRoute)), memory(std::move(memory)),
         timer(timer), background(background), peerClock(peerClock),
         rpcMessages(rpcMessages), sentCounter(sentCounter), receivedCounter(receivedCounter),
         peerIngressRefusals(peerIngressRefusals), peerBindingRefusals(peerBindingRefusals),
@@ -1223,7 +1231,7 @@ public:
 
     auto liveness = std::make_shared<PeerReceiveLiveness>(peerClock);
     CoarseTwoPartyServer rpcServer(v1::rpc::PeerServer::Client(kj::heap<LoopPeerBootstrap>(
-        peerControl, factory, native, mailbox, peerObjectMailbox, frameRoute, memory, timer, background, liveness,
+        peerControl, factory, native, mailbox, peerObjectMailbox, peerCallerLeases, frameRoute, memory, timer, background, liveness,
         reply.getAuthenticated(), reply.getCapabilities(), rpcMessages, sentCounter, receivedCounter,
         peerIngressRefusals, peerBindingRefusals)));
     auto session = rpcServer.accept(connection, &rpcMessages).exclusiveJoin(liveness->whenExpired());
@@ -1243,6 +1251,7 @@ private:
   NativeExecutionOwner& native;
   std::shared_ptr<PeerInvocationMailbox> mailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  PeerCallerLeaseSource* peerCallerLeases;
   std::shared_ptr<BindingFrameRoute> frameRoute;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   kj::Timer& timer;
@@ -1266,8 +1275,12 @@ public:
   kj::Promise<void> open(PreparedIngressExecution execution) override {
     KJ_REQUIRE(selected->grantReturn->isWaiting(), "ingress placement caller cancelled");
     auto receiver = ExecutionGrantHandoff::reserve(memory);
-    auto callerLease = ownsCallerLease ? v1::rpc::CallerLease::Client(nullptr) : execution.policy->callerLease();
-    const auto callerState = ownsCallerLease ? CallerLeaseSnapshot{} : execution.policy->callerLeaseSnapshot();
+    kj::Maybe<v1::rpc::CallerLease::Client> callerLease;
+    CallerLeaseSnapshot callerState;
+    if (!ownsCallerLease) {
+      callerLease = execution.policy->callerLease();
+      callerState = execution.policy->callerLeaseSnapshot();
+    }
     auto control = newIngressExecutionControl(kj::mv(execution.policy), factory, memory);
     KJ_REQUIRE(receiver.has_value() && control.has_value(), "node ingress attempt memory");
     auto sender = receiver->sender();
@@ -1277,7 +1290,7 @@ public:
     KJ_DEFER(selected->attempts->cancel(ticket));
     auto request = transport.openAttemptRequest();
     request.setTicket(ticket); request.setControl(kj::mv(*control));
-    request.setCallerLease(kj::mv(callerLease));
+    KJ_IF_SOME(caller, callerLease) { request.setCallerLease(kj::mv(caller)); }
     request.setCallerClosing(callerState.closing); request.setCallerAbandoned(callerState.abandoned);
     request.setCallerDeadlineNanos(callerState.deadlineNanos);
     co_await request.send();
@@ -1665,7 +1678,7 @@ public:
     opened.httpEvents = {};
   }
   kj::Promise<void> open(uint64_t ticket, v1::rpc::IngressExecutionControl::Client control,
-      v1::rpc::CallerLease::Client callerLease = nullptr, bool followsCaller = false, CallerLeaseSnapshot initial = {}) {
+      kj::Maybe<v1::rpc::CallerLease::Client> callerLease = kj::none, CallerLeaseSnapshot initial = {}) {
     KJ_REQUIRE(!withdrawn && !opening && !accepted, "ingress attempt cancelled, overlapping or already accepted");
     opening = true;
     KJ_DEFER(opening = false);
@@ -1674,11 +1687,16 @@ public:
     if (!reserved) reserved = IngressExecutionHttp::tryReserve(memory);
     KJ_REQUIRE(reserved != nullptr, "node ingress attempt client memory");
     policy = std::make_shared<IngressExecutionHttp>(kj::mv(control), factory, timer, background, std::move(reserved));
+    const bool followsCaller = callerLease != kj::none;
     // An inbound peer invocation has already initialized this owner's
     // mirror at receive time. Its CONTROL copy supplies policy only.
     lease = peerCaller;
     if (!lease) {
-      lease = followsCaller ? watchCallerLease(timer, kj::mv(callerLease), initial) : std::make_shared<RequestLease>(timer);
+      KJ_IF_SOME(caller, callerLease) {
+        lease = watchCallerLease(timer, kj::mv(caller), initial);
+      } else {
+        lease = std::make_shared<RequestLease>(timer);
+      }
     }
     if (selected->isInternalCall() && !followsCaller && !peerCaller) {
       std::weak_ptr<RequestLease> weak = lease;
@@ -2110,7 +2128,9 @@ public:
   kj::Promise<void> openAttempt(OpenAttemptContext context) override {
     KJ_REQUIRE(context.getParams().hasControl(), "ingress attempt requires its CONTROL policy");
     auto params = context.getParams();
-    return attempt->open(params.getTicket(), params.getControl(), params.getCallerLease(), params.hasCallerLease(),
+    kj::Maybe<v1::rpc::CallerLease::Client> callerLease;
+    if (params.hasCallerLease()) callerLease = params.getCallerLease();
+    return attempt->open(params.getTicket(), params.getControl(), kj::mv(callerLease),
         {params.getCallerClosing(), params.getCallerAbandoned(), params.getCallerDeadlineNanos()})
         .attach(kj::mv(context));
   }
@@ -2339,8 +2359,16 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   selected->memory = std::move(credit);
   selected->binding.emplace();
   selected->grantReturn = receiver->sender();
+  std::shared_ptr<RequestLease> caller;
+  if (remote.hasCallerLease()) {
+    caller = watchCallerLease(timer, remote.getCallerLease(), callerState);
+    if (peerCallerLeases != nullptr) {
+      selected->callerLease = peerCallerLeases->mirror(caller);
+    }
+  }
   auto attempt = std::make_shared<AcceptingIngressAttempt>(selected, native, factory, timer, background,
       memory, std::move(reservation));
+  if (caller) attempt->followPeerCaller(caller);
   if (frameRoute) {
     attempt->frameRoute.emplace(BindingFrameRoute{kj::cp(frameRoute->gateway), frameRoute->mailbox, frameRoute->headers});
     attempt->peerObject = true;
@@ -2358,11 +2386,12 @@ kj::Promise<void> LoopPeerBootstrap::openObjectInvocation(OpenObjectInvocationCo
   request.setCallerAbandoned(callerState.abandoned);
   request.setCallerDeadlineNanos(callerState.deadlineNanos);
   request.setInvocation(remote);
-  std::shared_ptr<RequestLease> caller;
-  if (remote.hasCallerLease()) {
-    caller = watchCallerLease(timer, remote.getCallerLease(), callerState);
-    request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(caller));
-    attempt->followPeerCaller(caller);
+  if (caller) {
+    if (peerCallerLeases != nullptr) {
+      request.getInvocation().disownCallerLease();
+    } else {
+      request.getInvocation().setCallerLease(kj::heap<CallerLeaseServer>(caller));
+    }
   }
   request.setTransport(kj::heap<AcceptingIngressTransport>(attempt, gate));
   context.releaseParams();
@@ -3331,6 +3360,7 @@ struct LoopPeerRuntime {
   std::shared_ptr<PeerPurposeRouter> purposeRouter;
   std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
   std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+  PeerCallerLeaseSource* peerCallerLeases = nullptr;
   std::shared_ptr<BindingFrameRoute> frameRoute;
   kj::Timer& timer;
   kj::TaskSet& background;
@@ -3387,7 +3417,7 @@ kj::Promise<void> servePeerConnection(LoopPeerRuntime& runtime, kj::Own<kj::Asyn
     }
     return kj::heap<LoopPeerConnectService>(
         runtime.peerControl, *runtime.headerTable, runtime.factory, runtime.native,
-        runtime.peerInvocationMailbox, runtime.peerObjectMailbox, runtime.frameRoute, runtime.memory, runtime.timer, runtime.background,
+        runtime.peerInvocationMailbox, runtime.peerObjectMailbox, runtime.peerCallerLeases, runtime.frameRoute, runtime.memory, runtime.timer, runtime.background,
         runtime.peerSessions.livenessClock(), runtime.peerSessions.messageCounts(),
         runtime.peerSent, runtime.peerReceived,
         runtime.peerIngressRefusals, runtime.peerBindingRefusals, std::move(slot));
@@ -3602,6 +3632,7 @@ public:
     std::shared_ptr<PeerPurposeRouter> purposeRouter;
     std::shared_ptr<PeerInvocationMailbox> peerInvocationMailbox;
     std::shared_ptr<SelectedIngressMailbox> peerObjectMailbox;
+    std::shared_ptr<PeerCallerLeaseControl::Mailbox> peerCallerLeases;
     ObjectCallerLeaseFactory newObjectCallerLease = nullptr;
     PeerCapabilities advertisedCapabilities = 0;
   };
@@ -3660,6 +3691,7 @@ public:
         std::unique_ptr<kj::HttpServer> peerHttpServer;
         AcceptingWebSocketReports socketReports;
         kj::TaskSet background(errors);
+        std::unique_ptr<PeerCallerLeaseSource> peerCallerLeaseSource;
         std::unique_ptr<LoopPeerRuntime> peerRuntime;
         kj::Own<kj::ConnectionReceiver> peerListener;
         kj::TaskSet peerTasks(errors);
@@ -3668,6 +3700,10 @@ public:
           KJ_REQUIRE(init.memberDirectory != nullptr &&
               init.peerAuth != nullptr && init.inboundBudget != nullptr &&
               init.peerInvocationMailbox != nullptr, "incomplete forwarding peer configuration");
+          if (init.peerCallerLeases != nullptr) {
+            peerCallerLeaseSource = std::make_unique<PeerCallerLeaseSource>(
+                static_cast<uint16_t>(id), std::move(init.peerCallerLeases), timer);
+          }
           auto peerControl = selectedGateway.peerControlRequest().send().getPeer();
           peerAuthClient = std::make_unique<RpcPeerAuthClient>(peerControl, *init.peerAuth);
           peerSessions = std::make_unique<PeerSessionPool>(
@@ -3683,6 +3719,7 @@ public:
               kj::mv(peerControl), headers, factory, native, *peerSessions,
               sockets, memory, std::move(init.inboundBudget), std::move(init.purposeRouter),
               std::move(init.peerInvocationMailbox), std::move(init.peerObjectMailbox),
+              peerCallerLeaseSource.get(),
               std::make_shared<BindingFrameRoute>(BindingFrameRoute{kj::cp(selectedGateway), mailbox, *headers, &socketReports}),
               timer, background, *peerHttpServer,
               peerSent, peerReceived, peerIngressRefusals, peerBindingRefusals});
@@ -3817,6 +3854,7 @@ ForwardingLoops::ForwardingLoops(kj::LowLevelAsyncIoProvider& provider, Selected
           peerConfig->purposeRouter,
           peerConfig->peerInvocationMailbox,
           peerConfig->peerObjectMailbox,
+          peerConfig->peerCallerLeases,
           peerConfig->newObjectCallerLease,
           peerConfig->advertisedCapabilities,
       };

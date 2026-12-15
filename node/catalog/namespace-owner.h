@@ -1,30 +1,122 @@
 #pragma once
 
 #include "tenant-catalog.h"
+#include "../data/alarm-hints.h"
 #include "state/namespaces.h"
 
 #include <kj/async.h>
 
+#include <functional>
+#include <map>
+#include <optional>
 #include <string>
 #include <variant>
 
+namespace coworkerd { struct AlarmNamespace; }
+
 // docs/bucket-format.md §§5, 7.2, 9 and docs/durable-data-format.md §§6.3,
-// 11. Alarm recovery and other namespace-only calls have no hostname. Read
-// the immutable registration, reject a deleted id and load only its tenant.
-// Check that tenant's current manifest for a matching active class or
-// database. Names can change while the namespace identity stays fixed.
+// 11. A name belongs to one immutable request view. Re-resolve the id for
+// the next event, including after waiting for a lease or a socket grant.
 namespace coworkerd::catalog {
 
 struct NamespaceOwner {
   Tenant tenant;
   state::NamespaceRegistration registration;
-  std::string worker, classOrDatabase;
-};
-using OwnerLookup = std::variant<NamespaceOwner, LookupError>;
+  std::string worker, classOrDatabase;  // full Worker id, class or database name
+  std::optional<VersionPin> version;     // only a runnable tenant class has one
 
-// Fake a registration without a manifest reference, a rename, deletion
-// during a load and a cold tenant during an outage. Keep the selected
-// tenant revision alive for the duration of this request.
-kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantCatalog&, std::string namespaceId);
+  bool database() const { return registration.kind == state::NamespaceRegistration::DATABASE; }
+  bool active() const { return database() || version.has_value(); }
+  DeploymentState::NamespaceOwner deployment() const;
+  bool owns(const data::Shard&) const;
+  bool owns(const data::Shard&, const data::Object&) const;
+};
+
+// Only positive deletion evidence permits discarding an alarm. NOT_FOUND
+// includes cold misses, orphan registrations and inactive restore targets.
+// A mapped class without a usable active version is paused. Keep its alarm.
+struct NamespaceDeleted {};
+using OwnerLookup = std::variant<NamespaceOwner, LookupError, NamespaceDeleted>;
+
+kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantAccess&, std::string namespaceId);
+
+AlarmNamespace alarmNamespace(const OwnerLookup&);
+
+// One control loop. The bucket reader, catalog and node-wide alarm
+// revocations outlive this object and its calls. Pin once per namespace
+// until its last shard leaves.
+class NamespaceDispatch final: public data::TenantResolver {
+public:
+  // The backend must read the exact registration key. Only confirmed
+  // absence returns nullopt. An inconclusive read must fail the promise.
+  NamespaceDispatch(state::NamespaceReader&, TenantAccess&, data::NamespaceRevocations&);
+  ~NamespaceDispatch() override;
+  KJ_DISALLOW_COPY_AND_MOVE(NamespaceDispatch);
+
+  // Cold discovery, scheduling, takeover and usage attribution resolve
+  // before calling synchronous consumers. Charge only registration.tenantId.
+  // Held shards reuse their verified registration, never their old view.
+  // Feed namespace deletion notices to noticeDeletion() synchronously. Pass
+  // only checkedReader() to other node-side term and grant checks. The
+  // constructor's reader supplies storage and does not receive notices.
+  kj::Promise<OwnerLookup> resolve(std::string namespaceId);
+  std::optional<std::string> loadedTenant(const std::string& namespaceId) const override;
+  kj::Promise<std::optional<data::ResolvedNamespace>> resolveRegistration(std::string namespaceId) override;
+  void noticeDeletion(const std::string& namespaceId) { reader.revoke(namespaceId); }
+  state::NamespaceReader& checkedReader() { return reader; }
+
+  // Supply only the conditional term create. After OPEN (including on
+  // retry), adopt rechecks the namespace and synchronously checks the
+  // local lease, exact term and release state at the point of pinning.
+  kj::Promise<bool> createTerm(data::Shard, std::string tenantId, std::function<kj::Promise<bool>()> create);
+  kj::Promise<OwnerLookup> adopt(data::Shard, data::Term, std::function<bool()> eligible);
+  void release(const data::Shard&, data::Term);
+
+  // Call in the same turn as resolve(), at final admission. On any wait
+  // resolve again and retain the original request's pin for comparison.
+  bool alarm(const NamespaceOwner&, const data::Shard&, data::Term, const data::Object&,
+      const std::string& tenantId) const;
+  bool forwarded(const NamespaceOwner&, const data::Shard&, data::Term, const data::Object&,
+      const DeploymentState::NamespaceOwner& target, const VersionPin* pinned) const;
+  bool socket(const NamespaceOwner&, const data::Shard&, data::Term, const data::Object&,
+      const std::string& tenantId, const VersionPin& pinned) const;
+
+private:
+  friend kj::Promise<OwnerLookup> namespaceOwner(state::NamespaceReader&, TenantAccess&, std::string);
+  kj::Promise<OwnerLookup> select(std::string id, bool verifyRegistration);
+
+  // Keep one pending-check list for lookups and conditional term creates.
+  // Observe a mark before the shared confirm() reduces its result to bool.
+  class CheckedReader final: public state::NamespaceReader {
+  public:
+    CheckedReader(NamespaceDispatch& dispatch, state::NamespaceReader& source)
+        : dispatch(dispatch), source(source) {}
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override;
+    kj::Promise<bool> deleted(std::string id) override;
+    void revoke(const std::string& id);
+    NamespaceDispatch& dispatch;
+
+  private:
+    state::NamespaceReader& source;
+  } reader;
+  TenantAccess& tenants;
+  data::NamespaceRevocations& revocations;
+  // Exists while a lookup is pending or a shard is owned. The first
+  // adoption can race a deleting revision before there is a pin.
+  struct Entry {
+    size_t pending = 0;
+    bool registered = false;  // evidence can precede the first tenant load
+    state::NamespaceRegistration registration{};
+    // A lower bound for overlapping completions, never a cached class
+    // name or a reference keeping an old content closure alive.
+    uint64_t revision = 0;
+    state::ComputationId computation{};
+    bool available = false;
+    uint64_t invalidatedThrough = 0;
+    std::map<uint32_t, data::Term> terms;
+  };
+  std::map<std::string, Entry> entries;
+  uint64_t issued = 0;
+};
 
 }  // namespace coworkerd::catalog
