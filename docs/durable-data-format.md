@@ -210,9 +210,10 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   A notice that the prefix is in the bucket gives no page size. Whenever
   a partner owes an upload and cannot verify the predecessor's page size
   locally, it reads the bucket under section 6.3. This applies even if the
-  owner remains a member. After three upload intervals without a notice,
-  on a full disk or during permanent departure (section 6.4), the partner
-  performs this check without waiting for the owner to answer. For
+  owner remains a member. The partner checks the size without waiting
+  for the owner to answer when three upload intervals pass without a
+  notice, its disk fills, its refusal of appends for the shard and term
+  becomes durable (section 6.3) or it starts permanent departure (section 6.4). For
   example, let the partner leave during the first interval with commit 2
   still owed and no verified size at 1. Start recovery while the reply
   to the departure notification is pending, even before the three
@@ -558,9 +559,23 @@ admission for that shard and term. If persistence fails, keep admission closed a
 refusals in bounded batches even if the successor stops asking. Only a crash before persistence
 can erase this decision. Continue those retries during permanent departure, even while
 another upload is waiting. Cancelling the call or a retry batch does not cancel the
-accepted work. Once the refusal is durable, start any remaining uploads without waiting
-for the normal upload timer or another request. Complete them before the first answer
+accepted work.
+
+Once the refusal is durable, the partner immediately starts every upload
+it still owes for that shard and term. This applies both when it accepts
+`finish` and when it closes admission to settle a superseded record.
+It waits for neither the normal upload timer nor another request.
+When answering `finish`, complete the uploads before the first answer
 page. For a deleted namespace apply section 10 instead, without a vote.
+
+For example, after an owner restart the successor gets enough answers
+from T's other partners to open U without P. U's cut supersedes a record
+of database A. P also owes a recent upload for database B in the same
+shard and term T. As soon as P flushes the refusal for T, it starts B's
+upload, even in the first upload interval. If P proves that the bucket
+already covers B's record, it settles that record instead. P received no
+`finish` request, so it sends no answer. The refusal itself gives no vote
+or publication credit.
 
 A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
 
