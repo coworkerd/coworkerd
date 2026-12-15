@@ -217,11 +217,13 @@ struct Stream: Prefix {
   // Only the first scan queues. Further scans can lend their pool to
   // this entry and share its result, including independent owner proof.
   std::optional<Queue::iterator> waiting;
+  bool readingMark = false;
   kj::Own<kj::PromiseFulfiller<void>> proof;
   kj::ForkedPromise<void> proven{nullptr};
   unsigned users = 0;
   uint64_t target = 0;
   uint64_t notified = 0;
+  std::optional<std::pair<uint64_t, uint64_t>> queuedNotice;  // position, receipt time
   Prefix published;
   // Coverage reaching this record ends its predecessor read early.
   uint64_t verifying = 0;
@@ -243,7 +245,7 @@ struct Stream: Prefix {
     if (row.closedThrough || row.settledThrough) deleted = facetMarked = true;
     // An owner notice can prove publication, never settlement of a
     // deleted facet. The visit must still join its disk operation.
-    if (independent && !deleted && proof.get() && bucket >= target) {
+    if (independent && !deleted && !readingMark && proof.get() && bucket >= target) {
       proof->fulfill();
       proof = nullptr;
     }
@@ -363,7 +365,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       entry.second.observe(*recovery);
       // A fresh lookup can see a durable trim before its reply. End
       // covered attempts here even if this notice needs no more I/O.
-      discardThrough(entry.second, entry.second.bucket);
+      discardThrough(entry.second, std::max(entry.second.bucket, entry.second.published.bucket));
     }
     return entry;
   }
@@ -877,6 +879,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     ++stream.users;
     KJ_DEFER(--stream.users; release(id, stream));
     if (owner && n <= stream.notified) co_return;
+    // A queued owner notice already proves publication. Keep the durable
+    // boundary, notification and frame reclamation behind the prior trim.
+    if (owner && stream.trimming) {
+      stream.published.covered(n, {});
+      if (!stream.queuedNotice || stream.queuedNotice->first < n)
+        stream.queuedNotice.emplace(n, now);
+    }
     while (stream.trimming) co_await stream.trimming->addBranch();
     if (!lateWrite && n <= (owner ? stream.notified : stream.bucket)) co_return;
     if (lateWrite) n = stream.bucket;
@@ -884,21 +893,29 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   kj::Promise<void> trim(const StreamId& id, Stream& stream, uint64_t n, bool owner, uint64_t now) {
-    KJ_DEFER(stream.trimming.reset(); release(id, stream));
+    KJ_DEFER(stream.queuedNotice.reset(); stream.trimming.reset(); release(id, stream));
     // Before the list exists, every facet row was held at startup. A trim
     // can drop an unclosed one from recovery, so the list takes it from
     // here and its mark read stays owed (§6.1).
     if (id.database.number && !unverified && !stream.deleted)
       trimmedHeld[markKey(id.database)].insert(id);
-    auto row = co_await io.trim(id.position(n), owner, now);
-    if (stream.deleted) co_return;
-    auto& pos = row.durable;
-    KJ_REQUIRE(pos.database == id.database && pos.shard == id.shard && pos.term == id.term);
-    KJ_REQUIRE(row.uploadedThrough >= n && (!owner || row.notifiedThrough >= n));
-    // Only independent proof can cut a publisher wait short. Its own
-    // trim must let the publisher return the slot before the scan resumes.
-    stream.observe(row, owner);
-    discardThrough(stream, stream.bucket);
+    for (;;) {
+      auto row = co_await io.trim(id.position(n), owner, now);
+      if (stream.deleted) co_return;
+      auto& pos = row.durable;
+      KJ_REQUIRE(pos.database == id.database && pos.shard == id.shard && pos.term == id.term);
+      KJ_REQUIRE(row.uploadedThrough >= n && (!owner || row.notifiedThrough >= n));
+      // Only independent proof can cut a publisher wait short. Its own
+      // trim must let the publisher return the slot before the scan resumes.
+      stream.observe(row, owner);
+      discardThrough(stream, stream.bucket);
+      // Persist the greatest queued notice before a local trim waiting
+      // on this one can claim its publication as our own.
+      if (!stream.queuedNotice || stream.queuedNotice->first <= stream.notified) break;
+      std::tie(n, now) = *stream.queuedNotice;
+      stream.queuedNotice.reset();
+      owner = true;
+    }
   }
 
   kj::Promise<void> uploaded(PartnerPosition pos, uint64_t now) {
@@ -1088,6 +1105,16 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_return image;
   }
 
+  // An outstanding read can still return a permanent mark. An owner
+  // notice cannot let finish bypass that read or the ensuing settlement.
+  kj::Promise<bool> publicationMark(const StreamId& id, Stream& stream) {
+    stream.readingMark = true;
+    KJ_DEFER(stream.readingMark = false);
+    if (!co_await facetMark(id.database)) co_return false;
+    co_await settleFacet(id, stream);
+    co_return true;
+  }
+
   kj::Promise<void> publish(const StreamId& id, Stream& stream, Prefix& published,
       std::optional<kj::Promise<void>>& firstTrim) {
     if (!live(id.database.object.namespaceId)) {
@@ -1161,10 +1188,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           // Cleanup may already have removed a deleted facet's files. The
           // read can span deletion of the namespace or proof of the range.
           if (id.database.number) {
-            if (co_await facetMark(id.database)) {
-              co_await settleFacet(id, stream);
-              co_return;
-            }
+            if (co_await publicationMark(id, stream)) co_return;
             if (!live(ns)) {
               co_await discardDeleted(id.position(0));
               co_return;
@@ -1212,10 +1236,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         } else {
           // Read the mark after every other bucket request. A deletion made
           // meanwhile, even one found under a later term, wins (§2.1).
-          if (co_await facetMark(id.database)) {
-            co_await settleFacet(id, stream);
-            co_return;
-          }
+          if (co_await publicationMark(id, stream)) co_return;
           if (!live(ns)) {
             co_await discardDeleted(id.position(0));
             co_return;
@@ -1245,6 +1266,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         }
         if (!firstTrim) firstTrim.emplace(cover(id, stream, last, false));
         published.covered(last, range.back().postChecksum, range.back().payload.pageSize);
+        // A partial retry no longer owes a payload. The journal still
+        // owns its frames until the serialized trim is durable.
+        discardThrough(stream, published.bucket);
         rest = rest.subspan(range.size());
       }
     }
