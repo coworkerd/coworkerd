@@ -161,6 +161,22 @@ test('process restart needs a fresh owner term, the restart window and a partner
   assert.throws(() => check(replace('start', { instance: 'old' })), /old process/);
   assert.throws(() => check(replace('term-open', { term: 9n })), /intervening/);
   assert.throws(() => check(replace('partner-upload', { key: 'other' })), /unrelated upload/);
+  assert.throws(() => check(replace('partner-upload', { term: 8n })), /wrong upload term/);
+  for (const [before, after] of [['owner', 'restarting'], ['restarting', 'exit'], ['exit', 'start'],
+    ['start', 'term-open'], ['exit', 'partner-upload'], ['partner-upload', 'term-open']]) {
+    const sequence = events.find(e => e.step.operation === after).sequence;
+    assert.throws(() => check(change(events, before, e => ({ ...e, sequence }))), /must precede/);
+  }
+  for (const op of ['restarting', 'exit', 'start', 'term-open']) {
+    assert.throws(() => check(change(events, op, e => ({ ...e, step: { ...e.step, node: 'node-4' } }))),
+      /different owner/);
+    assert.throws(() => check(replace(op, { instance: 'unrelated' })), assert.AssertionError);
+  }
+  assert.throws(() => check(change(events, 'partner-upload', e =>
+    ({ ...e, step: { ...e.step, node: 'node-4' } }))), /not a partner/);
+  const self = replace('owner', { partners: [node] });
+  assert.throws(() => check(change(self, 'partner-upload', e => ({ ...e, step: { ...e.step, node } }))),
+    /not a partner/);
   assert.throws(() => check(change(events, 'partner-upload', e => ({ ...e, sequence: 9 }))), /must precede/);
   assert.throws(() => check(change(events, 'partner-upload', e => ({ ...e, step: { ...e.step, node } }))), /not a partner/);
   assert.throws(() => check(change(events, 'exit', e => [e, { ...e, step: { ...e.step, operation: 'released' } }])),
@@ -200,6 +216,9 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   check(events);
   const replace = (op, detail) => change(events, op, e => ({ ...e, detail: { ...e.detail, ...detail } }));
   assert.throws(() => check(replace('serve', { source: 'bucket' })), /wrong image source/);
+  assert.throws(() => check(change(events, 'first-open', e => ({ ...e, sequence: owner.sequence }))),
+    /opened before term/);
+  assert.throws(() => check(change(events, 'result', e => ({ ...e, detail: 'wrong value' }))), /client result/);
   assert.throws(() => check(replace('first-open', { trigger: 'alarm' })), /alarm/);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, step: { ...e.step, attempt: 2 } }))), /attempt/);
   assert.throws(() => check(replace('read', { openAttempt: 2 })), /wrong read attempt/);
@@ -654,6 +673,10 @@ test('foreign directory refuses startup before reuse', () => withBarriers('forei
   barriers.observe(event('start'), { instance: 'new', cluster: 'one', directory: 'two' });
   barriers.observe(event('startup-refused'), { instance: 'new', reason: 'cluster-mismatch' });
   checkForeign(barriers.events, node);
+  for (const [op, detail] of [['start', { directory: 'one' }], ['startup-refused', { instance: 'other' }]]) {
+    assert.throws(() => checkForeign(change(barriers.events, op, e =>
+      ({ ...e, detail: { ...e.detail, ...detail } })), node), assert.AssertionError);
+  }
   const rows = change(barriers.events, 'start', e => [e, { ...e, step: event('first-open') }]);
   assert.throws(() => checkForeign(rows, node), /work before refusal/);
 }));
@@ -695,6 +718,10 @@ test('a repeated gap fails while an empty directory starts at one', async () => 
   const check = rows => checkBroken(rows, owner, 'broken', 'gap');
   check(events);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, detail: { value: '' } }))), /error/);
+  for (const operation of ['serve', 'commit']) {
+    const served = change(events, 'first-open', e => [e, { ...e, step: { ...e.step, operation } }]);
+    assert.throws(() => check(served), /served broken chain/);
+  }
   assert.throws(() => check(events.filter(e => e.detail?.scan !== 1)), /listing/);
   for (const scan of [1, 2]) {
     const revise = (id, update) => change(events, 'listing',
@@ -703,6 +730,8 @@ test('a repeated gap fails while an empty directory starts at one', async () => 
       assert.throws(() => check(revise(1, e => ({ ...e, detail: { ...e.detail, ...bad } }))), /listing/);
     }
     assert.throws(() => check(revise(2, () => [])), /listing/);
+    assert.throws(() => check(revise(2, e => ({ ...e, detail: { ...e.detail, ranges: [[2n, 2n]] } }))),
+      /gap ranges/);
     for (const bad of [{ next: 'unfinished' }, { offset: 0 }, { cursor: 'other' }, { count: 2 }]) {
       assert.throws(() => check(revise(2, e => ({ ...e, detail: { ...e.detail, ...bad } }))), /listing/);
     }
