@@ -64,19 +64,36 @@ export function checkRestart(events, shard, kind) {
     caseName: open.step.case, exit };
 }
 
-// A header, index or trailer GET can verify a position without fetching
-// the image. Check the union of actual response bytes over each compressed
-// page, even if one response crosses several pages or ranges overlap.
-// Also run this on a trace stopped at persistence, before service exists.
-export function checkPersistedReads(events, database, files, through) {
+function checkOpening(rows, first, owner) {
+  assert.ok(rows.every(e => e.step.case === owner.caseName), 'wrong restart case');
+  assert.ok(first.sequence > owner.sequence, 'opened before term');
+  for (const { step, detail, action } of rows) {
+    if (action === 'client') {
+      assert.equal(step.operation, 'result');
+      continue;
+    }
+    assert.equal(step.node, owner.node, 'wrong node');
+    assert.equal(step.attempt, 1, 'wrong attempt');
+    assert.equal(detail.instance, owner.instance, 'wrong process');
+    assert.equal(detail.term, owner.term, 'wrong term');
+  }
+}
+
+// A stopped trace has no serve or client event yet. Use the same owner
+// and byte checks as a complete open, with the observed save as deadline.
+export function checkPersistedReads(events, owner, database, files, through) {
   const rows = observations(events, database);
   const first = one(rows, 'first-open');
-  const saved = rows.find(e => e.step.operation === 'position-saved');
-  assert.ok(saved, 'missing position save');
+  checkOpening(rows, first, owner);
+  checkReads(rows, first, one(rows, 'position-saved'), files, through);
+}
+
+function checkReads(rows, first, saved, files, through) {
+  ordered(first, saved);
   const reads = rows.filter(e => e.step.operation === 'read');
   for (const read of reads) {
     const { detail } = read;
-    assert.equal(detail.parent, database, 'wrong read parent');
+    assert.equal(detail.parent, first.step.position, 'wrong read parent');
     assert.equal(detail.openAttempt, first.step.attempt, 'wrong read attempt');
     ordered(first, read, saved);
     const file = files.find(file => file.key === detail.key);
@@ -87,19 +104,19 @@ export function checkPersistedReads(events, database, files, through) {
   }
   for (const file of files) {
     const ranges = reads.map(e => e.detail).filter(r => r.key === file.key).sort((a, b) => a.begin - b.begin);
-    // A committed truncation with no changed pages still has a header,
-    // terminator, index and trailer. Cover all bytes of that small file.
-    const metadataOnly = !file.blocks.length && file.last > through;
-    const required = metadataOnly ? [[0, file.bytes]] : file.blocks;
-    for (const [begin, end] of required) {
-      let cursor = begin;
-      for (const range of ranges) {
-        if (range.begin >= end || range.end <= begin) continue;
-        assert.ok(file.last > through, 'downloaded cached page');
-        if (range.begin <= cursor) cursor = Math.max(cursor, range.end);
+    // Metadata probes are allowed on a verified local prefix. Every
+    // uncached input needs all encoded bytes, including the file CRC.
+    if (file.last <= through) {
+      for (const [begin, end] of file.blocks) {
+        assert.ok(!ranges.some(r => r.begin < end && r.end > begin), 'downloaded cached page');
       }
-      if (file.last > through) assert.ok(cursor >= end, metadataOnly ? 'missing file bytes' : 'missing page bytes');
+      continue;
     }
+    let cursor = 0;
+    for (const range of ranges) {
+      if (range.begin <= cursor) cursor = Math.max(cursor, range.end);
+    }
+    assert.equal(cursor, file.bytes, 'missing file bytes');
   }
 }
 
@@ -289,10 +306,9 @@ export function checkOpen(events, owner, {
   const client = one(rows, 'result');
   assert.equal(client.action, 'client');
   assert.deepEqual(client.detail, result, 'client result');
-  assert.ok(rows.every(e => e.step.case === owner.caseName), 'wrong restart case');
+  checkOpening(rows, first, owner);
   assert.equal(first.detail.trigger, trigger);
   assert.equal(client.step.attempt, first.step.attempt, 'unrelated client attempt');
-  assert.ok(first.sequence > owner.sequence, 'opened before term');
   ordered(serve, commit);
   // The name is binding at dispatch, before the held completion.
   const sent = one(rows, 'cut-before');
@@ -312,16 +328,6 @@ export function checkOpen(events, owner, {
   assert.equal(cut.detail.key, published.key, 'cut-answer key');
   assert.equal(cut.detail.start, published.start, 'cut boundary');
   ordered(serve, client);
-  for (const { step, detail, action } of rows) {
-    if (action === 'client') {
-      assert.equal(step.operation, 'result');
-      continue;
-    }
-    assert.equal(step.node, owner.node, 'wrong node');
-    assert.equal(step.attempt, 1, 'wrong attempt');
-    assert.equal(detail.instance, owner.instance, 'wrong process');
-    assert.equal(detail.term, owner.term, 'wrong term');
-  }
 
   const files = selectedFiles(listed);
   const history = replay(files);
@@ -349,7 +355,7 @@ export function checkOpen(events, owner, {
   const reuse = eligible && reopenSucceeded(rows, read, cursor) &&
     endpoint.pageSize === file.size && endpoint.pageCount === file.count && local &&
     Buffer.concat(replay(files.filter(f => f.last <= position.through)).pages).equals(local);
-  checkPersistedReads(events, database, files, reuse ? position.through : 0n);
+  checkReads(rows, first, saved, files, reuse ? position.through : 0n);
   const source = files.length === 0 ? 'empty' : reuse ? 'local' : 'bucket';
   assert.equal(cursor.detail.source, source, 'wrong prepared source');
   assert.equal(serve.detail.source, source, 'wrong image source');

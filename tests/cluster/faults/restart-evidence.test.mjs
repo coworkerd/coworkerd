@@ -15,7 +15,7 @@ const sample = new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta
 const data = readFileSync(sample);
 const base = { kind: 'snapshot', key: 'base', term: 7n, etag: 'v1', bytes: data.length, ...readLtx(data) };
 const endpoint = { key: 'base', etag: 'v1', bytes: 206, checksum: base.after, pageSize: 512, pageCount: 2 };
-const suffix = { key: 'suffix', etag: 'v2', bytes: 180, first: 2n, last: 2n, term: 7n, size: 512, count: 1,
+const suffix = { key: 'suffix', etag: 'v2', bytes: 174, first: 2n, last: 2n, term: 7n, size: 512, count: 1,
   changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
 // Separate captures from the held WAL and the owner. Two recovered frames,
 // two frames in the first new write and one uncommitted frame beyond it.
@@ -117,7 +117,7 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
       if (repair) record('reopen-verified', { ...open, ok });
     }
     const reads = [['base', 0, rebuild ? 206 : 110]];
-    if (prefix) reads.push(['suffix', 120, 140], ['suffix', 105, 123]);
+    if (prefix) reads.push(['suffix', 120, 174], ['suffix', 0, 123]);
     const saved = { ...open, recordedTerm: 7n, through: prefix ? 2n : 1n,
       checksum: prefix ? suffix.after : base.after, frames: matching ? 2 : 0, pageSize: 512 };
     for (const args of reads.slice(0, stopAfterReads)) range(...args);
@@ -319,13 +319,13 @@ test('an exact image still needs successful exclusive reopen on the same open', 
   const rebuilt = await trace('process', { rebuild: true, ok: false });
   check(rebuilt);
   assert.throws(() => check(change(rebuilt, 'read', e => ({ ...e, detail: { ...e.detail, end: 110 } }))),
-    /missing page bytes/);
+    /missing file bytes/);
   for (const op of ['shipper-prepared', 'serve']) {
     assert.throws(() => check(change(rebuilt, op, e => ({ ...e, detail: { ...e.detail, source: 'local' } }))),
       /source/);
   }
   for (const ok of [false, 'true', undefined]) {
-    assert.throws(() => check(replace('reopen-verified', { ok })), /missing page bytes|verification outcome/);
+    assert.throws(() => check(replace('reopen-verified', { ok })), /missing file bytes|verification outcome/);
   }
   for (const op of ['position-read', 'reopen-verified', 'shipper-prepared']) {
     assert.throws(() => check(change(events, op, () => [])), /expected one/);
@@ -366,7 +366,7 @@ test('a matching position needs the selected file and its retained proof', async
     check(failed, proof);
     assert.throws(() => check(skipped, proof), /expected one reopen-verified/);
     assert.throws(() => check(foreign, proof), /verification open/);
-    assert.throws(() => check(reused, proof), /missing page bytes/);
+    assert.throws(() => check(reused, proof), /missing file bytes/);
   }
   assert.throws(() => check(skipped, undefined), /uncaptured endpoint/);
   const owner = checkRestart(skipped, 'shard', 'process');
@@ -509,7 +509,7 @@ test('alarm reads only the needed suffix, including every byte across overlappin
   }
   assert.throws(() => check(change(events, 'cut-after', e =>
     ({ ...e, detail: { ...e.detail, start: 2n } }))), /cut-create/);
-  assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing page bytes/);
+  assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing file bytes/);
   assert.throws(() => check(change(events, 'read', e => e.detail.key === 'base' ?
     { ...e, detail: { ...e.detail, end: 111 } } : e)), /downloaded cached/);
 });
@@ -519,12 +519,13 @@ test('suffix ranges need one listed version and cannot leave a one-byte hole', a
   const owner = checkRestart(rows, 'shard', 'process');
   const check = events => checkOpen(events, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
     published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } });
-  const range = patch => change(rows, 'read', e => e.detail.begin === 105 ?
+  const range = patch => change(rows, 'read', e => e.detail.key === 'suffix' && e.detail.begin === 0 ?
     { ...e, detail: { ...e.detail, ...patch } } : e);
   check(range({ end: 120 }));
-  assert.throws(() => check(range({ end: 119 })), /missing page bytes/);
+  assert.throws(() => check(range({ begin: 1 })), /missing file bytes/);
+  assert.throws(() => check(range({ end: 119 })), /missing file bytes/);
   for (const etag of ['v3', undefined]) assert.throws(() => check(range({ etag })), /version/);
-  assert.throws(() => check(range({ end: 181 })), /response range/);
+  assert.throws(() => check(range({ end: 175 })), /response range/);
 });
 
 test('a committed truncation needs the file even with no page blocks', async () => {
@@ -541,7 +542,7 @@ test('a committed truncation needs the file even with no page blocks', async () 
     return changes[e.step.operation] ? { ...e, detail: { ...e.detail, ...changes[e.step.operation] } } : e;
   });
   const captured = change(empty, 'read', e => e.detail.key !== 'suffix' ? e :
-    { ...e, detail: { ...e.detail, ...(e.detail.begin === 105 ? { begin: 0, end: 120 } : { end: 131 }) } });
+    { ...e, detail: { ...e.detail, end: e.detail.begin === 0 ? 120 : 131 } });
   check(captured);
   assert.throws(() => check(change(captured, 'read', e => e.detail.key === 'suffix' ? [] : e)), /missing file/);
   assert.throws(() => check(change(captured, 'read', e => e.detail.key === 'suffix' && e.detail.end === 120 ?
@@ -557,18 +558,64 @@ test('a host base and each alarm suffix response must precede persistence', asyn
       published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } } : match;
     // A controlled F0B stop directly after persistence must expose the
     // missing bytes without relying on any later service event.
-    const coverage = events => checkPersistedReads(events, fixture.database, fixture.files, prefix ? 1n : 0n);
+    const coverage = events => checkPersistedReads(events, owner, fixture.database, fixture.files, prefix ? 1n : 0n);
     for (const stopAfterReads of (prefix ? [1, 2, 3] : [0, 1])) {
       const stopped = await trace(kind, { prefix, rebuild: !prefix, stopAfterReads });
       assert.deepEqual(stopped.slice(-3).map(e => e.action), ['reach', 'stop', 'stopped']);
       assert.equal(stopped.at(-1).step.operation, 'position-saved');
       if (stopAfterReads === (prefix ? 3 : 1)) coverage(stopped);
-      else assert.throws(() => coverage(stopped), /missing page bytes/);
+      else assert.throws(() => coverage(stopped), /missing file bytes/);
     }
     for (const read of rows.filter(e => e.step.operation === 'read' && e.detail.key === (prefix ? 'suffix' : 'base'))) {
       const early = change(rows, 'position-saved', e => ({ ...e, sequence: read.sequence - 0.5 }));
       assert.throws(() => checkOpen(early, owner, fixture), /read must precede position-saved/);
     }
+  }
+});
+
+test('a stop after a save requires header, index and trailer even when every page was read', async () => {
+  const events = await trace('process', { prefix: true, stopAfterReads: 3 });
+  const owner = checkRestart(events, 'shard', 'process');
+  const coverage = rows => checkPersistedReads(rows, owner, 'alarm', [base, suffix], 1n);
+  const ranges = parts => change(events, 'read', e => {
+    if (e.detail.key !== 'suffix') return e;
+    if (e.detail.begin !== 0) return [];
+    return parts.map(([begin, end], i) => ({
+      ...e, sequence: e.sequence + i / parts.length, step: { ...e.step, position: 'alarm/suffix/' + begin },
+      detail: { ...e.detail, begin, end },
+    }));
+  });
+  coverage(events);
+  coverage(ranges([[0, 140], [140, 150], [150, 174]]));
+  for (const parts of [[[105, 140]], [[1, 174]], [[0, 146], [147, 174]], [[0, 173]]]) {
+    assert.throws(() => coverage(ranges(parts)), /missing file bytes/);
+  }
+  const host = await trace('host', { rebuild: true, stopAfterReads: 1 });
+  const hostOwner = checkRestart(host, 'shard', 'host');
+  const pagesOnly = change(host, 'read', e => ({ ...e, detail: { ...e.detail, begin: 110, end: 168 } }));
+  assert.throws(() => checkPersistedReads(pagesOnly, hostOwner, 'root', [base], 0n), /missing file bytes/);
+});
+
+test('stopped reads and saves must belong to the returning owner and its opening', async () => {
+  for (const kind of ['host', 'process']) {
+    const alarm = kind === 'process';
+    const database = alarm ? 'alarm' : 'root';
+    const rows = await trace(kind, { prefix: alarm, rebuild: !alarm, stopAfterReads: alarm ? 3 : 1 });
+    const owner = checkRestart(rows, 'shard', kind);
+    const coverage = events => checkPersistedReads(events, owner, database, alarm ? [base, suffix] : [base],
+      alarm ? 1n : 0n);
+    coverage(rows);
+    for (const op of ['first-open', 'read', 'position-saved']) {
+      for (const [field, value, reason] of [['node', 'node-2', /wrong node/], ['case', 'foreign', /restart case/],
+        ['attempt', 2, /wrong attempt/], ['instance', 'old', /wrong process/], ['term', 7n, /wrong term/]]) {
+        const target = ['instance', 'term'].includes(field) ? 'detail' : 'step';
+        const foreign = change(rows, op, e => e.step.position === database || e.detail.parent === database ?
+          { ...e, [target]: { ...e[target], [field]: value } } : e);
+        assert.throws(() => coverage(foreign), reason);
+      }
+    }
+    const premature = change(rows, 'first-open', e => ({ ...e, sequence: owner.sequence }));
+    assert.throws(() => coverage(premature), /opened before term/);
   }
 });
 
@@ -616,7 +663,7 @@ test('corrupt local pages cannot hide a skipped or unrelated exclusive repair', 
     const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, local });
     check(rebuilt);
     check(pinned);
-    assert.throws(() => check(reused), /missing page bytes/);
+    assert.throws(() => check(reused), /missing file bytes/);
     assert.throws(() => check(change(rebuilt, 'reopen-verified', () => [])), /expected one reopen-verified/);
     assert.throws(() => check(change(rebuilt, 'reopen-verified', e =>
       ({ ...e, detail: { ...e.detail, openId: 24n } }))), /verification open/);
@@ -685,7 +732,7 @@ test('a changed boot rebuilds even an exact match', async () => {
   }
   assert.throws(() => checkRestart(rows, 'shard', 'process'), /wrong boot/);
   const trusted = await trace('host');
-  assert.throws(() => checkOpen(trusted, checkRestart(trusted, 'shard', 'host'), match), /missing page bytes/);
+  assert.throws(() => checkOpen(trusted, checkRestart(trusted, 'shard', 'host'), match), /missing file bytes/);
 });
 
 test('foreign directory refuses startup before reuse', () => withBarriers('foreign', async barriers => {
