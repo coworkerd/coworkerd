@@ -17,7 +17,8 @@ public:
       const state::Bucket& expected, state::MemberFeatures local, uint64_t nowUnixMs, state::Manifest initial = {})
       : Base(namespaces.io.objects, markers, namespaces, namespaces.tenants, expected, local),
         namespaces(namespaces), storage(namespaces.io.storage), now(nowUnixMs), initial(std::move(initial)) {
-    KJ_REQUIRE(local.role == namespaces.io.role, "namespace writer role mismatch");
+    KJ_REQUIRE(&storage.objects == &namespaces.io.objects && &storage.markers == &markers &&
+        local == storage.local && local.role == namespaces.io.role, "inconsistent tenant writer");
     KJ_REQUIRE(this->initial.workers.empty() && this->initial.databases.empty() &&
         this->initial.hostnames.empty(), "tenant registration requires an empty manifest");
   }
@@ -53,13 +54,15 @@ public:
 
 private:
   BucketNamespaces<Objects>& namespaces;
-  TenantStorage& storage;
+  BucketTenantStorage<Objects>& storage;
   const uint64_t now;
   state::Manifest initial;
   std::string proposed;
   std::optional<state::ChangeKey> announcement;
   std::optional<Publication> closing;
   std::optional<std::string> closed;
+
+  bool writerHeld() const override { return storage.canWrite(); }
 
   kj::Promise<bool> initialManifest(std::string id, state::InitialState mode) override {
     KJ_REQUIRE(id != "default", "system tenant requires the internal writer");

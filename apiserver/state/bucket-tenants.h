@@ -187,9 +187,14 @@ private:
     co_await control::removeCredentials(keys, std::move(id), 1000);
   }
 
+  // Marker compatibility alone cannot establish exclusive ownership on
+  // stores without reliable conditional creation. Use the manifest writer's
+  // live authority, including after a suspended registration lookup.
+  virtual bool writerHeld() const = 0;
+
   kj::Promise<void> checkWriter() {
     auto error = co_await state::integration::check(markers, state::Access::REWRITE, local);
-    KJ_REQUIRE(!error, "tenant writer cannot use this bucket");
+    KJ_REQUIRE(!error && writerHeld(), "tenant writer cannot use this bucket");
   }
 
   kj::Promise<ObjectListingPage> list(ListingProgress& progress, std::string prefix, uint32_t limit, std::string token) {
@@ -264,6 +269,7 @@ private:
       for (const auto& object: page.objects) {
         auto id = oldNamespace(object.key, page.dateUnixMs, object.lastModifiedUnixMs, minimumAge);
         if (!id || co_await namespaces.registration(*id)) continue;
+        KJ_REQUIRE(writerHeld(), "lost writer before object removal");
         co_await objects.removeListed(state::dataPrefix(*id), object.key);
       }
       token = std::move(page.nextToken);
@@ -280,6 +286,7 @@ private:
       for (const auto& upload: page.uploads) {
         auto id = oldNamespace(upload.key, page.dateUnixMs, upload.initiatedUnixMs, minimumAge);
         if (!id || co_await namespaces.registration(*id)) continue;
+        KJ_REQUIRE(writerHeld(), "lost writer before multipart abort");
         // NoSuchUpload can mean a concurrent completion. Leave that
         // object's age and registration check to the object inventory.
         co_await objects.abortMultipart(upload.key, upload.uploadId);
@@ -298,11 +305,12 @@ private:
     std::string token;
     do {
       auto page = co_await list(progress, prefix, 1000, std::move(token));
-      co_await checkWriter();
+      if (page.objects.empty()) co_await checkWriter();
       for (const auto& entry: page.objects) {
         // removeListed is restricted to do/<namespace>/. Tenant names
         // use the state key alphabet, including names unknown to this build.
         requireStorage(ObjectStore::stateKey(entry.key, false), "invalid tenant object key");
+        co_await checkWriter();
         auto reply = co_await objects.remove(entry.key);
         if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") continue;
         requireStorage((reply.status == 204 || reply.status == 200) && reply.bytes.empty(),

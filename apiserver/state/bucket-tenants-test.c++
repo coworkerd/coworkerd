@@ -66,7 +66,7 @@ struct Store final: MarkerStore, NamespaceReader {
   std::optional<Upload> rejectedBoundary;
   std::vector<std::string> dataDeletes;
   std::string failedRegistration;
-  bool restoreRegistration = false;
+  bool restoreRegistration = false, writer = true, loseAtRegistration = false;
   kj::Promise<void>* holdObjects = nullptr;
 
   kj::Promise<MultipartPage> listMultipartPage(std::string prefix, std::string name, std::string id) {
@@ -137,6 +137,7 @@ struct Store final: MarkerStore, NamespaceReader {
 
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
     namespaceReads.push_back(id);
+    if (loseAtRegistration) writer = false;
     if (failedRegistration == id) failStorage("registration unavailable");
     if (!records.contains(id)) co_return std::nullopt;
     co_return records.at(id);
@@ -161,6 +162,7 @@ struct Store final: MarkerStore, NamespaceReader {
 struct Registry final: control::BucketTenants<Store, Store> {
   Store& store;
   explicit Registry(Store& s): BucketTenants(s, s, s, s, s.expected, s.local), store(s) {}
+  bool writerHeld() const override { return store.writer; }
   std::string randomId() override { return "lost"; }
   kj::Promise<void> revisitNamespace(NamespaceRegistration record) override {
     store.visits.push_back(record.namespaceId);
@@ -652,6 +654,28 @@ void lateCompletion(kj::WaitScope& wait) {
   check(s.dataDeletes == std::vector{name}, "missed late completion");
 }
 
+void lostDuringLookup(kj::WaitScope& wait) {
+  for (bool upload: {false, true}) {
+    Store s;
+    Registry r(s);
+    auto name = dataPrefix(ns) + "late";
+    auto& objects = s.pages[{"do/", ""}];
+    auto& uploads = s.uploads[{}];
+    objects.dateUnixMs = uploads.dateUnixMs = 100;
+    if (upload) uploads.uploads.push_back({name, "unfinished", 1});
+    else objects.objects.push_back({name, 1});
+    s.loseAtRegistration = true;
+    fails(wait, r.sweepUnregisteredData(10), false);
+    check(s.namespaceReads == std::vector{ns} && s.aborted.empty() && s.dataDeletes.empty(),
+        "continued cleanup after losing writer authority");
+    s.loseAtRegistration = false;
+    s.writer = true;
+    r.sweepUnregisteredData(10).wait(wait);
+    check(s.aborted.size() == (upload ? 1 : 0) && s.dataDeletes.size() == (upload ? 0 : 1),
+        "did not resume authorized cleanup");
+  }
+}
+
 void orphanChecks(kj::WaitScope& wait) {
   Store s;
   Registry r(s);
@@ -752,6 +776,7 @@ int main() {
   cycles(wait);
   failures(wait);
   lateCompletion(wait);
+  lostDuringLookup(wait);
   orphanChecks(wait);
   vanishedBoundary(wait);
   orphanCursors(wait);

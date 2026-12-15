@@ -167,7 +167,11 @@ struct Objects final: MarkerStore, ChangeStore {
     if (k != reg || !holdRegistration) data.erase(k);
     co_return ObjectResponse{204, {}};
   }
-  kj::Promise<CreateResult> create(std::string, std::string) { KJ_UNREACHABLE; }
+  kj::Promise<CreateResult> create(std::string name, std::string bytes) {
+    auto parsed = parseKey(name);
+    check(parsed && std::holds_alternative<CredentialKey>(*parsed), "unexpected retriable create");
+    return createOnce(std::move(name), std::move(bytes));
+  }
   kj::Promise<CreateResult> createOnce(std::string k, std::string bytes) {
     events.push_back("write " + k);
     if (ambiguousFirst && k == key(ManifestKey{"a", 1})) co_return CreateResult{false, 409};

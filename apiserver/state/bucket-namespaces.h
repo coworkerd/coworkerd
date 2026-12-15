@@ -1,7 +1,7 @@
 #pragma once
 
+#include "bucket-tenant-storage.h"
 #include "state/bucket-marker.h"
-#include "tenant-store.h"
 
 #include <kj/debug.h>
 
@@ -15,7 +15,7 @@ namespace coworkerd::control {
 template <typename Objects>
 struct NamespaceObjects {
   Objects& objects;
-  TenantStorage& storage;
+  BucketTenantStorage<Objects>& storage;
   const state::MemberFeatures::Role role;
 
   auto get(std::string name) { return objects.get(std::move(name)); }

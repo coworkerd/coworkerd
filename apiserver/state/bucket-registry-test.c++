@@ -498,6 +498,40 @@ void lateRelease(kj::WaitScope& wait) {
       "replayed an indeterminate release");
 }
 
+void registryAuthority(kj::WaitScope& wait) {
+  Rig r;
+  r.seed();
+  auto& o = r.o;
+  auto& registry = static_cast<TenantRegistry&>(r.registry);
+  auto& keys = r.registry.credentials();
+  auto issued = issue(keys, "a", "tenant:a", {}, 10, 0).wait(wait);
+  auto credential = key(CredentialKey{"a", issued.keyId, false});
+  check(o.data.contains(credential), "authorized issue did not reach storage");
+  auto before = o.data;
+  o.writerAllowed = false;
+  failed(wait, registry.registerOnce({"b", 1}));
+  failed(wait, registry.markDeletedOnce({"a", 30}));
+  failed(wait, registry.removeCredentials("a"));
+  failed(wait, issue(keys, "a", "tenant:a", {}, 11, 0));
+  failed(wait, keys.revokeOnce({"a", issued.keyId, 12}));
+  failed(wait, keys.removeListed(credentialsPrefix("a"), credential));
+  check(o.data == before, "registry or credentials bypassed the manifest writer");
+
+  // The first DELETE finishes after the writer loses the bucket. The
+  // second name on the same page needs its own check before dispatch.
+  o.writerAllowed = true;
+  o.data[dead] = encodeDeletion(TenantDeletion{"a", 30});
+  o.data[directory] = "hint";
+  o.beforeDelete = [&](const auto&) { o.writerAllowed = false; };
+  failed(wait, registry.removeDirectory("a"));
+  auto revision = key(ManifestKey{"a", 1});
+  check(o.data.contains(directory) != o.data.contains(revision), "issued a second unfenced DELETE");
+  o.beforeDelete = {};
+  o.writerAllowed = true;
+  registry.removeDirectory("a").wait(wait);
+  check(!o.data.contains(directory) && !o.data.contains(revision), "did not resume directory purge");
+}
+
 void fences(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -624,6 +658,23 @@ void configuration() {
     refused([&] { BucketRegistry registry(r.names, o, wrong, o.local, 30); });
   }
   refused([&] { r.claims.bind(r.names.tenants); });
+  refused([&] { BucketTenantStorage storage(o, o, o.marker, o.local, {}, 60000); });
+  refused([&] {
+    auto wrong = o.local;
+    wrong.memberId = "another";
+    BucketRegistry registry(r.names, o, o.marker, wrong, 30);
+  });
+  refused([&] {
+    integration::SetupStore other(o);
+    BucketRegistry registry(r.names, other, o.marker, o.local, 30);
+  });
+  refused([&] {
+    Objects other(o.local.role);
+    NamespaceObjects<Objects> mixed{other, r.storage, o.local.role};
+    BucketNamespaces names(mixed, r.claims, o, {writer, 1}, {notices, 1}, {}, r.graph,
+        [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; });
+    BucketRegistry registry(names, o, o.marker, o.local, 30);
+  });
   refused([&] { BucketClaims<Objects> wrong(r.storage, "bad/name"); });
   refused([&] {
     BucketClaims<Objects> other(r.storage, "entry.test");
@@ -661,6 +712,7 @@ int main() try {
   missingRegistration(wait);
   revisions(wait);
   lateRelease(wait);
+  registryAuthority(wait);
   fences(wait);
   systemAndRestore(wait);
   expiredMark(wait);

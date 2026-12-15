@@ -27,7 +27,7 @@ public:
         canWrite(std::move(canWrite)), minimumAge(minimumAge), readBudget(readBudget) {
     KJ_REQUIRE(expected.format == state::integration::FORMAT && state::sameCluster(expected, this->local),
         "unbound manifest writer");
-    KJ_REQUIRE(readBudget && minimumAge, "invalid tenant storage limits");
+    KJ_REQUIRE(readBudget && minimumAge && bool(this->canWrite), "missing storage limits or writer check");
   }
   KJ_DISALLOW_COPY_AND_MOVE(BucketTenantStorage);
 
@@ -141,6 +141,7 @@ public:
 
 private:
   template <typename> friend class BucketClaims;
+  template <typename> friend class BucketRegistry;
   Objects& objects;
   state::MarkerStore& markers;
   const state::MemberFeatures local;
