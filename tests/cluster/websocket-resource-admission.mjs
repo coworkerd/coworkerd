@@ -26,6 +26,33 @@ async function sampleDaemon(cluster, node, bytes) {
   }, { timeout: 3000, interval: 25 });
 }
 
+// With no quarantine process, the deployment trial uses an ordinary native session
+// on CONTROL. It counts against the node budget but has no ingress owner in checkPlaces.
+async function waitForTrialSession(cluster, node) {
+  const { processes } = await cluster.state(node);
+  const linger = processes.configuration.ordinaryCopyLingerMs;
+  assert.ok(Number.isSafeInteger(linger) && linger >= 0);
+  let native = processes.invocationDescriptors.native;
+  if (native === 0) return;
+
+  const timeout = linger + 2000;
+  const deadline = performance.now() + timeout;
+  try {
+    await eventually('the deployment trial releases its native session', async () => {
+      native = (await cluster.state(node)).processes.invocationDescriptors.native;
+      assert.equal(native, 0);
+      assert.ok(performance.now() <= deadline, 'the last state read exceeded the drain deadline');
+    }, { timeout, interval: 50 });
+  } catch (error) {
+    // The trial is absent from state.executions. Include the session IDs and any drain notices.
+    const sessions = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node], { timeout: 2000 })
+      .then(log => log.split('\n').filter(line => /\[native-shared(?:-drain)?-test\]/.test(line)))
+      .catch(reason => [`session trace unavailable: ${reason.message}`]);
+    throw new Error(`${error.message}; native descriptors: ${native}; session trace: ${JSON.stringify(sessions)}`,
+      { cause: error });
+  }
+}
+
 export async function webSocketResourceAdmission(cluster, resource) {
   const [node] = cluster.nodes;
   const loops = await cluster.forwardingLoopCount(node);
@@ -126,6 +153,7 @@ export async function webSocketResourceAdmission(cluster, resource) {
   const sample = bytes => sampleDaemon(cluster, node, bytes);
 
   try {
+    await waitForTrialSession(cluster, node);
     await plain();
     warmed = await eventually('the warm HTTP request releases its ingress memory', async () => {
       const state = await cluster.state(node);

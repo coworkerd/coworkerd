@@ -785,6 +785,7 @@ function defaultSuites() {
       options: {
         singleNode: true,
         ...(resource === 'memory' && { platformFixture: () => [], daemonSampleFixture: true }),
+        nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
         nodeComposeResources: (_node, environment) => {
           const override = environment.COWORKERD_FORWARDING_LOOPS_FOR_TEST;
           const loops = Number(override ?? 1);
