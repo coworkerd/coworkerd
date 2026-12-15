@@ -129,6 +129,22 @@ void kernelWrites(kj::WaitScope& wait) {
   KernelWrite offer{db, {19, 1}, 512, 0, 1, 1, 1};
   auto next = [&]() { ++offer.attempt.sequence; return writes.propose(offer); };
   expect(writes.propose(offer) == Refusal::OBJECT_SIZE, "grew before complete verification");
+  {
+    OwnerWrites fresh(history, sizes, growth, s.owner, PublicationPolicy(encoder),
+        [](uint64_t frames) { return frames + 64; }, OwnerWrites::Image::NEW_SQLITE_FILE);
+    auto first = offer;
+    auto tryFirst = [&] { ++first.attempt.sequence; return fresh.propose(first); };
+    first.previousPageCount = 2;
+    expect(tryFirst() == Refusal::RECORD_SIZE, "admitted an unexplained prior image");
+    first.previousPageCount = 1;
+    first.firstFrame = 2;
+    expect(tryFirst() == Refusal::RECORD_SIZE, "mistook a WAL suffix for initialization");
+    first.firstFrame = 1;
+    first.finalPageCount = 2;
+    expect(tryFirst() == Refusal::RECORD_SIZE, "first WAL cannot cover the image");
+    first.finalPageCount = 1;
+    expect(tryFirst() == Refusal::OBJECT_SIZE, "bootstrap header skipped the growth check");
+  }
   sizes.prepare().wait(wait);
   expect(next() == Refusal::OBJECT_SIZE, "ignored root");
   auto shrink = growth.holdFinalBytes(root, 0);

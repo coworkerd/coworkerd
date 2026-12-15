@@ -35,12 +35,14 @@ struct KernelWrite {
 // Size preparation runs before entering SQLite. No I/O in this class.
 class OwnerWrites {
 public:
+  enum class Image { RECORDED, NEW_SQLITE_FILE };
   using RecordSize = std::function<uint64_t(uint64_t frameBytes)>;
 
   OwnerWrites(SizeHistory& history, ObjectSize& sizes, GrowthAccount& account,
-      PendingAdmission& owner, PublicationPolicy policy, RecordSize measure)
+      PendingAdmission& owner, PublicationPolicy policy, RecordSize measure,
+      Image image = Image::RECORDED)
       : history(history), sizes(sizes), account(account), owner(owner),
-        policy(std::move(policy)), measure(std::move(measure)) {}
+        policy(std::move(policy)), measure(std::move(measure)), image(image) {}
   KJ_DISALLOW_COPY_AND_MOVE(OwnerWrites);
 
   std::optional<Refusal> propose(KernelWrite request) {
@@ -52,9 +54,21 @@ public:
       return Refusal::TERM_INACTIVE;
     }
     last = id;
-    if (request.pageSize != base.pageSize || request.previousPageCount != base.pageCount ||
+    // SQLite can initialize the main file with a single header page when
+    // entering WAL mode. Before commit 1 that page has no durable position
+    // or charge. Require the first WAL to supply the entire resulting image.
+    bool initialHeader = image == Image::NEW_SQLITE_FILE && !base.through && !base.pageCount &&
+        request.firstFrame == 1 && request.previousPageCount == 1;
+    if (!base.pageSize || request.pageSize != base.pageSize ||
+        (request.previousPageCount != base.pageCount && !initialHeader) ||
         !request.firstFrame || !request.frameCount ||
         request.frameCount - 1 > UINT32_MAX - request.firstFrame) return Refusal::RECORD_SIZE;
+
+    if (!base.through) {
+      auto required = request.finalPageCount;
+      if (required > 0x40000000u / base.pageSize) --required;
+      if (request.frameCount < required) return Refusal::RECORD_SIZE;
+    }
 
     const auto& db = base.database;
     auto previous = uint64_t{base.pageSize} * base.pageCount;
@@ -156,6 +170,7 @@ private:
   PendingAdmission& owner;
   PublicationPolicy policy;
   RecordSize measure;
+  Image image;
   std::list<Entry> entries;
   std::optional<WriteAttempt> last;
   bool retired = false;
