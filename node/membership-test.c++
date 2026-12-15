@@ -1,5 +1,6 @@
 // Unit tests for ObjectStoreMembership's control-plane registration ordering and startup retry rules.
 #include "membership.h"
+#include "catalog/epoch-publisher.h"
 #include "object-state.h"
 #include "support.h"
 
@@ -113,6 +114,7 @@ public:
     ghostKeys[key] = {std::move(etag), isoTimeNow()};
   }
 
+  std::string missing;
   // Optional hook invoked on GET for a specific key; returning non-zero overrides the HTTP status, or hold() blocks.
   std::function<kj::Promise<std::optional<uint>>(const std::string& key)> onGet;
   std::function<void(const std::string& key)> onPut;
@@ -142,6 +144,7 @@ public:
       if (!etag.empty()) replyHeaders.addPtr("ETag", kj::str(etag.c_str()));
       auto owned = kj::heap<std::string>(std::move(payload));
       auto stream = response.send(status, text, replyHeaders, owned->size());
+      if (owned->empty()) return kj::READY_NOW;
       auto write = stream->write(kj::arrayPtr(owned->data(), owned->size()).asBytes());
       return write.attach(kj::mv(stream), kj::mv(owned));
     };
@@ -195,7 +198,7 @@ public:
         }
       }
       auto found = objects.find(key);
-      if (found == objects.end()) co_return co_await send(404, "Not Found", "");
+      if (found == objects.end()) co_return co_await send(404, "Not Found", missing);
       co_return co_await send(200, "OK", found->second.bytes, found->second.etag);
     }
 
@@ -250,6 +253,115 @@ std::string withoutGeneration(const MemberRecord& record) {
   const auto at = bytes.find(",\"interNodeGeneration\":");
   KJ_REQUIRE(at != std::string::npos);
   return bytes.substr(0, at) + "}";
+}
+
+void testVerifiedEpoch() {
+  enum Mode { NORMAL, REFUSE, REVOKE, AFTER_ADOPTION, DURING_PUT };
+  for (Mode mode: {NORMAL, REFUSE, REVOKE, AFTER_ADOPTION, DURING_PUT}) {
+    auto io = kj::setupAsyncIo();
+    auto headers = kj::HttpHeaderTable::Builder().build();
+    MockS3 store(io, *headers);
+    store.missing = "<Error><Code>NoSuchKey</Code></Error>";
+    auto config = testMembershipConfig("127.0.0.1:19601");
+    config.createSettleMs = 5;
+    if (mode != NORMAL) config.startupTimeoutMs = 250;
+    auto& timer = io.provider->getTimer();
+    auto bucket = state::newBucket(state::integration::FORMAT);
+    state::MemberFeatures local{"node-1", bucket.clusterId, {"v2"}};
+    store.put(state::key(state::Marker::BUCKET), state::encodeBucket(bucket));
+    auto membership = newMembership(config, local.memberId, config.advertisedAddress, {},
+        io.provider->getNetwork(), timer, *headers, store.storeConfig());
+    auto instance = membership->view().instance;
+    unsigned attempts = 0, checks = 0, writes = 0;
+    bool revoked = false;
+    store.onPut = [&](const std::string& key) {
+      if (key.starts_with(memberEpochsPrefix(local.memberId))) ++writes;
+      if (mode == DURING_PUT && key == memberHeartbeatKey(local.memberId, 1)) revoked = true;
+    };
+    membership->onEpochChange([&] { revoked = mode == AFTER_ADOPTION; });
+    struct Window final: catalog::RegistrationWindow<ObjectStore> {
+      bool outstanding = false;
+      bool heldFor(const ObjectStore&, const state::Bucket&, const state::MemberFeatures&,
+          const state::NodeRegistration&) const override { return true; }
+      bool begin() override { return !std::exchange(outstanding, true); }
+      void settled() override { outstanding = false; }
+    } window;
+    Membership::EpochAdmission hooks{
+      [&](ObjectStore& objects, MemberRecord record, kj::Timer& clock, uint32_t delay) -> kj::Promise<bool> {
+        ++attempts;
+        KJ_REQUIRE(record.nodeId == local.memberId && record.instance == instance &&
+            (mode != NORMAL || record.epoch == attempts) && &clock == &timer && delay == config.createSettleMs, "wrong epoch candidate");
+        if (mode != NORMAL) co_return mode != REFUSE;
+        // The gate's directory and retirement steps have a separate
+        // joint test. Here the actual membership sends through its client.
+        catalog::EpochPublisher<ObjectStore> publisher(objects, window, bucket, local, record,
+            clock, delay, [&] { revoked = true; });
+        state::NodeRegistration id{record.nodeId, record.instance, record.epoch};
+        co_return co_await publisher.publishIfFenced(id);
+      },
+      [&](const MemberRecord& record) {
+        ++checks;
+        return !revoked && mode != REVOKE && record.nodeId == local.memberId &&
+            record.epoch == attempts && record.instance == instance;
+      }};
+    auto rejectInstall = [&] {
+      try { membership->installEpochAdmission(hooks); }
+      catch (const kj::Exception&) { return; }
+      KJ_FAIL_REQUIRE("replaced epoch admission");
+    };
+    if (mode == NORMAL) {
+      MockS3 fresh(io, *headers);
+      auto other = newMembership(config, "other", config.advertisedAddress, {},
+          io.provider->getNetwork(), timer, *headers, fresh.storeConfig());
+      other->start().wait(io.waitScope);
+      bool rejected = false;
+      try { other->installEpochAdmission(hooks); }
+      catch (const kj::Exception&) { rejected = true; }
+      KJ_REQUIRE(rejected, "installed admission after startup");
+      other->stop().wait(io.waitScope);
+    }
+    membership->installEpochAdmission(hooks);
+    rejectInstall();
+    bool started = false;
+    try { membership->start().wait(io.waitScope); started = true; }
+    catch (const kj::Exception&) { if (mode == NORMAL) throw; }
+    KJ_REQUIRE(attempts && started == (mode == NORMAL), "ignored the installed admission");
+    rejectInstall();
+    if (!started) {
+      if (mode == DURING_PUT) {
+        KJ_REQUIRE(revoked && checks >= 3 && membership->lease()->judge(1).verdict == LeaseTracker::Verdict::EXPIRED,
+            "late heartbeat renewed a lost registration");
+        continue;
+      }
+      KJ_REQUIRE(!writes && !store.objects.contains(memberHeartbeatKey(local.memberId, 1)),
+          "published after losing admission");
+      if (mode == AFTER_ADOPTION) {
+        KJ_REQUIRE(revoked && checks >= 2, "forgot the pre-heartbeat ownership check");
+      } else {
+        KJ_REQUIRE(membership->view().heldEpochs.empty() && !membership->view().registrations,
+            "adopted a refused epoch");
+      }
+      continue;
+    }
+    auto verified = [&](uint64_t epoch) {
+      const auto& bytes = store.objects.at(memberRegistrationKey(local.memberId, epoch)).bytes;
+      state::NodeRegistration id{local.memberId, instance, epoch};
+      KJ_REQUIRE(state::decodeNodeRegistration(bytes, id) == local && !window.outstanding &&
+          writes == epoch && attempts == epoch && checks >= 2 * epoch &&
+          store.objects.contains(memberHeartbeatKey(local.memberId, epoch)), "unverified live epoch");
+    };
+    verified(1);
+    // The store clock also sees the first epoch expire before registration.
+    store.objects.at(memberRegistrationKey(local.memberId, 1)).lastModified = "2000-01-01T00:00:00Z";
+    store.objects.at(memberHeartbeatKey(local.memberId, 1)).lastModified = "2000-01-01T00:00:00Z";
+    membership->lease()->close(1, "end test epoch");
+    membership->leaseEnded(1);
+    auto running = membership->run().eagerlyEvaluate([](kj::Exception&&) {});
+    pumpUntil(io, [&] { return membership->view().epoch == "2" && !membership->view().selfExpired; },
+        10000, "admitted replacement epoch");
+    verified(2);
+    membership->stop().wait(io.waitScope);
+  }
 }
 
 void testGenerationRecord() {
@@ -598,7 +710,8 @@ int main(int argc, char** argv) {
   try {
     KJ_REQUIRE(argc == 2, "select a membership test case");
     const std::string_view label = argv[1];
-    if (label == "control-plane-member-order") testMemberTablePublishedBeforeControlPlaneGets();
+    if (label == "verified-epoch") testVerifiedEpoch();
+    else if (label == "control-plane-member-order") testMemberTablePublishedBeforeControlPlaneGets();
     else if (label == "control-plane-startup-retry") testStartupRetriesFailedControlPlaneGet();
     else if (label == "lease-ended-event") testLeaseEndedEvent();
     else if (label == "lease-closed-before-removal") testLeaseClosedBeforeRemoval();

@@ -265,6 +265,17 @@ public:
   virtual ~Membership() noexcept(false) { incarnation->clear(); }
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation() const { return incarnation; }
   const MemberDirectoryPublication& memberDirectoryPublication() const { return directory; }
+  // The control loop installs this once, before starting membership.
+  // Use the membership's client for the conditional create and read-back.
+  // activate() includes the directory, retirement and admission checks.
+  // current() checks ownership synchronously after the final suspension.
+  struct EpochAdmission {
+    std::function<kj::Promise<bool>(ObjectStore&, MemberRecord, kj::Timer&, uint32_t settleMs)> activate;
+    std::function<bool(const MemberRecord&)> current;
+  };
+  virtual void installEpochAdmission(EpochAdmission) {
+    KJ_FAIL_REQUIRE("epoch admission requires object store membership");
+  }
   virtual const MembershipView& view() const = 0;
   virtual kj::Promise<void> start() = 0;
   virtual kj::Promise<void> run() = 0;

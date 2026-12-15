@@ -139,6 +139,11 @@ public:
 
   const MembershipView& view() const override { return state; }
 
+  void installEpochAdmission(EpochAdmission binding) override {
+    KJ_REQUIRE(!started && !admission && binding.activate && binding.current, "invalid membership admission");
+    admission.emplace(std::move(binding));
+  }
+
   void onLease(std::function<void(uint64_t epoch, bool lost)> callback) override { leaseCallback = std::move(callback); }
   void dependsOnLoop(std::string name, std::function<double()> silentMs) override {
     neededLoop = {std::move(name), std::move(silentMs)};
@@ -206,6 +211,7 @@ public:
   }
 
   kj::Promise<void> start() override {
+    started = true;
     startupDeadline = timer.now() + config.startupTimeoutMs * kj::MILLISECONDS;
     while (true) {
       try {
@@ -337,6 +343,8 @@ private:
   kj::TimePoint lastListOk;
   bool listFailedSinceOk = false;
   kj::TimePoint startupDeadline;
+  std::optional<EpochAdmission> admission;
+  bool started = false;
   bool fatal = false, stopping = false, collisionAllowanceUsed = false;
   // Writes of this epoch's objects in flight (the heartbeats, the suspects object): stop() waits for them.
   uint32_t writing = 0;
@@ -573,6 +581,18 @@ private:
       const auto key = memberRegistrationKey(serverId, next);
       auto record = recordOf("active");
       record.epoch = next;
+      if (admission) {
+        // Never enter the instance-only read-back path for a gated epoch.
+        // A failed attempt remains the admission owner's responsibility
+        // until every dispatched request has a definitive outcome.
+        KJ_REQUIRE(next != 0 && !stopping, "membership epoch unavailable");
+        KJ_REQUIRE(!starting || timer.now() < startupDeadline, "membership startup timeout");
+        auto activation = admission->activate(store, record, timer, config.createSettleMs);
+        auto active = co_await (starting ? timer.timeoutAt(startupDeadline, kj::mv(activation)) : kj::mv(activation));
+        KJ_REQUIRE(active && !stopping && admission->current(record), "node epoch admission lost");
+        adopt(next, attempt);
+        co_return;
+      }
       auto result = co_await bounded(store.create(key, memberRecordJson(record)));
       if (!result.created) continue;
       created.insert(next);
@@ -612,12 +632,23 @@ private:
     if (epochCallback) epochCallback();
   }
 
+  // A replacement can fence the directory while a heartbeat is on the
+  // wire. Its response cannot renew the lease. A late reply for an older
+  // epoch is already handled by the lease and must not fence the new one.
+  void requireAdmission(const MemberRecord& record) {
+    if (!admission || record.epoch != epoch || stopping || state.identityTaken) return;
+    if (admission->current(record)) return;
+    nodeLease->close(record.epoch, "node registration no longer held");
+    conflict(!serving, "node registration no longer held");
+  }
+
   // `due`: the heartbeat's time on the cadence (start()'s and a re-registration's first heartbeat: when it is sent).
   // On the lease clock the heartbeat goes out now, for its slot: as far before now as the event loop's clock says it
   // is late (the loop's clock was just read when the cadence's timer fired). A closed epoch sends none.
   kj::Promise<void> writeHeartbeat(kj::Maybe<kj::TimePoint> due = kj::none) {
     KJ_REQUIRE(epoch && !state.identityTaken && !stopping, "no epoch to write a heartbeat for");
     auto record = recordOf(state.draining ? "draining" : "active");
+    requireAdmission(record);
     const auto sent = timer.now();
     const auto slot = due.orDefault(sent);
     // On the cadence: as far from the renewing heartbeat's slot as the event loop's cadence puts it (an exact multiple
@@ -636,6 +667,7 @@ private:
     const auto putStarted = kj::systemPreciseMonotonicClock().now();
     try {
       co_await bounded(store.put(memberHeartbeatKey(serverId, epoch), memberRecordJson(record), ObjectStoreLane::HEARTBEAT));
+      requireAdmission(record);
     } catch (const kj::Exception&) {
       heartbeatPutTook(putStarted);
       state.storeClient = store.stats().json();
