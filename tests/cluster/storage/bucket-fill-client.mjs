@@ -80,16 +80,24 @@ export function picker(seed, size) {
   };
 }
 
-// A step's result is the median of its samples; the stop rule compares medians.
+// A step's result is the median of its samples; the stop rule compares medians. A step without samples has n 0.
 export function summary(samples) {
   const sorted = [...samples].sort((a, b) => a - b);
-  if (!sorted.length) return null;
+  if (!sorted.length) return { n: 0 };
   const middle = sorted.length >> 1;
   const median = sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
   return { n: sorted.length, median, max: sorted.at(-1) };
 }
 
-export class Refused extends Error {}
+// A refusal of the store. `answered` is false when no HTTP reply came: the store may still apply such a request.
+export class Refused extends Error {
+  constructor(message, { answered = true } = {}) {
+    super(message);
+    this.answered = answered;
+  }
+}
+
+class TimeUp extends Error {}
 
 // One S3 request to the store on the client's network; the reply body is kept as bytes.
 function s3(credential) {
@@ -97,7 +105,7 @@ function s3(credential) {
     const shape = requestShape('storage', method, key, { credential, query, body: payload });
     return new Promise((resolve, reject) => {
       const fail = error => reject(new Refused(`${method} ${key || 'bucket'}: ${error.name === 'AbortError'
-        ? `no reply in ${timeoutMs / 1000} s` : error.code || error.message}`));
+        ? `no reply in ${timeoutMs / 1000} s` : error.code || error.message}`, { answered: false }));
       // Node's default connection pool keeps connections open and opens one per request in flight.
       const options = { host: 'storage', port: 8333, method, ...shape, signal: AbortSignal.timeout(timeoutMs) };
       const req = request(options, response => {
@@ -115,8 +123,13 @@ function s3(credential) {
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // The fill and the timed requests over `send(method, key, options)`, which answers { status, body }. The tests
-// pass a store kept in memory.
-export function storeClient(send, { sleep = pause, clock = Date.now } = {}) {
+// pass a store kept in memory. `clock` gives the time for the deadline, `timer` the milliseconds for samples.
+export function storeClient(send, { sleep = pause, clock = Date.now, timer = () => performance.now() } = {}) {
+  const timed = async action => {
+    const start = timer();
+    const result = await action();
+    return [timer() - start, result];
+  };
   const check = async (method, key, statuses, options) => {
     const response = await send(method, key, options);
     if (!statuses.includes(response.status)) {
@@ -132,18 +145,44 @@ export function storeClient(send, { sleep = pause, clock = Date.now } = {}) {
     if (token !== undefined) query['continuation-token'] = token;
     return parseListing((await check('GET', '', [200], { query })).body.toString());
   };
-  // The rest of a listing after `page`, following continuation tokens across short and empty pages. A repeated
-  // token, a truncated page without one, or names out of byte order are store failures (section 12 of
-  // docs/durable-data-format.md); the scan stops there and says so.
+  // Sends a request up to six times: a refusal with 429, 5xx or no reply is sent again after 0.25, 0.5, 1, 2 and
+  // 4 seconds; any other refusal, or the sixth, is final. `before(attempt, previous)` runs before each attempt,
+  // with the refusal that made it a retry, and `refused(error, attempt, final)` after each refusal.
+  const retrying = async (send, { before = () => {}, refused = () => {} } = {}) => {
+    let previous;
+    for (let attempt = 1; ; attempt++) {
+      before(attempt, previous);
+      try {
+        return await send();
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        const final = attempt === 6 || / HTTP 4(?!29)/.test(error.message);
+        refused(error, attempt, final);
+        if (final) throw error;
+        previous = error;
+        await sleep(250 * 2 ** (attempt - 1));
+      }
+    }
+  };
+  // The page after the truncated `page`. A truncated page without a token and a repeated token are store failures
+  // (section 12 of docs/durable-data-format.md); the listing cannot go on, and `wrong` says why.
+  const follow = async (prefix, page, seen) => {
+    const name = prefix || 'the bucket';
+    if (page.token === undefined) return { wrong: `the listing of ${name} stopped without a token` };
+    if (seen.has(page.token)) return { wrong: `the listing of ${name} repeated a continuation token` };
+    seen.add(page.token);
+    return { page: await listPage(prefix, page.token) };
+  };
+  // The rest of a listing after `page`, across short and empty pages. Names out of byte order are also a store
+  // failure.
   const scan = async (prefix, page, seen = new Set()) => {
     const keys = [];
     for (;;) {
       keys.push(...page.keys);
       if (!page.truncated) break;
-      if (page.token === undefined) return { keys, wrong: `the listing of ${prefix} stopped without a token` };
-      if (seen.has(page.token)) return { keys, wrong: `the listing of ${prefix} repeated a continuation token` };
-      seen.add(page.token);
-      page = await listPage(prefix, page.token);
+      const next = await follow(prefix, page, seen);
+      if (next.wrong) return { keys, wrong: next.wrong };
+      page = next.page;
     }
     if (keys.some((key, index) => index && key <= keys[index - 1])) {
       return { keys, wrong: `the listing of ${prefix} is not in byte order` };
@@ -151,11 +190,39 @@ export function storeClient(send, { sleep = pause, clock = Date.now } = {}) {
     return { keys };
   };
   const listAll = async prefix => scan(prefix, await listPage(prefix));
+  // The first name under a prefix, or none when the listing ends first; empty pages may come before it.
+  const firstName = async prefix => {
+    const seen = new Set();
+    let page = await listPage(prefix);
+    while (!page.keys.length && page.truncated) {
+      const next = await follow(prefix, page, seen);
+      if (next.wrong) return next;
+      page = next.page;
+    }
+    return { key: page.keys[0] };
+  };
   // Whether a listing named exactly the unit's names, once each.
   const mismatch = (listed, expected) => {
     const own = new Set(listed.filter(key => expected.includes(key))).size;
     return listed.length === expected.length && own === expected.length ? undefined
       : `lists ${listed.length} names, ${own} of its ${expected.length}`;
+  };
+  // Writes or deletes again the names of a change that a refusal interrupted, each with the retries of `retrying`,
+  // and says whether that worked.
+  const redo = async ({ label, method, keys }) => {
+    let failed = 0, first;
+    for (const key of keys) {
+      try {
+        await retrying(() => method === 'PUT' ? put(key) : remove(key));
+      } catch (error) {
+        if (!(error instanceof Refused)) throw error;
+        failed++;
+        first ??= error.message;
+      }
+    }
+    const done = method === 'PUT' ? 'written again' : 'deleted again';
+    return failed ? `${label} not ${done}: ${failed} of ${keys.length} requests refused (${first})`
+      : `${label} ${done}`;
   };
 
   async function prepare() {
@@ -170,39 +237,42 @@ export function storeClient(send, { sleep = pause, clock = Date.now } = {}) {
       }
       await sleep(1000);
     }
-    // The series counts every name under its prefixes, so it starts from an empty bucket.
-    const { keys } = await listPage('');
-    if (keys.length) throw new Error(`the bucket is not empty (it holds ${keys[0]}); use an empty data directory`);
+    // The series counts every name under its prefixes, so it starts from an empty bucket. An empty first page
+    // does not show that: the listing is followed to its first name or its end.
+    const first = await firstName('');
+    if (first.wrong) throw new Error(`the bucket cannot be listed: ${first.wrong}`);
+    if (first.key !== undefined) {
+      throw new Error(`the bucket is not empty (it holds ${first.key}); use an empty data directory`);
+    }
     return { ready: true };
   }
 
-  // Writes units [from, to) with `concurrency` requests in flight and starts no unit after `stopAt` (epoch
-  // milliseconds). A write the store refuses with 429, 5xx or no reply is sent again up to five times, after
-  // 0.25, 0.5, 1, 2 and 4 seconds; any other refusal, or the sixth, stops the fill. Units are taken in order,
-  // so without a failure the complete units are [from, to of the result).
+  // Writes units [from, to) with `concurrency` requests in flight, each write with the retries of `retrying`; a
+  // final refusal stops the fill. No request starts at or after `stopAt` (epoch milliseconds), also not within a
+  // unit or as a retry; a unit cut short is incomplete. Units are taken in order, so when none is incomplete the
+  // complete units are [from, to of the result). `unanswered` lists the units with a write that got no reply: the
+  // store may still apply that request later.
   async function fill({ series, layout, from, to, concurrency, stopAt = Infinity }) {
     const keysOf = unitKeys(series, layout);
-    const start = performance.now();
+    const start = timer();
     let next = from, objects = 0, completed = 0, incomplete = 0, partialObjects = 0, retries = 0, firstRetry, failure;
     let lastReport = start, timeUp = false;
-    const write = async (unit, key) => {
-      for (let attempt = 1; ; attempt++) {
-        try {
-          return await put(key);
-        } catch (error) {
-          if (!(error instanceof Refused)) throw error;
-          if (attempt === 6 || / HTTP 4(?!29)/.test(error.message)) {
-            failure ??= { unit, error: error.message, attempts: attempt };
-            throw error;
-          }
+    const unanswered = new Set();
+    const write = (unit, key) => retrying(() => put(key), {
+      before: (attempt, previous) => {
+        if (clock() >= stopAt) throw new TimeUp();
+        if (previous) {
           retries++;
-          firstRetry ??= error.message;
-          await sleep(250 * 2 ** (attempt - 1));
+          firstRetry ??= previous.message;
         }
-      }
-    };
+      },
+      refused: (error, attempts, final) => {
+        if (!error.answered) unanswered.add(unit);
+        if (final) failure ??= { unit, error: error.message, attempts };
+      },
+    });
     const worker = async () => {
-      while (!failure && next < to) {
+      while (!failure && !timeUp && next < to) {
         if (clock() >= stopAt) {
           timeUp = true;
           break;
@@ -217,11 +287,12 @@ export function storeClient(send, { sleep = pause, clock = Date.now } = {}) {
           }
           completed++;
         } catch (error) {
-          if (!(error instanceof Refused)) throw error;
+          if (error instanceof TimeUp) timeUp = true;
+          else if (!(error instanceof Refused)) throw error;
           incomplete++;
           partialObjects += written;
         }
-        const now = performance.now();
+        const now = timer();
         if (now - lastReport > 30_000) {
           lastReport = now;
           process.stderr.write(`[bucket-fill] ${next - from}/${to - from} units, ` +
@@ -231,81 +302,130 @@ export function storeClient(send, { sleep = pause, clock = Date.now } = {}) {
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, to - from) }, worker));
     return { from, to: next, completed, incomplete, partialObjects, objects,
-      seconds: (performance.now() - start) / 1000, retries, firstRetry, failure, timeUp };
+      seconds: (timer() - start) / 1000, retries, firstRetry, failure, timeUp,
+      unanswered: [...unanswered].sort((a, b) => a - b) };
   }
 
   // The timed requests are sent one at a time, after the fill, so each sample is the latency of one operation.
-  // Each sample leaves the store with the names it had before. Answers that do not match what was written are
-  // collected in `wrong`.
-  async function probe({ series, layout, size, samples, pages }) {
+  // Each sample leaves the store with the names it had. A unit whose names are not the ones the series wrote is
+  // left alone and ends the probe. Answers that do not match what was written are collected in `wrong`; a name
+  // that a fill write without a reply can explain (`unanswered`: those units, or true for any unit) in
+  // `uncertain`. After a refusal, `cleanup` says whether the change in progress could be undone.
+  async function probe({ series, layout, size, samples, pages, unanswered = [] }) {
     if (!(size >= 1)) throw new Error('probe needs at least one unit');
     const next = picker(size, size);
-    const times = {};
-    const wrong = [];
-    const record = (name, ms) => (times[name] ??= []).push(ms);
+    const steps = series === 'databases' ? ['create', 'list', 'delete', 'objectsPage'] : ['get', 'delete', 'page'];
+    const times = Object.fromEntries(steps.map(name => [name, []]));
+    const wrong = [], uncertain = [];
+    const lateUnits = new Set(unanswered === true ? [] : unanswered);
     const note = result => result.wrong && wrong.push(result.wrong);
-    // Deletes what the listing names, as ObjectStore::removeListed does, after checking it is the unit's names.
-    const removeUnit = async (label, prefix, expected) => {
-      const [deleteMs, listing] = await timed(async () => {
-        const result = await listAll(prefix);
-        for (const key of result.keys) await remove(key);
-        return result;
+    const done = extra => ({ times: summaries(times), wrong, uncertain, ...extra });
+    // The names to write or delete again if a refusal interrupts the change in progress.
+    let undo;
+    // A refusal within a timed step is one of a timed request; any other is one of the checks around them.
+    const measure = async action => {
+      try {
+        return await timed(action);
+      } catch (error) {
+        if (error instanceof Refused) error.timed = true;
+        throw error;
+      }
+    };
+    // Deletes a unit as ObjectStore::removeListed does, by listing its prefix and deleting each name, once the
+    // listing shows exactly the unit's names: unknown names are never deleted (sections 1 and 5 of
+    // docs/durable-data-format.md). Then writes the unit again. False when the unit was left alone.
+    const removeUnit = async (label, unit, prefix, expected) => {
+      let listing;
+      const [deleteMs, deleted] = await measure(async () => {
+        listing = await listAll(prefix);
+        if (listing.wrong || mismatch(listing.keys, expected)) return false;
+        undo = { label, method: 'PUT', keys: expected };
+        for (const key of listing.keys) await remove(key);
+        return true;
       });
-      note(listing);
-      const before = mismatch(listing.keys, expected);
-      if (before) wrong.push(`${label} ${before} before deletion`);
+      if (!deleted) {
+        wrong.push(listing.wrong ??
+          `${label} ${mismatch(listing.keys, expected)} before its deletion and is left alone`);
+        return false;
+      }
+      times.delete.push(deleteMs);
       const left = await listAll(prefix);
-      if (left.keys.length) wrong.push(`${label} still lists ${left.keys.length} names after deletion`);
+      note(left);
+      // A fill write that got no reply can still arrive after the deletion; its name is then back by right.
+      const late = left.keys.filter(key => expected.includes(key) && (unanswered === true || lateUnits.has(unit)));
+      if (late.length) {
+        uncertain.push(`${label} lists ${late.length} of its names again after its deletion, each written by a fill ` +
+          'request that got no reply');
+      }
+      if (left.keys.length > late.length) {
+        wrong.push(`${label} still lists ${left.keys.length - late.length} names after its deletion`);
+      }
       for (const key of expected) await put(key);
-      return deleteMs;
+      undo = undefined;
+      return true;
     };
     try {
       if (series === 'databases') {
         for (let sample = 0; sample < samples; sample++) {
-          // One more database, which is deleted again untimed so that the size stays as reported.
+          // One more database, which is deleted again untimed so that the size stays as reported. Its prefix must
+          // be empty: names there are not the series' to overwrite or delete.
           const added = size + sample;
+          const prefix = databasePrefix(added);
           const fresh = databaseKeys(added, layout);
-          const before = await listAll(databasePrefix(added));
-          if (before.keys.length) wrong.push(`database ${added} lists ${before.keys.length} names before its creation`);
-          record('create', (await timed(async () => { for (const key of fresh) await put(key); }))[0]);
-          const created = await listAll(databasePrefix(added));
+          const before = await firstName(prefix);
+          if (before.wrong || before.key !== undefined) {
+            wrong.push(before.wrong ?? `database ${added} lists ${before.key} before its creation and is left alone`);
+            return done();
+          }
+          undo = { label: `database ${added}`, method: 'DELETE', keys: fresh };
+          times.create.push((await measure(async () => { for (const key of fresh) await put(key); }))[0]);
+          const created = await listAll(prefix);
           note(created);
           const unlike = mismatch(created.keys, fresh);
           if (unlike) wrong.push(`database ${added} ${unlike} after its creation`);
           for (const key of fresh) await remove(key);
+          const after = await firstName(prefix);
+          note(after);
+          if (after.key !== undefined) wrong.push(`database ${added} lists ${after.key} after its deletion`);
+          undo = undefined;
 
           // The first page is timed; the rest of the listing, if any, is read untimed and checked.
           const listed = next();
-          const [listMs, page] = await timed(() => listPage(databasePrefix(listed)));
-          record('list', listMs);
+          const [listMs, page] = await measure(() => listPage(databasePrefix(listed)));
+          times.list.push(listMs);
           const all = await scan(databasePrefix(listed), page);
           note(all);
           const differs = mismatch(all.keys, databaseKeys(listed, layout));
           if (differs) wrong.push(`database ${listed} ${differs}`);
 
           const deleted = next();
-          record('delete', await removeUnit(`database ${deleted}`, databasePrefix(deleted), databaseKeys(deleted, layout)));
+          const removed = await removeUnit(`database ${deleted}`, deleted, databasePrefix(deleted),
+            databaseKeys(deleted, layout));
+          if (!removed) return done();
 
-          const [pageMs, first] = await timed(() => listPage(objectsPrefix));
-          record('objectsPage', pageMs);
+          const [pageMs, first] = await measure(() => listPage(objectsPrefix));
+          times.objectsPage.push(pageMs);
           if (!first.keys.length && !first.truncated) wrong.push('the first page of objects/ ends an empty listing');
         }
       } else {
         for (let sample = 0; sample < samples; sample++) {
           const read = next();
           const key = tenantKeys(read)[0];
-          const [getMs, response] = await timed(() => check('GET', key, [200]));
-          record('get', getMs);
+          const [getMs, response] = await measure(() => check('GET', key, [200]));
+          times.get.push(getMs);
           if (!response.body.equals(bodyOf(key))) wrong.push(`${key} read back ${response.body.length} other bytes`);
           const deleted = next();
-          record('delete', await removeUnit(`tenant ${deleted}`, tenantPrefix(deleted), tenantKeys(deleted).slice(1, 3)));
+          if (!await removeUnit(`tenant ${deleted}`, deleted, tenantPrefix(deleted), tenantKeys(deleted).slice(1, 3))) {
+            return done();
+          }
         }
-        // Up to `pages` pages of the flat prefix; only pages of exactly 1,000 names are samples of the step.
+        // Up to `pages` pages of the flat prefix, a limit of its own; only pages of exactly 1,000 names are
+        // samples of the step.
         const seen = new Set();
         let token, listedKeys = 0, ended = false, previous;
         for (let page = 0; page < pages; page++) {
-          const [pageMs, listing] = await timed(() => listPage('tenant-ids/', token));
-          if (listing.keys.length === 1000) record('page', pageMs);
+          const [pageMs, listing] = await measure(() => listPage('tenant-ids/', token));
+          if (listing.keys.length === 1000) times.page.push(pageMs);
           listedKeys += listing.keys.length;
           if (listing.keys.some((name, index) => name <= (index ? listing.keys[index - 1] : previous ?? ''))) {
             wrong.push('the listing of tenant-ids/ is not in byte order');
@@ -330,18 +450,13 @@ export function storeClient(send, { sleep = pause, clock = Date.now } = {}) {
       }
     } catch (error) {
       if (!(error instanceof Refused)) throw error;
-      return { times: summaries(times), wrong, refused: error.message };
+      return done({ refused: { error: error.message, timed: Boolean(error.timed) },
+        cleanup: undo && await redo(undo) });
     }
-    return { times: summaries(times), wrong };
+    return done();
   }
 
   return { prepare, fill, probe };
-}
-
-async function timed(action) {
-  const start = performance.now();
-  const result = await action();
-  return [performance.now() - start, result];
 }
 
 const summaries = times => Object.fromEntries(Object.entries(times).map(([name, values]) => [name, summary(values)]));

@@ -46,19 +46,41 @@ export function parseDisk(text) {
 
 export const diskReserve = { bytes: 2 * 1024 ** 3, inodes: 200_000 };
 
-// How many more units fit on the store's file system, judged from what the units written so far took. A run
-// keeps a reserve, so that a full disk stops the series as the runner's limit rather than as a store failure;
-// below the reserve nothing fits, also before the first unit.
+// How many more units fit on the store's file system above the run's reserve, judged from what the units written
+// so far took. The reserve makes the disk stop the series as the runner's limit before the store has to refuse;
+// at or below it nothing fits, also before the first unit.
 export function unitsThatFit(disk, baseline, filled, reserve = diskReserve) {
   const room = name => {
     const [free, used, start] = name === 'bytes' ? [disk.freeBytes, disk.usedBytes, baseline.usedBytes]
       : [disk.freeInodes, disk.usedInodes, baseline.usedInodes];
     if (name === 'inodes' && !disk.totalInodes) return Infinity;
-    if (free < reserve[name]) return 0;
+    if (free <= reserve[name]) return 0;
     const perUnit = filled ? (used - start) / filled : 0;
     return perUnit > 0 ? Math.floor((free - reserve[name]) / (perUnit * 1.25)) : Infinity;
   };
   return Math.min(room('bytes'), room('inodes'));
+}
+
+// The store's file system when the store refused a write: full when it has no room for one more unit (as large as
+// the units written so far, or one byte and one inode before the first), else below the run's reserve, else
+// nothing to say. Only a full file system makes the refusal the runner's limit.
+export function diskAtRefusal(disk, baseline, filled, reserve = diskReserve) {
+  const counted = name => name === 'bytes' || Boolean(disk.totalInodes);
+  const free = name => name === 'bytes' ? disk.freeBytes : disk.freeInodes;
+  const perUnit = name => {
+    const [used, start] = name === 'bytes' ? [disk.usedBytes, baseline.usedBytes]
+      : [disk.usedInodes, baseline.usedInodes];
+    return filled ? Math.max(1, (used - start) / filled) : 1;
+  };
+  const names = ['bytes', 'inodes'].filter(counted);
+  if (names.some(name => free(name) < perUnit(name))) {
+    return 'the store\'s file system filled (the runner\'s disk, not a store failure)';
+  }
+  if (names.some(name => free(name) <= reserve[name])) {
+    return `the store's file system was below the run's reserve of ${size(reserve.bytes)} and ` +
+      `${number(reserve.inodes)} inodes when the store refused (${size(disk.freeBytes)} and ` +
+      `${number(disk.freeInodes)} inodes free)`;
+  }
 }
 
 // The next chunk: at most `chunk` units, and no more than fit on the disk or, at the last chunk's pace with a
@@ -81,6 +103,9 @@ export function planChunk({ filled, target, chunk, room = Infinity, secondsLeft 
 const listed = (items, most = 5) => items.slice(0, most).join('; ') +
   (items.length > most ? `; and ${items.length - most} more` : '');
 
+// The units whose fill writes got no reply that the report keeps by number; the probe takes them as an argument.
+const unansweredKept = 5000;
+
 // Fills to each size in chunks, measures it, and stops at the first size where the store refused a request,
 // answered wrongly or took ten times as long as at the first size, or where the disk or the time ran out. Every
 // reason found is kept. `client(action, options)` runs a command of the client, `usage()` measures the store and
@@ -90,18 +115,21 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
   const { series, layout } = report;
   const unit = settings.unit;
   const timeUp = `the time budget of ${deadlineText} minutes ran out`;
+  report.unanswered ??= [];
   let filled = 0, first;
   for (const target of sizes) {
     const step = { size: target, written: 0, fillSeconds: 0, retries: 0, chunks: 0 };
     const reasons = [];
+    const add = reason => reasons.includes(reason) || reasons.push(reason);
     while (filled < target && !reasons.length) {
       const plan = planChunk({ filled, target, chunk, lastChunk: report.lastChunk,
         room: unitsThatFit((await usage()).disk, report.baseline.disk, filled),
         secondsLeft: deadline ? (deadline - clock()) / 1000 : Infinity });
       if (plan.stop === 'disk') {
-        reasons.push('the store\'s file system is nearly full (the runner\'s disk, not a store failure)');
+        add(`the store's file system has no room for more ${unit}s above the run's reserve (the runner's disk, ` +
+          'not a store failure)');
       }
-      if (plan.stop === 'time') reasons.push(timeUp);
+      if (plan.stop === 'time') add(timeUp);
       if (!plan.count) break;
       const result = await client('fill', { series, layout, from: filled, to: filled + plan.count, concurrency,
         stopAt: deadline || undefined });
@@ -111,24 +139,31 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
       step.retries += result.retries;
       step.firstRetry ??= result.firstRetry;
       step.chunks++;
+      for (const index of result.unanswered) {
+        if (report.unanswered.length < unansweredKept) report.unanswered.push(index);
+        else report.unansweredOverflow = true;
+      }
       log(`${unit}s ${result.from}..${result.to}: ${result.objects} objects in ${result.seconds.toFixed(1)} s, ` +
         `${result.retries} retried${result.failure ? `, refused: ${result.failure.error}` : ''}`);
-      if (result.failure) {
-        const { error, attempts } = result.failure;
+      if (result.timeUp) add(timeUp);
+      if (result.failure || result.incomplete) {
+        // The store holds incomplete units, so this size is not measured; the stop says what was written.
+        const refusal = result.failure && `the store refused a write (${result.failure.error}) at attempt ` +
+          `${result.failure.attempts}${result.failure.attempts > 1 ? ' of 6' : ''}`;
+        if (refusal) add(refusal);
         report.stop = { size: filled + result.completed, incomplete: result.incomplete,
-          partialObjects: result.partialObjects,
-          reasons: [`the store refused a write (${error}) at attempt ${attempts}${attempts > 1 ? ' of 6' : ''}`] };
+          partialObjects: result.partialObjects, reasons };
         await save();
-        // A refusal on a full file system is the runner's limit; the usage at the stop says which it was.
-        report.stop.usage = await usage().catch(failure => ({ error: failure.message }));
-        if (report.stop.usage.disk && !unitsThatFit(report.stop.usage.disk, report.baseline.disk, 0)) {
-          report.stop.reasons.unshift('the store\'s file system filled (the runner\'s disk, not a store failure)');
+        if (refusal) {
+          // Whether the store's file system was full or below the run's reserve when the store refused.
+          report.stop.usage = await usage().catch(failure => ({ error: failure.message }));
+          const disk = report.stop.usage.disk && diskAtRefusal(report.stop.usage.disk, report.baseline.disk, filled);
+          if (disk) reasons.splice(reasons.indexOf(refusal), 0, disk);
+          await save();
         }
-        await save();
         return;
       }
       filled = result.to;
-      if (result.timeUp) reasons.push(timeUp);
       await save();
     }
     if (!step.written) {
@@ -139,16 +174,21 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
     step.size = filled;
     step.objects = settings.objects(filled);
     step.usage = await usage();
-    const measured = await client('probe', { series, layout, size: filled, samples, pages });
-    Object.assign(step, { times: measured.times, wrong: measured.wrong, refused: measured.refused });
+    const measured = await client('probe', { series, layout, size: filled, samples, pages,
+      unanswered: report.unansweredOverflow || report.unanswered });
+    Object.assign(step, { times: measured.times, wrong: measured.wrong, uncertain: measured.uncertain,
+      refused: measured.refused, cleanup: measured.cleanup });
     report.steps.push(step);
     first ??= step.times;
-    if (measured.refused) reasons.push(`the store refused a timed request (${measured.refused})`);
-    if (measured.wrong.length) reasons.push(`the store answered wrongly: ${listed(measured.wrong)}`);
+    if (measured.refused) {
+      add(`the store refused ${measured.refused.timed ? 'a timed request' : 'a check around the timed requests'} ` +
+        `(${measured.refused.error})${measured.cleanup ? `; ${measured.cleanup}` : ''}`);
+    }
+    if (measured.wrong.length) add(`the store answered wrongly: ${listed(measured.wrong)}`);
     const slow = slowSteps(first, step.times);
     if (slow.length) {
-      reasons.push(`${slow.map(name => settings.steps[name]).join(', ')} took more than ten times as long as at ` +
-        'the first size');
+      add(`${slow.map(name => settings.steps[name]).join(', ')} took more than ten times as long as at the first ` +
+        'size');
     }
     if (reasons.length) report.stop = { size: filled, reasons };
     await save();
@@ -177,8 +217,9 @@ export function renderReport(report) {
       `${size(report.baseline.disk.freeBytes)} and ${number(report.baseline.disk.freeInodes)} inodes free at the start`
       : 'not measured'}`,
     `- Fill: ${report.concurrency} requests in flight. Timed steps: one request at a time, up to ${report.samples} ` +
-      `samples each and up to ${report.pages} pages of the flat prefix; cells give median / max in milliseconds ` +
-      'and the sample count',
+      'samples each' + (report.series === 'tenants' ? `, except pages: up to ${report.pages} pages of the flat ` +
+      'prefix, of which only pages of exactly 1,000 names count' : '') + '; cells give median / max in ' +
+      'milliseconds and the sample count',
     '',
     `| ${settings.unit[0].toUpperCase() + settings.unit.slice(1)}s | Objects | Fill rate (objects/s) | Retried PUTs | ` +
       names.map(name => `${settings.steps[name]} (ms)`).join(' | ') +
@@ -190,8 +231,9 @@ export function renderReport(report) {
     const bytes = disk && step.usage.disk.usedBytes - report.baseline.disk.usedBytes;
     const inodes = disk && step.usage.disk.usedInodes - report.baseline.disk.usedInodes;
     lines.push(`| ${number(step.size)} | ${number(step.objects)} | ${number(step.written / step.fillSeconds)} | ` +
-      `${number(step.retries)} | ${names.map(name => step.times?.[name]
-        ? `${ms(step.times[name].median)} / ${ms(step.times[name].max)} (${step.times[name].n})` : '').join(' | ')} | ` +
+      `${number(step.retries)} | ${names.map(name => !step.times?.[name] ? '' : step.times[name].n
+        ? `${ms(step.times[name].median)} / ${ms(step.times[name].max)} (${step.times[name].n})` : 'none (0)')
+        .join(' | ')} | ` +
       `${step.usage?.memoryBytes === undefined ? '' : size(step.usage.memoryBytes)} | ` +
       `${disk ? `${size(bytes)} (${size(bytes / step.size)})` : ''} | ` +
       `${disk ? `${number(inodes)} (${(inodes / step.size).toFixed(1)})` : ''} |`);
@@ -200,7 +242,32 @@ export function renderReport(report) {
   lines.push('', stop ? `Stopped at ${number(stop.size)} complete ${settings.unit}s` + (stop.incomplete
     ? ` (${number(stop.incomplete)} more incomplete, with ${number(stop.partialObjects)} objects written)` : '') +
     `: ${stop.reasons.join('; ')}.` : report.finished ? 'Completed every size.' : 'Running.');
+  for (const step of report.steps.filter(step => step.uncertain?.length)) {
+    lines.push('', `At ${number(step.size)} ${settings.unit}s, not counted as store failures: ` +
+      `${step.uncertain.join('; ')}.`);
+  }
   return lines.join('\n') + '\n';
+}
+
+// The report files of one run in `out`. The run claims the directory by creating report.json, so a second run
+// given the same directory stops instead of writing over this one's files; each file is written beside under the
+// run's own name and then renamed, so a reader always finds a complete report.
+export async function reportWriter(out, run, report) {
+  await mkdir(out, { recursive: true });
+  const json = () => JSON.stringify(report, null, 2) + '\n';
+  try {
+    await writeFile(join(out, 'report.json'), json(), { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    throw new Error(`${out} already holds a report; give each run its own --out directory`);
+  }
+  return async () => {
+    for (const [file, text] of [['report.json', json()], ['report.md', renderReport(report)]]) {
+      const part = join(out, `${file}.${run}.part`);
+      await writeFile(part, text);
+      await rename(part, join(out, file));
+    }
+  };
 }
 
 function engineCommand(engine, args, { env, passStderr = false } = {}) {
@@ -244,7 +311,6 @@ async function main() {
   const started = Date.now();
   const deadline = values['deadline-minutes'] && started + Number(values['deadline-minutes']) * 60_000;
   const out = resolve(values.out);
-  await mkdir(out, { recursive: true });
   const engine = values.engine;
   const run = randomBytes(4).toString('hex');
   const name = `bucket-fill-${run}`;
@@ -261,13 +327,7 @@ async function main() {
     command: ['node', 'tests/cluster/bucket-fill.mjs', ...process.argv.slice(2)].join(' '),
     started: new Date(started).toISOString(), machine: await machine(engine), steps: [],
   };
-  const save = async () => {
-    // Written beside and renamed, so an interrupted run leaves the last complete report.
-    for (const [file, text] of [['report.json', JSON.stringify(report, null, 2) + '\n'], ['report.md', renderReport(report)]]) {
-      await writeFile(join(out, file + '.part'), text);
-      await rename(join(out, file + '.part'), join(out, file));
-    }
-  };
+  const save = await reportWriter(out, run, report);
   const client = async (action, options) => {
     const output = await command(['run', '--rm', ...labels, '--network', name, '--user', '10001:10001',
       '-e', 'FILL_ACCESS_KEY', '-e', 'FILL_SECRET_KEY',
@@ -293,9 +353,11 @@ async function main() {
     const store = ['run', '-d', ...labels, '--name', `${name}-store`, '--network', name, '--network-alias', 'storage',
       '--user', '10001:10001', '--init', '-v', `${data}:/data`];
     // The series counts every name it finds, so the store starts on an empty, dedicated data directory: a new
-    // volume holds only the empty filerldb2 directory that the SeaweedFS image puts in at the first mount. The
-    // store runs as user 10001, as in docker/docker-compose.yml, and owns it.
-    let prepare = 'used=$(find /data -mindepth 1 ! -path /data/filerldb2 | head -n 1); if [ -n "$used" ]; then ' +
+    // volume holds only the empty filerldb2 directory that the SeaweedFS image puts in at the first mount, and
+    // that is all it may hold. A directory that cannot be read is not shown empty. The store runs as user 10001,
+    // as in docker/docker-compose.yml, and owns it.
+    let prepare = 'used=$(find /data -mindepth 1 ! \\( -path /data/filerldb2 -type d -empty \\) -print -quit) || ' +
+      '{ echo "the data directory cannot be read" >&2; exit 3; }; if [ -n "$used" ]; then ' +
       'echo "the data directory is not empty: $used" >&2; exit 3; fi; chown -R 10001:10001 /data && chmod 0700 /data';
     const mounts = ['-v', `${data}:/data`];
     const config = `${name}-config`;
