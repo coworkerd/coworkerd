@@ -498,7 +498,6 @@ struct Recovery: Delivery {
   unsigned resolves = 0, submissions = 0;
   std::optional<PeerIdentity> identity = remote;
   NodeFinish transport{timer, 2 * kj::SECONDS,
-    [](Shard, Term, Term, std::string) -> kj::Promise<PartnerPage> { KJ_UNREACHABLE; },
     [this](const std::string& id) {
       KJ_REQUIRE(id == other.nodeId);
       ++resolves;
@@ -512,6 +511,7 @@ struct Recovery: Delivery {
   PartnerRound round() {
     return {owner, bucket, 4, timer, transport.timeout, transport.bind(owner, bucket,
       [&](const TermRecord& next) { return candidate && next == owner; },
+      [](Shard, Term, Term, std::string) -> kj::Promise<PartnerPage> { KJ_UNREACHABLE; },
       [&](std::shared_ptr<const FinishTransfer> req) { return submit(std::move(req)); })};
   }
 };

@@ -45,7 +45,7 @@ class DurableRootGuard;
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
-namespace data { struct PartnerQueue; }
+namespace data { struct PartnerQueue; class LocalPartner; }
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
   uint32_t number;         // zero-based within the transaction
@@ -943,6 +943,7 @@ private:
       uint32_t lastFrame);
 
   // ---- the channel to a durable process ----
+  friend class data::LocalPartner;
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();

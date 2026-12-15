@@ -1,5 +1,6 @@
 #include "node-opening.h"
 #include "node-finish.h"
+#include "local-partner.h"
 #include "opening-image.h"
 #include "node-partners.h"
 #include "../durable-log-port.h"
@@ -88,6 +89,16 @@ kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim
   auto& bucket = node->peers.bucket();
   auto hooks = transport.bind(proposal, bucket, [&](const TermRecord& candidate) {
     return proposal == candidate && current();
+  }, [&, registry = claim.revocations](Shard scope, Term from, Term to, std::string cursor)
+      -> kj::Promise<PartnerPage> {
+    KJ_REQUIRE(scope == shard && current(), "obsolete local finish");
+    PartnerAuthority auth{{bucket, local, node->peers.ticket(local)}, record, registry};
+    LocalFinish page{std::move(auth), proposal.instance, scope, from, to, std::move(cursor),
+        transport.localPageSize, {}};
+    auto reply = co_await node->port.finishLocal(std::move(page));
+    KJ_REQUIRE(current(), "withdrawn takeover");
+    if (transport.afterLocal) co_await transport.afterLocal(reply);
+    co_return reply;
   }, [this](std::shared_ptr<const FinishTransfer> request) {
     return node->port.finishPage(std::move(request));
   });

@@ -2,6 +2,7 @@
 
 #include "event-loop.h"
 #include "data/node-sessions.h"
+#include "data/local-partner.h"
 #include "event-loop-trace.h"
 #include "memory-observation.h"
 #include "support.h"

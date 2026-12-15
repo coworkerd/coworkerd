@@ -62,9 +62,13 @@ public:
     co_return start;
   }
 
+  bool owns(const SessionStart& start) const {
+    return start.current() && local && !start.epoch.owner_before(local) && !local.owner_before(start.epoch) &&
+        start.local == *local && start.expected == expected;
+  }
+
   void written(const SessionStart& start) {
-    if (start.current() && local && !start.epoch.owner_before(local) && !local.owner_before(start.epoch) &&
-        start.local == *local && start.expected == expected) installed = true;
+    if (owns(start)) installed = true;
   }
 
   bool ready(const Member& member) const {

@@ -15,6 +15,9 @@ namespace catalog { class NamespaceDispatch; class TenantAccess; }
 namespace data {
 
 class NodeGrant;
+class LocalPartner;
+struct LocalFinish;
+struct PartnerAuthority;
 struct OpenedShard;
 struct OwnerInventory;
 class NodeUploadBudget;

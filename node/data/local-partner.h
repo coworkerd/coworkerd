@@ -1,0 +1,68 @@
+#pragma once
+
+#include "control-peers.h"
+#include "partner-disk.h"
+#include "partner-publication.h"
+#include "state/namespaces.h"
+
+namespace coworkerd {
+class DurableLog;
+
+namespace data {
+
+// The epoch has a single strong owner on CONTROL. The shared deletion
+// registry is synchronized and contains no callbacks or loop objects.
+struct PartnerAuthority {
+  SessionStart start;
+  state::NamespaceRegistration registration;
+  std::shared_ptr<NamespaceRevocations> revocations;
+};
+
+struct LocalFinish {
+  PartnerAuthority authority;
+  std::string instance;
+  Shard shard;
+  Term previous, successor;
+  std::string cursor;
+  uint32_t limit;
+  std::weak_ptr<const uint8_t> attempt;
+};
+
+// One per LOG loop. All candidates use the same fence decisions, worker,
+// upload slots and publication checks, even after their waiters disappear.
+class LocalPartner final: private PartnerDisk {
+public:
+  using Check = std::function<kj::Promise<void>(PartnerAuthority)>;
+  LocalPartner(DurableLog&, kj::TaskSet& commands, Check);
+  KJ_DISALLOW_COPY_AND_MOVE(LocalPartner);
+  kj::Promise<PartnerPage> finish(LocalFinish);
+
+private:
+  using Publication = PartnerPublication<ObjectStore>;
+  struct Active {
+    PartnerAuthority authority;
+    size_t users = 0;
+    std::unique_ptr<HintStore> hints;
+    // Between O6's hint and log calls. A covered batch can skip its PUT.
+    std::map<std::pair<std::string, Term>, std::unique_ptr<Publication>> ready;
+  };
+  DurableLog& log;
+  kj::TaskSet& commands;
+  Check check;
+  PartnerFacetReads<ObjectStore> marks;
+  std::map<std::string, Active, std::less<>> active;
+  PartnerLog partner;
+
+  bool current(const PartnerAuthority&) const;
+  kj::Promise<PartnerPage> accept(LocalFinish);
+  std::unique_ptr<Publication> writer(const Database&, Term);
+  PartnerNamespace namespaceState(std::string_view) const override;
+  bool diskFull() const override;
+  bool membershipValid() const override;
+  kj::Promise<void> ensureHint(AlarmHint) override;
+  kj::Promise<void> createSmallLog(FileKey, std::string) override;
+  kj::Promise<void> answer(LocalFinish, kj::Own<kj::PromiseFulfiller<PartnerPage>>);
+};
+
+}  // namespace data
+}  // namespace coworkerd

@@ -14,18 +14,27 @@ exclusive setup access and supply an independent complete listing of key
 names through `list()`. The helper creates its own temporary directory and
 uses Node's SQLite module to generate one WAL commit for each of two roots.
 
-The fixture seeds the previous OPEN and its cuts. It flushes the records
-on a file worker and requires a durable refusal, both uploads and a
-successor alarm hint per page. Losing the last page must leave the term
-without a start or a tenant pin. The same proposal retries after reopening
-the partner journal. Each first open follows the previous cut, replays the
-corresponding LTX and checks the image against the original frame. SQLite
-then checks integrity and reads 42 and 49 from the two recovered images.
-The caller receives the parsed data keys, including both locators.
+The fixture seeds the previous OPEN, both cuts and a partner journal
+containing the two commits. The node log loop reopens the journal on its
+file worker. Before accepting a page, and again before each hint and log,
+it asks the control loop to check the marker, the exact namespace
+registration and its deletion mark. A changed registration and a failed
+mark read must each leave the candidate waiting.
 
-Only the partner journal and worker restart. The candidate and bucket
-remain live. The local finish callback runs on the test loop. Remote
-sessions are exercised separately by `data-node-sessions`.
+The next attempt holds both hint checks after the durable fence. The
+fixture cancels the caller and releases the checks. Both uploads must
+reach publication without help from another attempt. No successor vote
+or hint can come from the cancelled caller. Dropping the next attempt’s
+last page leaves the candidate without a start or a tenant pin.
+
+The fixture stops the log loop, checks its fence and uploaded positions
+offline and starts a new log loop under the same membership epoch. The
+original proposal retries. Both successor hints must precede the locator
+and OPEN. Each first open follows the previous cut, replays one LTX and
+checks the image against the original frame. SQLite checks integrity and
+reads 42 and 49. The caller receives the parsed data keys, including both
+locators. The process and bucket stay live. Remote sessions are exercised
+separately by `data-node-sessions`.
 
 ## First open on a disposable bucket
 

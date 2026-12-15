@@ -154,6 +154,7 @@ public:
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
   kj::Promise<data::FinishReply> finishPage(std::shared_ptr<const data::FinishTransfer>);
+  kj::Promise<data::PartnerPage> finishLocal(data::LocalFinish);
   kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
   struct LogSide;
   // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the
@@ -349,6 +350,8 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   DurableLog log;
   DatabaseSeed seeds;
   std::unique_ptr<data::NodeSessions> dataSessions;
+  std::unique_ptr<data::LocalPartner> localPartner;
+  kj::Promise<void> checkPartner(data::PartnerAuthority);
   uint64_t requestedEpoch = 0;
   bool dataBound = false;
   // What the commands started.

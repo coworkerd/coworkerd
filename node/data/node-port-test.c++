@@ -1,5 +1,6 @@
 #include "node-partners.h"
 #include "node-finish.h"
+#include "local-partner.h"
 #include "node-opening.h"
 #include "partner-files.h"
 #include "writer-admission.h"
@@ -25,6 +26,7 @@ const Member self{"owner", 1};
 
 struct Reader final: state::NamespaceReader {
   bool marked = false;
+  FinishProbe probe;
   ObjectStore* bucket = nullptr;
   state::NamespaceRegistration record{scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
@@ -33,10 +35,19 @@ struct Reader final: state::NamespaceReader {
     auto response = co_await bucket->get(state::key(state::NamespaceKey{id, false}));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     KJ_REQUIRE(response.status == 200 && state::decodeNamespaceRegistration(response.bytes) == record);
-    co_return record;
+    auto value = record;
+    if (probe.fault == FinishProbe::CHANGED) {
+      ++value.createdUnixMs;
+      probe.fault = FinishProbe::NONE;
+    }
+    co_return value;
   }
   kj::Promise<bool> deleted(std::string id) override {
     KJ_REQUIRE(id == scope.namespaceId);
+    if (probe.fault == FinishProbe::UNKNOWN) {
+      probe.fault = FinishProbe::NONE;
+      KJ_FAIL_REQUIRE("unknown namespace deletion");
+    }
     if (marked || !bucket) co_return marked;
     auto response = co_await bucket->get(state::key(state::NamespaceKey{id, true}));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return false;
@@ -166,7 +177,6 @@ void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, Node
   };
   auto terms = grant.terms(claim.checks());
   NodeFinish finish{timer, 2 * kj::SECONDS,
-    [](Shard, Term, Term, std::string) -> kj::Promise<PartnerPage> { KJ_UNREACHABLE; },
     [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }};
   auto open = [&] { return grant.acquire(members, claim, finish, next); };
   if (receipts) {
@@ -911,8 +921,9 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
-void takeoverTest(kj::AsyncIoContext&, std::filesystem::path, ObjectStore&, NodeGrant&, BucketMembers&,
-    uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&);
+void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed);
+void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
+    uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&);
 
 void nodePortTest(std::string_view mode) {
   bool bucket = mode != "data-port";
@@ -987,6 +998,7 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(thread == std::this_thread::get_id());
     ++reads;
     KJ_REQUIRE(!fail, "fixture marker failure");
+    if (namespaces.probe.beforeMarker) co_await namespaces.probe.beforeMarker();
     if (bucket) { KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member))); }
   };
   OpenScratch scratch(8u << 20, 4u << 20);
@@ -999,6 +1011,7 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(reads == 1 && !std::filesystem::exists(std::filesystem::path(root) / "do/log"));
   }
   fail = false;
+  if (mode == "data-port-finish") takeoverJournal(wait, root, objects, expected.format, true);
   std::filesystem::path covered;
   if (!bucket) {
     // A crash after a durable partner trim can leave the old record.
@@ -1048,6 +1061,14 @@ void nodePortTest(std::string_view mode) {
   Term term{WRITE_GENERATION, 1};
   KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
   if (!bucket) {
+    // An independent port can have exactly the same bucket and member.
+    // Never issue a local fence under its epoch token.
+    auto other = std::make_shared<const Member>(self);
+    PartnerAuthority wrong{{expected, self, other}, grant->registration(), registry};
+    auto foreign = kj::runCatchingExceptions([&] {
+      port.finishLocal({wrong, "one", scope, term, {WRITE_GENERATION, 2}, {}, 1, {}}).wait(wait);
+    });
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(foreign).getDescription().contains("inactive local partner"));
     // Deliver one page request to LOG with a current epoch pair, but
     // an unrelated candidate. Then withdraw the peer on CONTROL.
     MemberTable peers;
@@ -1069,9 +1090,20 @@ void nodePortTest(std::string_view mode) {
   }
   if (mode == "data-port-finish") {
     auto members = registerOwner(wait, objects, expected.format);
-    takeoverTest(io, std::filesystem::path(root) / "retained", objects, *grant, members, expected.format,
-        registry, catalog.pins);
+    takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe);
     KJ_REQUIRE(port.stop(0).wait(wait));
+    grant.reset();
+    instance = nullptr;
+    takeoverJournal(wait, root, objects, expected.format, false);
+    // Keep this membership epoch and the exact winning proposal. Replace
+    // the entire log loop and reopen the worker's private journal.
+    DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
+    DurableLogPort nextPort({"owner", "one", root, {}}, config, timer, membership, lease, {}, {&auth});
+    bindDataHooks(replacement, nextPort, alarms, hooks);
+    nextPort.start(1).wait(wait);
+    auto fresh = replacement.dataGrant(scope).wait(wait);
+    takeoverTest(io, objects, *fresh, members, expected.format, registry, catalog.pins, true, namespaces.probe);
+    KJ_REQUIRE(nextPort.stop(0).wait(wait));
     return;
   }
   if (bucket) {

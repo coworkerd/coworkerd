@@ -57,4 +57,10 @@ struct ProbeSlot final: LocalDatabase {
   }
 };
 
+struct FinishProbe {
+  enum Fault { NONE, CHANGED, UNKNOWN };
+  Fault fault = NONE;
+  std::function<kj::Promise<void>()> beforeMarker;
+};
+
 }  // namespace coworkerd::data

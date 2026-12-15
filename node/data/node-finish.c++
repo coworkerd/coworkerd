@@ -4,9 +4,9 @@
 namespace coworkerd::data {
 
 PartnerRound::Hooks NodeFinish::bind(const TermRecord& successor, const state::Bucket& expected,
-    std::function<bool(const TermRecord&)> current, Submit submit) const {
+    std::function<bool(const TermRecord&)> current, PartnerRound::Local local, Submit submit) const {
   KJ_REQUIRE(bool(local) && resolve && current && submit && timeout > 0 * kj::SECONDS);
-  return {std::move(current), local, {},
+  return {std::move(current), std::move(local), {},
     [resolve = resolve, successor, expected, submit = std::move(submit)](const std::string& id)
         -> PartnerRound::ReadPage {
       auto target = resolve(id);

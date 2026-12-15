@@ -1,6 +1,7 @@
 #include "data-hooks.h"
 #include "node-grant.h"
 #include "node-sessions.h"
+#include "local-partner.h"
 #include "replay-job.h"
 #include "owner-files.h"
 #include "../durable-log-port.h"
@@ -83,6 +84,52 @@ kj::Promise<data::FinishReply> DurableLogPort::finishPage(std::shared_ptr<const 
   }, request, gate);
   KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && reply.link.current(), "expired finish page");
   co_return reply;
+}
+
+template <> inline constexpr bool crossesLoops<data::PartnerAuthority> = plainStruct<data::PartnerAuthority>;
+template <> inline constexpr bool crossesLoops<data::LocalFinish> = plainStruct<data::LocalFinish>;
+template <> inline constexpr bool crossesLoops<data::PartnerPage> = plainStruct<data::PartnerPage>;
+
+kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority auth) {
+  return end.ask<void>(shared.toControl, [](DurableLogPort& port, data::PartnerAuthority auth)
+      -> kj::Promise<void> {
+    auto& control = *port.dataControl;
+    auto& registration = auth.registration;
+    auto& id = registration.namespaceId;
+    auto current = [&] {
+      return control.peers.owns(auth.start) && control.peers.ready(auth.start.local) &&
+          !auth.revocations->isNamespaceDeleted(id);
+    };
+    KJ_REQUIRE(current(), "expired partner registration");
+    co_await control.peers.check(auth.start.local);
+    KJ_REQUIRE(current(), "obsolete partner marker");
+    auto& reader = control.dispatch.checkedReader();
+    auto found = co_await reader.registration(id);
+    KJ_REQUIRE(current() && found == registration, "unverified partner namespace");
+    auto deleted = co_await reader.deleted(id);
+    KJ_REQUIRE(!deleted && current(), "withdrawn partner namespace");
+  }, std::move(auth));
+}
+
+kj::Promise<data::PartnerPage> DurableLogPort::finishLocal(data::LocalFinish job) {
+  auto& start = job.authority.start;
+  KJ_REQUIRE(bool(dataControl) && dataControl->peers.owns(start) && dataControl->peers.ready(start.local),
+      "inactive local partner");
+  auto attempt = std::make_shared<const uint8_t>(0);
+  job.attempt = attempt;
+  auto page = co_await end.ask<data::PartnerPage>(shared.toLog, [](LogSide& side, data::LocalFinish job) {
+    auto& start = job.authority.start;
+    KJ_REQUIRE(side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
+        side.log.holdsDataEpoch(start.local.nodeEpoch), "inactive partner log");
+    if (!side.localPartner) {
+      side.localPartner = std::make_unique<data::LocalPartner>(side.log, side.commands,
+          [&side](data::PartnerAuthority auth) { return side.checkPartner(std::move(auth)); });
+    }
+    return side.localPartner->finish(std::move(job));
+  }, job);
+  KJ_REQUIRE(start.current() && dataControl->peers.ready(start.local) &&
+      !job.authority.revocations->isNamespaceDeleted(job.shard.namespaceId), "obsolete local partner reply");
+  co_return page;
 }
 
 kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart start) {
