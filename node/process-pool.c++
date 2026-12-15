@@ -3166,8 +3166,12 @@ public:
       if (p->pid > 0) reap(s, p);
     });
   }
-  bool readyForDispatch(const ProcessGeneration& p) const {
-    return p.pid > 0 && p.state == "ready" && p.runtime &&
+  bool covers(const ProcessGeneration& p, uint32_t memoryMiB) const {
+    if (config.sandboxWasmCapMiB) memoryMiB = std::min(memoryMiB, config.sandboxWasmCapMiB);
+    return !p.wasmMemoryCapMiB || p.wasmMemoryCapMiB >= memoryMiB;
+  }
+  bool readyForDispatch(const ProcessGeneration& p, uint32_t memoryMiB = 0) const {
+    return covers(p, memoryMiB) && p.pid > 0 && p.state == "ready" && p.runtime &&
         (!p.durableBudgets || p.durableBudgets->control->isConnected());
   }
   // ---- Rotation ----
@@ -3778,6 +3782,9 @@ std::shared_ptr<NativeExecutionByteBudget> ProcessPool::invocationMemoryBudget()
   return impl->sharedMemory;
 }
 
+bool ProcessPool::covers(const ProcessCall& call, uint32_t memoryMiB) const {
+  return impl->covers(*call.process, memoryMiB);
+}
 bool ProcessPool::available(const std::string& worker) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
@@ -3808,25 +3815,25 @@ std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<Pr
   ++impl->durableDispatches;
   return call;
 }
-std::shared_ptr<ProcessCall> ProcessPool::selectDurable(const std::string& objectKey) {
+std::shared_ptr<ProcessCall> ProcessPool::selectDurable(const std::string& objectKey, uint32_t memoryMiB) {
   impl->refresh();
   const auto id = impl->durableSlotFor(objectKey);
   for (const auto& s : impl->slots) {
-    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current)) {
+    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current, memoryMiB)) {
       return admitDurableAttempt(s.current);
     }
   }
   return {};
 }
 
-std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& retired) {
+std::shared_ptr<ProcessCall> ProcessPool::selectReplacement(const ProcessCall& retired, uint32_t memoryMiB) {
   KJ_REQUIRE(retired.preExecutionRefusal == PreExecutionRefusal::RETIRING,
       "process replacement requires a retiring refusal");
   impl->refresh();
   for (const auto& slot: impl->slots) {
     const auto& current = slot.current;
     if (slot.id != retired.processId || !current || current->generation <= retired.generation ||
-        !impl->readyForDispatch(*current)) continue;
+        !impl->readyForDispatch(*current, memoryMiB)) continue;
     if (!slot.durable && slot.quarantine != quarantined(retired.workerId)) return {};
     if (slot.quarantine) ++impl->quarantineDispatches;
     if (slot.durable) return admitDurableAttempt(current);
@@ -3950,52 +3957,40 @@ static std::string placementKey(const std::string& worker, bool quarantine) {
   const auto tenant = tenantOf(worker);
   return quarantine && !tenant.empty() ? tenant : worker;
 }
-std::shared_ptr<ProcessGeneration> ProcessPool::ordinaryProcess(const std::string& worker, bool quarantine) const {
+std::shared_ptr<ProcessGeneration> ProcessPool::ordinaryProcess(
+    const std::string& worker, bool quarantine, uint32_t memoryMiB) const {
   std::vector<std::string> ids;
   for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
-  for (const auto& id : rendezvousOrder(placementKey(worker, quarantine), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->readyForDispatch(*s.current)) return s.current;
+  if (ids.size() > 1) ids = rendezvousOrder(placementKey(worker, quarantine), ids);
+  for (const auto& id : ids) for (const auto& s : impl->slots) {
+    if (s.id == id && s.current && impl->readyForDispatch(*s.current, memoryMiB)) return s.current;
   }
   return {};
 }
-std::shared_ptr<ProcessCall> ProcessPool::select(const std::string& worker) {
+std::shared_ptr<ProcessCall> ProcessPool::select(const std::string& worker, uint32_t memoryMiB) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
-  auto process = ordinaryProcess(worker, quarantine);
+  auto process = ordinaryProcess(worker, quarantine, memoryMiB);
   if (!process) return {};
   if (quarantine) ++impl->quarantineDispatches;
   return std::shared_ptr<ProcessCall>(new ProcessCall(process));
 }
-std::optional<std::pair<std::string, uint64_t>> ProcessPool::threadedGenerationHint(const std::string& worker) const {
-  const auto quarantine = quarantined(worker);
-  std::vector<std::string> ids;
-  for (const auto& s : impl->slots)
-    if (!s.durable && s.quarantine == quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
-  if (ids.size() == 1) {
-    for (const auto& s : impl->slots)
-      if (s.id == ids.front() && s.current && impl->readyForDispatch(*s.current)) return std::pair{s.id, s.current->generation};
-    return std::nullopt;
-  }
-  for (const auto& id : rendezvousOrder(placementKey(worker, quarantine), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->readyForDispatch(*s.current)) return std::pair{s.id, s.current->generation};
-  }
+std::optional<std::pair<std::string, uint64_t>> ProcessPool::threadedGenerationHint(
+    const std::string& worker, uint32_t memoryMiB) const {
+  auto process = ordinaryProcess(worker, quarantined(worker), memoryMiB);
+  if (process) return std::pair{process->id, process->generation};
   return std::nullopt;
 }
 // A trial load's process: the tenant's quarantine shard, never an ordinary process -- a version
 // that crashes its process while loading takes no ordinary request with it. Without quarantine processes (configured
 // to 0) the ordinary selection.
-std::shared_ptr<ProcessCall> ProcessPool::selectTrial(const std::string& worker) {
-  if (impl->config.quarantineProcesses == 0) return select(worker);
+std::shared_ptr<ProcessCall> ProcessPool::selectTrial(const std::string& worker, uint32_t memoryMiB) {
+  if (impl->config.quarantineProcesses == 0) return select(worker, memoryMiB);
   impl->refresh();
-  std::vector<std::string> ids;
-  for (const auto& s : impl->slots) if (s.quarantine && s.current && s.current->pid > 0) ids.push_back(s.id);
-  for (const auto& id : rendezvousOrder(placementKey(worker, true), ids)) for (const auto& s : impl->slots) {
-    if (s.id == id && s.current && impl->readyForDispatch(*s.current)) {
-      ++impl->trialDispatches;
-      return std::shared_ptr<ProcessCall>(new ProcessCall(s.current));
-    }
-  }
-  return {};
+  auto process = ordinaryProcess(worker, true, memoryMiB);
+  if (!process) return {};
+  ++impl->trialDispatches;
+  return std::shared_ptr<ProcessCall>(new ProcessCall(process));
 }
 std::string ProcessPool::quarantineShard(const std::string& tenant) const {
   std::vector<std::string> ids;

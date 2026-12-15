@@ -2191,10 +2191,14 @@ public:
     out << "]}";
     return out.str();
   }
-  std::shared_ptr<coworkerd::ProcessCall> selectProcess(
-      const std::string& worker, const coworkerd::ProcessCall* retired = nullptr) {
+  static uint32_t requiredMemory(const WorkerSource* source) {
+    return source ? source->bound().limits.memoryMiB : 0;
+  }
+  std::shared_ptr<coworkerd::ProcessCall> selectProcess(const std::string& worker,
+      const AdmissionSlot* slot, const coworkerd::ProcessCall* retired = nullptr) {
     auto started = monotonicTimeMs();
-    auto call = retired ? runtime.selectReplacement(*retired) : runtime.select(worker);
+    const auto memoryMiB = requiredMemory(slot ? slot->workerSource.get() : nullptr);
+    auto call = retired ? runtime.selectReplacement(*retired, memoryMiB) : runtime.select(worker, memoryMiB);
     phaseTiming("process-selection", started);
     if (!call) throw ProcessUnavailable{runtime.quarantined(worker)};
     return call;
@@ -2496,7 +2500,7 @@ public:
   std::string beginThreadedColdRoute(const VersionDefinition& version, const WorkerSource* source = nullptr) {
     if (!version.hasCode() || !serverConfig.loadCheck ||
         runtime.quarantined(version.workerId)) return {};
-    auto process = runtime.threadedGenerationHint(version.workerId);
+    auto process = runtime.threadedGenerationHint(version.workerId, requiredMemory(source));
     if (!process) return {};
     // A scheduling hint only. Actual confirmation and admission select and
     // validate again; the hint itself consumes no process ticket.
@@ -2599,7 +2603,8 @@ public:
       double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt,
       std::shared_ptr<const WorkerSource> source = {}) {
     if (!serverConfig.loadCheck || !version->hasCode()) co_return LoadCheck{};
-    if (const auto hint = runtime.threadedGenerationHint(version->workerId)) {
+    const auto memoryMiB = requiredMemory(source.get());
+    if (const auto hint = runtime.threadedGenerationHint(version->workerId, memoryMiB)) {
       const auto key = loadKey(hint->first, hint->second, loadRevision(*version, source.get()), entrypoint);
       // A cached check sends nothing to the process. It must not acquire and
       // immediately release a call ticket, which would wake its tenant queue.
@@ -2608,7 +2613,7 @@ public:
     }
     // The process the dispatch will select (the same selection, made again there); none: the
     // dispatch refuses.
-    auto process = runtime.select(version->workerId);
+    auto process = runtime.select(version->workerId, memoryMiB);
     if (!process) co_return LoadCheck{};
     auto key = loadKey(*process, loadRevision(*version, source.get()), entrypoint);
     if (auto found = loadConfirmed.find(key); found != loadConfirmed.end() && monotonicTimeMs() - found->second <= loadCheckFreshMs())
@@ -2730,7 +2735,7 @@ public:
         }
       }
       if (!limitWithoutEvidence || attempt > 0) break;
-      process = runtime.select(version->workerId);
+      process = runtime.select(version->workerId, memoryMiB);
       if (!process) break;
       key = loadKey(*process, loadRevision(*version, source.get()), entrypoint);
     }
@@ -2901,7 +2906,7 @@ public:
   ExecutionPreparation prepareRoot(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool mailbox = false) {
-    auto process = selectProcess(version->workerId);
+    auto process = selectProcess(version->workerId, slot.get());
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
     auto sequence = check.sequence ? check.sequence : nextSequence++;
@@ -3047,8 +3052,10 @@ public:
   PreparedDurable prepareDurable(const VersionDefinition& version, const DurableTarget& target, AdmissionSlot& slot,
       const coworkerd::ProcessCall* retired = nullptr) {
     std::shared_ptr<coworkerd::ProcessCall> process;
-    if (!retired) process = runtime.selectDurable(target.key());
-    else if (runtime.durableProcessFor(target.key()) == retired->processId) process = runtime.selectReplacement(*retired);
+    const auto memoryMiB = requiredMemory(slot.workerSource.get());
+    if (!retired) process = runtime.selectDurable(target.key(), memoryMiB);
+    else if (runtime.durableProcessFor(target.key()) == retired->processId)
+      process = runtime.selectReplacement(*retired, memoryMiB);
     if (!process) {
       throw ProcessUnavailable{};
     }
@@ -3299,7 +3306,7 @@ public:
       const coworkerd::ProcessCall* retired = nullptr, bool mailbox = false) {
     if (slot) { slot->timing = allocation.timing; slot->entrypoint = allocation.entrypoint; slot->nativeProps = allocation.nativeProps; }
     KJ_REQUIRE(!allocation.nativeProps || slot, "loopback props require an invocation admission slot");
-    auto process = selectProcess(version->workerId, retired);
+    auto process = selectProcess(version->workerId, slot.get(), retired);
     auto sequence = retired ? retired->invocationSequence : check.sequence ? check.sequence : nextSequence++;
     auto invocationId = this->invocationId(sequence);
     auto source = slot ? std::move(slot->workerSource) : nullptr;
@@ -3342,7 +3349,7 @@ public:
       SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot = {},
       bool ingressRoot = false, std::string ingressServerId = {}, const LoadCheck& check = {},
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool mailbox = false) {
-    auto process = selectProcess(version->workerId);
+    auto process = selectProcess(version->workerId, slot.get());
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
     if (expiresAtMonotonicMs <= nowMonotonicMs) {
@@ -4415,7 +4422,9 @@ public:
   // What a Worker's executions here are limited to: what it or its tenant names, else this node's.
   coworkerd::WorkerLimits effectiveLimits(const std::string& workerId) const { return runtime.effectiveLimits(workerId); }
   // A trial's process: the tenant's quarantine shard, never an ordinary process.
-  std::shared_ptr<coworkerd::ProcessCall> trialProcess(const std::string& worker) { return runtime.selectTrial(worker); }
+  std::shared_ptr<coworkerd::ProcessCall> trialProcess(const std::string& worker, const WorkerSource* source) {
+    return runtime.selectTrial(worker, requiredMemory(source));
+  }
   bool quarantined(const std::string& worker) const { return runtime.quarantined(worker); }
   bool trialsQuarantined() const { return serverConfig.processPool.quarantineProcesses > 0; }
   std::string nextTrialInvocationId() {
@@ -4484,6 +4493,8 @@ private:
     // here as well, before reading any file-backed dispatch state.
     const bool tenantWorker = workerLoads.has_value() && !(durable && durable->platformClass);
     KJ_REQUIRE((source != nullptr) == tenantWorker, "wrong Worker deployment for descriptor");
+    if (source && !runtime.covers(process, requiredMemory(source)))
+      throw ProcessUnavailable{runtime.quarantined(version.workerId)};
     auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
       capnp::MallocMessageBuilder message(128);
       auto json = message.initRoot<capnp::JsonValue>();
@@ -11886,7 +11897,7 @@ private:
       codeMs = monotonicTimeMs() - codeStarted;
       // A trial carries the version's secrets as a call does: they must fit in this node's secret dictionary.
       const auto secretsRefused = unavailable.empty() ? server.admitSecrets(*version, false, source.get()) : std::nullopt;
-      auto process = unavailable.empty() && !secretsRefused ? server.trialProcess(version->workerId) : nullptr;
+      auto process = unavailable.empty() && !secretsRefused ? server.trialProcess(version->workerId, source.get()) : nullptr;
       if (!unavailable.empty()) {
         verdict = {"UNAVAILABLE", "", monotonicTimeMs() >= deadline ? "timed out before loading: fetching the code" : unavailable};
       } else if (secretsRefused) {
