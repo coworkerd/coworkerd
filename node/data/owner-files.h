@@ -39,6 +39,20 @@ private:
   kj::Path path(uint64_t number) const;
 };
 
+// The log worker verifies the records one at a time. Only the stream
+// identity and whole-record charges pass to CONTROL at startup. A
+// possible exposure is not a confirmation or permission to publish.
+struct OwnerInventory {
+  struct Retained {
+    OwnerEvidence evidence;
+    std::optional<uint32_t> shard;
+    std::vector<uint64_t> bytes;  // contiguous from published + 1
+  };
+  std::vector<Retained> streams;
+  static OwnerInventory load(const std::filesystem::path& stack);
+  void restore(NodeUploadBudget&) const;
+};
+
 class ReplayResult;
 struct OwnerBase {
   File cut;

@@ -326,6 +326,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> countTurns();
   kj::Promise<void> start(uint64_t nodeEpoch, std::optional<data::SessionStart> data);
   kj::Promise<void> rotate(uint64_t epoch, bool checked);
+  kj::Promise<void> restoreOwners(data::SessionStart start);
   void bindSessions(data::SessionStart start);
   kj::Promise<void> stop(double sealUntilMs);
   kj::Promise<void> processEnded(const std::string& processId);

@@ -476,7 +476,8 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
     auto opening = capture.lock();
     auto local = slot.lock();
     KJ_REQUIRE(attachment->preparing && !attachment->attempted && !*served && opening && opening->current() &&
-        access->live() && local && io && budget && !held->draining && held->cuts.owns(opening->db, term),
+        access->live() && local && io && budget && budget == access->uploadBudget() &&
+        !held->draining && held->cuts.owns(opening->db, term),
         "obsolete or duplicate owner attachment");
     attachment->attempted = true;
     // A partner change stops confirmations synchronously. Keep the old

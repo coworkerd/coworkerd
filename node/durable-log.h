@@ -39,7 +39,7 @@
 // unclean.
 namespace coworkerd {
 
-namespace data { struct ReplayJob; class ReplayResult; struct OwnerFileJob; struct OwnerFileReply; }
+namespace data { struct ReplayJob; class ReplayResult; struct OwnerFileJob; struct OwnerFileReply; struct OwnerInventory; }
 class DurableRootGuard;
 
 struct SegmentReadStats;  // node/recovery-history.h
@@ -413,6 +413,7 @@ public:
   // namespace again before it can publish the worker's private file.
   kj::Promise<std::shared_ptr<const data::ReplayResult>> stageDatabase(
       std::shared_ptr<const data::ReplayJob> job);
+  kj::Promise<std::shared_ptr<const data::OwnerInventory>> ownerInventory();
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   // Reads this machine's Durable Object directory: the files are reused when the machine did not restart unclean
   // (the boot id beside them, and the marker a clean exit writes), and otherwise thrown away. Then this node's own

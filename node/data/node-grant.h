@@ -30,7 +30,7 @@ class NodeGrant {
 public:
   static kj::Promise<std::unique_ptr<NodeGrant>> resolve(std::shared_ptr<NodeControl> node, Shard shard,
       Member local, ObjectStore& objects, std::function<bool()> eligible) {
-    KJ_REQUIRE(bool(node) && node->peers.ready(local) && eligible(), "inactive shard registration");
+    KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible(), "inactive shard registration");
     auto result = co_await node->dispatch.resolve(shard.namespaceId);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     KJ_REQUIRE(owner && owner->owns(shard) && node->tenants.isCurrent(owner->tenant) &&
@@ -40,6 +40,8 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(NodeGrant);
 
+  std::shared_ptr<NodeUploadBudget> uploadBudget() const { return node->uploads; }
+  std::shared_ptr<const OwnerInventory> retainedOwners() const { return node->retained; }
   state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
   const state::NamespaceRegistration& registration() const { return record; }
   bool live() const { return node->peers.ready(local) && eligible(); }

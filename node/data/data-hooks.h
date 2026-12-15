@@ -12,6 +12,8 @@ namespace data {
 
 class NodeGrant;
 struct OpenedShard;
+struct OwnerInventory;
+class NodeUploadBudget;
 
 // Install once on CONTROL before the port starts. XW owns the shared
 // marker store, dispatch and tenant catalog until the port has stopped.
@@ -28,6 +30,9 @@ struct NodeControl {
   catalog::TenantAccess& tenants;
   AlarmSchedule& alarms;
   DurableLogPort& port;
+  // One node account across grants, databases and membership rotations.
+  std::shared_ptr<NodeUploadBudget> uploads = {};
+  std::shared_ptr<const OwnerInventory> retained = {};
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();

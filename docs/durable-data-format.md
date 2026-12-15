@@ -819,6 +819,23 @@ digest. For each accepted publication, save its contiguous coverage before
 removing the newly covered records and syncing the directory. Retrying a
 partial removal uses the same previous endpoint and accepted file.
 
+On startup, reconstruct the shared upload account before serving data.
+Read the local owner records on the file worker. Check each outstanding
+stream for a contiguous tail after its published position, a consistent
+shard and matching adjacent checksums. The serialized writer can install
+one more file than its last durable watermark records. Include that file
+in the account. Files left behind by an interrupted trim incur no second
+charge. Restore the durable closure of a deleted stream even if its files
+have already been removed.
+
+A surviving file establishes its size. Its presence alone proves neither
+confirmation nor non-exposure. If a live process loses a flush reply,
+destroy the old stream and queue inspection on the same worker using the
+original interrupted flush ticket. A late answer for an earlier ticket
+cannot settle a replacement charge. An unexplained hole below the exposure
+watermark blocks recovery. A local miss above it still requires the
+separate suffix proof in section 4.1 before any refund.
+
 **Local database cache**
 
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.

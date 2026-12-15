@@ -33,6 +33,23 @@ template <> inline constexpr bool crossesLoops<data::ReplayResult> = plainStruct
 template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
 template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStruct<data::OwnerFileReply>;
 
+template <> inline constexpr bool crossesLoops<data::OwnerInventory> = plainStruct<data::OwnerInventory>;
+
+kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart start) {
+  auto inventory = co_await log.ownerInventory();
+  KJ_REQUIRE(start.current() && requestedEpoch == start.local.nodeEpoch, "expired startup inventory");
+  co_await end.ask<void>(shared.toControl, [](DurableLogPort& port, data::SessionStart start,
+      std::shared_ptr<const data::OwnerInventory> inventory) {
+    auto& control = port.dataControl;
+    KJ_REQUIRE(bool(control) && start.current() && inventory && !control->uploads,
+        "obsolete owner recovery");
+    auto budget = data::makeNodeUploadBudget();
+    inventory->restore(*budget);
+    control->retained = std::move(inventory);
+    control->uploads = std::move(budget);
+  }, start, std::move(inventory));
+}
+
 kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLogPort::ownerFiles(
     std::shared_ptr<const data::OwnerFileJob> job) {
   KJ_REQUIRE(bool(dataControl) && job && !job->registration.expired() && dataControl->peers.ready(job->owner));

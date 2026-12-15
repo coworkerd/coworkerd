@@ -456,6 +456,115 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   reject([&] { inspect(check); });
 }
 
+void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto load = [&] { return OwnerInventory::load(path); };
+  expect(load().streams.empty(), "new stack owes owner bytes");
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  OwnerFiles records(*dir, root, term, shard);
+  RecoveryJournal journal(*dir, root, term);
+  journal.registered(space);
+  Commit entry{root, shard, term, 1, 0, 1, {0, 512, std::string(536, 'a')}};
+  records.append(entry);
+  auto recordName = [&](std::string_view suffix) {
+    for (auto& file: dir->listNames()) {
+      if (std::string_view(file.begin(), file.size()).ends_with(suffix)) return kj::Path::parse(file);
+    }
+    KJ_FAIL_REQUIRE("no such local record");
+  };
+  auto marker = recordName(".recovery");
+  auto journalFile = dir->openFile(marker, kj::WriteMode::MODIFY);
+  auto before = journalFile->readAllBytes();
+  dir->remove(marker);
+  reject([&] { load(); });
+  auto restore = [&](const auto& name, const auto& bytes) {
+    dir->openFile(name, kj::WriteMode::CREATE | kj::WriteMode::MODIFY)->writeAll(bytes);
+  };
+  restore(marker, before);
+  // Simulate a lost reply after saving coverage but before unlinking.
+  journal.published({root, {File::SMALL_LOG, 1, 1, term}});
+  expect(load().streams.empty(), "double-billed a covered file");
+  kj::Array<kj::byte> atTwo;
+  for (uint64_t n: {2, 3}) {
+    if (n == 3) atTwo = dir->openFile(marker)->readAllBytes();
+    entry.number = n;
+    entry.preChecksum = n - 1;
+    entry.postChecksum = n;
+    entry.payload.frames.resize(n * 536);
+    records.append(entry);
+  }
+  auto two = recordName("-2.commit"), three = recordName("-3.commit");
+  auto middle = dir->openFile(two)->readAllBytes();
+  auto last = dir->openFile(three)->readAllBytes();
+  dir->remove(two);
+  reject([&] { load(); });
+  restore(two, middle);
+  dir->remove(three);
+  reject([&] { load(); });
+  last[210] ^= 1;
+  restore(three, last);
+  reject([&] { load(); });
+  last[210] ^= 1;
+  restore(three, last);
+  auto misnamed = kj::Path::parse("orphan-01.commit");
+  restore(misnamed, last);
+  reject([&] { load(); });
+  dir->remove(misnamed);
+  auto after = dir->openFile(marker)->readAllBytes();
+  restore(marker, before);
+  reject([&] { load(); });
+  restore(marker, atTwo);
+  auto interrupted = load();
+  expect(interrupted.streams.size() == 1 && interrupted.streams.front().bytes.size() == 2,
+      "ignored a record not yet marked exposed");
+  restore(marker, after);
+
+  RecoveryJournal closed(*dir, facet, term);
+  closed.registered(space);
+  closed.settle(1, DeletionBasis::FACET);
+  auto cold = load();
+  expect(cold.streams.size() == 2, "lost retained owner or zero-debt fence");
+  auto& live = cold.streams.front();
+  expect(live.evidence == journal.read() && live.shard == shard &&
+      live.bytes == std::vector<uint64_t>{middle.size(), last.size()}, "wrong startup debt");
+  auto total = middle.size() + last.size();
+  auto budget = makeNodeUploadBudget(total + 1);
+  cold.restore(*budget);
+  expect(!budget->reserve(facet, term, 1) && !budget->reserve(root, term, 2) &&
+      budget->reserve(root, term, 1) != nullptr, "did not restore charges and terminal fence");
+  expect(kj::runCatchingExceptions([&] {
+    budget->recover(root, term, 2, middle.size(), false, RecoveryExposure::NEVER_EXPOSED);
+  }) != kj::none, "assumed non-exposure after restart");
+  budget->covered({root, {File::SMALL_LOG, 2, 2, term}});
+  expect(!budget->reserve(root, term, middle.size() + 2) &&
+      budget->reserve(root, term, middle.size() + 1) != nullptr, "wrong credit after startup");
+  // Two individually valid records from incompatible histories.
+  auto branch = stack.openSubdir(kj::Path({"other"}), kj::WriteMode::CREATE);
+  auto fork = [&](uint32_t branchShard, Term branchTerm) {
+    RecoveryJournal other(*branch, root, branchTerm);
+    other.registered(space);
+    other.published({root, {File::SMALL_LOG, 1, 2, branchTerm}});
+    auto different = entry;
+    different.shard = branchShard;
+    different.term = branchTerm;
+    return different;
+  };
+  auto bad = fork(shard, term);
+  ++bad.preChecksum;
+  OwnerFiles(*branch, root, term, shard).append(bad);
+  restore(three, branch->openFile(three)->readAllBytes());
+  reject([&] { load(); });
+  branch->remove(three);
+  branch->remove(marker);
+  bad = fork(shard + 1, term);
+  OwnerFiles(*branch, root, term, shard + 1).append(bad);
+  restore(three, branch->openFile(three)->readAllBytes());
+  reject([&] { load(); });
+  restore(three, last);
+  expect(load().streams.size() == 2, "lost retained owners after repair");
+}
+
 void laterTerm(const kj::Directory& dir) {
   Database db{facet.object, 10};
   FileKey cut{db, {File::CUT, 10, 10, term}};
@@ -665,6 +774,7 @@ int main() {
   auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
   records(*dir->openSubdir(kj::Path({"records"}), kj::WriteMode::CREATE));
   inspections(*dir->openSubdir(kj::Path({"inspections"}), kj::WriteMode::CREATE), wait);
+  inventory(*dir, temp);
   offline(*dir, wait);
   settlement(*dir, facet, wait);
   settlement(*dir, root, wait);

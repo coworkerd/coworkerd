@@ -552,7 +552,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   auto slot = std::make_shared<ProbeSlot>();
   std::optional<NodeImage> initial, reopened;
   uint64_t published = 0;
-  std::shared_ptr<NodeUploadBudget> budget = makeNodeUploadBudget();
+  auto budget = grant.uploadBudget();
   UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
   kj::Maybe<kj::Own<kj::ReadableFile>> empty;
   auto flushed = kj::newPromiseAndFulfiller<void>();
@@ -587,6 +587,9 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       auto attach = [&] {
         return opening.attachOwner(delivery, budget, defaultPendingLimits(1000), policy, {});
       };
+      KJ_REQUIRE(kj::runCatchingExceptions([&] {
+        (void)opening.attachOwner(delivery, makeNodeUploadBudget(), defaultPendingLimits(1000), policy, {});
+      }) != kj::none, "admitted a private owner budget");
       stream = attach();
       KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)attach(); }) != kj::none);
       KJ_REQUIRE(std::get<Refusal>(stream->owner().reserve(1)) == Refusal::TERM_INACTIVE);
@@ -622,6 +625,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   // the exact cut, even when the original caller no longer exists.
   slot = std::make_shared<ProbeSlot>();
   auto second = shards.dataGrant(scope).wait(wait);
+  KJ_REQUIRE(bool(budget) && second->uploadBudget() == budget && grant.retainedOwners()->streams.empty());
   auto first = grant.openDatabase(request());
   auto joined = second->openDatabase(request());
   kj::mv(joined).wait(wait);
@@ -897,7 +901,9 @@ void nodePortTest(std::string_view mode) {
   }
   fail = false;
   PeerAuth auth({}, "owner", timer);
-  DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease, {}, {&auth});
+  auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
+      config, timer, membership, lease, DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth});
+  auto& port = *instance;
   bindDataHooks(shards, port, alarms, hooks);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { bindDataHooks(shards, port, alarms, hooks); }) != kj::none);
   auto next = kj::newPromiseAndFulfiller<void>();
@@ -940,6 +946,37 @@ void nodePortTest(std::string_view mode) {
           rotate ? registry : nullptr, mode, root, timer);
       KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId) == !loss);
       KJ_REQUIRE(port.stop(0).wait(wait));
+      if (mode == "data-port-fenced") {
+        // End the log thread and file worker. The replacement has only
+        // the original stack and bucket, with a fresh registration.
+        auto old = std::weak_ptr(grant->uploadBudget());
+        grant.reset();
+        instance = nullptr;
+        KJ_REQUIRE(old.expired(), "original owner account survived teardown");
+        registerNode(2);
+        NamespaceRevocations freshRegistry;
+        catalog::NamespaceDispatch freshDispatch(namespaces, catalog, freshRegistry);
+        DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
+        DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {}, {&auth});
+        bindDataHooks(replacement, nextPort, alarms, {expected, marker, freshDispatch, catalog});
+        nextPort.start(2).wait(wait);
+        auto fresh = replacement.dataGrant(scope).wait(wait);
+        auto restored = fresh->retainedOwners();
+        KJ_REQUIRE(bool(restored) && restored->streams.size() == 1, "lost retained owner on startup");
+        auto& stream = restored->streams.front();
+        auto& saved = stream.evidence;
+        auto length = ownerRecordBytes(std::filesystem::file_size("second.frames"));
+        const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
+        KJ_REQUIRE(saved.database == db &&
+            saved.term == term && saved.published == 2 && saved.exposed == 3 && !saved.settled &&
+            stream.shard == scope.number && stream.bytes == std::vector<uint64_t>{length},
+            "wrong recovered owner position");
+        auto budget = fresh->uploadBudget();
+        constexpr uint64_t limit = 4ull << 30;
+        KJ_REQUIRE(!budget->reserve(saved.database, term, limit - length + 1) &&
+            budget->reserve(saved.database, term, limit - length) != nullptr, "restart lost the owner charge");
+        KJ_REQUIRE(nextPort.stop(0).wait(wait));
+      }
       return;
     }
   }
@@ -953,6 +990,8 @@ void nodePortTest(std::string_view mode) {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(fresh->live() && reads == (bucket ? 7u : 5u));
+  KJ_REQUIRE(bool(fresh->uploadBudget()) && fresh->uploadBudget() == grant->uploadBudget() &&
+      fresh->retainedOwners() == grant->retainedOwners(), "registration reset the node owner account");
   namespaces.marked = true;
   KJ_REQUIRE(!fresh->terms({}).active(scope).wait(wait));
   refused(shards.dataGrant(scope), wait);

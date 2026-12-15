@@ -371,6 +371,14 @@ third record on disk with no local receipt, no new bucket log and exactly
 one outstanding charge. A revoked slot must reject a later attempt. This
 last record is a fixture injection and has no third kernel transaction.
 
+Stop and destroy the port and its file worker. Verify that the first
+node account has gone away. Start a new port on the same stack with the
+next local registration and a fresh namespace dispatch. Before any database
+open, inspect the recovered inventory and the shared upload budget. There
+must be one record above position 2, exactly one full charge for it and
+no charge for either published record. The test rebuilds the log thread
+within the same process. The fixture supplies the registration.
+
 In ordinary delivery without a partner change, keep an admission ticket
 outstanding after both commits have been uploaded. Eviction and a second
 open must fail until the original reservation is returned. Retry eviction

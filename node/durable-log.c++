@@ -6761,6 +6761,13 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work,
   return result.addBranch();
 }
 
+kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::ownerInventory() {
+  KJ_REQUIRE(!stopped && logWorker, "owner recovery before log startup");
+  return logWorker->submit([root = settings.stackDirectory](int&) {
+    return std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(root));
+  });
+}
+
 // The same serialized file worker orders a stream's flushes, coverage
 // and retries. Cancelling a mailbox question never cancels queued I/O.
 kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(

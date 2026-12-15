@@ -196,7 +196,10 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   KJ_REQUIRE(!data || data->current(), "registration changed before log startup");
   co_await log.setNodeEpoch(nodeEpoch);
   co_await log.start();
-  if (data) bindSessions(std::move(*data));
+  if (data) {
+    co_await restoreOwners(*data);
+    bindSessions(std::move(*data));
+  }
   started.fulfiller->fulfill();
   if (peers) peers->serve(*shared.peerInbox);
 }
