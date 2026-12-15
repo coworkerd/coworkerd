@@ -4,12 +4,15 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -24,6 +27,12 @@ using state::RestorePosition;
 
 void check(bool ok, const char* why) {
   if (!ok) throw std::runtime_error(why);
+}
+// restore() broke an adapter contract. Stop even inside a coroutine.
+void contract(bool ok, const char* why) {
+  if (ok) return;
+  std::fprintf(stderr, "contract broken: %s\n", why);
+  std::abort();
 }
 
 template<class T>
@@ -44,6 +53,18 @@ std::optional<Database> outcome(kj::Promise<Database> action, kj::WaitScope& wai
   }
 }
 
+kj::Exception failure(kj::Promise<Database> action, kj::WaitScope& wait) {
+  try {
+    action.wait(wait);
+  } catch (...) {
+    return kj::getCaughtExceptionAsKj();
+  }
+  throw std::runtime_error("the call was meant to fail");
+}
+bool says(const kj::Exception& e, std::string_view text) {
+  return std::string_view(e.getDescription().cStr()).find(text) != std::string_view::npos;
+}
+
 void turns(kj::WaitScope& wait, unsigned count = 1) {
   for (unsigned i = 0; i < count; ++i) kj::evalLater([] {}).wait(wait);
 }
@@ -59,67 +80,107 @@ Database root(const std::string& id) { return {{id, state::databaseRootId(id)}, 
 const std::string sourceId = hexId(1);
 const Database source = root(sourceId);
 
-// Page n is at index n - 1. Pages 2 and 3 always differ.
-using Pages = std::vector<std::string>;
-Pages pagesAt(uint64_t through) {
-  Pages pages;
-  for (uint32_t n = 1; n <= PAGES; ++n) pages.emplace_back(PAGE, char('A' + (through * 7 + n) % 26));
-  return pages;
+// SQLite never stores the page holding byte 2^30 (§10).
+uint32_t lockPage(uint32_t pageSize) { return 0x40000000u / pageSize + 1; }
+
+// Every test page repeats one byte. Its size and that byte stand for it, so
+// an image of a gigabyte stays small.
+struct Page {
+  uint32_t size = PAGE;
+  char fill = 0;
+  bool operator==(const Page&) const = default;
+
+  struct Expanded {
+    std::string bytes;
+    uint64_t hash = 0;
+  };
+  const Expanded& expand() const {
+    static std::map<std::pair<uint32_t, char>, Expanded> cache;
+    auto [it, fresh] = cache.try_emplace({size, fill});
+    if (fresh) {
+      it->second.bytes.assign(size, fill);
+      uint64_t h = 1469598103934665603ull;
+      for (unsigned char c: it->second.bytes) h = (h ^ c) * 1099511628211ull;
+      it->second.hash = h;
+    }
+    return it->second;
+  }
+  std::string_view bytes() const { return expand().bytes; }
+  // restore() passes on what a source streamed, so the bytes repeat one byte.
+  static Page of(std::string_view bytes) {
+    contract(!bytes.empty(), "an empty page");
+    Page page{uint32_t(bytes.size()), bytes[0]};
+    contract(bytes == page.bytes(), "a page no source streamed");
+    return page;
+  }
+};
+
+// One database image: every page except the lock page.
+struct Image {
+  uint32_t pageSize = PAGE, pageCount = 0;
+  std::map<uint32_t, Page> pages;
+  bool operator==(const Image&) const = default;
+};
+// Pages 2 and 3 always differ.
+Image pagesAt(uint64_t through) {
+  Image image{PAGE, PAGES, {}};
+  for (uint32_t n = 1; n <= PAGES; ++n) image.pages[n] = {PAGE, char('A' + (through * 7 + n) % 26)};
+  return image;
 }
-Pages exchanged(Pages pages) {
-  std::swap(pages[1], pages[2]);
-  return pages;
+Image exchanged(Image image) {
+  std::swap(image.pages.at(2), image.pages.at(3));
+  return image;
 }
 // Like the LTX checksum, the aggregate ignores the order of pages.
-uint64_t aggregate(const Pages& pages) {
+uint64_t aggregate(const Image& image) {
   uint64_t sum = 0;
-  for (const auto& page: pages) {
-    uint64_t h = 1469598103934665603ull;
-    for (unsigned char c: page) h = (h ^ c) * 1099511628211ull;
-    sum ^= h;
-  }
+  for (const auto& [n, page]: image.pages) sum ^= page.expand().hash;
   return sum | 1ull << 63;
 }
-std::string digestOf(const Pages& pages) {
+std::string digestOf(const Image& image) {
   RestoreImageDigest digest;
-  digest.begin(PAGE, pages.size());
-  for (uint32_t n = 1; n <= pages.size(); ++n) digest.page(n, pages[n - 1]);
+  digest.begin(image.pageSize, image.pageCount);
+  for (const auto& [n, page]: image.pages) digest.page(n, page.bytes());
   return digest.finish();
 }
-// Time 10 * t selects the commit through t. The source keeps 3 and 5.
-Bookmark pointAt(uint64_t through) {
-  auto pages = pagesAt(through);
-  return {source, through, aggregate(pages), digestOf(pages)};
+RestoreImage declaration(uint64_t through, const Image& image) {
+  return {image.pageSize, image.pageCount, through, aggregate(image)};
 }
+Bookmark pointOf(uint64_t through, const Image& image) {
+  return {source, through, aggregate(image), digestOf(image)};
+}
+// Time 10 * t selects the commit through t. The source keeps 3 and 5.
+Bookmark pointAt(uint64_t through) { return pointOf(through, pagesAt(through)); }
 RestorePosition position(const Bookmark& b) {
   return {b.database.object.objectId, b.database.number, b.through, b.checksum, b.imageSha256};
 }
-Bookmark bookmark(const RestorePosition& p) {
-  return {{{sourceId, p.objectId}, p.database}, p.through, p.checksum, p.imageSha256};
+// The bookmark a saved Restore object names.
+Bookmark bookmark(const RestoreIntent& held) {
+  const auto& p = held.resolved;
+  return {{{held.sourceNamespaceId, p.objectId}, p.database}, p.through, p.checksum, p.imageSha256};
 }
 RestoreCall call(std::string name = "copy", std::string operation = "Restore-00000001",
     std::variant<int64_t, Bookmark> requested = int64_t{40}) {
   return {TENANT, std::move(name), std::move(operation), source, std::move(requested)};
 }
+// Built from the call and the point the caller expects, never from a receipt.
 RestoreIntent intentOf(const RestoreCall& c, const Bookmark& point) {
-  RestoreIntent intent{c.operationId, sourceId, {}, position(point)};
+  RestoreIntent intent{c.operationId, c.source.object.namespaceId, {}, position(point)};
   if (auto time = std::get_if<int64_t>(&c.requested)) intent.requested = *time;
   else intent.requested = position(std::get<Bookmark>(c.requested));
   return intent;
 }
-const std::string USER(PAGE, 'u');
+const Page USER{PAGE, 'u'};
 
 struct Target {
   uint64_t grants = 0;
   unsigned writing = 0;
   std::optional<RestoreImage> declared;
-  std::map<uint32_t, std::string> pages;
+  std::map<uint32_t, Page> pages;
   uint32_t next = 1;
   bool complete = false;
-  Pages content() const {
-    Pages out;
-    for (const auto& [n, bytes]: pages) out.push_back(bytes);
-    return out;
+  Image image() const {
+    return {declared ? declared->pageSize : PAGE, declared ? declared->pageCount : 0, pages};
   }
 };
 
@@ -127,26 +188,30 @@ struct Late {
   std::string id;
   RestoreCopy::Grant grant;
   uint32_t number;
-  std::string bytes;
+  Page page;
 };
 
 // What survives a restart: the bucket, the namespace records and the copy
-// path. Each step can run a hook first and lose its reply after its effect.
+// path. Each step can run a hook first, refuse before its effect and lose
+// its reply after it.
 struct World {
   std::map<uint64_t, std::string> revisions;
   uint64_t hint = 0;
   bool hintFollows = true;
   std::map<std::string, NamespaceRegistration> registrations;
   std::set<std::string> marks;
-  std::map<uint64_t, Pages> history;
-  std::map<uint64_t, std::pair<uint64_t, Pages>> substitutes;  // a source breaking its contract
+  std::map<uint64_t, Image> history;
+  std::map<uint64_t, Bookmark> points;  // the bookmark of each kept image
+  std::map<uint64_t, std::pair<uint64_t, Image>> substitutes;  // a source breaking its contract
   std::map<std::string, Target> targets;
   std::vector<Late> late;
+  std::vector<uint64_t> changes;  // change entries of published activations
+  uint64_t activatedAt = 0;
   unsigned drawn = 0, selections = 0, reads = 0, grants = 0, stageCalls = 0, stages = 0, finishes = 0;
-  unsigned activations = 0, dropped = 0, steps = 0;
+  unsigned activateCalls = 0, activations = 0, dropped = 0, steps = 0;
   std::vector<std::string> log;
   std::function<void(std::string_view)> before;
-  std::function<bool(std::string_view)> lose;
+  std::function<bool(std::string_view)> lose, refuse;
 
   World() {
     Manifest m{};
@@ -161,22 +226,36 @@ struct World {
     hint = 1;
     // Unrelated revisions 2 to 6, so that a first reservation commits at 7.
     for (int i = 0; i < 5; ++i) note();
-    for (uint64_t through: {3, 5}) history[through] = pagesAt(through);
+    for (uint64_t through: {3, 5}) keep(through, pagesAt(through));
+  }
+  void keep(uint64_t through, Image image) {
+    points[through] = pointOf(through, image);
+    history[through] = std::move(image);
   }
 
   Manifest read(uint64_t revision) const {
     return state::decodeManifest(revisions.at(revision), TENANT, revision);
   }
   Manifest latest() const { return read(revisions.rbegin()->first); }
-  void edit(const std::function<void(Manifest&)>& change) {
+  // A commit. Unless told otherwise, its publication follows at once.
+  uint64_t edit(const std::function<void(Manifest&)>& change, bool publish = true) {
     auto m = latest();
     ++m.revision;
     change(m);
     revisions.emplace(m.revision, state::encodeManifest(m, {}));
-    if (hintFollows) hint = m.revision;
+    if (publish && hintFollows) hint = m.revision;
+    return m.revision;
   }
   void note() {
     edit([](Manifest& m) { m.note = "edit " + std::to_string(m.revision); });
+  }
+  // §6.1 step 3 for an activation: current, then the change entry.
+  void publish(uint64_t revision) {
+    if (hintFollows) hint = std::max(hint, revision);
+    changes.push_back(revision);
+  }
+  bool published() const {
+    return activatedAt && std::ranges::any_of(changes, [&](uint64_t r) { return r >= activatedAt; });
   }
   // Retention removes the oldest revisions first and keeps the latest.
   void pruneThrough(uint64_t revision) {
@@ -197,7 +276,7 @@ struct World {
   // A small model of the reservation module: answer from the binding that
   // holds the operation id, otherwise select once and commit a new entry.
   static bool same(const RestoreCall& c, const RestoreIntent& held) {
-    return held == intentOf(c, bookmark(held.resolved));
+    return held == intentOf(c, bookmark(held));
   }
   RestoreIO::Reservation reserve(const RestoreCall& c) {
     auto m = latest();
@@ -205,7 +284,7 @@ struct World {
       for (const auto& held: {db.restore, db.restoreReceipt}) {
         if (!held || held->operationId != c.operationId) continue;
         KJ_REQUIRE(name == c.name && same(c, *held), "operation id in use");
-        return {root(db.id), bookmark(held->resolved)};
+        return {root(db.id), bookmark(*held)};
       }
     }
     KJ_REQUIRE(!m.databases.contains(c.name), "name in use");
@@ -214,10 +293,10 @@ struct World {
     if (auto time = std::get_if<int64_t>(&c.requested)) {
       auto it = history.upper_bound(*time / 10);
       KJ_REQUIRE(it != history.begin(), "no restore point");
-      point = pointAt(std::prev(it)->first);
+      point = points.at(std::prev(it)->first);
     } else {
       point = std::get<Bookmark>(c.requested);
-      KJ_REQUIRE(history.contains(point.through) && point == pointAt(point.through), "no restore point");
+      KJ_REQUIRE(history.contains(point.through) && point == points.at(point.through), "no restore point");
     }
     auto id = hexId(100 + ++drawn);
     registrations[id] = {id, TENANT, NamespaceRegistration::DATABASE, 1024, 2};
@@ -225,20 +304,28 @@ struct World {
     edit([&](Manifest& m) { m.databases[c.name] = {{id, m.revision, "restoring", 1024}, intent}; });
     return {root(id), point};
   }
-  // The activation adapter: one conditional change against the latest revision.
-  void activate(const std::string& name, const std::string& id, const RestoreIntent& intent) {
+  // The activation commit against the latest revision. Its revision, or 0
+  // when nothing was committed. Publication is the adapter's next step.
+  uint64_t activate(const std::string& name, const std::string& id, const RestoreIntent& intent) {
     auto m = latest();
     auto it = m.databases.find(name);
     if (it == m.databases.end() || it->second.id != id || it->second.status != "restoring" ||
         it->second.restore != intent) {
-      return;
+      return 0;
     }
-    edit([&](Manifest& m) {
+    activatedAt = edit([&](Manifest& m) {
       auto& db = m.databases.at(name);
       db.restoreReceipt = std::exchange(db.restore, std::nullopt);
       db.status = "active";
-    });
+    }, false);
     ++activations;
+    return activatedAt;
+  }
+  bool holds(const std::string& name, const std::string& id, const RestoreIntent& intent) const {
+    auto m = latest();
+    auto it = m.databases.find(name);
+    return it != m.databases.end() && it->second.id == id && it->second.status == "active" &&
+        !it->second.restore && it->second.restoreReceipt == intent;
   }
   // Deletion flow step 1, and step 2 unless told otherwise.
   void abandon(const std::string& name, bool mark = true) {
@@ -267,22 +354,22 @@ struct World {
     auto t = targets.find(id);
     return t != targets.end() && t->second.grants == grant && registrations.contains(id) && !marks.contains(id);
   }
-  // Writes of a stopped process that arrive after its restart.
+  // Writes admitted earlier that arrive late, e.g. after a restart.
   void deliverLate() {
     for (auto& l: std::exchange(late, {})) {
-      if (writable(l.id, l.grant)) targets[l.id].pages[l.number] = l.bytes;
+      if (writable(l.id, l.grant)) targets[l.id].pages[l.number] = l.page;
       else ++dropped;
     }
   }
   // A client of the served database. The commit advances the target.
-  void userWrite(const std::string& name, uint32_t number, std::string bytes) {
+  void userWrite(const std::string& name, uint32_t number, Page page) {
     const auto db = live().databases.at(name);
     check(db.status == "active", "wrote to an unserved database");
     auto& t = targets.at(db.id);
-    t.pages[number] = std::move(bytes);
+    t.pages[number] = page;
     t.declared->through += 1;
   }
-  Pages stored(const std::string& id) const { return targets.at(id).content(); }
+  Image stored(const std::string& id) const { return targets.at(id).image(); }
 };
 
 // One process holding the four adapters. A restart is a new node.
@@ -290,11 +377,16 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   World& w;
   std::string who;
   std::optional<Reservation> replay;  // a reservation adapter answering from memory
-  std::string pauseAt, stopBefore, stopAfter;
+  std::string pauseAt, stopBefore, stopAfter, lagAt;
   unsigned pauseCount = 1, stopCount = 1;
+  std::function<bool()> lagUntil;  // a step held back until this holds, or 500 turns
   std::optional<kj::ForkedPromise<void>> resume;
   bool paused = false, stopped = false;
   std::optional<Manifest> lastLive;
+  // The activation adapter's memory: a receipt it failed to publish and the
+  // destinations whose receipt it published.
+  std::optional<uint64_t> unpublished;
+  std::set<std::string> publishedIds;
 
   Node(World& w, std::string who = "node"): w(w), who(std::move(who)) {}
   ~Node() noexcept override {}
@@ -312,6 +404,10 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   }
   kj::Promise<void> step(std::string_view name) {
     co_await kj::evalLater([] {});
+    if (name == lagAt) {
+      lagAt.clear();
+      for (unsigned n = 0; n < 500 && !lagUntil(); ++n) co_await kj::evalLater([] {});
+    }
     KJ_REQUIRE(!stopped, "process stopped");
     ++w.steps;
     if (w.before) w.before(name);
@@ -325,6 +421,11 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     if (name == stopAfter && --stopCount == 0) stopped = true;
     if (stopped || (w.lose && w.lose(name))) KJ_FAIL_REQUIRE("lost reply");
   }
+  // Destination calls name database 0 of a reserved namespace, never the source.
+  void addressed(const Database& db) const {
+    const auto& id = db.object.namespaceId;
+    contract(db == root(id) && id != sourceId && w.registrations.contains(id), "addressed another database");
+  }
 
   kj::Promise<Reservation> reserve(RestoreCall c) override {
     co_await step("reserve");
@@ -335,26 +436,29 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   }
 
   kj::Promise<bool> readSource(const Bookmark& point, RestorePages& sink) override {
+    contract(point.database == source, "read another database of the source");
+    auto wanted = point;
     co_await step("source");
     ++w.reads;
-    uint64_t through = point.through;
-    Pages pages;
+    uint64_t through = wanted.through;
+    Image image;
     if (auto s = w.substitutes.find(through); s != w.substitutes.end()) {
-      std::tie(through, pages) = s->second;
-    } else if (auto h = w.history.find(through); h != w.history.end() && point == pointAt(through)) {
-      pages = h->second;
+      std::tie(through, image) = s->second;
+    } else if (auto h = w.history.find(through); h != w.history.end() && wanted == w.points.at(through)) {
+      image = h->second;
     } else {
       co_return false;
     }
-    co_await sink.begin({PAGE, uint32_t(pages.size()), through, aggregate(pages)});
-    for (uint32_t n = 1; n <= pages.size(); ++n) {
+    co_await sink.begin(declaration(through, image));
+    for (const auto& [n, page]: image.pages) {
       co_await step("source page");
-      co_await sink.page(n, pages[n - 1]);
+      co_await sink.page(n, page.bytes());
     }
     co_return true;
   }
 
   kj::Promise<Grant> fence(const Database& db) override {
+    addressed(db);
     auto id = db.object.namespaceId;
     co_await step("fence");
     auto grant = ++w.targets[id].grants;
@@ -367,6 +471,7 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   }
 
   kj::Promise<Progress> progress(const Database& db) override {
+    addressed(db);
     auto id = db.object.namespaceId;
     co_await step("progress");
     const auto& t = w.targets[id];
@@ -374,21 +479,23 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   }
 
   kj::Promise<void> readTarget(const Database& db, uint32_t past, RestorePages& sink) override {
+    addressed(db);
     auto id = db.object.namespaceId;
     co_await step("target");
     auto t = w.targets[id];
     KJ_REQUIRE(t.declared.has_value(), "nothing staged");
     co_await sink.begin(*t.declared);
-    for (const auto& [n, bytes]: t.pages) {
-      if (n < past) co_await sink.page(n, bytes);
+    for (const auto& [n, page]: t.pages) {
+      if (n < past) co_await sink.page(n, page.bytes());
     }
   }
 
   kj::Promise<bool> stage(const Database& db, Grant grant, const RestoreImage& image, uint32_t number,
-      std::string_view view) override {
+      std::string_view bytes) override {
+    addressed(db);
     auto id = db.object.namespaceId;
     auto declared = image;
-    std::string bytes(view);
+    auto page = Page::of(bytes);
     co_await step("stage");
     ++w.stageCalls;
     if (!w.writable(id, grant)) co_return false;
@@ -402,9 +509,9 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
       t.next = 1;
       t.complete = false;
     }
-    KJ_REQUIRE(t.declared == declared && number == t.next, "page out of order");
-    t.pages[number] = bytes;
-    t.next = number + 1;
+    KJ_REQUIRE(t.declared == declared && number == t.next && page.size == declared.pageSize, "page out of order");
+    t.pages[number] = page;
+    t.next = number + 1 == lockPage(declared.pageSize) ? number + 2 : number + 1;
     ++w.stages;
     w.log.push_back(who + " staged " + std::to_string(number));
     reply("stage");
@@ -412,14 +519,22 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   }
 
   kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image) override {
+    addressed(db);
     auto id = db.object.namespaceId;
     auto declared = image;
     co_await step("finish");
     if (!w.writable(id, grant)) co_return false;
     auto& t = w.targets[id];
-    KJ_REQUIRE(t.declared == declared && t.pages.size() == declared.pageCount && t.next > declared.pageCount,
+    // An image without pages has nothing staged. Finish declares it.
+    if (declared.pageCount == 0) {
+      t.declared = declared;
+      t.pages.clear();
+      t.next = 1;
+    }
+    uint32_t held = declared.pageCount - (lockPage(declared.pageSize) <= declared.pageCount ? 1 : 0);
+    KJ_REQUIRE(t.declared == declared && t.pages.size() == held && t.next > declared.pageCount,
         "incomplete upload");
-    KJ_REQUIRE(aggregate(t.content()) == declared.checksum, "upload checksum mismatch");
+    KJ_REQUIRE(aggregate(t.image()) == declared.checksum, "upload checksum mismatch");
     t.complete = true;
     ++w.finishes;
     w.log.push_back(who + " finished");
@@ -435,10 +550,26 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   }
 
   kj::Promise<void> activate(std::string tenant, std::string name, std::string id, RestoreIntent intent) override {
+    ++w.activateCalls;
     co_await step("activate");
     KJ_REQUIRE(tenant == TENANT, "another tenant");
-    w.activate(name, id, intent);
-    w.log.push_back(who + " activated");
+    if (auto revision = w.activate(name, id, intent)) {
+      unpublished = revision;
+      w.log.push_back(who + " activated");
+    } else if (!w.holds(name, id, intent)) {
+      reply("activate");
+      co_return;
+    } else if (!unpublished && !publishedIds.contains(id)) {
+      // Without a record here, publish the live revision again.
+      unpublished = w.latest().revision;
+    }
+    if (unpublished) {
+      co_await step("publish");
+      if (w.refuse && w.refuse("publish")) KJ_FAIL_REQUIRE("current write refused");
+      w.publish(*unpublished);
+      unpublished.reset();
+      publishedIds.insert(id);
+    }
     reply("activate");
   }
 
@@ -457,18 +588,25 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
 
 kj::Promise<Database> run(Node& node, RestoreCall c) { return restore(node, node, node, node, std::move(c)); }
 
-// The node's last live read held exactly this receipt on an active entry.
-bool sawReceipt(const Node& node, const RestoreCall& c, const Database& target) {
+// Every answer comes after the receipt's publication.
+kj::Promise<Database> answered(World& w, Node& node, RestoreCall c) {
+  auto target = co_await run(node, std::move(c));
+  contract(w.published(), "answered before the receipt was published");
+  co_return target;
+}
+
+// The node's last live read held exactly the receipt of this call and point.
+bool sawReceipt(const Node& node, const RestoreCall& c, const Database& target, const Bookmark& point) {
   if (!node.lastLive) return false;
   auto it = node.lastLive->databases.find(c.name);
   return it != node.lastLive->databases.end() && root(it->second.id) == target &&
-      it->second.status == "active" && !it->second.restore && it->second.restoreReceipt &&
-      World::same(c, *it->second.restoreReceipt);
+      it->second.status == "active" && !it->second.restore && it->second.restoreReceipt == intentOf(c, point);
 }
 
 void copiesAndActivates(kj::WaitScope& wait) {
   for (auto requested: {std::variant<int64_t, Bookmark>(int64_t{40}), std::variant<int64_t, Bookmark>(pointAt(5))}) {
     World w;
+    auto kept = std::tuple(w.history, w.points);
     Node node(w);
     auto c = call("copy", "Restore-00000001", requested);
     auto point = requested.index() == 0 ? pointAt(3) : pointAt(5);
@@ -477,11 +615,13 @@ void copiesAndActivates(kj::WaitScope& wait) {
     check(target == root(db.id) && db.status == "active" && !db.restore, "activate the reserved destination");
     check(w.read(7).databases.at("copy").restore == intentOf(c, point) && w.latest().revision == 8,
         "reserve at revision 7 and activate at 8");
-    check(db.restoreReceipt == intentOf(c, point), "move the reserved Restore object unchanged");
+    check(db.restoreReceipt == intentOf(c, point) && sawReceipt(node, c, target, point),
+        "move the reserved Restore object unchanged");
+    check(w.changes == std::vector<uint64_t>{8} && w.hint == 8, "publish the activation");
     check(w.stored(db.id) == pagesAt(point.through) && w.targets.at(db.id).complete, "copy exactly the reserved image");
     check(w.selections == 1 && w.reads == 1 && w.stages == PAGES && w.finishes == 1 && w.activations == 1,
         "copy and activate once");
-    check(w.history.size() == 2 && w.history.at(3) == pagesAt(3), "leave the source untouched");
+    check(kept == std::tuple(w.history, w.points) && w.substitutes.empty(), "leave the source untouched");
   }
 
   // Calls that can never bind are refused before a reservation.
@@ -535,7 +675,7 @@ void lostActivation(kj::WaitScope& wait) {
         refuses(run(b, c), wait, "a receipt at 9 authorized a destination deleting at 10");
       } else {
         check(run(b, c).wait(wait) == root(id), "return the same destination");
-        check(sawReceipt(b, c, root(id)), "answer from the receipt at 10");
+        check(sawReceipt(b, c, root(id), pointAt(3)), "answer from the receipt at 10");
       }
       check(w.hint == 9 && w.revisions.begin()->first == 9, "the hint stays at 9 after pruning 7 and 8");
       check(counts == std::tuple(w.selections, w.reads, w.grants, w.stageCalls, w.finishes, w.activations),
@@ -564,6 +704,16 @@ void lostActivation(kj::WaitScope& wait) {
   }
   check(w.stageCalls == PAGES && w.activations == 1 && w.targets.at(id).pages.at(2) == USER,
       "mismatches write nothing");
+
+  // The whole receipt counts. One through 5 does not answer a reservation
+  // through 3, though its checksum and digest belong to 5.
+  w.edit([](Manifest& m) { m.databases.at("copy").restoreReceipt->resolved = position(pointAt(5)); });
+  Node b(w, "b");
+  b.lastLive = w.live();
+  check(!sawReceipt(b, c, root(id), pointAt(3)) && sawReceipt(b, c, root(id), pointAt(5)),
+      "the receipt check compares the resolved position");
+  b.replay = RestoreIO::Reservation{root(id), pointAt(3)};
+  refuses(run(b, c), wait, "a receipt through 5 answered a reservation through 3");
 }
 
 // Marking the destination deleting ends its receipt and frees the id.
@@ -628,12 +778,15 @@ void deletionReleasesIdentity(kj::WaitScope& wait) {
   auto p1 = run(b1, x);
   auto p2 = run(b2, x);
   auto r1 = outcome(kj::mv(p1), wait), r2 = outcome(kj::mv(p2), wait);
-  Node b3(w, "b3");
-  auto fresh = run(b3, x).wait(wait);
-  check(w.drawn == drawn + 1 && fresh == root(w.idOf("copy")), "identical retries create one destination");
+  check(w.drawn == drawn + 1 && (r1 || r2), "identical retries create one destination and one completes");
+  auto fresh = root(w.idOf("copy"));
   check(fresh != root(id) && fresh != yTarget, "never return an old destination");
   check((!r1 || *r1 == fresh) && (!r2 || *r2 == fresh), "both retries share the destination");
   check(w.stored(fresh.object.namespaceId) == pagesAt(3), "the fresh destination holds the reserved image");
+  Node b3(w, "b3");
+  check(run(b3, x).wait(wait) == fresh && w.drawn == drawn + 1, "a later retry answers from the same destination");
+  // The old binding of X stays refused next to the fresh destination.
+  late("the old binding of X answered next to the fresh destination", {old});
 }
 
 // The ordered digest is checked on resume, before finish and over the
@@ -778,10 +931,63 @@ void history(kj::WaitScope& wait) {
     refuses(run(b, call()), wait, "activated a target at another commit");
     check(w.activations == 0, "activated a target at another commit");
   }
+  {
+    // An empty committed image (§4.1): 512-byte pages, none of them, and a
+    // checksum of the commit bit alone. Finish declares it.
+    World w;
+    w.keep(7, Image{PAGE, 0, {}});
+    auto point = w.points.at(7);
+    check(point.checksum == 1ull << 63, "an empty image has the commit bit alone");
+    auto c = call("copy", "Restore-00000001", point);
+    Node a(w, "a");
+    auto target = run(a, c).wait(wait);
+    const auto& t = w.targets.at(target.object.namespaceId);
+    check(t.declared == RestoreImage{PAGE, 0, 7, 1ull << 63} && t.pages.empty() && t.complete,
+        "declare the empty image");
+    check(w.stageCalls == 0 && w.finishes == 1 && w.activations == 1 && sawReceipt(a, c, target, point),
+        "activate the empty image");
+  }
+}
+
+// SQLite's lock page is never streamed, staged or hashed, also when a copy
+// resumes next to it. Pages of 65,536 bytes put it at 16,385.
+void lockPages(kj::WaitScope& wait) {
+  constexpr uint32_t SIZE = 65536;
+  const uint32_t lock = lockPage(SIZE);
+  check(lock == 16385, "the lock page of 65,536-byte pages");
+  // The image ends on the lock page or one after it. The first attempt
+  // stops after staging the page before the lock page or the one before that.
+  for (auto [count, stop]: {std::pair{lock, lock - 1}, std::pair{lock + 1, lock - 1}, std::pair{lock + 1, lock - 2}}) {
+    World w;
+    Image image{SIZE, count, {}};
+    for (uint32_t n = 1; n <= count; ++n) {
+      if (n != lock) image.pages[n] = {SIZE, char('a' + n % 23)};
+    }
+    w.keep(9, image);
+    auto point = w.points.at(9);
+    auto c = call("copy", "Restore-00000001", point);
+    {
+      Node a(w, "a");
+      a.stopAfter = "stage";
+      a.stopCount = stop;
+      refuses(run(a, c), wait, "the first attempt was meant to stop");
+    }
+    auto id = w.idOf("copy");
+    const auto& t = w.targets.at(id);
+    check(t.pages.size() == stop && t.next == (stop + 1 == lock ? lock + 1 : stop + 1),
+        "the first attempt staged up to its stop");
+    Node b(w, "b");
+    check(run(b, c).wait(wait) == root(id) && sawReceipt(b, c, root(id), point), "resume next to the lock page");
+    check(w.stored(id) == image && !t.pages.contains(lock) && t.complete && w.activations == 1,
+        "store every page but the lock page");
+    // Ending on the lock page, every stored page was staged already.
+    check(w.reads == (count == lock ? 1u : 2u), "read the source only for missing pages");
+  }
 }
 
 // Decision 83: activation ends permission to start copying, in both orders
-// and across a restart.
+// and across a restart. A copy's own delayed writes never reach the active
+// database either.
 void copyAuthorization(kj::WaitScope& wait) {
   {
     // A verifies the reservation at 7. B completes, activates at 8 and loses
@@ -800,7 +1006,7 @@ void copyAuthorization(kj::WaitScope& wait) {
     check(w.latest().revision == 8 && w.activations == 1, "B activated at 8");
     w.userWrite("copy", 1, USER);
     gate.fulfiller->fulfill();
-    check(pa.wait(wait) == root(id) && sawReceipt(a, call(), root(id)), "A matches the live receipt");
+    check(pa.wait(wait) == root(id) && sawReceipt(a, call(), root(id), pointAt(3)), "A matches the live receipt");
     check(w.targets.at(id).pages.at(1) == USER && w.stageCalls == PAGES, "A never starts copying");
   }
   {
@@ -818,9 +1024,34 @@ void copyAuthorization(kj::WaitScope& wait) {
     auto id = w.idOf("copy");
     w.userWrite("copy", 1, USER);
     gate.fulfiller->fulfill();
-    check(pa.wait(wait) == root(id) && sawReceipt(a, call(), root(id)), "A matches the live receipt");
+    check(pa.wait(wait) == root(id) && sawReceipt(a, call(), root(id), pointAt(3)), "A matches the live receipt");
     check(w.targets.at(id).pages.at(1) == USER && w.stages == PAGES && w.stageCalls == PAGES + 1,
         "A's first write was refused");
+  }
+  {
+    // As before, but reading the receipt after the refused write fails in
+    // the store. The outcome is unknown: that failure is the answer.
+    World w;
+    Node a(w, "a");
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    a.pause("source", kj::mv(gate.promise));
+    auto pa = run(a, call());
+    while (!a.paused) turns(wait);
+    Node b(w, "b");
+    auto target = run(b, call()).wait(wait);
+    bool armed = true;
+    w.before = [&](std::string_view step) {
+      if (step == "live" && std::exchange(armed, false)) {
+        kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "bucket unavailable"));
+      }
+    };
+    gate.fulfiller->fulfill();
+    auto e = failure(kj::mv(pa), wait);
+    check(e.getType() == kj::Exception::Type::DISCONNECTED && says(e, "bucket unavailable"),
+        "a failed receipt read was reported as a refusal");
+    check(!armed && w.stageCalls == PAGES + 1 && w.stages == PAGES, "A's write was refused first");
+    Node r(w, "retry");
+    check(run(r, call()).wait(wait) == target, "a retry answers from the receipt");
   }
   {
     // A writes first. B's grant waits until A's admitted write settles.
@@ -848,6 +1079,25 @@ void copyAuthorization(kj::WaitScope& wait) {
         "a retry matches the receipt and keeps the write");
   }
   {
+    // No restart: a delayed copy of page 1 under A's grant is still in
+    // flight after its retry landed and A finished and activated. A client
+    // then writes page 1 and the delayed copy arrives.
+    World w;
+    Node a(w, "a");
+    bool sent = false;
+    w.before = [&](std::string_view step) {
+      if (step != "stage" || std::exchange(sent, true)) return;
+      auto id = w.idOf("copy");
+      w.late.push_back({id, w.targets[id].grants, 1, pagesAt(3).pages.at(1)});
+    };
+    auto target = run(a, call()).wait(wait);
+    auto id = target.object.namespaceId;
+    check(sent && w.activations == 1 && w.stored(id) == pagesAt(3), "A copied and activated");
+    w.userWrite("copy", 1, USER);
+    w.deliverLate();
+    check(w.dropped == 1 && w.targets.at(id).pages.at(1) == USER, "A's delayed write reached the active database");
+  }
+  {
     // Restart order: A's finish lands but its reply is lost, and a duplicate
     // of A's last page write is still in flight when A stops.
     World w;
@@ -857,7 +1107,7 @@ void copyAuthorization(kj::WaitScope& wait) {
       refuses(run(a, call()), wait, "A returned after its finish reply was lost");
     }
     auto id = w.idOf("copy");
-    w.late.push_back({id, 1, PAGES, pagesAt(3)[PAGES - 1]});
+    w.late.push_back({id, 1, PAGES, pagesAt(3).pages.at(PAGES)});
     {
       Node b(w, "b");
       b.stopAfter = "activate";
@@ -871,6 +1121,54 @@ void copyAuthorization(kj::WaitScope& wait) {
     check(run(r, call()).wait(wait) == root(id) && w.targets.at(id).pages.at(PAGES) == USER,
         "a retry matches the receipt and keeps the write");
     check(w.reads == 1 && w.stageCalls == PAGES && w.finishes == 1, "no copy after activation");
+  }
+}
+
+// §6.1 step 3: a receipt answers only once current and the change entry are
+// written. A refused publication fails the call and is kept for the next.
+void publication(kj::WaitScope& wait) {
+  for (unsigned refusals: {1u, 2u}) {
+    World w;
+    Node a(w, "a");
+    unsigned left = refusals;
+    w.refuse = [&](std::string_view step) {
+      if (step != "publish" || left == 0) return false;
+      --left;
+      return true;
+    };
+    auto c = call();
+    if (refusals == 1) {
+      // The confirmation after the refusal publishes the kept receipt.
+      auto target = run(a, c).wait(wait);
+      check(w.changes == std::vector<uint64_t>{8} && w.hint == 8 && sawReceipt(a, c, target, pointAt(3)),
+          "answer once published");
+      continue;
+    }
+    auto e = failure(run(a, c), wait);
+    check(says(e, "current write refused"), "a refused publication was answered as done");
+    auto id = w.idOf("copy");
+    check(w.live().databases.at("copy").restoreReceipt == intentOf(c, pointAt(3)) && w.activatedAt == 8,
+        "the receipt is committed at 8");
+    check(w.changes.empty() && w.hint == 7, "nothing is published yet");
+    // A retry in the same process publishes the kept receipt once.
+    check(run(a, c).wait(wait) == root(id) && w.changes == std::vector<uint64_t>{8} && w.hint == 8,
+        "publish the kept receipt");
+    check(w.activations == 1 && w.stageCalls == PAGES && w.reads == 1, "commit and copy once");
+  }
+  {
+    // The process stops between the commit and its publication. A new one
+    // has no record and publishes again.
+    World w;
+    {
+      Node a(w, "a");
+      a.stopBefore = "publish";
+      refuses(run(a, call()), wait, "returned before publication");
+    }
+    check(w.activatedAt == 8 && w.changes.empty() && w.hint == 7, "committed at 8, not published");
+    Node b(w, "b");
+    check(run(b, call()).wait(wait) == root(w.idOf("copy")) && w.changes == std::vector<uint64_t>{8} &&
+        w.hint == 8, "a new process publishes the receipt");
+    check(w.activations == 1 && w.stageCalls == PAGES, "commit and copy once");
   }
 }
 
@@ -906,69 +1204,124 @@ void deletionChecks(kj::WaitScope& wait) {
     refuses(run(a, call()), wait, "copied with a deleted namespace");
     check(w.reads == 0 && w.stageCalls == 0, "read or wrote with a deleted namespace");
   }
-  {
-    // The destination mark appears after the copy, during verification.
+  for (bool staged: {false, true}) {
+    // Step 1 of the source's deletion commits at 8. Its mark is not written
+    // yet. Copying stops while it needs source pages.
+    World w;
+    {
+      Node a(w, "a");
+      if (staged) {
+        a.stopBefore = "finish";
+      } else {
+        a.stopAfter = "stage";
+        a.stopCount = 2;
+      }
+      refuses(run(a, call()), wait, "the first attempt was meant to stop");
+    }
+    check(w.edit([](Manifest& m) { m.databases.at("original").status = "deleting"; }) == 8,
+        "the source is deleting at 8");
+    auto reads = w.reads, stages = w.stages;
+    Node b(w, "b");
+    if (staged) {
+      check(run(b, call()).wait(wait) == root(w.idOf("copy")) && w.reads == reads,
+          "finish the staged image without the source");
+    } else {
+      refuses(run(b, call()), wait, "copied from a deleting source");
+      check(w.reads == reads && w.stages == stages && w.activations == 0, "read a deleting source");
+    }
+  }
+  for (bool mark: {true, false}) {
+    // Deletion during verification: the mark, or step 1 alone. activate is
+    // never asked.
     World w;
     Node a(w, "a");
+    bool once = false;
     w.before = [&](std::string_view step) {
-      if (step == "target") w.marks.insert(w.idOf("copy"));
+      if (step != "target" || std::exchange(once, true)) return;
+      if (mark) w.marks.insert(w.idOf("copy"));
+      else w.abandon("copy", false);
     };
-    refuses(run(a, call()), wait, "activated a deleted destination");
-    check(w.finishes == 1 && w.activations == 0, "activated a deleted destination");
+    refuses(run(a, call()), wait, "activated a deleting destination");
+    check(once && w.finishes == 1 && w.activateCalls == 0, "asked to activate a deleting destination");
   }
 }
 
-// Two concurrent retries and a conflicting request. Deletion before each
-// step, with the final upload or activation reply lost or not. Late copies
-// arrive after abandonment. Only a live receipt makes a success.
+// Two concurrent retries of X and a conflicting request Y, in three orders:
+// X first, Y first, and X's first retry fencing last, after the other one
+// started copying. Deletion comes before each step in turn, with the final
+// upload or activation reply lost, a publication refused once, or neither.
+// Late copies arrive under every grant that can no longer write. Only a live
+// receipt, once published, makes a success.
 void schedules(kj::WaitScope& wait) {
   unsigned runs = 0;
-  for (std::string lost: {"", "finish", "activate"}) {
-    for (unsigned at = 1;; ++at) {
-      World w;
-      bool deleted = false, activatedFirst = false;
-      w.before = [&](std::string_view) {
-        if (deleted || w.steps < at) return;
-        auto m = w.latest();
-        auto it = m.databases.find("copy");
-        if (it == m.databases.end() || it->second.status == "deleting") return;
-        activatedFirst = it->second.status == "active";
-        w.abandon("copy");
-        deleted = true;
-      };
-      bool once = false;
-      w.lose = [&](std::string_view step) { return step == lost && !std::exchange(once, true); };
-      Node a(w, "a"), b(w, "b"), other(w, "other");
-      auto c = call();
-      auto pa = run(a, c);
-      auto pb = run(b, c);
-      auto po = run(other, call("copy", "Restore-00000002", int64_t{60}));
-      auto ra = outcome(kj::mv(pa), wait), rb = outcome(kj::mv(pb), wait), ro = outcome(kj::mv(po), wait);
-      check(!ro, "a conflicting request took the name");
-      auto id = w.idOf("copy");
-      // Stale copies of every page in flight under the first grant.
-      for (const auto& [n, bytes]: w.targets[id].pages) w.late.push_back({id, 1, n, std::string(PAGE, 'z')});
-      auto before = w.targets[id].pages;
-      w.deliverLate();
-      Node r(w, "retry");
-      auto rr = outcome(run(r, c), wait);
-      for (auto [node, result]: {std::pair{&a, ra}, std::pair{&b, rb}, std::pair{&r, rr}}) {
-        check(!result || (*result == root(id) && sawReceipt(*node, c, *result)), "success without a live receipt");
+  const auto x = call(), y = call("copy", "Restore-00000002", int64_t{60});
+  for (unsigned order = 0; order < 3; ++order) {
+    const auto& held = order == 1 ? y : x;
+    const auto point = order == 1 ? pointAt(5) : pointAt(3);
+    for (std::string fault: {"", "finish", "activate", "publish"}) {
+      for (unsigned at = 1;; ++at) {
+        World w;
+        bool deleted = false, activatedFirst = false;
+        w.before = [&](std::string_view) {
+          if (deleted || w.steps < at) return;
+          auto m = w.latest();
+          auto it = m.databases.find("copy");
+          if (it == m.databases.end() || it->second.status == "deleting") return;
+          activatedFirst = it->second.status == "active";
+          w.abandon("copy");
+          deleted = true;
+        };
+        bool once = false;
+        auto hit = [&](std::string_view step) { return step == fault && !std::exchange(once, true); };
+        if (fault == "publish") w.refuse = hit;
+        else w.lose = hit;
+        Node a(w, "a"), b(w, "b"), other(w, "other");
+        if (order == 2) {
+          a.lagAt = "fence";
+          a.lagUntil = [&] { return std::ranges::find(w.log, "b staged 1") != w.log.end(); };
+        }
+        std::optional<kj::Promise<Database>> po;
+        if (order == 1) po = answered(w, other, y);
+        auto pa = answered(w, a, x);
+        auto pb = answered(w, b, x);
+        if (order != 1) po = answered(w, other, y);
+        auto ra = outcome(kj::mv(pa), wait), rb = outcome(kj::mv(pb), wait), ro = outcome(kj::mv(*po), wait);
+        check(order == 1 ? !ra && !rb : !ro, "a conflicting request took the name");
+        auto id = w.idOf("copy");
+        auto& t = w.targets[id];
+        uint64_t superseded = deleted ? t.grants : t.grants > 0 ? t.grants - 1 : 0;
+        for (uint64_t grant = 1; grant <= superseded; ++grant) {
+          for (const auto& [n, page]: t.pages) w.late.push_back({id, grant, n, Page{PAGE, 'z'}});
+        }
+        auto before = t.pages;
+        w.deliverLate();
+        check(w.targets[id].pages == before, "a late copy landed");
+        Node r(w, "retry");
+        auto rr = outcome(answered(w, r, held), wait);
+        for (auto [node, result]: {std::pair{&a, ra}, std::pair{&b, rb}, std::pair{&other, ro}, std::pair{&r, rr}}) {
+          check(!result || (*result == root(id) && sawReceipt(*node, held, *result, point)),
+              "success without a live receipt");
+        }
+        check(w.activations <= 1 && w.drawn == 1 && w.selections == 1, "one destination, activated at most once");
+        if (deleted) {
+          check(!rr, "a deleting destination supplied success");
+          check(activatedFirst || w.activations == 0, "activated after abandonment");
+        } else {
+          check(rr && w.activations == 1 && w.stored(id) == pagesAt(point.through),
+              "the retry returns the restored image");
+          if (order == 2 && fault.empty()) {
+            auto copied = std::ranges::find(w.log, "b staged 1"), fenced = std::ranges::find(w.log, "a fenced");
+            check(copied < fenced && fenced != w.log.end() && std::ranges::find(w.log, "b finished") == w.log.end(),
+                "A's grant superseded B's copy");
+          }
+        }
+        ++runs;
+        if (!deleted) break;
       }
-      check(w.activations <= 1 && w.drawn == 1 && w.selections == 1, "one destination, activated at most once");
-      if (deleted) {
-        check(!rr, "a deleting destination supplied success");
-        check(w.targets[id].pages == before, "a late copy landed after abandonment");
-        check(activatedFirst || w.activations == 0, "activated after abandonment");
-      } else {
-        check(ra || rb || rr, "an uninterrupted restore did not complete");
-        check(rr && w.activations == 1 && w.stored(id) == pagesAt(3), "the retry returns the restored image");
-      }
-      ++runs;
-      if (!deleted) break;
     }
   }
-  check(runs > 60, "the schedules reached every step");
+  check(runs > 400, "the schedules reached every step");
+  std::printf("%u schedules\n", runs);
 }
 
 }  // namespace
@@ -982,6 +1335,8 @@ int main() {
   orderedDigest(wait);
   history(wait);
   copyAuthorization(wait);
+  publication(wait);
   deletionChecks(wait);
   schedules(wait);
+  lockPages(wait);
 }

@@ -63,6 +63,7 @@ public:
   virtual kj::Promise<Progress> progress(const Database&) = 0;
   // Stream what the destination holds: its declared image, then the pages
   // below past. Report the image as stored, not as declared by the caller.
+  // UINT32_MAX reads every page: SQLite's largest page is 4,294,967,294.
   virtual kj::Promise<void> readTarget(const Database&, uint32_t past, RestorePages&) = 0;
 
   // Only the latest grant writes, and only while the destination namespace
@@ -74,7 +75,8 @@ public:
       std::string_view bytes) = 0;
   // Complete the staged image through the LTX upload path once every page
   // is staged, under the same rules as stage. The database then holds
-  // exactly that image at that commit.
+  // exactly that image at that commit. An image without pages stages
+  // nothing, so finish declares it. The grant stays open after finish.
   virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&) = 0;
 };
 
@@ -89,21 +91,28 @@ public:
   // One change computed against the latest revision (§6.1). Only while
   // that name still has this id, status restoring and exactly this Restore
   // object, move it unchanged into restoreReceipt, set restore to null and
-  // the status to active. Otherwise commit nothing. Throw when uncertain.
+  // the status to active. In any other state commit nothing. When the entry
+  // holds this receipt, resolve only once it is published (§6.1 step 3:
+  // current and the change entry). A receipt this process failed to publish
+  // is kept and published by the next call; without a record, publish again.
+  // Throw when uncertain or when publication fails.
   virtual kj::Promise<void> activate(std::string tenantId, std::string name, std::string targetId,
       state::RestoreIntent) = 0;
 };
 
 // Reserve, then answer only from the live entry. A receipt matching the call,
-// destination and resolved position exactly completes a retry without copying.
-// Otherwise take a grant, then read the staged progress, recheck the
-// namespaces and the live reservation. Resume from the staged prefix and
-// finish only when that prefix and the rest of the reserved image match the
-// recorded digest. Read the complete target, recheck the destination and the
-// live reservation, then activate. Any failure returns success only for a
-// matching live receipt. Never reselect a point or write another binding.
-// Missing history fails and leaves the target unserved. Abandonment is the
-// namespace deletion flow.
+// destination and resolved position exactly completes a retry without copying
+// once activate has published it. Otherwise take a grant, then read the
+// staged progress, recheck the namespaces and the live reservation, with an
+// active source entry while source pages are needed. Resume from the staged
+// prefix and finish only when that prefix and the rest of the reserved image
+// match the recorded digest. Then take another grant, which settles or fences
+// the delayed writes of the first. Read the complete target, recheck the
+// destination and the live reservation, then activate. Any failure returns
+// success only for a matching live receipt once published. A failed read
+// of the live state leaves the outcome unknown and is the error returned.
+// Never reselect a point or write another binding. Missing history fails
+// and leaves the target unserved. Abandonment is the namespace deletion flow.
 kj::Promise<Database> restore(RestoreIO&, RestoreCopy&, RestoreActivation&, state::NamespaceReader&,
     RestoreCall);
 

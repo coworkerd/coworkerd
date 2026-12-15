@@ -2,6 +2,7 @@
 
 #include <kj/debug.h>
 
+#include <algorithm>
 #include <utility>
 
 namespace coworkerd::data {
@@ -42,14 +43,20 @@ state::RestoreIntent intent(const RestoreCall& call, const RestoreIO::Reservatio
 enum class Live { PENDING, ACTIVE };
 
 // Only the live entry decides. A deleting, released or reused name and a
-// different request never supply success or permit a write.
+// different request never supply success or permit a write. While source
+// pages are needed, the source entry must be active too (§9 step 1).
 Live live(const state::Manifest& m, const RestoreCall& call, const std::string& target,
-    const state::RestoreIntent& expected) {
+    const state::RestoreIntent& expected, bool source = false) {
   KJ_REQUIRE(m.tenantId == call.tenantId && m.status == "active", "restore tenant unavailable");
   auto it = m.databases.find(call.name);
   KJ_REQUIRE(it != m.databases.end() && it->second.id == target, "restore destination released");
   const auto& db = it->second;
-  if (db.status == "restoring" && db.restore == expected && !db.restoreReceipt) return Live::PENDING;
+  if (db.status == "restoring" && db.restore == expected && !db.restoreReceipt) {
+    KJ_REQUIRE(!source || std::ranges::any_of(m.databases, [&](const auto& entry) {
+      return entry.second.id == call.source.object.namespaceId && entry.second.status == "active";
+    }), "restore source unavailable");
+    return Live::PENDING;
+  }
   if (db.status == "active" && db.restoreReceipt == expected && !db.restore) return Live::ACTIVE;
   KJ_FAIL_REQUIRE("restore destination released");
 }
@@ -104,8 +111,17 @@ struct Attempt {
 
   const std::string& targetId() const { return r.target.object.namespaceId; }
 
-  kj::Promise<Live> current() {
-    co_return live(co_await activation.live(call.tenantId), call, targetId(), expected);
+  kj::Promise<Live> current(bool source = false) {
+    co_return live(co_await activation.live(call.tenantId), call, targetId(), expected, source);
+  }
+
+  // A receipt answers only once published (§6.1 step 3). For an entry that
+  // already holds it, activate commits nothing and completes publication.
+  kj::Promise<Database> done() {
+    co_await activation.activate(call.tenantId, call.name, targetId(), expected);
+    auto state = co_await current();
+    KJ_REQUIRE(state == Live::ACTIVE, "restore activation unconfirmed");
+    co_return r.target;
   }
 
   kj::Promise<void> registered(std::string namespaceId) {
@@ -186,24 +202,27 @@ struct Attempt {
   }
 
   kj::Promise<Database> run() {
-    if (co_await current() == Live::ACTIVE) co_return r.target;
+    if (co_await current() == Live::ACTIVE) co_return co_await done();
     // Take the grant first, even for a complete target. It excludes every
     // earlier attempt, a stopped one included, before anything is read.
     auto grant = co_await copy.fence(r.target);
     auto progress = co_await copy.progress(r.target);
     // Authorize copying: namespaces first, then the live reservation.
+    bool source = !progress.complete && !staged(progress);
     co_await registered(targetId());
-    if (!progress.complete && !staged(progress)) co_await registered(call.source.object.namespaceId);
-    if (co_await current() == Live::ACTIVE) co_return r.target;
-    if (!progress.complete) co_await resume(grant, progress);
-    // Only a later grant writes now, and it finds the target complete.
+    if (source) co_await registered(call.source.object.namespaceId);
+    if (co_await current(source) == Live::ACTIVE) co_return co_await done();
+    if (!progress.complete) {
+      co_await resume(grant, progress);
+      // Close our grant before the last read: its delayed writes settle or
+      // are fenced, so none can land on the active database.
+      co_await copy.fence(r.target);
+    }
+    // A later grant finds the target complete and writes nothing.
     co_await verify();
     co_await registered(targetId());
-    if (co_await current() == Live::ACTIVE) co_return r.target;
-    co_await activation.activate(call.tenantId, call.name, targetId(), expected);
-    auto state = co_await current();
-    KJ_REQUIRE(state == Live::ACTIVE, "restore activation unconfirmed");
-    co_return r.target;
+    co_await current();
+    co_return co_await done();
   }
 
   // A lost reply, a later attempt or a user write after activation can fail
@@ -215,13 +234,15 @@ struct Attempt {
     } catch (...) {
       failure.emplace(kj::getCaughtExceptionAsKj());
     }
-    std::optional<Live> state;
+    // An unreadable live state leaves the outcome unknown. Return that error.
+    auto m = co_await activation.live(call.tenantId);
+    bool active = false;
     try {
-      state = co_await current();
+      active = live(m, call, targetId(), expected) == Live::ACTIVE;
     } catch (...) {
     }
-    if (state == Live::ACTIVE) co_return r.target;
-    kj::throwFatalException(kj::mv(*failure));
+    if (!active) kj::throwFatalException(kj::mv(*failure));
+    co_return co_await done();
   }
 };
 
