@@ -5,6 +5,7 @@
 #include "deployment-handoff.h"
 #include "json.h"
 #include "runtime-consumers.h"
+#include "state/bucket-changes.h"
 #include "state/node-bucket.h"
 #include "tenant-accounting.h"
 #include "../invocation-rejection.h"
@@ -31,6 +32,27 @@ public:
   using Prepared = std::variant<RuntimeRequest, Refusal>;
   // Queue runtime work without waiting or reentering the catalog.
   using Updates = std::function<void(std::vector<RuntimeTicket>)>;
+
+  // The node owns the client, revocations, invalidation and accounting.
+  // Keep all read adapters on that one client through shutdown, including
+  // the discovery walk that continues across polls. No writer capability.
+  static kj::Promise<kj::Own<LiveCatalog>> open(Objects& objects, state::Bucket expected,
+      state::MemberFeatures local, std::filesystem::path directory, uint64_t readBudget,
+      CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
+      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates,
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock()) {
+    auto markers = kj::heap<state::integration::SetupStore<Objects>>(objects);
+    auto bucket = kj::heap<state::integration::NodeBucket>(
+        *markers, std::move(expected), std::move(local), std::move(directory));
+    auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
+    auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
+    auto heads = co_await checkedHeads(*bucket, *changes);
+    auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock);
+    auto live = kj::heap<LiveCatalog>(*bucket, *source, limits, std::move(defaultHost),
+        *changes, std::move(heads), revoked, cache, ledger, std::move(updates));
+    co_await live->start();
+    co_return live.attach(kj::mv(source), kj::mv(changes), kj::mv(listing), kj::mv(bucket), kj::mv(markers));
+  }
 
   static kj::Promise<state::Cursor> checkedHeads(state::integration::NodeBucket& bucket,
       state::ChangeStore& changes) {

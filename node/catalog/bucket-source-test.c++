@@ -34,6 +34,7 @@ struct Store {
   std::map<std::string, ObjectResponse> errors;
   std::vector<std::string> directories;
   std::function<ObjectListingPage(std::string, std::string)> claims;
+  std::function<ObjectListingPage(std::string)> changePage;
   std::function<void(std::string)> beforeGet;
   std::string delay;
   kj::Promise<void>* gate = nullptr;
@@ -58,6 +59,7 @@ struct Store {
     bool inserted = data.emplace(name, std::move(bytes)).second;
     co_return CreateResult{inserted, inserted ? 200u : 412u};
   }
+  kj::Promise<ObjectResponse> remove(std::string) { KJ_UNREACHABLE; }
   kj::Promise<std::optional<ListedObject>> headObject(std::string name) {
     if (!data.contains(name)) co_return std::nullopt;
     co_return ListedObject{name, 0, "validator", data.at(name).size()};
@@ -68,6 +70,7 @@ struct Store {
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string after = {}) {
+    if (changePage && prefix == changesPrefix()) co_return changePage(std::move(token));
     if (claims) {
       check(prefix == hostnamePrefix("site.test") && limit == 1000 && delimiter.empty(), "wrong hostname page");
       co_return claims(token, after);
@@ -1347,7 +1350,8 @@ struct Gateway final: SelectedIngressOwner {
   std::optional<AdmittedIngress> worker;
   unsigned calls = 0;
 
-  explicit Gateway(Node& n): ingress(n.live, {7, 128}, {}, stats, timer, table,
+  explicit Gateway(Node& n): Gateway(n.live) {}
+  explicit Gateway(LiveCatalog<Store>& live): ingress(live, {7, 128}, {}, stats, timer, table,
       [this](AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
           const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response, double deadline) {
     return dispatch(std::move(admitted), method, url, headers, body, response, deadline);
@@ -1422,6 +1426,98 @@ struct Gateway final: SelectedIngressOwner {
         head.status == expected, "unexpected HEAD admission");
   }
 };
+
+void openCatalog(kj::WaitScope& wait) {
+  Fixture f;
+  auto& store = f.store;
+  Stack stack(store, wait);
+  Feed cache;
+  data::NamespaceRevocations revoked;
+  std::vector<std::string> published;
+  auto open = [&](uint64_t budget = ManifestLimits{}.encodedBytes) {
+    return LiveCatalog<Store>::open(store, stack.proposal, stack.local, stack.directory,
+        budget, defaultCatalogLimits(60000), "entry.test", revoked, cache,
+        stack.ledger, [&](auto work) {
+      for (auto& item: work) published.push_back(item->revision->view()->manifest.tenantId);
+    });
+  };
+  store.publish(active("default"));
+  auto directory = package("a", f.contents);
+  f.add("site", "one", directory);
+  f.tenant.workers.at("site").routes = {{"*", "/a"}};
+  store.publish(f.tenant);
+  const auto prior = key(ChangeKey{cache.a, 7});
+  store.data[prior] = encodeChange({{{"a", 1}}, {}, {}});
+  const auto system = key(TenantIdKey{"default", false});
+  const auto ordinary = key(TenantIdKey{"a", false});
+
+  store.data[key(Marker::BUCKET)] = encodeBucket(newBucket(integration::FORMAT));
+  refusedBucket([&] { open().wait(wait); });
+  check(stack.savedId().empty(), "adopted an unexpected cluster id");
+  store.data[key(Marker::BUCKET)] = encodeBucket(stack.proposal);
+  store.data[key(Marker::LEGACY_ROOT)] = "legacy";
+  store.directories.clear();
+  refusedBucket([&] { open().wait(wait); });
+  check(std::ranges::find(store.directories, changesPrefix()) == store.directories.end() &&
+      !store.reads.contains(system) && published.empty(), "discovery before the marker check");
+  store.data.erase(key(Marker::LEGACY_ROOT));
+
+  unsigned pages = 0;
+  store.changePage = [&](std::string token) {
+    check(++pages <= 3, "discovery did not stop at the first repeat");
+    ObjectListingPage page;
+    page.nextToken = token == "A" ? "B" : "A";
+    if (pages == 3) page.objects.push_back({prior});
+    return page;
+  };
+  refusedBucket([&] { open().wait(wait); });
+  check(pages == 3 && !store.reads.contains(system) && published.empty(), "booted with partial heads");
+  store.changePage = {};
+  refusedBucket([&] { open(1).wait(wait); });
+  check(published.empty(), "published default beyond the supplied read budget");
+
+  // The new writer appears between the initial discovery and the
+  // installation of default. Its first claim must still be delivered.
+  const auto claim = key(ChangeKey{cache.b, 1});
+  store.beforeGet = [&](const std::string& name) {
+    if (name == system) store.data[claim] = encodeChange({{}, {}, {"new.test"}});
+  };
+  store.directories.clear();
+  auto live = open().wait(wait);
+  store.beforeGet = {};
+  auto through = [&] { return deploymentSummary(live->deployment(), 8, 0, {1, "digest"}).value().through; };
+  check(stack.savedId() == stack.proposal.clusterId && published == std::vector<std::string>{"default"} &&
+      !store.reads.contains(ordinary) && through() == Cursor{{cache.a, 7}} &&
+      store.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
+          manifestsPrefix("default"), manifestsPrefix("default")}, "wrong catalog startup order or cursor");
+  Gateway gateway(*live);
+  auto first = gateway.fetch(kj::HttpMethod::GET, "/a", "entry.test").wait(wait);
+  check(first.status == 204 && gateway.worker && gateway.worker->selection.version->versionId == "one" &&
+      store.reads[ordinary] == 1 && !store.reads.contains(key(HostnameKey{"entry.test", {}})),
+      "first request did not select the cold tenant through the default host");
+  auto held = std::move(*gateway.worker);
+
+  f.tenant.revision = 2;
+  f.tenant.computation.front() = 2;
+  f.add("site", "two", directory);
+  store.publish(f.tenant);
+  const auto next = key(ChangeKey{cache.a, 8});
+  store.data[next] = encodeChange({{{"a", 2}}, {}, {}});
+  cache.stalled = true;
+  refusedBucket([&] { live->poll(8, true, false).wait(wait); });
+  live->drain().wait(wait);
+  check(!store.reads.contains(prior) && store.reads[next] == 1 && store.reads[claim] == 1 &&
+      through() == Cursor{{cache.a, 8}} && live->deployment().trialReady("a", 2),
+      "replayed history, lost a deployment or confirmed a stalled writer");
+  cache.stalled = false;
+  live->poll(8, true, false).wait(wait);
+  live->drain().wait(wait);
+  check(through() == Cursor{{cache.a, 8}, {cache.b, 1}} && store.reads[claim] == 1,
+      "lost or reread the pending claim");
+  auto second = gateway.fetch(kj::HttpMethod::GET, "/a", "entry.test").wait(wait);
+  check(second.status == 204 && gateway.worker && gateway.worker->selection.version->versionId == "two" &&
+      held.selection.version->versionId == "one", "change did not preserve separate request versions");
+}
 
 void outageStatus(kj::WaitScope& wait) {
   Node n(wait);
@@ -1621,19 +1717,16 @@ void restartBurst(int argc, char** argv) {
   // but no catalog. A fixed clock keeps slow replies in the same window.
   for (unsigned boot = 0; boot < 4; ++boot) {
     if (boot) check(stack.savedId() == stack.proposal.clusterId, "lost the previous boot's cluster id");
-    Source source(store);
-    Feed feed;
+    kj::TimerImpl clock{kj::origin<kj::TimePoint>()};
+    Feed cache;
     data::NamespaceRevocations revoked;
     store.reads.clear();
     store.directories.clear();
-    integration::SetupStore reader(store);
-    integration::NodeBucket bucket(reader, stack.proposal, stack.local, stack.directory);
-    auto heads = LiveCatalog<Store>::checkedHeads(bucket, feed).wait(wait);
-    LiveCatalog<Store> live(bucket, source, limits, "entry.test", feed, std::move(heads),
-        revoked, feed, stack.ledger, [](auto) {});
-    live.start().wait(wait);
-    check(store.directories == std::vector<std::string>{featuresPrefix(), manifestsPrefix("default"),
-        manifestsPrefix("default")}, "eager or unchecked restart");
+    auto opened = LiveCatalog<Store>::open(store, stack.proposal, stack.local, stack.directory,
+        ManifestLimits{}.encodedBytes, limits, "entry.test", revoked, cache, stack.ledger, [](auto) {}, clock).wait(wait);
+    auto& live = *opened;
+    check(store.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
+        manifestsPrefix("default"), manifestsPrefix("default")}, "eager or unchecked restart");
     RestartGateway gateway(*io.provider, live, ports);
     auto gate = kj::newPromiseAndFulfiller<void>();
     store.delay = key(TenantIdKey{ids[1], false});
@@ -1653,10 +1746,10 @@ void restartBurst(int argc, char** argv) {
     }
     check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
         "burst did not spend the exact budget");
-    source.now = 999;
+    clock.advanceTo(kj::origin<kj::TimePoint>() + 999 * kj::MILLISECONDS);
     check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
         "window ended early");
-    source.now = 1000;
+    clock.advanceTo(kj::origin<kj::TimePoint>() + 1000 * kj::MILLISECONDS);
     check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).status == 404,
         "window failed to reset");
     live.drain().wait(wait);
@@ -1923,6 +2016,7 @@ int main(int argc, char** argv) {
   deletingTenant(wait);
   stalledDelivery(wait);
   superseded(wait);
+  openCatalog(wait);
   interruptedFallback(wait);
   gatewayHandoff(wait);
   httpAdmission(wait);

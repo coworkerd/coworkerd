@@ -5,7 +5,7 @@
 #include "routed-source.h"
 #include "state/bucket-claim-directory.h"
 
-#include <chrono>
+#include <kj/time.h>
 #include <map>
 #include <set>
 
@@ -16,8 +16,9 @@ namespace coworkerd::catalog {
 template <typename Objects>
 class BucketSource: public RoutedSource {
 public:
-  BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget)
-      : RoutedSource(std::move(defaultHost)), objects(objects), reader(objects, readBudget),
+  BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget,
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock())
+      : RoutedSource(std::move(defaultHost)), objects(objects), clock(clock), reader(objects, readBudget),
         claims(objects), records(objects) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
@@ -38,8 +39,7 @@ public:
   };
 
   uint64_t monotonicMs() const override {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    return (clock.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
   }
 
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) final {
@@ -152,6 +152,7 @@ private:
   };
 
   Objects& objects;
+  const kj::MonotonicClock& clock;
   BucketReader<Objects> reader;
   state::BucketClaimDirectory<Objects> claims;
   Records records;
