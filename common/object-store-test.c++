@@ -1012,6 +1012,58 @@ void individualOperations() {
       "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
       "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
   KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  // An empty EncodingType names no encoding; any encoding would change the keys read.
+  for (auto encoding : {"<EncodingType></EncodingType>", "<EncodingType/>", "<EncodingType>url</EncodingType>"}) {
+    fake.reply = {200, std::string("<ListMultipartUploadsResult>") + encoding + "<Upload><Key>do/test/next</Key>"
+        "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
+        "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
+    if (std::string(encoding).contains("url")) KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, {}, {}, 1)));
+    else KJ_REQUIRE(within(io, store.listMultipartPage(prefix, {}, {}, 1)).uploads.size() == 1);
+  }
+  KJ_REQUIRE(fake.seen.back().target.contains("max-uploads=1"));
+  fake.reply = {200, "<ListMultipartUploadsResult><Upload><Key>do/test/a</Key><UploadId>1</UploadId>"
+      "<Initiated>2026-03-01T12:35:00Z</Initiated></Upload><Upload><Key>do/test/b</Key><UploadId>2</UploadId>"
+      "<Initiated>2026-03-01T12:35:00Z</Initiated></Upload><IsTruncated>false</IsTruncated>"
+      "</ListMultipartUploadsResult>"};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, {}, {}, 1)));  // more uploads than the page asked for
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 2);
+  KJ_REQUIRE(!fake.seen.back().target.contains("max-uploads"));
+  // A page of no uploads, or of more than S3's 1,000, is the caller's error, refused before any request.
+  const auto sent = fake.seen.size();
+  for (uint32_t size : {0u, 1001u}) {
+    bool refused = false;
+    try {
+      within(io, store.listMultipartPage(prefix, {}, {}, size));
+    } catch (const kj::Exception& error) {
+      refused = !isStorageFailure(error);
+    }
+    KJ_REQUIRE(refused, size);
+  }
+  KJ_REQUIRE(fake.seen.size() == sent);
+  // An initiation's id read as the client reads its own: every XML reference decoded as such, the key echoed.
+  const std::string initiated = "<InitiateMultipartUploadResult><Bucket>coworkerd</Bucket><Key>do/test/a</Key>"
+      "<UploadId>a&#47;b&amp;c</UploadId></InitiateMultipartUploadResult>";
+  KJ_REQUIRE(multipartInitiationId({200, initiated}, "coworkerd", "do/test/a") == "a/b&c");
+  bool otherKey = false;
+  try {
+    multipartInitiationId({200, initiated}, "coworkerd", "do/test/b");
+  } catch (const kj::Exception&) {
+    otherKey = true;
+  }
+  KJ_REQUIRE(otherKey);
+  // Keys in byte order; the ids of one key in the store's own order, never twice.
+  auto two = [](const char* first, const char* second, const char* firstId, const char* secondId) {
+    return std::string("<ListMultipartUploadsResult><Upload><Key>do/test/") + first + "</Key><UploadId>" + firstId +
+        "</UploadId><Initiated>2026-03-01T12:35:00.200Z</Initiated></Upload><Upload><Key>do/test/" + second +
+        "</Key><UploadId>" + secondId + "</UploadId><Initiated>2026-03-01T12:35:00.100Z</Initiated></Upload>"
+        "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>";
+  };
+  fake.reply = {200, two("a", "a", "1", "2")};
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 2);
+  fake.reply = {200, two("a", "a", "1", "1")};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  fake.reply = {200, two("b", "a", "1", "2")};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
 
   fake.reply = {200, "  <Error><Code>InternalError</Code></Error>"};
   unknown([&] { within(io, store.completeMultipart(name, id, {tag})); });
@@ -1403,11 +1455,13 @@ void listingProgress() {
   parts.advance("key", "a");
   failure([&] { parts.advance("key", "z"); });
   failure([&] { parts.advance("", ""); });
-  ListingProgress ordered;
-  ordered.advance("a", "bc");
-  ordered.advance("ab", "c");
-  ordered.advance("b", "c");
-  failure([&] { ordered.advance("a", "d"); });
+  // Pairs are opaque: any order, only a repeat (P, Q, P) stops the scan.
+  ListingProgress opaque;
+  opaque.advance("a", "bc");
+  opaque.advance("ab", "c");
+  opaque.advance("b", "c");
+  opaque.advance("a", "d");
+  failure([&] { opaque.advance("b", "c"); });
   ListingProgress incomplete;
   failure([&] { incomplete.advance("a", ""); });
   ListingProgress ended;
@@ -1502,6 +1556,18 @@ void transferPages() {
     KJ_REQUIRE(fake.seen.back().target == requested && stored == untouched);
     fake.decide = [](const Seen&) { return FakeStore::Act::SCRIPTED; };
   }
+  // The storage check sends listed names the same way in a directory of its own below check/, and nowhere else.
+  fake.reply = {204};
+  KJ_REQUIRE(within(io, store.probe(kj::HttpMethod::DELETE, "check/run/literal/", {{"uploadId", "u"}}, {},
+      "check/run/literal/a//../%2E/x")).status == 204);
+  KJ_REQUIRE(fake.seen.back().target == "/coworkerd/check/run/literal/a//%2E%2E/%252E/x?uploadId=u");
+  {
+    const auto sent = fake.seen.size();
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      within(io, store.probe(kj::HttpMethod::DELETE, "members/node/", {}, {}, "members/node/a/../x"));
+    }) != kj::none);
+    KJ_REQUIRE(fake.seen.size() == sent);
+  }
   page(entry("outside/../x", "part") + end);
   KJ_REQUIRE(fails(io, store.listMultipartPage(prefix + "chosen/")));
   const auto calls = fake.seen.size();
@@ -1516,13 +1582,48 @@ void transferPages() {
     invalid(store.abortMultipart("members/" + std::string(part) + "key", "part"));
   }
   KJ_REQUIRE(fake.seen.size() == calls);
-  for (auto body : {entry("a", "1") + end, entry("a", "1") + more("a", "1"), entry("b", "2") + more("b", "2"),
+  for (auto body : {entry("b", "2") + more("b", "2"),
            entry("c", "3") + more("c", ""), entry("c", "3") + "<IsTruncated>true</IsTruncated>",
            entry("c", "3") + entry("b", "4") + end, entry("c", "3") + entry("c", "3") + end,
            "<Upload><Key>" + prefix + "c</Key></Upload>" + end, "<Upload/>" + end,
-           entry("c", "3") + more("c", "4"), "<Upload><Key>" + prefix + "file</Key>" + end}) {
+           "<Upload><Key>" + prefix + "file</Key>" + end, more("b", "2"),
+           std::string("<IsTruncated>true</IsTruncated><NextKeyMarker>do/elsewhere/c</NextKeyMarker>"
+           "<NextUploadIdMarker>4</NextUploadIdMarker>")}) {
     page(body);
     KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, prefix + "b", "2")));
+  }
+  // The returned pair is an opaque cursor: it need not name the page's last upload, and it may end an empty page.
+  page(entry("c", "3") + more("c", "4"));
+  auto opaque = within(io, store.listMultipartPage(prefix, prefix + "b", "2"));
+  KJ_REQUIRE(opaque.uploads.size() == 1 && opaque.uploads[0].uploadId == "3" && opaque.nextKey == prefix + "c" &&
+      opaque.nextUploadId == "4");
+  page(more("d", "synthetic"));
+  auto empty = within(io, store.listMultipartPage(prefix, prefix + "c", "4"));
+  KJ_REQUIRE(empty.uploads.empty() && empty.nextKey == prefix + "d" && empty.nextUploadId == "synthetic");
+  checkMultipartQuery(fake.seen.back(), "key-marker=do%2F" + ns + "%2Fc&prefix=do%2F" + ns +
+      "%2F&upload-id-marker=4&uploads=");
+  // Nor need pairs follow each other in byte order: two empty pages, the second pair before the first, then the uploads,
+  // in byte order within their page. The client and the scan's guard follow each pair as it came.
+  {
+    ListingProgress progress;
+    std::vector<std::string> bodies = {more("b", "2"), more("a", "9"), entry("a", "1") + entry("c", "3") + end};
+    std::string key, id;
+    std::vector<std::string> listed;
+    for (size_t i = 0; i < bodies.size(); ++i) {
+      page(bodies[i]);
+      auto next = within(io, store.listMultipartPage(prefix, key, id));
+      progress.advance(next.nextKey, next.nextUploadId);
+      for (auto& upload : next.uploads) listed.push_back(upload.key.substr(prefix.size()) + "@" + upload.uploadId);
+      key = next.nextKey;
+      id = next.nextUploadId;
+      KJ_REQUIRE(key.empty() == (i + 1 == bodies.size()));
+    }
+    KJ_REQUIRE(listed == std::vector<std::string>({"a@1", "c@3"}));
+    checkMultipartQuery(fake.seen.back(), "key-marker=do%2F" + ns + "%2Fa&prefix=do%2F" + ns +
+        "%2F&upload-id-marker=9&uploads=");
+    // An entry is judged by its page alone, never by its place relative to the pair sent.
+    page(entry("a", "1") + entry("b", "2") + end);
+    KJ_REQUIRE(within(io, store.listMultipartPage(prefix, prefix + "b", "2")).uploads.size() == 2);
   }
   for (auto body : {"<CommonPrefixes><Prefix>" + prefix + "a/</Prefix></CommonPrefixes>"
            "<CommonPrefixes><Prefix>" + prefix + "b/</Prefix></CommonPrefixes>" + end,
