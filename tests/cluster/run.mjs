@@ -94,33 +94,40 @@ async function checkNativeDurableEvents(cluster, kind, minimum, test) {
   console.log(`Verified ${receipts.length} prepared native ${kind} events.`);
 }
 
-async function runSuite(selected, kernel, signal, options) {
-  const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
+export async function runSuite(selected, kernel, signal, options, freshAfterFailure = false) {
   let failed = 0;
-  try {
-    await cluster.start();
-    await cluster.reportMemory();
-    for (const [name, test] of selected) {
-      signal.throwIfAborted();
-      const started = performance.now();
-      console.log(`RUN ${name}`);
-      try {
-        await test(cluster);
-        console.log(`PASS ${name} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
-      } catch (error) {
-        ++failed;
-        console.error(`FAIL ${name}\n${error.stack}`);
-        await cluster.diagnostics(name, error);
-      }
-    }
+  let next = 0;
+  while (next < selected.length) {
     signal.throwIfAborted();
-    return failed;
-  } catch (error) {
-    await cluster.diagnostics('suite', error);
-    throw error;
-  } finally {
-    await cluster.close();
+    const cluster = new Cluster(await mkdtemp(join(tmpdir(), 'coworkerd-cluster-')), kernel, signal, options);
+    try {
+      await cluster.start();
+      await cluster.reportMemory();
+      while (next < selected.length) {
+        signal.throwIfAborted();
+        const [name, test] = selected[next++];
+        const started = performance.now();
+        console.log(`RUN ${name}`);
+        try {
+          await test(cluster);
+          console.log(`PASS ${name} (${((performance.now() - started) / 1000).toFixed(1)} s)`);
+        } catch (error) {
+          ++failed;
+          console.error(`FAIL ${name}\n${error.stack}`);
+          await cluster.diagnostics(name, error);
+          // Close the failed project before running the next case. Never retry a failed case.
+          if (freshAfterFailure) break;
+        }
+      }
+      signal.throwIfAborted();
+    } catch (error) {
+      await cluster.diagnostics('suite', error);
+      throw error;
+    } finally {
+      await cluster.close();
+    }
   }
+  return failed;
 }
 
 const webSocketAdmissionOptions = {
@@ -584,8 +591,10 @@ function defaultSuites() {
     ].map(({ routes, holdMs, park, ending }) => ({
       selected: routes.map(route => [
         `websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
-        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending }),
+        (cluster, fixture) => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending }, fixture),
       ]),
+      // Both routes charge the same home. A failed teardown must not contaminate the next case.
+      freshAfterFailure: routes.length > 1,
       options: {
         singleNode: routes.includes('local'), controlDurableLifecycle: true, writableDurableLifecycle: true,
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
@@ -875,9 +884,9 @@ export async function main(args, executeSuite = runSuite) {
   let failed = 0;
   try {
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
-    for (const { selected, options } of suites) {
+    for (const { selected, options, freshAfterFailure } of suites) {
       controller.signal.throwIfAborted();
-      failed += await executeSuite(selected, kernel, controller.signal, options);
+      failed += await executeSuite(selected, kernel, controller.signal, options, freshAfterFailure);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
   } finally {
