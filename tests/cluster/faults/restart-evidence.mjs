@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { replay } from './restart-replay.mjs';
+import { checksum, replay } from './restart-replay.mjs';
 
 // Select actual observations, never controller actions such as arming or
 // releasing a hold. Use the whole restart interval, including early opens.
@@ -100,6 +100,23 @@ function reopenSucceeded(rows, first, cursor, position) {
   return verification.detail.ok;
 }
 
+// Replay just the held, newly published transaction over the verified
+// pre-write pages. The last WAL frame carries the resulting database size.
+function writeChecksum(base, bytes, stride) {
+  const pages = base.slice();
+  const count = bytes.readUInt32BE(bytes.length - stride + 4);
+  assert.ok(count > 0 && count <= pages.length + bytes.length / stride, 'invalid commit size');
+  for (let i = 0; i < bytes.length; i += stride) {
+    if (i + stride < bytes.length) assert.equal(bytes.readUInt32BE(i + 4), 0, 'multiple commits');
+    const number = bytes.readUInt32BE(i);
+    assert.ok(number > 0, 'invalid page number');
+    if (number <= count) pages[number - 1] = bytes.subarray(i + 24, i + stride);
+  }
+  pages.length = count;
+  for (const page of pages) assert.ok(page, 'missing commit page');
+  return checksum(pages);
+}
+
 // The matching fixture keeps a nonempty WAL generation across one write.
 // Read the disposable files before the write and at the publication hook.
 // The owner receives CommitFrames without the file header. Neither the
@@ -126,12 +143,14 @@ function checkDelivery(rows, wal, position, cursor, serve, commit, client) {
   assert.deepEqual(file.subarray(0, prepared.length), prepared, 'changed WAL prefix');
   const end = 32 + endFrame * stride;
   assert.ok(Number.isSafeInteger(endFrame) && endFrame > frames && end <= file.length, 'published frame');
+  const published = file.subarray(prepared.length, end);
   const received = receiver.takeFrames(commit.step);
   try {
-    assert.ok(received.equals(file.subarray(prepared.length, end)), 'delivered frames');
+    assert.ok(received.equals(published), 'delivered frames');
   } finally {
     received.fill(0);
   }
+  assert.equal(write.postChecksum, writeChecksum(serve.detail.pages, published, stride), 'commit result');
 
   // A position save or an acknowledgment from the previous open cannot
   // release this write's result.

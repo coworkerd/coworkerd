@@ -18,14 +18,25 @@ const suffix = { key: 'suffix', first: 2n, last: 2n, term: 7n, size: 512, count:
 // Separate captures from the held WAL and the owner. Two recovered frames,
 // two frames in the first new write and one uncommitted frame beyond it.
 const header = Buffer.alloc(32, 7);
-const frame = value => Buffer.alloc(24 + 512, value);
+function frame(number, count, value) {
+  const bytes = Buffer.alloc(24 + 512, value);
+  bytes.writeUInt32BE(number);
+  bytes.writeUInt32BE(count, 4);
+  return bytes;
+}
+// The new write leaves page one intact, replaces page two and adds page three.
+const recovered = [frame(1, 0, 'A'), frame(2, 2, 'B')];
+const updated = frame(2, 0, 3);
+const added = frame(3, 3, 4);
+const tail = frame(1, 0, 5);
+const after = checksum([a, Buffer.alloc(512, 3), Buffer.alloc(512, 4)]);
 const wal = {
-  prepared: Buffer.concat([header, frame(1), frame(2)]),
-  file: Buffer.concat([header, frame(1), frame(2), frame(3), frame(4), frame(5)]),
+  prepared: Buffer.concat([header, ...recovered]),
+  file: Buffer.concat([header, ...recovered, updated, added, tail]),
   receiver: {
     takeFrames(step) {
       assert.deepEqual(step, { case: 'restart-process', node, position: 'root', operation: 'commit', attempt: 1 });
-      return Buffer.concat([frame(3), frame(4)]);
+      return Buffer.concat([updated, added]);
     },
   },
 };
@@ -95,7 +106,8 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     record('serve', { ...open, source, pages: prefix ? [c] : [a, b], through: prefix ? 2n : 1n });
     const write = { ...cursor, request: 5n };
     if (matching) record('wal-published', { ...write, endFrame: 4 });
-    record('commit', { ...write, number: prefix ? 3n : 2n, pageSize: 512, preChecksum: prefix ? suffix.after : base.after });
+    record('commit', { ...write, number: prefix ? 3n : 2n, pageSize: 512,
+      preChecksum: prefix ? suffix.after : base.after, postChecksum: after });
     if (matching) record('confirmed', { ...write, number: 2n, outcome: 'CONFIRMED' });
     barriers.clientResult(step('result', database), 'stored value');
     return barriers.events;
@@ -216,6 +228,9 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   assert.throws(() => check(events, { ...wal, prepared: wal.prepared.subarray(0, -1) }), /prepared frame count/);
   assert.throws(() => check(replace('commit', { pageSize: 1024 })), /commit page size/);
   assert.throws(() => check(replace('commit', { preChecksum: 0n })), /commit predecessor/);
+  for (const postChecksum of [base.after, undefined]) {
+    assert.throws(() => check(replace('commit', { postChecksum })), /commit result/);
+  }
   assert.throws(() => check(replace('commit', { openId: 22n })), /commit open/);
   const other = Buffer.from(wal.file);
   other[16] ^= 1;
@@ -235,8 +250,8 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   for (const op of ['shipper-prepared', 'wal-published', 'commit', 'confirmed']) {
     assert.throws(() => check(replace(op, { walGeneration: 'other' })), /WAL generation/);
   }
-  const resent = Buffer.concat([frame(1), frame(2), frame(3), frame(4)]);
-  const beyond = Buffer.concat([frame(3), frame(4), frame(5)]);
+  const resent = Buffer.concat([...recovered, updated, added]);
+  const beyond = Buffer.concat([updated, added, tail]);
   function delivery(bytes, valid) {
     const received = Buffer.from(bytes);
     let calls = 0;
@@ -246,8 +261,8 @@ test('the first write on a matching WAL delivers just the new frames and waits f
     assert.equal(calls, 1);
     assert.deepEqual(received, Buffer.alloc(bytes.length));
   }
-  delivery(Buffer.concat([frame(3), frame(4)]), true);
-  for (const bytes of [resent, beyond, frame(3), frame(4), Buffer.concat([frame(4), frame(3)])]) {
+  delivery(Buffer.concat([updated, added]), true);
+  for (const bytes of [resent, beyond, updated, added, Buffer.concat([added, updated])]) {
     delivery(bytes, false);
   }
   assert.throws(() => check(change(events, 'confirmed', () => [])), /expected one confirmed/);
@@ -266,6 +281,27 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   for (const sequence of [1, 999]) {
     assert.throws(() => check(change(events, 'confirmed', e => ({ ...e, sequence }))), /must precede/);
   }
+});
+
+test('the published WAL determines the owner checksum through the final commit marker', async () => {
+  const events = await trace('process');
+  const owner = checkRestart(events, 'shard', 'process');
+  function check(first, last, postChecksum = after) {
+    const bytes = Buffer.concat([first, last]);
+    const capture = { prepared: wal.prepared, file: Buffer.concat([wal.prepared, bytes]),
+      receiver: { takeFrames: () => Buffer.from(bytes) } };
+    const rows = change(events, 'commit', e => ({ ...e, detail: { ...e.detail, postChecksum } }));
+    checkOpen(rows, owner, { ...match, wal: capture });
+  }
+  const page = (number, count) => frame(number, count, 4);
+  check(updated, page(2, 2), checksum([a, Buffer.alloc(512, 4)]));
+  check(updated, page(1, 1), checksum([Buffer.alloc(512, 4)]));
+  assert.throws(() => check(updated, page(1, 1)), /commit result/);
+  assert.throws(() => check(updated, page(3, 0)), /invalid commit size/);
+  assert.throws(() => check(updated, page(3, 5)), /invalid commit size/);
+  assert.throws(() => check(recovered[1], added), /multiple commits/);
+  assert.throws(() => check(updated, page(0, 3)), /invalid page number/);
+  assert.throws(() => check(updated, page(4, 4)), /missing commit page/);
 });
 
 test('alarm reads only the needed suffix, including every byte across overlapping responses', async () => {
