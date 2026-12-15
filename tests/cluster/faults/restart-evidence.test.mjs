@@ -22,8 +22,12 @@ const frame = value => Buffer.alloc(24 + 512, value);
 const wal = {
   prepared: Buffer.concat([header, frame(1), frame(2)]),
   file: Buffer.concat([header, frame(1), frame(2), frame(3), frame(4), frame(5)]),
-  endFrame: 4,
-  received: Buffer.concat([frame(3), frame(4)]),
+  receiver: {
+    takeFrames(step) {
+      assert.deepEqual(step, { case: 'restart-process', node, position: 'root', operation: 'commit', attempt: 1 });
+      return Buffer.concat([frame(3), frame(4)]);
+    },
+  },
 };
 const match = { wal, database: 'root', trigger: 'request', files: [base], local: Buffer.concat([a, b]),
   published: { key: 'root-cut', term: 8n, start: 2n, files: [base, suffix] },
@@ -31,7 +35,7 @@ const match = { wal, database: 'root', trigger: 'request', files: [base], local:
 const current = { instance: 'new', term: 8n };
 const old = { instance: 'old', boot: 'boot1', term: 7n, pending: 'withheld', partners: ['node-2', 'node-3'] };
 
-async function trace(kind, { rebuild = false, prefix = false, refusal = false } = {}) {
+async function trace(kind, { rebuild = false, prefix = false, refusal = false, ok = true } = {}) {
   return withBarriers('restart-' + kind, async barriers => {
     const step = (operation, position = 'shard', id = node) => barriers.step(id, operation, position, 1);
     barriers.observe(step('owner'), old);
@@ -62,7 +66,8 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false } 
     const empty = operation => step(operation, 'empty');
     barriers.observe(empty('first-open'), { ...current, trigger: 'request' });
     await createCut('empty', 'empty-cut', 1n);
-    barriers.observe(empty('serve'), { ...current, source: 'empty', pages: [] });
+    barriers.observe(empty('shipper-prepared'), { ...current, openId: 22n, source: 'empty', frames: 0 });
+    barriers.observe(empty('serve'), { ...current, openId: 22n, source: 'empty', pages: [] });
     barriers.observe(empty('commit'), { ...current, number: 1n });
     barriers.clientResult(empty('result'), null);
     const database = prefix ? 'alarm' : 'root';
@@ -80,11 +85,17 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false } 
     }
     await createCut(database, prefix ? 'alarm-cut' : 'root-cut', prefix ? 3n : 2n);
     const matching = !prefix && !rebuild;
-    record('serve', { source: rebuild ? 'bucket' : 'local', pages: prefix ? [c] : [a, b],
-      openId: 23n, frames: matching ? 2 : 0, through: prefix ? 2n : 1n });
-    record('commit', { number: prefix ? 3n : 2n, openId: 23n, request: 5n, pageSize: 512,
-      preChecksum: prefix ? suffix.after : base.after });
-    if (matching) record('confirmed', { openId: 23n, request: 5n, number: 2n, outcome: 'CONFIRMED' });
+    const open = { openId: 23n };
+    const source = rebuild ? 'bucket' : 'local';
+    record('position-read', { ...open, recordedTerm: 7n, through: 1n, checksum: base.after, frames: 2, pageSize: 512 });
+    record('reopen-verified', { ...open, ok });
+    const cursor = { ...open, walGeneration: 'first' };
+    record('shipper-prepared', { ...cursor, source, frames: matching ? 2 : 0 });
+    record('serve', { ...open, source, pages: prefix ? [c] : [a, b], through: prefix ? 2n : 1n });
+    const write = { ...cursor, request: 5n };
+    if (matching) record('wal-published', { ...write, endFrame: 4 });
+    record('commit', { ...write, number: prefix ? 3n : 2n, pageSize: 512, preChecksum: prefix ? suffix.after : base.after });
+    if (matching) record('confirmed', { ...write, number: 2n, outcome: 'CONFIRMED' });
     barriers.clientResult(step('result', database), 'stored value');
     return barriers.events;
   });
@@ -150,6 +161,35 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
     'cold'), /cold database touched/);
 });
 
+test('an exact image still needs successful exclusive reopen on the same open', async () => {
+  const events = await trace('process');
+  const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), match);
+  const replace = (op, detail) => change(events, op, e => ({ ...e, detail: { ...e.detail, ...detail } }));
+  // Keep the independently recovered bytes, even after truncate-and-verify fails.
+  const rebuilt = await trace('process', { rebuild: true, ok: false });
+  check(rebuilt);
+  assert.throws(() => check(change(rebuilt, 'read', e => ({ ...e, detail: { ...e.detail, end: 110 } }))),
+    /missing page bytes/);
+  for (const op of ['shipper-prepared', 'serve']) {
+    assert.throws(() => check(change(rebuilt, op, e => ({ ...e, detail: { ...e.detail, source: 'local' } }))),
+      /source/);
+  }
+  for (const ok of [false, 'true', undefined]) {
+    assert.throws(() => check(replace('reopen-verified', { ok })), /missing page bytes|verification outcome/);
+  }
+  for (const op of ['position-read', 'reopen-verified', 'shipper-prepared']) {
+    assert.throws(() => check(change(events, op, () => [])), /expected one/);
+    assert.throws(() => check(replace(op, { openId: 22n })), /open/);
+    for (const sequence of [1, 999]) {
+      assert.throws(() => check(change(events, op, e => ({ ...e, sequence }))), /must precede/);
+    }
+  }
+  assert.throws(() => check(replace('serve', { openId: 99n })), /prepared open/);
+  for (const field of ['recordedTerm', 'through', 'checksum', 'pageSize', 'frames']) {
+    assert.throws(() => check(replace('position-read', { [field]: 0 })), /recorded position/);
+  }
+});
+
 test('the first write on a matching WAL delivers just the new frames and waits for its own confirmation', async () => {
   const events = await trace('process');
   const owner = checkRestart(events, 'shard', 'process');
@@ -159,12 +199,17 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   assert.throws(() => checkOpen(events, owner, { ...match, position: { ...match.position, frames: undefined } }),
     /missing recorded cursor/);
   assert.throws(() => checkOpen(events, owner, { ...match, position: { ...match.position, frames: 1 } }),
-    /prepared frame count/);
-  const checkpointed = replace('serve', { frames: 0 }).filter(e => e.step.operation !== 'confirmed');
-  checkOpen(checkpointed, owner, { ...match, position: { ...match.position, frames: 0 }, wal: undefined });
+    /recorded position/);
+  const checkpointed = change(replace('shipper-prepared', { frames: 0 }), 'position-read',
+    e => ({ ...e, detail: { ...e.detail, frames: 0 } }))
+    .filter(e => !['confirmed', 'wal-published'].includes(e.step.operation));
+  const noWal = { ...match, position: { ...match.position, frames: 0 }, wal: undefined };
+  checkOpen(checkpointed, owner, noWal);
+  const stale = change(checkpointed, 'shipper-prepared', e => ({ ...e, detail: { ...e.detail, frames: 2 } }));
+  assert.throws(() => checkOpen(stale, owner, noWal), /prepared frame count/);
   assert.throws(() => check(events, null), /missing WAL/);
   assert.throws(() => check(replace('serve', { through: 2n })), /reopened position/);
-  assert.throws(() => check(replace('serve', { frames: 1 })), /prepared frame count/);
+  assert.throws(() => check(replace('shipper-prepared', { frames: 1 })), /prepared frame count/);
   assert.throws(() => check(events, { ...wal, prepared: wal.prepared.subarray(0, -1) }), /prepared frame count/);
   assert.throws(() => check(replace('commit', { pageSize: 1024 })), /commit page size/);
   assert.throws(() => check(replace('commit', { preChecksum: 0n })), /commit predecessor/);
@@ -172,12 +217,35 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   const other = Buffer.from(wal.file);
   other[16] ^= 1;
   assert.throws(() => check(events, { ...wal, file: other }), /WAL prefix/);
-  assert.throws(() => check(events, { ...wal, endFrame: 6 }), /published frame/);
-  assert.throws(() => check(events, { ...wal, endFrame: 2, received: Buffer.alloc(0) }), /published frame/);
+  assert.throws(() => check(change(events, 'wal-published', () => [])), /expected one wal-published/);
+  for (const endFrame of [6, 2, 3.5]) {
+    assert.throws(() => check(replace('wal-published', { endFrame })), /published frame/);
+  }
+  for (const sequence of [1, 999]) {
+    assert.throws(() => check(change(events, 'wal-published', e => ({ ...e, sequence }))), /must precede/);
+  }
+  for (const endFrame of [3, 5]) {
+    assert.throws(() => check(replace('wal-published', { endFrame })), /delivered frames/);
+  }
+  assert.throws(() => check(replace('wal-published', { openId: 22n })), /publication open/);
+  assert.throws(() => check(replace('wal-published', { request: 6n })), /publication request/);
+  for (const op of ['shipper-prepared', 'wal-published', 'commit', 'confirmed']) {
+    assert.throws(() => check(replace(op, { walGeneration: 'other' })), /WAL generation/);
+  }
   const resent = Buffer.concat([frame(1), frame(2), frame(3), frame(4)]);
   const beyond = Buffer.concat([frame(3), frame(4), frame(5)]);
-  for (const received of [resent, beyond, frame(3), frame(4), Buffer.concat([frame(4), frame(3)])]) {
-    assert.throws(() => check(events, { ...wal, received }), /delivered frames/);
+  function delivery(bytes, valid) {
+    const received = Buffer.from(bytes);
+    let calls = 0;
+    const capture = { ...wal, receiver: { takeFrames() { ++calls; return received; } } };
+    if (valid) check(events, capture);
+    else assert.throws(() => check(events, capture), /delivered frames/);
+    assert.equal(calls, 1);
+    assert.deepEqual(received, Buffer.alloc(bytes.length));
+  }
+  delivery(Buffer.concat([frame(3), frame(4)]), true);
+  for (const bytes of [resent, beyond, frame(3), frame(4), Buffer.concat([frame(4), frame(3)])]) {
+    delivery(bytes, false);
   }
   assert.throws(() => check(change(events, 'confirmed', () => [])), /expected one confirmed/);
   assert.throws(() => check(replace('confirmed', { outcome: 'NOT_CONFIRMED' })), /write not confirmed/);
@@ -187,8 +255,11 @@ test('the first write on a matching WAL delivers just the new frames and waits f
   // Equality between two missing identifiers cannot bind the reply.
   const missing = (field, operations) => events.map(e => operations.includes(e.step.operation)
     ? { ...e, detail: { ...e.detail, [field]: undefined } } : e);
-  assert.throws(() => check(missing('request', ['commit', 'confirmed'])), /confirmation request/);
-  assert.throws(() => check(missing('openId', ['serve', 'commit', 'confirmed'])), /commit open/);
+  assert.throws(() => check(missing('request', ['wal-published', 'commit', 'confirmed'])), /confirmation request/);
+  assert.throws(() => check(missing('openId', ['position-read', 'reopen-verified', 'shipper-prepared', 'serve',
+    'wal-published', 'commit', 'confirmed'])), /prepared open/);
+  assert.throws(() => check(missing('walGeneration', ['shipper-prepared', 'wal-published', 'commit', 'confirmed'])),
+    /WAL generation/);
   for (const sequence of [1, 999]) {
     assert.throws(() => check(change(events, 'confirmed', e => ({ ...e, sequence }))), /must precede/);
   }
@@ -200,6 +271,7 @@ test('alarm reads only the needed suffix, including every byte across overlappin
   const check = rows => checkOpen(rows, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
     published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } });
   check(events);
+  check(await trace('process', { prefix: true, rebuild: true, ok: false }));
   assert.throws(() => check(change(events, 'cut-after', e =>
     ({ ...e, detail: { ...e.detail, start: 2n } }))), /cut-create/);
   assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing page bytes/);
@@ -226,8 +298,8 @@ test('a refused final write cannot advance even an internally consistent recover
   const check = (rows, input = fixture) => checkOpen(rows, checkRestart(rows, 'shard', 'process'), input);
   const events = await trace('process', { refusal: true });
   check(events);
-  const rebuilt = await trace('process', { refusal: true, rebuild: true });
-  check(rebuilt, { ...fixture, local: undefined });
+  const rebuilt = await trace('process', { refusal: true, rebuild: true, ok: false });
+  check(rebuilt);
 
   // The same suffix is legitimate in the alarm case with a newer committed
   // log. Here the only operation after commit 1 was refused. Both the
@@ -264,6 +336,8 @@ test('a refused final write cannot advance even an internally consistent recover
 test('a changed boot rebuilds even an exact match', async () => {
   const rows = await trace('host', { rebuild: true });
   checkOpen(rows, checkRestart(rows, 'shard', 'host'), match);
+  const skipped = rows.filter(e => !['position-read', 'reopen-verified'].includes(e.step.operation));
+  checkOpen(skipped, checkRestart(skipped, 'shard', 'host'), match);
   assert.throws(() => checkRestart(rows, 'shard', 'process'), /wrong boot/);
   const trusted = await trace('host');
   assert.throws(() => checkOpen(trusted, checkRestart(trusted, 'shard', 'host'), match), /missing page bytes/);

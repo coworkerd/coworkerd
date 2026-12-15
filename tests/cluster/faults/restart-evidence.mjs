@@ -84,16 +84,40 @@ export function checkCold(events, database) {
   assert.deepEqual(observations(events, database).map(e => e.step.operation), [], 'cold database touched');
 }
 
+// An independently reconstructed prefix can match even if the node
+// failed to truncate or verify its own WAL under the exclusive lock.
+function reopenSucceeded(rows, first, cursor, position) {
+  const read = one(rows, 'position-read');
+  const verification = one(rows, 'reopen-verified');
+  ordered(first, read, verification, cursor);
+  assert.equal(read.detail.openId, cursor.detail.openId, 'position open');
+  assert.equal(verification.detail.openId, cursor.detail.openId, 'verification open');
+  assert.ok(Number.isSafeInteger(position.frames) && position.frames >= 0, 'missing recorded cursor');
+  const { recordedTerm, through, checksum, pageSize, frames } = read.detail;
+  assert.deepEqual({ term: recordedTerm, through, checksum, pageSize, frames },
+    position, 'recorded position');
+  assert.equal(typeof verification.detail.ok, 'boolean', 'verification outcome');
+  return verification.detail.ok;
+}
+
 // The matching fixture keeps a nonempty WAL generation across one write.
 // Read the disposable files before the write and at the publication hook.
 // The owner receives CommitFrames without the file header. Neither the
 // file length nor the delivered count selects the last published frame.
-function checkDelivery(wal, position, serve, commit, confirmed, client) {
+function checkDelivery(rows, wal, position, cursor, serve, commit, client) {
+  const publication = one(rows, 'wal-published');
+  const confirmed = one(rows, 'confirmed');
   assert.ok(wal, 'missing WAL captures');
-  const { prepared, file, endFrame, received } = wal;
-  const { openId, frames } = serve.detail;
+  const { prepared, file, receiver } = wal;
+  const { openId, frames, walGeneration } = cursor.detail;
+  const { endFrame } = publication.detail;
+  ordered(serve, publication, commit);
+  assert.equal(publication.detail.openId, openId, 'publication open');
+  assert.equal(publication.detail.request, commit.detail.request, 'publication request');
+  assert.ok(walGeneration && [publication, commit, confirmed].every(e =>
+    e.detail.walGeneration === walGeneration), 'WAL generation');
   const write = commit.detail;
-  assert.ok(openId != null && write.openId === openId, 'commit open');
+  assert.equal(write.openId, openId, 'commit open');
   assert.equal(serve.detail.through, position.through, 'reopened position');
   assert.equal(write.preChecksum, position.checksum, 'commit predecessor');
   assert.equal(write.pageSize, position.pageSize, 'commit page size');
@@ -102,7 +126,12 @@ function checkDelivery(wal, position, serve, commit, confirmed, client) {
   assert.deepEqual(file.subarray(0, prepared.length), prepared, 'changed WAL prefix');
   const end = 32 + endFrame * stride;
   assert.ok(Number.isSafeInteger(endFrame) && endFrame > frames && end <= file.length, 'published frame');
-  assert.deepEqual(received, file.subarray(prepared.length, end), 'delivered frames');
+  const received = receiver.takeFrames(commit.step);
+  try {
+    assert.ok(received.equals(file.subarray(prepared.length, end)), 'delivered frames');
+  } finally {
+    received.fill(0);
+  }
 
   // A position save or an acknowledgment from the previous open cannot
   // release this write's result.
@@ -181,10 +210,14 @@ export function checkOpen(events, owner, { database, trigger, files, published, 
 
   const history = replay(files);
   if (refusal) checkRefusal(events, owner, database, refusal, history, published);
-  const verified = history.positions.some(p => p.term === position?.term &&
+  const positionMatches = history.positions.some(p => p.term === position?.term &&
     p.through === position?.through && p.checksum === position?.checksum);
-  const reuse = owner.kind === 'process' && verified && local &&
-    Buffer.concat(replay(files.filter(file => file.last <= position.through)).pages).equals(local);
+  const cursor = one(rows, 'shipper-prepared');
+  ordered(first, cursor, serve);
+  assert.ok(serve.detail.openId != null && cursor.detail.openId === serve.detail.openId, 'prepared open');
+  const reuse = owner.kind === 'process' && positionMatches && local &&
+    Buffer.concat(replay(files.filter(file => file.last <= position.through)).pages).equals(local) &&
+    reopenSucceeded(rows, first, cursor, position);
   const reads = rows.filter(e => e.step.operation === 'read');
   for (const read of reads) {
     assert.equal(read.detail.parent, database, 'wrong read parent');
@@ -193,6 +226,7 @@ export function checkOpen(events, owner, { database, trigger, files, published, 
   }
   checkReads(files, reads, reuse ? position.through : 0n);
   const source = files.length === 0 ? 'empty' : reuse ? 'local' : 'bucket';
+  assert.equal(cursor.detail.source, source, 'wrong prepared source');
   assert.equal(serve.detail.source, source, 'wrong image source');
   assert.equal(published.start, history.next, 'cut must follow the pre-cut history');
   // The second probe follows the late upload but precedes our first write.
@@ -202,9 +236,8 @@ export function checkOpen(events, owner, { database, trigger, files, published, 
   // Only the matching, WAL-backed fixture holds this generation. A
   // checkpointed base or a replayed suffix can start with a fresh WAL.
   if (reuse && position.through === history.next - 1n) {
-    assert.ok(Number.isSafeInteger(position.frames) && position.frames >= 0, 'missing recorded cursor');
-    assert.equal(serve.detail.frames, position.frames, 'prepared frame count');
-    if (position.frames) checkDelivery(wal, position, serve, commit, one(rows, 'confirmed'), client);
+    assert.equal(cursor.detail.frames, position.frames, 'prepared frame count');
+    if (position.frames) checkDelivery(rows, wal, position, cursor, serve, commit, client);
   }
 }
 
