@@ -2770,6 +2770,53 @@ void observedCoverage(kj::WaitScope& wait) {
   }
 }
 
+// The repeat can use durable coverage before the original reply arrives.
+// That proof does not discharge a restarted holder's mark read (§6.1).
+void repeatedNoticeAfterRestart(kj::WaitScope& wait) {
+  for (bool lost : {false, true}) {
+    Fake io;
+    {
+      PartnerLog log("peer", io, 30000, io.limit, io);
+      confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+      confirmed(Record{2, facet}.send(log).wait(wait), 2, facet);
+      io.deletedFacets.insert(Fake::markOf(facet));
+      io.failClose = true;
+      fails(log.tick(90000), wait, "closure failed");
+    }
+    io.failClose = false;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    PartnerPosition proof{facet, shard.number, old, 2};
+    io.loseTrimReply = lost;
+    io.trimReply.hold = !lost;
+    auto first = log.uploaded(proof, 90001);
+    if (lost) {
+      fails(kj::mv(first), wait, "lost trim reply");
+      io.loseTrimReply = false;
+    } else {
+      KJ_REQUIRE(!first.poll(wait) && io.trimReply.waiting.size() == 1);
+    }
+    auto repeat = log.uploaded(proof, 90002);
+    KJ_REQUIRE(repeat.poll(wait));
+    repeat.wait(wait);
+    KJ_REQUIRE(io.trims == 1 && io.active.empty() && io.durable.empty() && io.markReads == 1);
+    io.holdMark = 2;
+    io.markGate.hold = true;
+    refused(Record{2, facet}.send(log).wait(wait), PartnerReply::FULL);
+    refused(Record{3, facet}.send(log).wait(wait), PartnerReply::FULL);
+    KJ_REQUIRE(io.markReads == 2 && io.markGate.waiting.size() == 1 && io.appends == 2);
+    io.markGate.release();
+    wait.poll();
+    KJ_REQUIRE(io.settles == 1 && io.streams.front().settledThrough == 2);
+    if (!lost) {
+      io.trimReply.release();
+      first.wait(wait);
+    }
+    refused(Record{2, facet}.send(log).wait(wait), PartnerReply::INVALID);
+    refused(Record{3, facet}.send(log).wait(wait), PartnerReply::INVALID);
+    KJ_REQUIRE(io.trims == 1 && io.appends == 2 && io.durable.empty());
+  }
+}
+
 void deadlineBehindHint(kj::WaitScope& wait) {
   for (bool busy : {false, true}) {
     for (bool pressure : {false, true}) {
@@ -5424,6 +5471,7 @@ int main() {
   damagedReplay(wait);
   missingSuffix(wait);
   observedCoverage(wait);
+  repeatedNoticeAfterRestart(wait);
   deadlineBehindHint(wait);
   eitherSlotReturns(wait);
   cleanupBehindDeadline(wait);
