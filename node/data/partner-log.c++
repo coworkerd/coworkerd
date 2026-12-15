@@ -276,7 +276,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   uint64_t queuedUploads = 0, slotHandoffs = 0;
   using Checks = std::list<kj::ForkedPromise<void>>;
   Checks checking;
-  size_t parkedChecks = 0, parkedVisits = 0;
+  struct Window;
+  std::list<Window*> completedScans;
   std::optional<uint64_t> pendingTime;
   bool pendingPressure = false;
   UploadSlots backgroundDiscards{PAGE};
@@ -1381,6 +1382,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // Background namespace cleanup has its own shared page allowance.
   struct Window final: kj::TaskSet::ErrorHandler {
     uint32_t active = 0;
+    State* parked = nullptr;
     std::optional<kj::Exception> failure;
     kj::Own<kj::PromiseFulfiller<void>> wake;
     kj::TaskSet jobs{*this};
@@ -1393,6 +1395,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       ++active;
       jobs.add(job.attach(kj::defer([this] {
         --active;
+        if (parked && active) parked->resumeChecks();
         if (wake.get()) {
           wake->fulfill();
           wake = nullptr;
@@ -1495,17 +1498,18 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     } while (true);
     // Pass on unused capacity if this cursor found no eligible work.
     pool.wakeScan();
-    // A completed walk can still own outstanding visits (for example
-    // slow trim replies). Let a later deadline use the free slot. Bound
-    // all such extra visits together to one page, retaining their errors
-    // and their original callers until the visits actually complete.
-    auto parked = spareOnly && parkedVisits + window.active <= PAGE ? window.active : 0;
-    if (parked) {
-      ++parkedChecks;
-      parkedVisits += parked;
+    // Count the remaining visits, not the initial size of a completed
+    // walk. Each reply can make room for a walk that could not park yet.
+    auto completed = completedScans.end();
+    if (spareOnly && window.active) {
+      completed = completedScans.insert(completed, &window);
+      window.parked = this;
       resumeChecks();
     }
-    KJ_DEFER(if (parked) { --parkedChecks; parkedVisits -= parked; });
+    KJ_DEFER(if (window.parked) {
+      window.parked = nullptr;
+      completedScans.erase(completed);
+    });
     if (cleanup.overflow) co_await finishCleanup(window);
     if (!window.jobs.isEmpty()) co_await window.jobs.onEmpty();
     if (window.failure) kj::throwRecoverableException(kj::mv(*window.failure));
@@ -1630,7 +1634,16 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // allowance. Beyond it, coalesce deadlines and pressure until a walk
   // ends or another slot returns.
   bool canCheck() const {
-    return recoveryUploads.available && checking.size() - parkedChecks < limits.recoveryUploads;
+    if (!recoveryUploads.available) return false;
+    auto walks = checking.size();
+    uint32_t remaining = PAGE;
+    for (auto* window : completedScans) {
+      if (window->active <= remaining) {
+        remaining -= window->active;
+        --walks;
+      }
+    }
+    return walks < limits.recoveryUploads;
   }
 
   kj::Promise<void> startCheck() {
