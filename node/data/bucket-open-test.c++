@@ -381,6 +381,69 @@ void reacquire(kj::WaitScope& wait) {
   }
 }
 
+// The first two complete walks stop at different positions. A
+// replacement snapshot in the third supersedes both earlier views.
+void movingDirectory(kj::WaitScope& wait) {
+  struct Directory: FacetObjects {
+    enum Case { MOVING, SAME, FAILED_PAGE, REVOKED } scenario;
+    unsigned walks = 0;
+    kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string cursor) {
+      if (cursor.empty()) {
+        ++walks;
+        expect(walks <= 4, "retried a stable gap");
+        if (sends.empty()) {
+          auto stop = walks == 1 || scenario == SAME ? 1u : walks == 2 ? 4u : 5u;
+          objects.clear();
+          objects.emplace(key(FileKey{root, {File::SNAPSHOT, 1, stop, {1, 7}}}), "snapshot");
+          if (walks <= 2) {
+            auto later = walks == 1 ? 3u : 6u;
+            objects.emplace(key(FileKey{root, {File::SMALL_LOG, later, later, {1, 7}}}), "witness");
+          }
+        }
+      } else if (walks == 2 && scenario == FAILED_PAGE) {
+        KJ_FAIL_REQUIRE("unavailable continuation");
+      }
+      return FacetObjects::listPage(std::move(prefix), limit, std::move(cursor));
+    }
+  };
+  for (auto scenario: {Directory::MOVING, Directory::SAME, Directory::FAILED_PAGE, Directory::REVOKED}) {
+    Directory store;
+    store.scenario = scenario;
+    Local local;
+    ShardOpenings holder(shard, 4, term);
+    BucketOpenStore open(store, local, root, term, expected,
+        [](Term epoch) -> kj::Promise<bool> { return epoch == term; }, holder);
+    OpenBoundary boundary(root, term, holder, local, [] { return kj::READY_NOW; },
+        [&](OpenEvent event) -> kj::Promise<void> {
+      if (event.operation == "listing" && scenario == Directory::REVOKED && store.pages == 2)
+        holder.release();
+      return kj::READY_NOW;
+    });
+    if (scenario == Directory::MOVING) {
+      auto result = boundary.select(open).wait(wait);
+      File answer{File::CUT, 6, 6, term};
+      expect(store.walks == 4 && store.sends == std::vector{key(FileKey{root, answer})} &&
+          local.ack && local.sent == answer && result.plan.through == 5 &&
+          result.objects.size() == 2 && result.plan.logs.empty() &&
+          result.plan.snapshot == File{File::SNAPSHOT, 1, 5, {1, 7}}, "served a partial or combined walk");
+    } else {
+      auto error = kj::runCatchingExceptions([&] { (void)boundary.select(open).wait(wait); });
+      expect(error != kj::none && !local.sent && !local.ack && store.sends.empty(),
+          "created a cut on incomplete history");
+      auto reason = KJ_ASSERT_NONNULL(error).getDescription();
+      if (scenario == Directory::SAME) {
+        expect(store.walks == 2 && reason.contains("cannot resolve database history"),
+            "used the later witness as the stop");
+      } else if (scenario == Directory::FAILED_PAGE) {
+        expect(store.walks == 2 && reason.contains("unavailable continuation"),
+            "counted a failed page as a second gap");
+      } else {
+        expect(store.walks == 1 && reason.contains("lost its grant"), "continued after owner loss");
+      }
+    }
+  }
+}
+
 void stagedOpen(kj::WaitScope& wait) {
   for (auto pause: {"cut-before", "cut-after", "serve"}) {
     FacetObjects store;
@@ -681,6 +744,7 @@ int main() {
   deletion(wait);
   cuts(wait);
   authority(wait);
+  movingDirectory(wait);
   stagedOpen(wait);
   lostOpen(wait);
   outstandingCut(wait);

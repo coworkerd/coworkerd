@@ -5,7 +5,8 @@ namespace coworkerd::data {
 kj::Promise<OpenBoundary::Directory> OpenBoundary::capture(OpenStore& store,
     std::optional<File> pending) {
   const auto prefix = databasePrefix(db);
-  for (unsigned pass = 0;; ++pass) {
+  std::optional<uint64_t> previousStop;
+  for (;;) {
     std::vector<ListedObject> objects;
     bool found = false;
     std::string cursor;
@@ -40,7 +41,14 @@ kj::Promise<OpenBoundary::Directory> OpenBoundary::capture(OpenStore& store,
     } while (planner->repeat());
     auto selected = planner->finish();
     if (auto failure = std::get_if<ReadFailure>(&selected)) {
-      if (failure->reason == ReadFailure::GAP && !pass) continue;
+      // A partner can publish behind a page cursor and then ahead
+      // of it. Only the same stop on consecutive complete walks
+      // establishes a gap. Never combine their keys or witnesses.
+      if (failure->reason == ReadFailure::GAP && previousStop != failure->through) {
+        previousStop = failure->through;
+        co_await kj::yield();
+        continue;
+      }
       failStorage("cannot resolve database history");
     }
     co_return Directory{std::move(objects), std::get<ReadPlan>(std::move(selected))};
