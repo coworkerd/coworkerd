@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace coworkerd;
@@ -55,6 +56,8 @@ struct Objects {
   std::string unavailable;
   bool loseReply = false, inFlight = false;
   std::string badLastKey, missingOnDelete;
+  // A GET of this key answers 404 with notFoundBody, whether or not the key exists.
+  std::string notFound, notFoundBody;
   std::optional<kj::Promise<void>> delay;
   std::function<void()> afterCreate;
   std::function<void()> onGet;
@@ -78,8 +81,10 @@ struct Objects {
     reads.push_back(key);
     if (onGet) onGet();
     if (key == unavailable) return ObjectResponse{503, {}};
+    if (key == notFound) return ObjectResponse{404, notFoundBody};
     auto it = bytes.find(key);
-    auto result = it == bytes.end() ? ObjectResponse{404, {}} : ObjectResponse{200, it->second};
+    auto result = it == bytes.end() ? ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"}
+                                    : ObjectResponse{200, it->second};
     if (afterGet) afterGet(key);
     return result;
   }
@@ -162,8 +167,51 @@ void codecs() {
           replace(bytes, std::to_string(UINT64_MAX), "0.0"), bytes + "x", std::string("[]")}) {
     check(!decodeCredential(bad), "bad credential decoded");
   }
+  // Section 10: the version token before rounding. Unknown fields may
+  // repeat, a defined field may not, even with an equal value.
+  auto format = [](std::string_view record, std::string spelling) {
+    return replace(std::string(record), R"("format":1)", R"("format":)" + spelling);
+  };
+  for (auto one : {"1.0", "1e0", "10e-1"}) {
+    auto spelled = decodeCredential(format(bytes, one));
+    check(spelled && encodeCredential(*spelled) == bytes, "format 1 in another spelling");
+  }
+  for (auto other : {"1.00000000000000001", "1."}) check(!decodeCredential(format(bytes, other)), "rounded format");
+  auto extended = decodeCredential(replace(bytes, "{", R"({"extra":1,"extra":[2],)"));
+  check(extended && encodeCredential(*extended) == bytes, "repeated unknown field");
+  // Each defined field, repeated with an equal value before or after the
+  // record's own fields. A member ends where the next defined name starts.
+  auto repeats = [](const std::string& record, std::vector<std::string> names) {
+    std::vector<std::string> result;
+    for (size_t i = 0; i < names.size(); ++i) {
+      auto from = record.find('"' + names[i] + "\":");
+      auto to = i + 1 < names.size() ? record.find(",\"" + names[i + 1] + "\":", from) : record.size() - 1;
+      check(from != record.npos && to != record.npos, "unexpected encoded field");
+      auto member = record.substr(from, to - from);
+      result.push_back("{" + member + "," + record.substr(1));
+      result.push_back(record.substr(0, record.size() - 1) + "," + member + "}");
+    }
+    return result;
+  };
+  for (auto& twice : repeats(bytes, {"format", "tenantId", "keyId", "scope", "secretHash", "description",
+           "createdUnixMs", "expiresUnixMs"})) {
+    check(!decodeCredential(twice), "second defined field with an equal value");
+  }
+  // A skipped field is still JSON: the decoder alone would accept "1.".
+  check(!decodeCredential(replace(bytes, "{", R"({"extra":1.,"extra":2,)")), "malformed number in a skipped field");
   auto revoked = encodeRevocation(mark(token, UINT64_MAX));
+  for (auto one : {"1.0", "1e0"}) {
+    auto spelled = decodeRevocation(format(revoked, one));
+    check(spelled && encodeRevocation(*spelled) == revoked, "revocation format 1 in another spelling");
+  }
+  check(!decodeRevocation(format(revoked, "1.00000000000000001")), "rounded revocation format");
+  auto repeated = decodeRevocation(replace(revoked, "{", R"({"extra":1,"extra":2,)"));
+  check(repeated && encodeRevocation(*repeated) == revoked, "repeated unknown revocation field");
   check(!decodeRevocation(replace(revoked, "}", ",\"revokedUnixMs\":\"1\"}")), "duplicate revocation time");
+  for (auto& twice : repeats(revoked, {"format", "tenantId", "keyId", "revokedUnixMs"})) {
+    check(!decodeRevocation(twice), "second revocation field with an equal value");
+  }
+  check(!decodeRevocation(replace(revoked, "{", R"({"extra":1.,"extra":2,)")), "malformed number in a skipped mark field");
   auto decoded = decodeRevocation(revoked);
   check(decoded && decoded->revokedUnixMs == UINT64_MAX && encodeRevocation(*decoded) == revoked,
       "mark round trip");
@@ -364,6 +412,49 @@ void evidence(kj::WaitScope& wait) {
   objects.loseReply = false;
   rejected(create);
   check(objects.bytes == original, "lost issue reply allowed id reuse");
+}
+
+void notFoundCodes(kj::WaitScope& wait) {
+  // §10: only 404 NoSuchKey proves a key or its mark absent. Any other 404
+  // fails the read and verification, so a revoked key is never accepted.
+  Objects objects;
+  Store store(objects);
+  auto a = synthetic('a');
+  issue(store, TENANT, SCOPE, "unit", 1, 0).wait(wait);
+  revoke(store, mark(a)).wait(wait);
+  auto verifyA = [&] { verify(store, a, SCOPE, 2).wait(wait); };
+  auto failed = [&](auto operation) {
+    auto error = kj::runCatchingExceptions(operation);
+    return error != kj::none && isStorageFailure(KJ_REQUIRE_NONNULL(error));
+  };
+  // The last body has NoSuchKey outside <Code>. Only the parsed code counts.
+  const std::array<std::string, 3> inconclusive{"<Error><Code>NoSuchBucket</Code></Error>", "",
+      "<Error><Message>NoSuchKey</Message></Error>"};
+  check(!verify(store, a, SCOPE, 2).wait(wait), "accepted a revoked key");
+  for (bool revoked : {false, true}) {
+    state::CredentialKey key{TENANT, a.keyId, revoked};
+    auto found = [&] {
+      return revoked ? store.readRevocation(key).wait(wait).has_value() : store.read(key).wait(wait).has_value();
+    };
+    objects.notFound = name(a, revoked);
+    objects.notFoundBody = "<Error><Code>NoSuchKey</Code></Error>";
+    check(!found(), "NoSuchKey must read as absent");
+    for (auto& body : inconclusive) {
+      objects.notFoundBody = body;
+      check(failed(verifyA), "verification passed an inconclusive 404");
+      check(failed([&] { found(); }), "an inconclusive 404 read as absent");
+    }
+  }
+  // The tenant stays active. A listing reads the key, then its mark: a failed
+  // mark read must fail the page rather than list the revoked key as live.
+  objects.notFound = name(a, true);
+  for (auto& body : inconclusive) {
+    objects.notFoundBody = body;
+    std::optional<CredentialPage> page;
+    ListingProgress progress;
+    check(failed([&] { page = listCredentials(store, TENANT, 2, {}, progress).wait(wait); }) && !page,
+        "listed a revoked key as live over an inconclusive 404");
+  }
 }
 
 void deletionDuringListing(kj::WaitScope& wait) {
@@ -644,6 +735,7 @@ int main() {
     missingHint(wait);
     tokens(wait);
     evidence(wait);
+    notFoundCodes(wait);
     deletionDuringListing(wait);
     encodedSize(wait);
     supplementaryText(wait);

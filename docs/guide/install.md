@@ -956,6 +956,7 @@ the API is `/v1/tenants/...` (the control plane, compose's `apiserver` service, 
 | --- | --- | --- |
 | `workers`, `versionsPerWorker` | 100, 50 | In the control plane when a new version is uploaded, and `workers` also when a secret is set for a Worker the tenant does not have yet. When full, delete an inactive version with `cowctl versions delete <version>`, or stop serving a Worker and delete its versions with `cowctl remove --versions`; both ask for confirmation unless `--yes` is given. To free its `workers` quota place, also delete each remaining secret with `cowctl secret delete <NAME>`. A Worker with a Durable Object namespace keeps its place even after the namespace is marked deleting; ask the administrator for a higher `workers` quota. Versions are not cleaned up automatically. |
 | `packageBytes`, `assetFiles`, `assetBytes` | 160 MiB, 20000, 100 MiB | In the control plane on upload |
+| `secretBytes` (0.7) | 2 MiB | Total sealed bytes across Workers, including nonce and tag. Allow space inside the separate [8 MiB manifest bound](../control-plane-api.md#5-quotas-and-limits) for versions and routes |
 | `secrets`, `hostnames` | 1000, 100 | In the control plane when a secret is set or a hostname registered |
 | `logLinesPerSecond`, `logBufferBytes` | 100, 1 MiB | On each node, per tenant (lines over the limit are counted in `[dropped]`; requests are not affected) |
 | `maxWorkerCpuMs`, `maxWorkerMemoryMiB` | 30000, 512 | In the control plane when Worker-level limits are set (the limits themselves: see the end of section 5) |

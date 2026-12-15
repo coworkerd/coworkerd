@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <tuple>
 
 namespace {
 using namespace coworkerd;
@@ -300,6 +301,62 @@ void restoreImage() {
   }
 }
 
+// §4.1: protocol numbers by their tokens before rounding. §5 rule 6: a
+// read-only reader skips repeated unknown fields, never a repeated defined one.
+void tokensAndRepeats() {
+  auto m = base();
+  m.defaultLimits = {123, 456, 789, UINT32_MAX};
+  auto& db = m.databases["copy"];
+  RestorePosition point{databaseRootId(std::string(64, 'e')), 0, 3, 1ull << 63, std::string(64, 'a')};
+  db = {{std::string(64, 'd'), 1, "restoring", 1024},
+      RestoreIntent{"Restore-00000001", std::string(64, 'e'), int64_t(20), point}};
+  const auto bytes = encodeManifest(m, {});
+  auto read = [&](std::string_view from, std::string_view to) {
+    return decodeManifest(replace(bytes, from, to), "org", 1);
+  };
+  // The changed bytes are built first: a fixture that no longer holds
+  // `from` fails the test instead of passing as a refusal.
+  auto refused = [&](std::string_view from, std::string_view to, const char* why) {
+    auto changed = replace(bytes, from, to);
+    refuses([&] { decodeManifest(changed, "org", 1); }, why);
+  };
+  for (auto one: {"1.0", "1e0", "10e-1", "0.1E+1"}) {
+    check(read(R"("format":1,)", std::string(R"("format":)") + one + ',') == m, "format 1 in another spelling");
+  }
+  for (auto other: {"1.00000000000000001", "0.99999999999999999", "1.", "-1"}) {
+    refused(R"("format":1,)", std::string(R"("format":)") + other + ',', "read another format as 1");
+  }
+  check(read(R"("shards":1024)", R"("shards":1.024e3)") == m && read(R"("database":0)", R"("database":-0)") == m &&
+      read(R"("d1Queries":4294967295)", R"("d1Queries":4.294967295e9)") == m, "32-bit field in another spelling");
+  refused(R"("shards":1024)", R"("shards":1024.00000000000001)", "rounded shard count");
+  refused(R"("cpuMs":123)", R"("cpuMs":123.000000000000001)", "rounded limit");
+  refused(R"("d1Queries":4294967295)", R"("d1Queries":4294967295.0000001)", "rounded 32-bit maximum");
+  refused(R"("d1Queries":4294967295)", R"("d1Queries":4294967296)", "32-bit overflow");
+  refused(R"("database":0)", R"("database":1e-400)", "underflow read as zero");
+  refused(R"("packageBytes":"167772160")", R"("packageBytes":167772160)", "byte count as a number");
+  refused(R"("packageBytes":"167772160")", R"("packageBytes":"1.6777216e8")", "byte count with an exponent");
+
+  auto extended = read(R"("writer":)", R"("future":1,"future":[2],"writer":)");
+  check(extended.readOnly && extended.databases == m.databases, "repeated unknown manifest field");
+  extended = read(R"("checksum":)", R"("extension":1,"extension":{"a":2},"checksum":)");
+  check(extended.readOnly && extended.databases.at("copy").restore == db.restore,
+      "repeated unknown field changed the restore position");
+  refused(R"("checksum":"9223372036854775808")", R"("checksum":"9223372036854775808","checksum":"9223372036854775808")",
+      "second checksum with an equal value");
+  refused(R"("shards":1024)", R"("shards":1024,"shards":1024)", "second shard count with an equal value");
+  refused(R"("operationId":"Restore-00000001")",
+      R"("operationId":"Restore-00000001","operationId":"Restore-00000001")", "second operation id");
+  // A skipped field is still JSON: the decoder alone would accept "1.".
+  refused(R"("writer":)", R"("extra":1.,"extra":2,"writer":)", "malformed number in a repeated unknown field");
+  refused(R"("checksum":)", R"("extra":[01],"extra":2,"checksum":)", "malformed nested number");
+
+  // Application numbers keep their value, fractions included.
+  m.outbound = TenantOutbound{"org/policy", "", R"({"rate":0.125,"scale":[0.0015,-2,1e300]})"};
+  auto fractions = encodeManifest(m, {});
+  check(decodeManifest(fractions, "org", 1) == m && fractions.find(R"("rate":0.125)") != fractions.npos,
+      "application fraction lost");
+}
+
 void secrets() {
   const std::array keys{freshKey(), freshKey()};
   SecretIdentity id{"org", "site", "CONFIG"};
@@ -347,6 +404,7 @@ void restoreRoots() {
       auto& db = m.databases["copy"];
       db = {{std::string(64, 'c'), 1, active ? "active" : "restoring", 1024}, {}};
       auto& intent = (active ? db.restoreReceipt : db.restore).emplace();
+      if (active) db.restoredAtUnixMs = 100;
       intent.operationId = "Restore-00000001";
       intent.sourceNamespaceId = std::string(64, 'd');
       RestorePosition root{databaseRootId(intent.sourceNamespaceId), 0, 7, uint64_t{1} << 63, std::string(64, 'b')};
@@ -403,9 +461,13 @@ void restoreReceipts() {
         db.status = status;
         db.restore = reservation ? std::optional(intent) : std::nullopt;
         db.restoreReceipt = receipt ? std::optional(intent) : std::nullopt;
+        db.restoredAtUnixMs = receipt ? std::optional<uint64_t>(100) : std::nullopt;
         auto bytes = replace(pending, R"("status":"restoring")", std::string(R"("status":")") + status + '"');
         if (!reservation) bytes = replace(bytes, object, "null");
-        if (receipt) bytes = replace(bytes, R"("restoreReceipt":null)", R"("restoreReceipt":)" + object);
+        if (receipt) {
+          bytes = replace(bytes, R"("restoreReceipt":null)", R"("restoreReceipt":)" + object);
+          bytes = replace(bytes, R"("restoredAtUnixMs":null)", R"("restoredAtUnixMs":"100")");
+        }
         const bool valid = (db.status == "restoring" && reservation && !receipt) ||
             (db.status == "active" && !reservation) || (db.status == "deleting" && !reservation && !receipt);
         if (!valid) {
@@ -420,7 +482,28 @@ void restoreReceipts() {
       }
     }
   }
+  // Decision 136: the restore time comes exactly with the receipt and is
+  // above zero.
+  db.status = "active";
+  db.restore.reset();
+  db.restoreReceipt = intent;
+  db.restoredAtUnixMs = 100;
+  const auto restored = encodeManifest(m, {});
+  check(decodeManifest(restored, "org", 1) == m, "restore time did not round trip");
+  const auto time = std::string(R"("restoredAtUnixMs":"100")");
+  for (auto [receipt, at, bytes]: {
+           std::tuple{true, std::optional<uint64_t>(), replace(restored, time, R"("restoredAtUnixMs":null)")},
+           std::tuple{true, std::optional<uint64_t>(0), replace(restored, time, R"("restoredAtUnixMs":"0")")},
+           std::tuple{false, std::optional<uint64_t>(100),
+               replace(restored, R"("restoreReceipt":)" + object, R"("restoreReceipt":null)")}}) {
+    db.restoreReceipt = receipt ? std::optional(intent) : std::nullopt;
+    db.restoredAtUnixMs = at;
+    refuses([&] { encodeManifest(m, {}); }, "wrote a restore time apart from its receipt");
+    refuses([&] { decodeManifest(bytes, "org", 1); }, "read a restore time apart from its receipt");
+  }
+  db.restoredAtUnixMs.reset();
   for (auto bytes: {replace(pending, R"(,"restoreReceipt":null)", ""),
+                    replace(pending, R"(,"restoredAtUnixMs":null)", ""),
                     replace(pending, R"("restore":)" + object + ',', ""),
                     replace(pending, R"("operationId":"Restore-00000001",)", ""),
                     replace(pending, R"("restore":)", R"("operationId":"Restore-00000001","restore":)")}) {
@@ -456,6 +539,7 @@ void restoreReceipts() {
     for (bool secondActive: {false, true}) {
       auto set = [&](DatabaseEntry& entry, char id, bool active) -> RestoreIntent& {
         entry = {{std::string(64, id), 1, active ? "active" : "restoring", 1024}, {}};
+        if (active) entry.restoredAtUnixMs = 100;
         return (active ? entry.restoreReceipt : entry.restore).emplace(intent);
       };
       set(db, 'c', firstActive);
@@ -764,15 +848,41 @@ void content() {
     check(!verifyContent(bad), "corrupt bytes");
     refuses([&] { graph.references(bad); }, "walked unverified object");
   }
-  for (auto obj: {def, dir}) {
-    obj.bytes.insert(1, "\"future\":false,");
+  for (auto field: {"\"future\":false,", "\"future\":false,\"future\":false,"}) {
+    for (auto obj: {def, dir}) {
+      obj.bytes.insert(1, field);
+      obj.key.hash = sha256Hex(obj.bytes);
+      check(!verifyContent(obj), "ignored unknown or repeated unknown hashed field");
+    }
+  }
+  for (auto [obj, field]: {std::pair{def, "\"workerId\":\"org/site\","}, {dir, "\"format\":1,"}}) {
+    obj.bytes.insert(1, field);
     obj.key.hash = sha256Hex(obj.bytes);
-    check(!verifyContent(obj), "ignored unknown hashed field");
+    check(!verifyContent(obj), "repeated defined hashed field");
+  }
+  for (auto obj: {def, dir}) {
+    obj.bytes = replace(obj.bytes, "\"format\":1", "\"format\":1.00000000000000001");
+    obj.key.hash = sha256Hex(obj.bytes);
+    check(!verifyContent(obj), "rounded hashed format");
   }
   for (auto obj: {def, dir}) {
     obj.bytes = replace(obj.bytes, "\"format\":1", "\"format\":2");
     obj.key.hash = sha256Hex(obj.bytes);
     check(!verifyContent(obj), "unknown hashed format");
+  }
+  // An optional count converts exactly, by its token (§4.1).
+  for (auto [spelled, accepted] : {std::pair{"11e0", true}, {"1.1e1", true}, {"11.0000000000000001", false},
+           {"11.", false}}) {
+    auto copy = def;
+    copy.bytes = replace(copy.bytes, R"("subrequestLimit":11})", std::string(R"("subrequestLimit":)") + spelled + "}");
+    copy.key.hash = sha256Hex(copy.bytes);
+    if (accepted) {
+      auto read = readDefinition(copy);
+      check(read.subrequestLimit == 11 && read.definitionHash == copy.key.hash, spelled);
+    } else {
+      refuses([&] { readDefinition(copy); }, spelled);
+      check(!verifyContent(copy), spelled);
+    }
   }
   auto escaped = def;
   escaped.bytes = replace(escaped.bytes, "org/site", R"(org\/site)");
@@ -1036,6 +1146,7 @@ int main() {
     restart();
     roundTrip();
     restoreImage();
+    tokensAndRepeats();
     restoreRoots();
     restoreReceipts();
     deletionProgress();
