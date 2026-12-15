@@ -5,11 +5,11 @@
 #include <kj/debug.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <limits>
 #include <set>
 #include <stdexcept>
-#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -37,7 +37,7 @@ bool empty(const UsageCounts& c) {
 struct Latest {
   uint64_t revision = 0, legacyTime = 0;
   UsageCounts counts;
-  bool conflict = false;
+  bool conflict = false, expired = false;
 };
 bool equalCounts(const UsageCounts& a, const UsageCounts& b) {
   return std::tie(a.requests, a.logLines, a.egressBytes, a.cpuMs, a.isolateMs) ==
@@ -109,44 +109,57 @@ kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, Usage
   for (auto& [id, best] : selected) {
     if (best.revision || !best.conflict) continue;
     auto exact = co_await source.rereadLegacy(state::HourlyUsageKey{id.node, id.hour});
-    if (!exact || exact->nodeId != id.node || exact->hour != id.hour) continue;
-    auto it = exact->tenants.find(id.tenant);
-    if (it == exact->tenants.end()) continue;
-    best = {0, exact->updatedAtUnixMs, it->second};
+    if (!exact) co_return std::nullopt;
+    if (!exact->hour || exact->hour->nodeId != id.node || exact->hour->hour != id.hour) continue;
+    auto it = exact->hour->tenants.find(id.tenant);
+    if (it == exact->hour->tenants.end()) continue;
+    best = {0, exact->hour->updatedAtUnixMs, it->second};
   }
 
   // Read the durable cutoff after the last page and every reread. A sweep
   // can seal an hour between reading its legacy value and looking up its
   // replacement. Both forms expire at that seal, independent of physical
-  // deletion order. Count every node whose retention prefix is listed,
-  // even one whose rows cleanup already removed. Check an explicit owner
-  // even on an empty page.
-  std::set<std::string> nodes;
-  if (query.node) {
-    nodes.insert(*query.node);
-  } else {
-    auto listed = co_await source.retentionNodes();
-    if (!listed) co_return std::nullopt;
-    for (auto& node : *listed) {
-      state::nodePrefix(node);
-      nodes.insert(std::move(node));
-    }
-    for (const auto& [id, best] : selected) nodes.insert(id.node);
-  }
-  // UsageId sorts by node first, so one pass covers all its hours.
+  // deletion order. Check an explicit owner even on an empty page.
+  auto observe = [&](const std::string& owner, const std::string& bound) {
+    if (!bound.empty()) state::key(state::HourlyUsageKey{owner, bound});
+    if (writerCutoff) *writerCutoff = std::max(*writerCutoff, bound);
+    result.bound = std::max(result.bound, bound);
+  };
+  // UsageId sorts by node first, so one read covers all hours of a node.
+  // Mark expired rows and remove them only after discovery below, which
+  // skips the nodes read here.
   auto it = selected.begin();
-  for (const auto& owner : nodes) {
+  while (query.node || it != selected.end()) {
+    const auto owner = query.node ? *query.node : it->first.node;
     auto bound = co_await source.readBound(owner);
     if (!bound) co_return std::nullopt;
-    if (!bound->empty()) state::key(state::HourlyUsageKey{owner, *bound});
-    if (writerCutoff) *writerCutoff = std::max(*writerCutoff, *bound);
-    result.bound = std::max(result.bound, *bound);
-    while (it != selected.end() && it->first.node < owner) ++it;
-    while (it != selected.end() && it->first.node == owner) {
-      if (it->first.hour < *bound) it = selected.erase(it);
-      else ++it;
+    observe(owner, *bound);
+    for (; it != selected.end() && it->first.node == owner; ++it) {
+      if (it->first.hour < *bound) it->second.expired = true;
     }
+    if (query.node) break;
   }
+  // Count every other node whose retention prefix is listed, even one whose
+  // rows cleanup already removed, one listing page at a time.
+  if (!query.node) {
+    ListingProgress nodeProgress(ListingProgress::Scope::INCREMENTAL);
+    std::string next;
+    do {
+      auto listed = co_await source.retentionNodes(next);
+      if (!listed) co_return std::nullopt;
+      nodeProgress.advance(listed->next);
+      for (const auto& owner : listed->nodes) {
+        state::nodePrefix(owner);
+        auto found = selected.lower_bound(UsageId{owner, {}, {}});
+        if (found != selected.end() && found->first.node == owner) continue;
+        auto bound = co_await source.readBound(owner);
+        if (!bound) co_return std::nullopt;
+        observe(owner, *bound);
+      }
+      next = std::move(listed->next);
+    } while (!next.empty());
+  }
+  std::erase_if(selected, [](const auto& entry) { return entry.second.expired; });
 
   // A replacement or a strictly newer observation can resolve a tie
   // on a later page. Require independent proof for any remaining legacy row.
@@ -199,6 +212,11 @@ std::optional<UsageListing> UsageSweep::expiredUsage(const std::optional<UsageLi
   return remove;
 }
 
+namespace {
+// Process-wide, so that a view refuses a reply for a view it replaced.
+std::atomic<uint64_t> readTickets{0};
+}  // namespace
+
 TenantAccounting::TenantAccounting(AccountingSource& source, std::string node,
     uint64_t nowMs, uint32_t retentionHours, size_t dirtyLimit)
     : source(source), node(std::move(node)), dirtyLimit(dirtyLimit) {
@@ -245,14 +263,18 @@ bool TenantAccounting::logs(std::string tenant, std::string hour, LogCursor& cur
   return true;
 }
 
-bool TenantAccounting::admits(const std::string& tenant, const std::string& hour) const {
-  return pending.size() < dirtyLimit || pending.contains({node, hour, tenant});
-}
-
-std::vector<UsageId> TenantAccounting::dirty(size_t limit, const std::optional<UsageId>& after) const {
+std::vector<UsageId> TenantAccounting::flushBatch(size_t limit) {
   std::vector<UsageId> rows;
-  auto it = after ? pending.upper_bound(*after) : pending.begin();
-  for (; it != pending.end() && rows.size() < limit; ++it) rows.push_back(it->first);
+  if (!limit || pending.empty()) return rows;
+  auto it = passCursor ? pending.upper_bound(*passCursor) : pending.end();
+  if (it == pending.end() || passEnd < it->first) {
+    // The pass is over. New identities after its end wait for this one.
+    passEnd = pending.rbegin()->first;
+    it = pending.begin();
+  }
+  for (; it != pending.end() && !(passEnd < it->first) && rows.size() < limit; ++it)
+    rows.push_back(it->first);
+  passCursor = rows.back();
   return rows;
 }
 
@@ -300,36 +322,28 @@ StorageContributions::StorageContributions(std::string tenant, std::string local
   state::nodePrefix(this->local);
 }
 
+uint64_t StorageContributions::startRead() {
+  auto ticket = ++readTickets;
+  outstanding.insert(ticket);
+  return ticket;
+}
+
 void StorageContributions::refresh(const StorageFacts& facts) {
   if (facts.tenant != tenant) throw std::invalid_argument("wrong storage tenant");
-  std::set<std::string_view> listed;
-  for (const auto& fact : facts.owners) {
-    state::nodePrefix(fact.node);
-    listed.insert(fact.node);
-  }
-  // A read older than a reclamation may still carry the reclaimed node.
-  const bool admitsNew = facts.discovery >= reclaimedAt;
+  for (const auto& fact : facts.owners) state::nodePrefix(fact.node);
+  if (!outstanding.erase(facts.discovery)) throw std::invalid_argument("unknown storage read");
   if (facts.discovery >= discovery) {
     discovery = facts.discovery;
     complete = facts.complete;
   }
   for (const auto& fact : facts.owners) {
     if (fact.node == local && !fact.retired) continue;
-    auto it = peers.find(fact.node);
-    if (it == peers.end()) {
-      if (fact.retired && fact.node != local) {
-        // Nothing to retire. An older read must not add the node later.
-        reclaimedAt = std::max(reclaimedAt, facts.discovery);
-        continue;
-      }
-      if (!fact.retired && !admitsNew) continue;
-      it = peers.try_emplace(fact.node, Peer{OwnerFact{fact.node, false, {}}}).first;
-    }
-    auto& peer = it->second;
+    auto& peer = peers.try_emplace(fact.node, Peer{OwnerFact{fact.node, false, {}}}).first->second;
     if (fact.retired && !peer.fact.retired) {
       peer.fact.retired = true;
       peer.fact.sample.reset();
-      peer.retiredAt = facts.discovery;
+      // Any read started so far may have observed the node before.
+      peer.retiredBefore = readTickets + 1;
     }
     if (peer.fact.retired || !fact.sample) continue;
     const auto& s = *fact.sample;
@@ -337,16 +351,12 @@ void StorageContributions::refresh(const StorageFacts& facts) {
     if (!sample || std::tie(s.epoch, s.sequence) > std::tie(sample->epoch, sample->sequence))
       sample = s;
   }
-  // Reclaim a retired id once a complete, later read no longer lists it.
-  // The local node stays retired for good.
-  if (!facts.complete) return;
+  // Reclaim a retired id once no read started before the view learned of
+  // the retirement is outstanding. The local node stays retired for good.
+  const uint64_t oldest = outstanding.empty() ? UINT64_MAX : *outstanding.begin();
   std::erase_if(peers, [&](const auto& entry) {
     const auto& [node, peer] = entry;
-    if (node == local || !peer.fact.retired || facts.discovery <= peer.retiredAt ||
-        listed.contains(node))
-      return false;
-    reclaimedAt = std::max(reclaimedAt, facts.discovery);
-    return true;
+    return node != local && peer.fact.retired && oldest >= peer.retiredBefore;
   });
 }
 

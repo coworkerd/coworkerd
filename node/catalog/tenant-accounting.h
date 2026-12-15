@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,14 @@ struct UsagePage {
   std::string next;  // empty only at end
 };
 
+struct NodeListing {
+  std::vector<std::string> nodes;
+  std::string next;
+};
+struct LegacyReread {
+  std::optional<NodeUsageHour> hour;
+};
+
 class AccountingSource {
 public:
   virtual ~AccountingSource() noexcept(false) = default;
@@ -61,12 +70,14 @@ public:
   // without a marker, or nullopt on uncertainty.
   virtual kj::Promise<std::optional<std::string>> readBound(std::string node) = 0;
   // After paging, list every node with a `usage-retention/` prefix, live,
-  // offline or retired, with or without usage rows. Extra node ids are
-  // harmless. Return nullopt unless the listing is complete.
-  virtual kj::Promise<std::optional<std::vector<std::string>>> retentionNodes() = 0;
+  // offline or retired, with or without usage rows, one bounded page after
+  // `after` (empty for the first). An empty `next` ends the listing. Extra
+  // node ids are harmless. Return nullopt unless the page is complete.
+  virtual kj::Promise<std::optional<NodeListing>> retentionNodes(std::string after) = 0;
   // One authoritative read of a legacy hour after paging, for a tie at the
-  // latest timestamp. Return nullopt if the read fails or finds no object.
-  virtual kj::Promise<std::optional<NodeUsageHour>> rereadLegacy(state::HourlyUsageKey) = 0;
+  // latest timestamp. Return nullopt if the read fails, which fails the
+  // query, and an empty `hour` if the store confirms the object absent.
+  virtual kj::Promise<std::optional<LegacyReread>> rereadLegacy(state::HourlyUsageKey) = 0;
   // Synchronous notification for each nonzero charge rejected by retention,
   // including deltas from logs(). The default writes a node diagnostic.
   // An override must log without reentering the ledger or retaining references.
@@ -91,10 +102,12 @@ struct HourlyTotal {
   bool complete;
 };
 
-// One slot per node and hour of the queried tenant, about 20 MiB in all.
-// Ordinary traffic reaches this bound when one tenant runs on 88 or more
-// nodes in every hour of a 745-hour query. A larger selection is reported
-// incomplete. Continuations keep one 32-byte digest each, at most 131,072.
+// One slot per node and hour of the queried tenant, about 35 MiB in all
+// with 255-byte node ids and 63-byte tenant ids. Ordinary traffic reaches
+// this bound when one tenant runs on 88 or more nodes in every hour of a
+// 745-hour query. A larger selection is reported incomplete. Each listing
+// keeps one 32-byte digest per continuation, at most 131,072. Nodes with
+// only a retention marker are read one listing page at a time.
 constexpr size_t USAGE_SCAN_LIMIT = 65536;
 
 // No membership filter. Hours in order. An incomplete read, a failed bound
@@ -128,9 +141,14 @@ struct LogCursor {
   uint64_t sequence = 0, epoch = 0, kept = 0;
 };
 
-// Ordinary traffic reaches this bound only while writes fail: a node serving
-// 1,000 tenants each hour fills it after about 65 hours. Each dirty
-// tenant-hour holds under 1 KiB, about 64 MiB at the limit.
+// Dirty tenant-hours at which new tenant loads are refused. Loaded tenants
+// keep serving, each adding at most one tenant-hour per hour, and the flush
+// pass after a sweep attempt drops hours before the retention cutoff. So
+// the ledger holds at most this many plus 745 per loaded tenant, under
+// 1 KiB each. Ordinary traffic reaches the bound when 65,536 tenant-hours
+// wait for their writes: while writes fail, a node serving 1,000 tenants
+// each hour fills it after about 65 hours; with working writes, only when
+// 65,536 distinct tenants charge before the first flush completes.
 constexpr size_t DIRTY_LIMIT = 65536;
 
 // Node lifetime, one event loop. Never holds a catalog entry. Pass deltas
@@ -142,12 +160,12 @@ public:
   // the format limit use the maximum retention of 31 days.
   TenantAccounting(AccountingSource&, std::string node, uint64_t nowMs, uint32_t retentionHours,
       size_t dirtyLimit = DIRTY_LIMIT);
-  // Admission policy. charge() and logs() never drop an accepted delta, so
-  // check the current hour before accepting new work for a tenant. A tenant
-  // already dirty in that hour is admitted. A new one waits until flushes
-  // bring the dirty tenant-hours below the limit. Work admitted earlier can
-  // exceed the limit by its own charges.
-  bool admits(const std::string& tenant, const std::string& hour) const;
+  // Admission policy (bucket-format §7.2). A loaded tenant is never refused
+  // for usage: charge() and logs() keep every delta, also across an outage
+  // and an hour rollover. Before loading a tenant that is not loaded, check
+  // admitsLoad() and refuse the load with the store-unavailable answer when
+  // it returns false.
+  bool admitsLoad() const { return pending.size() < dirtyLimit; }
   uint32_t retentionHours() const { return keepMs / 3600000; }
   // Advance the ledger cutoff and establish the writer fence before
   // starting any listing. On failure retry before reading page one.
@@ -157,12 +175,17 @@ public:
   // On a gap, retain the reply at the sampler and retry it in order.
   [[nodiscard]] bool logs(std::string tenant, std::string hour, LogCursor&,
       uint64_t sequence, uint64_t epoch, uint64_t kept);
-  // Snapshot at most `limit` dirty identities after `after`, oldest hour
-  // first. Continue the next pass from the last one returned and start
-  // again from the beginning on an empty result, so one failing row cannot
-  // starve the others. Concurrent charges remain dirty. Retry false or
-  // failed calls on a later pass.
-  std::vector<UsageId> dirty(size_t limit = SIZE_MAX, const std::optional<UsageId>& after = {}) const;
+  // Dirty tenant-hours, including rows whose write is in flight.
+  size_t dirtyCount() const { return pending.size(); }
+  bool isDirty(const UsageId& id) const { return pending.contains(id); }
+  // The next identities of the current flush pass, at most `limit`, oldest
+  // hour first. A pass ends after the last identity dirty when it started,
+  // and the next call starts a new pass from the first identity. So a row
+  // dirtied again behind the pass, or one that failed, waits only for the
+  // current pass, however many new identities arrive. Concurrent charges
+  // remain dirty. Retry false or failed calls on a later pass. Empty when
+  // nothing is dirty.
+  std::vector<UsageId> flushBatch(size_t limit);
   kj::Promise<bool> flush(UsageId id);
 
 private:
@@ -177,6 +200,8 @@ private:
   size_t dirtyLimit;
   std::string cutoff;
   std::map<UsageId, Pending> pending;
+  std::optional<UsageId> passCursor;
+  UsageId passEnd;
 };
 
 struct OwnerSample {
@@ -189,7 +214,7 @@ struct OwnerFact {
 };
 struct StorageFacts {
   std::string tenant;
-  uint64_t discovery;  // monotonic read ticket assigned before I/O
+  uint64_t discovery;  // ticket from StorageContributions::startRead()
   bool complete;
   std::vector<OwnerFact> owners;
 };
@@ -203,16 +228,19 @@ struct StorageTotal {
 // One tenant per view. Inject membership and publications independently of
 // tenant loads. Retain the last sample until positive retirement, including
 // across a failed read. Rehydrate from published facts on process start.
-// The source assigns tickets in read order, reports a node retired once its
-// retirement record exists and never reports a sample for a retired node.
-// Retirement drops the sample at once and keeps only the node id. The id
-// is reclaimed when a complete refresh with a later ticket no longer lists
-// the node. A refresh older than that one, or older than one that reported
-// an unknown node retired, cannot add a node. So a delayed publication
-// cannot restore a retired contribution, before or after a restart.
+// The source reports a node retired once its retirement record exists and
+// never reports a sample for a retired node. A read that started before the
+// view learned of a retirement can still carry the node's earlier sample.
+// So retirement drops the sample at once and keeps the node id until every
+// such read has been delivered, then reclaims it.
 class StorageContributions {
 public:
   StorageContributions(std::string tenant, std::string local);
+  // Take a ticket immediately before a read's first I/O and deliver it to
+  // refresh() exactly once, a failed read as an incomplete refresh without
+  // owners. Tickets are unique in the process, so refresh() refuses a reply
+  // meant for a view that a restart replaced.
+  uint64_t startRead();
   void refresh(const StorageFacts&);
   // Supply live local bytes at commit. Remote values reserve nothing.
   StorageTotal atCommit(uint64_t localBytes) const;
@@ -223,11 +251,12 @@ public:
 private:
   struct Peer {
     OwnerFact fact;
-    uint64_t retiredAt = 0;
+    uint64_t retiredBefore = 0;  // the first ticket started after learning of it
   };
   std::string tenant, local;
-  uint64_t discovery = 0, reclaimedAt = 0;
+  uint64_t discovery = 0;
   bool complete = false;
+  std::set<uint64_t> outstanding;
   std::map<std::string, Peer> peers;
 };
 
