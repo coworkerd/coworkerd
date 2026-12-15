@@ -885,6 +885,38 @@ void numericTokens() {
     check(decodeStart(deep, FORMAT).has_value() == (depth == 63), "JSON nesting boundary");
   }
   check(!decodeStart(R"({"format":7,"start":"open","extra":0,"extra":1})", FORMAT), "duplicate unknown");
+  // The format matches the marker's token exactly, as in bucket-format.md
+  // section 11, even where binary64 cannot tell neighbours apart.
+  auto record = proposal(A, {"b", "c"});
+  const Release release{SHARD, record.number, A};
+  constexpr uint64_t exact = uint64_t{1} << 53;
+  for (uint64_t format : {exact - 1, exact, exact + 1, UINT64_MAX}) {
+    auto start = encodeStart(Start::VOID, format);
+    auto term = encodeTerm(record, format);
+    auto released = encodeRelease(release, format);
+    auto read = decodeRelease(released, format);
+    check(decodeStart(start, format) == Start::VOID && decodeTerm(term, format) == record && read &&
+        encodeRelease(*read, format) == released, "format near or above 2^53");
+    for (uint64_t other : {format - 1, format + 1}) {
+      if (other == 0) continue;  // UINT64_MAX + 1
+      check(!decodeStart(start, other) && !decodeTerm(term, other) && !decodeRelease(released, other),
+          "format compared after rounding");
+    }
+  }
+  // Format 0 is no marker: no record is written or read with it.
+  invalid([&] { encodeStart(Start::OPEN, 0); });
+  invalid([&] { encodeTerm(record, 0); });
+  invalid([&] { encodeRelease(release, 0); });
+  auto zero = [](std::string bytes) { return replace(bytes, R"("format":7)", R"("format":0)"); };
+  auto released = encodeRelease(release, FORMAT);
+  check(!decodeStart(zero(encodeStart(Start::OPEN, FORMAT)), 0) && !decodeTerm(zero(bytes), 0) &&
+      !decodeRelease(zero(released), 0), "record with format 0");
+  // Integer fields are plain digits in every record.
+  for (auto spelled : {"7e0", "7.0", "07"}) {
+    check(!decodeRelease(replace(released, R"("format":7)", std::string(R"("format":)") + spelled), FORMAT) &&
+        !decodeStart(replace(encodeStart(Start::OPEN, FORMAT), R"("format":7)", std::string(R"("format":)") + spelled),
+            FORMAT), spelled);
+  }
   check(!decodeTerm(replace(bytes, "takeover", R"(bad\u0000reason)"), FORMAT), "NUL in reason");
 }
 
