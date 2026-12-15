@@ -148,6 +148,9 @@ export function checkBucketRecovery(events, open, { prefix, cut, through, files 
   const serve = one('serve');
   assert.ok(first.sequence < answer.sequence && answer.sequence < serve.sequence, 'cut outside open');
   assert.equal(answer.detail.key, cut.key, 'wrong cut key');
+  // This first access replays only the predecessor's files. Its last
+  // commit must lie strictly below the new term's first position.
+  assert.equal(cut.start, through + 1n, 'wrong cut boundary for recovered history');
   assert.equal(answer.detail.start, cut.start, 'wrong cut boundary');
   assert.equal(serve.detail.through, through, 'wrong recovery position');
 

@@ -5,7 +5,7 @@ import { checkBucketRecovery } from './takeover.mjs';
 
 const open = { case: 'takeover', node: 'owner', position: 'root', attempt: 2, instance: 'new', term: 3n };
 const history = {
-  prefix: 'root/', cut: { key: 'root/cut', start: 4n }, through: 4n,
+  prefix: 'root/', cut: { key: 'root/cut', start: 5n }, through: 4n,
   files: new Map([
     ['root/base', { etag: '"base"', size: 100 }],
     ['root/log', { etag: '"log"', size: 60 }],
@@ -22,7 +22,7 @@ async function trace(offsets = [0]) {
       const count = offsets.length === 1 ? 3 : 1;
       await emit('listing', { ...parent, key: 'root/', offset, count }, 'page-' + i);
     }
-    await emit('cut-answer', history.cut);
+    await emit('cut-answer', { key: 'root/cut', start: 5n });
     await emit('read', { ...parent, key: 'root/base', etag: '"base"', ifMatch: '"base"',
       begin: 0, end: 100 }, 'base');
     // Overlapping responses in reverse order cover the whole log.
@@ -52,7 +52,12 @@ test('cold takeover binds the listing, cut and service to the same opening', asy
   const repeated = await trace([0, 0]);
   assert.throws(() => check(repeated), /missing directory/);
   assert.throws(() => check(change('cut-answer', { key: 'other/cut' })), /cut key/);
-  assert.throws(() => check(change('cut-answer', { start: 5n })), /cut boundary/);
+  for (const start of [4n, 6n]) {
+    const wrong = change('cut-answer', { start });
+    assert.throws(() => check(wrong), /cut boundary/);
+    assert.throws(() => checkBucketRecovery(wrong, open, { ...history, cut: { ...history.cut, start } }),
+      /cut boundary/);
+  }
   assert.throws(() => check(change('serve', { through: 3n })), /recovery position/);
   for (const [op, sequence, message] of [
     ['cut-answer', 1, /cut outside/], ['serve', 3, /cut outside/],
