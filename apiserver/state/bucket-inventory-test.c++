@@ -1,4 +1,5 @@
 #include "bucket-inventory.h"
+#include "bucket-maintenance.h"
 #include "bucket-test-support.h"
 
 #include <capnp/message.h>
@@ -149,6 +150,12 @@ struct Store {
     return kj::READY_NOW;
   }
   kj::Promise<std::string> repair(std::string id, std::string token, uint32_t limit) {
+    if (id == DEFAULT_TENANT) {
+      check(token.empty(), "continued a system repair");
+      co_await checkWriter();
+      co_await publishCurrent(ManifestKey{id, views.at(id).revision});
+      co_return std::string();
+    }
     check(limit == 2, "wrong repair page size");
     work.push_back("repair/" + id + "/" + token);
     co_return token.empty() ? "more" : "";
@@ -869,6 +876,45 @@ void permanentMarks(kj::WaitScope& wait) {
       "pruned a permanently deleted tenant or skipped an all-deleted inventory");
 }
 
+void maintenanceBinding(kj::WaitScope& wait) {
+  struct Sink: Store {
+    void reportMissing(std::string, std::string, std::string, CodeKey) { check(false, "missing version"); }
+    void reportDeleted(std::string, std::string) { check(false, "missing registration"); }
+  } sink;
+  fixture::Rig r;
+  r.seed();
+  r.o.date = 101000;
+  auto m = r.o.revision(1);
+  for (auto revision: {2, 3}) {
+    m.revision = revision;
+    r.o.seed(m);
+  }
+  r.o.data[key(TenantIdKey{"gone", true})] = encodeDeletion(TenantDeletion{"gone", 40});
+  r.o.add({fixture::other, "gone", NamespaceRegistration::DATABASE, 1024, 7});
+  BucketMaintenance io(r.names, sink, 500);
+  BucketInventory<Sink> source(sink, r.names.tenants, io.jobs);
+  source.sweepAll(InventoryAdmin{}, r.registry, 100).wait(wait);
+  check(!r.o.data.contains(key(ManifestKey{"a", 1})) && r.o.data.contains(key(ManifestKey{"a", 2})) &&
+      r.o.data.contains(key(ManifestKey{"a", 3})) && r.o.data.contains(key(NamespaceKey{fixture::other, true})) &&
+      r.o.count("stop " + fixture::other) == 1, "lost prune or permanent-mark pass");
+
+  fixture::Rig system;
+  system.seed(DEFAULT_TENANT);
+  auto current = key(ManifestKey{DEFAULT_TENANT, {}});
+  system.o.afterPut = [&](const std::string& name) {
+    if (name != current || decodeCurrentHint(CurrentHint::TENANT, system.o.data.at(name)) != 1) return;
+    auto next = decodeManifest(system.o.data.at(key(ManifestKey{DEFAULT_TENANT, 1})), DEFAULT_TENANT, 1);
+    next.revision = 2;
+    system.o.seed(next);
+  };
+  BucketMaintenance repair(system.names, sink, 500);
+  BucketInventory<Sink> service(sink, system.names.tenants, repair.jobs);
+  TenantInventory inventory(service, 100);
+  inventory.maintain(InventoryAdmin{}, InventoryJob::REPAIR).wait(wait);
+  check(decodeCurrentHint(CurrentHint::TENANT, system.o.data.at(current)) == 2 && sink.hints.empty(),
+      "system hint repair published a stale revision");
+}
+
 void reports(kj::WaitScope& wait) {
   Store s;
   auto& view = s.views.at("a");
@@ -941,5 +987,6 @@ int main() {
   usageBudget(wait);
   maintenance(wait);
   permanentMarks(wait);
+  maintenanceBinding(wait);
   reports(wait);
 }

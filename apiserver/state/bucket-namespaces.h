@@ -86,6 +86,7 @@ public:
 
 private:
   template <typename> friend class BucketRegistry;
+  template <typename, typename> friend class BucketMaintenance;
 
   // A late result is terminal for this operation even when rereading
   // fails. The caller can start a new decision against the current state.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bucket-content.h"
 #include "tenant-inventory.h"
 #include "usage-response.h"
 #include "state/usage-history.h"
@@ -195,9 +196,11 @@ public:
   }
 
   kj::Promise<void> repairSystemHint(uint64_t revision) override {
-    co_await storage.checkWriter();
-    state::ManifestKey hint{DEFAULT_TENANT, revision};
-    co_await storage.publishCurrent(std::move(hint));
+    KJ_REQUIRE(revision, "unverified system hint");
+    // The admitted view can be overtaken while we wait. Repair rereads
+    // the authoritative head and corrects a stale publication.
+    auto token = co_await jobs.repair(DEFAULT_TENANT, {}, 1000);
+    requireStorage(token.empty(), "unfinished system hint repair");
   }
 
   // Run one administrative pass with the same maintenance instance. The
@@ -229,32 +232,7 @@ public:
   }
 
   kj::Promise<bool> references(const state::Manifest& view, const state::CodeKey& candidate) override {
-    requireStorage(candidate.tenantId == view.tenantId, "foreign inventory candidate");
-    // Retain only names while checking this revision. A missing or corrupt
-    // branch cannot establish that a deferred candidate is unreferenced.
-    state::ManifestContentGraph graph;
-    auto pending = graph.references(view);
-    std::set<std::string> seen;
-    while (!pending.empty()) {
-      auto ref = std::move(pending.back());
-      pending.pop_back();
-      auto name = state::key(ref);
-      requireStorage(ref.tenantId == view.tenantId && ObjectStore::stateKey(name, false),
-          "invalid tenant content key");
-      if (!seen.insert(std::move(name)).second) continue;
-      auto stored = co_await storage.fetch(ref);
-      requireStorage(stored && stored->content.key == ref, "missing or mismatched tenant content");
-      auto& object = stored->content;
-      if (ref.kind == state::CodeKey::DEFINITION)
-        requireStorage(state::matchesDefinition(view, object), "wrong tenant definition");
-      // The graph verifies the digest even for terminal modules and assets.
-      try {
-        for (auto& child: graph.references(object)) pending.push_back(std::move(child));
-      } catch (const std::invalid_argument&) {
-        failStorage("corrupt tenant content");
-      }
-    }
-    co_return seen.contains(state::key(candidate));
+    return contentReferences(storage, view, candidate);
   }
 
   kj::Promise<std::optional<uint64_t>> ageMs(state::CodeKey key) override {

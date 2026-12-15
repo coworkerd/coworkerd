@@ -55,6 +55,7 @@ struct Objects final: MarkerStore, ChangeStore {
   std::optional<ObjectResponse> afterRemoval;
   std::function<void(std::string)> afterCreate, beforeDelete, beforeRead;
   std::function<void()> onList, onUploads;
+  std::function<std::optional<ObjectListingPage>(std::string, uint32_t, std::string)> listing;
   std::optional<ObjectResponse> removeReply;
 
   kj::Promise<std::optional<Bucket>> read() override { co_return marker; }
@@ -120,6 +121,10 @@ struct Objects final: MarkerStore, ChangeStore {
     ObjectListingPage page;
     check(delimiter.empty() && limit > 0, "invalid listing");
     events.push_back("list " + p);
+    if (listing) {
+      auto custom = listing(p, limit, token);
+      if (custom) co_return std::move(*custom);
+    }
     if (p == namespacesPrefix() && cycle) {
       check(++pages <= 4, "continued beyond repeated token");
       page.nextToken = token == "A" ? "B" : "A";
