@@ -79,6 +79,8 @@ struct PartnerLimits {
 struct PartnerActivity {
   uint64_t liveStreams, pendingFences, settlementVisits;
   uint64_t retainedAppends, retainedBytes, pendingScopes;
+  // Lifetime queue insertions and transfers of a slot to a waiting publisher.
+  uint64_t queuedUploads = 0, slotHandoffs = 0;
 };
 struct RecoveryPage {
   std::vector<PartnerRecovery> positions;
