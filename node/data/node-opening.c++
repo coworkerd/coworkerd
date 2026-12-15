@@ -429,8 +429,7 @@ ObjectSizeHooks NodeGrant::sizeHooks(const NodeImage& source, ObjectSizeHooks ho
   hooks.cold = [grant, object, term, allowed, slot = std::move(slot), emptyPageSize](
       Database db, Term epoch) -> kj::Promise<DatabaseSize> {
     KJ_REQUIRE(db.object == object && epoch == term && allowed(), "unrelated cold database");
-    KJ_REQUIRE(bool(grant->retainedOwners()) && !grant->node->pendingSizes.contains(databasePrefix(db)),
-        "missing local recovery size");
+    KJ_REQUIRE(!grant->needsLocalSize(db), "missing local recovery size");
     std::optional<FacetName> facet;
     if (db.number) {
       // Resolve the exact parent/name pair again in the normal first-open

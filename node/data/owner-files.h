@@ -54,11 +54,18 @@ struct OwnerCoverage {
   FileKey accepted;
   uint64_t previous;
 };
-using OwnerAction = std::variant<OwnerBase, Commit, OwnerCoverage, FlushCheck>;
+// Only the returning publisher can ask to expose the next record.
+// The worker reads the same immutable bytes again before persisting.
+struct RetainedCommit {
+  uint64_t number;
+  bool expose;
+};
+using OwnerAction = std::variant<OwnerBase, Commit, OwnerCoverage, FlushCheck, RetainedCommit>;
 struct OwnerFileReply {
   OwnerEvidence evidence;
   FlushCheck checked = {};
   std::optional<uint64_t> bytes = {};
+  std::optional<Commit> retained = {};
 };
 using SubmitOwnerFile = std::function<kj::Promise<std::shared_ptr<const OwnerFileReply>>(OwnerAction)>;
 using WriteOwnerFile = std::function<kj::Promise<void>(OwnerAction)>;

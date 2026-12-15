@@ -63,9 +63,10 @@ kj::Promise<void> OwnerRestart::uploadAll(TermRecord term) {
   KJ_REQUIRE(term == old && holder && stopped, "missing old owner inventory");
   // Includes a fresh journal read for every held stream, including
   // already uploaded databases and permanently deleted facets.
-  co_await holder->uploadAll(old, [this](TermRecord record) {
+  co_await holder->uploadAll(old, [this](TermRecord record) -> kj::Promise<void> {
     KJ_REQUIRE(record == old, "different owner at upload");
-    return work.upload(*holder, *frozen, std::move(record));
+    co_await work.upload(*holder, *frozen, std::move(record));
+    co_await publishRoots();
   });
 }
 

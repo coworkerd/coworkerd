@@ -32,13 +32,22 @@ struct ReplayJob {
   LocalPosition point{};
   uint32_t pageSize = 0, pageCount = 0;
 
+  // A returning holder verifies the existing chain without making
+  // any cut or preparing an image for service.
+  bool prior = false;
   bool current() const { return !epoch.expired() && !attempt.expired(); }
+};
+
+struct PriorHistory {
+  VerifiedHistory history;
+  std::vector<ListedObject> listing;
 };
 
 struct ReplayReply {
   ReplayFd staging;
   std::optional<ltx::Metadata> metadata;
   std::optional<ltx::Sidecar> verified;
+  std::shared_ptr<const PriorHistory> prior;
 };
 
 // Only the completed image can reach the owner. No SQLite connection,

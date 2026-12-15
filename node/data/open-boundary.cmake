@@ -23,6 +23,7 @@ add_dependencies(check coworkerd-data-ox-open)
 
 add_executable(coworkerd-data-opening-image-test EXCLUDE_FROM_ALL
   node/data/opening-image-test.c++ node/data/lazy-open.c++ node/data/replay-job.c++
+  node/data/open-image.c++ node/data/open-boundary.c++
   node/data/recovered-position.c++ node/data/upload-pruning.c++
   "${GENERATED_DIR}/peer-messages.capnp.h")
 target_link_libraries(coworkerd-data-opening-image-test PRIVATE coworkerd-data-bucket-history-tests coworkerd-ltx)

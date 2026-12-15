@@ -566,6 +566,25 @@ nothing to send. The separate handover index still owes proof of the
 published database. This exercises the native port and a private slot.
 The directory receipts and lease clock are fixture inputs.
 
+### Return with a retained root record
+
+Use the same two return modes on separate fresh buckets, with
+`writerSockets.retainedOwner` set to `true`. After publishing the two
+kernel commits, inject an unconfirmed third record on the owner using
+the second set of frames, as in the interruption below. Give it alarm
+time zero. Check that the new port starts with one charged record.
+
+- After the hint lands, make the current registration unavailable. The
+  pending log, release and new OPEN must all remain absent. Restore the
+  registration and lose the answer to the log PUT. Keep the record and
+  its full charge while the outcome is unknown.
+- Retry with the same journal. Verify the chain from the bucket before
+  trimming the record and refunding the charge. Require one successful
+  create, an exact old-term hint at commit 3 and a log covering only 3.
+- Expect eleven data keys on reopen. The cut starts at 4. The repeated
+  frames leave the SQLite image, value and payload length unchanged.
+  Expect nine data keys on release, with no second OPEN or cut.
+
 ### Drain a committed batch without confirming it
 
 Run the writer with `fenced`. Supply

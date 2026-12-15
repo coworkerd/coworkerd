@@ -1,5 +1,6 @@
 #include "replay-job.h"
 #include "selected-read.h"
+#include "open-image.h"
 
 #include <array>
 #include <bit>
@@ -103,6 +104,41 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
   auto live = [&] { KJ_REQUIRE(job.current() && held(), "cancelled database recovery"); };
   live();
   auto reply = std::make_shared<ReplayReply>();
+  if (job.prior) {
+    KJ_REQUIRE(!job.input && !job.staging && job.term.generation == WRITE_GENERATION && job.term.number);
+    auto io = kj::setupAsyncIo();
+    ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
+    auto prefix = databasePrefix(job.db);
+    auto first = objects.list(prefix).wait(io.waitScope);
+    live();
+    auto listing = objects.list(prefix).wait(io.waitScope);
+    live();
+    requireStorage(std::ranges::equal(first.objects, listing.objects, {}, &ListedObject::key, &ListedObject::key),
+        "owner history changed during restart");
+    OpenBoundary::Directory capture;
+    capture.objects = std::move(listing.objects);
+    auto planner = bucketReadRules().newPlanner();
+    do {
+      for (auto& item: capture.objects) {
+        requireStorage(item.key.starts_with(prefix), "unrelated owner history");
+        auto name = std::string_view(item.key).substr(prefix.size());
+        planner->add({&name, 1});
+      }
+    } while (planner->repeat());
+    auto plan = planner->finish();
+    requireStorage(std::holds_alternative<ReadPlan>(plan), "missing owner prefix");
+    capture.plan = std::get<ReadPlan>(std::move(plan));
+    auto& selected = capture.plan;
+    requireStorage((!selected.cutChain.empty() || selected.snapshot) &&
+        (selected.cutChain.empty() || selected.cutChain.front().term <= job.term) &&
+        (!selected.snapshot || selected.snapshot->term <= job.term) &&
+        std::ranges::all_of(selected.logs, [&](const File& file) { return file.term <= job.term; }),
+        "missing or superseded owner cut");
+    auto file = stage({}, directory);
+    auto history = stageHistory(capture, job.db, objects, *file, io.waitScope, live);
+    reply->prior = std::make_shared<const PriorHistory>(PriorHistory{std::move(history), std::move(capture.objects)});
+    return reply;
+  }
   kj::Maybe<kj::Own<const kj::File>> image;
   if (!job.input || !job.input->measure) {
     auto file = stage(job.staging, directory);

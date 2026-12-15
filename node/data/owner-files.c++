@@ -118,6 +118,14 @@ OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack) const {
     records.append(*record);
   } else if (auto proof = std::get_if<OwnerCoverage>(&action)) {
     records.published(proof->accepted, proof->previous);
+  } else if (auto get = std::get_if<RetainedCommit>(&action)) {
+    auto state = records.evidence();
+    KJ_REQUIRE(state.registered && !state.settled && get->number > state.published &&
+        get->number - 1 <= std::max(state.published, state.exposed), "unavailable owner record");
+    auto entry = records.read(get->number);
+    KJ_REQUIRE(entry.has_value(), "missing retained commit");
+    if (get->expose) records.append(*entry);
+    return {records.evidence(), {}, {}, std::move(entry)};
   } else {
     auto& check = std::get<FlushCheck>(action);
     auto bytes = records.inspect(check);
@@ -130,6 +138,15 @@ void OwnerFileJob::verify(const OwnerFileReply& answer) const {
   auto& receipt = answer.evidence;
   receipt.requireStream(db, term);
   KJ_REQUIRE(receipt.registered && !receipt.settled, "inactive owner journal");
+  if (auto get = std::get_if<RetainedCommit>(&action)) {
+    auto& entry = answer.retained;
+    KJ_REQUIRE(entry.has_value() && !answer.checked && !answer.bytes &&
+        entry->database == db && entry->term == term && entry->shard == shard &&
+        entry->number == get->number && entry->number > receipt.published &&
+        (!get->expose || receipt.exposed >= get->number), "different retained owner record");
+    return;
+  }
+  KJ_REQUIRE(!answer.retained, "unexpected retained commit");
   if (auto check = std::get_if<FlushCheck>(&action)) {
     KJ_REQUIRE(bool(*check) && answer.checked == *check && (*check)->database == db &&
         (*check)->term == term && (*check)->number > receipt.published &&

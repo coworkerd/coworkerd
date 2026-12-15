@@ -390,6 +390,8 @@ export async function oxFirstTerm(binary, keys, {
   const cold = writerSockets?.coldSibling === true;
   if (cold) assert.ok(!fenced && !rotate, 'cold sizing needs the original live owner');
   const returning = writerSockets?.ownerReturn;
+  const retained = writerSockets?.retainedOwner === true;
+  if (retained) assert.ok(returning, 'retained records require owner return');
   if (returning !== undefined) {
     assert.ok(['reopen', 'release'].includes(returning) && !fenced && !rotate && !cold,
       'owner return requires an independent restart');
@@ -397,7 +399,8 @@ export async function oxFirstTerm(binary, keys, {
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  const mode = returning === 'reopen' ? 'data-port-return' : returning === 'release' ? 'data-port-release' :
+  const mode = returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
+    returning === 'release' ? (retained ? 'data-port-tail-release' : 'data-port-release') :
     rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
     writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
@@ -520,8 +523,13 @@ export async function oxFirstTerm(binary, keys, {
         { kind: 'cut', ...database, number: 1, last: '1', previousCut: null },
         { kind: 'small-log', ...database, number: 1, last: '2' });
     }
+    if (retained) {
+      expected.push({ kind: 'small-log', ...database, first: '3', last: '3' },
+        { kind: 'hint', ...term, objectId: database.objectId, generation: 1, commit: '3', dueUnixMs: '0' });
+    }
     if (returning === 'reopen') {
-      expected.push({ kind: 'cut', ...database, term: '2', first: '3', last: '3',
+      const start = retained ? '4' : '3';
+      expected.push({ kind: 'cut', ...database, term: '2', first: start, last: start,
         previousCut: { generation: 1, term: '1' } });
     }
     expected.push({ kind: 'cut', ...database, last: '1', previousCut: null },
@@ -531,7 +539,8 @@ export async function oxFirstTerm(binary, keys, {
   for (const entry of expected) {
     assert.deepEqual(authority.find(row =>
       row.parsed?.kind === entry.kind && row.parsed.term === entry.term &&
-      row.parsed.objectId === entry.objectId && row.parsed.number === entry.number)?.parsed, entry);
+      row.parsed.objectId === entry.objectId && row.parsed.number === entry.number &&
+      row.parsed.first === entry.first)?.parsed, entry);
   }
   return records;
 }

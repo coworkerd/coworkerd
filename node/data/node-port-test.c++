@@ -864,7 +864,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     KJ_REQUIRE(preparations == 2 && serves == 2 && attempts == 1 && !slot->served);
     return;
   }
-  if (mode == "data-port-fenced") {
+  bool retained = mode == "data-port-tail-return" || mode == "data-port-tail-release";
+  if (mode == "data-port-fenced" || retained) {
     // Separate, owner-only failure injection after checking the two
     // actual kernel writes. Replay the final frame changes into position
     // 3. Drop this stream before its queued worker can return a receipt.
@@ -877,7 +878,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     refused(reopened->reconcileFlush(invalid, retirement), wait);
     KJ_REQUIRE(!retirement.fences && !retirement.probes);
     auto pending = stream->owner().append(std::move(std::get<Ticket>(reservation)),
-        {3000, 4096, std::string(frames.asChars().begin(), frames.size())}, 1000);
+        {3000, 4096, std::string(frames.asChars().begin(), frames.size()),
+            retained ? std::optional<uint64_t>(0) : std::nullopt}, 1000);
     stream->stop();
     stream.reset();
     auto check = budget->interrupted(db, term, 3);
@@ -902,6 +904,10 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     KJ_REQUIRE(!budget->reserve(db, term, limit - bytes + 1) &&
         budget->reserve(db, term, limit - bytes) != nullptr, "wrong surviving byte charge");
     refused(grant.openDatabase(request()), wait);
+    if (retained) {
+      grant.release(serving);
+      return;
+    }
     dispatch.noticeDeletion(scope.namespaceId);
     refused(reopened->reconcileFlush(check, retirement), wait);
     grant.release(serving);
@@ -928,7 +934,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 }  // namespace
 
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
-    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor);
+    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained);
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
@@ -1404,7 +1410,8 @@ void nodePortTest(std::string_view mode) {
   bool race = mode == "data-port-race";
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
   bool rotate = mode == "data-port-switch" || loss;
-  bool restart = mode == "data-port-return" || mode == "data-port-release";
+  bool retained = mode == "data-port-tail-return" || mode == "data-port-tail-release";
+  bool restart = retained || mode == "data-port-return" || mode == "data-port-release";
   bool writer = mode == "data-port-writer" || mode == "data-port-cold" ||
       mode == "data-port-fenced" || rotate || restart;
   bool opening = mode == "data-port-open" || writer;
@@ -1735,7 +1742,7 @@ void nodePortTest(std::string_view mode) {
         auto fresh = replacement.dataGrant(scope).wait(wait);
         if (restart) {
           ownerRestartTest(wait, timer, objects, *fresh, expected, root, scope, freshRegistry,
-              mode == "data-port-release");
+              mode == "data-port-release" || mode == "data-port-tail-release", retained);
           KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
           return;
         }

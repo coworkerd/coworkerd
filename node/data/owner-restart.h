@@ -4,6 +4,7 @@
 #include "leaving.h"
 #include "node-finish.h"
 #include "node-grant.h"
+#include "uploader.h"
 
 namespace coworkerd::data {
 
@@ -24,6 +25,11 @@ public:
     using Publish = std::function<kj::Promise<void>(Holder&, const Handover&, TermRecord)>;
     Publish hints;
     Publish upload;
+    // The same policy that authorized the original one-commit writes.
+    UploadPolicy policy{};
+    // Isolated integration fixtures can drop the response before
+    // the publisher sees it. No effect on selection or authorization.
+    std::function<kj::Promise<void>(FileKey)> afterPut = {};
   };
 
   OwnerRestart(NodeGrant&, BucketMembers&, NodeClaim, NodeFinish, state::NodeDirectory&,
@@ -61,6 +67,8 @@ private:
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
   kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<Takeover> acquire();
+  kj::Promise<void> publishRoots();
+  kj::Promise<void> publishRoot(Handover::Stream, bool onlyTerm);
 
   // Only recoverSoleHolder receives this interface.
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }

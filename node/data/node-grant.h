@@ -49,6 +49,11 @@ public:
 
   std::shared_ptr<NodeUploadBudget> uploadBudget() const { return node->uploads; }
   std::shared_ptr<const OwnerInventory> retainedOwners() const { return node->retained; }
+  // The immutable startup inventory cannot tell the size binding
+  // which databases still need a local history after handover.
+  bool needsLocalSize(const Database& db) const {
+    return !node->retained || node->pendingSizes.contains(databasePrefix(db));
+  }
   state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
   const state::NamespaceRegistration& registration() const { return record; }
   bool live() const { return node->peers.ready(local) && eligible(); }
