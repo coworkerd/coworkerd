@@ -1,4 +1,5 @@
 #include "owner-files.h"
+#include "owner-handover.h"
 
 #include <kj/io.h>
 
@@ -55,13 +56,17 @@ uint32_t readShard(const kj::Directory& dir, const std::string& stem, uint64_t n
       (uint32_t(bytes[3]) << 24);
 }
 
-}  // namespace
-
-OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
-  OwnerInventory result;
+// Startup imports just the debt and terminal fences. A frozen handover
+// also needs journals for fully published streams, including evicted
+// databases. Walk the same files and validate the same suffix in both.
+template <typename Select, typename Visit>
+void scan(const std::filesystem::path& stack, bool required, Select select, Visit visit) {
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
   auto path = kj::Path({"owner-records"});
-  if (!root->exists(path)) return result;
+  if (!root->exists(path)) {
+    KJ_REQUIRE(!required, "missing owner index");
+    return;
+  }
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
   struct Group {
     bool journal = false;
@@ -86,18 +91,22 @@ OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
   for (auto& [stem, group]: groups) {
     KJ_REQUIRE(group.journal, "owner record without its recovery journal");
     auto saved = identify(*directory, stem);
+    if (!select(saved)) continue;
     // Returning from a durable deletion restores the fence even if
     // cleanup already removed all local records.
     if (saved.settled) {
       for (auto n: group.numbers) {
         KJ_REQUIRE(n <= saved.settled, "record beyond the deletion boundary");
       }
-      result.streams.push_back({std::move(saved), {}, {}});
+      // The settlement cannot supply its own admission bound. Keep
+      // possible exposure and independent publication evidence separate.
+      auto through = std::max(saved.exposed, saved.published);
+      visit(OwnerInventory::Retained{std::move(saved), {}, {}}, through);
       continue;
     }
     std::sort(group.numbers.begin(), group.numbers.end());
     auto through = saved.published;
-    Retained retained{saved, {}, {}};
+    OwnerInventory::Retained retained{saved, {}, {}};
     std::optional<uint64_t> prior;
     for (auto n: group.numbers) {
       if (n <= saved.published) continue;  // interrupted trim
@@ -114,9 +123,89 @@ OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
       through = n;
     }
     KJ_REQUIRE(through >= saved.exposed, "missing exposed owner tail");
-    if (!retained.bytes.empty()) result.streams.push_back(std::move(retained));
+    visit(std::move(retained), through);
   }
+}
+
+}  // namespace
+
+OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
+  OwnerInventory result;
+  scan(stack, false, [](const OwnerEvidence&) { return true; }, [&](Retained stream, uint64_t) {
+    if (stream.evidence.settled || !stream.bytes.empty()) result.streams.push_back(std::move(stream));
+  });
   return result;
+}
+
+FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerReadJob& job)
+    : owner(job.owner), registration(job.registration), space(job.space), holder(job.previous) {
+  auto& shard = holder.shard;
+  KJ_REQUIRE(space.namespaceId == shard.namespaceId && shard.number < space.shards &&
+      holder.number && holder.owner.nodeEpoch && !holder.owner.nodeId.empty() &&
+      !holder.instance.empty() && !holder.nonce.empty(), "incomplete owner identity");
+  auto selected = [&](const OwnerEvidence& saved) {
+    return saved.database.object.namespaceId == shard.namespaceId &&
+        saved.term == Term{WRITE_GENERATION, holder.number} &&
+        shardOf(saved.database.object.objectId, space.shards) == shard.number;
+  };
+  bool found = false;
+  scan(stack, true, selected, [&](const OwnerInventory::Retained& stream, uint64_t through) {
+    auto& saved = stream.evidence;
+    KJ_REQUIRE(!stream.shard || *stream.shard == shard.number, "misplaced owner suffix");
+    KJ_REQUIRE(saved.registered && (!saved.settled || saved.settled == through),
+        "missing independent owner position");
+    found = true;
+    // Preparing a new database before its first commit leaves a
+    // registration journal with no admitted position.
+    if (through) rows.push_back({saved.database, saved.term, through});
+  });
+  // Do not infer an idle term from an empty directory or another
+  // term's journals. A prepared journal can attest zero admissions.
+  KJ_REQUIRE(found, "no owner journal for this term");
+  // The index is keyed by canonical database prefix. Reverse that
+  // ordering so every object's root follows its numbered facets.
+  std::reverse(rows.begin(), rows.end());
+}
+
+Handover::Page FrozenOwnerIndex::page(const TermRecord& previous, size_t offset) const {
+  KJ_REQUIRE(previous == holder && (offset < rows.size() || (!offset && rows.empty())),
+      "unrelated owner handover page");
+  // One root with a few facets fits on one page. Share the existing
+  // 32-row scan size for a shard with many objects.
+  auto count = std::min<size_t>(32, rows.size() - offset);
+  auto start = rows.begin() + offset;
+  return {rows.size(), {start, start + count}};
+}
+
+bool FrozenOwnerIndex::contains(const OwnerReadJob& job) const {
+  if (!job.read || job.previous != holder || space != job.space || job.owner != owner ||
+      registration.owner_before(job.registration) || job.registration.owner_before(registration)) return false;
+  const auto& db = job.read->database;
+  auto row = std::lower_bound(rows.begin(), rows.end(), db, [](const Handover::Stream& item, const Database& db) {
+    return std::tie(item.database.object.objectId, item.database.number) > std::tie(db.object.objectId, db.number);
+  });
+  return row != rows.end() && row->database == db && row->term == job.read->term;
+}
+
+OwnerReadReply OwnerReadReply::run(const std::filesystem::path& stack, const OwnerReadJob& job) {
+  auto& old = job.previous;
+  // CONTROL must keep the only strong reference to the registration.
+  KJ_REQUIRE(!job.registration.expired() &&
+      old.owner.nodeId == job.owner.nodeId &&
+      old.owner.nodeEpoch && old.owner.nodeEpoch <= job.owner.nodeEpoch &&
+      old.shard.namespaceId == job.space.namespaceId && old.shard.number < job.space.shards,
+      "unrelated previous owner");
+  if (!job.read) {
+    return {std::make_shared<const FrozenOwnerIndex>(stack, job), {}};
+  }
+  auto& read = *job.read;
+  KJ_REQUIRE(bool(read.index) && read.index->contains(job),
+      "outside frozen owner index");
+  auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+  auto directory = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
+  auto evidence = RecoveryJournal(*directory, read.database, read.term).read();
+  KJ_REQUIRE(evidence.registered, "missing frozen owner journal");
+  return {read.index, std::move(evidence)};
 }
 
 void OwnerInventory::restore(NodeUploadBudget& budget) const {

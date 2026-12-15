@@ -1,6 +1,7 @@
 #include "durable-log.h"
 #include "data/replay-job.h"
 #include "data/owner-files.h"
+#include "data/owner-handover.h"
 #include "data/partner-disk.h"
 #include "data/local-partner.h"
 #include "data/open-image.h"
@@ -6824,6 +6825,18 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
     KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "lost owner before disk dispatch");
     return std::make_shared<const data::OwnerFileReply>(job->run(root));
+  });
+}
+
+kj::Promise<std::shared_ptr<const data::OwnerReadReply>> DurableLog::readOwner(
+    std::shared_ptr<const data::OwnerReadJob> job) {
+  KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
+      job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
+      !stopped && logWorker, "unregistered owner inventory");
+  return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory](int&) {
+    KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
+        "lost owner before inventory dispatch");
+    return std::make_shared<const data::OwnerReadReply>(data::OwnerReadReply::run(root, *job));
   });
 }
 

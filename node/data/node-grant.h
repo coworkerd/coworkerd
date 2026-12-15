@@ -8,6 +8,7 @@
 
 namespace coworkerd::data {
 
+struct Handover;
 struct NodeFinish;
 struct NodeOpen;
 struct OpenedDatabase;
@@ -71,6 +72,10 @@ public:
     };
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
+
+  // Only after stopping the old stream and settling outstanding I/O.
+  // A snapshot proves what was held. It grants no right to publish.
+  kj::Promise<Handover> handover(TermRecord previous) const;
 
   // Keep the paged partner round and the due-hint sink on CONTROL.
   kj::Promise<Takeover> acquire(BucketMembers&, NodeClaim, NodeFinish, TermRecord,

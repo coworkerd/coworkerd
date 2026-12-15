@@ -1,5 +1,6 @@
 #include "owner-recovery.h"
 #include "owner-files.h"
+#include "owner-handover.h"
 #include "test-owner-recovery.h"
 #include "owner-log.h"
 
@@ -459,12 +460,19 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto load = [&] { return OwnerInventory::load(path); };
   expect(load().streams.empty(), "new stack owes owner bytes");
-  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   auto space = Reader{}.record;
   auto shard = shardOf(root.object.objectId, space.shards);
+  TermRecord previous{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
+      std::string(32, 'a'), "restart", 1, {}, 0, {}, 0};
+  auto ticket = std::make_shared<const Member>(previous.owner);
+  auto capture = [&] { return FrozenOwnerIndex(path, {*ticket, ticket, space, previous, {}}); };
+  reject([&] { capture(); });
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  reject([&] { capture(); });
   OwnerFiles records(*dir, root, term, shard);
   RecoveryJournal journal(*dir, root, term);
   journal.registered(space);
+  expect(!capture().page(previous, 0).total, "prepared stream already holds data");
   Commit entry{root, shard, term, 1, 0, 1, {0, 512, std::string(536, 'a')}};
   records.append(entry);
   auto recordName = [&](std::string_view suffix) {
@@ -485,6 +493,14 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   // Simulate a lost reply after saving coverage but before unlinking.
   journal.published({root, {File::SMALL_LOG, 1, 1, term}});
   expect(load().streams.empty(), "double-billed a covered file");
+  auto covered = capture();
+  auto first = covered.page(previous, 0);
+  expect(first.total == 1 && first.streams.at(0).through == 1 &&
+      first.streams.at(0).database == root, "lost published stream at handover");
+  auto replaced = previous;
+  replaced.nonce = std::string(32, 'c');
+  reject([&] { covered.page(replaced, 0); });
+  reject([&] { covered.page(previous, 1); });
   kj::Array<kj::byte> atTwo;
   for (uint64_t n: {2, 3}) {
     if (n == 3) atTwo = dir->openFile(marker)->readAllBytes();
@@ -518,11 +534,15 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto interrupted = load();
   expect(interrupted.streams.size() == 1 && interrupted.streams.front().bytes.size() == 2,
       "ignored a record not yet marked exposed");
+  auto interruptedIndex = capture();
+  expect(interruptedIndex.page(previous, 0).streams.at(0).through == 3 &&
+      covered.page(previous, 0).streams.at(0).through == 1, "lost install before watermark");
   restore(marker, after);
 
   RecoveryJournal closed(*dir, facet, term);
   closed.registered(space);
   closed.settle(1, DeletionBasis::FACET);
+  reject([&] { capture(); });  // A deletion receipt alone cannot supply the admission bound.
   auto cold = load();
   expect(cold.streams.size() == 2, "lost retained owner or zero-debt fence");
   auto& live = cold.streams.front();
@@ -563,6 +583,112 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   reject([&] { load(); });
   restore(three, last);
   expect(load().streams.size() == 2, "lost retained owners after repair");
+}
+
+void frozen(const kj::Directory& stack, const std::filesystem::path& path, kj::WaitScope& wait) {
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
+      std::string(32, 'c'), "restart", 1, {}, 0, {}, 0};
+  // The root owes a publication. All but one of its facets were evicted
+  // after publication. Close the last one with an independent position.
+  RecoveryJournal rootJournal(*dir, root, term);
+  rootJournal.registered(space);
+  OwnerFiles live(*dir, root, term, shard);
+  live.append({root, shard, term, 1, 0, 1, {0, 512, std::string(536, 'a')}});
+  for (uint32_t number = 1; number <= 34; ++number) {
+    Database db{root.object, number};
+    RecoveryJournal journal(*dir, db, term);
+    journal.registered(space);
+    if (db == facet) {
+      journal.expose(5);
+      journal.settle(5, DeletionBasis::FACET);
+    } else {
+      journal.published({db, {File::SMALL_LOG, 1, 1, term}});
+    }
+  }
+  // A registration without a first write and an older term with the
+  // same database numbers do not extend this roster.
+  RecoveryJournal(*dir, {root.object, 35}, term).registered(space);
+  Term prior{term.generation, term.number - 1};
+  RecoveryJournal earlier(*dir, root, prior);
+  earlier.registered(space);
+  earlier.published({root, {File::SMALL_LOG, 1, 9, prior}});
+  auto ticket = std::make_shared<const Member>(Member{"owner", 2});
+  OwnerReadJob job{*ticket, ticket, space, old, {}};
+  auto run = [&] { return OwnerReadReply::run(path, job); };
+  auto result = run();
+  auto& index = *result.index;
+  auto a = index.page(old, 0), b = index.page(old, 32);
+  expect(a.total == 35 && b.total == a.total && a.streams.size() == 32 && b.streams.size() == 3 &&
+      a.streams.front().database.number == 34 && b.streams.back().database == root &&
+      a.streams.back().database == facet && a.streams.back().through == 5, "incomplete frozen index");
+  job.read = OwnerReadJob::Read{result.index, root, prior};
+  reject([&] { run(); });
+  job.read = OwnerReadJob::Read{result.index, {root.object, 35}, term};
+  reject([&] { run(); });
+  job.read = OwnerReadJob::Read{result.index, root, term};
+  ++job.space.createdUnixMs;
+  reject([&] { run(); });
+  job.space = space;
+  ++job.previous.owner.nodeEpoch;
+  reject([&] { run(); });
+  job.previous = old;
+  job.previous.owner.nodeId = "other";
+  reject([&] { run(); });
+  job.previous = old;
+  ++job.owner.nodeEpoch;
+  reject([&] { run(); });
+  job.owner = *ticket;
+  auto other = std::make_shared<const Member>(*ticket);
+  job.registration = other;
+  reject([&] { run(); });
+  job.registration = ticket;
+  bool marked = true;
+  unsigned reads = 0;
+  Handover verify{space.shards,
+    [&](TermRecord record, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+      return std::optional{index.page(record, offset)};
+    },
+    [&](Database db, Term epoch) -> kj::Promise<OwnerEvidence> {
+      ++reads;
+      job.read = OwnerReadJob::Read{result.index, db, epoch};
+      return run().evidence.value();
+    },
+    [&](std::string name) -> kj::Promise<bool> { return marked && name == key(FacetKey{facet, true}); }};
+  reject([&] { verify.verify(old).wait(wait); });
+  live.published({root, {File::SMALL_LOG, 1, 1, term}}, 0);
+  marked = false;
+  reject([&] { verify.verify(old).wait(wait); });
+  marked = true;
+  reads = 0;
+  verify.verify(old).wait(wait);
+  expect(reads == 35, "skipped frozen stream");
+  job.read.reset();
+  auto different = job;
+  different.space.namespaceId = std::string(64, 'f');
+  reject([&] { FrozenOwnerIndex(path, different); });
+  auto changed = old;
+  ++changed.owner.nodeEpoch;
+  reject([&] { index.page(changed, 0); });
+
+  // A durable fifth record beyond an apparent settlement at four wins,
+  // even if its exposure update never ran.
+  Database torn{root.object, 36};
+  RecoveryJournal journal(*dir, torn, term);
+  journal.registered(space);
+  journal.published({torn, {File::SMALL_LOG, 1, 4, term}});
+  journal.settle(4, DeletionBasis::FACET);
+  auto stem = databasePrefix(torn);
+  std::replace(stem.begin(), stem.end(), '/', '-');
+  auto name = stem + std::to_string(term.generation) + "-" + std::to_string(term.number) + "-5.commit";
+  journal::install(*dir, kj::Path::parse(name.c_str()),
+      {torn, shard, term, 5, 4, 5, {0, 512, std::string(536, 'b')}}, {}, true);
+  reject([&] { run(); });
+  job.read = OwnerReadJob::Read{result.index, root, term};
+  ticket.reset();
+  reject([&] { run(); });
 }
 
 void laterTerm(const kj::Directory& dir) {
@@ -775,6 +901,8 @@ int main() {
   records(*dir->openSubdir(kj::Path({"records"}), kj::WriteMode::CREATE));
   inspections(*dir->openSubdir(kj::Path({"inspections"}), kj::WriteMode::CREATE), wait);
   inventory(*dir, temp);
+  frozen(*dir->openSubdir(kj::Path({"frozen"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "frozen", wait);
   offline(*dir, wait);
   settlement(*dir, facet, wait);
   settlement(*dir, root, wait);

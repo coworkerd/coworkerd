@@ -5,6 +5,8 @@
 #include "local-partner.h"
 #include "replay-job.h"
 #include "owner-files.h"
+#include "owner-handover.h"
+#include "facet-marker.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
 
@@ -133,6 +135,39 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
   co_return PartnerAuthority{input.start, grant->registration(), node->revocations};
 }
 
+kj::Promise<Handover> NodeGrant::handover(TermRecord previous) const {
+  KJ_REQUIRE(live() && previous.shard == shard && previous.owner.nodeId == local.nodeId,
+      "foreign owner handover");
+  auto ticket = node->peers.ticket(local);
+  auto current = [control = node, local = local, ticket, eligible = eligible] {
+    return control->peers.owns({control->peers.bucket(), local, ticket}) &&
+        control->peers.ready(local) && eligible();
+  };
+  OwnerReadJob request{local, ticket, record, previous, {}};
+  auto frozen = co_await node->port.readOwner(std::make_shared<const OwnerReadJob>(request));
+  KJ_REQUIRE(current(), "obsolete owner inventory");
+  auto index = frozen->index;
+  co_return Handover{record.shards,
+    [index, current](TermRecord term, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+      KJ_REQUIRE(current(), "obsolete owner page");
+      return std::optional{index->page(term, offset)};
+    },
+    [control = node, request, index, current](Database db, Term term) -> kj::Promise<OwnerEvidence> {
+      KJ_REQUIRE(current(), "obsolete owner proof");
+      auto job = request;
+      job.read = OwnerReadJob::Read{index, std::move(db), term};
+      auto reply = co_await control->port.readOwner(std::make_shared<const OwnerReadJob>(std::move(job)));
+      KJ_REQUIRE(current(), "expired owner proof");
+      co_return *reply->evidence;
+    },
+    [store = &objects, current](std::string name) -> kj::Promise<bool> {
+      KJ_REQUIRE(current(), "obsolete facet check");
+      auto marked = co_await facetMarkerPresent(*store, std::move(name));
+      KJ_REQUIRE(current(), "expired facet check");
+      co_return marked;
+    }};
+}
+
 void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& alarms, DataHooks hooks) {
   KJ_REQUIRE(!port.started && !port.dataControl && shards.dataControl.expired(),
       "data inputs must be installed once before startup");
@@ -160,6 +195,8 @@ template <> inline constexpr bool crossesLoops<data::ReplayReply> = plainStruct<
 template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
 template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStruct<data::OwnerFileReply>;
 
+template <> inline constexpr bool crossesLoops<data::OwnerReadJob> = plainStruct<data::OwnerReadJob>;
+template <> inline constexpr bool crossesLoops<data::OwnerReadReply> = plainStruct<data::OwnerReadReply>;
 template <> inline constexpr bool crossesLoops<data::OwnerInventory> = plainStruct<data::OwnerInventory>;
 
 template <> inline constexpr bool crossesLoops<data::OwnerTransfer> = plainStruct<data::OwnerTransfer>;
@@ -376,6 +413,26 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLogPort::ownerFi
   KJ_REQUIRE(!job->registration.expired() && dataControl->peers.ready(job->owner) && answer,
       "expired owner file response");
   job->verify(*answer);
+  co_return answer;
+}
+
+kj::Promise<std::shared_ptr<const data::OwnerReadReply>> DurableLogPort::readOwner(
+    std::shared_ptr<const data::OwnerReadJob> job) {
+  auto current = [&] {
+    if (!dataControl || !job || !dataControl->peers.ready(job->owner)) return false;
+    return dataControl->peers.owns({dataControl->peers.bucket(), job->owner, job->registration});
+  };
+  KJ_REQUIRE(current(), "inactive inventory registration");
+  auto answer = co_await end.ask<std::shared_ptr<const data::OwnerReadReply>>(shared.toLog,
+      [](LogSide& side, std::shared_ptr<const data::OwnerReadJob> job) {
+    return side.log.readOwner(std::move(job));
+  }, job);
+  KJ_REQUIRE(current() && answer && answer->index && bool(job->read) == bool(answer->evidence),
+      "expired owner inventory reply");
+  if (job->read) {
+    KJ_REQUIRE(answer->index == job->read->index, "different frozen inventory");
+    answer->evidence->requireStream(job->read->database, job->read->term);
+  }
   co_return answer;
 }
 

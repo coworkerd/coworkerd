@@ -3,6 +3,7 @@
 #include "node-inbound.h"
 #include "local-partner.h"
 #include "node-opening.h"
+#include "owner-handover.h"
 #include "partner-files.h"
 #include "writer-admission.h"
 #include "writer-frames.h"
@@ -1544,6 +1545,10 @@ void nodePortTest(std::string_view mode) {
     }
     checkIdleLogs(root);
   }
+  TermRecord previous{scope, 7, self, "one", std::string(32, 'e'), "restart", 1, {}, 0, {}, 0};
+  Database published{{scope.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
+  Database removedFacet{published.object, 9};
+  std::optional<Handover> proof;
   std::filesystem::path covered;
   if (!bucket) {
     idleDiscard(io, std::filesystem::path(root) / "unattended", config, expected, membership, lease, alarms, recovery);
@@ -1565,6 +1570,17 @@ void nodePortTest(std::string_view mode) {
     std::filesystem::copy_file(covered, saved);
     files.trim({db, scope.number, term, 1}, true, 1);
     std::filesystem::rename(saved, covered);
+
+    // Neither stream owes bytes on startup. Both must be accounted for
+    // before a returning sole holder can claim its old term is covered.
+    auto owners = parent->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+    RecoveryJournal live(*owners, published, term);
+    live.registered(namespaces.record);
+    live.published({published, {File::SMALL_LOG, 1, 1, term}});
+    RecoveryJournal deleted(*owners, removedFacet, term);
+    deleted.registered(namespaces.record);
+    deleted.expose(2);
+    deleted.settle(2, DeletionBasis::FACET);
   }
   if (remote) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
@@ -1602,6 +1618,15 @@ void nodePortTest(std::string_view mode) {
   Term term{WRITE_GENERATION, 1};
   KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
   if (!bucket) {
+    proof.emplace(grant->handover(previous).wait(wait));
+    auto page = proof->page(previous, 0).wait(wait);
+    KJ_REQUIRE(page.has_value() && page->total == 2 && page->streams.at(1).database == published &&
+        grant->retainedOwners()->streams.size() == 1, "confused debt with frozen handover");
+    refused(proof->verify(previous), wait);
+    // This directory fixture has no conditional writes. An ambiguous
+    // 404 above cannot confirm settlement. Install the exact marker.
+    objects.put(key(FacetKey{removedFacet, true}), state::formatOnlyBody(expected.format)).wait(wait);
+    proof->verify(previous).wait(wait);
     // An independent port can have exactly the same bucket and member.
     // Never issue a local fence under its epoch token.
     auto other = std::make_shared<const Member>(self);
@@ -1728,6 +1753,10 @@ void nodePortTest(std::string_view mode) {
   KJ_REQUIRE(fresh->live() && reads == (bucket ? 7u : 5u));
   KJ_REQUIRE(bool(fresh->uploadBudget()) && fresh->uploadBudget() == grant->uploadBudget() &&
       fresh->retainedOwners() == grant->retainedOwners(), "registration reset the node owner account");
+  if (proof) {
+    refused(proof->verify(previous), wait);
+    fresh->handover(previous).wait(wait).verify(previous).wait(wait);
+  }
   namespaces.marked = true;
   KJ_REQUIRE(!fresh->terms({}).active(scope).wait(wait));
   refused(shards.dataGrant(scope), wait);

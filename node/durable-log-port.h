@@ -154,6 +154,7 @@ public:
   kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
       std::shared_ptr<const data::ReplayJob>);
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
+  kj::Promise<std::shared_ptr<const data::OwnerReadReply>> readOwner(std::shared_ptr<const data::OwnerReadJob>);
   kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
   kj::Promise<data::FinishReply> finishPage(std::shared_ptr<const data::FinishTransfer>);
   kj::Promise<data::PartnerPage> finishLocal(data::LocalFinish);
