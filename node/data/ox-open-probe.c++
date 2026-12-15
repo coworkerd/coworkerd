@@ -5,6 +5,7 @@
 #include "owner-writes.h"
 #include "bucket-terms.h"
 #include "support.h"
+#include "state/fresh-bucket.h"
 
 #include <kj/async-io.h>
 #include <iostream>
@@ -178,16 +179,19 @@ void run() {
   auto action = line();
   KJ_REQUIRE(action == "open" || action == "write" || action == "guarded");
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
+  KJ_REQUIRE(expected.format == state::integration::FORMAT, "unexpected fixture bucket format");
+  state::integration::SetupStore<ObjectStore> reader(objects);
+  state::MemberFeatures member{"owner", expected.clusterId, {}};
   auto check = [&]() -> kj::Promise<void> {
-    auto response = co_await objects.get(state::key(state::Marker::BUCKET));
-    KJ_REQUIRE(response.status == 200 && state::decodeBucket(response.bytes) == expected,
-        "wrong bucket at first open");
+    auto error = co_await state::integration::check(reader, state::Access::READ, member);
+    KJ_REQUIRE(!error, "bucket identity or features changed at first open");
   };
   check().wait(wait);
   Disk local;
   local.term = epoch;
   ShardOpenings holder(shard, 1, epoch);
   TermChecks checks{};
+  checks.marker = check;
   checks.live = [&] { return holder.owns(db, epoch); };
   BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, {"owner", 1}, checks);
   auto latest = [&](Term candidate) -> kj::Promise<bool> {

@@ -30,8 +30,10 @@ Use the hold only on a new cut. A new worker reading an existing answer
 reports `cut-answer` without a PUT. The pipe belongs to one worker and
 attempt. Acknowledgements resume the matching event only. Each LIST
 page and conditional range carries the parent position and open attempt.
-The worker checks the bucket identity, selects history with the native
-planner and stages the verified pages before `serve`. Open
+The worker uses the shared read-only bucket check with the original
+cluster ID and the integration format. It checks the marker and registered
+features again after the `first-open` hold and before listing the history.
+It uses the native planner and stages the verified pages before `serve`. Open
 `opened.sqlite` read-only after successful exit to check SQL independently.
 
 For a write, place the kernel's next commit in `next.frames` (WAL frames
