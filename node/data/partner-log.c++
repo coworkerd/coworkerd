@@ -937,7 +937,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> sendFiles(const StreamId& id, Stream& stream, bool scoped, bool closed,
       std::optional<kj::Promise<void>>& firstTrim) {
-    KJ_DEFER(removeWaiter(stream); stream.uploading.reset(); release(id, stream));
+    // A resumed scan can run immediately. Let it see the completed
+    // send and any newly due suffix before it consumes the saved tick.
+    KJ_DEFER(removeWaiter(stream); stream.uploading.reset(); resumeChecks());
     auto pool = scoped ? &finishUploads : &recoveryUploads;
     if (pool->available) {
       --pool->available;
@@ -948,7 +950,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       pool = co_await pair.promise;
       if (!pool) co_return;
     }
-    KJ_DEFER(++pool->available; handoff(*pool); resumeChecks());
+    KJ_DEFER(++pool->available; handoff(*pool));
     if (!stream.deleted && stream.bucket < stream.target)
       co_await publish(id, stream, stream.published, firstTrim);
   }
@@ -989,19 +991,22 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     auto proof = stream.proven.addBranch();
     if (stream.waiting) {
-      auto& entry = **stream.waiting;
-      entry.closed |= closed;
-      if (scoped) {
-        // A reversed scoped scan must also offer its capacity to the
-        // earlier entries for this scope, in their original order.
+      // A second scan can visit this closed scope in reverse order.
+      // Offer its pool to every waiter in the scope before handing off
+      // a slot, regardless of which scan queued the streams first.
+      if (closed) {
         for (auto& queued : queue) {
-          if (queued.id.scope() == id.scope() && queued.id.term == id.term)
-            queued.finish = queued.closed = true;
+          if (queued.id.scope() != id.scope() || queued.id.term != id.term) continue;
+          queued.closed = true;
+          if (scoped) queued.finish = true;
+          else queued.recovery = true;
         }
-        handoff(finishUploads);
-      } else {
-        entry.recovery = true;
-        handoff(recoveryUploads);
+      }
+      auto& pool = scoped ? finishUploads : recoveryUploads;
+      while (pool.available) {
+        auto before = pool.available;
+        handoff(pool);
+        if (pool.available == before) break;
       }
     }
     auto work = stream.uploading ? stream.uploading->addBranch() :
@@ -1394,7 +1399,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           if (it != streams.end()) {
             auto& stream = it->second;
             // A trim serializes reclamation, not publication of a new suffix.
-            if (stream.uploading || stream.discarding ||
+            if ((stream.uploading && !stream.waiting) || stream.discarding ||
                 (stream.trimming && pos.through <= stream.published.bucket)) continue;
           }
         }

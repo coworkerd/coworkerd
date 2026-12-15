@@ -2885,7 +2885,9 @@ void tickBeforeSlotReturn(kj::WaitScope& wait) {
   io.evidence.release();
   first.wait(wait);
   due.wait(wait);
-  KJ_REQUIRE(io.durable.empty());
+  // The busy tick joined the first scan. Its saved check is log-owned.
+  wait.poll();
+  KJ_REQUIRE(io.durable.empty() && io.trims == 2);
 }
 
 void cleanupBeforeTimerPass(kj::WaitScope& wait) {
