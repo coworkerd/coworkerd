@@ -42,11 +42,14 @@ struct Attempt {
     KJ_REQUIRE(current, "database owner replaced");
   }
 
-  kj::Promise<Directory> scan() const {
+  // A gap among late old uploads cannot prevent re-sending an intent.
+  // If that exact cut is absent, resolve only after the conditional PUT.
+  kj::Promise<Directory> scan(std::optional<File> pending = {}) const {
     const auto prefix = databasePrefix(db);
     for (unsigned pass = 0;; ++pass) {
       auto planner = rules.newPlanner();
       std::vector<ListedObject> objects;
+      bool found = false;
       ListingProgress progress;
       std::string cursor;
       do {
@@ -62,12 +65,17 @@ struct Attempt {
           if (!file) continue;
           KJ_REQUIRE(file->term <= term, "newer database owner");
           requireStorage(objects.empty() || objects.back().key < item.key, "unordered database listing");
+          if (pending && file->kind == File::CUT && file->term == term) {
+            KJ_REQUIRE(*pending == *file, "different cut for this term");
+            found = true;
+          }
           planner->add({&name, 1});
           item.pageDateUnixMs = page.dateUnixMs;
           objects.push_back(std::move(item));
         }
         cursor = std::move(page.nextToken);
       } while (!cursor.empty());
+      if (pending && !found) co_return Directory{};
       while (planner->repeat()) {
         for (const auto& item : objects) {
           auto name = std::string_view(item.key).substr(prefix.size());
@@ -93,13 +101,17 @@ struct Attempt {
       live();
       KJ_REQUIRE(decision == FacetOpening::MAY_CHOOSE_CUT, "facet closed before cut");
     }
-    auto directory = co_await scan();
+    if (db.number && (sent || answered)) co_await authority();
+    auto directory = co_await scan(sent);
+    live();
     auto& plan = directory.plan;
     auto head = plan.cutChain.empty() ? nullptr : &plan.cutChain.front();
     if (answered) {
       cut = *answered;
+      KJ_REQUIRE(cut.kind == File::CUT && cut.term <= term && (!sent || *sent == cut),
+          "inconsistent holder answer");
       KJ_REQUIRE((head && *head == cut) ||
-          (plan.snapshot && plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start),
+          ((!head || head->term < cut.term) && plan.snapshot && plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start),
           "lost opening boundary");
       co_return directory;
     }

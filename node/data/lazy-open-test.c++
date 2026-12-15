@@ -115,7 +115,7 @@ struct Input {
   std::map<uint32_t, char> pages;
 };
 
-struct Fixture final: OpenStore, LocalDatabase {
+struct Fixture: OpenStore, LocalDatabase {
   Database db = root;
   Term term = t3;
   std::map<std::string, Input> bucket;
@@ -266,6 +266,167 @@ void failures(kj::WaitScope& wait) {
   expect(!g.resets && g.reads.size() == 2, "unchecked size change");
 }
 
+// A #582 double. Only the holder owns the decision. Deletion can outlive
+// an adapter, and a delayed PUT retains the number selected at dispatch.
+struct Facets final: Fixture {
+  Term acquired = term;
+  std::optional<FacetIntentKey> choice;
+  std::vector<FacetIntentKey> requests;
+  std::vector<FacetKey> marks;
+  std::vector<std::string> events;
+  unsigned gates = 0, probes = 0;
+  bool stall = false;
+  std::function<void()> onProbe;
+
+  Facets() { db.number = 4; }
+  void request(Term t) { requests.push_back({db, t}); }
+  void cleanup() {
+    if (std::ranges::find(marks, FacetKey{db, true}) == marks.end()) return;
+    std::erase_if(requests, [&](auto& r) { return r.database == db && r.term <= term; });
+  }
+  kj::Promise<bool> facetDeleted(FacetKey mark) override {
+    expect(mark == FacetKey{db, true}, "wrong permanent lookup");
+    ++probes;
+    events.push_back("mark");
+    if (onProbe) onProbe();
+    return std::ranges::find(marks, mark) != marks.end();
+  }
+  kj::Promise<FacetOpening> beforeFirstCut() override {
+    ++gates;
+    FacetOwnership ownership{acquired, choice};
+    auto& slot = ownership.deletion;
+    if (slot && slot->term < ownership.firstTerm) slot.reset();
+    std::optional<Term> highest;
+    if (!slot) {
+      events.push_back("requests");
+      for (const auto& r : requests)
+        if (r.database == db && (!highest || r.term > *highest)) highest = r.term;
+    }
+    if (co_await facetDeleted({db, true})) co_return FacetOpening::DELETED;
+    if (!slot && highest) {
+      events.push_back("boundary");
+      for (const auto& [name, input] : bucket) {
+        auto k = parseKey(name);
+        auto f = k ? std::get_if<FileKey>(&*k) : nullptr;
+        if (f && f->database == db && f->file.term > *highest &&
+            (f->file.kind == File::CUT || f->file.kind == File::SNAPSHOT))
+          co_return FacetOpening::MAY_CHOOSE_CUT;
+      }
+      slot = FacetIntentKey{db, term};
+    }
+    if (!slot) co_return FacetOpening::MAY_CHOOSE_CUT;
+    events.push_back("intent");
+    if (stall) failStorage("lost deletion request");
+    request(term);
+    KJ_REQUIRE(co_await latest(term));
+    events.push_back("seal");
+    marks.push_back({db, true});
+    co_return FacetOpening::DELETED;
+  }
+};
+
+void deletionFirst(kj::WaitScope& wait) {
+  for (bool cold : {false, true}) {
+    Facets f;
+    f.seed();
+    const auto old = f.db;
+    f.request(t2);
+    f.cleanup();
+    if (cold) rejected(f.measure(), wait);
+    else rejected(f.open(), wait);
+    expect(f.events == std::vector<std::string>{"requests", "mark", "boundary", "intent", "seal"} &&
+        f.requests.back() == FacetIntentKey{old, t3} && f.marks == std::vector{FacetKey{old, true}},
+        "skipped request or permanent mark");
+    expect(!f.serves && !f.installs && !f.lists && !f.resets && f.creates.empty(), "cut before deletion");
+    f.cleanup();
+    expect(f.requests.empty(), "confirmed requests not cleaned");
+    f.choice.reset();
+    rejected(f.open(), wait);
+    expect(f.creates.empty() && !f.serves, "reopened after cleanup");
+
+    // The registry gives the same name a new number. Delay both the old
+    // owner's permanent write and its answer until this open has finished.
+    Facets replacement;
+    replacement.db.number = old.number + 1;
+    replacement.marks = f.marks;
+    auto next = replacement.open().wait(wait);
+    expect(!next.through && replacement.serves == 1 && replacement.image.empty(), "reused old number");
+    f.marks.push_back({old, true});
+    rejected(f.open(), wait);
+    f.cleanup();
+    rejected(f.measure(), wait);
+    expect(!f.serves && !f.installs && f.creates.empty() && replacement.serves == 1 &&
+        replacement.answer->start == 1, "late permanent reply reopened old number");
+  }
+}
+
+void cutFirst(kj::WaitScope& wait) {
+  Facets f;
+  f.land = false;
+  f.lost = true;
+  rejected(f.open(), wait);
+  f.request(t2);
+  f.cleanup();
+  expect(f.pending && f.requests.size() == 1 && !f.answer, "lost intent or early cleanup");
+  f.land = true;
+  f.lost = false;
+  f.open().wait(wait);
+  expect(f.creates.size() == 2 && f.creates[0] == f.creates[1] && f.gates == 1 &&
+      f.marks.empty(), "redetermined deletion after sending cut");
+  f.bucket.clear();
+  f.put({File::SNAPSHOT, 1, 1, t3}, {512, 1, 0, fake.sum("x"), {{1, 'x'}}});
+  f.open(Handoff::SAME_PROCESS).wait(wait);
+  expect(f.image == "x" && f.creates.size() == 2, "lost compacted answer");
+  f.term = f.acquired = Term{1, 4};
+  f.answer.reset();
+  f.cleanup();
+  f.open(Handoff::RELEASED).wait(wait);
+  expect(f.image == "x" && f.requests.size() == 1 && f.gates == 2 && f.marks.empty(),
+      "snapshot lost confirmed write or authorized cleanup");
+  f.marks.push_back({f.db, true});
+  rejected(f.open(Handoff::SAME_PROCESS), wait);
+  expect(f.serves == 3, "answer overrode permanent mark");
+}
+
+void reacquisition(kj::WaitScope& wait) {
+  for (bool continuous : {false, true}) {
+    Facets f;
+    f.request(t1);
+    f.stall = true;
+    rejected(f.open(), wait);
+    expect(f.choice == FacetIntentKey{f.db, t3} && f.creates.empty(), "lost deletion choice");
+    f.stall = false;
+    f.put({File::CUT, 1, 1, t2});
+    if (!continuous) {
+      Term other{1, 4};
+      f.put({File::CUT, 1, 1, other});
+      f.put({File::SMALL_LOG, 1, 1, other}, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
+      f.request(t3);
+    }
+    f.term = {1, 5};
+    if (continuous) {
+      rejected(f.open(Handoff::SAME_PROCESS), wait);
+      expect(!f.serves && f.creates.empty() && f.requests.back().term == f.term,
+          "partner change forgot deletion");
+    } else {
+      f.acquired = f.term;
+      f.open(Handoff::RELEASED).wait(wait);
+      expect(f.gates == 2 && !f.choice && f.marks.empty() && f.image == "b",
+          "stale deletion erased intervening write");
+    }
+  }
+}
+
+void permanentDuringOpen(kj::WaitScope& wait) {
+  for (unsigned stop : {2u, 3u, 4u}) {
+    Facets f;
+    f.onProbe = [&] { if (f.probes == stop) f.marks.push_back({f.db, true}); };
+    rejected(f.open(), wait);
+    expect(f.probes == stop && f.creates.size() == (stop == 2 ? 0 : 1) &&
+        !f.serves && !f.installs, "missed late permanent mark");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -275,4 +436,8 @@ int main() {
   cutRetry(wait);
   coldBoundary(wait);
   failures(wait);
+  deletionFirst(wait);
+  cutFirst(wait);
+  reacquisition(wait);
+  permanentDuringOpen(wait);
 }
