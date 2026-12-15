@@ -5,6 +5,7 @@
 #include "object-size.h"
 
 #include <chrono>
+#include <memory>
 
 namespace coworkerd::data {
 
@@ -31,10 +32,37 @@ struct KernelWrite {
   uint64_t bytes() const { return uint64_t{frameCount} * (uint64_t{pageSize} + 24); }
 };
 
+// A connection-local attempt number can repeat after a process restart.
+// Keep the original object alive through both waits. Reconstructing its
+// fields, even exactly, does not authorize another ledger's settlement.
+struct InterruptedWrite {
+  KernelWrite offer;
+  Term term;
+  uint64_t before;
+};
+using WriteCheck = std::shared_ptr<const InterruptedWrite>;
+
+class WriterRecovery {
+public:
+  enum class Outcome { UNKNOWN, EXCLUDED, ADOPTED };
+  struct Result {
+    WriteCheck check;
+    Outcome outcome = Outcome::UNKNOWN;
+  };
+  virtual ~WriterRecovery() = default;
+  // Resolve only when the old writer and its I/O can no longer publish.
+  // Socket closure and a cancelled request alone cannot prove this.
+  virtual kj::Promise<void> excludeWriter(WriteCheck) = 0;
+  // Under exclusive reopen verify the database, original term, selected
+  // history and WAL boundary, including the frames and checksums. A local
+  // miss cannot establish exclusion. Keep the writer closed on all paths.
+  virtual kj::Promise<Result> inspect(WriteCheck) = 0;
+};
+
 // One ledger per SQLite open on the owner loop. The stream owns this
 // ledger across connection loss. Keep it, the account and the issuing
 // log until all reservations and local commits have been reconciled.
-// Size preparation runs before entering SQLite. No I/O in this class.
+// The synchronous admission and settlement paths never wait for I/O.
 class OwnerWrites {
 public:
   enum class Image { RECORDED, NEW_SQLITE_FILE };
@@ -130,15 +158,12 @@ public:
     return true;
   }
 
-  // The caller first excludes the old writer and inspects the exact WAL
-  // attempt. Unknown evidence leaves both holds intact. This never makes
-  // a poisoned connection writable again.
-  bool reconcile(WriteAttempt id, std::optional<bool> published) noexcept {
-    if (!published || entries.empty() || entries.back().state != State::UNCERTAIN ||
-        entries.back().offer.attempt != id) return false;
-    finish(*published);
-    return true;
-  }
+  // Keep this ledger and its dependencies alive until reconciliation.
+  // Retry the original check after cancellation or unknown evidence.
+  // ADOPTED transfers the existing hold into the pending delivery queue.
+  // Only the normal owner log path can subsequently confirm the write.
+  WriteCheck interrupted();
+  kj::Promise<WriterRecovery::Outcome> reconcile(WriteCheck, WriterRecovery&);
 
   // A shipper batch can contain several settlements. Validate the whole
   // prefix, including each commit boundary, before consuming any ticket.
@@ -200,10 +225,6 @@ public:
     entries.pop_front();
     return ticket;
   }
-  std::optional<WriteAttempt> interrupted() const {
-    if (!entries.empty() && entries.back().state == State::UNCERTAIN) return entries.back().offer.attempt;
-    return {};
-  }
   bool boundTo(SizeHistory& position, ObjectSize& account, PendingAdmission& sink) const {
     return &history == &position && &sizes == &account && &owner == &sink;
   }
@@ -232,7 +253,8 @@ private:
   Image image;
   std::list<Entry> entries;
   std::optional<WriteAttempt> last;
-  bool retired = false;
+  bool retired = false, recovering = false;
+  WriteCheck check;
 
   bool waiting() const { return !entries.empty() && entries.back().state == State::RESERVED; }
   void finish(bool committed) noexcept {

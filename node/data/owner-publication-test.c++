@@ -235,10 +235,35 @@ void retryRegistration(kj::WaitScope& wait) {
 
 enum class Outcome { COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
 
+using Resolution = WriterRecovery::Outcome;
+struct Recovery final: WriterRecovery {
+  WriteCheck expected, reply;
+  unsigned stops = 0, reads = 0;
+  Resolution result = Resolution::UNKNOWN;
+  kj::Promise<void>* stopping = nullptr;
+  kj::Promise<void>* reading = nullptr;
+  bool exclusive = false;
+  explicit Recovery(WriteCheck check): expected(check), reply(check) {}
+  kj::Promise<void> excludeWriter(WriteCheck check) override {
+    ++stops;
+    expect(expected == check, "stopped another writer");
+    exclusive = false;
+    if (stopping) co_await *std::exchange(stopping, nullptr);
+    exclusive = true;
+  }
+  kj::Promise<Result> inspect(WriteCheck check) override {
+    expect(exclusive && expected == check, "inspected before exclusion");
+    ++reads;
+    if (reading) co_await *std::exchange(reading, nullptr);
+    co_return Result{reply, result};
+  }
+};
+
 void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, GrowthAccount& growth,
     Stream& stream) {
   using namespace admission;
   auto encoder = ltxBlockEncoder(ltx::codec().outputFormat(), DEFAULT_ENCODED_SMALL_LOG_LIMIT);
+  WriteCheck late;
   for (std::string_view mode: {"before", "after", "rollback", "refused", "revoked", "unknown",
       "changed", "foreign", "repeat", "early", "truncated", "version"}) {
     OwnerWrites ledger(history, sizes, growth, stream.owner, PublicationPolicy(encoder),
@@ -292,12 +317,28 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
       }
     }
     if (mode == "after" || mode == "unknown" || mode == "repeat") {
-      expect(ledger.fenced() && ledger.interrupted() == offer.attempt &&
+      auto check = ledger.interrupted();
+      expect(ledger.fenced() && check && check->offer.attempt == offer.attempt &&
+          check->offer.database == offer.database && check->term == term && check->before == 0 &&
+          check->offer.firstFrame == 1 && check->offer.frameCount == 1 &&
           growth.reservedObjectBytes(db.object) == 512 && stream.owner.pending().bytes == 600,
           "lost possible publication after LIVE");
-      expect(!ledger.reconcile(offer.attempt, {}) && !ledger.reconcile({29, 2}, false) &&
-          ledger.reconcile(offer.attempt, false) && !ledger.interrupted() &&
-          !ledger.reconcile(offer.attempt, false), "did not reconcile the original admission once");
+      Recovery recovery(check);
+      auto run = [&](WriteCheck receipt) { return ledger.reconcile(receipt, recovery).wait(wait); };
+      recovery.result = Resolution::EXCLUDED;
+      if (late) {
+        expect(late != check && late->offer.attempt == check->offer.attempt,
+            "did not reuse the attempt number on a new socket");
+        reject([&] { run(late); });
+        expect(!recovery.stops, "accepted another connection's attempt");
+        recovery.reply = late;
+        reject([&] { run(check); });
+        recovery.reply = check;
+      }
+      expect(ledger.interrupted() == check && run(check) == Resolution::EXCLUDED &&
+          !ledger.interrupted(), "did not reconcile the original admission once");
+      reject([&] { run(check); });
+      late = check;
     }
     expect(ledger.empty() && !stream.owner.pending().bytes && !growth.reservedObjectBytes(db.object) &&
         history.current().through == 0, "wrong interrupted admission accounting");
@@ -370,12 +411,48 @@ void kernelWrites(kj::WaitScope& wait) {
     expect(!interrupted.propose(growthAttempt) &&
         interrupted.settle(growthAttempt.attempt, Outcome::RECOVERY_REQUIRED),
         "failed to retain interrupted growth");
-    expect(growth.reservedObjectBytes(db.object) == 512 && s.owner.pending().bytes == 600 &&
-        !interrupted.reconcile(growthAttempt.attempt, {}) &&
-        growth.reservedObjectBytes(db.object) == 512, "released uncertain growth");
-    expect(interrupted.reconcile(growthAttempt.attempt, false) &&
+    auto check = interrupted.interrupted();
+    Recovery recovery(check);
+    auto run = [&] { return interrupted.reconcile(check, recovery); };
+    auto retained = [&] {
+      expect(check && check == interrupted.interrupted() && interrupted.fenced() &&
+          !interrupted.committedBytes() && !history.current().through &&
+          growth.reservedObjectBytes(db.object) == 512 && s.owner.pending().bytes == 600,
+          "released uncertain growth");
+    };
+    retained();
+    {
+      auto stop = kj::newPromiseAndFulfiller<void>();
+      recovery.stopping = &stop.promise;
+      auto pending = run();
+      expect(!pending.poll(wait) && recovery.stops == 1 && !recovery.reads, "inspected a live writer");
+      reject([&] { run().wait(wait); });
+      retained();
+      stop.fulfiller->reject(KJ_EXCEPTION(FAILED, "lost exclusion"));
+      reject([&] { pending.wait(wait); });
+      expect(!recovery.reads, "inspected after failed exclusion");
+    }
+    {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      recovery.reading = &gate.promise;
+      recovery.result = Resolution::ADOPTED;
+      {
+        auto pending = run();
+        expect(!pending.poll(wait) && recovery.reads == 1, "missing exclusive inspection");
+        reject([&] { run().wait(wait); });
+        retained();
+      }
+      gate.fulfiller->fulfill();
+    }
+    retained();
+    recovery.result = Resolution::UNKNOWN;
+    expect(run().wait(wait) == Resolution::UNKNOWN, "resolved unknown evidence");
+    retained();
+    recovery.result = Resolution::EXCLUDED;
+    expect(run().wait(wait) == Resolution::EXCLUDED && !interrupted.interrupted() &&
         !growth.reservedObjectBytes(db.object) && !s.owner.pending().bytes,
         "did not return absent growth");
+    reject([&] { run().wait(wait); });
   }
   expect(!next() && writes.live(offer.attempt) && growth.reservedObjectBytes(db.object) == 512,
       "missing admission holds");
@@ -410,6 +487,7 @@ void kernelWrites(kj::WaitScope& wait) {
       "wrong attempt settled");
   expect(history.current().through == 1 && growth.objectBytes(db.object) == 512 &&
       growth.reservedObjectBytes(db.object) == 0, "missing local settlement");
+  expect(!writes.interrupted(), "committed write requested a second settlement");
   auto data = s.payload(1);
   reject([&] { writes.take(canceled, 1, 512, data.frames); });
   reject([&] { writes.take(accepted, 2, 512, data.frames); });
@@ -442,13 +520,19 @@ void kernelWrites(kj::WaitScope& wait) {
     expect(uncertain.settle(id, Outcome::RECOVERY_REQUIRED) && uncertain.fenced() &&
         !uncertain.settle(id, Outcome::ROLLED_BACK) && !uncertain.live(id), "reused uncertain WAL");
     ++proposal.attempt.sequence;
-    expect(uncertain.propose(proposal) == Refusal::TERM_INACTIVE &&
-        !uncertain.reconcile(id, {}) && !uncertain.reconcile(canceled, false) &&
+    auto check = uncertain.interrupted();
+    Recovery recovery(check);
+    auto run = [&] { return uncertain.reconcile(check, recovery).wait(wait); };
+    expect(check && check->before == 1 && check->term == term && check->offer.attempt == id &&
+        uncertain.propose(proposal) == Refusal::TERM_INACTIVE && run() == Resolution::UNKNOWN &&
         s.owner.pending().bytes == 600 && history.current().through == 1, "lost uncertain hold");
     auto bytes = s.payload(1);
     reject([&] { uncertain.take(id, 2, 512, bytes.frames); });
-    expect(uncertain.reconcile(id, survived) && !uncertain.reconcile(id, !survived) &&
+    recovery.result = survived ? Resolution::ADOPTED : Resolution::EXCLUDED;
+    expect(run() == recovery.result && !uncertain.interrupted() && uncertain.fenced() &&
+        !uncertain.settle(id, Outcome::COMMITTED) &&
         uncertain.propose(proposal) == Refusal::TERM_INACTIVE, "kernel recovery was repeatable");
+    reject([&] { run(); });
     if (survived) {
       auto recovered = uncertain.take(id, 2, 512, bytes.frames);
       auto reply = s.owner.append(std::move(recovered), std::move(bytes), 1000);

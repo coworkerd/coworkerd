@@ -32,6 +32,36 @@ Answer refusal(Refusal reason) {
 }
 }  // namespace
 
+WriteCheck OwnerWrites::interrupted() {
+  if (entries.empty() || entries.back().state != State::UNCERTAIN) return {};
+  // Never allocate in settle(). The pending Change pins the position
+  // until we decide the outcome, even after losing the writer channel.
+  if (!check) {
+    auto& base = history.current();
+    check = std::make_shared<const InterruptedWrite>(
+        InterruptedWrite{entries.back().offer, base.term, base.through});
+  }
+  return check;
+}
+
+kj::Promise<WriterRecovery::Outcome> OwnerWrites::reconcile(WriteCheck original, WriterRecovery& recovery) {
+  KJ_REQUIRE(bool(original) && original == interrupted() && !recovering, "foreign or repeated WAL recovery");
+  recovering = true;
+  KJ_DEFER(recovering = false);
+  co_await recovery.excludeWriter(original);
+  auto proof = co_await recovery.inspect(original);
+  auto& base = history.current();
+  KJ_REQUIRE(proof.check == original && interrupted() == original && base.term == original->term &&
+      base.database == original->offer.database && base.through == original->before,
+      "unrelated WAL recovery proof");
+  using Outcome = WriterRecovery::Outcome;
+  if (proof.outcome == Outcome::UNKNOWN) co_return Outcome::UNKNOWN;
+  KJ_REQUIRE(proof.outcome == Outcome::EXCLUDED || proof.outcome == Outcome::ADOPTED);
+  finish(proof.outcome == Outcome::ADOPTED);
+  check.reset();
+  co_return proof.outcome;
+}
+
 kj::Promise<void> serveWriterAdmission(kj::AsyncIoStream& socket, OwnerWrites& writes,
     const Database& database, std::function<bool()> current) {
   using namespace admission;
