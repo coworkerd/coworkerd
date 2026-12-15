@@ -546,8 +546,12 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   refreshes. Deployment confirmation uses both.
 
 When a change hint has an unknown entry version, discard its body and recover the position
-as a gap. Other writers and periodic rechecks continue. A failed store read is an error and gives
-no evidence of absence. The bucket marker and must-understand features still follow section 11.
+as a gap. Other writers and periodic rechecks continue. For example, if A's second entry
+uses version 1 and B's second entry uses version `18446744073709551616`, deliver A's entry
+and recover B's position from current facts. The hint's version can exceed the range of
+the bucket marker. Recovery does not require decoding the unknown version's fields.
+A failed store read is an error and gives no evidence of absence. The bucket marker and
+must-understand features still follow section 11.
 
 Pruning uses the age of each listed entry on its own page's store clock and stops at the first retained
 entry or uncertain age for that writer. Once the position has expired, an identical late create gives
@@ -941,7 +945,10 @@ times, so offering it later changes no object.
   mistaken. Verification reads only that key and its revocation mark under `credentials/`.
   It never lists credentials. It then requires a registered, active tenant using section 5,
   including the listing of that tenant's manifest names and the final deletion check.
-  Incomplete evidence grants no access.
+  Incomplete evidence grants no access. For either credential lookup, only an
+  answer that identifies the requested key as missing proves absence. On S3,
+  a 404 with `NoSuchKey` does so. A 404 with `NoSuchBucket` or without a
+  conclusive error code is a store failure.
 - Revoking creates `<key id>.revoked`; the key's object is not changed.
   An administrative listing must not report a key already revoked before the listing
   as live if tenant cleanup removes its mark during the read. Fail the listing if needed.
