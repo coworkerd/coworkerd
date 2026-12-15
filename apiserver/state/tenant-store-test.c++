@@ -169,6 +169,8 @@ struct Storage final: TenantStorage {
   explicit Storage(Trace& io): io(io) {}
   std::function<void()> afterCreate, afterReadBytes;
   bool bareFalse = false, bothFlags = false;
+  bool useManifestCodec = false;
+  mutable unsigned manifestEncodes = 0;
   bool compatible = true, conditional = true, singleWriter = false;
   kj::Promise<void> checkWriter() override {
     co_await io.visit("writer check");
@@ -205,7 +207,7 @@ struct Storage final: TenantStorage {
     auto it = history.find(k.revision.value());
     if (it == history.end()) co_return std::nullopt;
     checkBudget(k);
-    auto bytes = bytesOf(it->second);
+    auto bytes = useManifestCodec ? encodeManifest(it->second, {}) : bytesOf(it->second);
     StoredManifest stored{it->second, bytes, sha256Hex(bytes)};
     if (afterReadBytes && *k.revision == 2) afterReadBytes();
     co_return stored;
@@ -299,6 +301,10 @@ struct Storage final: TenantStorage {
     return bytes;
   }
   std::string encode(const Manifest& m, ManifestLimits limits) const override {
+    if (useManifestCodec) {
+      ++manifestEncodes;
+      return TenantStorage::encode(m, limits);
+    }
     size_t total = 0;
     for (auto& [name, worker]: m.workers) {
       total += worker.versions.size();
@@ -311,7 +317,7 @@ struct Storage final: TenantStorage {
   std::vector<std::string> creates;
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {
     creates.push_back(bytes);
-    auto m = encoded.at(bytes);
+    auto m = useManifestCodec ? decodeManifest(bytes, k.tenantId, k.revision.value()) : encoded.at(bytes);
     check(k.tenantId == m.tenantId && k.revision == m.revision, "wrong revision key");
     io.deliverLate = [&b = io.bucket, m] { b.history[m.tenantId].emplace(m.revision, m); };
     co_await io.visit(key(ManifestKey{m.tenantId, m.revision}), true);
@@ -1798,13 +1804,17 @@ void budgets(kj::WaitScope& wait) {
 void encodedRetry(kj::WaitScope& wait) {
   // A conflict at revision 9 costs one more decimal digit on the retry.
   auto base = initial("a", 8);
+  base.workers["w"].secrets["NEW"] = sealed("α");
   base.note = "";
   base.note->assign(8192 - encodeManifest(base, {}).size(), 'x');
   BucketFacts b;
   b.seed(base);
   Client c(b);
+  c.storage.useManifestCodec = true;
   auto winner = base;
   winner.revision = 9;
+  auto winnerBytes = encodeManifest(winner, {});
+  check(winnerBytes.size() == 8192, "unexpected winner size");
   c.io.before = [&](const Step& step) {
     if (step.write && step.name == key(ManifestKey{"a", 9})) b.history["a"].emplace(9, winner);
   };
@@ -1816,6 +1826,19 @@ void encodedRetry(kj::WaitScope& wait) {
   checkRefusal(error, 413, "manifest bytes: attempted 8193, limit 8192");
   check(edits == 2 && c.storage.creates.size() == 1 && c.store.read("a").wait(wait) == winner,
       "encoded limit retry changed the winner");
+  check(c.storage.manifestEncodes == 1, "over-budget retry escaped staging");
+  auto stored = c.storage.read(ManifestKey{"a", 9}).wait(wait);
+  check(stored && stored->bytes == winnerBytes && c.storage.creates.front().size() == 8192 &&
+      decodeManifest(c.storage.creates.front(), "a", 9).workers == base.workers, "wrong conflict bytes");
+  // Staging rejects revision 10 first. Independently check the storage
+  // encoder with the same candidate and caller-supplied write limit.
+  ++winner.revision;
+  try {
+    c.storage.encode(winner, {8192});
+    throw std::runtime_error("storage encoder ignored write limit");
+  } catch (const kj::Exception& error) {
+    checkRefusal(error, 413, "manifest bytes: attempted 8193, limit 8192");
+  }
 }
 
 void conflicts(kj::WaitScope& wait) {
@@ -2206,7 +2229,7 @@ size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "",
     check((won ? first : second).wait(wait) == current, "winner mismatch");
     const std::string reason = "secretBytes: attempted 60, limit 30";
     checkRefusal(fails(kj::mv(won ? second : first), wait), 422, reason);
-    // Redeliver both writes after publication. Only the winner can replace itself.
+    // Reapply both edits as fresh commits. Only the winner can replace itself.
     for (bool retryX: {true, false}) {
       auto& client = retryX ? x : y;
       auto retry = client.commit("a", addSecret(retryX ? "X" : "Y"));
