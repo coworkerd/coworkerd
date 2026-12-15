@@ -2399,6 +2399,208 @@ void bindingSources(kj::WaitScope& wait) {
   }
 }
 
+void policySources(kj::WaitScope& wait) {
+  Node n(wait);
+  n.tenant.outbound = TenantOutbound{"b/policy", "authorize", R"({"mode":"check"})"};
+  n.store.publish(n.tenant);
+  Fixture b("b");
+  b.tenant.privateNetwork = true;
+  b.tenant.defaultLimits = {17, 128, 53, 41};
+  b.tenant.outbound = TenantOutbound{"c/guard", "inspect"};
+  auto dir = package("b", b.contents);
+  auto policy = b.add("policy", "first", dir, false, "main.js", "b/helper");
+  auto helper = b.add("helper", "only", dir);
+  b.add("extra", "unrelated", dir);
+  n.store.data.merge(b.store.data);
+  n.store.publish(b.tenant);
+  Fixture c("c");
+  auto code = package("c", c.contents);
+  VersionDefinition protectedGuard;
+  protectedGuard.versionId = "fixed";
+  protectedGuard.mainModule = "main.js";
+  protectedGuard.compatibilityDate = "2025-01-01";
+  protectedGuard.contentHash = code.key.hash;
+  protectedGuard.secrets = {"CONFIG"};
+  auto guard = definition("c", "guard", protectedGuard);
+  c.store.put(code);
+  c.store.put(guard);
+  auto& w = c.tenant.workers["guard"];
+  w.active = ManifestPointer{"fixed", guard.key.hash, {}};
+  w.versions["fixed"] = {guard.key.hash, 1};
+  w.secrets["CONFIG"] = {"aaaaaaaaaaaa", {std::string(16, 'A'), std::string(24, 'A'), 19}};
+  n.store.data.merge(c.store.data);
+  n.store.publish(c.tenant);
+  auto third = key(TenantIdKey{"c", false});
+  Gateway gateway(n);
+  auto caller = [&] {
+    check(gateway.send(wait, "/asset/to-worker").status == 204, "refused policy caller");
+    auto source = gateway.worker->takeSource();
+    gateway.worker.reset();
+    return source;
+  };
+  auto first = caller();
+  check(first->attached() && !first->needsPolicy() && first->attached()->config == *n.tenant.outbound &&
+      first->attached()->revision == n.tenant.revision && !first->tenant()->manifest.privateNetwork &&
+      first->attached()->environmentNames == std::set<std::string>{"mode", OUTBOUND_SOURCE_BINDING},
+      "lost caller attachment or overlaid provider grant");
+
+  // Replace the provider before the first request sends its fetch.
+  b.tenant.revision = 2;
+  b.tenant.computation[0] = 2;
+  b.tenant.privateNetwork = false;
+  b.add("policy", "second", dir);
+  n.store.data.merge(b.store.data);
+  n.store.publish(b.tenant);
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"b", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  auto next = caller();
+  auto reads = n.store.reads;
+  auto old = first->policyTarget(*first->attached());
+  check(next->attached() && !next->policyTarget(*first->attached()) && !first->policyTarget(*next->attached()),
+      "swapped two identical attachments");
+  auto fresh = next->policyTarget(*next->attached());
+  auto helperPin = versionPin(readDefinition(helper));
+  VersionPins expected{{"b/policy", versionPin(readDefinition(policy))}, {"b/helper", helperPin}};
+  check(old && old->source && old->pins && *old->pins == expected &&
+      old->source->tenant()->manifest.privateNetwork && old->source->bound().limits == b.tenant.defaultLimits &&
+      old->source->version().versionId == "first" && old->source->tenant()->manifest.revision == 1 &&
+      !old->source->attached() && !first->binding(helperPin, false) &&
+      fresh && fresh->pins && fresh->pins->size() == 1 && fresh->source->version().versionId == "second" &&
+      !fresh->source->tenant()->manifest.privateNetwork && fresh->source->tenant()->manifest.revision == 2 &&
+      n.store.reads == reads && !reads.contains(third), "mixed policy versions, pins or grants");
+  auto denied = [](const GatewayIngress::PreparedBinding& result, std::string code) {
+    auto error = std::get_if<Refusal>(&result);
+    return error && error->code == code && error->status == (code == "LEASE_EXPIRED" ? 410 : 503) &&
+        error->retryable == (code == "STORAGE_UNAVAILABLE");
+  };
+  auto late = old->source->binding(helperPin, false);
+  check(late && late->source && late->source->needsPolicy() && !late->source->attached() &&
+      denied(gateway.ingress.bindPolicyUntil(late->source, gateway.timer, monotonicTimeMs() + 5000).wait(wait),
+          "STORAGE_UNAVAILABLE"),
+      "linked an obsolete caller to the provider");
+
+  // A policy's own fetch does not recurse. Its ordinary Service Binding
+  // must resolve the provider tenant's policy before running.
+  Node chain(wait);
+  chain.tenant.outbound = n.tenant.outbound;
+  chain.store.publish(chain.tenant);
+  chain.store.data.insert(n.store.data.begin(), n.store.data.end());
+  chain.store.data.erase(key(ManifestKey{"b", 2}));
+  Gateway nested(chain);
+  check(nested.send(wait, "/asset/to-worker").status == 204 && !chain.store.reads.contains(third),
+      "resolved a policy recursively");
+  auto app = nested.worker->takeSource();
+  auto target = app->policyTarget(*app->attached());
+  check(target && target->source, "missing nested policy");
+  auto service = target->source->binding(helperPin, false);
+  check(service && service->source && service->source->needsPolicy(), "policy exemption reached a service");
+  auto resolve = [&](double deadline, std::shared_ptr<RequestLease> caller = {}) {
+    return nested.ingress.bindPolicyUntil(service->source, nested.timer, deadline, std::move(caller));
+  };
+  check(denied(resolve(monotonicTimeMs() - 1).wait(wait), "LEASE_EXPIRED") &&
+      denied(resolve(1e20).wait(wait), "LEASE_EXPIRED") &&
+      !chain.store.reads.contains(third), "expired policy call reached the bucket");
+  auto canceled = std::make_shared<RequestLease>(nested.timer);
+  canceled->close();
+  check(denied(resolve(monotonicTimeMs() + 5000, canceled).wait(wait), "LEASE_EXPIRED") &&
+      !chain.store.reads.contains(third), "closed caller looked up another tenant");
+  // A shared lookup can be canceled before its first GET. Observe the
+  // start itself, and expiry between a ready result and its delivery.
+  struct Probe final: GatewayIngress {
+    unsigned calls = 0;
+    std::shared_ptr<RequestLease> parent;
+    kj::Promise<PreparedBinding> bindPolicy(std::shared_ptr<const WorkerSource> child) override {
+      ++calls;
+      parent->startFixed(0 * kj::SECONDS);
+      return PreparedBinding{std::move(child)};
+    }
+    kj::Promise<Received> receive(std::string, SharedVersionPins) override { KJ_UNREACHABLE; }
+    kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+        kj::HttpService::Response&, double) override { KJ_UNREACHABLE; }
+  } probe;
+  probe.parent = std::make_shared<RequestLease>(nested.timer);
+  auto run = [&](auto caller) {
+    return probe.bindPolicyUntil(service->source, nested.timer, monotonicTimeMs() + 5000, caller).wait(wait);
+  };
+  check(denied(run(canceled), "LEASE_EXPIRED") && !probe.calls, "started a lookup for a closed caller");
+  check(denied(run(probe.parent), "LEASE_EXPIRED") && probe.calls == 1, "delivered after caller expiry");
+
+  auto pause = kj::newPromiseAndFulfiller<void>();
+  chain.store.delay = third;
+  chain.store.gate = &pause.promise;
+  auto pending = resolve(monotonicTimeMs() + 5000);
+  check(!pending.poll(wait) && !chain.store.gate, "missing dependency wait");
+  auto callerLease = std::make_shared<RequestLease>(nested.timer);
+  auto abandoned = resolve(monotonicTimeMs() + 5000, callerLease);
+  check(!abandoned.poll(wait), "service call did not join a pending lookup");
+  callerLease->abandon();
+  check(abandoned.poll(wait) && denied(abandoned.wait(wait), "LEASE_EXPIRED") &&
+      !pending.poll(wait), "disconnect lost the other policy waiter");
+  nested.timer.advanceTo(nested.timer.now() + 6 * kj::SECONDS);
+  check(pending.poll(wait) && denied(pending.wait(wait), "LEASE_EXPIRED"), "late dependency allowed dispatch");
+  pause.fulfiller->fulfill();
+  check(denied(resolve(monotonicTimeMs() + 5000).wait(wait), "WORKER_INVALID"),
+      "missing provider secret reached the service");
+  unsigned opens = 0;
+  auto value = chain.live.bindPolicy(service->source, {7, 128}, [&](const auto& id, const auto&) {
+    ++opens;
+    check(id.tenantId == "c" && id.worker == "guard" && id.name == "CONFIG", "wrong secret identity");
+    return std::string("guard value");
+  }).wait(wait);
+  auto ready = std::get<std::shared_ptr<const WorkerSource>>(value);
+  check(opens == 1 && ready && ready->attached(), "provider secret was not opened exactly once");
+  auto selected = ready->policyTarget(*ready->attached());
+  check(ready && !ready->needsPolicy() && ready->attached() && ready->attached()->config == *b.tenant.outbound &&
+      ready->tenant() == service->source->tenant() && &ready->version() == service->version.get() &&
+      ready->bound().pin == helperPin && service->source->needsPolicy() &&
+      selected && selected->source->bound().pin == versionPin(readDefinition(guard)) &&
+      selected->source->bound().secrets.at("CONFIG") == "guard value" &&
+      denied(nested.ingress.bindPolicy(ready).wait(wait), "STORAGE_UNAVAILABLE"),
+      "service lost its selected version or replaced its policy");
+  chain.bucket.stop();
+  check(denied(resolve(monotonicTimeMs() + 5000).wait(wait), "STORAGE_UNAVAILABLE"),
+      "stopped catalog allowed a policy lookup");
+
+  Node self(wait);
+  auto local = package("a", self.contents);
+  self.add("guard", "check", local, true, "main.js", "a/site");
+  self.tenant.outbound = TenantOutbound{"a/guard"};
+  self.store.publish(self.tenant);
+  Gateway same(self);
+  check(same.send(wait, "/asset/to-worker").status == 204, "missing same-tenant caller");
+  auto own = same.worker->takeSource();
+  auto direct = own->policyTarget(*own->attached());
+  check(direct && direct->source, "missing same-tenant policy");
+  auto bound = direct->source->binding(own->bound().pin, false);
+  check(bound && bound->source && !bound->source->needsPolicy() && bound->source->attached() &&
+      bound->source->outbound() == own->outbound() && direct->source->tenant() == own->tenant(),
+      "same-tenant binding lost its own policy");
+
+  auto invalid = [&](RuntimeClosure bad) {
+    try {
+      service->source->withPolicy(std::move(bad));
+    } catch (const kj::Exception&) {
+      return;
+    }
+    check(false, "accepted a foreign or incomplete policy closure");
+  };
+  auto incomplete = *ready->outbound();
+  incomplete.workers.clear();
+  invalid(std::move(incomplete));
+  auto foreign = *ready->outbound();
+  foreign.revision = own->outbound()->revision;
+  invalid(std::move(foreign));
+  auto mixed = std::make_shared<RuntimeClosure>(*own->outbound());
+  mixed->revision = std::make_shared<const RuntimeRevision>(std::make_shared<LoadedTenant>(*own->tenant()));
+  try {
+    WorkerSource swapped(own->outbound(), own->bound().pin, mixed);
+  } catch (const kj::Exception&) {
+    return;
+  }
+  check(false, "mixed two views of the same policy tenant");
+}
+
 void peerSources(kj::WaitScope& wait) {
   Node n(wait, {3, 8, 100, 32, 2500, 10});
   n.tenant.defaultLimits = {8, 128, 17, 20};
@@ -2902,6 +3104,7 @@ int main(int argc, char** argv) {
   httpAdmission(wait);
   workerSources(wait);
   peerSources(wait);
+  policySources(wait);
   bindingSources(wait);
   workerLoads(wait);
   dispatchPlans();

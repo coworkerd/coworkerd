@@ -17,6 +17,10 @@ public:
       : live(live), limits(limits), open(std::move(open)), stats(stats), timer(timer), table(table) {}
   KJ_DISALLOW_COPY_AND_MOVE(HttpIngress);
 
+  kj::Promise<PreparedBinding> bindPolicy(std::shared_ptr<const WorkerSource> child) override {
+    return live.bindPolicy(std::move(child), limits, open);
+  }
+
   kj::Promise<Received> receive(
       std::string worker, SharedVersionPins pins) override {
     return live.receive(std::move(worker), std::move(pins), limits, open);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../outbound-policy.h"
 #include "../root-objects.h"
 #include "package-assets.h"
 #include "code-package.h"
@@ -12,6 +13,11 @@
 namespace coworkerd::catalog {
 
 class WorkerSource;
+
+struct PolicyTarget {
+  std::shared_ptr<const WorkerSource> source;
+  SharedVersionPins pins;
+};
 
 struct BoundTarget {
   std::shared_ptr<const VersionDefinition> version;
@@ -39,6 +45,16 @@ public:
     manifest = packageJson(contents);
     loader.contentHash = deploymentSha256(manifest);
     modules = std::move(contents.modules);
+    const auto& caller = tenant()->manifest;
+    if (caller.outbound && this->policy) {
+      const auto& config = *caller.outbound;
+      const auto& provider = this->policy->revision->view();
+      KJ_REQUIRE(provider->manifest.tenantId == tenantOf(config.worker) &&
+          (provider->manifest.tenantId != caller.tenantId || provider == tenant()) &&
+          this->policy->workers.contains(config.worker), "wrong policy closure");
+      attachment = std::make_shared<const OutboundPolicyAttachment>(
+          OutboundPolicyAttachment{config, outboundEnvironmentNames(config), caller.revision});
+    }
   }
 
   static std::shared_ptr<const WorkerSource> take(RuntimeExecution&& execution, const VersionPin& selected) {
@@ -55,6 +71,31 @@ public:
   // Keep the policy closure separate. It cannot supply a service pin
   // or a module for the calling Worker.
   const std::shared_ptr<const RuntimeClosure>& outbound() const { return policy; }
+
+  const Tenant& tenant() const { return closure->revision->view(); }
+  const std::shared_ptr<const OutboundPolicyAttachment>& attached() const { return attachment; }
+
+  // The policy invocation itself has a node-owned role. An ordinary
+  // Service Binding from it has no such exemption and can need a new
+  // provider, even though the service version was pinned at admission.
+  bool needsPolicy() const { return tenant()->manifest.outbound && !attachment; }
+
+  std::shared_ptr<const WorkerSource> withPolicy(RuntimeClosure provider) const {
+    KJ_REQUIRE(needsPolicy(), "cannot replace an admitted policy");
+    return std::make_shared<const WorkerSource>(closure, bound().pin,
+        std::make_shared<const RuntimeClosure>(std::move(provider)));
+  }
+
+  std::optional<PolicyTarget> policyTarget(const OutboundPolicyAttachment& selected) const {
+    if (&selected != attachment.get()) return {};
+    const auto& pin = policy->workers.at(selected.config.worker).pin;
+    auto pins = std::make_shared<VersionPins>();
+    for (const auto& [id, worker]: policy->workers) pins->emplace(id, worker.pin);
+    // For a same-tenant attachment, ordinary children can reuse this
+    // exact pair. Otherwise do not lend the caller's attachment to them.
+    auto nested = policy->revision == closure->revision ? policy : nullptr;
+    return PolicyTarget{std::make_shared<const WorkerSource>(policy, pin, std::move(nested)), std::move(pins)};
+  }
 
   // Resolve only a direct edge, even though the lock table can contain
   // the entire call tree. ASSETS always means this Worker's own package.
@@ -143,6 +184,7 @@ public:
 
 private:
   std::shared_ptr<const RuntimeClosure> closure, policy;
+  std::shared_ptr<const OutboundPolicyAttachment> attachment;
   VersionPin loader;
   std::string manifest;
   CodePackage modules;

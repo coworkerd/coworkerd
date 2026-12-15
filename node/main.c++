@@ -1195,18 +1195,57 @@ public:
       tenant && tenant->defaultLimits.d1Queries ? tenant->defaultLimits.d1Queries : coworkerd::DEFAULT_D1_QUERY_LIMIT,
     };
   }
-  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation) {
+  struct OutboundContext {
+    std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment;
+    std::shared_ptr<const coworkerd::OutboundPolicyInvocation> role;
+    std::shared_ptr<const WorkerSource> source;
+    bool privateNetwork = false;
+    bool unavailable = false;
+  };
+  OutboundContext outboundContext(const coworkerd::EgressInvocation& invocation) const {
+    OutboundContext result;
+    const auto* lease = leases.find(invocation.invocationId);
+    const bool matches = lease && lease->matchesExecution(invocation.execution);
+    if (matches && lease->hasActiveBudget(monotonicTimeMs()) &&
+        (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
+    if (workerLoads) {
+      if (matches) result.source = lease->workerSource;
+      if (!result.source) {
+        result.unavailable = true;
+        return result;
+      }
+      result.privateNetwork = result.source->tenant()->manifest.privateNetwork;
+      if (!result.role) {
+        result.attachment = result.source->attached();
+        result.unavailable = result.source->needsPolicy();
+      }
+      return result;
+    }
     const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-    const bool attached = tenants && (tenants->outbound(tenant) || tenants->outboundUnavailable(tenant));
+    const auto* record = tenants ? tenants->tenant(tenant) : nullptr;
+    result.privateNetwork = record && record->privateNetwork;
+    if (!result.role && tenants) result.attachment = tenants->outbound(tenant);
+    result.unavailable = tenants && tenants->outboundUnavailable(tenant);
+    return result;
+  }
+
+  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation) {
+    const auto context = outboundContext(invocation);
+    const bool attached = context.attachment || context.unavailable;
     if (invocation.actorOwned) {
       std::optional<coworkerd::InvocationBudget> rootBudget;
-      if (attached) {
-        auto source = desiredState.state().definition(
-            invocation.execution.worker + "@" + invocation.execution.version);
-        if (source) rootBudget = invocationBudget(*source);
+      if (context.attachment) {
+        if (context.source) {
+          rootBudget = invocationBudget(context.source->version(), context.source.get());
+        } else {
+          auto source = desiredState.state().definition(
+              invocation.execution.worker + "@" + invocation.execution.version);
+          if (source) rootBudget = invocationBudget(*source);
+        }
       }
       auto result = coworkerd::debitEgressActor(invocation, leases.find(invocation.invocationId),
-          attached, !tenantUnavailable(tenant).empty() || (tenants && tenants->outboundUnavailable(tenant)),
+          attached, context.unavailable ||
+              (!workerLoads && !tenantUnavailable(coworkerd::tenantOf(invocation.execution.worker)).empty()),
           monotonicTimeMs(), rootBudget);
       if (result.result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
       return result;
@@ -1219,29 +1258,11 @@ public:
       }
     }
     const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
-        attached, tenants && tenants->outboundUnavailable(tenant), monotonicTimeMs());
+        attached, context.unavailable, monotonicTimeMs());
     if (result == coworkerd::EgressDebit::expired) ++expiredLeaseRejections;
     if (result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
     return result;
   }
-  struct OutboundContext {
-    std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment;
-    std::shared_ptr<const coworkerd::OutboundPolicyInvocation> role;
-    bool privateNetwork = false;
-  };
-  OutboundContext outboundContext(const coworkerd::EgressInvocation& invocation) const {
-    const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-    const auto* record = tenants ? tenants->tenant(tenant) : nullptr;
-    OutboundContext result;
-    result.privateNetwork = record && record->privateNetwork;
-    const auto* lease = leases.find(invocation.invocationId);
-    if (lease && lease->matchesExecution(invocation.execution) &&
-        lease->hasActiveBudget(monotonicTimeMs()) &&
-        (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
-    if (!result.role && tenants) result.attachment = tenants->outbound(tenant);
-    return result;
-  }
-
   struct OutboundActorRoot {
     std::shared_ptr<AdmissionSlot> slot;
     std::function<void()> release;
@@ -1254,7 +1275,7 @@ public:
     double headerDeadline;
   };
   OutboundSelection allocateOutbound(const coworkerd::EgressInvocation& invocation,
-      std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment,
+      const OutboundContext& context,
       std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
       const coworkerd::EgressCharge& charged) {
     auto unavailable = [](const char* reason) -> void {
@@ -1262,15 +1283,23 @@ public:
     };
     const auto now = monotonicTimeMs();
     const auto egressDeadline = deadline;
+    const auto& attachment = context.attachment;
+    if (!attachment || context.unavailable || context.role || !operation)
+      unavailable("missing outbound policy admission");
     auto parentId = invocation.invocationId;
     std::shared_ptr<OutboundActorRoot> actorRoot;
     if (invocation.actorOwned) {
       if (!invocation.durable || !charged.actorBudget) unavailable("invalid actor-owned outbound source");
-      const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-      if (!tenantUnavailable(tenant).empty()) unavailable("the outbound source tenant is unavailable");
-      auto source = desiredState.state().definition(
-          invocation.execution.worker + "@" + invocation.execution.version);
-      if (!source) unavailable("the outbound source version is unavailable");
+      std::shared_ptr<const VersionDefinition> source;
+      if (workerLoads) {
+        if (!context.source) unavailable("the actor has no admitted Worker source");
+        source = std::shared_ptr<const VersionDefinition>(context.source, &context.source->version());
+      } else {
+        const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+        if (!tenantUnavailable(tenant).empty()) unavailable("the outbound source tenant is unavailable");
+        source = desiredState.state().definition(invocation.execution.worker + "@" + invocation.execution.version);
+        if (!source) unavailable("the outbound source version is unavailable");
+      }
       // Do not inspect or debit the named event again: it may have ended since
       // admission, and it never owns or cancels this actor operation.
       auto budget = *charged.actorBudget;
@@ -1286,6 +1315,7 @@ public:
       parentId = invocationId(nextSequence++);
       InvocationLeaseState lease{root.treeId, budget, 0, deadline, root.pins, root.ingressServerId};
       lease.executionSource = invocation.execution;
+      lease.workerSource = context.source;
       lease.requestLease = std::make_shared<coworkerd::RequestLease>(timer);
       const auto generation = leases.add(parentId, std::move(lease));
       KJ_ON_SCOPE_FAILURE(leases.discard(parentId, generation));
@@ -1300,16 +1330,28 @@ public:
       kj::throwFatalException(coworkerd::tagRpcError(
           KJ_EXCEPTION(FAILED, "outbound policy exceeds the invocation depth"), "BINDING_HOP_LIMIT"));
     }
-    const auto* target = desiredState.state().worker(attachment->config.worker);
-    if (!target || !target->valid || !target->version || !target->closure ||
-        !tenantUnavailable(coworkerd::tenantOf(attachment->config.worker)).empty())
-      unavailable("the active outbound policy is unavailable");
-    if (coworkerd::outboundBindingCollision(attachment->environmentNames, *target->version))
+    // A policy begins a fresh pinned subtree. The caller has already
+    // paid its fetch debit. Never resample a provider after admission.
+    std::shared_ptr<const WorkerSource> source;
+    std::shared_ptr<const VersionDefinition> version;
+    SharedVersionPins pins;
+    if (workerLoads) {
+      if (!context.source || parent->workerSource != context.source) unavailable("the outbound caller changed");
+      auto target = context.source->policyTarget(*attachment);
+      if (!target) unavailable("the selected outbound policy is unavailable");
+      source = std::move(target->source);
+      version = std::shared_ptr<const VersionDefinition>(source, &source->version());
+      pins = std::move(target->pins);
+    } else {
+      const auto* target = desiredState.state().worker(attachment->config.worker);
+      if (!target || !target->valid || !target->version || !target->closure ||
+          !tenantUnavailable(coworkerd::tenantOf(attachment->config.worker)).empty())
+        unavailable("the active outbound policy is unavailable");
+      version = target->version;
+      pins = target->closure;
+    }
+    if (coworkerd::outboundBindingCollision(attachment->environmentNames, *version))
       unavailable("the active outbound policy bindings conflict with its parameters");
-    // A policy begins a fresh version-pinned subtree. The caller already paid
-    // its fetch debit, so this allocation never debits the parent again.
-    auto version = target->version;
-    auto pins = target->closure;
     const auto depth = static_cast<uint16_t>(parent->depth + 1);
     const auto parentRequest = invocation.actorOwned ? nullptr : parent->requestLease;
     const auto ingress = parent->ingressServerId;
@@ -1320,9 +1362,10 @@ public:
     allocation.parentInvocationId = parentId;
     allocation.depth = depth;
     allocation.ingressServerId = ingress;
+    allocation.workerSource = std::move(source);
     allocation.entrypoint = attachment->config.entrypoint;
     allocation.outboundPolicy = std::make_shared<const coworkerd::OutboundPolicyInvocation>(
-        coworkerd::OutboundPolicyInvocation{std::move(attachment),
+        coworkerd::OutboundPolicyInvocation{attachment,
           {coworkerd::tenantOf(invocation.execution.worker), invocation.execution.worker, invocation.execution.version},
           std::move(operation)});
     auto childRequest = std::make_shared<coworkerd::RequestLease>(timer);
@@ -8952,12 +8995,15 @@ private:
       auto admitted = co_await server.admit(selected.version->workerId, false, deadline);
       if (admitted.refused) refused(*admitted.refused, true);
       auto slot = std::move(admitted.slot);
-      auto unavailable = co_await server.ensureCode(*selected.version, deadline);
+      auto unavailable = co_await server.prepareWorkerCode(*selected.version, deadline,
+          *slot, selected.allocation.workerSource);
       if (!unavailable.empty()) refused(server.refusal("VERSION_UNAVAILABLE", unavailable, 409), false);
-      if (auto missing = server.secretRefusal(*selected.version, false)) refused(*missing, false);
+      if (auto missing = server.secretRefusal(*selected.version, false, false,
+              selected.allocation.workerSource.get())) refused(*missing, false);
       auto current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
       if (current.refused) refused(*current.refused, true);
-      auto check = co_await server.loadCheck(selected.version, selected.allocation.entrypoint, deadline, false);
+      auto check = co_await server.loadCheck(selected.version, selected.allocation.entrypoint, deadline, false,
+          {}, selected.allocation.workerSource);
       if (check.refusal) refused(*check.refusal, false);
       current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
       if (current.refused) refused(*current.refused, true);
@@ -10818,6 +10864,21 @@ public:
           version = std::move(target->version);
           allocation.workerSource = std::move(target->source);
           reader = std::move(target->assets);
+          if (allocation.workerSource && allocation.workerSource->needsPolicy()) {
+            auto prepared = co_await server.catalogIngress()->bindPolicyUntil(
+                std::move(allocation.workerSource), server.clock(), expiresAtMonotonicMs, allocation.requestLease);
+            if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared)) {
+              auto failure = server.refusal(error->code, error->reason, error->status);
+              failure.notExecuted = true;
+              failure.retryable = error->retryable;
+              server.observeLocalRefusal(failure, "localBinding");
+              context.initResults().setDispatcher(rejectedDispatcher(factory, headerTable, failure, expiresAtMonotonicMs));
+              co_return;
+            }
+            allocation.workerSource = std::get<std::shared_ptr<const WorkerSource>>(std::move(prepared));
+            KJ_REQUIRE(allocation.workerSource != nullptr && &allocation.workerSource->version() == version.get() &&
+                allocation.workerSource->attached(), "binding policy changed the selected Worker");
+          }
         } else {
           unavailable = "missing admitted Service Binding";
         }
@@ -15246,10 +15307,10 @@ int run(Launch launch) {
         } else if (context.attachment) {
           route.policyWorker = context.attachment->config.worker;
           route.attachmentRevision = context.attachment->revision;
-          route.policy = [&server, &httpOverCapnpFactory, invocation, attachment = context.attachment](
+          route.policy = [&server, &httpOverCapnpFactory, invocation, context](
               std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
               const coworkerd::EgressCharge& charged) -> coworkerd::EgressPolicyDispatch {
-            auto selected = server.allocateOutbound(invocation, attachment, std::move(operation), deadline, charged);
+            auto selected = server.allocateOutbound(invocation, context, std::move(operation), deadline, charged);
             auto version = selected.version->versionId;
             return {kj::heap<OutboundPolicyHttpService>(server, httpOverCapnpFactory, std::move(selected)), std::move(version)};
           };

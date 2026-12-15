@@ -218,6 +218,29 @@ public:
     co_return std::get<Refusal>(std::move(unavailable));
   }
 
+  // An ordinary call from a policy Worker is the first use of the
+  // provider as a caller. Resolve its own dependency now, using the
+  // already selected revision and service bytes. Never follow this
+  // edge just to invoke the policy itself.
+  kj::Promise<std::variant<std::shared_ptr<const WorkerSource>, Refusal>> bindPolicy(
+      std::shared_ptr<const WorkerSource> child, WorkerLimits limits, OpenSecret open) {
+    auto unavailable = [] { return Refusal{503, "STORAGE_UNAVAILABLE", "Cannot verify binding policy", true, {}}; };
+    if (!running() || !child || !child->needsPolicy()) co_return unavailable();
+    auto prepared = co_await availability.prepare(child->tenant());
+    if (!running()) co_return unavailable();
+    if (auto error = std::get_if<Refusal>(&prepared)) co_return std::move(*error);
+    auto& pair = std::get<RequestTenants>(prepared);
+    if (pair.source != child->tenant() || !pair.outbound) co_return unavailable();
+    try {
+      auto target = runtime.retain(*pair.outbound);
+      auto name = workerNameOf(pair.source->manifest.outbound->worker);
+      co_return child->withPolicy(bindRuntime(std::move(target), name, limits, open));
+    } catch (const kj::Exception&) {
+      // Do not expose diagnostics from opening a provider's secrets.
+    } catch (const std::exception&) {}
+    co_return Refusal{503, "WORKER_INVALID", "Cannot prepare binding policy", false, {}};
+  }
+
   // Peers bring an exact lock table, never an authority to select a
   // route or the sender's limits and secret values.
   kj::Promise<std::variant<ReceivedWorker, Refusal>> receive(

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../selected-ingress.h"
+#include "../request-lease.h"
 #include "availability.h"
 #include "worker-source.h"
 #include "support.h"
@@ -44,6 +45,27 @@ public:
   virtual kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod method,
       kj::StringPtr url, const kj::HttpHeaders& headers, kj::HttpService::Response& response,
       double deadline) = 0;
+
+  using PreparedBinding = std::variant<std::shared_ptr<const WorkerSource>, Refusal>;
+  virtual kj::Promise<PreparedBinding> bindPolicy(std::shared_ptr<const WorkerSource> child) = 0;
+
+  // A normal service call made by a policy Worker can wait for another
+  // tenant. The pending call ends with its caller or its original lease.
+  kj::Promise<PreparedBinding> bindPolicyUntil(std::shared_ptr<const WorkerSource> child,
+      kj::Timer& timer, double deadline, std::shared_ptr<RequestLease> caller = {}) {
+    auto ended = []() -> PreparedBinding {
+      return Refusal{410, "LEASE_EXPIRED", "Lease expired during policy lookup", false, {}};
+    };
+    const auto remaining = deadline - monotonicTimeMs();
+    if (!(remaining > 0 && deadline < double(INT64_MAX) / 1000000) ||
+        (caller && caller->remainingMs() == 0)) co_return ended();
+    auto timeout = timer.afterDelay(static_cast<int64_t>(remaining * 1000) * kj::MICROSECONDS).then(ended);
+    auto pending = bindPolicy(std::move(child)).exclusiveJoin(kj::mv(timeout));
+    if (caller) pending = pending.exclusiveJoin(caller->whenPendingCallInterrupted().then(ended));
+    auto result = co_await kj::mv(pending);
+    if (caller && caller->remainingMs() == 0) co_return ended();
+    co_return std::move(result);
+  }
 
   using Received = std::variant<ReceivedWorker, Refusal>;
   virtual kj::Promise<Received> receive(
