@@ -235,7 +235,7 @@ function failedBeforeSend(error) {
   return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(error?.code);
 }
 
-async function call(config, method, path, { body, headers = {}, expect = [200], signal, deploymentWrite = false } = {}) {
+async function call(config, method, path, { body, headers = {}, expect = [200], signal, deploymentWrite = false, reviver } = {}) {
   const token = tokenOf(config);
   let response;
   try {
@@ -262,7 +262,7 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
     throw failure;
   }
   let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch {}
+  try { json = text ? JSON.parse(text, reviver) : null; } catch {}
   if (expect.includes(response.status)) return { status: response.status, json, text };
   const reason = json?.reason ?? (text.slice(0, 400) || `HTTP ${response.status}`);
   // A gateway can lose the upstream reply after applying a write. A structured API
@@ -1087,9 +1087,11 @@ function quotaFields(list = []) {
   for (const item of list) {
     const match = /^([A-Za-z]+)=([0-9]+)$/.exec(item);
     if (!match) throw usage(`--quota takes NAME=N (for example workers=10): ${item}`);
-    const value = Number(match[2]);
-    if (!Number.isSafeInteger(value)) throw usage("quota must be a safe integer");
-    quotas[match[1]] = value;
+    const digits = match[2].replace(/^0+/, "");
+    if (!digits || digits.length > 20 || BigInt(digits) > 0xffffffffffffffffn)
+      throw usage("quota must be a positive unsigned 64-bit integer");
+    if (Object.hasOwn(quotas, match[1])) throw usage("duplicate quota " + match[1]);
+    quotas[match[1]] = JSON.rawJSON(digits);
   }
   return quotas;
 }
@@ -1131,9 +1133,17 @@ function tenantBody(options, creating) {
     throw usage("tenant update takes hostname, quota, default limit, outbound Worker or network grant options");
   return body;
 }
+// Keep integers beyond binary64's safe range as their original JSON tokens.
+// This also preserves large quotas in the pretty-printed --json response.
+function tenantCall(config, method, path, options) {
+  return call(config, method, path, { ...options, reviver(key, value, context) {
+    return typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)
+      ? JSON.rawJSON(context.source) : value;
+  } });
+}
 function printTenant(tenant, extra = {}) {
   const id = tenant.id ?? tenant.name;
-  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${v}`).join(" ");
+  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${JSON.isRawJSON(v) ? v.rawJSON : v}`).join(" ");
   console.log(`${id}  ${tenant.status}  created ${new Date(tenant.createdAtUnixMs).toISOString()}`);
   console.log(`  hostnames: ${(tenant.hostnames ?? []).join(", ") || "none (path routes under * /" + id + "/ only)"}`);
   console.log(`  quotas: ${quotas}`);
@@ -1164,14 +1174,14 @@ async function listTenants(config, options) {
       seen.add(cursor);
       query.set("cursor", cursor);
     }
-    const answer = (await call(config, "GET", "/v1/tenants" + (query.size ? "?" + query : ""))).json;
+    const answer = (await tenantCall(config, "GET", "/v1/tenants" + (query.size ? "?" + query : ""))).json;
+    cursor = answer.cursor;
+    if (typeof cursor !== "string" || seen.has(cursor)) throw new Failure("invalid tenant list cursor");
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
     for (const t of answer.tenants) {
       console.log(`${(t.id ?? t.name).padEnd(20)} ${t.status.padEnd(9)} ${(t.hostnames ?? []).join(",")}`);
       printed = true;
     }
-    cursor = answer.cursor ?? "";
-    if (typeof cursor !== "string" || seen.has(cursor)) throw new Failure("invalid tenant list cursor");
     if (explicit && cursor) console.log("next cursor: " + cursor);
   } while (cursor && !explicit);
   if (!printed && !cursor) console.log("no tenants");
@@ -1197,7 +1207,7 @@ async function tenant(args) {
     const id = positional.length ? checkTenantId(positional[0]) : undefined;
     // A plain supplied id still works with a pre-cutover /v1 server.
     const identity = options.note === undefined ? { name: id } : { id, note: options.note };
-    const answer = (await call(config, "POST", "/v1/tenants", {
+    const answer = (await tenantCall(config, "POST", "/v1/tenants", {
       body: JSON.stringify({ ...identity, ...tenantBody(options, true) }),
       headers: { "content-type": "application/json" }, expect: [200, 201] })).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
@@ -1209,13 +1219,13 @@ async function tenant(args) {
   if (positional.length !== 1) throw usage(`tenant ${operation} takes one tenant id`);
   const id = checkTenantId(positional[0]);
   if (operation === "get") {
-    const answer = (await call(config, "GET", tenantPath(id))).json;
+    const answer = (await tenantCall(config, "GET", tenantPath(id))).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
     printTenant(answer.tenant, answer);
     return;
   }
   if (operation === "update") {
-    const answer = (await call(config, "PATCH", tenantPath(id), { body: JSON.stringify(tenantBody(options, false)),
+    const answer = (await tenantCall(config, "PATCH", tenantPath(id), { body: JSON.stringify(tenantBody(options, false)),
       headers: { "content-type": "application/json" } })).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
     printTenant(answer.tenant);
@@ -1226,7 +1236,7 @@ async function tenant(args) {
     const typed = await prompt(`delete tenant ${id} and everything of it? type its id to confirm: `);
     if (typed.trim() !== id) throw new Failure("not deleted");
   }
-  const answer = (await call(config, "DELETE", tenantPath(id))).json;
+  const answer = (await tenantCall(config, "DELETE", tenantPath(id))).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   console.log(`tenant ${id} deleted`);
   for (const step of answer.steps ?? []) console.log(`  ${step.step}: ${JSON.stringify(step.result)}`);
@@ -1366,7 +1376,8 @@ async function main(argv) {
   await run(args);
   return 0;
 }
-main(process.argv.slice(2)).then(code => process.exit(code), error => {
+// Let Node drain pending pipe writes before a successful exit.
+main(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => {
   if (error instanceof Failure) {
     console.error(`cowctl ${process.argv[2] ?? ""}: ${error.message}`.replace(/^cowctl\s+: /, "cowctl: "));
     process.exit(error.exitCode);
