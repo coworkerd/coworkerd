@@ -374,6 +374,16 @@ must-understand feature for every writer (section 11). Deleting a tenant still r
 Before marking an orphan registration of a live tenant, the sweep observes the registration, reads the
 tenant's current revision and waits for a later revision. This settles the slot in which the id could first
 appear. Without that evidence the sweep defers removal, so a quiet tenant can retain empty registrations.
+
+Measure the advance from the revision read after observing the registration. The check that admitted
+the page (section 7.2) came too early. For example, a page starts at revision 7. A writer reads revision 8,
+registers X and sends revision 9. The write stalls. The sweep first sees X, then reads 8. It must wait
+even if X is old and empty. Revision 9 can still introduce X. If another writer wins 9 without X, the
+sweep can proceed to the checks below once it sees 9.
+
+On a page already admitted, a `deleting` revision counts as the later revision because it also settles
+the slot. A new ordinary page stops if its admission check sees `deleting` (section 7.2).
+
 For a deleted tenant, its permanent deletion mark substitutes for the later revision, even if no manifest remains.
 In both cases the sweep checks, in order, that the registration is older than the sweep age by the store's
 clock, that its data prefix is empty and that no retained revision refers to it. If too much time passes on
