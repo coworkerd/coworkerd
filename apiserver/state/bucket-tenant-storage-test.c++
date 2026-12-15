@@ -44,7 +44,7 @@ const ManifestKey name{"a", 7};
 const auto revision = key(name);
 
 struct Objects final: MarkerStore {
-  Bucket marker = newBucket(37);
+  Bucket marker = newBucket(integration::FORMAT);
   MemberFeatures local{"writer", marker.clusterId, {}, MemberFeatures::CONTROL_PLANE};
   bool writer = true, optional = false, lose = false, failHead = false, truncate = false;
   bool missingBucket = false;

@@ -6,6 +6,64 @@ using namespace coworkerd::state;
 using namespace coworkerd::control;
 using namespace coworkerd::control::fixture;
 
+void freshBucket(kj::WaitScope& wait) {
+  // This private object map has no other writers during setup.
+  struct Exclusive final: integration::SetupExclusion<Objects> {
+    explicit Exclusive(Objects& objects): objects(objects) {}
+    bool heldFor(const Objects& target) const override { return &objects == &target; }
+    Objects& objects;
+  };
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  const auto proposal = o.marker;
+  const auto marker = key(Marker::BUCKET);
+  {
+    Exclusive exclusive(o);
+    integration::SetupStore init(o, exclusive);
+    MemberFeatures tool{"init", proposal.clusterId, {}, MemberFeatures::TOOL};
+    check(!integration::setup(init, tool).wait(wait) && o.data.size() == 1 &&
+        o.data.at(marker) == encodeBucket(proposal), "setup wrote an unexpected marker");
+  }
+  integration::SetupStore reader(o);
+  BucketTenantStorage storage(o, reader, proposal, o.local, [&] { return o.writerAllowed; }, 60000);
+  BucketClaims claims(storage, "entry.test");
+  NamespaceObjects<Objects> io{o, storage, o.local.role};
+  ManifestContentGraph graph;
+  BucketNamespaces<Objects> names(io, claims, o, {writer, 1}, {notices, 1}, {}, graph,
+      [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; });
+  claims.bind(names.tenants);
+  BucketRegistry registry(names, reader, proposal, o.local, 30);
+  auto result = createTenant(registry, "a", 30).wait(wait);
+  check(result.result == Creation::CREATED && reader.localClusterId() == proposal.clusterId &&
+      o.revision(1).tenantId == "a" && o.data.contains(directory) && o.changes.size() == 1,
+      "tenant publication did not use the setup identity");
+
+  // A successful first write never authorizes a later one.
+  auto refused = [&] {
+    auto before = o.data;
+    failed(wait, registry.registerOnce({"b", 31}));
+    failed(wait, storage.publishCurrent({"a", 2}));
+    check(o.data == before && o.changes.size() == 1 && reader.localClusterId() == proposal.clusterId,
+        "writer continued after the bucket became incompatible");
+  };
+  auto active = o.data.at(marker);
+  o.data.erase(marker);
+  refused();
+  o.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+  refused();
+  o.data[marker] = encodeBucket({integration::FORMAT + 1, proposal.clusterId});
+  refused();
+  o.data[marker] = active;
+  for (auto legacy: {Marker::LEGACY_CLUSTER, Marker::LEGACY_ROOT}) {
+    o.data[key(legacy)] = "legacy";
+    refused();
+    o.data.erase(key(legacy));
+  }
+  o.data[key(FeatureKey{"future"})] = encodeFeature({"future", Feature::MAY_IGNORE, proposal.format});
+  check(!integration::check(reader, Access::READ, o.local).wait(wait), "optional feature stopped reads");
+  refused();
+  check(o.count("write " + marker) == 1, "tenant path repeated setup");
+}
+
 void interruptions(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -435,6 +493,13 @@ void configuration() {
   refused([] { Rig node(MemberFeatures::NODE); });
   Rig r;
   auto& o = r.o;
+  for (bool format: {false, true}) {
+    auto wrong = o.marker;
+    if (format) ++wrong.format;
+    else wrong = newBucket(integration::FORMAT);
+    refused([&] { BucketTenantStorage storage(o, o, wrong, o.local, [] { return true; }, 60000); });
+    refused([&] { BucketRegistry registry(r.names, o, wrong, o.local, 30); });
+  }
   refused([&] { r.claims.bind(r.names.tenants); });
   refused([&] { BucketClaims<Objects> wrong(r.storage, "bad/name"); });
   refused([&] {
@@ -467,6 +532,7 @@ int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   configuration();
+  freshBucket(wait);
   interruptions(wait);
   boundaries(wait);
   missingRegistration(wait);

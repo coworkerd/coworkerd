@@ -442,7 +442,7 @@ struct Markers {
   bool heldNow = true, lose = false, hide = false, broken = false, loop = false;
   bool loseFence = false, loseDuringList = false, later = false;
   std::string extra, boundary;
-  Bucket expected = newBucket(37);
+  Bucket expected = newBucket(integration::FORMAT);
 
   const Bucket& bucket() const { return expected; }
   bool held(const std::string& owner) const { return owner == node && heldNow; }

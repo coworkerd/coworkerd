@@ -1,8 +1,8 @@
 #pragma once
 
 #include "tenant-store.h"
-#include "state/bucket-marker.h"
 #include "state/current-hint.h"
+#include "state/fresh-bucket.h"
 #include "state/tenant-objects.h"
 
 #include <kj/debug.h>
@@ -20,18 +20,19 @@ namespace coworkerd::control {
 template <typename Objects>
 class BucketTenantStorage final: public TenantStorage {
 public:
-  BucketTenantStorage(Objects& objects, state::MarkerStore& markers, state::Bucket expected,
+  BucketTenantStorage(Objects& objects, state::MarkerStore& markers, const state::Bucket& expected,
       state::MemberFeatures local, std::function<bool()> canWrite,
       uint64_t minimumAge, uint64_t readBudget = state::ManifestLimits{}.encodedBytes)
-      : objects(objects), markers(markers), expected(std::move(expected)), local(std::move(local)),
+      : objects(objects), markers(markers), local(std::move(local)),
         canWrite(std::move(canWrite)), minimumAge(minimumAge), readBudget(readBudget) {
-    KJ_REQUIRE(state::sameCluster(this->expected, this->local), "unbound manifest writer");
+    KJ_REQUIRE(expected.format == state::integration::FORMAT && state::sameCluster(expected, this->local),
+        "unbound manifest writer");
     KJ_REQUIRE(readBudget && minimumAge, "invalid tenant storage limits");
   }
   KJ_DISALLOW_COPY_AND_MOVE(BucketTenantStorage);
 
   kj::Promise<void> checkWriter() override {
-    auto error = co_await state::checkBucket(markers, expected.format, expected, state::Access::REWRITE, local);
+    auto error = co_await state::integration::check(markers, state::Access::REWRITE, local);
     KJ_REQUIRE(!error && canWrite(), "cannot publish to this bucket");
   }
 
@@ -144,7 +145,6 @@ private:
   template <typename> friend class BucketClaims;
   Objects& objects;
   state::MarkerStore& markers;
-  const state::Bucket expected;
   const state::MemberFeatures local;
   std::function<bool()> canWrite;
   const uint64_t minimumAge, readBudget;

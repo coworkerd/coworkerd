@@ -39,7 +39,7 @@ const RestoreIntent restoreIntent{"Restore-00000001", other, int64_t(100),
 
 struct Objects final: MarkerStore, ChangeStore {
   explicit Objects(MemberFeatures::Role role) { local.role = role; }
-  Bucket marker = newBucket(36);
+  Bucket marker = newBucket(integration::FORMAT);
   MemberFeatures local{"writer", marker.clusterId, {}, MemberFeatures::CONTROL_PLANE};
   std::optional<std::string> pin;
   std::map<std::string, std::string> data;

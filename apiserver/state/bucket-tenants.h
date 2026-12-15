@@ -2,7 +2,7 @@
 
 #include "credentials.h"
 #include "object-store.h"
-#include "state/bucket-marker.h"
+#include "state/fresh-bucket.h"
 #include "state/tenant-objects.h"
 #include "tenancy.h"
 
@@ -49,10 +49,11 @@ template <typename Objects, typename Reader = TenantStore>
 class BucketTenants: public state::TenantRegistry {
 public:
   BucketTenants(Objects& objects, state::MarkerStore& markers, state::NamespaceReader& namespaces,
-      Reader& reader, state::Bucket expected, state::MemberFeatures local)
+      Reader& reader, const state::Bucket& expected, state::MemberFeatures local)
       : objects(objects), markers(markers), namespaces(namespaces),
-        expected(std::move(expected)), local(std::move(local)), keys(*this, reader) {
-    KJ_REQUIRE(state::sameCluster(this->expected, this->local), "unbound tenant writer");
+        local(std::move(local)), keys(*this, reader) {
+    KJ_REQUIRE(expected.format == state::integration::FORMAT && state::sameCluster(expected, this->local),
+        "unbound tenant writer");
   }
 
   KJ_DISALLOW_COPY_AND_MOVE(BucketTenants);
@@ -145,7 +146,6 @@ private:
   Objects& objects;
   state::MarkerStore& markers;
   state::NamespaceReader& namespaces;
-  const state::Bucket expected;
   const state::MemberFeatures local;
   std::optional<ListingProgress> deletions, registrations;
 
@@ -188,7 +188,7 @@ private:
   }
 
   kj::Promise<void> checkWriter() {
-    auto error = co_await state::checkBucket(markers, expected.format, expected, state::Access::REWRITE, local);
+    auto error = co_await state::integration::check(markers, state::Access::REWRITE, local);
     KJ_REQUIRE(!error, "tenant writer cannot use this bucket");
   }
 

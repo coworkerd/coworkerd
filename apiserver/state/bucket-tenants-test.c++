@@ -35,7 +35,7 @@ const std::string nsKey = key(NamespaceKey{ns, false});
 const std::string nsMark = key(NamespaceKey{ns, true});
 
 struct Store final: MarkerStore, NamespaceReader {
-  Bucket expected = newBucket(37);
+  Bucket expected = newBucket(integration::FORMAT);
   Bucket actual = expected;
   MemberFeatures local{"control", expected.clusterId, {}, MemberFeatures::CONTROL_PLANE};
   std::optional<std::string> pin;

@@ -14,8 +14,8 @@ class BucketRegistry final: public BucketTenants<Objects> {
   using Record = state::NamespaceRegistration;
 public:
   BucketRegistry(BucketNamespaces<Objects>& namespaces, state::MarkerStore& markers,
-      state::Bucket expected, state::MemberFeatures local, uint64_t nowUnixMs, state::Manifest initial = {})
-      : Base(namespaces.io.objects, markers, namespaces, namespaces.tenants, std::move(expected), local),
+      const state::Bucket& expected, state::MemberFeatures local, uint64_t nowUnixMs, state::Manifest initial = {})
+      : Base(namespaces.io.objects, markers, namespaces, namespaces.tenants, expected, local),
         namespaces(namespaces), storage(namespaces.io.storage), now(nowUnixMs), initial(std::move(initial)) {
     KJ_REQUIRE(local.role == namespaces.io.role, "namespace writer role mismatch");
     KJ_REQUIRE(this->initial.workers.empty() && this->initial.databases.empty() &&
