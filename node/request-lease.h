@@ -2,6 +2,8 @@
 
 #include <kj/async-io.h>
 #include <limits>
+#include <memory>
+#include <utility>
 
 namespace coworkerd {
 
@@ -9,11 +11,19 @@ inline constexpr auto REQUEST_DRAIN_LIMIT = 30 * kj::SECONDS;
 
 class RequestLease {
 public:
+  class Observer {
+  public:
+    virtual ~Observer() = default;
+    virtual void onClosing(kj::TimePoint stopAt, bool abandoned) = 0;
+    virtual void onClosed(bool abandoned) = 0;
+  };
+
   explicit RequestLease(kj::Timer& timer): timer(timer) {}
   KJ_DISALLOW_COPY_AND_MOVE(RequestLease);
 
   bool isClosed() const { return closed; }
   bool isClosing() const { return draining || closed; }
+  kj::Maybe<kj::TimePoint> deadlineTime() const { return deadline; }
   double remainingMs() const {
     if (closed) return 0;
     KJ_IF_SOME(at, deadline) {
@@ -31,9 +41,18 @@ public:
   }
   bool wasAbandoned() const { return abandoned; }
   void watchCaller(kj::Promise<void> watch) { caller = kj::mv(watch).eagerlyEvaluate(nullptr); }
+  void attachCallerWatch(std::shared_ptr<void> watch) { callerWatch = std::move(watch); }
+  void setObserver(std::shared_ptr<Observer> next) {
+    KJ_REQUIRE(observer == nullptr, "request lease observer already set");
+    observer = std::move(next);
+  }
+  void clearObserver() { observer.reset(); }
   // An answered operation can be owned by its body or socket instead of the
   // incoming request. This cancels only the watch, never an existing deadline.
-  void stopWatchingCaller() { caller = kj::READY_NOW; }
+  void stopWatchingCaller() {
+    caller = kj::READY_NOW;
+    callerWatch.reset();
+  }
 
   void abandon(kj::Duration remaining = REQUEST_DRAIN_LIMIT) { abandonAt(timer.now(), remaining); }
 
@@ -63,6 +82,7 @@ public:
     setDeadline(stopAt);
     draining = true;
     closingSignal.fulfiller->fulfill();
+    if (auto obs = observer) obs->onClosing(stopAt, abandoned);
   }
 
   void startFixed(kj::Duration limit) { setLimit(limit); }
@@ -73,6 +93,7 @@ public:
     if (!draining) closingSignal.fulfiller->fulfill();
     if (!abandoned) interruptionSignal.fulfiller->fulfill();
     endSignal.fulfiller->fulfill();
+    if (auto obs = std::move(observer)) obs->onClosed(abandoned);
   }
 
 private:
@@ -96,6 +117,8 @@ private:
   kj::ForkedPromise<void> interrupted = interruptionSignal.promise.fork();
   kj::Promise<void> expire = kj::READY_NOW;
   kj::Promise<void> caller = kj::READY_NOW;
+  std::shared_ptr<Observer> observer;
+  std::shared_ptr<void> callerWatch;
 };
 
 }  // namespace coworkerd

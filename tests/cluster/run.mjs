@@ -3,6 +3,7 @@ import { nativeSessionWorkingSet } from './native-session-working-set.mjs';
 import assert from 'node:assert/strict';
 import {outboundWorkerMeasure, outboundMeasureOptions} from './outbound-worker-measure.mjs';
 import {durableBackgroundLifetime, durableBackgroundOptions} from './durable-background-lifetime.mjs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -59,18 +60,17 @@ import { configureLocalHttpRelay, forwardingLoopHttpDrain, localHttpRelay } from
 import { forwardedChildWaitUntil, forwardingLoopWebSocket } from './forwarding-loop.mjs';
 import { remoteCallerLease } from './remote-caller-lease.mjs';
 import { syscallRegression } from './syscall-cases.mjs';
+import { workerHistory } from './worker-history.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { sessionLossOptions, sessionLossOutcomes } from './session-loss-outcomes.mjs';
 
-const leaseCases = {
+const sharedLeaseCases = {
   'live-request-lease': connectedRequestLease,
   'upgrade-request-lease': upgradeRequestLease,
   'disconnected-request-lease': disconnectedRequestLease,
   'response-drain-request-lease': responseDrainRequestLease,
   'silent-request-lease': silentRequestLease,
   'graceful-close-request-lease': gracefulCloseRequestLease,
-  'bounded-child-request-leases': boundedChildRequestLeases,
-  'peer-partition-request-lease': peerPartitionRequestLease,
 };
 const actorLeaseCases = { 'actor-request-lease': true, 'threaded-actor-request-lease': false };
 const requestLeaseNode = () => ({
@@ -157,7 +157,7 @@ function defaultSuites() {
     } },
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
     // Keep the shared projects together, including the owner kill at the end of the regular group.
-    { selected: Object.entries(regularCases) },
+    { selected: Object.entries(regularCases), weight: 6 },
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
     { selected: [['websocket-local-placement', webSocketLocalPlacement]], options: {
       singleNode: true,
@@ -189,7 +189,7 @@ function defaultSuites() {
       nodeComposeResources: { mem_limit: '4g', memswap_limit: '4g' },
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
-    { selected: [['native-session-working-set', nativeSessionWorkingSet]], options: {
+    { selected: [['native-session-working-set', nativeSessionWorkingSet]], weight: 4, options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1', COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
@@ -421,7 +421,7 @@ function defaultSuites() {
       ['outbound-worker', outboundWorker],
       ['outbound-worker-lifetime', outboundWorkerLifetime],
       ['outbound-worker-held-socket', outboundWorkerHeldSocket],
-    ], options: outboundWorkerOptions},
+    ], weight: 4, options: outboundWorkerOptions},
     {selected: [['outbound-worker-actor', outboundWorkerActor]], options: {
       singleNode: true, configureNode: () => ({processPool: {count: 1},
         egress: {defaultPolicy: 'deny', timeoutMs: 5000, concurrency: 8}}),
@@ -512,15 +512,18 @@ function defaultSuites() {
       // check can retain an independent CONTROL session beside the loop sessions.
       configureNode: () => ({ loadCheck: false }),
     } },
-    ...Object.entries(leaseCases).map(([name, test]) => ({
-      selected: [[name, test]], options: {
-        configureNode: requestLeaseNode,
-        ...(name === 'bounded-child-request-leases' && {
-          platformFixture: () => [],
-          nodeEnvironment: () => ({ COWORKERD_TEST_FAIL_CHILD_OPEN: 'live-request-drain/lease-open-failure' }),
-        }),
-      },
-    })),
+    // These cases use distinct tenants and leave all three nodes running.
+    { selected: Object.entries(sharedLeaseCases), weight: 9, options: { configureNode: requestLeaseNode } },
+    // Only this project should fail the child Open for the drain tenant.
+    { selected: [['bounded-child-request-leases', boundedChildRequestLeases]], options: {
+      configureNode: requestLeaseNode,
+      platformFixture: () => [],
+      nodeEnvironment: () => ({ COWORKERD_TEST_FAIL_CHILD_OPEN: 'live-request-drain/lease-open-failure' }),
+    } },
+    // Pauses an execution node and reuses the disconnected-request-lease tenant.
+    { selected: [['peer-partition-request-lease', peerPartitionRequestLease]],
+      options: { configureNode: requestLeaseNode } },
+    // Both variants create live-request-timers, with different database bindings.
     ...Object.entries(actorLeaseCases).map(([name, withD1]) => ({
       selected: [[name, cluster => actorRequestLease(cluster, withD1)]],
       options: {
@@ -530,6 +533,7 @@ function defaultSuites() {
     })),
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    { selected: [['worker-history', workerHistory]], options: { nodeComposeResources: { cpus: 2 } } },
     { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -542,33 +546,52 @@ function defaultSuites() {
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => affinityEnvironment(1),
     } },
-    ...['local', 'forwarded', 'home-peer', 'two-peers'].map(route => ({
-      selected: [[`websocket-maximum-message-${route}`, cluster => webSocketMaximumMessage(cluster, route)]],
+    ...[
+      // Only the local route runs on a single node.
+      { routes: ['local'], singleNode: true },
+      // Distinct tenants. Each checks for zero parked sockets and reserved frame bytes after close.
+      { routes: ['forwarded', 'two-peers'], ingressPlacement: true },
+      // Home-peer needs three nodes with ingress placement off.
+      { routes: ['home-peer'] },
+    ].map(({ routes, singleNode = false, ingressPlacement = false }) => ({
+      selected: routes.map(route =>
+        [`websocket-maximum-message-${route}`,
+          (cluster, fixture) => webSocketMaximumMessage(cluster, route, fixture)]),
       options: {
-        singleNode: route === 'local',
+        singleNode,
         // The default child budget scales with node memory. Keep room for the
         // existing 64 MiB receive reservation in its 1/8 auxiliary allowance.
         nodeComposeResources: { cpus: 2, mem_limit: '4g', memswap_limit: '4g' },
         configureNode: node => ({
-          ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
+          ingressPlacement: ingressPlacement && node === 'node-1',
           placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
       },
     })),
-    ...[['local', 0], ['forwarded', 0], ['home-peer', 0], ['two-peers', 0],
-      ['local', 35000], ['home-peer', 35000], ['local', 0, true],
-      ['local', 0, false, 'client'], ['local', 0, false, 'object'],
-      ['home-peer', 0, false, 'client'], ['home-peer', 0, false, 'object'],
-      ['two-peers', 0, false, 'lost-leg']].map(([route, holdMs, park, ending]) => ({
-      selected: [[`websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
-        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending })]],
+    ...[
+      // Each local or home-peer variant reuses its route's tenant and expects fresh handoff counters.
+      { routes: ['local'] },
+      // Distinct tenants and execution counters on node-2 and node-3. Each case removes its gates.
+      { routes: ['forwarded', 'two-peers'] },
+      { routes: ['home-peer'] },
+      { routes: ['local'], holdMs: 35000 }, { routes: ['home-peer'], holdMs: 35000 },
+      { routes: ['local'], park: true },
+      { routes: ['local'], ending: 'client' }, { routes: ['local'], ending: 'object' },
+      { routes: ['home-peer'], ending: 'client' }, { routes: ['home-peer'], ending: 'object' },
+      // This case kills the ingress and needs fresh two-peers counters.
+      { routes: ['two-peers'], ending: 'lost-leg' },
+    ].map(({ routes, holdMs, park, ending }) => ({
+      selected: routes.map(route => [
+        `websocket-parked-busy-${route}${holdMs ? '-long' : park ? '-park' : ending ? '-' + ending : ''}`,
+        cluster => parkedWebSocketBusyHandoff(cluster, route, { holdMs, park, ending }),
+      ]),
       options: {
-        singleNode: route === 'local', controlDurableLifecycle: true, writableDurableLifecycle: true,
+        singleNode: routes.includes('local'), controlDurableLifecycle: true, writableDurableLifecycle: true,
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
         durableFixtureNodes: ['node-1', 'node-2', 'node-3'],
         configureNode: node => ({
-          ingressPlacement: (route === 'forwarded' || route === 'two-peers') && node === 'node-1',
+          ingressPlacement: (routes.includes('forwarded') || routes.includes('two-peers')) && node === 'node-1',
           placement: { homeProbability: 1 },
           processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 },
         }),
@@ -705,7 +728,7 @@ function defaultSuites() {
   ];
 }
 
-async function main(args) {
+export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_COMMIT ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE ??= '1';
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER ??= '1';
@@ -739,8 +762,15 @@ async function main(args) {
     const index = Number(match[1]);
     const count = Number(match[2]);
     if (index > count || count > suites.length) return invalid();
-    // Each project belongs to exactly one shard. Preserve the sequence within each project.
-    suites = suites.filter((_, i) => i % count === index - 1);
+    // Assign whole projects in registration order. One unit is about 55 s including
+    // setup and cleanup. In CI run 49030587079 the regular, working set, outbound
+    // and lease projects took about 300, 230, 200 and 460 s respectively.
+    const loads = Array(count).fill(0);
+    suites = suites.filter(({ weight = 1 }) => {
+      const shardIndex = loads.indexOf(Math.min(...loads));
+      loads[shardIndex] += weight;
+      return shardIndex === index - 1;
+    });
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
@@ -834,8 +864,11 @@ async function main(args) {
   if (list) return console.log(selectedNames.join('\n'));
 
   const controller = new AbortController();
+  const handlers = new Map();
   for (const signal of ['SIGTERM', 'SIGINT']) {
-    process.once(signal, () => controller.abort(new Error(`Interrupted by ${signal}`)));
+    const abort = () => controller.abort(new Error(`Interrupted by ${signal}`));
+    handlers.set(signal, abort);
+    process.once(signal, abort);
   }
   const start = performance.now();
   const kernel = resolve(kernelDirectory);
@@ -844,16 +877,24 @@ async function main(args) {
     if (shard) console.log(`Cluster shard ${shard}: ${selectedNames.join(', ')}`);
     for (const { selected, options } of suites) {
       controller.signal.throwIfAborted();
-      failed += await runSuite(selected, kernel, controller.signal, options);
+      failed += await executeSuite(selected, kernel, controller.signal, options);
     }
     console.log(`${selectedNames.length} executed, ${failed} failed`);
   } finally {
+    for (const [signal, abort] of handlers) process.off(signal, abort);
     console.log(`Cluster run including setup and cleanup: ${((performance.now() - start) / 1000).toFixed(1)} s`);
   }
   if (failed) process.exitCode = 1;
 }
 
-main(process.argv.slice(2)).catch(error => {
-  console.error(error.stack);
-  process.exitCode = 1;
-});
+// Older Node 22 releases lack import.meta.main. The command path may
+// include a symlink even when the loader has resolved the module path.
+const entry = process.argv[1];
+const isMain = import.meta.main ??
+  (entry && existsSync(entry) && realpathSync(entry) === realpathSync(import.meta.filename));
+if (isMain) {
+  main(process.argv.slice(2)).catch(error => {
+    console.error(error.stack);
+    process.exitCode = 1;
+  });
+}

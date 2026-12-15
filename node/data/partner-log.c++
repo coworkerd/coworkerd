@@ -1,0 +1,1211 @@
+#include "partner-log.h"
+
+#include <kj/debug.h>
+#include <kj/vector.h>
+
+#include <algorithm>
+#include <bit>
+#include <exception>
+#include <map>
+#include <set>
+#include <span>
+#include <tuple>
+
+namespace coworkerd::data {
+namespace {
+
+using Append = rpc::Append::Reader;
+
+struct StreamId {
+  Database database;
+  uint32_t shard;
+  Term term;
+
+  auto fields() const {
+    // Keep all live streams of a shard term adjacent for settlement.
+    return std::tie(database.object.namespaceId, shard, term, database.object.objectId, database.number);
+  }
+  bool operator<(const StreamId& other) const { return fields() < other.fields(); }
+
+  Shard scope() const { return {database.object.namespaceId, shard}; }
+  PartnerPosition position(uint64_t through) const { return {database, shard, term, through}; }
+};
+
+StreamId identify(rpc::Position::Reader pos) {
+  auto shard = pos.getShard();
+  auto db = pos.getDatabase();
+  auto ns = shard.getNamespaceId();
+  auto object = db.getObjectId();
+  return {{{{ns.begin(), ns.size()}, {object.begin(), object.size()}}, db.getNumber()},
+      shard.getShard(), {shard.getGeneration(), shard.getTerm()}};
+}
+
+bool validId(std::string_view id) {
+  return id.size() == 64 && id.find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+struct Metadata {
+  int64_t time;
+  uint64_t pre, post;
+  uint32_t pageSize;
+  bool prefixInBucket;
+  bool operator==(const Metadata&) const = default;
+};
+
+Metadata metadata(Append part) {
+  return {part.getUnixMs(), part.getPreChecksum(), part.getPostChecksum(), part.getPageSize(), part.getPrefixInBucket()};
+}
+
+std::string_view bytes(Append part) {
+  auto data = part.getFrames();
+  return {reinterpret_cast<const char*>(data.begin()), data.size()};
+}
+
+// An original import and its retry share the same two slots even
+// across changes of term. Keep only databases with live reservations.
+using Slots = std::map<std::tuple<std::string, std::string, uint32_t>, unsigned>;
+
+struct Budget {
+  uint32_t count = 0;
+  uint64_t bytes = 0;
+};
+
+// Move with the payload, including when ownership passes from a sink
+// to a disk task. The budget outlives the streams and their tasks.
+struct Charge {
+  Budget* budget;
+  uint64_t bytes;
+
+  Charge(Budget& b, uint64_t size): budget(&b), bytes(size) {
+    ++budget->count;
+    budget->bytes += bytes;
+  }
+  Charge(Charge&& other) noexcept: budget(std::exchange(other.budget, nullptr)), bytes(other.bytes) {}
+  ~Charge() {
+    if (budget) {
+      --budget->count;
+      budget->bytes -= bytes;
+    }
+  }
+};
+
+// Only the stream ID and its operation wait for a slot. No WAL or
+// encoded bytes are staged until an earlier publisher releases one.
+struct UploadSlots {
+  uint32_t available;
+  kj::Own<kj::PromiseFulfiller<void>> wake;
+  kj::ForkedPromise<void> changed{nullptr};
+
+  explicit UploadSlots(uint32_t count): available(count) {
+    KJ_REQUIRE(count > 0, "partner upload concurrency must be positive");
+  }
+
+  kj::Promise<void> wait() {
+    if (!wake.get()) {
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      wake = kj::mv(pair.fulfiller);
+      changed = pair.promise.fork();
+    }
+    return changed.addBranch();
+  }
+
+  void notify() {
+    if (wake.get()) {
+      wake->fulfill();
+      wake = nullptr;
+      changed = nullptr;
+    }
+  }
+
+  void release() {
+    ++available;
+    notify();
+  }
+};
+
+struct Partial {
+  Metadata meta;
+  uint64_t number, total, lastPiece;
+  Slots::iterator slots;
+  Charge charge;
+  std::string frames;
+};
+
+uint32_t bigEndian(const char* p) {
+  auto b = reinterpret_cast<const uint8_t*>(p);
+  return uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3];
+}
+
+// Only page images and the final database size contribute to a commit.
+// A retry can have different WAL salts, checksums and superseded frames.
+struct Changes {
+  uint32_t count = 0;
+  std::map<uint32_t, std::string_view> pages;
+  bool operator==(const Changes&) const = default;
+};
+
+std::optional<Changes> decode(uint32_t pageSize, std::string_view frames) {
+  Changes result;
+  if (pageSize < 512 || pageSize > 65536 || !std::has_single_bit(pageSize)) return {};
+  size_t stride = 24 + pageSize;
+  if (frames.empty() || frames.size() % stride) return {};
+  while (!frames.empty()) {
+    auto page = bigEndian(frames.data());
+    result.count = bigEndian(frames.data() + 4);
+    if (!page || page == 0x40000000u / pageSize + 1 || (result.count != 0) != (frames.size() == stride)) return {};
+    result.pages[page] = frames.substr(24, pageSize);
+    frames.remove_prefix(stride);
+  }
+  result.pages.erase(result.pages.upper_bound(result.count), result.pages.end());
+  return result;
+}
+
+bool completeImage(const Changes& changes, uint32_t pageSize) {
+  auto lockPage = 0x40000000u / pageSize + 1;
+  return changes.pages.size() == changes.count - (changes.count >= lockPage);
+}
+
+struct Writing {
+  Charge charge;
+  Commit commit;
+  kj::ForkedPromise<PartnerReply> reply;
+  std::shared_ptr<uint32_t> waiters;
+};
+
+struct Stream {
+  std::map<PartnerAttempt*, Partial> parts;
+  std::map<uint64_t, Writing> writing;
+  kj::Canceler pendingWrites;
+  bool deleted = false, needsDiscard = false;
+  // A worker may own a copy after the flush wait ends. Keep its
+  // reservation, including across failed discard retries.
+  std::map<uint64_t, Charge> workerCharges;
+  std::optional<kj::ForkedPromise<void>> settling;
+  std::optional<kj::ForkedPromise<void>> uploading;
+  std::optional<kj::ForkedPromise<void>> trimming;
+  std::optional<kj::ForkedPromise<void>> discarding;
+  unsigned users = 0;
+  uint64_t target = 0;
+  uint64_t through = 0;
+  uint64_t bucket = 0;
+  uint64_t notified = 0;
+  std::optional<uint64_t> uploadedChecksum;
+  std::optional<uint32_t> uploadedPageSize;
+
+  // The boundary and its checksum refer to the same commit. A delayed
+  // completion can supply missing evidence but cannot rewind either.
+  void covered(uint64_t n, std::optional<uint64_t> checksum, std::optional<uint32_t> size = {}) {
+    if (n < bucket) return;
+    if (n == bucket) {
+      if (!checksum) checksum = uploadedChecksum;
+      if (!size) size = uploadedPageSize;
+      KJ_REQUIRE(!uploadedChecksum || uploadedChecksum == checksum, "broken partner chain");
+      KJ_REQUIRE(!uploadedPageSize || uploadedPageSize == size, "broken partner layout");
+    }
+    bucket = n;
+    uploadedChecksum = checksum;
+    uploadedPageSize = size;
+    through = std::max(through, n);
+  }
+
+  void observe(const PartnerRecovery& row) {
+    covered(row.uploadedThrough, row.uploadedChecksum, row.uploadedPageSize);
+    notified = std::max(notified, row.notifiedThrough);
+    through = std::max(through, row.durable.through);
+  }
+
+  PartnerReply reply(const StreamId& id, uint64_t number) const {
+    if (number > through) return {PartnerReply::PENDING, {}};
+    return {PartnerReply::FLUSHED, id.position(through)};
+  }
+};
+
+using Fence = std::tuple<std::string, uint32_t, Term>;
+Fence fence(const Shard& shard, Term term) { return {shard.namespaceId, shard.number, term}; }
+
+}  // namespace
+
+struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
+  std::string nodeId;
+  PartnerIO& io;
+  uint64_t interval, limit;
+  const ltx::Codec& codec;
+  PartnerLimits limits;
+  Slots slots;
+  Budget retained;
+  UploadSlots recoveryUploads{limits.recoveryUploads}, finishUploads{limits.finishUploads};
+  std::optional<kj::ForkedPromise<void>> scanning;
+  uint32_t extraScans = 0;
+  std::map<StreamId, Stream> streams;
+  uint64_t settlementVisits = 0;
+  size_t pendingDiscards = 0;
+  std::set<Fence> closing, unfinished;
+  std::optional<Fence> lastRetry, lastUploadRetry;
+  std::string departureCursor;
+  std::map<Fence, kj::ForkedPromise<void>> finishing;
+  std::map<Fence, kj::ForkedPromise<void>> completing;
+  bool stopping = false;
+  std::optional<kj::ForkedPromise<void>> leaving;
+  bool pressureActive = false;
+  bool pressureAgain = false;
+  // A queued reply may be consumed after the log was destroyed.
+  struct Epoch { PartnerIO& io; };
+  std::shared_ptr<Epoch> epoch = std::make_shared<Epoch>(io);
+  kj::TaskSet tasks{*this};
+  kj::Canceler canceler;
+
+  void taskFailed(kj::Exception&& error) override { KJ_LOG(ERROR, error); }
+
+  State(std::string nodeId, PartnerIO& io, uint64_t interval, uint64_t limit, const ltx::Codec& codec, PartnerLimits limits)
+      : nodeId(std::move(nodeId)), io(io), interval(interval), limit(limit), codec(codec), limits(limits) {}
+
+  // The disk owns the term's database list. Only streams with outstanding
+  // work need memory between pages. The first tick after restart treats
+  // recovered frames without a clock sample as due.
+  static constexpr uint32_t PAGE = 32;
+
+  PartnerNamespace checkedNamespace(std::string_view ns) const {
+    auto state = io.namespaceState(ns);
+    KJ_REQUIRE(state.status != PartnerNamespace::UNVERIFIED, "unverified namespace");
+    return state;
+  }
+
+  bool live(std::string_view ns) const {
+    return checkedNamespace(ns).status == PartnerNamespace::REGISTERED;
+  }
+
+  static bool placed(const Database& database, uint32_t shard, uint32_t count) {
+    return count && validId(database.object.objectId) && shardOf(database.object.objectId, count) == shard;
+  }
+
+  bool placed(const Database& database, uint32_t shard) const {
+    auto& ns = database.object.namespaceId;
+    if (!validId(ns)) return false;
+    auto state = checkedNamespace(ns);
+    return state.status == PartnerNamespace::REGISTERED && placed(database, shard, state.shardCount);
+  }
+
+  Commit read(const StreamId& id, uint64_t n) {
+    auto c = io.readCommit(id.position(n));
+    KJ_REQUIRE(c.database == id.database && c.term == id.term && c.shard == id.shard && c.number == n,
+        "incomplete partner replay");
+    return c;
+  }
+
+  // Cache only active operations. A failed flush can have reached disk
+  // even when another operation still holds this stream in memory.
+  using Entry = std::pair<const StreamId, Stream>;
+  Entry& load(StreamId key, const PartnerRecovery* recovery) {
+    if (recovery) {
+      auto& pos = recovery->durable;
+      KJ_REQUIRE(pos.database == key.database && pos.term == key.term && pos.shard == key.shard);
+      KJ_REQUIRE(recovery->notifiedThrough <= recovery->uploadedThrough &&
+          recovery->uploadedThrough <= pos.through);
+    }
+    auto& entry = *streams.try_emplace(std::move(key)).first;
+    if (recovery) entry.second.observe(*recovery);
+    return entry;
+  }
+
+  Entry& lookup(StreamId key) {
+    auto recovery = io.lookup(key.position(0));
+    return load(std::move(key), recovery ? &*recovery : nullptr);
+  }
+
+  bool full(uint64_t total) const {
+    return retained.count >= limits.assemblyCount || total > limits.assemblyBytes - retained.bytes;
+  }
+
+  void releaseSlot(Slots::iterator slot) {
+    if (--slot->second == 0) slots.erase(slot);
+  }
+
+  void discard(Stream& stream, PartnerAttempt* attempt) {
+    auto it = stream.parts.find(attempt);
+    if (it == stream.parts.end()) return;
+    attempt->release = nullptr;
+    releaseSlot(it->second.slots);
+    stream.parts.erase(it);
+  }
+
+  void discardThrough(Stream& stream, uint64_t n) {
+    for (auto it = stream.parts.begin(); it != stream.parts.end();) {
+      auto& [attempt, part] = *it++;
+      if (part.number <= n) discard(stream, attempt);
+    }
+  }
+
+  // A disk worker can own a copy before there is any recovery row.
+  // Keep its write visible to settlement until the disk has fenced it.
+  kj::Promise<void> retire(const StreamId& id, Stream& stream) {
+    KJ_DEFER(stream.discarding.reset(); release(id, stream));
+    stream.deleted = true;
+    discardThrough(stream, UINT64_MAX);
+    if ((!stream.writing.empty() || !stream.workerCharges.empty()) && !stream.needsDiscard) {
+      stream.needsDiscard = true;
+      ++pendingDiscards;
+    }
+    co_await io.discardDeleted(id.position(0));
+    stream.workerCharges.clear();
+    if (std::exchange(stream.needsDiscard, false)) --pendingDiscards;
+    stream.pendingWrites.cancel("deleted namespace");
+    recoveryUploads.notify();
+    finishUploads.notify();
+  }
+
+  kj::Promise<void> discardDeleted(const PartnerPosition& pos) {
+    auto& [id, stream] = load({pos.database, pos.shard, pos.term}, nullptr);
+    if (stream.discarding) return stream.discarding->addBranch();
+    return run(stream.discarding.emplace(nullptr), [&] { return retire(id, stream); });
+  }
+
+  // Retry barriers left by a failed namespace read or disk operation.
+  // A registration alone proves nothing about a worker-owned copy.
+  kj::Promise<void> settleWorkers(const StreamId& id, Stream& stream) {
+    if (stream.settling) return stream.settling->addBranch();
+    return run(stream.settling.emplace(nullptr), [&] { return retryWorkers(id, stream); });
+  }
+
+  kj::Promise<void> settleWorker(const StreamId& id, Stream& stream, uint64_t n) {
+    std::exception_ptr failure;
+    try {
+      co_await stream.pendingWrites.wrap(io.settleFailedAppend(id.position(n)));
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    // Even a lost reply can follow a durable write after the last
+    // pressure scan. Check before propagating either outcome.
+    if (!stream.deleted && io.diskFull()) relievePressure();
+    if (failure) std::rethrow_exception(failure);
+  }
+
+  kj::Promise<void> retryWorkers(const StreamId& id, Stream& stream) {
+    KJ_DEFER(stream.settling.reset(); release(id, stream));
+    while (!stream.workerCharges.empty()) {
+      if (stream.deleted || !live(id.database.object.namespaceId)) {
+        co_await discardDeleted(id.position(0));
+        co_return;
+      }
+      auto n = stream.workerCharges.begin()->first;
+      co_await settleWorker(id, stream, n);
+      stream.workerCharges.erase(n);
+    }
+  }
+
+  void expire(uint64_t now, kj::Vector<kj::Promise<void>>& jobs) {
+    if (!retained.count && !pendingDiscards) return;
+    for (auto it = streams.begin(); it != streams.end();) {
+      auto& [id, stream] = *it++;
+      if (stream.needsDiscard) {
+        jobs.add(discardDeleted(id.position(0)));
+        continue;
+      }
+      if (stream.parts.empty() && stream.writing.empty() && stream.workerCharges.empty()) continue;
+      // A deleted tenant may have only an unfinished append and no
+      // journal row for the recovery scan. Return its budget on this tick.
+      bool deleted = false, registered = false;
+      try {
+        auto status = io.namespaceState(id.database.object.namespaceId).status;
+        registered = status == PartnerNamespace::REGISTERED;
+        deleted = status == PartnerNamespace::MARKED_DELETED || status == PartnerNamespace::REMOVED;
+      } catch (...) {
+        // Keep an unverified partial until its ordinary timeout. A failed
+        // namespace read here must not starve other streams or fence retries.
+      }
+      if (deleted) {
+        jobs.add(discardDeleted(id.position(0)));
+        continue;
+      } else {
+        for (auto p = stream.parts.begin(); p != stream.parts.end();) {
+          auto& [attempt, part] = *p++;
+          if (now >= part.lastPiece && now - part.lastPiece >= limits.assemblyIdleMs)
+            discard(stream, attempt);
+        }
+      }
+      if (registered && !stream.workerCharges.empty()) jobs.add(settleWorkers(id, stream));
+      else release(id, stream);
+    }
+  }
+
+  void release(const StreamId& id, Stream& stream) {
+    if (!stream.parts.empty() || !stream.writing.empty() || stream.uploading ||
+        stream.trimming || stream.discarding || stream.settling || stream.needsDiscard ||
+        !stream.workerCharges.empty() || stream.users)
+      return;
+    streams.erase(id);
+  }
+
+  // A lost RPC reply must not cancel disk I/O. The task owns the operation
+  // and callers share its result, even when the last caller goes away.
+  template <typename T, typename Start>
+  kj::Promise<T> run(kj::ForkedPromise<T>& shared, Start start) {
+    auto pair = kj::newPromiseAndFulfiller<T>();
+    auto out = pair.fulfiller.get();
+    shared = pair.promise.fork();
+    auto result = shared.addBranch();
+    tasks.add(start().then([out](auto&&... result) { out->fulfill(kj::mv(result)...); },
+        [out](kj::Exception&& error) { out->reject(kj::mv(error)); }).attach(kj::mv(pair.fulfiller)));
+    return result;
+  }
+
+  kj::Promise<PartnerReply> append(Append part, uint64_t now, PartnerAttempt* attempt) {
+    bool keep = false;
+    KJ_DEFER(if (attempt && !keep) attempt->abandon());
+    if (stopping || io.admissionClosed()) return PartnerReply{PartnerReply::ADMISSION_CLOSED, {}};
+    auto p = part.getPosition();
+    auto n = p.getCommit();
+    auto size = part.getPageSize();
+    auto total = part.getTotalBytes();
+    auto offset = part.getOffset();
+    auto chunk = bytes(part);
+    const PartnerReply invalid{PartnerReply::INVALID, {}};
+    if (!n || !std::has_single_bit(size) ||
+        size < 512 || size > 65536 || total % (size + 24) ||
+        chunk.empty() || chunk.size() > (4u << 20) || total > std::string().max_size() ||
+        offset > total || chunk.size() > total - offset || !io.acceptsRecord(part)) return invalid;
+    auto key = identify(p);
+    if (!key.term.number || !key.term.generation || !placed(key.database, key.shard)) return invalid;
+    auto shard = key.scope();
+    if (closing.contains(fence(shard, key.term)) || io.fenced(shard, key.term))
+      return PartnerReply{PartnerReply::TERM_OVER, {}};
+
+    if (io.diskFull()) {
+      relievePressure();
+      return PartnerReply{PartnerReply::FULL, {}};
+    }
+
+    if (attempt) {
+      if (offset == 0 && attempt->started) return invalid;
+      if (offset != 0 && !attempt->release) return invalid;
+      attempt->started = true;
+    } else if (chunk.size() != total) {
+      return invalid;
+    }
+    auto& [id, stream] = lookup(std::move(key));
+    ++stream.users;
+    KJ_DEFER(--stream.users; release(id, stream));
+    discardThrough(stream, stream.bucket);
+    // A held record must still match the whole logical retry. Only
+    // covered positions may be answered without retaining the payload.
+    if (n <= stream.bucket) {
+      if (offset != 0) return invalid;  // Covered while an older send was incomplete.
+      return stream.reply(id, n);
+    }
+    auto meta = metadata(part);
+    // An outstanding write is not a durable position. A later piece of
+    // an admitted transaction must still match the original proof bit.
+    if (offset == 0 && n - 1 > stream.through && !meta.prefixInBucket)
+      return PartnerReply{PartnerReply::OUT_OF_ORDER, {}, id.position(stream.through)};
+    // Never reuse a position while the previous worker can still write.
+    if (!stream.workerCharges.empty()) return PartnerReply{PartnerReply::FULL, {}};
+    std::optional<Charge> charge;
+    std::string assembled;
+    if (offset == 0) {
+      if (chunk.size() != total) {
+        if (full(total)) return PartnerReply{PartnerReply::FULL, {}};
+        auto& db = id.database;
+        auto slot = slots.try_emplace({db.object.namespaceId, db.object.objectId, db.number}, 0).first;
+        if (slot->second >= 2) return PartnerReply{PartnerReply::FULL, {}};
+        ++slot->second;
+        KJ_DEFER(if (!keep) releaseSlot(slot));
+        charge.emplace(retained, total);
+        attempt->release = [this, owner = std::weak_ptr(epoch), key = id, attempt] {
+          if (owner.expired()) return;
+          auto it = streams.find(key);
+          if (it == streams.end()) return;
+          discard(it->second, attempt);
+          release(it->first, it->second);
+        };
+        stream.parts.emplace(attempt, Partial{meta, n, total, now, slot,
+            std::move(*charge), std::string(chunk)});
+        keep = true;
+        return PartnerReply{PartnerReply::PENDING, {}};
+      }
+    } else {
+      auto it = stream.parts.find(attempt);
+      if (it == stream.parts.end() || it->second.number != n || it->second.meta != meta ||
+          it->second.total != total || it->second.frames.size() != offset) return invalid;
+      it->second.frames.append(chunk);
+      it->second.lastPiece = now;
+      if (it->second.frames.size() < total) {
+        keep = true;
+        return PartnerReply{PartnerReply::PENDING, {}};
+      }
+      charge.emplace(std::move(it->second.charge));
+      assembled = std::move(it->second.frames);
+      discard(stream, attempt);
+      chunk = assembled;
+    }
+
+    auto changes = decode(size, chunk);
+    if (!changes) return invalid;
+    // A range starting at commit one must stand alone, even if stored
+    // under a small-log name. decode() already excluded the lock page.
+    constexpr uint64_t checksumBit = uint64_t{1} << 63;
+    if (!(meta.post & checksumBit)) return invalid;
+    if (n == 1) {
+      if (meta.pre != 0 || !completeImage(*changes, size)) return invalid;
+    } else if (!(meta.pre & checksumBit)) {
+      return invalid;
+    }
+    auto matches = [&](const Commit& old) {
+      return old.payload.unixMs == meta.time && old.preChecksum == meta.pre &&
+          old.postChecksum == meta.post && old.payload.pageSize == size &&
+          decode(size, old.payload.frames) == changes;
+    };
+    if (auto it = stream.writing.find(n); it != stream.writing.end()) {
+      if (!matches(it->second.commit)) return invalid;
+      auto& write = it->second;
+      if (!write.waiters) write.waiters = std::make_shared<uint32_t>(0);
+      if (*write.waiters >= limits.duplicateWaiters) return PartnerReply{PartnerReply::FULL, {}};
+      ++*write.waiters;
+      return write.reply.addBranch().attach(kj::defer([count = write.waiters] { --*count; }));
+    }
+    if (n <= stream.through) {
+      if (n > stream.bucket && !matches(read(id, n))) return invalid;
+      return stream.reply(id, n);
+    }
+    // An owner notice can advance the position while its predecessor
+    // is still being flushed. Its checksum is already known locally.
+    auto prior = stream.writing.find(n - 1);
+    if (prior != stream.writing.end() && prior->second.commit.postChecksum != meta.pre) return invalid;
+    std::optional<uint32_t> previousSize;
+    if (prior != stream.writing.end()) previousSize = prior->second.commit.payload.pageSize;
+    if (n - 1 == stream.through) {
+      auto previous = stream.uploadedChecksum;
+      if (stream.through > stream.bucket) {
+        auto record = read(id, stream.through);
+        previous = record.postChecksum;
+        previousSize = record.payload.pageSize;
+      } else if (!previousSize) {
+        previousSize = stream.uploadedPageSize;
+      }
+      if (previous && *previous != meta.pre) return invalid;
+    }
+    if (previousSize && *previousSize != size && !completeImage(*changes, size)) return invalid;
+    if (!charge) {
+      if (full(total)) return PartnerReply{PartnerReply::FULL, {}};
+      charge.emplace(retained, total);
+      assembled = chunk;
+    }
+    Commit commit{id.database, id.shard, id.term, n, meta.pre, meta.post, {meta.time, size, std::move(assembled)}};
+    // WAL bytes and encoded bytes are independent. Measure without
+    // retaining a second copy of the encoded file while awaiting disk.
+    if (!encode({&commit, 1}, false)) return invalid;
+    auto& entry = stream.writing.emplace(n, Writing{std::move(*charge),
+        std::move(commit), nullptr, nullptr}).first->second;
+    return run(entry.reply, [&] { return admitted(id, stream, n, now, meta.prefixInBucket); });
+  }
+
+  kj::Promise<PartnerReply> admitted(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
+      bool prefixInBucket) {
+    // Track disk ownership separately from the retry of a discard.
+    // A durable append has no outstanding worker even when trim fails.
+    bool workerPending = true;
+    KJ_DEFER(
+      if (workerPending && (!stream.deleted || stream.needsDiscard))
+        stream.workerCharges.emplace(n, std::move(stream.writing.at(n).charge));
+      stream.writing.erase(n);
+      release(id, stream));
+    PartnerReply reply{PartnerReply::INVALID, {}};
+    std::exception_ptr failure;
+    try {
+      reply = co_await stream.pendingWrites.wrap(flush(id, stream, n, now, prefixInBucket, workerPending));
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    // A failed lookup or a stalled disk barrier must not lose a full
+    // disk observation. Defer the scan before any cleanup can suspend.
+    if (reply.status == PartnerReply::FULL || (!workerPending && io.diskFull())) relievePressure();
+    if (!stream.deleted && workerPending) {
+      if (!live(id.database.object.namespaceId)) {
+        co_await discardDeleted(id.position(0));
+      } else {
+        try {
+          co_await settleWorker(id, stream, n);
+          workerPending = false;
+        } catch (...) {
+          // Successful deletion also fences this worker and cancels
+          // its wait. Any other barrier failure retains the reservation.
+          if (!stream.deleted) throw;
+        }
+      }
+    }
+    if (stream.discarding) co_await stream.discarding->addBranch();
+    KJ_REQUIRE(!stream.needsDiscard, "unsettled deleted write");
+    if (failure && !stream.deleted) std::rethrow_exception(failure);
+    co_return reply;
+  }
+
+  kj::Promise<PartnerReply> flush(const StreamId& id, Stream& stream, uint64_t n, uint64_t now,
+      bool prefixInBucket, bool& workerPending) {
+    auto& commit = stream.writing.at(n).commit;
+    try {
+      co_await io.appendAndFlush(commit, prefixInBucket, now);
+    } catch (...) {
+      if (!io.diskFull()) throw;
+      co_return PartnerReply{PartnerReply::FULL, {}};
+    }
+    workerPending = false;
+    stream.through = std::max(stream.through, n);
+    if (n <= stream.bucket) {
+      stream.covered(n, commit.postChecksum, commit.payload.pageSize);
+      co_await cover(id, stream, stream.bucket, false, true);
+    } else if (prefixInBucket && n - 1 >= stream.bucket) {
+      bool advanced = n - 1 > stream.bucket;
+      stream.covered(n - 1, commit.preChecksum);
+      if (advanced) co_await cover(id, stream, stream.bucket, false, true);
+    }
+    co_return stream.reply(id, n);
+  }
+
+  // Serialize durable watermarks for this stream. A slow create or trim
+  // cannot undo a newer owner notice, including its alarm evidence.
+  kj::Promise<void> cover(const StreamId& id, Stream& stream, uint64_t n, bool owner,
+      bool lateWrite = false, uint64_t now = 0) {
+    ++stream.users;
+    KJ_DEFER(--stream.users; release(id, stream));
+    while (stream.trimming) co_await stream.trimming->addBranch();
+    if (!lateWrite && n <= (owner ? stream.notified : stream.bucket)) co_return;
+    if (lateWrite) n = stream.bucket;
+    co_await run(stream.trimming.emplace(nullptr), [&] { return trim(id, stream, n, owner, now); });
+  }
+
+  kj::Promise<void> trim(const StreamId& id, Stream& stream, uint64_t n, bool owner, uint64_t now) {
+    KJ_DEFER(stream.trimming.reset(); release(id, stream));
+    auto row = co_await io.trim(id.position(n), owner, now);
+    if (stream.deleted) co_return;
+    auto& pos = row.durable;
+    KJ_REQUIRE(pos.database == id.database && pos.shard == id.shard && pos.term == id.term);
+    KJ_REQUIRE(row.uploadedThrough >= n && (!owner || row.notifiedThrough >= n));
+    stream.observe(row);
+    discardThrough(stream, stream.bucket);
+    // A different publisher or an owner notice can satisfy a queued
+    // drain without releasing a slot in its own pool.
+    recoveryUploads.notify();
+    finishUploads.notify();
+  }
+
+  kj::Promise<void> uploaded(PartnerPosition pos, uint64_t now) {
+    KJ_REQUIRE(placed(pos.database, pos.shard), "misplaced notice");
+    auto& [id, stream] = lookup(StreamId{pos.database, pos.shard, pos.term});
+    co_await cover(id, stream, pos.through, true, false, now);
+  }
+
+  kj::Promise<void> upload(const StreamId& id, Stream& stream, bool scoped) {
+    if (stream.bucket >= stream.through) co_return;
+    auto target = stream.through;
+    stream.target = std::max(stream.target, target);
+    auto& pool = scoped ? finishUploads : recoveryUploads;
+    while (stream.bucket < target) {
+      if (stream.deleted) {
+        co_await discardDeleted(id.position(0));
+        co_return;
+      }
+      if (stream.uploading) {
+        co_await stream.uploading->addBranch();
+      } else if (!pool.available) {
+        co_await pool.wait();
+        continue;
+      } else {
+        --pool.available;
+        co_await run(stream.uploading.emplace(nullptr), [&] { return publish(id, stream, pool); });
+      }
+      KJ_REQUIRE(stream.deleted || stream.bucket >= target, "incomplete partner publication");
+      co_return;
+    }
+  }
+
+  std::optional<std::string> encode(std::span<const Commit> records, bool collect) {
+    auto& start = records.front();
+    auto& end = records.back();
+    auto format = codec.outputFormat();
+    ltx::Header header{format.version, format.flags, start.payload.pageSize, 0,
+        start.number, end.number, start.preChecksum, end.payload.unixMs};
+    uint64_t post = header.preChecksum;
+    std::map<uint32_t, std::string_view> pages;
+    for (auto& c : records) {
+      KJ_REQUIRE(c.payload.pageSize == header.pageSize && c.preChecksum == post, "broken partner chain");
+      auto changes = decode(header.pageSize, c.payload.frames);
+      KJ_REQUIRE(changes.has_value(), "bad partner WAL");
+      post = c.postChecksum;
+      header.pageCount = changes->count;
+      pages.erase(pages.upper_bound(header.pageCount), pages.end());
+      for (auto [page, image] : changes->pages) pages[page] = image;
+    }
+    std::optional<std::string> result{std::in_place};
+    uint64_t length = 0;
+    codec.write(header, post, [&](const ltx::Page& page) {
+      for (auto [number, image] : pages) page(number, image);
+    }, [&](std::string_view chunk) {
+      if (!result) return;
+      if (chunk.size() > limit - length) result.reset();
+      else {
+        length += chunk.size();
+        if (collect) result->append(chunk);
+      }
+    });
+    KJ_REQUIRE(!result || length, "empty partner log");
+    return result;
+  }
+
+  kj::Promise<void> publish(const StreamId& id, Stream& stream, UploadSlots& pool) {
+    KJ_DEFER(stream.uploading.reset(); release(id, stream));
+    KJ_DEFER(pool.release());
+    if (!live(id.database.object.namespaceId)) {
+      co_await discardDeleted(id.position(0));
+      co_return;
+    }
+    // A trim can have reached disk while we waited for capacity, even
+    // if its reply is still in flight. Do not read reclaimed frames.
+    auto durable = io.lookup(id.position(0));
+    KJ_REQUIRE(durable.has_value(), "missing partner position");
+    stream.observe(*durable);
+    while (stream.bucket < stream.target) {
+      std::vector<Commit> batch;
+      uint64_t raw = 0;
+      auto post = stream.uploadedChecksum;
+      for (auto n = stream.bucket; n < stream.target && batch.size() < PAGE;) {
+        auto c = read(id, ++n);
+        auto size = c.payload.frames.size();
+        if (!batch.empty() && (c.payload.pageSize != batch.front().payload.pageSize ||
+            raw >= limits.stagingBytes || size > limits.stagingBytes - raw)) break;
+        KJ_REQUIRE(!post || *post == c.preChecksum, "broken partner chain");
+        post = c.postChecksum;
+        raw += size;
+        batch.push_back(std::move(c));
+      }
+      // Read the batch once. Splitting it never replays the remaining
+      // journal. A notice can supersede part or all of a suspended batch.
+      std::span<const Commit> rest(batch);
+      while (!rest.empty()) {
+        if (rest.front().number <= stream.bucket) {
+          rest = rest.subspan(1);
+          continue;
+        }
+        auto range = rest;
+        auto encoded = encode(range, true);
+        while (!encoded) {
+          KJ_REQUIRE(range.size() > 1, "single partner commit exceeds conditional create limit");
+          range = range.first(range.size() / 2);
+          encoded = encode(range, true);
+        }
+        auto first = range.front().number;
+        auto last = range.back().number;
+        FileKey key{id.database, {File::SMALL_LOG, first, last, id.term}};
+        auto& ns = id.database.object.namespaceId;
+        if (id.database.number == 0) {
+          if (!live(ns)) {
+            co_await discardDeleted(id.position(0));
+            co_return;
+          }
+          co_await io.ensureHint({id.scope(), id.database.object.objectId, id.term, last, 0});
+        }
+        // No await between this check and the conditional create. An
+        // earlier hint, trim or create may have spanned deletion.
+        if (!live(ns)) {
+          co_await discardDeleted(id.position(0));
+          co_return;
+        }
+        if (id.database.number == 0) {
+          // A covered predecessor can reach disk during the hint, even
+          // without a successful flush reply. Check again at publication.
+          auto row = io.lookup(id.position(0));
+          KJ_REQUIRE(row.has_value());
+          stream.observe(*row);
+          if (first <= stream.bucket) continue;
+        }
+        KJ_REQUIRE(first - 1 == stream.bucket &&
+            (!stream.uploadedChecksum || *stream.uploadedChecksum == range.front().preChecksum),
+            "broken partner chain");
+        // A delayed boundary record can reveal a size change after admission.
+        auto& payload = range.front().payload;
+        if (stream.uploadedPageSize && *stream.uploadedPageSize != payload.pageSize) {
+          auto image = decode(payload.pageSize, payload.frames);
+          KJ_REQUIRE(image.has_value() && completeImage(*image, payload.pageSize), "incomplete partner layout");
+        }
+        co_await io.createSmallLog(key, std::move(*encoded));
+        if (!live(ns)) {
+          co_await discardDeleted(id.position(0));
+          co_return;
+        }
+        co_await cover(id, stream, last, false);
+        stream.covered(last, range.back().postChecksum, range.back().payload.pageSize);
+        rest = rest.subspan(range.size());
+      }
+    }
+  }
+
+  void relievePressure() {
+    if (stopping) return;  // The final drain waits for every admitted write.
+    if (pressureActive) {
+      pressureAgain = true;
+      return;
+    }
+    tasks.add(pressure());
+  }
+
+  kj::Promise<void> pressure() {
+    pressureActive = true;
+    KJ_DEFER(pressureActive = false);
+    // A scan can synchronously discover deletion and cancel a write.
+    // Let the flush that noticed pressure unwind first.
+    co_await kj::evalLater([] {});
+    std::exception_ptr failure;
+    do {
+      pressureAgain = false;
+      try {
+        co_await drain({}, 0, true);
+      } catch (...) {
+        // A newer full-disk observation may concern writes beyond the
+        // failed scan's last page. Run its scan before reporting failure.
+        failure = std::current_exception();
+      }
+    } while (pressureAgain);
+    if (failure) std::rethrow_exception(failure);
+  }
+
+  kj::Promise<void> visit(const PartnerRecovery& entry, uint64_t now, bool force, bool scoped) {
+    auto& pos = entry.durable;
+    auto& ns = pos.database.object.namespaceId;
+    KJ_REQUIRE(validId(ns), "invalid namespace");
+    auto state = checkedNamespace(ns);
+    if (state.status != PartnerNamespace::REGISTERED) {
+      co_await discardDeleted(pos);
+      co_return;
+    }
+    KJ_REQUIRE(placed(pos.database, pos.shard, state.shardCount), "misplaced record");
+    auto& [id, stream] = load({pos.database, pos.shard, pos.term}, &entry);
+    ++stream.users;
+    KJ_DEFER(--stream.users; release(id, stream));
+    KJ_REQUIRE(entry.lastRetained <= pos.through, "cannot upload across a missing partner commit");
+    if (entry.firstRetained && entry.firstRetained <= stream.bucket)
+      co_await cover(id, stream, stream.bucket, false, true);
+    auto since = entry.firstReceiptMs;
+    if (since && entry.lastNoticeMs) since = std::max(*since, *entry.lastNoticeMs);
+    // A durable fence resumes an interrupted finish even for a fresh
+    // record. Keep the upload on this page until its WAL has been freed.
+    if (force || !since || (now >= *since && (now - *since) / 3 >= interval) ||
+        (!stream.uploading && io.fenced(id.scope(), id.term)))
+      co_await upload(id, stream, scoped);
+  }
+
+  kj::Promise<void> drain(std::optional<PartnerScope> scope, uint64_t now, bool force,
+      bool spareOnly = false) {
+    std::string cursor;
+    std::exception_ptr failure;
+    do {
+      auto page = io.recover(scope, cursor, PAGE);
+      KJ_REQUIRE(page.positions.size() <= PAGE && (page.next.empty() || page.next != cursor));
+      kj::Vector<kj::Promise<void>> jobs;
+      for (auto& entry : page.positions) {
+        auto& pos = entry.durable;
+        if (spareOnly) {
+          if (!recoveryUploads.available) break;
+          auto it = streams.find({pos.database, pos.shard, pos.term});
+          if (it != streams.end() &&
+              (it->second.uploading || it->second.trimming || it->second.discarding)) continue;
+        }
+        if (scope) {
+          KJ_REQUIRE(scope->first.namespaceId == pos.database.object.namespaceId &&
+              scope->first.number == pos.shard && scope->second == pos.term);
+        }
+        jobs.add(visit(entry, now, force, scope.has_value()));
+      }
+      try {
+        co_await kj::joinPromises(jobs.releaseAsArray());
+      } catch (...) {
+        if (!failure) failure = std::current_exception();
+      }
+      cursor = std::move(page.next);
+    } while (!cursor.empty() && (!spareOnly || recoveryUploads.available));
+    if (failure) std::rethrow_exception(failure);
+  }
+
+  kj::Promise<PartnerPage> finish(Shard shard, Term term, Term successor,
+      std::string cursor, uint32_t pageLimit) {
+    KJ_REQUIRE(term < successor && term.number && term.generation && pageLimit);
+    KJ_REQUIRE(validId(shard.namespaceId) && live(shard.namespaceId), "inactive namespace");
+    auto prefix = shard.namespaceId + "/" + std::to_string(shard.number) + "/" +
+        std::to_string(term.generation) + "/" + std::to_string(term.number) + "/" +
+        std::to_string(successor.generation) + "/" + std::to_string(successor.number) + "/";
+    if (!cursor.empty()) {
+      KJ_REQUIRE(cursor.starts_with(prefix) && cursor.size() > prefix.size(), "wrong finish cursor");
+      cursor.erase(0, prefix.size());
+    }
+    co_await requestFinish(shard, term);
+    auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
+    KJ_REQUIRE(live(shard.namespaceId), "inactive namespace");
+    KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
+    KJ_REQUIRE(answer.shard == shard && answer.term == term && answer.databases.size() <= pageLimit);
+    for (auto& db : answer.databases)
+      KJ_REQUIRE(db.object.namespaceId == shard.namespaceId && placed(db, shard.number), "misplaced database");
+    answer.nodeId = nodeId;
+    if (!answer.next.empty()) answer.next = prefix + answer.next;
+    co_return answer;
+  }
+
+  // The log owns both stages from acceptance. Cancelling a successor's
+  // page request drops only its branch, including during the fence wait.
+  kj::Promise<void> requestFinish(const Shard& shard, Term term) {
+    auto [it, inserted] = completing.try_emplace(fence(shard, term), nullptr);
+    if (inserted) return run(it->second, [&] { return finishWork(shard, term); });
+    return it->second.addBranch();
+  }
+
+  kj::Promise<void> finishWork(Shard shard, Term term) {
+    KJ_DEFER(completing.erase(fence(shard, term)));
+    co_await requestClose(shard, term);
+    co_await drain(PartnerScope{shard, term}, 0, true);
+    unfinished.erase(fence(shard, term));
+  }
+
+  kj::Promise<void> requestClose(const Shard& shard, Term term) {
+    auto key = fence(shard, term);
+    // Never evict a refusal, even if settling a write or persisting
+    // the fence failed. Apply backpressure before taking a new request.
+    if (!closing.contains(key) && closing.size() >= limits.pendingFences && !io.fenced(shard, term))
+      KJ_FAIL_REQUIRE("too many pending term refusals");
+    // A durable refusal frees only the fence slot. Reserve enough space
+    // for its page and retry key before accepting the first request.
+    if (!unfinished.contains(key) && unfinished.size() >= limits.pendingScopes)
+      KJ_FAIL_REQUIRE("too many outstanding partner finishes", term.number, closing.size(), unfinished.size());
+    auto [it, inserted] = finishing.try_emplace(key, nullptr);
+    if (inserted) {
+      unfinished.insert(key);
+      closing.insert(key);
+      return run(it->second, [&] { return close(shard, term); });
+    }
+    return it->second.addBranch();
+  }
+
+  kj::Promise<void> scan(uint64_t now) {
+    KJ_DEFER(scanning.reset());
+    co_await drain({}, now, io.diskFull());
+  }
+
+  kj::Promise<void> checkReady(uint64_t now) {
+    // Time and pressure can advance while an earlier page is suspended.
+    // Skip its busy rows. Bound the number of additional pages even if
+    // a trim or a deletion awaits disk before taking a publisher slot.
+    ++extraScans;
+    KJ_DEFER(--extraScans);
+    co_await drain({}, now, io.diskFull(), true);
+  }
+
+  bool draining(const Shard& shard, Term term) const {
+    auto it = streams.lower_bound(StreamId{{{shard.namespaceId, ""}, 0}, shard.number, term});
+    while (it != streams.end()) {
+      auto& [id, stream] = *it++;
+      if (id.term != term || id.scope() != shard) break;
+      if (stream.uploading || stream.trimming || stream.discarding) {
+        // A durable trim may have removed this row from the scoped
+        // journal even though its reply is still in flight.
+        auto row = io.lookup(id.position(0));
+        // Deleted scopes also enumerate metadata-only rows so that a
+        // scoped scan would join the same discard.
+        if (row && (row->firstRetained || stream.deleted || !live(shard.namespaceId))) return true;
+      }
+    }
+    return false;
+  }
+
+  void discoverFenced() {
+    // A restarted departure has no in-memory retry keys. A fence and
+    // retained frames are the durable work list. Look past a stalled
+    // departure page without reading WAL or staging another global drain.
+    std::exception_ptr failure;
+    size_t remaining = 16;
+    while (remaining && unfinished.size() < limits.pendingScopes) {
+      auto limit = uint32_t(std::min(remaining, limits.pendingScopes - unfinished.size()));
+      auto page = io.recover({}, departureCursor, limit);
+      KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != departureCursor));
+      for (auto& entry : page.positions) {
+        auto& pos = entry.durable;
+        Shard shard{pos.database.object.namespaceId, pos.shard};
+        auto key = fence(shard, pos.term);
+        // A scoped drain starts at its first row. Even a later database
+        // of A must not reserve the last slot to join A's stalled create.
+        try {
+          if (!unfinished.contains(key) && io.fenced(shard, pos.term) && !draining(shard, pos.term))
+            tasks.add(requestFinish(shard, pos.term));
+        } catch (...) {
+          // Preserve the failed scope for a later pass. An independent
+          // refusal further along this cursor can still make progress.
+          if (!failure) failure = std::current_exception();
+        }
+      }
+      // Save the exact continuation even if this batch had no fences.
+      // Limit the metadata work per tick as well as the active drains.
+      departureCursor = std::move(page.next);
+      remaining -= page.positions.size();
+      if (departureCursor.empty() || page.positions.empty()) break;
+    }
+    if (failure) std::rethrow_exception(failure);
+  }
+
+  void retryUploads() {
+    if (unfinished.empty()) return;
+    auto it = lastUploadRetry ? unfinished.upper_bound(*lastUploadRetry) : unfinished.begin();
+    std::vector<Fence> batch;
+    for (size_t i = 0; i < unfinished.size() && batch.size() < 16; ++i) {
+      if (it == unfinished.end()) it = unfinished.begin();
+      auto& key = *it++;
+      if (!closing.contains(key) && !completing.contains(key)) batch.push_back(key);
+    }
+    if (!batch.empty()) lastUploadRetry = batch.back();
+    for (auto& [ns, number, term] : batch)
+      tasks.add(requestFinish({ns, number}, term));
+  }
+
+  kj::Promise<void> tick(uint64_t now) {
+    // The successor can finish with other partners and never ask again.
+    // Rotate through stalled decisions so one failing term cannot consume
+    // every tick. Snapshot the keys before starting work that may erase them.
+    kj::Vector<kj::Promise<void>> jobs;
+    expire(now, jobs);
+    retryUploads();
+    if (!closing.empty()) {
+      auto it = lastRetry ? closing.upper_bound(*lastRetry) : closing.begin();
+      std::vector<Fence> batch;
+      auto count = std::min<size_t>(16, closing.size());
+      for (size_t i = 0; i < count; ++i) {
+        if (it == closing.end()) it = closing.begin();
+        batch.push_back(*it++);
+      }
+      lastRetry = batch.back();
+      for (auto& key : batch) {
+        if (finishing.contains(key)) continue;
+        auto& [ns, number, term] = key;
+        jobs.add(requestClose({ns, number}, term));
+      }
+    }
+    // Never tie the next batch of fence retries to a departure upload.
+    if (!stopping) {
+      if (!scanning) jobs.add(run(scanning.emplace(nullptr), [&] { return scan(now); }));
+      else if (recoveryUploads.available && extraScans < limits.recoveryUploads)
+        jobs.add(checkReady(now));
+      else jobs.add(scanning->addBranch());
+    } else {
+      if (!leaving) tasks.add(leavePermanently());
+      discoverFenced();
+    }
+    co_await kj::joinPromises(jobs.releaseAsArray());
+  }
+
+  kj::Promise<void> settle(std::optional<Fence> scope) {
+    kj::Vector<kj::Promise<PartnerReply>> writes;
+    kj::Vector<kj::Promise<void>> discards;
+    auto it = streams.begin();
+    if (scope) {
+      auto& [ns, shard, term] = *scope;
+      it = streams.lower_bound(StreamId{{{ns, ""}, 0}, shard, term});
+    }
+    while (it != streams.end()) {
+      auto& [id, stream] = *it++;
+      ++settlementVisits;
+      if (scope && fence(id.scope(), id.term) != *scope) break;
+      discardThrough(stream, UINT64_MAX);
+      if (stream.discarding) {
+        discards.add(stream.discarding->addBranch());
+      } else if (stream.needsDiscard || (!stream.writing.empty() && !live(id.database.object.namespaceId))) {
+        discards.add(discardDeleted(id.position(0)));
+        continue;
+      }
+      for (auto& [n, write] : stream.writing) writes.add(write.reply.addBranch());
+      if (!stream.discarding && !stream.workerCharges.empty()) discards.add(settleWorkers(id, stream));
+      else release(id, stream);
+    }
+    if (discards.size()) co_await kj::joinPromises(discards.releaseAsArray());
+    co_await kj::joinPromises(writes.releaseAsArray());
+  }
+
+  kj::Promise<void> close(Shard shard, Term term) {
+    KJ_DEFER(finishing.erase(fence(shard, term)));
+    if (!io.fenced(shard, term)) {
+      co_await settle(fence(shard, term));
+      co_await io.fenceAndFlush(shard, term);
+    }
+    closing.erase(fence(shard, term));
+    // Keep the handoff in the owned fence task. Even the tick that
+    // retried it can disappear before persistence completes. A departure
+    // scan may be stuck on an unrelated page. Only an active finish for
+    // this exact scope already owns the required upload.
+    if (!completing.contains(fence(shard, term)))
+      tasks.add(requestFinish(shard, term));
+  }
+
+  kj::Promise<void> leavePermanently() {
+    stopping = true;
+    if (!slots.empty()) {
+      for (auto it = streams.begin(); it != streams.end();) {
+        auto& [id, stream] = *it++;
+        discardThrough(stream, UINT64_MAX);
+        release(id, stream);
+      }
+    }
+    if (leaving) return leaving->addBranch();
+    return run(leaving.emplace(nullptr), [this] { return stopAndDrain(); });
+  }
+
+  kj::Promise<void> stopAndDrain() {
+    KJ_DEFER(leaving.reset());
+    if (!io.admissionClosed()) co_await io.closeAdmissionAndFlush();
+    co_await settle(std::nullopt);
+    co_await drain({}, 0, true);
+  }
+};
+
+PartnerAttempt::~PartnerAttempt() { abandon(); }
+
+void PartnerAttempt::abandon() {
+  started = true;
+  if (auto remove = std::exchange(release, {})) remove();
+}
+
+PartnerLog::PartnerLog(std::string nodeId, PartnerIO& io, uint64_t interval, uint64_t limit,
+    const ltx::Codec& codec, PartnerLimits limits)
+    : state(std::make_unique<State>(std::move(nodeId), io, interval, limit, codec, limits)) {}
+PartnerLog::~PartnerLog() = default;
+
+PartnerActivity PartnerLog::activity() const {
+  return {state->streams.size(), state->closing.size(), state->settlementVisits,
+      state->retained.count, state->retained.bytes, state->unfinished.size()};
+}
+
+kj::Promise<PartnerReply> PartnerLog::append(Append part, uint64_t nowMs, PartnerAttempt* attempt) {
+  if (!state->io.membershipValid()) {
+    if (attempt) attempt->abandon();
+    return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
+  }
+  // Check at the consumer end of each branch, never on the shared flush.
+  return kj::evalNow([&] { return state->append(part, nowMs, attempt); }).then(
+      [epoch = std::weak_ptr(state->epoch)](PartnerReply reply) {
+    auto current = epoch.lock();
+    if (!reply.cumulative) return reply;
+    if (!current) return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
+    if (current->io.namespaceState(reply.cumulative->database.object.namespaceId).status
+        != PartnerNamespace::REGISTERED) return PartnerReply{PartnerReply::INVALID, {}};
+    // Even a synchronous namespace lookup can cross the lease boundary.
+    if (!current->io.membershipValid()) return PartnerReply{PartnerReply::LEASE_EXPIRED, {}};
+    return reply;
+  });
+}
+
+kj::Promise<void> PartnerLog::uploaded(PartnerPosition pos, uint64_t nowMs) {
+  return state->canceler.wrap(state->uploaded(std::move(pos), nowMs));
+}
+
+kj::Promise<void> PartnerLog::tick(uint64_t nowMs) {
+  return state->canceler.wrap(state->tick(nowMs));
+}
+
+kj::Promise<PartnerPage> PartnerLog::finish(Shard shard, Term previous, Term successor,
+    std::string cursor, uint32_t limit) {
+  return state->canceler.wrap(state->finish(std::move(shard), previous, successor, std::move(cursor), limit));
+}
+
+kj::Promise<void> PartnerLog::leavePermanently() {
+  return state->leavePermanently();
+}
+}  // namespace coworkerd::data

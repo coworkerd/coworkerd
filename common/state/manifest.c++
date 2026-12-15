@@ -234,6 +234,7 @@ void fields(F& f, Record<F, RestorePosition>& p) {
   f("database", p.database);
   f("through", p.through);
   f("checksum", p.checksum);
+  f("imageSha256", p.imageSha256);
 }
 
 template <typename F>
@@ -512,6 +513,7 @@ void checkRestore(const DatabaseEntry& db) {
   const auto& r = *db.restore;
   key(NamespaceKey{r.sourceNamespaceId, false});
   require(r.sourceNamespaceId != db.id && hex(r.resolved.objectId, 64) && r.resolved.through > 0);
+  require(hex(r.resolved.imageSha256, 64));
   if (auto bookmark = std::get_if<RestorePosition>(&r.requested)) {
     require(*bookmark == r.resolved);
   }

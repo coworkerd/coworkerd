@@ -135,11 +135,11 @@ kj::Promise<std::optional<Revocation>> checkedMark(CredentialStore& store, Crede
 }
 
 kj::Promise<ObjectListingPage> page(CredentialStore& store, std::string prefix, uint32_t limit,
-    std::string continuation) {
+    std::string continuation, ListingProgress& progress) {
   KJ_REQUIRE(limit > 0, "empty credential page requested");
-  auto result = co_await store.listPage(prefix, limit, continuation);
-  requireStorage(result.commonPrefixes.empty() && result.objects.size() <= limit &&
-      (result.nextToken.empty() || result.nextToken != continuation), "invalid credential listing");
+  auto result = co_await store.listPage(prefix, limit, std::move(continuation));
+  progress.advance(result.nextToken);
+  requireStorage(result.commonPrefixes.empty() && result.objects.size() <= limit, "invalid credential listing");
   for (auto& entry : result.objects) {
     requireStorage(entry.key.starts_with(prefix) && ObjectStore::stateKey(entry.key, false),
         "foreign or invalid key in credential listing");
@@ -277,9 +277,9 @@ kj::Promise<void> revoke(CredentialStore& store, Revocation mark) {
 }
 
 kj::Promise<CredentialPage> listCredentials(CredentialStore& store, std::string tenantId,
-    uint32_t limit, std::string continuation) {
+    uint32_t limit, std::string continuation, ListingProgress& progress) {
   KJ_REQUIRE(tenant(tenantId), "invalid tenant");
-  auto listed = co_await page(store, state::credentialsPrefix(tenantId), limit, std::move(continuation));
+  auto listed = co_await page(store, state::credentialsPrefix(tenantId), limit, std::move(continuation), progress);
   CredentialPage result{{}, std::move(listed.nextToken)};
   for (auto& entry : listed.objects) {
     auto parsed = state::parseKey(entry.key);
@@ -301,9 +301,10 @@ kj::Promise<CredentialPage> listCredentials(CredentialStore& store, std::string 
 kj::Promise<void> removeCredentials(CredentialStore& store, std::string tenantId, uint32_t limit) {
   KJ_REQUIRE(tenant(tenantId), "invalid tenant");
   auto prefix = state::credentialsPrefix(tenantId);
+  ListingProgress progress;
   std::string continuation;
   do {
-    auto listed = co_await page(store, prefix, limit, std::move(continuation));
+    auto listed = co_await page(store, prefix, limit, std::move(continuation), progress);
     for (auto& entry : listed.objects) co_await store.removeListed(prefix, entry.key);
     continuation = std::move(listed.nextToken);
   } while (!continuation.empty());

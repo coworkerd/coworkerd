@@ -200,7 +200,7 @@ void roundTrip() {
   w.namespaces["Cart"] = {std::string(64, 'c'), 1, "deleting", 1024};
   auto& db = m.databases["copy"];
   db = {{std::string(64, 'd'), 2, "restoring", 1024}, RestoreIntent{std::string(64, 'e'), INT64_MIN,
-      {std::string(64, 'f'), UINT32_MAX, UINT64_MAX, 77}}};
+      {std::string(64, 'f'), UINT32_MAX, UINT64_MAX, 77, std::string(64, 'a')}}};
   auto bytes = encodeManifest(m, {});
   auto decoded = decodeManifest(bytes, m.tenantId, m.revision);
   check(decoded == m, "manifest round trip including requested time and resolved position");
@@ -229,6 +229,60 @@ void roundTrip() {
     ++future.computation.front();
     refuses([&] { encodeManifest(future, {}); }, "rewrite dropped unknown field");
     check(validate(future, {}, [](auto&) { return true; }) == ManifestError::UNKNOWN_FIELD, "published unknown field");
+  }
+}
+
+void restoreImage() {
+  // Three 512-byte pages filled with A, B and C. Exchanging pages 2 and 3
+  // leaves the LTX aggregate unchanged but changes the ordered image digest.
+  const std::string abc = "95aeb9a3b5838e489bc6203b4c4d5e71a00a105230144250f58acfdfc9ddfb1e";
+  const std::string acb = "5e388c1096585665cfd7836972863668c89edff849d521e877492a43d6a59025";
+  auto m = base();
+  auto& db = m.databases["copy"];
+  RestorePosition point{std::string(64, 'f'), 0, 3, 16908839861277043643ull, abc};
+  db = {{std::string(64, 'd'), 1, "restoring", 1024},
+      RestoreIntent{std::string(64, 'e'), point, point}};
+  auto& intent = *db.restore;
+  const auto field = R"(,"imageSha256":")" + abc + '"';
+  const auto position = R"({"objectId":")" + point.objectId +
+      R"(","database":0,"through":"3","checksum":"16908839861277043643")" + field + '}';
+  const auto bytes = encodeManifest(m, {});
+  check(bytes.find(R"("requested":)" + position + R"(,"resolved":)" + position) != bytes.npos,
+      "missing bookmark or resolved image digest");
+  check(decodeManifest(bytes, "org", 1) == m, "restore image round trip");
+
+  for (bool requested: {true, false}) {
+    auto& target = requested ? std::get<RestorePosition>(intent.requested) : intent.resolved;
+    target.imageSha256 = acb;
+    check(target != point, "position equality ignored the image digest");
+    refuses([&] { encodeManifest(m, {}); }, "wrote exchanged pages under the same bookmark");
+    target = point;
+    auto offset = requested ? bytes.find(field) : bytes.rfind(field);
+    for (auto change: {std::string(), replace(field, abc, acb)}) {
+      auto bad = bytes;
+      bad.replace(offset, field.size(), change);
+      refuses([&] { decodeManifest(bad, "org", 1); }, "read missing or mismatched restore digest");
+    }
+  }
+
+  // Matching fields alone cannot make a malformed digest valid.
+  auto upper = replace(abc, "a", "A");
+  std::get<RestorePosition>(intent.requested).imageSha256 = upper;
+  intent.resolved.imageSha256 = upper;
+  refuses([&] { encodeManifest(m, {}); }, "wrote matching malformed digests");
+  auto both = replace(replace(bytes, abc, upper), abc, upper);
+  refuses([&] { decodeManifest(both, "org", 1); }, "read matching malformed digests");
+
+  intent.resolved = point;
+  intent.requested = int64_t(20);
+  const auto timed = encodeManifest(m, {});
+  check(timed.find(R"("requested":"20","resolved":)" + position) != timed.npos &&
+      decodeManifest(timed, "org", 1) == m, "timestamp lost resolved digest");
+  refuses([&] { decodeManifest(replace(timed, field, ""), "org", 1); }, "timestamp without digest");
+  for (auto bad: {std::string(), abc.substr(1), abc + "0", upper, replace(abc, "a", "g")}) {
+    intent.resolved.imageSha256 = bad;
+    refuses([&] { encodeManifest(m, {}); }, "wrote malformed resolved digest");
+    refuses([&] { decodeManifest(replace(timed, abc, bad), "org", 1); }, "read malformed resolved digest");
   }
 }
 
@@ -337,7 +391,7 @@ void invalidEntries() {
     refuses([&] { decodeManifest(wrong, "org", 1); }, "read unsupported shard count");
   }
   db.status = "restoring";
-  RestorePosition bookmark{std::string(64, 'f'), 0, 12, 64};
+  RestorePosition bookmark{std::string(64, 'f'), 0, 12, 64, std::string(64, 'a')};
   db.restore = RestoreIntent{std::string(64, 'd'), bookmark, bookmark};
   auto& pos = db.restore->resolved;
   ++pos.checksum;
@@ -821,6 +875,7 @@ int main() {
     identities();
     restart();
     roundTrip();
+    restoreImage();
     embedded();
     invalidEntries();
     secrets();

@@ -24,7 +24,9 @@ namespace coworkerd::catalog {
 struct LoadedTenant {
   state::Manifest manifest;
   std::vector<state::Claim> verified;
-  std::vector<state::CodeObject> content;
+  // Non-null in every published view, including an empty closure. A
+  // withdrawn hostname proof does not require copying code or assets.
+  std::shared_ptr<const std::vector<state::CodeObject>> content;
 };
 using Tenant = std::shared_ptr<const LoadedTenant>;
 enum class LookupError { NOT_FOUND, MISS_LIMIT, CACHE_FULL, STORAGE_UNAVAILABLE };
@@ -43,14 +45,23 @@ public:
   virtual uint64_t monotonicMs() const = 0;
   // List all pages after the hinted claim and take the maximum including
   // that claim. With no usable hint list from the start. Skip current.
-  // Check the winning tenant and random number in its latest manifest.
+  // Verify the winning tenant, random number and original slot against
+  // the same hostname in its latest active manifest.
   // Both reads return nullopt only on a proved miss. Fail uncertain reads.
   virtual kj::Promise<std::optional<state::Claim>> latest(std::string hostname) = 0;
   // Check registration and deletion. Read the hinted revision, then list
   // to the end after it. Read the largest successor and repeat until the
   // listing after a read finds none. Restart from a full directory listing
-  // for a missing hint or target. Check deletion again after the final
-  // listing, even an empty one (§5). Never stop at a gap.
+  // for a missing hint or target, or if current exceeds the byte budget.
+  // Apply the same budget independently to current and to each revision.
+  // An exact fit is allowed. Stop reading an oversized candidate but list after its
+  // number. Check deletion again after the final listing, even an empty
+  // one (§5). A permanent mark wins over size. An oversized live head
+  // fails the read. Never substitute an earlier revision.
+  // Only for that proved live head, attach its positive uint64 revision as
+  // decimal ASCII bytes without leading zeros or a terminator. An uncertain
+  // read or a size error on a hint has no such detail.
+  static constexpr kj::Exception::DetailTypeId OVERSIZED_HEAD_DETAIL = 0x636f776b2d6d737aull;
   virtual kj::Promise<std::optional<state::Manifest>> read(std::string tenantId) = 0;
   // For each active namespace check the live registration's tenant before
   // publication. Return nullopt for an absent or deleted registration.
@@ -65,24 +76,101 @@ public:
   // publication and execution. Return STORAGE_UNAVAILABLE without caching
   // a miss. Dependencies::resolve pairs outbound versions per request.
   virtual kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) = 0;
+  // Bind the decoded definition to its tenant, Worker and version label.
+  // The storage adapter uses state::matchesDefinition for this check.
+  virtual bool matchesDefinition(const state::Manifest&, const state::CodeObject&) const = 0;
   // A claimed host has exactly one candidate, even on a route miss.
   // Otherwise compare the path tenant and default under the injected rule.
-  // An equal match goes to the system tenant default. Return an empty
-  // pointer on no match. Arrival order confers no priority (§7.2).
+  // Select installed routes even when new path writes are disabled.
+  // Match the query-free path by longest prefix, then exact host, then
+  // default on a tie. Return an empty pointer on no match (§7.2).
   virtual Tenant selectRoute(std::string_view hostname, std::string_view path,
       std::span<const Tenant> candidates) const = 0;
 };
 
-class TenantCatalog {
+// Namespace ownership and outbound resolution can substitute these
+// operations without linking the catalog.
+class TenantAccess {
+public:
+  TenantAccess() = default;
+  TenantAccess(const TenantAccess&) = delete;
+  TenantAccess& operator=(const TenantAccess&) = delete;
+  virtual ~TenantAccess() = default;
+  virtual kj::Promise<Lookup> byId(std::string tenantId) = 0;
+  // For synchronous admission after the last wait. A pin keeps a slot
+  // resident across replacements and cannot prove this view is current.
+  // Adapters without that proof must decline. Do not load or touch the LRU.
+  virtual bool isCurrent(const Tenant&) const { return false; }
+  virtual void pin(const Tenant&) = 0;
+  virtual void unpin(std::string tenantId) = 0;
+
+  struct Admission {
+    std::optional<LookupError> refusal;
+  };
+
+  // The catalog outlives its observers. On this event loop a withdrawal
+  // invalidates local results synchronously. No I/O, catalog reentry or
+  // subscription changes from the callback. Recompute afterwards (§7.2).
+  class WithdrawalObserver {
+  protected:
+    explicit WithdrawalObserver(TenantAccess& catalog): catalog(catalog) {
+      catalog.observers.push_back(this);
+    }
+    ~WithdrawalObserver() { std::erase(catalog.observers, this); }
+    WithdrawalObserver(const WithdrawalObserver&) = delete;
+    WithdrawalObserver& operator=(const WithdrawalObserver&) = delete;
+    TenantAccess& catalog;
+
+    // A decorator can delay delivery after byId has decided admission.
+    // Pass a per-request receipt only during the synchronous call. Restore
+    // the previous scope before yielding, including on a nested call.
+    kj::Promise<Lookup> startLookup(const std::string& id, std::shared_ptr<Admission> admission) {
+      auto previous = std::move(catalog.starting);
+      KJ_DEFER(catalog.starting = std::move(previous));
+      catalog.starting = {id, std::move(admission)};
+      return catalog.byId(id);
+    }
+
+  private:
+    friend class TenantAccess;
+    virtual void withdrawn(const std::string& tenantId) noexcept = 0;
+    // A successful recheck can replace one caller while the rest of the
+    // batch is still pending. Retire only obsolete caller selections.
+    virtual void replaced(const state::Manifest& current) noexcept = 0;
+  };
+
+protected:
+  // Take the request's receipt at entry, before the first suspension.
+  std::shared_ptr<Admission> takeAdmission(std::string_view id) {
+    return starting.id == id ? std::move(starting.admission) : nullptr;
+  }
+
+  void notifyWithdrawal(const std::string& id) noexcept {
+    for (auto* observer : observers) observer->withdrawn(id);
+  }
+  void notifyReplacement(const state::Manifest& current) noexcept {
+    for (auto* observer : observers) observer->replaced(current);
+  }
+
+private:
+  struct {
+    std::string_view id;
+    std::shared_ptr<Admission> admission;
+  } starting;
+  std::vector<WithdrawalObserver*> observers;
+};
+
+class TenantCatalog: public TenantAccess {
 public:
   TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&);
-  ~TenantCatalog();
+  ~TenantCatalog() override;
   kj::Promise<void> start(state::Cursor heads);
   // Share concurrent loads. Never publish a stale result over a newer
   // revision or a deletion. Request references survive refresh and eviction.
-  kj::Promise<Lookup> byId(std::string tenantId);
+  kj::Promise<Lookup> byId(std::string tenantId) override;
   // Lowercase the hostname and strip port and trailing dot before lookup.
   // An invalid name has no owner. Never construct a claim key for it.
+  // Exclude the query before choosing tenants and matching routes.
   kj::Promise<Lookup> route(std::string hostname, std::string path);
   // Record the cursor before first load. Treat an in-flight load as loaded
   // and reread its latest revision if named during loading. Invalidate both
@@ -92,10 +180,13 @@ public:
   kj::Promise<void> refresh(state::Changes);
   kj::Promise<void> recheckDue();
   state::Cursor applied() const;
+  // For MISS_LIMIT. Zero if the node can already admit another miss.
+  uint64_t missRetryAfterMs() const;
+  bool isCurrent(const Tenant&) const override;
   // Pin per owned shard until the last release. If all slots are pinned,
   // report CACHE_FULL rather than evicting a pinned tenant.
-  void pin(const Tenant&);
-  void unpin(std::string tenantId);
+  void pin(const Tenant&) override;
+  void unpin(std::string tenantId) override;
   void evict();
   std::vector<std::string> loadedIds() const;
 
