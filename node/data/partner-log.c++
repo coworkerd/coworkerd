@@ -273,6 +273,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // life has read its mark. Listed at the first facet append; only shrinks.
   std::optional<std::map<MarkKey, std::set<StreamId>>> unverified;
   std::set<StreamId> verifying;
+  // Facet streams trimmed before the list was built; merged into it.
+  std::map<MarkKey, std::set<StreamId>> trimmedHeld;
   // A queued reply may be consumed after the log was destroyed.
   struct Epoch { PartnerIO& io; State& state; };
   std::shared_ptr<Epoch> epoch = std::make_shared<Epoch>(io, *this);
@@ -423,7 +425,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   void listUnverified() {
     if (unverified) return;
-    std::map<MarkKey, std::set<StreamId>> held;
+    auto held = trimmedHeld;
     std::set<std::string> cursors;
     std::string cursor;
     do {
@@ -438,6 +440,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       cursor = std::move(page.next);
     } while (!cursor.empty());
     unverified = std::move(held);
+    trimmedHeld.clear();
   }
 
   void forgetUnverified(const StreamId& id) {
@@ -849,6 +852,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
 
   kj::Promise<void> trim(const StreamId& id, Stream& stream, uint64_t n, bool owner, uint64_t now) {
     KJ_DEFER(stream.trimming.reset(); release(id, stream));
+    // Before the list exists, every facet row was held at startup. A trim
+    // can drop an unclosed one from recovery, so the list takes it from
+    // here and its mark read stays owed (§6.1).
+    if (id.database.number && !unverified && !stream.deleted)
+      trimmedHeld[markKey(id.database)].insert(id);
     auto row = co_await io.trim(id.position(n), owner, now);
     if (stream.deleted) co_return;
     auto& pos = row.durable;
