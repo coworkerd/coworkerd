@@ -10,11 +10,12 @@
 
 namespace coworkerd::catalog {
 
-// A cold node can fill all ordinary tenant slots within one window.
-// Two waves of misses across a window boundary can coexist for one second.
+// One cold lookup per resident slot per second. At the default size,
+// 512 negative entries cover two waves across a window boundary.
 // Use the same recheck interval as namespace retention and claim expiry.
-inline CatalogLimits defaultCatalogLimits(uint64_t recheckMs) {
-  return {256, 512, 1000, 256, 1000, recheckMs};
+inline CatalogLimits defaultCatalogLimits(uint64_t recheckMs, uint64_t maxTenants = 256) {
+  constexpr uint64_t windowMs = 1000;
+  return {maxTenants, 512, windowMs, maxTenants, windowMs, recheckMs};
 }
 
 // One per node on the control loop. Supply the same startAtHeads result

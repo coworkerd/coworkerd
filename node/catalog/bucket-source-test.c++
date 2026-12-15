@@ -3,9 +3,11 @@
 #include "live-catalog.h"
 
 #include <capnp/message.h>
+#include <kj/async-io.h>
 #include <algorithm>
 #include <fstream>
 #include <functional>
+#include <iostream>
 #include <stdexcept>
 
 template class coworkerd::catalog::BucketSource<coworkerd::ObjectStore>;
@@ -168,11 +170,12 @@ struct Fixture {
   Store store;
   Source source{store};
   Manifest tenant;
-  CodeObject script = module(tenant.tenantId, "export default {}");
+  CodeObject script;
   CodeObject asset = module(tenant.tenantId, std::string("a\0b", 3));
   PackageContents contents{{{"main.js", "esm", script.key.hash, script.bytes.size()}}, {}, 0};
 
-  explicit Fixture(std::string id = "a"): tenant(active(std::move(id))) {
+  explicit Fixture(std::string id = "a", std::string bytes = "export default {}")
+      : tenant(active(std::move(id))), script(module(tenant.tenantId, std::move(bytes))) {
     store.put(script);
     store.put(asset);
   }
@@ -641,6 +644,8 @@ void replies(kj::WaitScope& wait) {
   check(miss.status == 404 && answer(miss).empty(), "miss inherited retry delay");
 
   auto limits = defaultCatalogLimits(100);
+  check(limits.maxTenants == 256 && limits.missesPerWindow == limits.maxTenants &&
+      limits.windowMs == 1000, "wrong cold-start defaults");
   Node cold(wait, limits);
   for (unsigned i = 0; i < limits.missesPerWindow; ++i) {
     auto id = "tenant" + std::to_string(i);
@@ -884,6 +889,116 @@ void catalogErrors(kj::WaitScope& wait, const char* guide) {
   if (!replies.empty()) throw std::runtime_error("undocumented catalog refusal " + *replies.begin());
 }
 
+// The test kernel serves each distinct module on a separate loopback
+// socket. Select that socket from the bound main module, never the URL.
+struct RestartGateway final: kj::HttpService {
+  kj::AsyncIoProvider& io;
+  const std::map<std::string, uint16_t>& ports;
+  kj::HttpHeaderTable table;
+  AssetStats stats;
+  HttpIngress<Store> ingress;
+
+  RestartGateway(kj::AsyncIoProvider& io, LiveCatalog<Store>& live,
+      const std::map<std::string, uint16_t>& ports)
+      : io(io), ports(ports), ingress(live, {7, 128}, {}, stats, io.getTimer(), table) {}
+
+  kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream&, Response& response) override {
+    auto admitted = co_await ingress.accept(method, url, headers, response, monotonicTimeMs() + 5000);
+    if (!admitted) co_return;
+    const auto& source = admitted->execution.source;
+    const auto& version = source.definition(admitted->selection.workerId);
+    const auto& id = source.revision->view()->manifest.tenantId;
+    auto directory = source.content({id, CodeKey::PACKAGE, version.contentHash});
+    check(directory, "missing Worker package");
+    auto modules = readDirectory(*directory).modules;
+    check(modules.size() == 1 && modules[0].name == version.mainModule, "wrong main module");
+    auto script = source.content({id, CodeKey::MODULE, modules[0].sha256});
+    check(script, "missing Worker module");
+    auto addr = co_await io.getNetwork().parseAddress("127.0.0.1", ports.at(script->bytes));
+    auto client = kj::newHttpClient(io.getTimer(), table, *addr);
+    auto request = client->request(method, url, headers, uint64_t{0});
+    auto reply = co_await request.response;
+    auto body = co_await reply.body->readAllBytes(4096);
+    auto out = response.send(reply.statusCode, reply.statusText, kj::HttpHeaders(table), body.size());
+    co_await out->write(body.asPtr());
+  }
+
+  kj::Promise<void> first(std::string id) {
+    auto client = kj::newHttpClient(*this);
+    kj::HttpHeaders headers(table);
+    // default is always resident. Include a cold hostname lookup for
+    // it so this burst spends exactly maxTenants reservations.
+    headers.setPtr(kj::HttpHeaderId::HOST, id == "default" ? "new.test" : "entry.test");
+    auto path = kj::str("/", id.c_str());
+    auto request = client->request(kj::HttpMethod::GET, path, headers, uint64_t{0});
+    auto reply = co_await request.response;
+    auto body = co_await reply.body->readAllText(4096);
+    KJ_REQUIRE(reply.statusCode == 200 && body == kj::str("worker/", id.c_str()),
+        id.c_str(), reply.statusCode, body);
+  }
+};
+
+void restartBurst(int argc, char** argv) {
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  Store store;
+  std::map<std::string, uint16_t> ports;
+  std::vector<std::string> ids;
+  for (int i = 2; i < argc; i += 3) {
+    check(i + 2 < argc, "incomplete Worker fixture");
+    std::string id = argv[i];
+    Fixture f(id, argv[i + 1]);
+    ports.emplace(f.script.bytes, std::stoul(argv[i + 2]));
+    ids.push_back(id);
+    f.add("site", "one", package(id, f.contents));
+    f.tenant.workers.at("site").routes = {{"*", "/" + id}};
+    store.data.merge(f.store.data);
+    store.publish(f.tenant);
+  }
+  check(ids.size() == 4 && ports.size() == ids.size() && ids.front() == "default", "wrong restart fixture");
+  auto limits = defaultCatalogLimits(100, ids.size());
+  // Keep only bucket objects across restarts. A fixed clock prevents
+  // slow replies from silently giving the next request a new window.
+  for (unsigned boot = 0; boot < 4; ++boot) {
+    Source source(store);
+    Feed feed;
+    data::NamespaceRevocations revoked;
+    LiveCatalog<Store> live(source, limits, "entry.test", feed, startAtHeads(feed).wait(wait),
+        revoked, feed, [](auto) {});
+    store.reads.clear();
+    store.directories.clear();
+    live.start().wait(wait);
+    check(store.directories == std::vector<std::string>(2, manifestsPrefix("default")), "eager restart");
+    RestartGateway gateway(*io.provider, live, ports);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.delay = key(TenantIdKey{ids[1], false});
+    store.gate = &gate.promise;
+    std::vector<kj::Promise<void>> replies;
+    for (auto& id: ids) replies.push_back(gateway.first(id));
+    auto follower = gateway.first(ids[1]);
+    check(!replies[1].poll(wait) && !store.gate && !follower.poll(wait), "did not join the held load");
+    for (size_t i = 0; i < ids.size(); ++i)
+      if (i != 1) replies[i].wait(wait);
+    gate.fulfiller->fulfill();
+    replies[1].wait(wait);
+    follower.wait(wait);
+    for (auto& id: ids) {
+      check(live.deployment().resident(id) && store.reads[key(TenantIdKey{id, false})] == 1,
+          "missing resident, reused local state or duplicated a read");
+    }
+    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
+        "burst did not spend the exact budget");
+    source.now = 999;
+    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).code == "MISS_LIMIT",
+        "window ended early");
+    source.now = 1000;
+    check(std::get<Refusal>(live.prepare("entry.test", "/overflow").wait(wait)).status == 404,
+        "window failed to reset");
+    live.drain().wait(wait);
+  }
+}
+
 void interruptedFallback(kj::WaitScope& wait) {
   Node n(wait, {4, 0, 0, 2, 2500, 10});
   Fixture blue("blue");
@@ -1037,6 +1152,17 @@ void residentContent(kj::WaitScope& wait) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc > 1 && std::string_view(argv[1]) == "--restart") {
+    try {
+      restartBurst(argc, argv);
+      return 0;
+    } catch (const kj::Exception& e) {
+      std::cerr << e.getDescription().cStr() << '\n';
+    } catch (const std::exception& e) {
+      std::cerr << e.what() << '\n';
+    }
+    return 1;
+  }
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   if (argc == 2) {
