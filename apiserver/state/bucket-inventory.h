@@ -149,12 +149,32 @@ public:
     co_await storage.publishCurrent(std::move(hint));
   }
 
+  // Run one administrative pass with the same maintenance instance. The
+  // live inventory deliberately hides permanent marks, so walk those
+  // separately even when there are no live tenants left.
+  template <typename Registry>
+  kj::Promise<void> sweepAll(InventoryAccess access, Registry& registry, uint32_t limit) {
+    TenantInventory live(*this, limit);
+    co_await live.maintain(std::move(access), InventoryJob::SWEEP);
+    co_await registry.sweepDeletedOrphans(jobs, limit);
+  }
+
   kj::Promise<std::string> maintain(InventoryJob job, std::string id,
       std::string continuation, uint32_t limit) override {
-    // Each job checks its own page before performing any side effects.
     if (job == InventoryJob::REPAIR)
-      return jobs.repair(std::move(id), std::move(continuation), limit);
-    return jobs.sweep(std::move(id), std::move(continuation), limit);
+      co_return co_await jobs.repair(std::move(id), std::move(continuation), limit);
+    if (continuation.empty()) {
+      // §6.1 keeps the latest two revisions. Prune once per live visit,
+      // then renew the §5 check before starting the first sweep page.
+      co_await jobs.prune(id, 2);
+      auto current = co_await reader.read(id);
+      if (!current) co_return std::string();
+      requireStorage(current->tenantId == id && current->revision &&
+          (current->status == "active" || current->status == "deleting"),
+          "invalid tenant after pruning");
+      if (current->status == "deleting") co_return std::string();
+    }
+    co_return co_await jobs.sweep(std::move(id), std::move(continuation), limit);
   }
 
   kj::Promise<bool> references(const state::Manifest& view, const state::CodeKey& candidate) override {

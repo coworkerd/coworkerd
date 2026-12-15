@@ -2,6 +2,7 @@
 
 #include "state/manifest.h"
 
+#include <algorithm>
 #include <map>
 #include <stdexcept>
 
@@ -171,6 +172,60 @@ struct Registry final: control::BucketTenants<Store, Store> {
   kj::Promise<void> markDeleting(std::string) override { KJ_FAIL_REQUIRE("unexpected edit"); }
   kj::Promise<void> deleteNamespaces(std::string) override { KJ_FAIL_REQUIRE("unexpected namespace scan"); }
 };
+
+void orphanPages(kj::WaitScope& wait) {
+  struct Jobs {
+    std::vector<std::string> visits;
+    bool cycle = false;
+    kj::Promise<std::string> sweep(std::string id, std::string token, uint32_t limit) {
+      check(limit == 1 && visits.size() < 8, "unbounded orphan sweep");
+      visits.push_back(id + "/" + token);
+      if (token.empty()) co_return "A";
+      if (token == "A") co_return "B";
+      co_return cycle ? "A" : "";
+    }
+  } jobs;
+  Store s;
+  Registry registry(s);
+  s.outerLimit = 1;
+  auto root = tenantIdsPrefix();
+  auto second = key(TenantIdKey{"b", true});
+  s.data[mark] = encodeDeletion(TenantDeletion{"a", 10});
+  s.data[second] = encodeDeletion(TenantDeletion{"b", 11});
+  s.page(root, "", "A", {registrationKey});
+  s.page(root, "A", "B", {mark});
+  s.page(root, "B", "A", {second});
+  for (uint32_t invalid: {0u, 1001u})
+    fails(wait, registry.sweepDeletedOrphans(jobs, invalid), false);
+  check(s.lists.empty(), "listed with an invalid page size");
+  auto scan = [&] { return registry.sweepDeletedOrphans(jobs, 1); };
+  const std::vector<std::string> first{"a/", "a/A", "a/B"};
+  fails(wait, scan());
+  check(jobs.visits == first && s.lists.size() == 3, "acted on a repeated permanent-mark page");
+  s.page(root, "B", "", {second});
+  jobs.visits.clear();
+  jobs.cycle = true;
+  fails(wait, scan());
+  check(jobs.visits == first, "followed a repeated per-tenant cursor");
+  jobs.visits.clear();
+  jobs.cycle = false;
+  s.reads.clear();
+  scan().wait(wait);
+  check(std::count(s.reads.begin(), s.reads.end(), mark) == 3 &&
+      std::count(s.reads.begin(), s.reads.end(), second) == 3, "did not renew the mark on each page");
+  check(jobs.visits == std::vector<std::string>{"a/", "a/A", "a/B", "b/", "b/A", "b/B"} &&
+      s.removed.empty() && s.writes.empty(), "shared cursors or mixed orphan work with directory cleanup");
+  s.data.erase(mark);
+  jobs.visits.clear();
+  fails(wait, scan());
+  s.data[mark] = s.data.at(second);
+  fails(wait, scan());
+  check(jobs.visits.empty(), "unconfirmed deletion reached sweep");
+  s.page(root, "", "", {key(TenantIdKey{"default", true})});
+  s.reads.clear();
+  fails(wait, scan());
+  check(s.reads.empty() && jobs.visits.empty(), "accepted a permanent system mark");
+}
 
 void records(kj::WaitScope& wait) {
   Store s;
@@ -687,6 +742,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   records(wait);
+  orphanPages(wait);
   revisions(wait);
   credentials(wait);
   credentialBoundary(wait);

@@ -1,4 +1,5 @@
 #include "bucket-inventory.h"
+#include "bucket-test-support.h"
 
 #include <array>
 #include <functional>
@@ -59,6 +60,7 @@ struct Store {
   std::vector<HourlyUsageKey> rereads;
   std::string sealed, sealOnRead;
   std::function<void()> beforeNextPage, beforeBound;
+  std::function<void(std::string)> pruning;
   std::string unproven;
   std::optional<LegacyUsageProof> proof;
   std::vector<std::string> proofs, bounds;
@@ -132,6 +134,12 @@ struct Store {
     check(limit == 2, "wrong repair page size");
     work.push_back("repair/" + id + "/" + token);
     co_return token.empty() ? "more" : "";
+  }
+  kj::Promise<void> prune(std::string id, uint64_t keep) {
+    check(keep == 2, "wrong retained revision count");
+    work.push_back("prune/" + id);
+    if (pruning) pruning(id);
+    return kj::READY_NOW;
   }
   kj::Promise<std::string> sweep(std::string id, std::string token, uint32_t limit) {
     check(limit == 2, "wrong sweep page size");
@@ -629,8 +637,65 @@ void maintenance(kj::WaitScope& wait) {
   s.closeAfterSweep = true;
   Pass sweep(s);
   sweep.inventory.maintain(InventoryAdmin{}, InventoryJob::SWEEP).wait(wait);
-  check(s.work == std::vector<std::string>{"sweep/default/", "sweep/default/more", "sweep/a/"} &&
+  check(s.work == std::vector<std::string>{"prune/default", "sweep/default/", "sweep/default/more",
+      "prune/a", "sweep/a/"} &&
       s.hints.size() == 1, "wrong maintenance job or continued after deletion");
+
+  s.closeAfterSweep = false;
+  s.pages = {{"", {{"a"}, ""}}};
+  auto afterPrune = [&](std::optional<Manifest> next, bool invalid) {
+    s.work.clear();
+    s.views["a"] = active("a");
+    s.pruning = [&, next](std::string id) {
+      if (next) s.views[id] = *next;
+      else s.views.erase(id);
+    };
+    Pass pass(s);
+    auto action = pass.inventory.maintain(InventoryAdmin{}, InventoryJob::SWEEP);
+    if (invalid) rejected(wait, std::move(action));
+    else action.wait(wait);
+    check(s.work == std::vector<std::string>{"prune/a"}, "swept without a valid live tenant");
+  };
+  auto closing = active("a");
+  closing.status = "deleting";
+  afterPrune(closing, false);
+  afterPrune(std::nullopt, false);
+  afterPrune(active("aa"), true);
+  afterPrune(active("a", 0), true);
+  auto unknown = active("a");
+  unknown.status = "unknown";
+  afterPrune(unknown, true);
+}
+
+void permanentMarks(kj::WaitScope& wait) {
+  // Exercise the real §5 reader and registry. The same job instance
+  // records the pages for both the live tenant and the bare mark.
+  fixture::Rig r;
+  r.seed();
+  auto mark = key(TenantIdKey{"gone", true});
+  r.o.data[mark] = encodeDeletion(TenantDeletion{"gone", 40});
+  Store jobs;
+  auto run = [&](InventoryAccess access, bool reject = false) {
+    BucketInventory<Store, TenantStore, Store> source(jobs, r.names.tenants, jobs);
+    auto pass = source.sweepAll(std::move(access), r.registry, 2);
+    if (reject) rejected(wait, std::move(pass), false);
+    else pass.wait(wait);
+  };
+  run(TenantScope{"a"}, true);
+  run(DeploymentTool{}, true);
+  check(jobs.work.empty() && r.o.events.empty(), "unauthorized maintenance reached storage");
+  run(InventoryAdmin{});
+  check(jobs.work == std::vector<std::string>{"prune/a", "sweep/a/", "sweep/a/more",
+      "sweep/gone/", "sweep/gone/more"}, "incomplete or unscoped maintenance pass");
+
+  // A surviving registration does not revive the deleted tenant. There
+  // is no live visit to trigger the second half of the pass.
+  r.o.data.erase(key(TenantIdKey{"a", false}));
+  r.o.data[key(TenantIdKey{"gone", false})] = encodeRegistration(TenantRegistration{"gone", 1});
+  jobs.work.clear();
+  run(InventoryAdmin{});
+  check(jobs.work == std::vector<std::string>{"sweep/gone/", "sweep/gone/more"},
+      "pruned a permanently deleted tenant or skipped an all-deleted inventory");
 }
 
 void reports(kj::WaitScope& wait) {
@@ -703,5 +768,6 @@ int main() {
   retention(wait);
   usageBudget(wait);
   maintenance(wait);
+  permanentMarks(wait);
   reports(wait);
 }

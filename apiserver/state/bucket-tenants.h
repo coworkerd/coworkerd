@@ -4,6 +4,7 @@
 #include "object-store.h"
 #include "state/bucket-marker.h"
 #include "state/tenant-objects.h"
+#include "tenancy.h"
 
 #include <kj/debug.h>
 
@@ -109,6 +110,28 @@ public:
     return sweep(registrations, state::revisitTenantNamespaces, limit);
   }
 
+  // §6.1 also covers empty, unmarked orphans. The §6.3 cleanup above
+  // handles the directory and nonempty namespaces separately. Never
+  // require a surviving manifest or prune a permanently deleted tenant.
+  template <typename Jobs>
+  kj::Promise<void> sweepDeletedOrphans(Jobs& jobs, uint32_t limit) {
+    KJ_REQUIRE(limit && limit <= 1000, "invalid maintenance page size");
+    co_await sweep(deletions, [&jobs](state::TenantRegistry& store, std::string token, uint32_t size)
+        -> kj::Promise<std::string> {
+      auto page = co_await store.listDeleted(std::move(token), size);
+      for (const auto& id: page.tenantIds) {
+        ListingProgress progress(ListingProgress::Scope::INCREMENTAL);
+        std::string after;
+        do {
+          requireStorage(id != DEFAULT_TENANT && (co_await store.deleted(id)), "unconfirmed tenant deletion");
+          after = co_await jobs.sweep(id, std::move(after), size);
+          progress.advance(after);
+        } while (!after.empty());
+      }
+      co_return std::move(page.continuation);
+    }, limit);
+  }
+
   // Run even if neither tenant pass found anything. An upload can arrive
   // after the namespace registration and its last object have gone.
   kj::Promise<void> sweepUnregisteredData(uint64_t minimumAgeMs) {
@@ -178,8 +201,8 @@ private:
     co_return page;
   }
 
-  using Visit = kj::Promise<std::string>(state::TenantRegistry&, std::string, uint32_t);
-  kj::Promise<void> sweep(std::optional<ListingProgress>& progress, Visit& visit, uint32_t limit) {
+  template <typename Visit>
+  kj::Promise<void> sweep(std::optional<ListingProgress>& progress, Visit visit, uint32_t limit) {
     KJ_REQUIRE(!progress, "tenant scan already in progress");
     progress.emplace();
     KJ_DEFER(progress.reset());
