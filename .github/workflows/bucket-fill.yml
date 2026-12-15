@@ -1,0 +1,101 @@
+name: Bucket fill
+run-name: Bucket fill (${{ inputs.store }}, ${{ inputs.series }}, ${{ inputs.layout }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      store:
+        description: Object store to fill
+        type: choice
+        options: [seaweedfs, rustfs]
+        default: seaweedfs
+      series:
+        description: Databases (100,000, 1,000,000 and 3,000,000) or tenants (1,000,000 and 3,000,000)
+        type: choice
+        options: [databases, tenants]
+        default: databases
+      layout:
+        description: Layout of a database's files (the tenants series has no database files)
+        type: choice
+        options: [subdirs, prefixed]
+        default: subdirs
+      sizes:
+        description: Comma-separated sizes in place of the series' own, for a short check of the workflow
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  fill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free the runner's disk and record the runner
+        shell: bash
+        run: |
+          mkdir -p build/bucket-fill
+          removed=(/usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+            /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium
+            /opt/az /opt/microsoft /opt/google /usr/lib/jvm /usr/share/miniconda)
+          {
+            echo '## Disk before removing preinstalled toolchains'
+            df -h / /mnt 2>/dev/null || df -h /
+            sudo rm -rf "${removed[@]}"
+            docker image prune -af >/dev/null
+            echo "## Removed ${removed[*]} and every Docker image"
+          } >build/bucket-fill/runner.txt 2>&1
+          # The store's data goes on the file system with the most free space.
+          data=/home/runner/bucket-fill-data
+          if mountpoint -q /mnt && test "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)"; then
+            data=/mnt/bucket-fill-data
+          fi
+          sudo install -d "$data"
+          printf 'FILL_DATA=%s\n' "$data" >>"$GITHUB_ENV"
+          {
+            echo "## Runner image ${ImageVersion:-unknown}"
+            uname -srmo
+            lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core)'
+            free -m
+            lsblk -d -o NAME,ROTA,SIZE,MODEL
+            echo "## Store data in $data"
+            df -T -h "$data"
+            df -i "$data"
+            docker version --format 'Docker {{.Server.Version}}'
+          } >>build/bucket-fill/runner.txt 2>&1
+          cat build/bucket-fill/runner.txt
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Check the names and the report
+        run: node --test tests/cluster/bucket-fill.test.mjs
+      - name: Fill the store
+        shell: bash
+        env:
+          STORE: ${{ inputs.store }}
+          SERIES: ${{ inputs.series }}
+          LAYOUT: ${{ inputs.layout }}
+          SIZES: ${{ inputs.sizes }}
+        run: |
+          # The fill stops at 300 minutes so that the last size is measured and the report kept within the job.
+          args=(--store "$STORE" --series "$SERIES" --layout "$LAYOUT" --out build/bucket-fill --data "$FILL_DATA"
+            --deadline-minutes 300)
+          if test -n "$SIZES"; then args+=(--sizes "$SIZES"); fi
+          node tests/cluster/bucket-fill.mjs "${args[@]}" 2>&1 | tee build/bucket-fill/fill.log
+      - name: Summarise
+        if: always()
+        run: |
+          if test -s build/bucket-fill/report.md; then cat build/bucket-fill/report.md; else echo 'No report.'; fi \
+            >>"$GITHUB_STEP_SUMMARY"
+      - name: Preserve the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bucket-fill-${{ inputs.store }}-${{ inputs.series }}-${{ inputs.layout }}-${{ github.run_attempt }}
+          path: build/bucket-fill/
+          if-no-files-found: error

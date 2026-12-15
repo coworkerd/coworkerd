@@ -168,6 +168,46 @@ the CLI, trial-load and convergence times and the first recovered read and succe
 The release results include the SeaweedFS shared-key create rounds that exceeded the six-second completion target.
 They retain all HTTP responses and the window counts. [Coworkerd 0.6.0 object storage acceptance](../../docs/object-storage-acceptance.md)
 
+### Bucket fill
+
+`bucket-fill.mjs` fills one object store with the names of the 0.7 bucket format and reports where the store
+stops being usable ([#564](https://github.com/coworkerd/coworkerd/issues/564)). It needs Node.js 22.5 or newer and
+Docker or Podman; it starts the store, a client on the store's network and a helper that reads the store's disk.
+
+```sh
+node tests/cluster/bucket-fill.mjs --store seaweedfs --series databases --layout subdirs --out build/fill
+node tests/cluster/bucket-fill.mjs --store rustfs --series tenants --out build/fill --engine podman --sizes 10000,100000
+```
+
+The `databases` series writes 100,000, 1,000,000 and 3,000,000 databases into one namespace, one per object,
+each with one snapshot, one merged log, three small logs and one cut marker of 300 bytes. `--layout subdirs`
+puts them in `snapshot/`, `log/1/`, `log/0/` and `cut/`; `--layout prefixed` puts them in the database's own
+directory with the kind as a name prefix. At each size it times creating one more database, listing one database
+(first page), deleting one database by listing its prefix and deleting each file, and the first page of
+`objects/`. The `tenants` series writes 1,000,000 and 3,000,000 tenants with `tenant-ids/<id>`,
+`tenants/<id>/manifest/<revision>` and `tenants/<id>/current`, and a `.deleted` mark beside every tenth flat
+entry. It times a GET of a flat entry, deleting one tenant's directory by prefix, and up to `--pages` pages of
+1,000 flat entries. Each timed step sends one request at a time, `--samples` times; the report gives the median
+and the maximum. At each size the report also gives the fill rate, the store's memory, and the bytes and inodes
+its file system gained.
+
+A series stops when a step's median exceeds ten times its median at the first size, when the store refuses a
+request (a write is sent again up to five times first) or loses an acknowledged write, when the store's file
+system would fill within the next chunk, or at `--deadline-minutes`. The fill runs in chunks of `--chunk` units
+with `--concurrency` requests in flight; `report.md` and `report.json` in the `--out` directory are rewritten
+after every chunk, so a stopped run keeps what it measured. SeaweedFS runs with the bundled entrypoint and
+server flags of `docker/docker-compose.yml` (without the gRPC certificates); RustFS runs as one server with one
+drive, with the image of the storage acceptance run. The containers, network and volumes are removed at the end
+unless `--keep` is given; `--data DIR` keeps the store's files in a host directory instead of a volume.
+
+The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
+workflow, one dispatch per store, series and layout; each run uploads `report.md`, `report.json`, the fill log
+and the runner's details.
+
+```sh
+gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases -f layout=prefixed
+```
+
 The stateless placement-receipt and thread-rotation cases use the kernel's
 `//src/workerd/threaded:coworkerd-threaded-ordinary-test` binary. Set
 `COWORKERD_CLUSTER_ORDINARY_TEST_BINARY` to that binary and select
