@@ -192,10 +192,15 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   A notice that the prefix is in the bucket gives no page size. Whenever
   a partner owes an upload and cannot verify the predecessor's page size
   locally, it reads the bucket under section 6.3. This applies even if the
-  owner remains a member. After three upload intervals without a notice,
-  on a full disk or during permanent departure (section 6.4), the partner
-  performs this check without waiting for the owner to answer. These
-  extra reads occur only during upload. Append admission is unchanged.
+  owner remains a member. The partner checks the size without waiting
+  for the owner to answer when three upload intervals pass without a
+  notice, its disk fills, its refusal of appends for the shard and term
+  becomes durable (section 6.3) or it starts permanent departure (section 6.4). For
+  example, let the partner leave during the first interval with commit 2
+  still owed and no verified size at 1. Start recovery while the reply
+  to the departure notification is pending, even before the three
+  intervals elapse. These extra reads occur only during upload. Append
+  admission is unchanged.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
 **Object size before growth.** Count the root and every live facet of this object, including
@@ -361,7 +366,7 @@ The directory decides which files may be removed. The shard's latest term decide
 
 A holder answering `finish`, releasing a term or changing partners
 first settles admitted work and publishes the records it owes for every live
-database. A returning partner may settle a superseded record locally under
+database. A partner may settle a superseded record locally under
 section 6.3 once a later term is open. For a permanently deleted facet,
 verify the permanent mark for that exact number and finish durable
 settlement under section 4.1 instead. The deletion check also applies
@@ -444,10 +449,12 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
-**Superseded records.** Once a later term of the shard is open, a returning
-partner may settle an old record locally if a non-owner read of that database
-under section 3 proves that the record can no longer affect replay.
-Require one of the following proofs.
+**Superseded records.** Once a later term of the shard is open, a partner
+may settle an old record locally if a non-owner read of that database under
+section 3 proves that the record can no longer affect replay. The same read
+and evidence apply whether the partner stayed online or returned. No
+disconnection, restart or recovery of the old stream is required.
+Require one of the following proofs for each record.
 
 - A higher-term cut on the selected chain starts at or before the record.
 - A verified, eligible higher-term snapshot on the selected chain covers
@@ -459,16 +466,29 @@ Require one of the following proofs.
 A later term alone, a cut outside the chain, a matching commit number
 or a missing file is insufficient.
 
+Before settling a superseded record, close append admission for its shard
+and term as in step 3, even if this partner never received `finish`. The
+later open term ends the old term for the whole shard. Settle admitted
+writes and flush the refusal to disk before persisting any such settlement
+or reclaiming any such record. The durable refusal survives every restart.
+
 For example, term T has three partners and requires two confirmations.
 Only partner P holds unpublished commits 2 and 3, without the page size
 at 1. The other two partners complete the handover. The successor opens
 term U, cuts at 2, writes a different commit 2 and takes a snapshot
 through 2. The selected cut excludes both old records. After retention,
 the files ending at 1 and the cut are pruned. P returns, verifies U's
-snapshot, persists settlement for T's 2, reclaims it and restarts.
+snapshot, flushes the refusal for the shard and T, persists settlement
+for T's 2, reclaims it and restarts. If the old owner retries T's 2
+after a timeout, P refuses the retry. P neither admits it again nor
+acknowledges it, so it cannot count as a confirmation.
 The snapshot covers position 2 and its line excludes T's 3. After
 repeating the read, P can settle 3 without reconstructing 1, publishing
 either old record or waiting for U to write again.
+
+If P stays online throughout, it can settle both records on the selected
+cut or, after pruning, on the verified snapshot while U stays idle.
+Neither settlement can supply an answer needed to open U.
 
 Persist the settlement for that database, term and position locally before
 reclaiming the record. This creates no bucket object, proves no publication
@@ -493,10 +513,11 @@ checksum mismatch blocks both the upload and the first answer page.
 If another uploader has already published the same commit 2, proof of
 that publication lets the partner settle it without a second PUT.
 
-A matching checksum alone gives no page size. If the verified image at 1
-has 4 KiB pages and commit 2 changes to a two-page image with 8 KiB pages,
-reject page 2 alone. Require both pages and all the usual checks before
-uploading (section 8).
+Neither a matching checksum nor a complete image at 2 proves the page
+size at 1. Verify that size before publishing even if commit 2 supplies
+every page. If the verified image at 1 has 4 KiB pages and commit 2
+changes to a two-page image with 8 KiB pages, reject page 2 alone.
+Require both pages and all the usual checks before uploading (section 8).
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
@@ -520,9 +541,23 @@ admission for that shard and term. If persistence fails, keep admission closed a
 refusals in bounded batches even if the successor stops asking. Only a crash before persistence
 can erase this decision. Continue those retries during permanent departure, even while
 another upload is waiting. Cancelling the call or a retry batch does not cancel the
-accepted work. Once the refusal is durable, start any remaining uploads without waiting
-for the normal upload timer or another request. Complete them before the first answer
+accepted work.
+
+Once the refusal is durable, the partner immediately starts every upload
+it still owes for that shard and term. This applies both when it accepts
+`finish` and when it closes admission to settle a superseded record.
+It waits for neither the normal upload timer nor another request.
+When answering `finish`, complete the uploads before the first answer
 page. For a deleted namespace apply section 10 instead, without a vote.
+
+For example, after an owner restart the successor gets enough answers
+from T's other partners to open U without P. U's cut supersedes a record
+of database A. P also owes a recent upload for database B in the same
+shard and term T. As soon as P flushes the refusal for T, it starts B's
+upload, even in the first upload interval. If P proves that the bucket
+already covers B's record, it settles that record instead. P received no
+`finish` request, so it sends no answer. The refusal itself gives no vote
+or publication credit.
 
 A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
 
