@@ -706,7 +706,11 @@ void identity(kj::WaitScope& wait) {
   auto page = tenantListJson(inventory, admin, "1", "a +/").wait(wait);
   check(page.find(R"("id":"a")") != std::string::npos && page.ends_with(R"(],"cursor":""})") &&
       s.trace[s.trace.size() - 2] == "list a +//1", "explicit page");
+  auto calls = s.trace.size();
   for (auto limit: {"", "-1", "0", "2a", "1001"}) fails(tenantListJson(inventory, admin, limit), wait);
+  check(s.trace.size() == calls, "listed before validating limit");
+  s.pages["loop"] = {{"a"}, "loop"};
+  fails(tenantListJson(inventory, admin, "1", "loop"), wait);
   s.marks.insert("a");
   check(registry.create(R"({"id":"a"})", wait).result == Creation::DELETED, "reused a deleted tenant");
 }

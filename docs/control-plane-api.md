@@ -8,9 +8,9 @@ One cluster serves one platform, and the platform is its only administrator. Res
 
 | Resource | Identifier | Holds | Changed by |
 | --- | --- | --- | --- |
-| Tenant | 1 to 63 lowercase letters, digits and `-`, starting with a letter or digit, neither `routes` nor `generation`, unique in the cluster | State (`active`, `deleting`), quotas, hostnames, default Worker limits, outbound policy and network grant | The administrator |
+| Tenant | Permanent id, 1 to 63 lowercase letters, digits and interior hyphens. The system reserves `default` | State (`active`, `deleting`), quotas, hostnames, default Worker limits, outbound policy and network grant | The administrator |
 | Tenant credential | `keyId`, 16 hexadecimal characters | Its scope, one tenant; an optional expiry; whether it is revoked | Created by the administrator; revoked by the administrator, or by the tenant itself |
-| Worker | `<tenant>/<worker>`, a name of the same characters and length as a tenant's | Versions, the active version, routes, secrets, the Worker's CPU and memory limits | The tenant and the administrator |
+| Worker | `<tenant>/<worker>`, a Worker name scoped to the tenant id | Versions, the active version, routes, secrets, the Worker's CPU and memory limits | The tenant and the administrator |
 | Version | `<tenant>/<worker>/<version>` | The package in object storage and the definition (compatibility date and flags, variables, Bindings, declared secret names), identified by the definition's hash | Uploaded and deleted, never changed |
 | Route | Its host and path prefix | The Worker it points to | The tenant and the administrator |
 | Secret | `<tenant>/<worker>/<name>` | A value | The tenant and the administrator |
@@ -97,11 +97,48 @@ again when replacing parameters. `cowctl tenant update --outbound-worker X` with
 `--no-private-network` set or clear the grant. `cowctl tenant get T --json` shows the response allowed
 by its credential. Store credentials used by the policy in that Worker's secret bindings.
 
+### Tenant ids and pages in 0.7
+
+Use the tenant id for `{t}` in every resource, in usage records, credentials, configuration and
+the default route prefix `/<id>/`. Worker and database names remain local to that tenant.
+Ordinary traffic reaches this bound when a platform appends an environment and region to a
+project slug and fills the 63 characters of a DNS label.
+
+An administrator can choose an id or let the service generate one. For example, these are two
+independent request bodies for `POST /v1/tenants`.
+
+```json
+{"id":"east-2","note":"East","quotas":{"secrets":1000,"secretBytes":2097152}}
+```
+
+```json
+{"note":"East"}
+```
+
+Read `tenant.id` from the response. The optional note can repeat and never selects a tenant.
+For v1 compatibility, a supplied `name` means the id. Supplying both with different values is
+invalid. Existing name fields in tenant replies carry the id.
+
+Retry with the same supplied id. A live reservation with no manifest resumes at revision 1.
+Only the writer that creates that revision wins. An existing manifest means “already exists”.
+Deleted ids stay unavailable. **Retrying the second example without an id can create another
+tenant.** Save the returned id before issuing credentials.
+
+`GET /v1/tenants?limit=1` might return the following page (other tenant fields omitted).
+
+```json
+{"tenants":[{"id":"east-2","name":"east-2","note":"East"}],"cursor":"a +/"}
+```
+
+Pass that opaque value back as `GET /v1/tenants?limit=1&cursor=a%20%2B%2F`.
+The limit is 1 through 1,000 and defaults to 1,000. An empty page may still carry a cursor.
+Stop only at `"cursor":""`. A listing can span concurrent changes.
+
 ## 3. Credentials and scopes
 
 - **The admin credential** is the platform's own: configured for the control plane (`control.adminCredential`, or `COWORKERD_ADMIN_CREDENTIAL`), 16 to 4096 visible ASCII characters without spaces; compose's `secrets` step generates one. It is not stored in the object store and has no expiry or revocation: changing it means configuring a new one and restarting the control plane. It can do everything and is never given to tenants.
-- **Tenant credentials** are issued through `/v1` for one tenant. The text is `cwk_<keyId>_<secret>`, shown only in the answer that creates it; the credentials index `cluster/credentials/<rev>` keeps only the SHA-256 of the secret part. A credential can carry an expiry, can be revoked (the record stays, marked revoked), and acts only on its own tenant.
-- Every request checks the credential's record in the mirror, and that its tenant is in the tenant index; secrets are compared in constant time. A credential is created in the credentials index's own turn, after the tenant's latest manifest has been read there: one for a tenant that is being deleted, or that was deleted and created again meanwhile, is refused with `409 CONFLICT`, and a tenant's deletion writes the credentials index's next revision even when it holds none of the tenant's, so a creation that read the index before it is judged again. A revocation takes effect at once on the control plane that wrote it, and on another control plane of the same bucket once it has read the credentials index again (`control.pollIntervalMs`).
+- **Tenant credentials** in 0.7 are `cwk_<tenant id>_<keyId>_<secret>`. The key id is 16 lowercase hexadecimal digits and the secret is 64. Save the token at issuance. The credential record stores the hash of the secret.
+- Resolve the credential within the tenant named in the token. Check revocation, expiry and the tenant's active state. A note cannot change the scope of a credential.
 - `401 UNAUTHORIZED` answers a missing, malformed, unknown, revoked or expired credential, always with the same reason; only the control plane's log line says which. `403 FORBIDDEN` answers a credential whose scope is not enough: another tenant, or an administrator's endpoint.
 - `cowctl` reads a credential only from `COWCTL_TOKEN` or the credential file its `cowctl.json` names (default `~/.cowctl/token`), never from its command line, where other users could see it.
 
@@ -116,6 +153,7 @@ The control plane writes the desired state -- the tenant index, the tenants' man
 | `workers`, `versionsPerWorker` | 100, 50 | By the control plane when a version of a new Worker, or a new version id, is uploaded |
 | `packageBytes` | 160 MiB | By the control plane, on the size of the uploaded package, which `control.maxUploadBytes` (also 160 MiB) caps for every tenant |
 | `assetFiles`, `assetBytes` | 20,000, 100 MiB | By the control plane on upload |
+| `secretBytes` | 2 MiB (2,097,152 bytes) | Total sealed secret bytes across all Workers of this tenant |
 | `secrets`, `hostnames` | 1,000, 100 | By the control plane when a new secret is set or the hostnames change |
 | `logLinesPerSecond`, `logBufferBytes` | 100, 1 MiB | By every node, for the tenant's log lines |
 | `maxWorkerCpuMs`, `maxWorkerMemoryMiB` | 30,000, 512 | By the control plane when a Worker's limits or the tenant's default limits are set |
@@ -123,6 +161,21 @@ The control plane writes the desired state -- the tenant index, the tenants' man
 | `durableObjectBytes` | 10737418240 | By the node that owns an object's shard, at the moment a write would be made durable: past it the write answers `422 QUOTA_EXCEEDED` and reads go on. What the tenant holds is what the nodes publish of their own objects (`nodes/<id>/durable-usage`, every `durableObjects.usagePublishMs`), so enforcement uses a lagging estimate and can overshoot, rather than an exact distributed byte counter; the objects of a deleted namespace or database stop counting |
 
 A change over a quota is refused with `422 QUOTA_EXCEEDED` and the quota's name at the start of the reason (`defaultLimits:` for default limits above the maxima), and nothing is written; a package larger than `packageBytes` or `control.maxUploadBytes` -- one of exactly that size is accepted -- is `413 PACKAGE_TOO_LARGE` instead unless the tenant's `packageBytes` is below `control.maxUploadBytes` -- so at the defaults, both 160 MiB, it is 413. The control plane checks these quotas when it admits a change; the log quotas refuse nothing: every node enforces them on the tenant's lines, dropping lines over the rate and the oldest lines over the buffer -- except that a node keeps the tenant's previous values when the buffer quota is larger than its own `logs.totalBufferBytes`. `workers` counts every Worker the tenant's manifest names, a removed one whose versions remain included, and a secret set for a Worker the tenant does not have yet makes one, so it is checked against `workers` too; lowering a maximum leaves Workers' own limits above it as they are, and is refused below the tenant's default limits.
+
+**Tenant state in 0.7.** Count the decoded 12-byte nonce and ciphertext including the
+16-byte authentication tag for each secret. A two-byte UTF-8 value costs 30 bytes.
+Replacing a value charges the difference and deletion credits its full sealed size.
+Ordinary traffic reaches this bound when several Workers store certificate chains and
+application configuration in the same tenant. A refusal such as `422 QUOTA_EXCEEDED` with
+`secretBytes: attempted 2097153, limit 2097152` calls for smaller or fewer secrets or a
+higher byte quota. Raising `secrets` changes only the count.
+
+The complete encoded manifest has a separate 8 MiB limit (8,388,608 bytes by default).
+Ordinary traffic reaches this bound when retained versions, routes and sealed values
+together fill a revision. For `413 MANIFEST_TOO_LARGE` with
+`manifest bytes: attempted 8388609, limit 8388608`, remove unused versions, routes or
+secrets first. Raising a quota cannot lift this bound. API and tool writers check the
+complete candidate on every retry. A refusal leaves the previous revision readable.
 
 **Worker limits.** A Worker's CPU milliseconds per request and memory MiB per isolate are properties of the Worker,
 within the tenant's `maxWorkerCpuMs` and `maxWorkerMemoryMiB`. Set them alone with
@@ -158,7 +211,7 @@ From 0.6.3 this code takes over the uncertain deployment outcomes previously rep
 
 - **Delete a version**: only an inactive one. First the objects in object storage that no other definition of any tenant references go -- modules, then packages and bundles, then the definition, so that a cleanup stopped half way finds the rest again; then the version leaves the manifest. An object younger than `control.cleanupGraceMs` (1 hour, by the store's clock), and every candidate while a remaining definition cannot be read, is not removed but listed for the control plane's sweep (`cluster/cleanup/`), which removes it later if nothing references it then; modules stay, with the packages that list them, when more than 1,000 packages remain or a remaining package's manifest cannot be read, and are listed the same way. When the store cannot be reached or refuses a removal, the answer is `503 STORAGE_UNAVAILABLE` and the version stays in the manifest: deleting it again goes on. Nothing is cleaned when the deleted version's own definition cannot be read. The answer's `objects` counts what was deleted, kept (still referenced) and deferred (`deferredObjects`).
 - **Remove a Worker** (`DELETE .../workers/{w}`): its active pointer and routes go and nobody can call it; its versions and secrets stay. It is refused while another valid Worker binds it.
-- **Delete a tenant** is a sequence of steps -- the mark, the objects and the credentials are each recorded in the tenant's `deletion` (shown by `GET /v1/tenants/{t}`), leaving the index and removing the manifests are reported in the DELETE's answer (`index`, `manifests`): the tenant is first marked `deleting` in a new manifest revision that keeps its routes and active pointers, so every node refuses new requests to its Workers with `503 TENANT_UNAVAILABLE` and no other tenant takes its routes; then eligible code / asset objects only it uses go -- as for a version, those another tenant still references stay --, then its credentials, then the tenant leaves the index, and finally its manifests and their hint are removed. Calls of trees already running are not refused for the deletion, but can fail once their code is gone. Every step completes or the deletion stops there: a failure after the mark leaves the tenant `deleting` and answers `503 DELETION_INCOMPLETE`, naming the step -- an object the store does not remove, a definition of the tenant that cannot be read, a manifest object left in the last step -- and a mark that cannot be written, or that the tenant index does not name yet, answers `503 STORAGE_UNAVAILABLE`; deleting again goes on from there, every step a no-op where it is already done, until the recorded deletion steps finish. This does not reclaim Durable Object / D1 history in 0.5. Objects the cleanup defers (younger than `control.cleanupGraceMs`, or whose references cannot be read now) are left to the sweep, as for a version. A tenant created again under the name is not kept from the index by a deletion that stopped in its last step.
+- **Delete a tenant (0.7).** Deletion starts purging data immediately. The tenant stops serving, its namespaces and credentials are removed and the permanent deletion mark prevents reuse of the id. Retry an interrupted deletion to finish it. Worker names can be reused after deletion within a live tenant. Class and database names become available after namespace deletion completes, with fresh namespace ids.
 - **Retention** is the platform's: there is no automatic cleanup of old versions.
 
 ### 6.1. Upload archive
@@ -339,7 +392,7 @@ From 0.3.0, `/v1` changes only by adding fields and endpoints until 1.0, and err
 
 Class namespaces are created by deploying migrations, not by a separate create endpoint. `GET /v1/tenants/{t}/workers/{w}/namespaces` lists them; `GET .../namespaces/{class}` reports the namespace, shard owners and approximate live object / byte totals from the nodes; `DELETE .../namespaces/{class}` marks it deleting. `cowctl do list` and `cowctl do inspect <class>` use these endpoints.
 
-`POST /v1/tenants/{t}/databases/{d}` creates a tenant-scoped database (an already active database is returned unchanged). `GET` of that path reads its record, `GET .../databases` lists records, and `DELETE` marks it deleting. `POST .../databases/{d}/query` routes SQL to its object; bodies and answers use the D1 SQL protocol with row objects. `/execute` is not a public route, and `resultsFormat` is ignored. See the [database guide](guide/databases.md). The namespace quota includes databases and deleting namespaces. Deleting data is made unreachable and excluded from byte accounting; it is retained in the object store, and the name cannot be reused.
+`POST /v1/tenants/{t}/databases/{d}` creates a tenant-scoped database (an already active database is returned unchanged). `GET` of that path reads its record, `GET .../databases` lists records, and `DELETE` marks it deleting. `POST .../databases/{d}/query` routes SQL to its object; bodies and answers use the D1 SQL protocol with row objects. `/execute` is not a public route, and `resultsFormat` is ignored. See the [database guide](guide/databases.md). The namespace quota includes databases and deleting namespaces. In 0.7 deletion begins the purge immediately. Wait for it to complete before reusing the database name.
 
 Create and delete return `tenantIndexRevision`, the decimal string compared to each node's `storage.appliedTenantsRevision` in `/v1/status`. The existing numeric `revision` is the tenant manifest revision and is omitted when create returns an already active database.
 

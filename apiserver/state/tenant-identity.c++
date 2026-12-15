@@ -79,7 +79,7 @@ kj::Promise<std::string> tenantListJson(TenantInventory& inventory, InventoryAdm
   if (limit) {
     auto end = limit->data() + limit->size();
     auto [ptr, ec] = std::from_chars(limit->data(), end, n);
-    KJ_REQUIRE(ec == std::errc{} && ptr == end && n >= 1 && n <= 1000, "limit must be 1 to 1000");
+    KJ_REQUIRE(ec == std::errc{} && ptr == end, "limit must be 1 to 1000");
   }
   std::string out = R"({"tenants":[)";
   auto next = co_await inventory.visitPage(admin, std::move(cursor), n, [&](const state::Manifest& m) {
