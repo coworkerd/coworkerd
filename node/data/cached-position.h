@@ -6,11 +6,39 @@
 #include "object-store.h"
 
 #include <kj/filesystem.h>
+#include <array>
 
 namespace coworkerd::data {
 
+// The logical database and owner come from the registered open. The
+// storage id selects the same physical file within that binding. Never
+// accept a filesystem path from the child.
+struct WalTip {
+  std::string storageId;
+  uint64_t openId, through;
+  uint32_t pageSize, frames;
+  std::array<unsigned char, 16> end;
+  bool operator==(const WalTip&) const = default;
+};
+// Only a validated, confirmed shipper delivery can advance this tip.
+class WalDelivery {
+public:
+  const std::optional<WalTip>& last() const { return tip; }
+
+private:
+  friend class WriterFrames;
+  std::optional<WalTip> tip;
+};
+
+struct WalCursor {
+  WalTip tip;
+  uint64_t checksum;
+  bool operator==(const WalCursor&) const = default;
+};
+using ReopenKernel = std::function<kj::Promise<std::optional<PinnedImage>>(LocalPosition, WalCursor)>;
+
 // A disposable receipt for a selected, fully verified bucket endpoint.
-// The kernel owns the separate physical WAL cursor. Neither record alone
+// The node records the kernel's physical cursor separately. Neither alone
 // is authority to use a local database.
 struct CachedPosition {
   state::Bucket bucket;
@@ -19,9 +47,14 @@ struct CachedPosition {
   std::optional<LocalCheckpoint> save = {};
 
   // Called only on the rebuild worker. Unknown boots disable reuse.
+  std::optional<WalCursor> cursor(const kj::Directory&, const Database&, std::string_view boot,
+      const std::function<void()>& live, const std::optional<WalCursor>& store = {}) const;
   static std::string boot();
   std::optional<LocalCheckpoint> run(const kj::Directory& stack, const Database& db,
       std::string_view currentBoot, const std::function<void()>& live) const;
+
+private:
+  std::string scope(const Database&, std::string_view currentBoot) const;
 };
 
 }  // namespace coworkerd::data

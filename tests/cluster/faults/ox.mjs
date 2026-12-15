@@ -394,8 +394,8 @@ export async function oxFirstTerm(binary, keys, {
   const resumed = writerSockets?.resume;
   if (resumed !== undefined) {
     assert.ok(resumed && returning === 'reopen' && !retained);
-    const sockets = [writerSockets.admission, writerSockets.frames, resumed.admission, resumed.frames];
-    assert.ok(sockets.every(fd => Number.isInteger(fd) && fd >= 3) && new Set(sockets).size === 4);
+    const sockets = [writerSockets.admission, writerSockets.frames, resumed.admission, resumed.frames, resumed.cursor];
+    assert.ok(sockets.every(fd => Number.isInteger(fd) && fd >= 3) && new Set(sockets).size === sockets.length);
   }
   if (retained) assert.ok(returning, 'retained records require owner return');
   if (returning !== undefined) {
@@ -412,7 +412,7 @@ export async function oxFirstTerm(binary, keys, {
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
   if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
-  if (resumed) stdio.push(resumed.admission, resumed.frames);
+  if (resumed) stdio.push(resumed.admission, resumed.frames, resumed.cursor);
   const child = spawn(imageDirectory ? resolve(binary) : binary, [mode], {
     cwd: imageDirectory,
     signal: stop, env: { PATH: process.env.PATH }, stdio,

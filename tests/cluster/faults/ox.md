@@ -575,23 +575,31 @@ The directory receipts and lease clock are fixture inputs.
 
 Use the direct kernel sockets on a fresh bucket with
 `writerSockets.ownerReturn = 'reopen'`. Also pass `writerSockets.resume`
-with a new pair of `admission` and `frames` descriptors. All four must be
-distinct. Keep the two kernel processes in the same private writer directory.
-Give the port its own image directory.
+with a new pair of `admission` and `frames` descriptors for the second writer
+and a `cursor` descriptor for the first writer. All five must be distinct.
+Keep the two kernel processes in the same private writer directory. Give
+the port its own image directory. These descriptors isolate the fixture.
+They do not describe the daemon transport.
 
-1. Run the first kernel writer with `record`. After the two confirmations
-   it syncs a private position for commit 2, acknowledges that position to
-   the shipper, writes a local SQLite row containing 99 without a node grant,
-   then exits without a checkpoint. That last row is a fixture injection.
+1. Give the first kernel writer the peer end of `cursor` as the argument
+   after `record` or `record-base`. After the two confirmations it sends
+   commit 2's physical position to the node. The node rejects a different
+   open id, end checksum, database checksum and premature base position.
+   It syncs the matching receipt, rejects a duplicate, then acknowledges
+   the save. Only then may the shipper mark it recorded. The fixture
+   writes a local SQLite row containing 99 without a node grant and exits
+   without a checkpoint.
 2. Wait for exit before running the second kernel writer with `resume`
    on the new pair. The port has to recover the original bucket endpoint
    through the same-boot receipt and the selected chain. The new control
-   socket first carries the requested commit and checksum. The writer
+   socket first carries the node's saved open id, commit, page size, frame
+   number, database checksum and 16-byte WAL boundary. The writer
    reopens exclusively, verifies the checksum, samples the prepared WAL
    after truncation and sends the cursor and pinned pages to the port.
    Require the prefix to match `opened.sqlite` byte for byte. The stale
-   term, wrong database, bad header, changed salts and absent frame count
-   must all fail before consuming the writer binding.
+   term, wrong database or storage id, absent cursor, bad header, changed
+   salts, changed rolling checksum and wrong frame count must all fail
+   before consuming the writer binding.
 3. Wait for the port's service signal before reading SQL or submitting the
    next write on open 24. Require 42 before the write. Insert 7 and wait
    for the real admission, settlement and shipper ACK. Compare the delivered

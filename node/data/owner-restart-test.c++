@@ -52,14 +52,18 @@ struct ReturnedWriter {
   explicit ReturnedWriter(kj::LowLevelAsyncIoProvider& io)
       : control(io.wrapSocketFd(kj::OwnFd(5))), frames(io.wrapSocketFd(kj::OwnFd(6))) {}
 
-  kj::Promise<std::optional<PinnedImage>> reopen(Database db, LocalPosition point) {
-    KJ_REQUIRE(!cursor && point.through == 2 && point.term == (Term{WRITE_GENERATION, 1}));
-    std::array<uint64_t, 2> request{point.through, point.checksum};
+  kj::Promise<std::optional<PinnedImage>> reopen(Database db, LocalPosition point, WalCursor saved) {
+    auto& tip = saved.tip;
+    KJ_REQUIRE(!cursor && point.through == 2 && point.term == (Term{WRITE_GENERATION, 1}) &&
+        tip.storageId == db.object.objectId && tip.openId == 23 &&
+        tip.through == point.through && saved.checksum == point.checksum);
+    std::array<uint64_t, 5> request{tip.openId, tip.through, tip.pageSize, tip.frames, saved.checksum};
     co_await control->write(kj::arrayPtr(request.data(), request.size()).asBytes());
+    co_await control->write(kj::arrayPtr(tip.end.data(), tip.end.size()));
     std::array<uint64_t, 4> reply;
     co_await control->read(kj::arrayPtr(reply.data(), reply.size()).asBytes());
-    KJ_REQUIRE(reply[0] == 4096 && reply[1] > 1 && reply[1] < 100 &&
-        reply[2] < UINT32_MAX && reply[3] == reply[2] + 1);
+    KJ_REQUIRE(reply[0] == tip.pageSize && reply[1] > 1 && reply[1] < 100 &&
+        reply[2] == tip.frames && reply[3] == reply[2] + 1);
     cursor.emplace(ShipperOpen::Prepared{db, point, uint32_t(reply[0]), uint32_t(reply[2]),
         {}, {}});
     if (cursor->frames) {
@@ -91,7 +95,7 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
   if (writer) resumed.emplace(*writer);
   slot->reopen = [&](LocalPosition point) -> kj::Promise<std::optional<PinnedImage>> {
     ++attempts;
-    if (resumed) return resumed->reopen(db, point);
+    KJ_REQUIRE(!resumed, "did not use the position read from disk");
     return std::optional<PinnedImage>{};
   };
   auto fs = kj::newDiskFilesystem();
@@ -126,7 +130,12 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
     }
     return kj::READY_NOW;
   };
-  grant.openDatabase({db, term, 4096, slot, {}, prepare, observe}).wait(wait);
+  NodeOpen request{db, term, 4096, slot, {}, prepare, observe};
+  if (resumed) request.reopen = [&](LocalPosition point, WalCursor cursor) {
+    ++attempts;
+    return resumed->reopen(db, point, std::move(cursor));
+  };
+  grant.openDatabase(std::move(request)).wait(wait);
   KJ_REQUIRE(slot->served && slot->recorded() && image && image->writerCurrent() &&
       image->ownsWriter(stream->sizes(), stream->owner()) && slot->position->through == through);
   auto saved = dir.openFile(kj::Path({"returned.sqlite"}), kj::WriteMode::CREATE);
@@ -140,28 +149,31 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
     // The grant is still unused. A stale cursor with the right WAL
     // bytes from a different selected endpoint cannot bind this open.
     auto reject = [&](auto corrupt) {
-      auto invalid = *resumed->cursor;
+      ShipperOpen invalid{24, db, "obj", db.object.objectId, {}, resumed->cursor};
       corrupt(invalid);
       auto control = kj::newTwoWayPipe();
       auto frames = kj::newTwoWayPipe();
       control.ends[1]->shutdownWrite();
       frames.ends[1]->shutdownWrite();
       KJ_REQUIRE(kj::runCatchingExceptions([&] {
-        serveWriter(*image, {24, db, "obj", db.object.objectId, {}, invalid}, guard.writes,
+        serveWriter(*image, std::move(invalid), guard.writes,
             guard.history, guard.sizes, stream->owner(), kj::mv(control.ends[0]),
             kj::mv(frames.ends[0]), [] { return 1000; }).wait(wait);
       }) != kj::none && !*image->writerBound);
     };
-    reject([](auto& p) { ++p.position.term.number; });
-    reject([](auto& p) { ++p.db.number; });
+    reject([](auto& p) { p.prepared.reset(); });
+    reject([](auto& p) { p.storageId[0] ^= 1; });
+    reject([](auto& p) { ++p.prepared->frames; });
+    reject([](auto& p) { ++p.prepared->position.term.number; });
+    reject([](auto& p) { ++p.prepared->db.number; });
     if (resumed->cursor->frames) {
-      reject([](auto& p) { p.header[31] ^= 1; });
-      reject([](auto& p) { p.end[0] ^= 1; });
-      reject([](auto& p) { p.frames = 0; });
+      reject([](auto& p) { p.prepared->header[31] ^= 1; });
+      reject([](auto& p) { p.prepared->end[0] ^= 1; });
+      reject([](auto& p) { p.prepared->end[15] ^= 1; });
+      reject([](auto& p) { p.prepared->frames = 0; });
     } else {
-      reject([](auto& p) { p.header.resize(32); });
-      reject([](auto& p) { p.end.resize(16); });
-      reject([](auto& p) { p.frames = 1; });
+      reject([](auto& p) { p.prepared->header.resize(32); });
+      reject([](auto& p) { p.prepared->end.resize(16); });
     }
     kj::byte start = 's';
     resumed->control->write(kj::arrayPtr(&start, 1)).wait(wait);

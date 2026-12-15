@@ -1,7 +1,7 @@
 #pragma once
 
 #include "owner-log.h"
-#include "lazy-open.h"
+#include "cached-position.h"
 #include "owner-writes.h"
 #include "facet-registry.h"
 #include "../durable-log.h"
@@ -43,10 +43,10 @@ class WriterFrames {
 public:
   using Current = std::function<bool()>;
   WriterFrames(ShipperOpen open, OwnerWrites& writes, SizeHistory& history, ObjectSize& sizes,
-      OwnerLog& owner, Current current, Current leased)
+      OwnerLog& owner, Current current, Current leased, WalDelivery& delivered)
       : open(std::move(open)), writes(writes), history(history), sizes(sizes),
         owner(owner), current(std::move(current)), leased(std::move(leased)),
-        through(history.current().through) {
+        through(history.current().through), delivered(delivered) {
     KJ_REQUIRE(this->open.id && this->open.db == history.current().database &&
         bool(this->open.db.number) == this->open.facet.has_value() &&
         !this->open.objectName.empty() && !this->open.storageId.empty() && this->current && this->leased);
@@ -76,6 +76,7 @@ private:
   Current current, leased;
   DatabaseReplay wal{{}, false, true};
   uint64_t through, lastRequest = 0, generation = 0;
+  WalDelivery& delivered;
   bool ready = true;
 };
 

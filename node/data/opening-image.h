@@ -11,9 +11,10 @@ namespace coworkerd::data {
 class OpeningImage final: public LocalDatabase {
 public:
   OpeningImage(LocalDatabase& local, ShardOpenings& holder, ReplayJob job, uint32_t emptyPageSize,
-      bool measuring, std::function<bool()> admitted, RunReplay run)
+      bool measuring, std::function<bool()> admitted, RunReplay run, ReopenKernel reopen = {})
       : local(local), holder(holder), job(std::move(job)), emptyPageSize(emptyPageSize),
-        measuring(measuring), admitted(std::move(admitted)), run(std::move(run)) {
+        measuring(measuring), admitted(std::move(admitted)), run(std::move(run)),
+        reopen(std::move(reopen)) {
     KJ_REQUIRE(this->job.current() && holder.owns(this->job.db, this->job.term));
   }
 
@@ -47,10 +48,13 @@ public:
   kj::Promise<void> restore(CachedPosition previous) {
     KJ_REQUIRE(!measuring && !previous.save && !pending && !job.staging && !candidate);
     auto request = job;
+    auto serving = previous.serving;
     request.position = std::move(previous);
     auto reply = co_await run(std::make_shared<const ReplayJob>(std::move(request)));
     live();
     candidate = reply->candidate;
+    if (candidate && candidate->position.term == serving)
+      cursor = reply->cursor;
   }
   kj::Promise<void> persist(const state::Bucket& bucket) {
     live();
@@ -70,7 +74,14 @@ public:
     live();
     KJ_REQUIRE(candidate.has_value() && candidate->position == position && candidate->endpoint &&
         !measuring && !job.staging && !pending && !synced);
-    auto pin = co_await local.truncateAndVerify(position);
+    std::optional<PinnedImage> pin;
+    if (reopen) {
+      if (!cursor || cursor->tip.through != position.through || cursor->checksum != position.checksum ||
+          cursor->tip.pageSize != candidate->endpoint->pageSize) co_return std::nullopt;
+      pin = co_await reopen(position, *cursor);
+    } else {
+      pin = co_await local.truncateAndVerify(position);
+    }
     live();
     if (!pin || !pin->pages || pin->pageSize != candidate->endpoint->pageSize ||
         pin->pageCount != candidate->endpoint->pageCount) co_return std::nullopt;
@@ -106,6 +117,7 @@ public:
     live();
     KJ_REQUIRE(!measuring && !synced && !prepared);
     candidate.reset();
+    cursor.reset();
     job.staging.reset();
     job.point = {};
     job.pageSize = emptyPageSize;
@@ -188,7 +200,8 @@ public:
     auto recovered = recoverPosition(job.point, job.pageSize, job.pageCount, ltx::checksums());
     image = std::make_shared<const ReplayResult>(std::move(history),
         RecoveredImage{recovered, std::move(sidecar)}, synced->staging,
-        candidate ? std::optional(candidate->position) : std::nullopt);
+        candidate ? std::optional(candidate->position) : std::nullopt,
+        reopen && candidate && candidate->position == job.point ? cursor : std::nullopt);
     logsForOwner = std::make_shared<const std::vector<ListedObject>>(logs.begin(), logs.end());
   }
   void serve() override {
@@ -225,6 +238,8 @@ private:
   bool measuring;
   std::function<bool()> admitted;
   RunReplay run;
+  ReopenKernel reopen;
+  std::optional<WalCursor> cursor;
   bool pending = false, prepared = false;
   size_t pages = 0;
   std::optional<VerifiedEndpoint> endpoint;

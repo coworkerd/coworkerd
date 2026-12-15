@@ -17,12 +17,44 @@ struct Attachment {
   bool preparing = true, attempted = false;
   std::weak_ptr<OwnerStream> stream;
   std::shared_ptr<NodeUploadBudget> budget;
+  bool saving = false;
+  std::optional<WalCursor> recorded;
 
   bool accepts() const {
     auto owner = stream.lock();
     return !attempted || (owner && owner->accepting());
   }
 };
+
+kj::Promise<void> recordWal(std::shared_ptr<Attachment> binding,
+    std::shared_ptr<const WalDelivery> delivered, std::function<bool()> current,
+    ReplayJob job, RunReplay run, WalCursor cursor) {
+  auto stream = binding->stream.lock();
+  auto& tip = cursor.tip;
+  KJ_REQUIRE(current() && stream && !binding->saving && delivered->last().has_value() &&
+      stream->checkpointable(tip.through, cursor.checksum), "inactive or unconfirmed checkpoint");
+  auto expected = *delivered->last();
+  if (tip.frames == 0) {
+    // FULL backfill may only replace the previously synced WAL receipt.
+    KJ_REQUIRE(binding->recorded.has_value() && binding->recorded->tip == expected &&
+        binding->recorded->checksum == cursor.checksum, "checkpoint without a synced WAL position");
+    expected.frames = 0;
+    expected.end = {};
+  } else {
+    KJ_REQUIRE(!binding->recorded || binding->recorded->tip.through < tip.through,
+        "stale WAL receipt");
+  }
+  KJ_REQUIRE(expected == tip, "different confirmed WAL");
+  binding->saving = true;
+  KJ_DEFER(binding->saving = false);
+  auto attempt = std::make_shared<const Database>(job.db);
+  job.attempt = attempt;
+  job.storeCursor = cursor;
+  auto answer = co_await run(std::make_shared<const ReplayJob>(std::move(job)));
+  KJ_REQUIRE(current() && answer->cursor == cursor && stream->checkpointable(tip.through, cursor.checksum),
+      "checkpoint lost authority or position");
+  binding->recorded = std::move(cursor);
+}
 
 // Keep every resource borrowed by the stream alive across a suspended
 // upload, even when the last request on the slot goes away.
@@ -548,7 +580,8 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   auto attempt = std::make_shared<const Database>(db);
   OpeningImage privateImage(*request.slot, held->cuts, {db, term, local, node->peers.ticket(local), attempt},
       request.emptyPageSize, !request.prepare, admitted,
-      [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); });
+      [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); },
+      std::move(request.reopen));
   OpenInputs inputs{{node->recovery.scratch, record.tenantId},
     [&](FileKey file, ListedObject item, const ltx::Codec& codec, ltx::Page page) {
       return privateImage.read(node->recovery.io, std::move(file), std::move(item), codec, std::move(page));
@@ -600,6 +633,13 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
       node->peers.bucket(), [current] { return current(true); }, [current] { return current(false); }};
   image.facet = request.facet;
+  image.recordCursor = [node = node, attachment, delivered = image.delivered, current = image.writerCurrent,
+      db, term, local = local, ticket = node->peers.ticket(local)](WalCursor cursor) {
+    ReplayJob job{db, term, local, ticket, {}};
+    job.position = CachedPosition{node->peers.bucket(), local, term};
+    return recordWal(attachment, delivered, current, std::move(job),
+        [node](auto work) { return node->port.stageDatabase(std::move(work)); }, std::move(cursor));
+  };
   OpeningKey key{db.object.objectId, db.number};
   image.ownsWriter = [attachment](SizeHistory& history, OwnerLog& log) {
     auto stream = attachment->stream.lock();

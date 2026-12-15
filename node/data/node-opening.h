@@ -32,6 +32,10 @@ struct NodeImage {
   // down a failed stream. Reconciliation alone cannot reopen the slot.
   std::function<kj::Promise<void>(FlushCheck, SuffixRecovery&)> reconcileFlush = {};
   std::function<bool(SizeHistory&, OwnerLog&)> ownsWriter = {};
+  // The frame validator supplies the physical tip after confirmation.
+  // A checkpoint request must match it before recycling the WAL.
+  std::shared_ptr<WalDelivery> delivered = std::make_shared<WalDelivery>();
+  std::function<kj::Promise<void>(WalCursor)> recordCursor = {};
 };
 
 // One local slot per database. Concurrent callers share its first open.
@@ -49,6 +53,7 @@ struct NodeOpen {
   // Must outlive this slot and resolve the current authenticated
   // registration on each attempt for a term with partners.
   OwnerDelivery::Resolve peer = {};
+  ReopenKernel reopen = {};
 };
 
 }  // namespace coworkerd::data

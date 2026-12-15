@@ -15,12 +15,23 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
       base.through == image.image->history.plan().through && writes.boundTo(history, sizes, owner) &&
       image.ownsWriter && image.ownsWriter(history, owner) && writes.empty() && !writes.fenced(),
       "foreign or reused writer binding");
+  // The resampled, post-reopen WAL must describe the exact saved
+  // boundary. A valid header and matching salts do not prove its length
+  // or the two rolling checksums at the end of that frame.
+  KJ_REQUIRE(open.prepared.has_value() == image.image->physical.has_value(),
+      "missing or unexpected prepared WAL");
   if (open.prepared) {
-    auto& p = open.prepared->position;
+    auto& tip = image.image->physical->tip;
+    auto& prepared = *open.prepared;
+    auto& p = prepared.position;
+    KJ_REQUIRE(open.storageId == tip.storageId && prepared.frames == tip.frames &&
+        (!tip.frames || prepared.end == std::string_view(
+            reinterpret_cast<const char*>(tip.end.data()), tip.end.size())), "different prepared WAL");
     KJ_REQUIRE(image.image->reused == p && p.through == base.through &&
         p.checksum == image.image->history.checksum(), "WAL does not cover the opening image");
   }
-  WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent, image.ownerCurrent);
+  WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent,
+      image.ownerCurrent, *image.delivered);
   *image.writerBound = true;
   bool accepting = true;
   auto control = [&]() -> kj::Promise<void> {
@@ -98,6 +109,14 @@ kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineM
     KJ_REQUIRE(history.confirmed(open.db, history.current().term, ++through), "stale size history");
     sizes.sizeChanged(history);
   }
+  // Bind the checkpoint to the exact last confirmed frame, including
+  // both salts and both rolling checksums. The first eight bytes of the
+  // frame are the page number and commit marker.
+  WalTip tip{open.storageId, open.id, through, record.pageSize,
+      uint32_t(uint64_t(record.firstFrame) + record.frames - 1), {}};
+  auto end = record.frameBytes.size() - record.pageSize - tip.end.size();
+  std::copy_n(record.frameBytes.data() + end, tip.end.size(), tip.end.begin());
+  delivered.tip = std::move(tip);
   lastRequest = request;
   generation = record.generation;
   ready = true;

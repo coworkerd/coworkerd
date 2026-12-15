@@ -1065,6 +1065,28 @@ to the new selected chain and verify the exclusive kernel reopen against the
 separately recorded WAL position. Only a recovered image already at the final
 endpoint can continue with that WAL cursor.
 
+For the physical cursor the node uses the same local prefix with the suffix
+`wal-cursor`. This second private receipt uses the same sync and replacement
+sequence. The kernel waits for the node's receipt before allowing a checkpoint.
+
+| Fields in order | Representation |
+| --- | --- |
+| Scope | The first nine LF-terminated lines above, with magic `COWWAL01` |
+| Storage id | 64 lowercase hexadecimal digits from the registered open |
+| Writer open id, last confirmed commit, database checksum | Three unsigned 64-bit big-endian words |
+| Page size and last frame number | Two unsigned 32-bit big-endian words |
+| End of WAL prefix | 16 bytes from the last frame header, both salts followed by both rolling checksums, or 16 zero bytes after full backfill |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
+
+After the scope come exactly 112 bytes, then the digest, without delimiters.
+The same 64 KiB ceiling applies. A normal cursor takes less than 1 KiB.
+The node checks the writer's position against the confirmed frames and
+database checksum. Only the same recorded commit may replace its frame
+number with zero after full backfill, before truncation. On restart the
+two receipts must agree on the original scope, commit, checksum and page
+size. A missing or mismatched pair forces replay. After exclusive reopen,
+verify the trimmed WAL again before accepting the writer's next frame.
+
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
 
 Before reusing a position or a cached image, apply any durable exclusion from section 4.1.

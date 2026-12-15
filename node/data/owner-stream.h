@@ -68,6 +68,10 @@ public:
     return files ? ownerRecordBytes(frameBytes) : frameBytes;
   }
   bool accepting() const { return !stopped; }
+  bool checkpointable(uint64_t through, uint64_t checksum) const {
+    return accepting() && !history.writesPending() && history.current().through == through &&
+        registered.matches(through, checksum);
+  }
 
   void stop() {
     stopped = true;

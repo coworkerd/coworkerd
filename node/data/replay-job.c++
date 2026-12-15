@@ -104,15 +104,23 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
   auto live = [&] { KJ_REQUIRE(job.current() && held(), "cancelled database recovery"); };
   live();
   auto reply = std::make_shared<ReplayReply>();
+  KJ_REQUIRE(!job.storeCursor || job.position);
   if (job.position) {
     KJ_REQUIRE(!job.input && !job.seed && !job.prior && !job.staging);
     auto& request = *job.position;
+    KJ_REQUIRE(!job.storeCursor || !request.save);
     KJ_REQUIRE(request.owner.nodeId == job.owner.nodeId &&
-        (request.save ? request.owner == job.owner && request.serving == job.term :
+        (request.save || job.storeCursor ? request.owner == job.owner && request.serving == job.term :
             request.owner.nodeEpoch < job.owner.nodeEpoch && request.serving < job.term),
         "different checkpoint owner");
     auto stack = kj::newDiskDirectory(KJ_SYSCALL_FD(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
-    reply->candidate = request.run(*stack, job.db, CachedPosition::boot(), live);
+    auto boot = CachedPosition::boot();
+    if (job.storeCursor) {
+      reply->cursor = request.cursor(*stack, job.db, boot, live, job.storeCursor);
+    } else {
+      reply->candidate = request.run(*stack, job.db, boot, live);
+      if (reply->candidate) reply->cursor = request.cursor(*stack, job.db, boot, live);
+    }
     live();
     return reply;
   }

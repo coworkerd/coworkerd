@@ -535,6 +535,49 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
 
 // The kernel proposes real SQLite commits starting at the empty image.
 // Independent readers inspect the resulting log and replayed SQLite file.
+// Test-only framing. The node supplies storage identity from the live
+// binding, and the writer must wait for the actual file worker receipt.
+kj::Promise<void> recordPositions(const NodeImage& image, kj::Own<kj::AsyncIoStream> socket) {
+  unsigned records = 0;
+  for (;;) {
+    std::array<uint64_t, 5> request;
+    auto bytes = kj::arrayPtr(request.data(), request.size()).asBytes();
+    auto count = co_await socket->tryRead(bytes.begin(), bytes.size(), bytes.size());
+    if (!count) break;
+    KJ_REQUIRE(count == bytes.size() && request[0] == 23 && request[1] == 2 &&
+        request[2] == 4096 && request[3] < UINT32_MAX && (records++ == 0) == (request[3] != 0));
+    WalCursor cursor{{image.image->history.database().object.objectId, request[0], request[1],
+        uint32_t(request[2]), uint32_t(request[3]), {}}, request[4]};
+    auto& end = cursor.tip.end;
+    co_await socket->read(kj::arrayPtr(end.data(), end.size()));
+    auto reject = [&](WalCursor wrong) -> kj::Promise<void> {
+      try { co_await image.recordCursor(std::move(wrong)); }
+      catch (const kj::Exception&) { co_return; }
+      KJ_FAIL_REQUIRE("accepted an unrelated checkpoint");
+    };
+    if (cursor.tip.frames) {
+      auto wrong = cursor;
+      wrong.tip.openId++;
+      co_await reject(wrong);
+      wrong = cursor;
+      wrong.tip.end.back() ^= 1;
+      co_await reject(wrong);
+      wrong = cursor;
+      wrong.checksum ^= 1;
+      co_await reject(wrong);
+      wrong = cursor;
+      wrong.tip.frames = 0;
+      wrong.tip.end = {};
+      co_await reject(wrong);
+    }
+    co_await image.recordCursor(cursor);
+    co_await reject(cursor);
+    kj::byte reply = 'r';
+    co_await socket->write(kj::arrayPtr(&reply, 1));
+  }
+  KJ_REQUIRE(records && records <= 2);
+}
+
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
     catalog::NamespaceDispatch& dispatch, kj::LowLevelAsyncIoProvider* writer,
     std::shared_ptr<NamespaceRevocations> rotate, std::string_view mode,
@@ -733,6 +776,11 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
       initial->evictOwner().wait(wait);
       KJ_REQUIRE(!guard.history.writesPending() && !initial->ownerCurrent());
+    } else if (mode == "data-port-resume") {
+      auto positions = recordPositions(*initial, writer->wrapSocketFd(kj::OwnFd(7)));
+      auto delivered = channel.then([](uint64_t through) { KJ_REQUIRE(through == 2); });
+      kj::joinPromisesFailFast(kj::arr(kj::mv(positions), kj::mv(delivered))).wait(wait);
+      KJ_REQUIRE(delivery->number == 2);
     } else {
       KJ_REQUIRE(kj::mv(channel).wait(wait) == 2 && delivery->number == 2);
     }

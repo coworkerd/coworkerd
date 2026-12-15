@@ -64,19 +64,28 @@ private:
   bool checked = false;
 };
 
-void saveCursor(const kj::Directory& directory, const DurablePosition& cursor, uint64_t checksum) {
-  auto file = directory.replaceFile(kj::Path({"position"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
-  std::array<uint64_t, 5> point{cursor.openId, cursor.through, cursor.pageSize, cursor.frames, checksum};
-  file->get().writeAll(kj::arrayPtr(point.data(), point.size()).asBytes());
-  file->get().write(sizeof(point), kj::arrayPtr(cursor.end.data(), cursor.end.size()));
-  file->get().write(sizeof(point) + cursor.end.size(),
-      kj::arrayPtr(cursor.database.data(), cursor.database.size()).asBytes());
-  file->get().sync();
-  file->commit();
-  directory.sync();
+template <typename Byte, typename Transfer>
+void exchangeBytes(int fd, Byte* buffer, size_t length, Transfer transfer) {
+  auto pos = reinterpret_cast<std::conditional_t<std::is_const_v<Byte>, const char, char>*>(buffer);
+  while (length) {
+    auto n = transfer(fd, pos, length);
+    if (n < 0 && errno == EINTR) continue;
+    KJ_REQUIRE(n > 0, "interrupted test writer exchange");
+    length -= n;
+    pos += n;
+  }
 }
 
-void write(int control, int frames, bool batch, bool fenced, bool record, bool checkpoint) {
+void saveCursor(int channel, const DurablePosition& cursor, uint64_t checksum) {
+  std::array<uint64_t, 5> point{cursor.openId, cursor.through, cursor.pageSize, cursor.frames, checksum};
+  exchangeBytes(channel, point.data(), sizeof(point), ::write);
+  exchangeBytes(channel, cursor.end.data(), cursor.end.size(), ::write);
+  char reply;
+  exchangeBytes(channel, &reply, 1, ::read);
+  KJ_REQUIRE(reply == 'r', "node did not record the physical position");
+}
+
+void write(int control, int frames, bool batch, bool fenced, int recorder, bool checkpoint) {
   auto io = kj::setupAsyncIo();
   auto fs = kj::newDiskFilesystem();
   DurableStorage storage(fs->getCurrent().clone());
@@ -86,7 +95,8 @@ void write(int control, int frames, bool batch, bool fenced, bool record, bool c
   auto key = kj::str("coworkerd-do-root-v1-", ns);
   auto id = kj::str("0000000000000003", std::string(48, 'f').c_str());
   KernelCheckpoint<DurablePosition> checkpointed([&](const auto& position, uint64_t checksum) {
-    saveCursor(fs->getCurrent(), position, checksum);
+    KJ_REQUIRE(position.database == std::string(key.cStr()) + "/" + id.cStr() + ".sqlite");
+    saveCursor(recorder, position, checksum);
   });
   auto db = storage.open(key, id);
   auto log = storage.ship(key, {.objectName = kj::str("obj"), .storageId = kj::str(id)},
@@ -119,7 +129,7 @@ void write(int control, int frames, bool batch, bool fenced, bool record, bool c
     publish(2);
   }
   KJ_REQUIRE(db->run("SELECT SUM(value) FROM proof").getInt(0) == 42);
-  if (record) {
+  if (recorder >= 0) {
     auto saved = log->position();
     auto sum = kernelChecksum(log->snapshot());
     if (checkpoint) {
@@ -136,18 +146,6 @@ void write(int control, int frames, bool batch, bool fenced, bool record, bool c
   }
 }
 
-template <typename Byte, typename Transfer>
-void exchangeBytes(int fd, Byte* buffer, size_t length, Transfer transfer) {
-  auto pos = reinterpret_cast<std::conditional_t<std::is_const_v<Byte>, const char, char>*>(buffer);
-  while (length) {
-    auto n = transfer(fd, pos, length);
-    if (n < 0 && errno == EINTR) continue;
-    KJ_REQUIRE(n > 0, "interrupted test writer exchange");
-    length -= n;
-    pos += n;
-  }
-}
-
 void resume(int control, int frames) {
   auto io = kj::setupAsyncIo();
   auto fs = kj::newDiskFilesystem();
@@ -155,29 +153,23 @@ void resume(int control, int frames) {
   auto ns = kj::str(std::string(64, 'a').c_str());
   auto key = kj::str("coworkerd-do-root-v1-", ns);
   auto id = kj::str("0000000000000003", std::string(48, 'f').c_str());
-  std::array<uint64_t, 2> request;
-  exchangeBytes(control, request.data(), sizeof(request), ::read);
-  auto file = dir.openFile(kj::Path({"position"}));
   std::array<uint64_t, 5> point;
-  auto data = file->readAllBytes();
   DurablePosition saved{};
-  KJ_REQUIRE(data.size() > sizeof(point) + saved.end.size());
-  memcpy(point.data(), data.begin(), sizeof(point));
-  memcpy(saved.end.data(), data.begin() + sizeof(point), saved.end.size());
-  auto name = data.asChars().slice(sizeof(point) + saved.end.size());
-  saved.database = std::string(name.begin(), name.size());
+  exchangeBytes(control, point.data(), sizeof(point), ::read);
+  exchangeBytes(control, saved.end.data(), saved.end.size(), ::read);
+  saved.database = std::string(key.cStr()) + "/" + id.cStr() + ".sqlite";
   saved.openId = point[0];
   saved.through = point[1];
   saved.pageSize = point[2];
   saved.frames = point[3];
-  KJ_REQUIRE(point[0] == 23 && saved.through == request[0] && request[1] == point[4] &&
-      saved.pageSize == point[2] && saved.frames == point[3]);
+  KJ_REQUIRE(saved.openId == 23 && saved.through == 2 && saved.pageSize == point[2] &&
+      saved.frames == point[3]);
 
   DurableStorage storage(dir.clone());
   auto wal = storage.walImage(key, id, 0);
   auto before = readDurableWalPosition(dir, wal.path);
   KJ_REQUIRE(before.frames == saved.frames + 1);
-  auto [db, prepared] = reopenKernelPrefix(saved, request[1], [&](auto& position, auto verify) {
+  auto [db, prepared] = reopenKernelPrefix(saved, point[4], [&](auto& position, auto verify) {
     DurableStorage::Reopen reopen{position, [&](const DurableSnapshot& snapshot) { return verify(snapshot); }};
     return storage.open(key, id, SqliteObserver::DEFAULT, 0, 0, kj::maxValue, {}, reopen);
   }, [&] { return readDurableWalPosition(dir, wal.path); });
@@ -189,7 +181,7 @@ void resume(int control, int frames) {
   log->startPositions(saved.through, kj::Function<void(const DurablePosition&)>([](auto&) {}));
   {
     auto pin = log->snapshot();
-    KJ_REQUIRE(kernelChecksum(pin) == request[1] && pin.through() == saved.through);
+    KJ_REQUIRE(kernelChecksum(pin) == point[4] && pin.through() == saved.through);
     std::array<uint64_t, 4> header{pin.pageSize(), pin.pageCount(), prepared.frames, before.frames};
     exchangeBytes(control, header.data(), sizeof(header), ::write);
     if (prepared.frames) {
@@ -223,15 +215,17 @@ void resume(int control, int frames) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  KJ_REQUIRE(argc == 4);
+  KJ_REQUIRE(argc == 4 || argc == 5);
   workerd::installSqliteCustomAllocator();
   std::string_view mode = argv[3];
   if (mode == "resume") {
+    KJ_REQUIRE(argc == 4);
     resume(std::stoi(argv[1]), std::stoi(argv[2]));
     return 0;
   }
   bool record = mode == "record" || mode == "record-base";
+  KJ_REQUIRE(argc == (record ? 5 : 4));
   KJ_REQUIRE(mode == "single" || mode == "batch" || mode == "fenced" || record);
   write(std::stoi(argv[1]), std::stoi(argv[2]), mode == "batch" || mode == "fenced",
-      mode == "fenced", record, mode == "record-base");
+      mode == "fenced", record ? std::stoi(argv[4]) : -1, mode == "record-base");
 }

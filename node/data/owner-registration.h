@@ -95,6 +95,10 @@ public:
     verified = true;
   }
 
+  bool matches(uint64_t through, uint64_t sum) const {
+    return through && through == flushed && sum == checksum;
+  }
+
   uint64_t recordBytes(const CommitFrames& data) const override {
     return files ? ownerRecordBytes(data.frames.size()) : disk.recordBytes(data);
   }
@@ -106,6 +110,10 @@ public:
     }
     // Only now can the local index and its receipt observe this record.
     co_await disk.flush(commit);
+    if (commit.number > flushed) {
+      flushed = commit.number;
+      checksum = commit.postChecksum;
+    }
   }
   kj::Promise<void> send(std::string peer, const Commit& commit, bool prefix) override {
     if (remote.send) return remote.send(std::move(peer), commit, prefix);
@@ -134,6 +142,7 @@ private:
   WriteOwnerFile files;
   Outbound remote;
   bool verified = false;
+  uint64_t flushed = 0, checksum = 0;
 
   bool current() const {
     return (!authorized || authorized()) && holder.owns(db, term) && disk.openAndLeased(record);

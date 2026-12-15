@@ -147,6 +147,8 @@ struct Test {
   std::filesystem::path directory = std::filesystem::temp_directory_path();
   unsigned batches = 0;
   std::optional<LocalPosition> reused;
+  std::optional<WalCursor> prepared;
+  ReopenKernel kernel;
   explicit Test(kj::AsyncIoContext& io, bool returning = false): io(io), source(returning),
       listener(io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen()),
       server(io.provider->getTimer(), source.table, source),
@@ -208,7 +210,7 @@ struct Test {
   kj::Promise<LocalPosition> open(bool cold) {
     auto attempt = std::make_shared<const Database>(db);
     OpeningImage image(slot, holder, {db, term, *epoch, epoch, attempt}, 4096, cold,
-        [] { return true; }, [&](auto job) { return submit(std::move(job)); });
+        [] { return true; }, [&](auto job) { return submit(std::move(job)); }, kernel);
     auto main = std::this_thread::get_id();
     auto read = [&](FileKey file, ListedObject item, const ltx::Codec& codec, ltx::Page page) {
       return image.read(*io.lowLevelProvider, std::move(file), std::move(item), codec,
@@ -235,6 +237,7 @@ struct Test {
     });
     auto result = image.result(pos);
     reused = result->reused;
+    prepared = result->physical;
     KJ_REQUIRE(image.window()->size() == 2 && image.window()->front().key == source.files.begin()->first &&
         image.window()->back().key == source.files.rbegin()->first && image.window()->front().pageDateUnixMs == 5000);
     auto bytes = result->reader()->readAllBytes();
@@ -260,7 +263,7 @@ void testReturn(kj::AsyncIoContext& io, std::string_view check) {
   t.directory = name;
   auto stack = kj::newDiskDirectory(KJ_SYSCALL_FD(open(name.c_str(), O_DIRECTORY | O_RDONLY)));
   auto& inputs = t.source;
-  bool suffix = check == "suffix" || check == "changed";
+  bool suffix = check == "suffix" || check == "changed" || check == "wal-tail";
   uint64_t through = suffix ? 1 : 2;
   auto& bytes = suffix ? inputs.firstImage : inputs.expected;
   auto sum = suffix ? inputs.firstSum : inputs.post;
@@ -306,8 +309,55 @@ void testReturn(kj::AsyncIoContext& io, std::string_view check) {
       }
     }};
   };
+  bool physical = check.starts_with("wal-");
+  WalCursor wal{{std::string(64, 'e'), 19, through, 4096, 12, {0x80, 0x01}}, sum};
+  wal.tip.end.back() = 0xff;
+  if (physical) {
+    t.kernel = [&](LocalPosition position, WalCursor cursor) {
+      KJ_REQUIRE(cursor == wal);
+      return t.slot.reopen(position);
+    };
+    save.save.reset();
+    if (check == "wal-owner") save.owner.nodeId = "b";
+    if (check == "wal-epoch") ++save.owner.nodeEpoch;
+    if (check == "wal-term") ++save.serving.number;
+    if (check == "wal-boot") boot[0] ^= 1;
+    if (check == "wal-cluster") save.bucket.clusterId[0] = 'b';
+    if (check == "wal-format") ++save.bucket.format;
+    auto targetDb = db;
+    if (check == "wal-db") ++targetDb.number;
+    auto record = wal;
+    if (check == "wal-sum") record.checksum ^= 1;
+    if (check == "wal-through") ++record.tip.through;
+    if (check == "wal-width") record.tip.pageSize *= 2;
+    if (check == "wal-base") {
+      wal.tip.frames = 0;
+      wal.tip.end = {};
+    }
+    if (check != "wal-absent") {
+      KJ_REQUIRE(save.cursor(*stack, targetDb, boot, [] {}, record) == record);
+      if (check == "wal-base") {
+        record.tip.frames = 0;
+        auto refused = kj::runCatchingExceptions([&] {
+          save.cursor(*stack, db, boot, [] {}, record);
+        });
+        KJ_REQUIRE(refused != kj::none);
+        KJ_REQUIRE(save.cursor(*stack, db, boot, [] {}, wal) == wal);
+      }
+      if (check == "wal-corrupt") {
+        for (auto& name: stack->listNames()) {
+          if (name.endsWith("wal-cursor")) {
+            auto file = stack->openFile(kj::Path::parse(name), kj::WriteMode::MODIFY);
+            file->zero(file->stat().size - 65, 1);
+          }
+        }
+      }
+    }
+  }
   auto result = t.open(false).wait(io.waitScope);
-  bool invalid = check == "cluster" || check == "boot" || check == "epoch" || check == "term" ||
+  bool continuation = check == "wal-good" || check == "wal-base";
+  KJ_REQUIRE(continuation ? t.prepared == wal : !t.prepared);
+  bool invalid = (physical && !continuation && !suffix) || check == "cluster" || check == "boot" || check == "epoch" || check == "term" ||
       check == "etag" || check == "corrupt";
   bool replay = invalid || check == "short" || check == "mismatch" || check == "denied";
   KJ_REQUIRE(t.slot.served && opens == !invalid && t.batches == (invalid || check == "denied" ? 0 : 2));
@@ -374,7 +424,10 @@ int main() {
     KJ_REQUIRE(t.open(false).wait(wait).through == 2 && t.installs == 1 && t.slot.served);
   }
   for (auto check: {"complete", "suffix", "short", "mismatch", "denied", "etag", "changed",
-                    "cluster", "epoch", "boot", "term", "corrupt", "replaced"}) {
+                    "cluster", "epoch", "boot", "term", "corrupt", "replaced",
+                    "wal-good", "wal-base", "wal-tail", "wal-absent", "wal-owner", "wal-epoch",
+                    "wal-term", "wal-cluster", "wal-format", "wal-boot", "wal-db", "wal-corrupt",
+                    "wal-through", "wal-width", "wal-sum"}) {
     testReturn(io, check);
   }
   for (auto field: {&Inputs::weak, &Inputs::wrongSize, &Inputs::denyHead}) {

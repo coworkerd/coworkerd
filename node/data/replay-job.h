@@ -37,6 +37,7 @@ struct ReplayJob {
   // any cut or preparing an image for service.
   bool prior = false;
   std::optional<CachedPosition> position = {};
+  std::optional<WalCursor> storeCursor = {};
   // One bounded batch of verified, recovered pages. The kernel's
   // SQLite file is never the destination of a replay.
   struct Seed {
@@ -58,6 +59,7 @@ struct ReplayReply {
   std::optional<ltx::Sidecar> verified;
   std::shared_ptr<const PriorHistory> prior;
   std::optional<LocalCheckpoint> candidate = {};
+  std::optional<WalCursor> cursor = {};
 };
 
 // Only the completed image can reach the owner. No SQLite connection,
@@ -65,13 +67,15 @@ struct ReplayReply {
 class ReplayResult {
 public:
   ReplayResult(VerifiedHistory history, RecoveredImage recovered, ReplayFd fd,
-      std::optional<LocalPosition> reused = {})
-      : history(std::move(history)), recovered(std::move(recovered)), reused(reused), file(std::move(fd)) {}
+      std::optional<LocalPosition> reused = {}, std::optional<WalCursor> physical = {})
+      : history(std::move(history)), recovered(std::move(recovered)), reused(reused),
+        physical(std::move(physical)), file(std::move(fd)) {}
   VerifiedHistory history;
   RecoveredImage recovered;
   // A reused prefix may have needed newer bucket logs. Only equality
   // with the final position allows continuation of this physical WAL.
   std::optional<LocalPosition> reused;
+  std::optional<WalCursor> physical;
   kj::Own<kj::ReadableFile> reader() const;
 
 private:
