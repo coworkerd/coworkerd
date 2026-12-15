@@ -350,8 +350,11 @@ owner synchronously. While the upload is held the membership reader
 continues to run. The first upload attempt fails. The next publishes the
 old owner's log. A join at dispatch blocks the stale proposal. The new
 proposal loses the term create reply and recovers it after another join.
-Check that only the accepted nonce has a locator and that both terms have
-an OPEN start. There must be no release marker.
+Hold the node's locator publisher on both the first term and the partner
+change. At each hold, read the winning term and verify the absence of its
+locator and start. Resume publication and check that only the accepted
+nonce has a locator and that both terms have an OPEN start. There must be
+no release marker.
 
 List the bucket independently. Both cuts must still name term 1. Each
 object has one cut, and only the object ending in `f` has a small log.

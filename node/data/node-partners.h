@@ -11,7 +11,7 @@ namespace coworkerd::data {
 // only after the term module returned OPEN and the namespace was pinned.
 class NodePartners {
 public:
-  static std::shared_ptr<NodePartners> bind(NodeGrant&, BucketMembers&, TermChecks,
+  static std::shared_ptr<NodePartners> bind(NodeGrant&, BucketMembers&, NodeClaim,
       PartnerLinks&, LeavingIO&, std::function<void(const PartnerLinks::Refresh::Visit&)> streams);
   KJ_DISALLOW_COPY_AND_MOVE(NodePartners);
 
@@ -24,15 +24,16 @@ public:
   bool active() const;
 
 private:
-  NodePartners(NodeGrant&, std::shared_ptr<OpenedShard>, BucketMembers&, TermChecks,
+  NodePartners(NodeGrant&, std::shared_ptr<OpenedShard>, BucketMembers&, NodeClaim,
       PartnerLinks&, LeavingIO&, PartnerLinks::Refresh);
   BucketTerms<ObjectStore, TermCodecs> store();
+  void stepBack();
 
   std::unique_ptr<NodeGrant> grant;
   std::shared_ptr<OpenedShard> held;
   TermRecord original;
   BucketMembers& members;
-  TermChecks checks;
+  NodeClaim claim;
   PartnerLinks& links;
   PartnerSwitch transition;
   PartnerCoverage coverage;

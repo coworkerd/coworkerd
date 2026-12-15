@@ -1,5 +1,6 @@
 #pragma once
 
+#include "alarm-hints.h"
 #include "bucket-members.h"
 #include "partner-links.h"
 #include "data-hooks.h"
@@ -8,6 +9,19 @@
 namespace coworkerd::data {
 
 struct NodeOpen;
+
+// Use the node-wide registry shared with NamespaceDispatch. The caller
+// supplies its process fence. Only the node can prove a candidate's
+// locator. Isolated tests may delay that proof or the conditional PUT.
+struct NodeClaim {
+  std::shared_ptr<NamespaceRevocations> revocations;
+  std::function<bool(const TermRecord&)> fenced;
+  std::function<kj::Promise<void>()> waitToDispatch = {};
+  std::function<kj::Promise<void>(const TermRecord&)> afterCreate = {};
+  std::function<kj::Promise<void>(const AlarmLocator&)> beforeLocator = {};
+
+  TermChecks checks() const;
+};
 
 // A single acquisition, including retries of its original proposal. Resolve
 // through the node's dispatch before choosing a tenant. The shared reader
@@ -54,15 +68,17 @@ public:
   // The same proposal (including its original nonce) survives retries.
   // The term module decides whether it may be created or only read back.
   // Do not expose OPEN to the caller before the namespace pin succeeds.
-  kj::Promise<Takeover> acquire(BucketMembers& members, TermChecks checks, TermPartners& partners,
+  kj::Promise<Takeover> acquire(BucketMembers& members, NodeClaim claim, TermPartners& partners,
       TermRecord proposal, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm = {},
       PartnerPolicy policy = {}) {
     KJ_REQUIRE(proposal.shard == shard && proposal.owner == local && live(), "unrelated term candidate");
+    auto checks = claim.checks();
     // Only the partner-change path may advance an uninterrupted OPEN.
     checks.live = [this, &proposal, check = std::move(checks.live)] {
       return canAcquire(proposal) && (!check || check());
     };
     KJ_REQUIRE(canAcquire(proposal), "shard already held");
+    bindLocator(checks, claim, proposal);
     auto store = terms(members.bind(shard, std::move(checks)));
     auto view = co_await members.read(shard);
     auto result = co_await takeOver(store, partners, proposal, std::move(view),
@@ -102,6 +118,8 @@ public:
 
 private:
   friend class NodePartners;
+  void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
+      std::function<void()> displaced = {}) const;
   bool canAcquire(const TermRecord&) const;
   bool stopped(const TermRecord&) const;
   void rememberOpen(const TermRecord& proposal);

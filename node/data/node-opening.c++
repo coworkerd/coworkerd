@@ -13,7 +13,75 @@ struct JoinedOpen {
   uint32_t pageSize;
   kj::ForkedPromise<void> work;
 };
+
+// Publication precedes OPEN. The candidate has no authority to read
+// alarms or database pages. Losing the term revokes this exact attempt.
+struct CandidateSource final: AlarmSource {
+  const TermRecord& proposal;
+  std::shared_ptr<NamespaceRevocations> registry;
+  catalog::NamespaceDispatch& dispatch;
+  std::function<bool()> current;
+  std::function<void()> displaced;
+
+  CandidateSource(const TermRecord& proposal, std::shared_ptr<NamespaceRevocations> registry,
+      catalog::NamespaceDispatch& dispatch, std::function<bool()> current, std::function<void()> displaced)
+      : proposal(proposal), registry(std::move(registry)), dispatch(dispatch),
+        current(std::move(current)), displaced(std::move(displaced)) {}
+
+  kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("alarm read before OPEN"); }
+  bool cutAnswered(const Object&, Term) const override { return false; }
+  bool stillOwner(const Shard& shard, Term term) const override {
+    return shard == proposal.shard && term == Term{WRITE_GENERATION, proposal.number} &&
+        !registry->isRevoked(shard, term) && current();
+  }
+  void noteAuthorityLost(const Shard& shard, Term term, bool deleted) override {
+    if (deleted) dispatch.noticeDeletion(shard.namespaceId);
+    else registry->revokeTerm(shard, term);
+    if (displaced) displaced();
+  }
+  std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return registry; }
+};
 }  // namespace
+
+TermChecks NodeClaim::checks() const {
+  KJ_REQUIRE(bool(revocations) && fenced, "missing node authority");
+  TermChecks result;
+  result.fenced = [registry = revocations, stopped = fenced](const TermRecord& proposal) {
+    return stopped(proposal) ||
+        registry->isRevoked(proposal.shard, {WRITE_GENERATION, proposal.number});
+  };
+  result.waitToDispatch = waitToDispatch;
+  result.afterCreate = afterCreate;
+  return result;
+}
+
+void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const TermRecord& proposal,
+    std::function<void()> displaced) const {
+  auto current = [this, &proposal, operation = checks.live, fenced = checks.fenced] {
+    return live() && (!operation || operation()) && !stopped(proposal) && !fenced(proposal);
+  };
+  checks.confirmLocator = [this, &proposal, current, registry = claim.revocations,
+      observe = claim.beforeLocator, displaced = std::move(displaced)](AlarmLocator clue)
+      -> kj::Promise<AlarmLocator> {
+    KJ_REQUIRE(current() && clue == termLocator(proposal), "unrelated or expired locator");
+    if (observe) co_await observe(clue);
+    KJ_REQUIRE(current(), "candidate lost before locator publication");
+    auto format = node->peers.bucket().format;
+    CandidateSource source(proposal, registry, node->dispatch, current, displaced);
+    auto locators = makeLocatorStore(objects, current);
+    auto hints = makeHintStore(objects, state::formatOnlyBody(format), current, record.shards, registry);
+    auto winner = [&](Shard scope, Term term) -> kj::Promise<std::optional<TermOwner>> {
+      KJ_REQUIRE(source.stillOwner(scope, term), "expired locator owner");
+      auto value = co_await objects.get(key(EpochKey{scope, term.number, EpochKey::TERM}));
+      KJ_REQUIRE(source.stillOwner(scope, term) && value.status == 200 &&
+          value.bytes == encodeTerm(proposal, format), "unverified locator owner");
+      co_return TermOwner{proposal.owner.nodeId, proposal.owner.nodeEpoch};
+    };
+    KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, winner),
+        "failed to confirm winning locator");
+    co_return clue;
+  };
+}
 
 // Owned by CONTROL across retries, even when the caller that chose the
 // name goes away. A branch keeps the original slot and callbacks alive.
@@ -62,17 +130,17 @@ bool NodeGrant::stopped(const TermRecord& proposal) const {
 }
 
 std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
-    TermChecks checks, PartnerLinks& links, LeavingIO& worker,
+    NodeClaim claim, PartnerLinks& links, LeavingIO& worker,
     std::function<void(const PartnerLinks::Refresh::Visit&)> streams) {
   auto it = grant.node->openings.find({grant.shard.namespaceId, grant.shard.number});
-  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && checks.fenced && streams,
+  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations && claim.fenced && streams,
       "incomplete partner binding");
   auto held = it->second;
   auto refresh = links.bind(grant.record.shards, std::move(streams));
   KJ_REQUIRE(held->winner.owner == grant.local && held->winner == refresh.open &&
       !held->draining && held->partners.expired(), "unrelated or duplicate partner binding");
   auto result = std::shared_ptr<NodePartners>(new NodePartners(grant, held, members,
-      std::move(checks), links, worker, std::move(refresh)));
+      std::move(claim), links, worker, std::move(refresh)));
   held->partners = result;
   result->coverage.adopted(held->winner);
   links.monitor([weak = std::weak_ptr(result)](std::span<const Member> view) {
@@ -82,11 +150,11 @@ std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers
 }
 
 NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
-    BucketMembers& members, TermChecks checks, PartnerLinks& links, LeavingIO& worker,
+    BucketMembers& members, NodeClaim claim, PartnerLinks& links, LeavingIO& worker,
     PartnerLinks::Refresh refresh)
     : grant(new NodeGrant(source.node, source.shard, source.local, source.objects,
           source.eligible, source.record)),
-      held(std::move(open)), original(held->winner), members(members), checks(std::move(checks)),
+      held(std::move(open)), original(held->winner), members(members), claim(std::move(claim)),
       links(links), transition(worker, std::move(refresh), [this] { return !active(); },
           grant->node->peers.bucket().format, [this] {
         KJ_REQUIRE(active(), "partner stop after release");
@@ -111,10 +179,11 @@ bool NodePartners::active() const {
 }
 
 BucketTerms<ObjectStore, TermCodecs> NodePartners::store() {
-  auto bound = members.bind(original.shard, transition.bind(checks));
+  auto bound = members.bind(original.shard, transition.bind(claim.checks()));
   bound.live = [this, check = std::move(bound.live)] {
     return active() && (!check || check());
   };
+  if (pending) grant->bindLocator(bound, claim, pending->next, [this] { stepBack(); });
   return grant->terms(std::move(bound));
 }
 
@@ -139,18 +208,19 @@ std::optional<TermRecord> NodePartners::propose(std::string nonce, uint64_t now)
   return pending->next;
 }
 
+void NodePartners::stepBack() {
+  // Delayed evidence for an old attempt cannot revoke its successor.
+  if (!active()) return;
+  transition.displaced();
+  if (active()) grant->release(held->term);
+}
+
 kj::Promise<Takeover> NodePartners::change() {
   KJ_REQUIRE(active() && !changing && pending.has_value(), "missing or overlapping partner proposal");
   changing = true;
   KJ_DEFER(changing = false);
   auto terms = store();
-  auto stepBack = [this] {
-    // Delayed evidence for an old attempt cannot revoke its successor.
-    if (!active()) return;
-    transition.displaced();
-    if (active()) grant->release(held->term);
-  };
-  terms.observeChange({original, pending->next, dispatched, stepBack});
+  terms.observeChange({original, pending->next, dispatched, [this] { stepBack(); }});
   auto result = co_await transition.change(terms, *pending);
   if (result.status != Takeover::OPEN) {
     if (result.status == Takeover::NAMESPACE_GONE) stepBack();
