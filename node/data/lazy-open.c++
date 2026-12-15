@@ -111,7 +111,8 @@ struct Attempt {
   // If that exact cut is absent, resolve only after the conditional PUT.
   kj::Promise<Directory> scan(std::optional<File> pending = {}) const {
     const auto prefix = databasePrefix(db);
-    for (unsigned pass = 0;; ++pass) {
+    std::optional<uint64_t> previousGap;
+    for (;;) {
       auto planner = rules.newPlanner();
       Capture capture;
       std::string last;
@@ -158,7 +159,14 @@ struct Attempt {
       auto result = planner->finish();
       if (auto failure = std::get_if<ReadFailure>(&result)) {
         capacity(failure->reason != ReadFailure::LIMIT, "database history exceeds planning resources");
-        if (failure->reason == ReadFailure::GAP && pass == 0) continue;
+        // Decision 134. Only two consecutive complete walks stopping
+        // at the same position prove a gap. The later witness may differ.
+        // Nothing else survives the walk. Yield for the caller's deadline.
+        if (failure->reason == ReadFailure::GAP && previousGap != failure->through) {
+          previousGap = failure->through;
+          co_await kj::yield();
+          continue;
+        }
         KJ_FAIL_REQUIRE("broken database history", unsigned(failure->reason), failure->through);
       }
       // Only retain evidence for the bounded replay window. Match a

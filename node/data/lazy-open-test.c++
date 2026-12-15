@@ -1089,6 +1089,95 @@ void listingRaces(kj::WaitScope& wait) {
   expect(!unknown.open().wait(wait).through && unknown.window.empty(), "counted unknown file");
 }
 
+void successiveGaps(kj::WaitScope& wait) {
+  for (bool cold : {false, true}) {
+    Fixture f;
+    const File two{File::SMALL_LOG, 1, 2, t1}, three{File::SMALL_LOG, 3, 3, t1};
+    const File four{File::SMALL_LOG, 4, 4, t1}, five{File::SMALL_LOG, 5, 5, t1};
+    const auto behindTwo = key(FileKey{root, two}) + ".ignored";
+    const auto behindFour = key(FileKey{root, four}) + ".ignored";
+    f.bucket[behindTwo] = {};
+    f.bucket[behindFour] = {};
+    f.bucket[databasePrefix(root) + "z"] = {};
+    f.onList = [&](auto& page) {
+      if (f.scans == 1 && page.nextToken == behindTwo) {
+        f.put(two, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
+        f.put(three, {512, 1, fake.sum("b"), fake.sum("c"), {{1, 'c'}}});
+      }
+      if (f.scans == 2 && page.nextToken == behindFour) {
+        f.put(four, {512, 1, fake.sum("c"), fake.sum("d"), {{1, 'd'}}});
+        f.put(five, {512, 1, fake.sum("d"), fake.sum("e"), {{1, 'e'}}});
+      }
+    };
+    auto result = cold ? f.measure().wait(wait).position : f.open().wait(wait);
+    expect(result == LocalPosition{t1, 5, fake.sum("e")} && f.scans == 4 &&
+        f.creates == std::vector{File{File::CUT, 6, 6, t3}} &&
+        f.reads == std::vector{two, three, four, five} && f.serves == !cold &&
+        (cold ? f.image.empty() : f.image == "e"), "combined walks or rejected a moving gap");
+
+    // A different witness of the same missing first commit is still
+    // a confirmed gap. The second walk must not silently start a third.
+    Fixture broken;
+    broken.put(three);
+    broken.onList = [&](auto&) {
+      if (broken.scans == 1) {
+        broken.bucket.clear();
+        broken.put(five);
+      }
+      expect(broken.scans <= 2, "retried a confirmed gap");
+    };
+    auto error = cold ? rejected(broken.measure(), wait) : rejected(broken.open(), wait);
+    expect(!isStorageFailure(error) && error.getDescription().contains("broken database history") &&
+        broken.scans == 2 && broken.creates.empty() && !broken.serves && !broken.resets,
+        "gap comparison used the witness instead of the stop position");
+
+    Fixture failed;
+    failed.put(three);
+    failed.onList = [&](auto&) { failed.unavailable = true; };
+    auto unavailable = cold ? rejected(failed.measure(), wait) : rejected(failed.open(), wait);
+    expect(isStorageFailure(unavailable) && failed.scans == 2 && failed.creates.empty(),
+        "failed listing confirmed a gap");
+  }
+}
+
+void interruptedGap(kj::WaitScope& wait) {
+  struct HeldRetry final: Fixture {
+    kj::Promise<void>* hold = nullptr;
+    bool waiting = false;
+    kj::Promise<ObjectListingPage> list(Database scope, std::string token) override {
+      if (scans == 1 && token.empty() && hold) {
+        waiting = true;
+        KJ_DEFER(waiting = false);
+        co_await kj::mv(*std::exchange(hold, nullptr));
+      }
+      co_return co_await Fixture::list(scope, std::move(token));
+    }
+  };
+  for (bool expire : {false, true}) {
+    HeldRetry f;
+    f.put({File::SMALL_LOG, 2, 2, t1}, {512, 1, fake.sum("ab"), fake.sum("a"), {}});
+    auto resume = kj::newPromiseAndFulfiller<void>();
+    f.hold = &resume.promise;
+    auto request = f.open(), alarm = f.open();
+    expect(!request.poll(wait) && f.waiting && f.creates.empty(), "did not wait for the fresh walk");
+    request = nullptr;
+    expect(f.waiting && !alarm.poll(wait), "one disconnection cancelled both waiters");
+    if (expire) {
+      f.live = false;
+      resume.fulfiller->fulfill();
+      auto error = rejected(kj::mv(alarm), wait);
+      expect(error.getDescription().contains("lost its grant"), "expired grant became broken history");
+    } else {
+      alarm = nullptr;
+    }
+    expect(!f.waiting && !f.openingNow() && f.creates.empty() && !f.installs && !f.serves,
+        "unowned fresh walk escaped");
+    f.live = true;
+    f.seed();
+    expect(f.open().wait(wait).through == 2 && f.image == "a", "aborted walk poisoned later opening");
+  }
+}
+
 void badInput(kj::WaitScope& wait) {
   for (unsigned fault = 0; fault != 5; ++fault) {
     Fixture f;
@@ -1454,6 +1543,8 @@ int main(int argc, char** argv) {
   eviction(wait);
   changedPages(wait);
   listingRaces(wait);
+  successiveGaps(wait);
+  interruptedGap(wait);
   badInput(wait);
   handoffs(wait);
   delayedAuthority(wait);
