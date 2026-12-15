@@ -431,7 +431,12 @@ The three records are JSON objects. Readers ignore added fields and reject an un
 | Term | `partners`, `confirmations` | Array of distinct node ids in shard order excluding the owner, and an unsigned 32-bit count from 1 to the array length (0 for an empty array) |
 | Start | `start` | String `"open"` or `"void"` |
 
-All listed fields are required where shown. The first term omits `previous`. Both `epoch` and `nodeEpoch` are positive unsigned 64-bit integers written as decimal strings without leading zeros. The other numbers in the table are unsigned JSON integer tokens without fractions or exponents, below 2^53 for exact representation. The fields `instance` and `reason` contain no NUL. Node ids follow bucket-format.md §4. Field names must be distinct in a record and in `previous`, including names a reader ignores. The JSON reader accepts up to 64 levels of nested objects and arrays, counting the record itself, including in unknown fields.
+All listed fields are required where shown. The first term omits `previous`. Both `epoch` and `nodeEpoch` are positive unsigned 64-bit integers written as decimal strings without leading zeros. The other numbers in the table are unsigned JSON integer tokens without fractions or exponents.
+Compare `format` exactly with the bucket marker's integer token, up to 2^64 − 1 (bucket-format.md, section 11).
+For example, with marker `9007199254740993`, all three records must carry `9007199254740993`.
+Reject `9007199254740992` even if conversion would round both to the same number.
+The other JSON numbers must be below 2^53 for exact representation.
+The fields `instance` and `reason` contain no NUL. Node ids follow bucket-format.md §4. Field names must be distinct in a record and in `previous`, including names a reader ignores. The JSON reader accepts up to 64 levels of nested objects and arrays, counting the record itself, including in unknown fields.
 
 Ordinary traffic produces at most two levels of nesting. Reaching the nesting bound would require an extension. The 32-bit count would require more than four billion partners, and even a million term or membership changes per second would take over 580,000 years to exhaust a 64-bit epoch. The timestamp bound is more than 280,000 years from the Unix epoch. The format number changes only on a format change. Node id and nonce lengths are fixed when constructing identities, independent of traffic.
 
@@ -667,6 +672,15 @@ requiring its own removal or release. It cannot resume writes in the old term.
 For its own last open term without partners it meets 6.1 itself in step 4.
 If a different node won, follow the ordinary successor and returning-holder
 rules. The restart mark alone grants no authority.
+
+Suppose A owns the highest term, 4, and returns at a higher node epoch with B next
+in shard order. If A sees a release for 4, B goes first (6.2). A failed lookup stops A.
+If A finds no release and a delayed release lands before A dispatches its proposal,
+B may see the release and both may compete for term 5. Each rechecks membership
+and authority at dispatch. The conditional create of term 5 alone decides the winner.
+After a lost reply, read back term 5 and continue only if it holds the contender's own
+proposal. A retry preserves that proposal. Neither node may serve before opening
+the term and completing the usual checks.
 
 Apply each stop notice to its sender. If enough partners remain when it arrives,
 a later loss of another connection follows the silence rule in 6.3. For that
