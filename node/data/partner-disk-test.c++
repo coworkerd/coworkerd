@@ -314,6 +314,37 @@ void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStor
   }
 }
 
+// No client, successor, coverage notice or finish RPC during this run.
+// Read the independently visible objects first and inspect the journal
+// only after shutting down the LOG worker.
+kj::Promise<void> awaitIdleLogs(ObjectStore& objects, kj::Timer& timer, uint64_t format) {
+  for (auto& entry: inputs()) {
+    auto name = key(FileKey{entry.database, {File::SMALL_LOG, 2, 2, previous}});
+    for (;;) {
+      auto response = co_await objects.get(name);
+      if (response.status == 200) break;
+      KJ_REQUIRE(response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey");
+      co_await timer.afterDelay(20 * kj::MILLISECONDS);
+    }
+    auto hint = co_await objects.get(key(AlarmHint{shard, entry.database.object.objectId, previous, 2, 0}));
+    KJ_REQUIRE(hint.status == 200 && hint.bytes == state::formatOnlyBody(format));
+  }
+}
+
+void checkIdleLogs(std::filesystem::path root) {
+  auto fs = kj::newDiskFilesystem();
+  auto path = fs->getCurrentPath().evalNative(root.c_str()).eval("partner-records");
+  auto dir = fs->getRoot().openSubdir(path, kj::WriteMode::MODIFY);
+  PartnerFiles disk(*dir);
+  KJ_REQUIRE(!disk.fenced(shard, previous) && !disk.admissionClosed());
+  for (auto& entry: inputs()) {
+    auto row = disk.lookup({entry.database, shard.number, previous, 2});
+    KJ_REQUIRE(row.has_value() && row->uploadedThrough == 2 && !row->notifiedThrough &&
+        !row->firstRetained && !row->lastRetained && row->uploadedChecksum == entry.postChecksum &&
+        row->uploadedPageSize == entry.payload.pageSize, "missing autonomous publication");
+  }
+}
+
 void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior) {
   auto target = prior.dataPeer("peer").value();
   auto source = old;
@@ -357,7 +388,8 @@ void checkTakeoverHistory(PartnerFiles& disk) {
 
 void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant,
     BucketMembers& members, uint64_t format, std::shared_ptr<NamespaceRevocations> registry,
-    unsigned& pins, bool retry, FinishProbe& probe, DurableLogPort* remote, const std::string& cluster, bool withdrew) {
+    unsigned& pins, bool retry, FinishProbe& probe, DurableLogPort* remote, const std::string& cluster,
+    bool withdrew, bool autonomous) {
   auto& wait = io.waitScope;
   auto records = inputs();
   NodeClaim claim{registry, [&](const TermRecord& value) { return value != next; }};
@@ -408,7 +440,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     if (!retry) {
       for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
-  } else if (!retry) {
+  } else if (!retry && !autonomous) {
     // Each acquire reads the marker for the term, then LOG consults
     // CONTROL for the partner page. A matching namespace id alone is
     // insufficient. A failed deletion read cannot authorize the page.

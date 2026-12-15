@@ -1,5 +1,9 @@
 #include "local-partner.h"
 #include "../durable-log.h"
+#include "support.h"
+
+#include <kj/vector.h>
+#include <exception>
 
 namespace coworkerd::data {
 
@@ -8,6 +12,96 @@ LocalPartner::LocalPartner(DurableLog& log, kj::TaskSet& commands, Check check)
       check(std::move(check)),
       marks(log.store.value()), partner(log.settings.nodeId, *this, log.settings.config.segmentIntervalMs,
           GrowthLimits{}.encodedSmallLogLimit, ltx::codec()) {}
+
+uint32_t LocalPartner::intervalMs() const {
+  return log.settings.config.segmentIntervalMs;
+}
+
+void LocalPartner::pulse(SessionStart start, Lookup lookup) {
+  // A full batch of slow uploads can hold one waiter per recovery slot.
+  // Allow the normal scan as well, without accumulating a timer waiter
+  // on every wake when all of them have joined the same I/O.
+  if (pulses <= PartnerLimits{}.recoveryUploads) {
+    commands.add(tick(std::move(start), std::move(lookup)));
+  } else {
+    // Even at capacity, expire fragments and retry durable refusals.
+    // PartnerLog owns accepted work. Drop just the redundant observer
+    // on the next loop turn if it joined a still-busy scan.
+    commands.add(partner.tick(uint64_t(monotonicTimeMs())).exclusiveJoin(kj::evalLater([] {})));
+  }
+}
+
+kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Lookup& lookup,
+    std::vector<kj::Own<void>>& scopes) {
+  checking = true;
+  KJ_DEFER(checking = false);
+  // This cursor is local and ordered by namespace. Include fully trimmed
+  // rows so that a deletion found after a crash also retires the roster.
+  constexpr unsigned pageSize = 32;
+  std::vector<std::string> names;
+  std::string cursor;
+  do {
+    KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
+    auto page = recover({}, cursor, pageSize);
+    KJ_REQUIRE(page.next.empty() || page.next > cursor, "stalled partner inventory");
+    for (auto& row: page.positions) {
+      auto& id = row.durable.database.object.namespaceId;
+      if (names.empty() || names.back() != id) names.push_back(std::move(id));
+    }
+    cursor = std::move(page.next);
+    if (!cursor.empty()) co_await kj::evalLater([] {});
+  } while (!cursor.empty());
+
+  // One namespace usually covers many rows. Limit outstanding CONTROL
+  // reads to a page, but let a free reader continue beyond a stalled id.
+  size_t next = 0;
+  std::exception_ptr failure;
+  auto read = [&]() -> kj::Promise<void> {
+    while (next < names.size()) {
+      auto& id = names[next++];
+      KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
+      try {
+        auto registered = co_await lookup(start, id);
+        KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch) && registered.revocations &&
+            (!revocations || revocations == registered.revocations), "expired partner recovery");
+        revocations = std::move(registered.revocations);
+        if (revocations->isNamespaceDeleted(id)) continue;
+        KJ_REQUIRE(registered.record.has_value() && registered.record->namespaceId == id,
+            "missing partner registration");
+        scopes.push_back(hold({start, std::move(*registered.record), revocations}));
+      } catch (...) {
+        if (!failure) failure = std::current_exception();
+      }
+    }
+  };
+  kj::Vector<kj::Promise<void>> reads;
+  for (size_t i = 0; i < pageSize && i < names.size(); ++i) reads.add(read());
+  co_await kj::joinPromises(reads.releaseAsArray());
+  if (failure) std::rethrow_exception(failure);
+}
+
+kj::Promise<void> LocalPartner::tick(SessionStart start, Lookup lookup) {
+  ++pulses;
+  KJ_DEFER(--pulses);
+  // A later timer can run the journal with the proofs already obtained
+  // even if a different registration is still outstanding on CONTROL.
+  std::vector<kj::Own<void>> scopes;
+  std::exception_ptr failure;
+  if (!checking) {
+    try {
+      co_await inventory(start, lookup, scopes);
+    } catch (...) {
+      failure = std::current_exception();
+    }
+  }
+  KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch));
+  try {
+    co_await partner.tick(uint64_t(monotonicTimeMs()));
+  } catch (...) {
+    if (!failure) throw;
+  }
+  if (failure) std::rethrow_exception(failure);
+}
 
 kj::Promise<bool> LocalPartner::facetDeleted(Database db) {
   auto auth = active.at(db.object.namespaceId).authority;
@@ -19,7 +113,7 @@ kj::Promise<bool> LocalPartner::facetDeleted(Database db) {
 
 kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::string cursor) {
   auto& scope = active.at(db.object.namespaceId);
-  KJ_REQUIRE(current(scope.authority));
+  auto use = hold(scope.authority);
   auto prefix = databasePrefix(db);
   Scan scan{prefix, {}, {}};
   if (!cursor.empty()) {
@@ -62,7 +156,10 @@ bool LocalPartner::current(const PartnerAuthority& auth) const {
 
 PartnerNamespace LocalPartner::namespaceState(std::string_view id) const {
   auto found = active.find(id);
-  if (found == active.end()) return {PartnerNamespace::UNVERIFIED};
+  if (found == active.end()) {
+    if (revocations && revocations->isNamespaceDeleted(std::string(id))) return {PartnerNamespace::MARKED_DELETED};
+    return {PartnerNamespace::UNVERIFIED};
+  }
   const auto& auth = found->second.authority;
   if (auth.revocations->isNamespaceDeleted(auth.registration.namespaceId))
     return {PartnerNamespace::MARKED_DELETED};
@@ -97,7 +194,8 @@ kj::Promise<void> LocalPartner::answer(LocalFinish job, kj::Own<kj::PromiseFulfi
 }
 
 kj::Own<void> LocalPartner::hold(const PartnerAuthority& auth) {
-  KJ_REQUIRE(current(auth), "expired partner scope");
+  KJ_REQUIRE(current(auth) && (!revocations || revocations == auth.revocations), "expired partner scope");
+  revocations = auth.revocations;
   if (!active.empty()) {
     const auto& bound = active.begin()->second.authority;
     KJ_REQUIRE(bound.start.current() && bound.start.local == auth.start.local &&
@@ -139,7 +237,11 @@ std::unique_ptr<LocalPartner::Publication> LocalPartner::writer(const Database& 
 }
 
 kj::Promise<void> LocalPartner::ensureHint(AlarmHint hint) {
-  auto& pending = active.at(hint.shard.namespaceId).ready;
+  // Pressure and fence retries can outlive the request that started
+  // them. Pin the local hint store through the entire asynchronous call.
+  auto& scope = active.at(hint.shard.namespaceId);
+  auto use = hold(scope.authority);
+  auto& pending = scope.ready;
   auto key = std::pair(hint.objectId, hint.term);
   pending.erase(key);
   auto publication = writer({{hint.shard.namespaceId, hint.objectId}, 0}, hint.term);
@@ -149,6 +251,7 @@ kj::Promise<void> LocalPartner::ensureHint(AlarmHint hint) {
 
 kj::Promise<void> LocalPartner::createSmallLog(FileKey file, std::string bytes) {
   auto& db = file.database;
+  auto use = hold(active.at(db.object.namespaceId).authority);
   std::unique_ptr<Publication> publication;
   if (db.number) {
     publication = writer(db, file.file.term);

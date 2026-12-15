@@ -260,7 +260,10 @@ async function remoteTakeover(binary, cwd, settings, signal) {
 }
 
 // Each input is a real one-page SQLite commit with a distinct view.
-export async function oxTakeover(binary, keys, { port, bucket, accessKey, secretKey, list, signal, remote = false }) {
+export async function oxTakeover(binary, keys, {
+  port, bucket, accessKey, secretKey, list, signal, remote = false, autonomous = false,
+}) {
+  assert(!(remote && autonomous), 'choose one holder scenario');
   signal?.throwIfAborted();
   checkBucketInputs(port, bucket, accessKey, secretKey, list);
   const { DatabaseSync } = await import('node:sqlite');
@@ -289,7 +292,7 @@ export async function oxTakeover(binary, keys, { port, bucket, accessKey, secret
     if (remote) {
       await remoteTakeover(binary, cwd, settings, signal);
     } else {
-      const child = spawn(resolve(binary), ['data-port-finish'], {
+      const child = spawn(resolve(binary), [autonomous ? 'data-port-recover' : 'data-port-finish'], {
         cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', 'ignore', 'inherit'],
       });
       const [[code]] = await Promise.all([

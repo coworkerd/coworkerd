@@ -170,8 +170,8 @@ kj::Promise<void> LogSide::run() {
 
 void LogSide::bindSessions(data::SessionStart start) {
   KJ_REQUIRE(start.current() && start.local.nodeEpoch == requestedEpoch);
+  dataStart = start;
   if (peers) {
-    dataStart = start;
     dataSessions = peers->dataSessions(start, [this](data::SessionEvent update) {
       shared.toControl->send([](DurableLogPort& port, data::SessionEvent update) {
         port.dataControl->peers.receive(std::move(update));
@@ -208,6 +208,7 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   if (data) {
     co_await restoreOwners(*data);
     bindSessions(std::move(*data));
+    if (log.enabled()) commands.add(partnerClock());
   }
   started.fulfiller->fulfill();
   if (peers) peers->serve(*shared.peerInbox);

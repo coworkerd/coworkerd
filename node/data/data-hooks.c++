@@ -286,6 +286,41 @@ kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority a
   }, std::move(auth));
 }
 
+template <> inline constexpr bool crossesLoops<data::PartnerRegistration> = plainStruct<data::PartnerRegistration>;
+
+kj::Promise<void> DurableLogPort::LogSide::partnerClock() {
+  auto& local = partner();
+  for (;;) {
+    co_await timer.afterDelay(local.intervalMs() * kj::MILLISECONDS);
+    if (stopping != kj::none) co_return;
+    if (!dataStart.current() || dataStart.local.nodeEpoch != requestedEpoch || !log.holdsDataEpoch(requestedEpoch))
+      continue;
+    local.pulse(dataStart, [this](data::SessionStart start, std::string id) {
+      return end.ask<data::PartnerRegistration>(shared.toControl, [](DurableLogPort& port,
+          data::SessionStart start, std::string id) -> kj::Promise<data::PartnerRegistration> {
+        auto& control = *port.dataControl;
+        auto current = [&] { return control.peers.owns(start) && control.peers.ready(start.local); };
+        KJ_REQUIRE(current() && control.revocations, "inactive partner inventory");
+        co_await control.peers.check(start.local);
+        KJ_REQUIRE(current());
+        auto& reader = control.dispatch.checkedReader();
+        auto found = co_await reader.registration(id);
+        KJ_REQUIRE(current());
+        if (found) {
+          KJ_REQUIRE(found->namespaceId == id, "different partner namespace");
+          (void)state::encodeRegistration(*found);
+          if (co_await reader.deleted(id)) found.reset();
+        }
+        KJ_REQUIRE(current());
+        // Only a previously admitted append or coverage notice can
+        // leave this durable row. An inconclusive exact GET throws.
+        if (!found) control.dispatch.noticeDeletion(id);
+        co_return data::PartnerRegistration{control.revocations, std::move(found)};
+      }, std::move(start), std::move(id));
+    });
+  }
+}
+
 data::LocalPartner& DurableLogPort::LogSide::partner() {
   if (!localPartner) {
     localPartner = std::make_unique<data::LocalPartner>(log, commands,

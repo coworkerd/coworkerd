@@ -923,10 +923,13 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
+kj::Promise<void> awaitIdleLogs(ObjectStore&, kj::Timer&, uint64_t);
+void checkIdleLogs(std::filesystem::path);
 void sendTakeoverHistory(kj::WaitScope&, DurableLogPort&);
 void checkTakeoverHistory(PartnerFiles&);
 void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
-    uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&, DurableLogPort* remote, const std::string& cluster, bool withdrew = false);
+    uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&, DurableLogPort* remote, const std::string& cluster,
+    bool withdrew = false, bool autonomous = false);
 
 // Only on the isolated process fixture. No node advertises a new
 // generation until the cluster-wide switch.
@@ -936,6 +939,94 @@ void withDataListener(kj::AsyncIoContext&,
     std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)>);
 
 namespace {
+// A registration read in the first page deliberately outlives the
+// discard of records in a later page. A failed read is never a miss.
+void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, const ObjectStoreConfig& config,
+    const state::Bucket& bucket, const coworkerd::MembershipView& membership, std::shared_ptr<NodeLease> lease,
+    AlarmSchedule& alarms, NodeRecovery recovery) {
+  auto paused = kj::newPromiseAndFulfiller<void>();
+  struct Names final: state::NamespaceReader {
+    explicit Names(kj::Promise<void>& pause): pause(pause) {}
+    kj::Promise<void>& pause;
+    std::map<char, unsigned> reads, marks;
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+      auto name = id.front();
+      if (++reads[name] == 1 && name == 'a') co_await kj::mv(pause);
+      if (name == 'a' || name == 'd') co_return std::nullopt;
+      if (name == 'e') id = std::string(64, 'f');
+      co_return state::NamespaceRegistration{id, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
+    }
+    kj::Promise<bool> deleted(std::string id) override {
+      ++marks[id.front()];
+      KJ_REQUIRE(id.front() != 'b', "unknown namespace deletion");
+      co_return true;
+    }
+  } names(paused.promise);
+  auto files = root / "partner-records";
+  KJ_REQUIRE(std::filesystem::create_directories(files));
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(files.c_str()), kj::WriteMode::MODIFY);
+  auto position = [](char id, uint64_t term) {
+    Database db{{std::string(64, id), "0000000000000003" + std::string(48, 'c')}, 0};
+    return PartnerPosition{db, 3, {WRITE_GENERATION, term}, 1};
+  };
+  {
+    PartnerFiles disk(*dir);
+    for (unsigned i = 2; i <= 34; ++i) disk.trim(position('a', i), true, 1);
+    for (char id: {'a', 'b', 'c', 'd', 'e'}) {
+      auto pos = position(id, 1);
+      disk.append({pos.database, pos.shard, pos.term, 1, 0, uint64_t{1} << 63,
+          {12, 4096, std::string(4120, 'x')}}, true, 0);
+    }
+  }
+  auto registry = std::make_shared<NamespaceRevocations>();
+  Catalog catalog;
+  catalog::NamespaceDispatch dispatch(names, catalog, *registry);
+  auto& timer = io.provider->getTimer();
+  {
+    DurableShards shards({"owner"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
+    DurableLog::Settings settings{"owner", "one", root, {}};
+    settings.config.segmentIntervalMs = 100;
+    DurableLogPort port(settings, config, timer, membership, lease, {});
+    unsigned markers = 0;
+    bool allow = false;
+    bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
+      KJ_REQUIRE(++markers == 1 || allow, "unknown bucket marker");
+      co_return;
+    }, dispatch, catalog, recovery, {}, registry});
+    port.start(1).wait(io.waitScope);
+    auto exercise = [&]() -> kj::Promise<void> {
+      auto step = [&] { return timer.afterDelay(10 * kj::MILLISECONDS); };
+      while (markers < 6) co_await step();
+      KJ_REQUIRE(names.reads.empty());
+      allow = true;
+      for (;;) {
+        unsigned retained = 0;
+        for (auto& file: std::filesystem::directory_iterator(files)) {
+          if (file.path().extension() == ".record") ++retained;
+        }
+        if (retained <= 3) break;
+        co_await step();
+      }
+      KJ_REQUIRE(names.reads.at('a') == 1 && paused.fulfiller->isWaiting() &&
+          !registry->isNamespaceDeleted(std::string(64, 'a')), "stalled lookup blocked independent recovery");
+      paused.fulfiller->fulfill();
+      while (names.reads.at('b') < 2) co_await step();
+    };
+    timer.timeoutAfter(5 * kj::SECONDS, exercise()).wait(io.waitScope);
+    KJ_REQUIRE(port.stop(0).wait(io.waitScope));
+  }
+  PartnerFiles disk(*dir);
+  KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.size() == 2 && !catalog.pins);
+  for (char id: {'a', 'b', 'c', 'd', 'e'}) {
+    bool keep = id == 'b' || id == 'e';
+    KJ_REQUIRE(registry->isNamespaceDeleted(std::string(64, id)) == !keep);
+    auto row = disk.lookup(position(id, 1));
+    KJ_REQUIRE(row.has_value() == keep && (!row || (row->firstRetained == 1 && !row->uploadedThrough)));
+  }
+  KJ_REQUIRE(disk.recover({}, {}, 40).positions.size() == 2, "incomplete partner metadata discard");
+}
+
 const Member holder{"peer", 6};
 const auto holderRoot = std::filesystem::path("holder");
 
@@ -1273,6 +1364,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
 
 void nodePortTest(std::string_view mode) {
   const bool remote = mode == "data-port-remote";
+  const bool autonomous = mode == "data-port-recover";
   bool bucket = mode != "data-port";
   bool race = mode == "data-port-race";
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
@@ -1372,9 +1464,32 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(reads == 1 && !std::filesystem::exists(std::filesystem::path(root) / "do/log"));
   }
   fail = false;
-  if (mode == "data-port-finish") takeoverJournal(wait, root, objects, expected.format, true);
+  if (autonomous || mode == "data-port-finish") takeoverJournal(wait, root, objects, expected.format, true);
+  if (autonomous) {
+    {
+      DurableShards unattended({"owner"}, config, network, timer, membership, [] { return false; });
+      DurableLog::Settings settings{"owner", "one", root, {}};
+      settings.config.segmentIntervalMs = 100;
+      DurableLogPort idle(settings, config, timer, membership, lease, {});
+      unsigned markers = 0;
+      bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
+        KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
+        ++markers;
+      }, dispatch, catalog, recovery, {}, registry});
+      idle.start(1).wait(wait);
+      timer.timeoutAfter(10 * kj::SECONDS, awaitIdleLogs(objects, timer, expected.format)).wait(wait);
+      // Wait for another inventory pass after both successful creates.
+      auto another = [&, target = markers + 2]() -> kj::Promise<void> {
+        while (markers < target) co_await timer.afterDelay(20 * kj::MILLISECONDS);
+      };
+      timer.timeoutAfter(5 * kj::SECONDS, another()).wait(wait);
+      KJ_REQUIRE(!catalog.pins && idle.stop(0).wait(wait));
+    }
+    checkIdleLogs(root);
+  }
   std::filesystem::path covered;
   if (!bucket) {
+    idleDiscard(io, std::filesystem::path(root) / "unattended", config, expected, membership, lease, alarms, recovery);
     // A crash after a durable partner trim can leave the old record.
     // The port must reconcile it on its worker before the first grant.
     auto fs = kj::newDiskFilesystem();
@@ -1458,7 +1573,7 @@ void nodePortTest(std::string_view mode) {
     auto removed = kj::runCatchingExceptions([&] { ask().wait(wait); });
     KJ_REQUIRE(KJ_ASSERT_NONNULL(removed).getDescription().contains("unregistered finish destination"));
   }
-  if (remote || mode == "data-port-finish") {
+  if (remote || autonomous || mode == "data-port-finish") {
     auto members = registerOwner(wait, objects, expected.format);
     if (remote) {
       for (unsigned stage = 0; stage < 3; ++stage) {
@@ -1471,7 +1586,7 @@ void nodePortTest(std::string_view mode) {
       connectHolder(port);
     }
     takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe,
-        remote ? &port : nullptr, expected.clusterId);
+        remote ? &port : nullptr, expected.clusterId, false, autonomous);
     KJ_REQUIRE(port.stop(0).wait(wait));
     grant.reset();
     instance = nullptr;

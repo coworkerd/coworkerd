@@ -38,6 +38,28 @@ files. The resulting image must match the original frame. SQLite checks integrit
 reads 42 and 49. The caller receives the parsed data keys, including both
 locators. The process and bucket stay live.
 
+## Unattended recovery before takeover
+
+Pass `autonomous: true` to `oxTakeover` on its own fresh bucket. Leave
+`remote` unset. The log loop reopens the same two records as in the local
+case. No peer connects and no candidate asks it to finish. A timer scans
+the local inventory, including names whose only remaining evidence is a
+trimmed row. The control loop checks the bucket marker and the exact
+namespace registration and deletion mark. The partner can then publish
+both missing logs with their alarm hints.
+
+The fixture reads the objects through a separate store connection and
+stops the loop. On disk it checks both checksums, both page sizes and
+reclamation of both records. There must be no refusal, permanent departure
+or owner notice. A new loop then accepts a real finish request, loses its
+last answer page and retries after another restart. It must still list
+both databases and pass the listing and SQL checks above.
+
+The directory test holds one registration lookup across two inventory
+pages. It verifies that an independent deletion mark and an exact miss
+reclaim their records. A failed marker, a failed deletion check and a
+registration for another namespace cannot authorize reclamation.
+
 ## Takeover from another process
 
 Pass `remote: true` to `oxTakeover` on a separate new bucket. This runs

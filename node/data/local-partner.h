@@ -44,6 +44,13 @@ struct LocalFinish {
   }
 };
 
+// Only a namespace already present in the durable partner inventory
+// can use an exact registration miss as evidence of permanent removal.
+struct PartnerRegistration {
+  std::shared_ptr<NamespaceRevocations> revocations;
+  std::optional<state::NamespaceRegistration> record;
+};
+
 // One per LOG loop. All candidates use the same fence decisions, worker,
 // upload slots and publication checks, even after their waiters disappear.
 class LocalPartner final: private PartnerDisk {
@@ -52,6 +59,9 @@ public:
   LocalPartner(DurableLog&, kj::TaskSet& commands, Check);
   KJ_DISALLOW_COPY_AND_MOVE(LocalPartner);
   kj::Promise<PartnerPage> finish(LocalFinish);
+  using Lookup = std::function<kj::Promise<PartnerRegistration>(SessionStart, std::string)>;
+  uint32_t intervalMs() const;
+  void pulse(SessionStart, Lookup);
   PartnerLog& journal() { return partner; }
   kj::Own<void> hold(const PartnerAuthority&);
 
@@ -75,7 +85,13 @@ private:
   Check check;
   PartnerFacetReads<ObjectStore> marks;
   std::map<std::string, Active, std::less<>> active;
+  std::shared_ptr<NamespaceRevocations> revocations;
+  bool checking = false;
+  size_t pulses = 0;
   PartnerLog partner;
+
+  kj::Promise<void> tick(SessionStart, Lookup);
+  kj::Promise<void> inventory(const SessionStart&, const Lookup&, std::vector<kj::Own<void>>&);
 
   bool current(const PartnerAuthority&) const;
   kj::Promise<PartnerPage> accept(LocalFinish);

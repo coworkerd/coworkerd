@@ -8668,6 +8668,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
       mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-fenced" ||
       mode == "data-port-cold" || mode == "data-port-switch" || mode == "data-port-finish" ||
+      mode == "data-port-recover" ||
       mode == "data-port-remote" || mode == "data-port-holder" ||
       mode == "data-port-contest" || mode == "data-port-void") {
     coworkerd::data::nodePortTest(mode);

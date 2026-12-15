@@ -360,6 +360,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   std::unique_ptr<data::LocalPartner> localPartner;
   data::LocalPartner& partner();
   kj::Promise<void> checkPartner(data::PartnerAuthority);
+  kj::Promise<void> partnerClock();
   uint64_t requestedEpoch = 0;
   bool dataBound = false;
   // What the commands started.
