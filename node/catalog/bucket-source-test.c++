@@ -3,6 +3,7 @@
 #include "http-ingress.h"
 #include "live-catalog.h"
 #include "state/tenant-ids.h"
+#include "worker-source.h"
 
 #include <capnp/message.h>
 #include <kj/async-io.h>
@@ -1851,8 +1852,26 @@ void catalogErrors(kj::WaitScope& wait, const char* guide) {
   if (!replies.empty()) throw std::runtime_error("undocumented catalog refusal " + *replies.begin());
 }
 
+// Decode the same two strings as the threaded loader. Check the hash
+// of the actual payload manifest against the descriptor.
+std::string loaderPayload(const WorkerSource& source) {
+  auto& pin = source.loaderPin();
+  auto body = source.sourceJson(pin);
+  capnp::MallocMessageBuilder message, inner;
+  auto root = message.initRoot<json::Json>();
+  auto package = inner.initRoot<json::Json>();
+  capnp::JsonCodec codec;
+  codec.decodeRaw(kj::arrayPtr(body.data(), body.size()), root);
+  check(json::text(root, "workerId") == pin.workerId && json::text(root, "versionId") == pin.versionId &&
+      json::text(root, "contentHash") == pin.contentHash, "unexpected loader response");
+  auto payload = json::text(root, "source");
+  codec.decodeRaw(kj::arrayPtr(payload.data(), payload.size()), package);
+  check(deploymentSha256(json::text(package, "manifest")) == pin.contentHash, "wrong kernel manifest hash");
+  return payload;
+}
+
 // The test kernel serves each distinct module on a separate loopback
-// socket. Select that socket from the bound main module, never the URL.
+// socket. Select that socket from the admitted loader payload, never the URL.
 struct RestartGateway final: kj::HttpService {
   kj::AsyncIoProvider& io;
   const std::map<std::string, uint16_t>& ports;
@@ -1874,16 +1893,9 @@ struct RestartGateway final: kj::HttpService {
   }
   kj::Promise<void> dispatch(AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, Response& response) {
-    const auto& source = admitted.execution.source;
-    const auto& version = source.definition(admitted.selection.workerId);
-    const auto& id = source.revision->view()->manifest.tenantId;
-    auto directory = source.content({id, CodeKey::PACKAGE, version.contentHash});
-    check(directory, "missing Worker package");
-    auto modules = readDirectory(*directory).modules;
-    check(modules.size() == 1 && modules[0].name == version.mainModule, "wrong main module");
-    auto script = source.content({id, CodeKey::MODULE, modules[0].sha256});
-    check(script, "missing Worker module");
-    auto addr = co_await io.getNetwork().parseAddress("127.0.0.1", ports.at(script->bytes));
+    WorkerSource source(std::make_shared<const RuntimeClosure>(std::move(admitted.execution.source)),
+        versionPin(*admitted.selection.version));
+    auto addr = co_await io.getNetwork().parseAddress("127.0.0.1", ports.at(loaderPayload(source)));
     auto client = kj::newHttpClient(io.getTimer(), table, *addr);
     auto request = client->request(method, url, headers, uint64_t{0});
     auto reply = co_await request.response;
@@ -1918,7 +1930,8 @@ void restartBurst(int argc, char** argv) {
     check(i + 2 < argc, "incomplete Worker fixture");
     std::string id = argv[i];
     Fixture f(id, argv[i + 1]);
-    ports.emplace(f.script.bytes, std::stoul(argv[i + 2]));
+    auto payload = packageSource(packageJson(f.contents), {{f.script.key.hash, f.script.bytes}});
+    ports.emplace(std::move(payload), std::stoul(argv[i + 2]));
     ids.push_back(id);
     f.add("site", "one", package(id, f.contents));
     f.tenant.workers.at("site").routes = {{"*", "/" + id}};
@@ -2165,6 +2178,98 @@ void httpAdmission(kj::WaitScope& wait) {
       "release discarded the admitted policy");
 }
 
+void workerSources(kj::WaitScope& wait) {
+  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Gateway gateway(n);
+  check(gateway.send(wait, "/asset/to-worker").status == 204, "missing source admission");
+  auto& admission = gateway.worker.value();
+  auto local = std::make_shared<const RuntimeClosure>(std::move(admission.execution.source));
+  auto selected = versionPin(*admission.selection.version);
+  WorkerSource source(local, selected);
+  auto loader = source.loaderPin();
+  auto expected = selected;
+  expected.contentHash = deploymentSha256(packageJson(n.contents));
+  check(loader == expected && selected != loader && selected == admission.selection.pins->at("a/site"),
+      "conflated stored directory and kernel manifest");
+  admission.placement.reset();
+  n.store.publish(active("b"));
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
+      !n.live.consumers().current("a"), "test needs an evicted resident");
+  auto reads = n.store.reads;
+  check(loaderPayload(source) == packageSource(packageJson(n.contents), {{n.script.key.hash, n.script.bytes}}) &&
+      n.store.reads == reads, "cold source reread the store or included static asset bytes");
+
+  auto refuse = [](auto action) {
+    try {
+      action();
+    } catch (const kj::Exception&) {
+      return;
+    } catch (const std::invalid_argument&) {
+      return;
+    }
+    throw std::runtime_error("unbound or damaged Worker source");
+  };
+  refuse([&] { WorkerSource invalid({}, selected); });
+  for (auto field: {&VersionPin::workerId, &VersionPin::versionId,
+                    &VersionPin::contentHash, &VersionPin::definitionHash}) {
+    auto wrong = loader;
+    wrong.*field = "other";
+    refuse([&] { source.sourceJson(wrong); });
+    wrong = selected;
+    wrong.*field = "other";
+    refuse([&] { WorkerSource invalid(local, wrong); });
+  }
+
+  // The sending revision is ahead of this receiver. Only the request
+  // has the other definition, package and binary module.
+  Fixture sent("a", "export default {fetch(){}}");
+  sent.contents.modules.push_back({"data.bin", "data", sent.asset.key.hash, sent.asset.bytes.size()});
+  sent.contents.modules.push_back({"more.bin", "data", sent.asset.key.hash, sent.asset.bytes.size()});
+  auto directory = package("a", sent.contents);
+  auto code = sent.add("site", "future", directory);
+  auto pin = versionPin(readDefinition(code));
+  auto read = [&](const CodeKey& id) -> std::optional<CodeObject> {
+    return CodeObject{id, sent.store.data.at(key(id))};
+  };
+  auto remote = std::make_shared<RuntimeClosure>(
+      bindRuntime(local->revision, "site", {}, {}, {{pin.workerId, pin}}, read));
+  WorkerSource forwarded(remote, pin);
+  auto payload = packageSource(packageJson(sent.contents),
+      {{sent.script.key.hash, sent.script.bytes}, {sent.asset.key.hash, sent.asset.bytes}});
+  check(loaderPayload(forwarded) == payload && !local->revision->version("site", "future"),
+      "forwarded source changed the receiver or lost a module");
+  refuse([&] { source.sourceJson(forwarded.loaderPin()); });
+  refuse([&] { WorkerSource invalid(local, pin); });
+  auto damaged = [&](auto change) {
+    auto copy = std::make_shared<RuntimeClosure>(*remote);
+    change(*copy);
+    refuse([&] { loaderPayload(WorkerSource(copy, pin)); });
+  };
+  auto file = std::pair{CodeKey::MODULE, sent.script.key.hash};
+  auto packageId = std::pair{CodeKey::PACKAGE, directory.key.hash};
+  damaged([&](auto& copy) { copy.workers.at("a/site").pin = selected; });
+  damaged([&](auto& copy) { copy.locked.at("a/site").definitionHash = selected.definitionHash; });
+  damaged([&](auto& copy) { copy.locked.at("a/site").mainModule.clear(); });
+  damaged([&](auto& copy) { copy.fetched.at(packageId).key.tenantId = "b"; });
+  damaged([&](auto& copy) { copy.fetched.at(packageId).bytes += ' '; });
+  damaged([&](auto& copy) { copy.fetched.at(file).key.tenantId = "b"; });
+  damaged([&](auto& copy) { copy.fetched.at(file).bytes[0] ^= 1; });
+  damaged([&](auto& copy) { copy.fetched.erase(file); });
+
+  // The hash still names the supplied bytes but the directory claims a
+  // different length. Neither check alone covers both forms of damage.
+  auto wrongSize = std::make_shared<RuntimeClosure>(*remote);
+  ++sent.contents.modules.front().bytes;
+  auto bad = package("a", sent.contents);
+  pin.contentHash = bad.key.hash;
+  wrongSize->workers.at(pin.workerId).pin = pin;
+  wrongSize->locked.at(pin.workerId).contentHash = pin.contentHash;
+  wrongSize->fetched.emplace(std::pair{CodeKey::PACKAGE, pin.contentHash}, std::move(bad));
+  refuse([&] { loaderPayload(WorkerSource(wrongSize, pin)); });
+  remote.reset();
+  check(loaderPayload(forwarded) == payload, "forwarded request lost its private package");
+}
+
 void residentContent(kj::WaitScope& wait) {
   Fixture f;
   f.store.publish(active("default"));
@@ -2237,6 +2342,7 @@ int main(int argc, char** argv) {
   interruptedFallback(wait);
   gatewayHandoff(wait);
   httpAdmission(wait);
+  workerSources(wait);
   outageStatus(wait);
   residentContent(wait);
 }
