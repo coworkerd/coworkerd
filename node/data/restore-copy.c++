@@ -108,6 +108,7 @@ struct Attempt {
   RestoreCall call;
   RestoreIO::Reservation r;
   state::RestoreIntent expected;
+  std::function<int64_t()> wallClockMs;
 
   const std::string& targetId() const { return r.target.object.namespaceId; }
 
@@ -122,6 +123,13 @@ struct Attempt {
     auto state = co_await current();
     KJ_REQUIRE(state == Live::ACTIVE, "restore activation unconfirmed");
     co_return r.target;
+  }
+
+  // The first file carries the time at which this restore writes it, not
+  // the source commit's time (decision 131).
+  kj::Promise<void> finishCopy(Grant grant, const RestoreImage& image) {
+    bool finished = co_await copy.finish(r.target, grant, image, wallClockMs());
+    KJ_REQUIRE(finished, "restore attempt superseded");
   }
 
   kj::Promise<void> registered(std::string namespaceId) {
@@ -176,8 +184,7 @@ struct Attempt {
       Prefix prefix(digest, *progress.image, progress.next);
       co_await copy.readTarget(r.target, progress.next, prefix);
       KJ_REQUIRE(prefix.next == progress.next && digest.finish() == point.imageSha256, "restore image changed");
-      bool finished = co_await copy.finish(r.target, grant, *progress.image);
-      KJ_REQUIRE(finished, "restore attempt superseded");
+      co_await finishCopy(grant, *progress.image);
       co_return;
     }
     Copier copier(*this, grant, progress);
@@ -185,8 +192,7 @@ struct Attempt {
     // Missing history leaves the partial target unserved. Never reselect.
     KJ_REQUIRE(found && copier.image.has_value(), "restore history unavailable");
     KJ_REQUIRE(copier.digest.finish() == point.imageSha256, "restore image changed");
-    bool finished = co_await copy.finish(r.target, grant, *copier.image);
-    KJ_REQUIRE(finished, "restore attempt superseded");
+    co_await finishCopy(grant, *copier.image);
   }
 
   // The final check reads the complete destination.
@@ -249,7 +255,7 @@ struct Attempt {
 }  // namespace
 
 kj::Promise<Database> restore(RestoreIO& io, RestoreCopy& copy, RestoreActivation& activation,
-    state::NamespaceReader& names, RestoreCall call) {
+    state::NamespaceReader& names, RestoreCall call, std::function<int64_t()> wallClockMs) {
   KJ_REQUIRE(state::validRestoreOperationId(call.operationId) &&
       call.source == root(call.source.object.namespaceId), "invalid restore request");
   if (auto point = std::get_if<Bookmark>(&call.requested)) {
@@ -257,7 +263,8 @@ kj::Promise<Database> restore(RestoreIO& io, RestoreCopy& copy, RestoreActivatio
   }
   auto reservation = co_await io.reserve(call);
   auto expected = intent(call, reservation);
-  Attempt attempt{copy, activation, names, std::move(call), std::move(reservation), std::move(expected)};
+  Attempt attempt{copy, activation, names, std::move(call), std::move(reservation), std::move(expected),
+      std::move(wallClockMs)};
   co_return co_await attempt.settle();
 }
 

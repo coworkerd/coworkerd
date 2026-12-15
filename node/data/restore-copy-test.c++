@@ -146,8 +146,8 @@ std::string digestOf(const Image& image) {
 RestoreImage declaration(uint64_t through, const Image& image) {
   return {image.pageSize, image.pageCount, through, aggregate(image)};
 }
-Bookmark pointOf(uint64_t through, const Image& image) {
-  return {source, through, aggregate(image), digestOf(image)};
+Bookmark pointOf(uint64_t through, const Image& image, const Database& db = source) {
+  return {db, through, aggregate(image), digestOf(image)};
 }
 // Time 10 * t selects the commit through t. The source keeps 3 and 5.
 Bookmark pointAt(uint64_t through) { return pointOf(through, pagesAt(through)); }
@@ -179,6 +179,8 @@ struct Target {
   std::map<uint32_t, Page> pages;
   uint32_t next = 1;
   bool complete = false;
+  int64_t timestampMs = 0;  // the first file's header time
+  int64_t finishedAt = 0;  // the clock when the finish was sent
   Image image() const {
     return {declared ? declared->pageSize : PAGE, declared ? declared->pageCount : 0, pages};
   }
@@ -207,6 +209,7 @@ struct World {
   std::vector<Late> late;
   std::vector<uint64_t> changes;  // change entries of published activations
   uint64_t activatedAt = 0;
+  int64_t clock = 1000;  // wall time in ms, one step later than the source commits
   unsigned drawn = 0, selections = 0, reads = 0, grants = 0, stageCalls = 0, stages = 0, finishes = 0;
   unsigned activateCalls = 0, activations = 0, dropped = 0, steps = 0;
   std::vector<std::string> log;
@@ -290,7 +293,15 @@ struct World {
     KJ_REQUIRE(!m.databases.contains(c.name), "name in use");
     ++selections;
     Bookmark point;
-    if (auto time = std::get_if<int64_t>(&c.requested)) {
+    if (c.source != source) {
+      // A restored destination: its first file holds the copied commit at
+      // its header time. Timestamp selection admits it at or after that time.
+      auto t = targets.find(c.source.object.namespaceId);
+      auto time = std::get_if<int64_t>(&c.requested);
+      KJ_REQUIRE(time && t != targets.end() && t->second.complete && t->second.timestampMs <= *time,
+          "no restore point");
+      point = pointOf(t->second.declared->through, t->second.image(), c.source);
+    } else if (auto time = std::get_if<int64_t>(&c.requested)) {
       auto it = history.upper_bound(*time / 10);
       KJ_REQUIRE(it != history.begin(), "no restore point");
       point = points.at(std::prev(it)->first);
@@ -347,6 +358,7 @@ struct World {
     t.pages.clear();
     t.next = 1;
     t.complete = false;
+    t.timestampMs = t.finishedAt = 0;
     edit([&](Manifest& m) { m.databases.erase(name); });
   }
 
@@ -410,6 +422,7 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     }
     KJ_REQUIRE(!stopped, "process stopped");
     ++w.steps;
+    ++w.clock;
     if (w.before) w.before(name);
     if (name == stopBefore) {
       stopped = true;
@@ -518,10 +531,11 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     co_return true;
   }
 
-  kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image) override {
+  kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image, int64_t timestampMs) override {
     addressed(db);
     auto id = db.object.namespaceId;
     auto declared = image;
+    auto sentAt = w.clock;
     co_await step("finish");
     if (!w.writable(id, grant)) co_return false;
     auto& t = w.targets[id];
@@ -536,6 +550,8 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
         "incomplete upload");
     KJ_REQUIRE(aggregate(t.image()) == declared.checksum, "upload checksum mismatch");
     t.complete = true;
+    t.timestampMs = timestampMs;
+    t.finishedAt = sentAt;
     ++w.finishes;
     w.log.push_back(who + " finished");
     reply("finish");
@@ -586,7 +602,9 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   }
 };
 
-kj::Promise<Database> run(Node& node, RestoreCall c) { return restore(node, node, node, node, std::move(c)); }
+kj::Promise<Database> run(Node& node, RestoreCall c) {
+  return restore(node, node, node, node, std::move(c), [&w = node.w] { return w.clock; });
+}
 
 // Every answer comes after the receipt's publication.
 kj::Promise<Database> answered(World& w, Node& node, RestoreCall c) {
@@ -985,6 +1003,47 @@ void lockPages(kj::WaitScope& wait) {
   }
 }
 
+// Decision 131: the destination's first file carries the time at which the
+// restore writes it. Asked for a time between the restored point and that
+// write, the destination has no point. Both finish paths: from the source,
+// and from fully staged pages after the source expired.
+void restoreTime(kj::WaitScope& wait) {
+  for (bool staged: {false, true}) {
+    World w;
+    if (staged) {
+      Node a(w, "a");
+      a.stopBefore = "finish";
+      refuses(run(a, call()), wait, "the first attempt was meant to stop");
+      w.history.erase(3);
+      w.clock += 1000;
+    }
+    Node b(w, "b");
+    auto target = run(b, call()).wait(wait);
+    auto id = target.object.namespaceId;
+    const auto& t = w.targets.at(id);
+    check(t.complete && t.timestampMs == t.finishedAt && t.finishedAt > (staged ? 2000 : 1000),
+        "the first file carries the time of the finish");
+    // The restored point is through 3, committed at 30.
+    for (int64_t asked: {int64_t{30}, int64_t{40}, t.finishedAt - 1}) {
+      auto again = call("again", "Restore-00000009", asked);
+      again.source = target;
+      auto drawn = w.drawn;
+      Node c(w, "c");
+      refuses(run(c, again), wait, "the destination had a point before its restore");
+      check(w.drawn == drawn && !w.latest().databases.contains("again"), "reserved before the restore");
+    }
+    // At the time of the write the destination has its first point.
+    auto again = call("again", "Restore-00000009", t.finishedAt);
+    again.source = target;
+    Node c(w, "c");
+    c.stopBefore = "fence";
+    refuses(run(c, again), wait, "the reservation was meant to stop");
+    auto held = w.latest().databases.at("again").restore;
+    check(held && held->sourceNamespaceId == id && held->resolved == position(pointOf(3, pagesAt(3), target)),
+        "the destination selects its first file at the time of the write");
+  }
+}
+
 // Decision 83: activation ends permission to start copying, in both orders
 // and across a restart. A copy's own delayed writes never reach the active
 // database either.
@@ -1334,6 +1393,7 @@ int main() {
   deletionReleasesIdentity(wait);
   orderedDigest(wait);
   history(wait);
+  restoreTime(wait);
   copyAuthorization(wait);
   publication(wait);
   deletionChecks(wait);

@@ -7,6 +7,7 @@
 #include <kj/async.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -76,8 +77,10 @@ public:
   // Complete the staged image through the LTX upload path once every page
   // is staged, under the same rules as stage. The database then holds
   // exactly that image at that commit. An image without pages stages
-  // nothing, so finish declares it. The grant stays open after finish.
-  virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&) = 0;
+  // nothing, so finish declares it. The grant stays open after finish. The
+  // first file's header carries timestampMs, the wall time at which the
+  // restore writes it, never the source commit's time (decision 131, §10).
+  virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&, int64_t timestampMs) = 0;
 };
 
 // The activation adapter: the tenant writer and its reads.
@@ -113,7 +116,10 @@ public:
 // of the live state leaves the outcome unknown and is the error returned.
 // Never reselect a point or write another binding. Missing history fails
 // and leaves the target unserved. Abandonment is the namespace deletion flow.
+// Each finish reads wallClockMs (milliseconds since the epoch) just before
+// it writes, so timestamp selection on the destination finds no point
+// before the restore.
 kj::Promise<Database> restore(RestoreIO&, RestoreCopy&, RestoreActivation&, state::NamespaceReader&,
-    RestoreCall);
+    RestoreCall, std::function<int64_t()> wallClockMs);
 
 }  // namespace coworkerd::data

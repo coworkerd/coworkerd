@@ -961,6 +961,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
   include an unconfirmed commit that the cut later excludes from the source.
   Its request never received an answer. The copy leaves the source unchanged and
   writes to a new namespace (bucket-format.md, section 9).
+- The destination's first file carries the time at which the restore writes it, not the source commit's time. Timestamp selection on the destination finds no point before the restore.
 
 ## 11. Alarms
 
