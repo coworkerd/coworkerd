@@ -538,7 +538,10 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   gone.
 - On detecting a gap, including a previously seen unread tail that has shrunk
   or disappeared, capture the positions to recover through and drop cached
-  hostname misses immediately. While recovery is pending, a hostname binding
+  hostname misses immediately, before waiting for any other writer's
+  refresh. If A's refresh is held when B's gap is detected, the next
+  lookup cannot use a miss cached before the gap, even if A later fails.
+  While recovery is pending, a hostname binding
   verified before the gap can serve only until its own next scheduled recheck.
   Contrary evidence ends it at once. A failed read never extends that deadline.
   From the deadline until a successful check, new requests for the hostname
@@ -559,9 +562,17 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   no ordering field in the bucket. Discovery alone never acknowledges an entry.
   For example, the catalog has processed W through 7. A complete discovery
   finds no writers. After a successful full recheck, retire W's cursor and
-  retry state. If the same delivery also processes W's entry 8 by exact read,
-  keep 8 in either order. A later complete discovery can retire it. A missing
-  discovery retires nothing. A late completion cannot restore a retired cursor.
+  retry records. If the recheck fails, keep it pending until it succeeds.
+  After two consecutive complete discoveries without W, the reader may
+  discard W's cursor and retry records even while that recheck is pending.
+  A skipped, failed or partial listing cannot supply the second discovery.
+  If both rechecks fail and W reappears at 8 after its records were dropped,
+  read W again from its first retained entry. Finding 8 alone cannot advance
+  the cursor or discharge the full recheck.
+
+  If the delivery that omits W also processes entry 8 by exact read, keep 8
+  in either order, even on the second absence. A later complete discovery
+  can retire it. A late completion cannot restore a retired cursor.
 - A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
   makes the node read its latest revision again when the load ends, so a change made during the load is not
   missed.
@@ -1087,9 +1098,12 @@ Both objects are JSON. The marker and every feature use the same format number.
 | `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
 
 For example, format 41 requires `41`. Reject `41.0`, `41e0` and `"41"`.
-The marker can represent zero. Before enabling object data, require a supported
-positive format. Reject zero in the marker at that check and in every term, start
-and release record (durable data section 6.1).
+The marker can represent zero. An initializer must reject a proposed format
+of zero before sending the create, even when another initializer is racing
+to create the marker. If a marker already contains zero, refuse it and leave
+it in place. Never replace or delete it. Before enabling object data, require
+a supported positive format. Reject zero in every term, start and release
+record (durable data section 6.1).
 
 Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
 and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic

@@ -495,7 +495,27 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 1. The successor creates the next term, with its own partners and confirmation count.
 2. It looks for the last opened term. Going back from the term before its own, it tries to create "void" for each: created -- that term is void for good, its partners need not be asked, go on; already void -- go on; already open -- stop at this term.
 3. It asks that term's partners to finish the term. Each partner accepting the request stops taking appends for the shard and term, settles admitted writes and meets section 6.1 for everything it holds, including writes that reached disk despite a reported failure. Before sending even the first page of its answer it must have both flushed the refusal to disk and completed the required uploads or settlements. A restart may forget the request only if the refusal had not become durable. Once durable, the refusal survives a lost answer and every restart. A retry completes any outstanding obligations before answering. A term without partners has nobody to ask. If the term has a release marker, this step and the next are skipped.
-4. For a term with partners, it waits for `partners - confirmations + 1` answers, using both numbers from that term’s file. At least one answering partner then holds each confirmed commit still owed to the bucket. A successor that is itself one of the partners counts itself. A term without partners has one holder, its owner, and nobody else can answer for it. Back, that node finds the later term in the bucket, meets section 6.1 under that term, and then writes the term's release marker. The bucket delivers this answer even when the two nodes cannot reach each other. When no later term exists, it opens the next term itself instead (6.4). A successor goes on without that marker only once the node is retired. An answer counts because a node id belongs to one data directory (bucket-format.md, section 11). Without enough answers the shard does not start writing.
+4. For a term with partners, read the partner count P and confirmation count Q
+   from that term's file. Let R count those partners whose retirement records
+   the successor has seen. Wait for `min(P − Q + 1, P − R)` distinct
+   `finish` answers from partners that have not retired. A successor that is
+   itself a partner counts itself after meeting step 3. A retirement supplies
+   no answer. A timeout cannot establish retirement. If all partners have retired,
+   the successor waits for no answers.
+
+   With P − Q + 1 answers, every set of Q confirming partners includes at least
+   one that answered. If fewer than P − Q + 1 partners remain, every remaining
+   partner must answer. Either way a confirmed commit still owed to the bucket
+   is covered if any confirming partner still holds it and has not retired.
+
+   A term without partners has one holder, its owner, and nobody else can answer
+   for it. On return, that node finds the later term in the bucket, meets section
+   6.1 under that term, and then writes the term's release marker. The bucket
+   delivers this answer even when the two nodes cannot reach each other. When
+   no later term exists, it opens the next term itself instead (6.4). A successor
+   goes on without that marker only once the node is retired. An answer counts
+   because a node id belongs to one data directory (bucket-format.md, section 11).
+   Without enough answers the shard does not start writing.
 5. A partner's answer names the databases it holds or uploaded commits of. With enough answers the successor writes, for each object whose own database is among them, an alarm hint that is due at once, under its own term (section 11). It opens none of them now and keeps no list.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
@@ -644,9 +664,22 @@ record, it settles that record instead. P received no `finish` request,
 so it sends no answer. The refusal itself gives no vote or publication
 credit.
 
-A shard without enough answers does not write; its existing data is unaffected. The node's state shows which shard waits for whom, requests get an error of their own, and a person can declare a node lost for good so that the successor stops waiting for it. That declaration can lose confirmed commits that existed only on that node, so it is a person's decision and it is recorded. The record is `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A successor counts a retired partner as an answer that names nothing, and a retired node that still runs stops for good when it reads its own record.
+A shard without enough answers does not write. Its existing data is unaffected.
+The node's state shows which shard waits for whom, and requests get an error
+of their own. An operator can declare a node lost for good under section 6.4.
+This can lose confirmed commits held only on retired nodes. The record is
+`cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A retired
+node that still runs stops for good when it reads its own record.
 
-| Cluster | Partners / answers awaited | One partner lost | Owner lost | Owner and one partner lost together |
+For example, B and C confirm W in a term with partners A, B and C and two
+confirmations required. The owner disappears without releasing the term.
+A answers with no databases. Whether the successor learns of B's retirement
+before or after A answers, it still needs two answers. It waits for C to
+publish W and name its database in its answer before opening the new term.
+If the operator also declares C lost before it publishes W, A's answer
+alone suffices and W can be lost.
+
+| Cluster | Partners / confirmations for a write | One partner lost | Owner lost | Owner and one partner lost together |
 | --- | --- | --- | --- | --- |
 | 1 node | none / own flush | -- | Stops until it returns | -- |
 | 2 nodes | 1 / 1 | Writes wait until the membership drops it and the owner opens a term without partners | The partner takes over and counts itself | Everything stops |
@@ -772,8 +805,10 @@ An owner can stall as a whole (a frozen virtual machine) and wake without knowin
   refusal. After persistence it survives even a crash before the first answer
   page. That page waits for both durable refusal and completion of the work
   in section 6.3, step 3.
-  Once enough partners have answered or been retired, the old owner cannot
-  collect enough confirmations. It cannot switch to other partners because
+  For a term with partners, once the successor has the answers required by
+  section 6.3, step 4, fewer than Q partners can still confirm for the old
+  owner. Both the answering partners and the retired partners are excluded.
+  The old owner cannot switch to other partners because
   the term file fixes the list. An owner confirms a write, and a partner
   acknowledges a record, only while its own membership epoch has not expired
   by its lease clock (cluster-state.md, section 3). The owner makes the same
@@ -840,7 +875,12 @@ transition whenever they encounter it.
 - Snapshots and logs are LTX files of one pinned version, byte for byte as its specification says. The pin, the specification's text and a set of reference files are in the repository as test cases, and files are read both ways with the reference implementation.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
 - A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot or merged log is one object. The owner completes a multipart upload with `If-None-Match: *`. A replay or a competing completion cannot replace an existing object (section 12).
-- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object. Readers pin each range with `If-Match` and restart the file if the validator changes.
+- After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object.
+- Pin each range with `If-Match`. If the validator changes, discard the
+  staged bytes for that file, obtain fresh evidence and start again at
+  byte zero. Apply the retry limit separately to each file. If X changes
+  while being read and Y changes during replay, both get a restart.
+  Never publish an image or merge built from mixed versions of a file.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header's time is the wall-clock time of the file's last commit.
 - If the lookup after a conflict or a lost completion reply finds the exact file, that lookup establishes
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
@@ -1102,8 +1142,11 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - On a truncated multipart page, pass the returned key marker and upload id
   marker back together as an opaque cursor. Require a fresh, complete pair within the
   prefix. Follow it even on an empty page or when it differs from the last
-  upload on the page. Use the pair only for continuation. With pairs
-  P, Q, P, stop before using the page that repeats P. A successful scan must include
+  upload on the page. Use the pair only for continuation. Byte order
+  applies to the listed upload keys. The key in the next marker can move
+  backwards. For example, follow `(p/z, 1)` then `(p/a, 2)` on two empty
+  truncated pages under `p/`. With pairs P, Q, P, stop before using the
+  page that repeats P. A successful scan must include
   every later upload outstanding throughout, including another id for the
   same key and an upload for a later key. An omission fails acceptance.
 
@@ -1114,16 +1157,17 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   Storage acceptance tests completion and abort separately. For a pair
   naming a returned upload A, confirm that continuation succeeds immediately
   before removing A. Repeat the identical request after removal. If refused,
-  the probe must reproduce the refusal on a second attempt and record the code.
-  Allow 400 `InvalidArgument`, 400 `InvalidRequest`, a generic 404 or 404
-  `NoSuchUpload` only with these controls and a fresh scan showing that only A
-  disappeared. Report the continuation and fresh scan separately even if the
-  scan fails.
+  the probe must reproduce the refusal on a second attempt and record the
+  error code or its absence. Accept 400 `InvalidArgument`, 400 `InvalidRequest`
+  or any 404 only with these controls and a fresh scan showing that only A
+  disappeared. A 404 qualifies regardless of its code, including `NoSuchKey`
+  and `NoSuchBucket`. Report the continuation and fresh scan separately even
+  if the scan fails.
 
   Refusal at a pair naming no returned upload fails acceptance. So does
   refusal after advancing to a live upload B, even if a fresh scan
-  finds all survivors. A 429, a 5xx, a timeout, an authorization failure or
-  a client guard failure never qualifies as refusal due to disappearance.
+  finds all survivors. A 401, 403, 429, 5xx, timeout or client guard failure
+  never qualifies as refusal due to disappearance.
 - Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 
