@@ -1164,6 +1164,13 @@ of membership. A final read of 5 after an older write overwrote an acknowledged
 7 cannot prove the count. Some hours of a departed node on an older installation
 may therefore be incomplete.
 
+If a store read fails or times out, fail the entire history request with
+the store-unavailable error. This includes a page, an authoritative reread,
+a node listing or a retention check. Return no hours, even those already
+proven. Discard the partial result so the caller can retry from the start.
+If an authoritative reread confirms absence, continue reconciliation
+with the tie unresolved.
+
 Before delivering any count for a node and hour, the inventory source
 reconciles all its pages in this order.
 
@@ -1176,12 +1183,11 @@ reconciles all its pages in this order.
    page and any rereads. Waiting until then for an earlier listing to finish can
    miss a marker published between pages. Check the current bound as above,
    even if the node has left. Suppress this node's counts for hours before
-   its bound. Keep the hour at the bound. If the check fails, report an
-   incomplete result and deliver no counts for that node and hour.
-3. For a retained hour, an unresolved tie or a legacy count without proof
-   makes the result incomplete. Deliver no counts for that node and hour,
-   even as unverified values. Seed no replacement from uncertain evidence.
-   Otherwise deliver each tenant's selected count exactly once.
+   its bound. Keep the hour at the bound.
+3. For a retained hour, assess proof separately for each node and tenant.
+   If a tie remains unresolved or a legacy count lacks proof, exclude only
+   that contribution. Seed no replacement from uncertain evidence.
+   Deliver each proven contribution exactly once.
 
 For example, a legacy hour contains 5 for X and a proven 4 for Y. Later revisions
 replace X with 6 and then 7. While the hour remains in retention, the summing
@@ -1194,16 +1200,20 @@ query. The sum can mix observation times. It need not match the total at
 any single instant. Apply the proof, expiry, deduplication and completeness
 rules above separately for each node and UTC hour.
 
-In a query spanning several hours, return the proven hours in UTC order.
-If a retained contribution still lacks proof after reconciliation, mark
-that hour unavailable. Return no count for it, including zero. Keep the
-other hours. An unavailable hour is distinct from an omitted hour and
-from a delivered total marked incomplete because of expiry.
+After a complete read, return the hours in UTC order. If only some retained
+contributions for a tenant and hour have proof, return their sum marked
+incomplete. If the hour has retained contributions but none has proof, mark
+the hour unavailable and return no count for it, including zero. Keep the
+other hours.
 
 For example, suppose H has a proven count of 5 and H+1 has only a legacy
 count of 7 without proof. In either page order return 5 for H and mark
 H+1 unavailable. A proven replacement of 8 for H+1 gives 5 then 8.
 If instead both hours expire, omit both.
+
+For the same tenant and hour, suppose A's 5 lacks proof and B's 7 is
+proven. Return **7 marked incomplete**. Once A's count is proven, return
+12 if both contributions are retained and no other share is missing.
 
 For each hourly total, count every node whose `usage-retention/` prefix the query
 lists as a node read in the query. Include live, offline and
@@ -1213,7 +1223,7 @@ row only after the corresponding node's marker permits it.
 
 The incomplete mark warns that a delivered total may be smaller than the
 amount recorded. It applies only when the query delivers at least one count
-for the tenant and hour. Mark that total incomplete if the query suppresses
+for the tenant and hour. Also mark that total incomplete if the query suppresses
 an expired contribution or the hour precedes any such node's first retained
 hour, even when cleanup already removed the row. If every contribution is
 expired or absent, omit the hour entirely. Return neither a zero nor an
