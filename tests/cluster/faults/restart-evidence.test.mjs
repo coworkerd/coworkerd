@@ -13,7 +13,7 @@ const b = Buffer.alloc(512, 'B');
 const c = Buffer.alloc(512, 'C');
 const sample = new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url);
 const data = readFileSync(sample);
-const base = { key: 'base', term: 7n, etag: 'v1', bytes: data.length, ...readLtx(data) };
+const base = { snapshot: true, key: 'base', term: 7n, etag: 'v1', bytes: data.length, ...readLtx(data) };
 const endpoint = { key: 'base', etag: 'v1', bytes: 206, checksum: base.after, pageSize: 512, pageCount: 2 };
 const suffix = { key: 'suffix', first: 2n, last: 2n, term: 7n, size: 512, count: 1,
   changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
@@ -433,6 +433,19 @@ test('alarm reads only the needed suffix, including every byte across overlappin
   assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing page bytes/);
   assert.throws(() => check(change(events, 'read', e => e.detail.key === 'base' ?
     { ...e, detail: { ...e.detail, end: 111 } } : e)), /downloaded cached/);
+});
+
+test('a term 7 snapshot excludes a late term 6 alarm suffix before choosing the cut', async () => {
+  const files = [base, { ...suffix, term: 6n }];
+  const rows = await trace('process', { prefix: true });
+  const owner = checkRestart(rows, 'shard', 'process');
+  const alarm = { ...match, database: 'alarm', trigger: 'alarm', files,
+    published: { key: 'alarm-cut', term: 8n, start: 3n, files } };
+  const advanced = change(rows, 'position-saved', e => ({ ...e, detail: { ...e.detail, recordedTerm: 6n } }));
+  assert.throws(() => checkOpen(advanced, owner, alarm), /saved position/);
+  const expected = change(await trace('process'), 'first-open',
+    e => ({ ...e, detail: { ...e.detail, trigger: 'alarm' } }));
+  checkOpen(expected, owner, { ...match, trigger: 'alarm', files, published: { ...match.published, files } });
 });
 
 test('same number with wrong term, wrong checksum, corrupt bytes or absent position needs a rebuild', async () => {

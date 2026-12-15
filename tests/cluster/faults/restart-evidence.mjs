@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { checksum, replay } from './restart-replay.mjs';
+import { checksum, replay, selectedFiles } from './restart-replay.mjs';
 
 // Select actual observations, never controller actions such as arming or
 // releasing a hold. Use the whole restart interval, including early opens.
@@ -222,7 +222,7 @@ function checkSavedPosition(rows, first, written, cut, serve, tip) {
 // The fixture captures the position and recovered local bytes separately
 // from the bucket and the node's first served view. All pages are small.
 export function checkOpen(events, owner, {
-  database, trigger, files, published, position, endpoint, local, result, wal, refusal,
+  database, trigger, files: listed, published, position, endpoint, local, result, wal, refusal,
 }) {
   const rows = observations(events, database);
   const first = one(rows, 'first-open');
@@ -264,6 +264,7 @@ export function checkOpen(events, owner, {
     assert.equal(detail.term, owner.term, 'wrong term');
   }
 
+  const files = selectedFiles(listed);
   const history = replay(files);
   if (refusal) checkRefusal(events, owner, database, refusal, history, published);
   const positionMatches = history.positions.some(p => p.term === position?.term &&

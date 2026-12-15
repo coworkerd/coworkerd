@@ -78,6 +78,16 @@ export function readLtx(bytes) {
   const parts = [bytes.subarray(0, 100)];
   const changes = new Map();
   const blocks = [];
+  // Rebuild canonical unsigned varints from the sequential read. No
+  // offset or length from the index controls the page decoder.
+  const index = [];
+  function append(value) {
+    while (value >= 128) {
+      index.push(128 + value % 128);
+      value = Math.floor(value / 128);
+    }
+    index.push(value);
+  }
   let at = 100, previous = 0;
   while (bytes.readUInt32BE(at)) {
     const page = bytes.readUInt32BE(at);
@@ -85,6 +95,9 @@ export function readLtx(bytes) {
     previous = page;
     assert.equal(bytes.readUInt16BE(at + 4), 1);
     const length = bytes.readUInt32BE(at + 6);
+    append(page);
+    append(at);
+    append(length + 10);
     parts.push(bytes.subarray(at, at + 10));
     at += 10;
     const image = expand(bytes.subarray(at, at + length), size);
@@ -95,16 +108,24 @@ export function readLtx(bytes) {
   }
   assert.equal(bytes.readUInt16BE(at + 4), 0);
   assert.equal(bytes.readBigUInt64BE(bytes.length - 24), BigInt(bytes.length - 24 - at - 6));
-  // Read sequentially. The index participates in the CRC but never
-  // determines which pages this reader sees.
+  append(0);
+  assert.deepEqual(bytes.subarray(at + 6, -24), Buffer.from(index), 'page index');
   parts.push(bytes.subarray(at, -8));
   assert.equal(crc(parts), bytes.readBigUInt64BE(bytes.length - 8), 'file checksum');
   return { first, last, size, count, before, after, changes, blocks };
 }
 
-export function replay(files, cut) {
-  const chain = files.filter(file => !cut || file.term >= cut.term || file.last < cut.start)
+// The only cut in this fixture is newer than the snapshot. Both draw
+// lines, even when a late predecessor has perfectly valid checksums.
+export function selectedFiles(files, cut) {
+  const visible = files.filter(file => !cut || file.term >= cut.term || file.last < cut.start);
+  const snapshot = visible.find(file => file.snapshot);
+  return visible.filter(file => !snapshot || file.term >= snapshot.term || file.last <= snapshot.last)
     .sort((a, b) => a.first < b.first ? -1 : a.first > b.first ? 1 : 0);
+}
+
+export function replay(files, cut) {
+  const chain = selectedFiles(files, cut);
   let pages = [], through = 0n, sum = 0n, term = 0n;
   const positions = [];
   for (const file of chain) {

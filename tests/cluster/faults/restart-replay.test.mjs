@@ -10,7 +10,7 @@ const log = readFileSync(new URL('log.ltx', samples));
 const a = Buffer.alloc(512, 'A');
 const b = Buffer.alloc(512, 'B');
 const c = Buffer.alloc(512, 'C');
-const base = { term: 7n, ...readLtx(snapshot) };
+const base = { snapshot: true, term: 7n, ...readLtx(snapshot) };
 const shrink = { term: 7n, first: 2n, last: 2n, size: 512, count: 1,
   before: base.after, after: checksum([c]), changes: new Map([[1, c]]) };
 const tail = { term: 7n, first: 3n, last: 3n, size: 512, count: 2,
@@ -35,6 +35,38 @@ test('reference pages, file integrity, gaps and empty history', () => {
   assert.throws(() => replay([base, { ...shrink, before: 0n }]), /pre-apply/);
   assert.throws(() => replay([base, { ...shrink, after: 0n }]), /post-apply/);
   assert.throws(() => replay([base, { ...shrink, size: 1024, changes: new Map() }]), /missing/);
+});
+
+test('a valid CRC cannot excuse a false index or invalid page headers', () => {
+  // Fixed reference layout. Recompute the file CRC bit by bit over the
+  // uncompressed pages without asking the reader to parse a corrupt index.
+  function damaged(offset, byte) {
+    const bytes = Buffer.from(snapshot);
+    bytes[offset] = byte;
+    const mask = (1n << 64n) - 1n;
+    let crc = mask;
+    for (const value of Buffer.concat([bytes.subarray(0, 110), a, bytes.subarray(134, 144), b,
+      bytes.subarray(168, -8)])) {
+      crc ^= BigInt(value);
+      for (let i = 0; i < 8; ++i) crc = (crc >> 1n) ^ ((crc & 1n) ? 0xd800000000000000n : 0n);
+    }
+    bytes.writeBigUInt64BE((crc ^ mask) | (1n << 63n), bytes.length - 8);
+    return bytes;
+  }
+  assert.deepEqual(damaged(175, 100), snapshot);
+  for (const [offset, byte] of [[0, 0], [7, 1], [137, 1], [15, 1]]) {
+    assert.throws(() => readLtx(damaged(offset, byte)), assert.AssertionError);
+  }
+  for (const [offset, byte] of [[174, 2], [175, 101], [176, 35], [179, 2], [181, 1]]) {
+    assert.throws(() => readLtx(damaged(offset, byte)), /page index/);
+  }
+});
+
+test('only a counting snapshot excludes an older log past its end', () => {
+  const late = { ...shrink, term: 6n };
+  assert.deepEqual(replay([late, base]), replay([base]));
+  assert.deepEqual(replay([late, { ...base, snapshot: false }]).pages, [c]);
+  assert.deepEqual(replay([late, base], { term: 8n, start: 1n }), replay([]));
 });
 
 test('shrink discards pages, and the cut excludes the late upload but allows the new write', () => {
