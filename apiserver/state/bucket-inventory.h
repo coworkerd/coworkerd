@@ -28,6 +28,9 @@ struct LegacyUsageProof {
 // One source per inventory operation. Discard it on failure. The reader
 // supplies §5 reads and each maintenance job owns its inner scans. Bind
 // TenantStorage, TenantMaintenanceStorage and hourly usage to the same bucket.
+// Keep unprovenUsage marks and visitor sums in the same request-local
+// result. Discard both on any failed page. A mark without a sum means
+// unavailable. A mark with a sum means the proven total is incomplete.
 template <typename Storage, typename Reader = TenantStore, typename Jobs = TenantMaintenance>
 class BucketInventory final: public InventorySource {
 public:
@@ -125,20 +128,26 @@ public:
     // rejects the entire page before the summing visitor sees a count.
     state::UsageRetention retention(storage.usageObjects());
     std::string node, cutoff;
-    for (const auto& [name, hour]: batch.selected) {
+    for (auto& [name, hour]: batch.selected) {
       if (node != hour.key.nodeId) {
         node = hour.key.nodeId;
         cutoff = co_await retention.read(node);
       }
-      if (hour.key.hour < cutoff) continue;
+      hour.expired = hour.key.hour < cutoff;
+    }
+    for (const auto& [name, hour]: batch.selected) {
+      if (hour.expired) continue;
       NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
       for (const auto& [tenant, best]: hour.tenants) {
-        requireStorage(!best.conflict, "unresolved usage tie");
-        requireStorage(best.revision || best.proven, "unproven usage baseline");
+        requireStorage(!best.revision || !best.conflict, "conflicting usage revision");
+        if (!best.revision && !best.proven) {
+          storage.unprovenUsage(hour.key, tenant);
+          continue;
+        }
         resolved.updatedAtUnixMs = std::max(resolved.updatedAtUnixMs, best.time);
         resolved.tenants.emplace(tenant, best.counts);
       }
-      result.hours.push_back(std::move(resolved));
+      if (!resolved.tenants.empty()) result.hours.push_back(std::move(resolved));
     }
     co_return result;
   }
@@ -237,6 +246,7 @@ private:
   struct Hour {
     state::HourlyUsageKey key;
     std::map<std::string, Observation> tenants;
+    bool expired = false;
   };
   struct UsageBatch {
     const std::string& after;

@@ -63,6 +63,11 @@ struct Store {
   std::function<void()> beforeNextPage, beforeBound;
   std::function<void(std::string)> pruning;
   std::string unproven;
+  using Marks = std::vector<std::pair<HourlyUsageKey, std::string>>;
+  Marks marks;
+  void unprovenUsage(const HourlyUsageKey& key, const std::string& tenant) {
+    marks.emplace_back(key, tenant);
+  }
   std::optional<LegacyUsageProof> proof;
   std::vector<std::string> proofs, bounds;
   std::string sealOnProof;
@@ -223,9 +228,10 @@ void usage(kj::WaitScope& wait) {
     for (auto& [name, counts]: hour.tenants) sums[name] += counts.requests;
     return kj::READY_NOW;
   };
-  auto read = [&](std::optional<std::string> filter = {}, bool incomplete = false) {
+  auto read = [&](std::optional<std::string> filter = {}, bool failed = false) {
     delivered = 0;
     sums.clear();
+    s.marks.clear();
     s.visits.clear();
     s.rereads.clear();
     s.proofs.clear();
@@ -234,12 +240,20 @@ void usage(kj::WaitScope& wait) {
     Pass pass(s);
     InventoryAccess who = filter ? InventoryAccess(TenantScope{*filter}) : InventoryAccess(InventoryAdmin{});
     auto scan = pass.inventory.history(who, filter, sink);
-    if (incomplete) {
+    if (failed) {
       rejected(wait, std::move(scan));
-      check(!delivered, "delivered part of an incomplete hour");
+      check(!delivered && s.marks.empty(), "delivered part of a failed page");
     } else {
       scan.wait(wait);
     }
+  };
+  auto missing = [&](std::string tenant, Totals proven) {
+    read();
+    check(s.marks == Store::Marks{{{"departed", h}, tenant}} && sums == proven && delivered == 1,
+        "lost a proven sibling or counted an unproven tenant");
+    read(tenant);
+    check(s.marks == Store::Marks{{{"departed", h}, tenant}} && sums.empty() && !delivered,
+        "a scoped hour without proof became empty, zero or complete");
   };
   std::array<RawUsage, 3> raw{{{{old}, {}, {}}, {{}, {lower}, {}}, {{}, {higher}, {}}}};
   std::array order{0, 1, 2};
@@ -266,31 +280,31 @@ void usage(kj::WaitScope& wait) {
   // writer, not its independent record. Never infer proof from the GET.
   s.hours = {{"", {{old}, {}, ""}}};
   s.proof = LegacyUsageProof{{"departed", h}, "x", UsageCounts{7}};
-  read({}, true);
+  missing("x", {{"y", 4}});
   s.proof->evidence = UsageCounts{5};
   read();
-  check(sums == Totals{{"x", 5}, {"y", 4}}, "ignored matching acknowledged total");
+  check(sums == Totals{{"x", 5}, {"y", 4}} && s.marks.empty(), "ignored matching acknowledged total");
   for (auto proof: {LegacyUsageProof{{"other", h}, "x", UsageCounts{5}},
       LegacyUsageProof{{"departed", next}, "x", UsageCounts{5}},
       LegacyUsageProof{{"departed", h}, "y", UsageCounts{5}},
       LegacyUsageProof{{"departed", h}, "x", UsageCounts{5, 1}},
       LegacyUsageProof{{"departed", h}, "x", {}}}) {
     s.proof = proof;
-    read({}, true);
+    missing("x", {{"y", 4}});
   }
   s.proof.reset();
   s.unproven = "x";
-  read({}, true);
+  missing("x", {{"y", 4}});
   s.sealOnProof = next;
   read();
-  check(!delivered && s.proofs.size() == 2, "checked expiry before proof");
+  check(!delivered && s.proofs.size() == 2 && s.marks.empty(), "checked expiry before proof");
   s.sealOnProof.clear();
   s.sealed = h;
   s.hours[""].rows = {higher};
   s.unproven = "y";
-  read({}, true);
+  missing("y", {{"x", 7}});
   read("x");
-  check(sums == Totals{{"x", 7}} && s.proofs.empty(), "replacement required unrelated proof");
+  check(sums == Totals{{"x", 7}} && s.proofs.empty() && s.marks.empty(), "replacement required unrelated proof");
   s.unproven.clear();
 
   // The first page returned X=6. A sweep seals the hour and removes
@@ -343,7 +357,7 @@ void usage(kj::WaitScope& wait) {
     check(s.rereads == std::vector<HourlyUsageKey>{{"departed", h}} &&
         sums == Totals{{"x", 9}, {"y", 4}}, "legacy conflict resolved by page order");
     s.unproven = "x";
-    read({}, true);
+    missing("x", {{"y", 4}});
     read("y");
     check(s.rereads.empty() && sums == Totals{{"y", 4}}, "sibling required another tenant's proof");
     s.unproven.clear();
@@ -354,9 +368,9 @@ void usage(kj::WaitScope& wait) {
     read({}, true);
     s.exact->hour = h;
     s.exact->tenants.erase("x");
-    read({}, true);
+    missing("x", {{"y", 4}});
     s.exact.reset();
-    read({}, true);
+    missing("x", {{"y", 4}});
     s.hours["A"].rows = {higher};
     s.unproven = "x";
     read();
@@ -382,7 +396,7 @@ void usage(kj::WaitScope& wait) {
   read({}, true);
   s.sealed.clear();
   s.unproven = "x";
-  read({}, true);
+  missing("x", {{"y", 4}});
   s.unproven.clear();
   lower.counts.requests = 12;
   s.hours = {{"", {{}, {higher, lower}, ""}}};
@@ -441,6 +455,36 @@ void usage(kj::WaitScope& wait) {
   read();
   check(s.bounds == std::vector{usageRetentionPrefix("departed"), usageRetentionPrefix("neighbor")} &&
       delivered == 1 && sums == Totals{{"x", 5}, {"y", 4}}, "shared retention across nodes");
+
+  s.sealed.clear();
+  auto peer = higher;
+  peer.id.node = "neighbor";
+  s.hours["A"] = {{}, {peer}, ""};
+  for (bool reverse: {false, true}) {
+    if (reverse) {
+      std::swap(s.hours[""].legacy, s.hours["A"].legacy);
+      std::swap(s.hours[""].rows, s.hours["A"].rows);
+    }
+    s.unproven = "x";
+    read("x");
+    check(s.marks == Store::Marks{{{"departed", h}, "x"}} && delivered == 1 && sums == Totals{{"x", 7}},
+        "lost an independent node's proven 7");
+    s.unproven.clear();
+    read("x");
+    check(s.marks.empty() && delivered == 2 && sums == Totals{{"x", 12}},
+        "missed the second proof or retained a stale mark");
+  }
+  s.unproven = "x";
+  s.beforeBound = [&] {
+    if (s.bounds.size() == 2) failStorage("second bound unavailable");
+  };
+  read("x", true);
+  s.beforeBound = {};
+  old.tenants.erase("y");
+  s.hours = {{"", {{old}, {}, ""}}};
+  read();
+  check(!delivered && s.marks == Store::Marks{{{"departed", h}, "x"}},
+      "an unavailable hour reached the summing visitor");
 }
 
 // Shared storage outlives membership, the ledger and each inventory pass.
