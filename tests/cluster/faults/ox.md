@@ -550,7 +550,12 @@ Hold settlement after fencing the old term. No hint, upload, release or
 new OPEN may pass it. Withhold the old registration receipt and require
 refusal even with the live registration. Restore it and verify both cases.
 
-- In `reopen`, lose the reply to the term 2 create. Retry the same nonce.
+- In `reopen` without a second kernel, read the actual synced endpoint
+  after port shutdown. The fixture changes only its boot UUID and recomputes
+  the digest. Read it successfully with the old UUID. Require zero calls to
+  the kernel reopen hook on this boot and a complete bucket replay. This
+  simulates a boot change without rebooting the host.
+  Lose the reply to the term 2 create. Retry the same nonce.
   Expect nine data keys with no release. The second locator names epoch 2.
   The new cut starts at 3 and links back to term 1. Verify the new owner
   journal before serving. Read `returned.sqlite` after service and compare

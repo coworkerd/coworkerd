@@ -933,6 +933,27 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 }  // namespace
 
+// Model a previous host boot without changing the machine or adding a
+// runtime override. Rewrite only the offline receipt, including its digest.
+void previousBoot(const std::string& root, const state::Bucket& bucket, const Shard& scope) {
+  auto fs = kj::newDiskFilesystem();
+  auto stack = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(root.c_str()), kj::WriteMode::MODIFY);
+  const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
+  auto boot = CachedPosition::boot();
+  KJ_REQUIRE(!boot.empty());
+  CachedPosition receipt{bucket, {"owner", 1}, {WRITE_GENERATION, 1}};
+  auto saved = receipt.run(*stack, db, boot, [] {});
+  KJ_REQUIRE(saved.has_value() && saved->position.through == 2 && saved->endpoint.has_value());
+  auto old = boot;
+  old.front() = old.front() == '1' ? '2' : '1';
+  auto replace = receipt;
+  replace.save = saved;
+  replace.run(*stack, db, old, [] {});
+  auto prior = receipt.run(*stack, db, old, [] {});
+  KJ_REQUIRE(prior.has_value() && prior->position == saved->position &&
+      prior->endpoint->etag == saved->endpoint->etag && !receipt.run(*stack, db, boot, [] {}));
+}
+
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
     const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained,
     kj::LowLevelAsyncIoProvider*);
@@ -1732,6 +1753,7 @@ void nodePortTest(std::string_view mode) {
         grant.reset();
         instance = nullptr;
         KJ_REQUIRE(old.expired(), "original owner account survived teardown");
+        if (mode == "data-port-return") previousBoot(root, expected, scope);
         registerNode(2);
         auto freshRegistry = std::make_shared<NamespaceRevocations>();
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);

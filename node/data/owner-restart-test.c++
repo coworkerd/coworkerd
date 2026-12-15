@@ -87,10 +87,13 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
   std::optional<ReturnedWriter> resumed;
-  if (writer) {
-    resumed.emplace(*writer);
-    slot->reopen = [&](LocalPosition point) { return resumed->reopen(db, point); };
-  }
+  unsigned attempts = 0;
+  if (writer) resumed.emplace(*writer);
+  slot->reopen = [&](LocalPosition point) -> kj::Promise<std::optional<PinnedImage>> {
+    ++attempts;
+    if (resumed) return resumed->reopen(db, point);
+    return std::optional<PinnedImage>{};
+  };
   auto fs = kj::newDiskFilesystem();
   auto& dir = fs->getCurrent();
   auto log = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str())
@@ -130,7 +133,7 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
   saved->writeAll(KJ_ASSERT_NONNULL(reader)->readAllBytes());
   saved->sync();
   if (resumed) {
-    KJ_REQUIRE(resumed->cursor.has_value() && image->image->reused == slot->position &&
+    KJ_REQUIRE(attempts == 1 && resumed->cursor.has_value() && image->image->reused == slot->position &&
         resumed->next == image->image->recovered.database.pageCount + 1);
     probe::GuardedWrite guard(image->image->history, {db, image->cut}, *image->holder,
         *stream, policy, wait, grant.registration().tenantId, false);
@@ -184,7 +187,8 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
     auto evidence = OwnerFiles(*log, db, term, winner.shard.number).evidence();
     KJ_REQUIRE(evidence.published == 3 && evidence.exposed == 3);
   } else {
-    KJ_REQUIRE(!image->image->reused);
+    KJ_REQUIRE(!image->image->reused && (through != 2 || !attempts),
+        "offered the writer a position from another boot");
     image->evictOwner().wait(wait);
   }
   grant.release(term);
