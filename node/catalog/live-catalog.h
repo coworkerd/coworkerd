@@ -10,6 +10,7 @@
 #include "../invocation-rejection.h"
 
 #include <kj/debug.h>
+#include <kj/timer.h>
 
 namespace coworkerd::catalog {
 
@@ -23,7 +24,7 @@ inline CatalogLimits defaultCatalogLimits(uint64_t recheckMs, uint64_t maxTenant
 
 // One per node on the control loop. Supply the same checkedHeads result
 // to the catalog and the single change reader before loading default.
-// The caller owns the timer, writer discovery cadence and shutdown.
+// The caller owns the timer and cancels run() before draining on shutdown.
 template <typename Objects>
 class LiveCatalog final: private CatalogEvents, private kj::TaskSet::ErrorHandler {
 public:
@@ -117,7 +118,7 @@ public:
     batch = progress.batchVersion();
     try {
       co_await reader.poll(maxEntries, discover, recheck);
-      availability.pollFinished(PollOutcome::OK);
+      availability.pollFinished(markerFailed ? PollOutcome::FAILED : PollOutcome::OK);
     } catch (...) {
       availability.pollFinished(PollOutcome::FAILED);
       throw;
@@ -127,6 +128,37 @@ public:
   kj::Promise<void> recheckDue() {
     co_await checkMarker();
     co_await catalog.recheckDue();
+  }
+
+  // One control-loop timer. Each tick rechecks the marker even during a
+  // long change read. Discovery keeps its cursor across ticks. A blocked
+  // poll cannot defer resident verification or consume a full recheck.
+  kj::Promise<void> run(kj::Timer& timer, uint32_t intervalMs, uint32_t maxEntries) {
+    KJ_REQUIRE(running() && !driving && intervalMs && maxEntries, "invalid catalog driver");
+    driving = true;
+    KJ_DEFER(ready = false);
+    kj::TaskSet background(*this);
+    auto last = source.monotonicMs();
+    while (running()) {
+      co_await timer.afterDelay(intervalMs * kj::MILLISECONDS);
+      try {
+        co_await checkMarker();
+        markerFailed = false;
+      } catch (const kj::Exception& error) {
+        if (!running() || !isStorageFailure(error)) throw;
+        markerFailed = true;
+        availability.pollFinished(PollOutcome::FAILED);
+        continue;
+      }
+      auto now = source.monotonicMs();
+      bool due = now - last >= limits.recheckMs;
+      if (!polling) {
+        if (due) last = now;
+        background.add(poll(maxEntries, true, due));
+      } else if (due && !checkingResidents) {
+        background.add(checkResidents());
+      }
+    }
   }
 
   // Use at the accepting loop before selecting an asset or dispatching
@@ -180,7 +212,14 @@ private:
   std::map<std::string, RefreshTicket> assigned;
   uint64_t batch = 0;
   bool starting = false, ready = false, polling = false;
+  bool driving = false, checkingResidents = false, markerFailed = false;
   kj::TaskSet tasks{*this};
+
+  kj::Promise<void> checkResidents() {
+    checkingResidents = true;
+    KJ_DEFER(checkingResidents = false);
+    co_await catalog.recheckDue();
+  }
 
   bool admitsLoad() const override { return ledger.admitsLoad(); }
 
@@ -243,7 +282,8 @@ private:
 
   Tenant accept(uint64_t serial, Tenant candidate, uint64_t checkedAt) override {
     RefreshTicket ticket{candidate->manifest.tenantId, serial};
-    if (!progress.pending(ticket) || availability.status() == AvailabilityStatus::STOPPED) return {};
+    if (!progress.pending(ticket) || (driving && !ready) ||
+        availability.status() == AvailabilityStatus::STOPPED) return {};
     const auto next = checkedAt > UINT64_MAX - limits.recheckMs ? UINT64_MAX : checkedAt + limits.recheckMs;
     DeploymentProgress::Deadlines due;
     for (auto& proof: candidate->verified) due.emplace(proof.hostname, next);

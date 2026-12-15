@@ -453,10 +453,12 @@ struct Feed final: ChangeStore, DeploymentInvalidation {
   std::map<std::string, Change> records;
   bool gapA = false, outage = false, stalled = false;
   unsigned gaps = 0, headReads = 0;
+  kj::Promise<void>* headGate = nullptr;
   std::function<void()> onHeads;
   std::vector<std::string> released;
   kj::Promise<Cursor> heads() override {
     ++headReads;
+    if (headGate) co_await *std::exchange(headGate, nullptr);
     if (onHeads) onHeads();
     co_return Cursor{{a, 1}, {b, 1}};
   }
@@ -727,6 +729,88 @@ void stoppedStartup(kj::WaitScope& wait) {
     check(bucket.stopped() && store.reads.contains(key(TenantIdKey{"default", false})) == (step >= 3),
         "unexpected system tenant read across a stop");
   }
+}
+
+void catalogTimer(kj::WaitScope& wait) {
+  const auto marker = key(Marker::BUCKET);
+  const auto system = key(TenantIdKey{"default", false});
+  Node n(wait);
+  auto held = std::get<RuntimeRequest>(n.route(wait));
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto advance = [&](unsigned ms) {
+    n.source.now += ms;
+    timer.advanceTo(timer.now() + ms * kj::MILLISECONDS);
+  };
+  auto initial = n.feed.headReads;
+  auto reads = n.store.reads[system];
+  auto checks = n.store.reads[marker];
+  auto paused = kj::newPromiseAndFulfiller<void>();
+  n.feed.headGate = &paused.promise;
+  auto background = n.live.run(timer, 5, 8);
+  check(!background.poll(wait), "catalog timer returned at startup");
+  auto duplicate = n.live.run(timer, 5, 8);
+  check(duplicate.poll(wait), "started a second catalog driver");
+  refusedBucket([&] { duplicate.wait(wait); });
+  advance(4);
+  check(!background.poll(wait) && n.feed.headReads == initial && n.store.reads[marker] == checks,
+      "poll before deadline");
+  advance(1);
+  check(!background.poll(wait) && n.feed.headReads == initial + 1 && !n.feed.headGate &&
+      n.store.reads[marker] == checks + 2 && n.store.reads[system] == reads, "missing first scheduled poll");
+  advance(5);
+  check(!background.poll(wait) && n.feed.headReads == initial + 1 && n.store.reads[system] > reads &&
+      n.store.reads[marker] == checks + 4, "discovery delayed checks or overlapped another poll");
+  n.store.errors[marker] = {503, {}};
+  advance(5);
+  check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED,
+      "marker outage ended scheduling or passed unnoticed");
+  paused.fulfiller->fulfill();
+  check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED &&
+      std::holds_alternative<RuntimeRequest>(n.route(wait)), "old poll healed a marker outage or lost warm service");
+  auto before = n.feed.headReads;
+  advance(5);
+  check(!background.poll(wait) && n.feed.headReads == before, "read changes without a verified bucket");
+  n.store.errors.clear();
+  reads = n.store.reads[system];
+  advance(5);
+  check(!background.poll(wait) && n.feed.headReads > before && n.store.reads[system] > reads &&
+      n.live.health().status() == AvailabilityStatus::HEALTHY, "lost deferred full recheck or recovery");
+  auto late = kj::newPromiseAndFulfiller<void>();
+  n.feed.headGate = &late.promise;
+  advance(5);
+  check(!background.poll(wait) && !n.feed.headGate, "did not resume discovery");
+  n.store.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+  advance(5);
+  check(background.poll(wait), "incompatible marker did not terminate scheduling");
+  refusedBucket([&] { background.wait(wait); });
+  check(!late.fulfiller->isWaiting() && n.bucket.stopped() &&
+      n.live.health().status() == AvailabilityStatus::STOPPED &&
+      std::get<Refusal>(n.route(wait)).status == 503 && held.worker() == "site", "missed terminal marker change");
+
+  Node stopped(wait);
+  auto admitted = std::get<RuntimeRequest>(stopped.route(wait));
+  stopped.store.publish(active("b"));
+  stopped.store.delay = key(TenantIdKey{"b", false});
+  auto cold = kj::newPromiseAndFulfiller<void>();
+  auto pending = [&] {
+    auto run = stopped.live.run(timer, 5, 8);
+    check(!run.poll(wait), "catalog stopped on start");
+    auto initial = stopped.store.reads[system];
+    stopped.source.now += 5;
+    timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
+    check(!run.poll(wait) && !stopped.feed.gaps && stopped.store.reads[system] == initial,
+        "full recheck before the resident deadline");
+    stopped.store.gate = &cold.promise;
+    auto pending = stopped.live.tenants().byId("b");
+    check(!pending.poll(wait) && !stopped.store.gate, "missing read during shutdown");
+    return pending;
+  }();
+  cold.fulfiller->fulfill();
+  check(std::get<LookupError>(pending.wait(wait)) == LookupError::STORAGE_UNAVAILABLE &&
+      !stopped.live.consumers().current("b"), "installed a late publication after shutdown");
+  stopped.live.drain().wait(wait);
+  check(std::get<Refusal>(stopped.route(wait)).status == 503 && admitted.worker() == "site",
+      "shutdown admitted work or revoked a held version");
 }
 
 void markerChecks(kj::WaitScope& wait) {
@@ -1723,6 +1807,7 @@ int main(int argc, char** argv) {
   usageAdmission(wait);
   stoppedStartup(wait);
   markerChecks(wait);
+  catalogTimer(wait);
   delayedRefresh(wait);
   liveAdmission(wait);
   requiredPolicy(wait);
