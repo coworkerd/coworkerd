@@ -653,9 +653,15 @@ Only the internal tool changes the system tenant's manifest.
   rereads H under A's original reservation, even in the exhausted window.
   B's charge stands. A checks the exact sequence and claim number in red's
   active manifest and selects red on success. That makes three claim reads
-  for two reservations. Ordinary traffic needs at most one such recheck
-  when a first claim arrives while A waits. Each further recheck requires
-  another control-plane write changing H's claim during that request.
+  for two reservations. A first claim arriving while A waits ordinarily
+  causes one recheck.
+- A new announcement can invalidate a recheck even when the claim is
+  unchanged. For example, let A alone check H and wait for blue. Announce
+  red's first claim, then pause A's recheck while it reads red's manifest.
+  Repeat the add under section 6.2, step 6. The claim keeps its sequence
+  and number. When the node sees H announced again at a new change-list
+  position (section 7.1), discard the pending result and read H again.
+  A makes three claim reads in all under its original reservation.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets

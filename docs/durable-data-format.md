@@ -446,19 +446,29 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 
 **Superseded records.** Once a later term of the shard is open, a returning
 partner may settle an old record locally if a non-owner read of that database
-under section 3 proves that the record can no longer affect replay. The
-selected chain must contain either a higher-term cut starting at or before
-the record's position or a verified, eligible higher-term snapshot covering
-that position. A later term alone, a cut outside the chain, a matching
-commit number or a missing file is insufficient.
+under section 3 proves that the record can no longer affect replay.
+Require one of the following proofs.
 
-For example, a partner holds unconfirmed commit 2 of term T without the
-page size at 1. Other partners complete the handover. The successor opens
-term U, cuts at 2, writes a different commit 2 and snapshots through 2. The files
-ending at 1 are pruned. The selected cut excludes T's commit 2. Even
-after that cut is pruned under section 6.5, the verified snapshot supplies
-the history through 2, so the partner need not reconstruct 1 or upload
-T's record.
+- A higher-term cut on the selected chain starts at or before the record.
+- A verified, eligible higher-term snapshot on the selected chain covers
+  the record's position.
+- The record lies after the end of a verified higher-term snapshot that
+  counts under section 3, rule 4. The snapshot's line excludes the old
+  record even if replay starts from another snapshot.
+
+A later term alone, a cut outside the chain, a matching commit number
+or a missing file is insufficient.
+
+For example, term T has three partners and requires two confirmations.
+Only partner P holds unpublished commits 2 and 3, without the page size
+at 1. The other two partners complete the handover. The successor opens
+term U, cuts at 2, writes a different commit 2 and takes a snapshot
+through 2. The selected cut excludes both old records. After retention,
+the files ending at 1 and the cut are pruned. P returns, verifies U's
+snapshot, persists settlement for T's 2, reclaims it and restarts.
+The snapshot covers position 2 and its line excludes T's 3. After
+repeating the read, P can settle 3 without reconstructing 1, publishing
+either old record or waiting for U to write again.
 
 Persist the settlement for that database, term and position locally before
 reclaiming the record. This creates no bucket object, proves no publication
