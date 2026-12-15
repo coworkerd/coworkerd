@@ -100,11 +100,16 @@ test bound is not a minimum system requirement or a promise of delivery under me
 
 `websocket-local-placement` and `tenant-log-delivery` share a single-node project in that order.
 Placement needs fresh close counters. It rotates the sole ordinary process, waits for the WebSocket
-counts to return to zero and checks that the replacement serves requests. Log delivery uses a
-different tenant and checks the process generation and CPU termination count relative to each call.
-It runs last because its proxy replaces the node's source socket. If placement fails, the runner
-records the failure and tears down the project before starting log delivery in a fresh one.
-Selecting either case by name runs only that case.
+counts to return to zero and checks that the replacement serves requests.
+
+Log delivery uses a different tenant. For the delayed call, the test checks that the log row's
+`processId` matches the value recorded before the call. Only the bounded and cancelled calls
+check that the process generation and PID stay the same. The CPU termination count must stay
+the same for the bounded call and increase by one for the cancelled call.
+
+Log delivery runs last because its proxy replaces the node's source socket. If placement fails,
+the runner records the failure and tears down the project before starting log delivery in a
+fresh one. Selecting either case by name runs only that case.
 
 ### Busy WebSocket handoff
 
