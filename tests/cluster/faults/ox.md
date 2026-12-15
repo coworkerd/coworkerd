@@ -1,11 +1,50 @@
 # Data path observations for the isolated cluster
 
 The helpers in [ox.mjs](ox.mjs) run with the [shared barriers](README.md).
-They cover the receiving side and inspection of bucket names. The running
-daemon still lacks the data path producers. A passing helper test does
-not establish takeover, local reuse or recovery after a host restart.
+The isolated native worker exercises first open and a single-owner write.
+The running daemon still needs the service and partner hooks. Results from
+this worker alone cannot establish takeover or recovery after a host restart.
 
-## Available now
+## First open on a disposable bucket
+
+Build `coworkerd-data-ox-open`. Run [oxOpen](ox-open.mjs) from a fixture
+with its own loopback S3 server, an `ox-` bucket and an empty private
+working directory. Provision the expected bucket once under exclusion.
+Install the root history and a typed, unreleased OPEN for a one-shard
+namespace with owner `owner`, node epoch 1 and no partners. Keep the
+lease and membership fixed for the duration of this isolated check.
+
+```js
+const position = oxPosition({ database, requestId });
+const cut = barriers.hold(barriers.step('owner', 'cut-after', position, attempt));
+const opened = oxOpen(binary, barriers, {
+  node: 'owner', requestId, database, attempt, instance, term, directory,
+  bucket: { port, name, accessKey, secretKey, format, clusterId },
+});
+const { start } = await Promise.race([cut.reached, opened]);
+cut.release();
+await opened;
+```
+
+Use the hold only on a new cut. A new worker reading an existing answer
+reports `cut-answer` without a PUT. The pipe belongs to one worker and
+attempt. Acknowledgements resume the matching event only. Each LIST
+page and conditional range carries the parent position and open attempt.
+The worker checks the bucket identity, selects history with the native
+planner and stages the verified pages before `serve`. Open
+`opened.sqlite` read-only after successful exit to check SQL independently.
+
+For a write, place the kernel's next commit in `next.frames` (WAL frames
+without the file header) in that directory and pass `write: true`. The
+worker requires an existing verified image. Compare `delivered.frames`
+and the `commit` checksums with the kernel capture. Hold
+`small-log-before` to inspect the bucket after `confirmed`, then release
+it and wait for `small-log-after`. The first file remains the pre-write
+image. Use a fresh directory and a new attempt to read back the published
+log and check the new SQL result. Keep frame bytes and bucket credentials
+out of the event trace. No test listener is installed in the node.
+
+## Inspecting names
 
 Build the test target `coworkerd-data-ox-keys`. Give `oxKeys(binary, names,
 { signal })` the path to that executable and the exact names from one page of

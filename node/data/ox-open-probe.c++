@@ -1,0 +1,216 @@
+// Isolated worker for the cluster fixture. The parent owns the disposable
+// bucket and the image directory. The node executable has no test channel.
+#include "open-image.h"
+#include "owner-stream.h"
+#include "bucket-terms.h"
+#include "support.h"
+
+#include <kj/async-io.h>
+#include <iostream>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::data;
+
+std::string line() {
+  std::string value;
+  KJ_REQUIRE(bool(std::getline(std::cin, value)) && !value.empty(), "test pipe closed");
+  return value;
+}
+
+struct Disk final: LocalDatabase {
+  Term term{};
+  std::optional<File> intent, answered;
+  std::optional<LocalPosition> position;
+  bool served = false;
+  bool openAndLeased(Term expected) const override { return expected == term; }
+  std::optional<File> sentCut(Term expected) const override {
+    KJ_REQUIRE(expected == term);
+    return intent;
+  }
+  void rememberCut(File file) override {
+    KJ_REQUIRE(!intent || *intent == file);
+    intent = file;
+  }
+  void acknowledgeCut(File file) override {
+    KJ_REQUIRE(intent == file);
+    answered = file;
+  }
+  bool continuousSinceCut() const override { return answered.has_value(); }
+  std::optional<LocalPosition> recorded() override { return position; }
+  bool truncateAndVerify(LocalPosition) override { return false; }
+  void reset() override { KJ_FAIL_REQUIRE("unexpected prior image"); }
+  kj::Promise<Verification> apply(FileKey, const ltx::Codec&) override {
+    KJ_FAIL_REQUIRE("the staged worker owns certificate and page verification");
+  }
+  void save(LocalPosition value) override { position = value; }
+  void serve() override {
+    KJ_REQUIRE(position.has_value() && position->term == term && answered && !served);
+    served = true;
+  }
+};
+
+// One actual kernel delivery in the isolated single-owner fixture. The
+// frame copy is private to the case and never goes on the event pipe.
+struct Delivery final: OwnerIO {
+  Disk& local;
+  const kj::Directory& directory;
+  const kj::File& image;
+  OpenBoundary& open;
+  PublicationPoint prefix;
+  uint64_t number = 0, before = 0, after = 0;
+
+  Delivery(Disk& local, const kj::Directory& directory, const kj::File& image,
+      OpenBoundary& open, PublicationPoint prefix)
+      : local(local), directory(directory), image(image), open(open), prefix(std::move(prefix)) {}
+
+  uint64_t recordBytes(const CommitFrames& data) const override { return data.frames.size(); }
+  bool openAndLeased(const TermRecord& record) const override {
+    return local.openAndLeased({WRITE_GENERATION, record.number});
+  }
+  uint64_t monotonicMs() const override { return 1; }
+  kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }
+  kj::Promise<void> flush(const Commit& commit) override {
+    KJ_REQUIRE(commit.database == prefix.image.database && commit.term == local.term);
+    number = commit.number;
+    before = commit.preChecksum;
+    after = commit.postChecksum;
+    co_await open.emit({"commit", {}, {}, 0, 0, number, before, after, commit.payload.pageSize});
+    auto copy = directory.openFile(kj::Path({"delivered.frames"}), kj::WriteMode::CREATE);
+    copy->writeAll(kj::arrayPtr(commit.payload.frames.data(), commit.payload.frames.size()).asBytes());
+    copy->sync();
+    directory.sync();
+  }
+  std::string oldPage(uint64_t through, uint32_t page) override {
+    KJ_REQUIRE(through == prefix.image.through && page && page <= prefix.image.pageCount);
+    std::string bytes(prefix.image.pageSize, 0);
+    auto buffer = kj::arrayPtr(reinterpret_cast<kj::byte*>(bytes.data()), bytes.size());
+    KJ_REQUIRE(image.read(uint64_t(page - 1) * bytes.size(), buffer) == bytes.size());
+    return bytes;
+  }
+  kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
+  kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_UNREACHABLE; }
+  void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
+};
+
+void run() {
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  ObjectStoreConfig config;
+  auto port = line();
+  KJ_REQUIRE(port.find_first_not_of("0123456789") == std::string::npos);
+  config.endpoint = "http://127.0.0.1:" + port;
+  config.bucket = line();
+  KJ_REQUIRE(config.bucket.starts_with("ox-"), "expected disposable test bucket");
+  config.accessKey = line();
+  config.secretKey = line();
+  state::Bucket expected{std::stoull(line()), line()};
+  auto ns = line(), object = line();
+  Database db{{ns, object}, 0};
+  Shard shard{ns, shardOf(object, 1)};
+  auto instance = line();
+  Term epoch{WRITE_GENERATION, std::stoull(line())};
+  auto action = line();
+  KJ_REQUIRE(action == "open" || action == "write");
+  ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
+  auto check = [&]() -> kj::Promise<void> {
+    auto response = co_await objects.get(state::key(state::Marker::BUCKET));
+    KJ_REQUIRE(response.status == 200 && state::decodeBucket(response.bytes) == expected,
+        "wrong bucket at first open");
+  };
+  check().wait(wait);
+  Disk local;
+  local.term = epoch;
+  ShardOpenings holder(shard, 1, epoch);
+  TermChecks checks{};
+  checks.live = [&] { return holder.owns(db, epoch); };
+  BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, {"owner", 1}, checks);
+  auto latest = [&](Term candidate) -> kj::Promise<bool> {
+    auto latest = co_await terms.latest(shard);
+    if (!latest || latest->number != candidate.number || latest->instance != instance ||
+        latest->owner.nodeId != "owner" || latest->owner.nodeEpoch != 1) co_return false;
+    if ((co_await terms.start(shard, candidate.number)) != Start::OPEN) co_return false;
+    co_return !(co_await terms.release(shard, candidate.number));
+  };
+  KJ_REQUIRE(latest(epoch).wait(wait), "missing OPEN grant");
+  BucketOpenStore store(objects, local, db, epoch, expected, latest, holder);
+
+  // One process per isolated recovery worker. A delayed receipt can only
+  // block this worker. The parent associates the channel with one attempt.
+  unsigned next = 0;
+  auto observe = [&](OpenEvent event) -> kj::Promise<void> {
+    auto id = std::to_string(++next);
+    std::cout << "{\"operation\":\"" << event.operation << "\",\"receiptId\":\"" << id
+              << "\",\"detail\":{\"instance\":\"" << jsonEscape(instance) << "\",\"term\":\""
+              << epoch.number << "\",\"key\":\"" << jsonEscape(event.name) << "\",\"etag\":\""
+              << jsonEscape(event.validator) << "\",\"offset\":\"" << event.offset
+              << "\",\"size\":\"" << event.size << "\",\"through\":\"" << event.through
+              << "\",\"preChecksum\":\"" << event.preChecksum << "\",\"postChecksum\":\""
+              << event.postChecksum << "\",\"pageSize\":" << event.pageSize << "}}"
+              << std::endl;
+    KJ_REQUIRE(line() == id, "foreign test receipt");
+    co_return;
+  };
+  OpenBoundary boundary(db, epoch, holder, local, check, observe);
+  auto directory = boundary.select(store).wait(wait);
+  auto fs = kj::newDiskFilesystem();
+  auto nextImage = fs->getCurrent().replaceFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
+  auto image = stageOpening(directory, db, boundary, objects, nextImage->get(), wait);
+  local.save({epoch, image.plan().through, image.checksum()});
+  if (action == "write") {
+    auto record = terms.latest(shard).wait(wait);
+    KJ_REQUIRE(record.has_value() && record->partners.empty() && !record->confirmations &&
+        latest(epoch).wait(wait) && image.boundary());
+    auto prefix = *image.boundary();
+    prefix.term = epoch;
+    Delivery delivery(local, fs->getCurrent(), nextImage->get(), boundary, {prefix, image.checksum()});
+    auto pinned = [&](const ltx::Page& visit) {
+      auto lock = 0x40000000u / prefix.pageSize + 1;
+      for (uint64_t n = 1; n <= prefix.pageCount; ++n) {
+        if (n != lock) visit(n, delivery.oldPage(prefix.through, n));
+      }
+    };
+    auto recovered = recoverImage(*local.position, prefix.pageSize, prefix.pageCount, pinned);
+    auto budget = makeNodeUploadBudget();
+    PublicationHooks hooks{};
+    hooks.point = [&](uint64_t n) {
+      KJ_REQUIRE(n == prefix.through);
+      return delivery.prefix;
+    };
+    hooks.latest = latest;
+    UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
+    OwnerStream stream(image, *record, {}, holder, objects, expected, delivery, *budget,
+        defaultPendingLimits(1000), policy, std::move(hooks), std::move(recovered), directory.objects);
+    boundary.serve(store, image).wait(wait);
+    auto frames = fs->getCurrent().openFile(kj::Path({"next.frames"}))->readAllBytes();
+    CommitFrames payload{2000, prefix.pageSize,
+        std::string(reinterpret_cast<const char*>(frames.begin()), frames.size())};
+    auto ticket = std::get<Ticket>(stream.owner().reserve(delivery.recordBytes(payload)));
+    auto answer = stream.owner().append(std::move(ticket), std::move(payload), 1000).wait(wait);
+    KJ_REQUIRE(answer == Confirmation::CONFIRMED);
+    boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
+    FileKey file{db, {File::SMALL_LOG, delivery.number, delivery.number, epoch}};
+    stream.publish(file, [&](OpenEvent event) { return boundary.emit(std::move(event)); }).wait(wait);
+    KJ_REQUIRE(stream.owner().unuploaded(0, 1).empty());
+  } else {
+    boundary.serve(store, image).wait(wait);
+  }
+  KJ_REQUIRE(local.served);
+  nextImage->commit();
+}
+}  // namespace
+
+int main() {
+  try {
+    run();
+  } catch (const kj::Exception& error) {
+    auto name = std::string_view(error.getFile());
+    std::cerr << "isolated first open failed at " << name.substr(name.find_last_of('/') + 1)
+              << " line " << error.getLine() << std::endl;
+    return 1;
+  } catch (...) {
+    // Do not log input, request headers or the staged database.
+    std::cerr << "isolated first open failed" << std::endl;
+    return 1;
+  }
+}

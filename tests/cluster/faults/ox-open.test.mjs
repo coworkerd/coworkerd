@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { withBarriers } from './barriers.mjs';
+import { oxPosition } from './ox.mjs';
+import { oxOpen } from './ox-open.mjs';
+
+// The process test only exercises framing, holds and teardown. The bucket
+// case runs the native worker against an independently provisioned store.
+const database = { namespaceId: 'ns', objectId: 'object', number: 0 };
+const work = { database, requestId: 'one' };
+const bucket = { port: 1, name: 'ox-disposable', format: '1', clusterId: 'expected',
+  accessKey: 'fixture-only', secretKey: 'never-in-trace' };
+
+async function fixture(t, mode = 'open') {
+  const directory = await mkdtemp(join(tmpdir(), 'open-worker-'));
+  t.after(() => rm(directory, { force: true, recursive: true }));
+  const worker = join(directory, 'worker.mjs');
+  await writeFile(worker, `#!/usr/bin/env node
+import { createInterface } from 'node:readline';
+import assert from 'node:assert/strict';
+const lines = createInterface({input:process.stdin})[Symbol.asyncIterator]();
+const input = [];
+while (input.length < 11) input.push((await lines.next()).value);
+const mode = ${JSON.stringify(mode)};
+let index = 0;
+const ops = ['first-open', 'cut-before', 'cut-after', 'cut-answer', 'read', 'serve'];
+if (mode === 'early') ops.splice(4, 0, 'commit');
+if (mode === 'unanswered') ops.splice(3, 1);
+if (input[10] === 'write') ops.push('commit', 'confirmed', 'small-log-before', 'small-log-after');
+if (mode === 'missing') ops.pop();
+for (const operation of ops) {
+  const receiptId = String(++index);
+  const detail = {instance:input[8],term:input[9],key:'cut',through:'3',etag:'"exact"',offset:'7',size:'19'};
+  if (index === 3 && mode === 'late') detail.instance = 'old';
+  if (index === 3 && mode === 'term') detail.term = '1';
+  if (index === 3 && mode === 'other') detail.key = 'other';
+  if (operation === 'commit') Object.assign(detail, {preChecksum:'1', postChecksum:'2', pageSize:4096});
+  console.log(JSON.stringify({operation,receiptId:mode === 'repeat' && index === 3 ? '2':receiptId,detail}));
+  const reply = await lines.next();
+  if (reply.done) process.exit(1);
+  assert.equal(reply.value,receiptId);
+}
+process.exit(0);
+`, { mode: 0o700 });
+  return { worker, options: { ...work, bucket, node: 'owner', attempt: 1,
+    instance: 'live', term: 18446744073709551615n, directory } };
+}
+
+test('an isolated worker waits for the exact receipt and keeps ranges scoped to the open', async t => {
+  const { worker, options } = await fixture(t);
+  await withBarriers('pipe', async b => {
+    const position = oxPosition(work);
+    const hold = b.hold(b.step('owner', 'cut-after', position, 1));
+    const open = oxOpen(worker, b, options);
+    assert.equal((await Promise.race([hold.reached, open])).start, 3n);
+    assert.ok(!b.events.some(e => e.step.operation === 'cut-answer'));
+    hold.release();
+    await open;
+    const rows = b.events.filter(e => e.action === 'reach');
+    assert.deepEqual(rows.map(e => e.step.operation), ['first-open', 'cut-before', 'cut-after', 'cut-answer', 'read', 'serve']);
+    const range = rows[4];
+    assert.notEqual(range.step.position, position);
+    assert.equal(range.detail.parent, position);
+    assert.equal(range.detail.openAttempt, 1);
+    assert.deepEqual([range.detail.begin, range.detail.end], [7, 26]);
+    assert.equal(rows.at(-1).detail.term, options.term);
+    for (const row of rows) {
+      assert.ok(!Object.values(row.detail).includes(bucket.secretKey));
+    }
+  });
+});
+
+test('a stale, repeated or incomplete exchange cannot resume a first open', async t => {
+  for (const mode of ['late', 'term', 'repeat', 'other', 'early', 'unanswered']) {
+    const { worker, options } = await fixture(t, mode);
+    await withBarriers(mode, async b => {
+      await assert.rejects(oxOpen(worker, b, options), /foreign worker|foreign term|out-of-order|different cut|write before service|missing cut answer/);
+      assert.ok(!b.events.some(e => e.step.operation === 'serve'));
+    });
+  }
+});
+
+test('the write attempt requires a complete publication response after service', async t => {
+  for (const mode of ['complete', 'missing']) {
+    const { worker, options } = await fixture(t, mode);
+    await withBarriers(mode, async b => {
+      const open = oxOpen(worker, b, { ...options, write: true });
+      if (mode === 'missing') {
+        await assert.rejects(open, /before completing/);
+      } else {
+        await open;
+        const rows = b.events.filter(e => e.action === 'reach');
+        assert.deepEqual(rows.slice(-4).map(e => e.step.operation),
+          ['commit', 'confirmed', 'small-log-before', 'small-log-after']);
+        assert.equal(rows.at(-4).detail.postChecksum, 2n);
+        assert.equal(rows.at(-1).detail.number, 3n);
+      }
+    });
+  }
+});

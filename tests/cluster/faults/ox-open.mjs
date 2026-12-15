@@ -1,0 +1,106 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { createInterface } from 'node:readline';
+import { oxPosition, oxReceiver } from './ox.mjs';
+
+// Use one pipe for one isolated recovery worker and one immutable open.
+// The disposable bucket credentials are never part of the barrier trace,
+// command line or child environment. The input directory belongs to the
+// fixture. A replacement process always gets a different attempt.
+export async function oxOpen(binary, barriers, {
+  node, requestId, database, attempt, instance, term, directory, bucket, write = false,
+}) {
+  assert.equal(database.number, 0, 'this probe opens a root');
+  const work = { requestId, database };
+  const parent = oxPosition(work);
+  const input = [bucket.port, bucket.name, bucket.accessKey, bucket.secretKey, bucket.format,
+    bucket.clusterId, database.namespaceId, database.objectId, instance, term, write ? 'write' : 'open'];
+  assert.ok(input.every(v => v != null && String(v) && !/[\r\n\0]/.test(v)), 'invalid worker input');
+  assert.ok(/^ox-[a-z0-9-]+$/.test(bucket.name), 'expected disposable bucket');
+  const channel = oxReceiver(barriers, node);
+  const child = spawn(binary, [], { cwd: directory, stdio: ['pipe', 'pipe', 'inherit'],
+    env: { PATH: process.env.PATH }, signal: barriers.signal });
+  const closed = once(child, 'close');
+  // An early spawn failure or disconnect can race a held observation.
+  closed.then(channel.close, channel.close);
+  child.stdin.on('error', () => channel.close());
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  try {
+    child.stdin.write(input.join('\n') + '\n');
+    let sequence = 0;
+    let served = false, answered = false, cut;
+    const publication = ['commit', 'confirmed', 'small-log-before', 'small-log-after'];
+    const tail = write ? [...publication] : [];
+    for await (const line of lines) {
+      const { receiptId, operation, detail } = JSON.parse(line);
+      assert.equal(receiptId, String(++sequence), 'out-of-order open event');
+      assert.equal(detail.instance, instance, 'foreign worker');
+      assert.equal(detail.term, String(term), 'foreign term');
+      if (sequence === 1) assert.equal(operation, 'first-open', 'missing open trigger');
+      if (served) assert.equal(operation, tail.shift(), 'invalid post-open sequence');
+      else assert.ok(!publication.includes(operation), 'write before service');
+      if (operation === 'cut-before') cut = detail.key;
+      if (operation === 'cut-after' || (operation === 'cut-answer' && cut)) {
+        assert.equal(detail.key, cut, 'different cut');
+      }
+      if (operation === 'cut-answer') answered = true;
+      if (operation === 'read' || operation === 'serve') assert.ok(answered, 'missing cut answer');
+      const part = ['read', 'listing'].includes(operation) ? receiptId : undefined;
+      const position = part ? oxPosition({ ...work, part }) : parent;
+      const step = barriers.step(node, operation, position, attempt);
+      const value = { instance, term: BigInt(detail.term), key: detail.key };
+      if (part) Object.assign(value, { parent, openAttempt: attempt });
+      switch (operation) {
+        case 'first-open': value.trigger = 'request'; break;
+        case 'listing':
+          value.offset = Number(detail.offset);
+          value.count = Number(detail.size);
+          break;
+        case 'read':
+          value.begin = Number(detail.offset);
+          value.end = value.begin + Number(detail.size);
+          assert.ok(Number.isSafeInteger(value.begin) && value.begin >= 0 &&
+            Number.isSafeInteger(value.end) && value.end > value.begin && detail.etag, 'bad range');
+          value.etag = detail.etag;
+          break;
+        case 'cut-before':
+        case 'cut-after':
+        case 'cut-answer':
+          value.start = BigInt(detail.through);
+          break;
+        case 'serve':
+          value.through = BigInt(detail.through);
+          served = true;
+          break;
+        case 'commit':
+          value.preChecksum = BigInt(detail.preChecksum);
+          value.postChecksum = BigInt(detail.postChecksum);
+          value.pageSize = detail.pageSize;
+          value.number = BigInt(detail.through);
+          break;
+        case 'confirmed':
+          value.number = BigInt(detail.through);
+          value.outcome = 'CONFIRMED';
+          break;
+        case 'small-log-before':
+        case 'small-log-after':
+          value.number = BigInt(detail.through);
+          break;
+        default: throw new Error('unexpected open event');
+      }
+      const reply = await channel.receive({ step, receiptId, detail: value });
+      assert.ok(reply && !child.stdin.destroyed, 'closed open channel');
+      child.stdin.write(reply.receiptId + '\n');
+    }
+    const [code] = await closed;
+    assert.equal(code, 0, 'first open failed');
+    assert.ok(served && !tail.length, 'worker exited before completing the open');
+  } finally {
+    channel.close();
+    lines.close();
+    child.stdin.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed.catch(() => {});
+  }
+}
