@@ -4,6 +4,7 @@
 #include "state/namespaces.h"
 #include <atomic>
 #include "process-writers.h"
+#include "../durable-log.h"
 
 namespace coworkerd::data {
 
@@ -11,7 +12,7 @@ class NamespaceRevocations;
 
 // Supplied by the process registration, never decoded from the child.
 struct WriterDispatch {
-  uint32_t pid;
+  std::string processId;
   uint64_t generation;
   uint64_t dataEpoch;
   UploadPolicy policy;
@@ -53,7 +54,12 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
   kj::Promise<void> install(Opening);
-  kj::Promise<void> serve(uint32_t pid, uint64_t generation, kj::OwnFd);
+  kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
+  kj::Promise<void> reaped(std::string channel);
+  kj::Promise<void> rotate(const std::string& channel);
+  DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
+      uint64_t generation, std::string definition);
+  void release(uint64_t hold, bool sent);
   kj::Promise<void> attached(Opening);
   kj::Promise<uint64_t> drain(Opening);
   void forget(Opening);
@@ -61,14 +67,21 @@ public:
 private:
   struct Writer;
   struct Process;
-  Process& process(uint32_t pid, uint64_t generation);
+  struct Request {
+    std::shared_ptr<Process> child;
+    std::string key;
+  };
   DurableLog& log;
   kj::Timer& timer;
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
   GrowthAccount growth;
   std::map<std::string, std::unique_ptr<Writer>> streams;
-  std::map<std::pair<uint32_t, uint64_t>, std::unique_ptr<Process>> children;
+  // One high-water mark per process pool slot. An exit or drain from
+  // any older generation must never reach a replacement.
+  std::map<std::string, uint64_t> generations;
+  std::map<std::string, std::shared_ptr<Process>> children;
+  std::map<uint64_t, Request> requests;
 };
 
 }  // namespace coworkerd::data

@@ -1,4 +1,7 @@
 #include "process-writers.h"
+#include <set>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
 
 namespace coworkerd::data {
 namespace {
@@ -169,10 +172,73 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   kj::PromiseFulfillerPair<void> failure = kj::newPromiseAndFulfiller<void>();
   std::map<uint64_t, Lane> deliveries;
   kj::ForkedPromise<void> output = kj::Promise<void>(kj::READY_NOW).fork();
+  std::function<void()> closed;
+  std::set<uint64_t> asked;
+  bool draining = false, ended = false, broken = false;
+  std::string tail;
+  size_t at = 0;
+  kj::Canceler io;
   kj::TaskSet tasks{*this};
 
   Channel(ProcessWriters& process, kj::AsyncIoStream& socket, std::function<uint64_t()> deadline)
       : process(process), socket(socket), deadline(std::move(deadline)) {}
+
+  // A tryRead with minimum one never holds an invisible partial
+  // header. Let ready continuations run before taking this snapshot.
+  // Another holder of the child end cannot delay exit or add a suffix.
+  void reaped() {
+    KJ_REQUIRE(!ended);
+    int fd = KJ_ASSERT_NONNULL(socket.getFd());
+    int bytes = 0;
+    KJ_SYSCALL(::ioctl(fd, FIONREAD, &bytes));
+    KJ_REQUIRE(bytes >= 0);
+    tail.resize(size_t(bytes));
+    size_t used = 0;
+    while (used < tail.size()) {
+      auto n = ::recv(fd, tail.data() + used, tail.size() - used, MSG_DONTWAIT);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      used += size_t(n);
+    }
+    tail.resize(used);
+    ended = true;
+    io.cancel("durable process reaped");
+  }
+
+  kj::Promise<size_t> fill(char* dst, size_t size) {
+    size_t used = 0;
+    while (used < size) {
+      if (ended) {
+        auto n = tail.copy(dst + used, size - used, at);
+        at += n;
+        co_return used + n;
+      }
+      try {
+        auto n = co_await io.wrap(socket.tryRead(dst + used, 1, size - used));
+        if (!n) break;
+        used += n;
+      } catch (...) {
+        if (!ended) throw;
+      }
+    }
+    co_return used;
+  }
+
+  void checkDrained() {
+    if (!draining || ended || broken || !process.ready() || !closed) return;
+    if (process.bindings.empty()) {
+      auto signal = std::exchange(closed, {});
+      signal();
+      return;
+    }
+    for (auto& [id, slot]: process.opens) {
+      if (slot->route.facet || !slot->receiver.get() || !asked.insert(id).second) continue;
+      Output request;
+      request.byte(6);  // MSG_CLOSE_ASKED
+      request.id(id);
+      tasks.add(send(nullptr, std::move(request.bytes)));
+    }
+  }
 
   void taskFailed(kj::Exception&& error) override {
     if (failure.fulfiller->isWaiting()) failure.fulfiller->reject(kj::mv(error));
@@ -182,9 +248,18 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     frame.word(reply.size());
     frame.bytes += reply;
     co_await kj::mv(previous);
+    if (ended || broken) co_return;
     KJ_REQUIRE(process.ready() && (!authority || (!authority->closed && authority->image.writerCurrent())),
         "writer fenced before answer");
-    co_await socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes());
+    try {
+      co_await io.wrap(socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes()));
+    } catch (kj::Exception& error) {
+      if (ended) co_return;
+      if (error.getType() != kj::Exception::Type::DISCONNECTED) throw;
+      // Failure to return an ACK must not discard later complete
+      // messages already sent by the child.
+      broken = true;
+    }
   }
   kj::Promise<void> send(Slot* authority, std::string reply) {
     if (reply.empty()) return kj::READY_NOW;
@@ -198,6 +273,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     lane.queued -= bytes;
     auto reply = co_await process.receive(std::move(body), until);
     if (!bytes) lane.recording = false;
+    if (lane.closing && slot.closed) checkDrained();
     co_await send(&slot, std::move(reply));
   }
 
@@ -208,9 +284,13 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       // payload, including deliveries queued behind earlier flushes,
       // must fit this one open's settled reservations.
       char header[13];
-      auto n = co_await socket.tryRead(header, sizeof(header), sizeof(header));
+      auto n = co_await fill(header, sizeof(header));
       if (!n) break;
-      KJ_REQUIRE(n == sizeof(header), "truncated writer header");
+      if (n < sizeof(header)) {
+        if (!tasks.isEmpty()) co_await tasks.onEmpty();
+        KJ_REQUIRE(ended, "truncated writer header");
+        break;
+      }
       Input head{{header, sizeof(header)}};
       auto length = head.word();
       auto type = head.byte();
@@ -237,7 +317,11 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       }
       std::string body(header + 4, 9);
       body.resize(length);
-      co_await socket.read(kj::arrayPtr(body.data() + 9, length - 9).asBytes());
+      if (co_await fill(body.data() + 9, length - 9) != length - 9) {
+        if (!tasks.isEmpty()) co_await tasks.onEmpty();
+        KJ_REQUIRE(ended, "truncated writer body");
+        break;
+      }
       if (type == 2 || type == 7) {
         auto& lane = deliveries[id];
         auto& slot = *process.opens.at(id);
@@ -261,6 +345,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           Input action{std::string_view(body).substr(9)};
           binding = action.id();
           auto op = static_cast<Action>(action.byte());
+          if (op == Action::SELECT) {
+            if (ended || broken) continue;
+            KJ_REQUIRE(!draining, "writer channel is closing");
+          }
           if (op != Action::SELECT) {
             auto& slot = *process.bindings.at(binding);
             if (slot.open) {
@@ -282,11 +370,12 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         co_await send(authority, std::move(reply));
         // The bucket selection is not the child's first successful
         // open. Report only a fully verified and answered ATTACH.
-        if (attached && authority->attached.get()) {
+        if (attached && !ended && !broken && authority->attached.get()) {
           KJ_REQUIRE(authority->receiver.get() && authority->image.writerCurrent());
           authority->attached->fulfill();
           authority->attached = nullptr;
         }
+        if (attached || type == 1 || type == 13) checkDrained();
       }
     }
     if (!tasks.isEmpty()) co_await tasks.onEmpty();
@@ -298,7 +387,30 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
   KJ_REQUIRE(!negotiated && !stopped);
   KJ_DEFER(disconnect());
   Channel channel(*this, socket, std::move(deadline));
+  running = &channel;
+  KJ_DEFER(running = nullptr);
   co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+}
+
+bool ProcessWriters::available(const WriterRoute& route) const {
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  return it != routes.end() && it->second->route == route && !it->second->closed;
+}
+
+bool ProcessWriters::failed() const {
+  return stopped || (running && running->broken);
+}
+
+void ProcessWriters::reaped() {
+  if (running) running->reaped();
+}
+
+void ProcessWriters::drain(std::function<void()> closed) {
+  if (!running) return;
+  KJ_REQUIRE(!running->draining);
+  running->draining = true;
+  running->closed = std::move(closed);
+  running->checkDrained();
 }
 
 ProcessWriters::ProcessWriters(uint32_t pid, uint64_t generation): pid(pid), generation(generation) {

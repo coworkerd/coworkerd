@@ -32,14 +32,23 @@ public:
   // writer remain in wire order. Retain this table through cancellation.
   kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
   kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
+  bool failed() const;
+  bool available(const WriterRoute&) const;
   bool ready() const { return negotiated && !stopped; }
   void disconnect() noexcept;
+  // Rotation refuses new selections and asks attached roots to close.
+  // A failed connection cannot prove close. Its process must exit.
+  void drain(std::function<void()> closed);
+  // Called after reaping and an evalLast turn. Consume only the bytes
+  // already in the socket and finish their outstanding file work.
+  void reaped();
   uint64_t pendingBytes() const;
   size_t active() const { return bindings.size(); }
 
 private:
   struct Slot;
   struct Channel;
+  Channel* running = nullptr;
   uint32_t pid;
   uint64_t generation;
   bool negotiated = false, stopped = false;

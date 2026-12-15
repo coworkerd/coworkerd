@@ -3,6 +3,7 @@
 #include "event-loop.h"
 #include "data/node-sessions.h"
 #include "data/local-partner.h"
+#include "data/writer-host.h"
 #include "event-loop-trace.h"
 #include "memory-observation.h"
 #include "support.h"
@@ -228,11 +229,16 @@ kj::Promise<void> LogSide::stop(double sealUntilMs) {
   return stop.addBranch();
 }
 
-kj::Promise<void> LogSide::processEnded(const std::string& processId) {
+kj::Promise<void> LogSide::processEnded(const std::string& processId, bool registered) {
   ++ending;
-  return log.processEnded(processId).attach(kj::defer([this]() {
+  auto work = (registered ? writerHost().reaped(processId) : log.processEnded(processId)).attach(kj::defer([this]() {
     if (--ending == 0) KJ_IF_SOME(waiting, allEnded) waiting->fulfill();
   }));
+  if (!registered) return work;
+  // The caller may go away before the final records finish.
+  auto running = work.fork();
+  commands.add(running.addBranch());
+  return running.addBranch();
 }
 
 namespace {
@@ -490,8 +496,9 @@ kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity
 kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(DurableLog::ObjectIdentity object,
     uint64_t nodeEpoch, std::string processId, uint64_t generation, std::string definition) {
   return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
-      std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
+      std::string processId, uint64_t generation, std::string definition, bool writers) -> ObjectReservation {
     if (!side.log.registeredAt(nodeEpoch)) return {askedTooLate(), {}};
+    if (writers) return side.reserveWriter(object, processId, generation, std::move(definition));
     auto reserved = side.log.reserveObject(object, processId, generation, definition);
     ObjectReservation answer{std::move(static_cast<DurableLog::ObjectReady&>(reserved)), {}};
     if (!answer.ready) return answer;
@@ -501,7 +508,7 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(Dur
     }, ++side.lastObjectHold, false));
     side.objectHolds.emplace(side.lastObjectHold, kj::mv(reserved.hold));
     return answer;
-  }, std::move(object), nodeEpoch, std::move(processId), generation, std::move(definition));
+  }, std::move(object), nodeEpoch, std::move(processId), generation, std::move(definition), writerChannels);
 }
 
 kj::Own<void> DurableLogPort::holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation) {
@@ -549,21 +556,22 @@ kj::Promise<std::string> DurableLogPort::seedProgress(std::string namespaceId) {
 }
 
 void DurableLogPort::channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
+  KJ_REQUIRE(!writerChannels, "writer receiver requires a registered pid");
   shared.toLog->send([](LogSide& side, std::string processId, uint64_t generation, kj::OwnFd nodeEnd) {
     side.log.openChannel(processId, generation, kj::mv(nodeEnd));
   }, processId, generation, kj::mv(nodeEnd));
 }
 
 kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
-  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
-    return side.processEnded(processId);
-  }, processId);
+  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId, bool registered) {
+    return side.processEnded(processId, registered);
+  }, processId, writerChannels);
 }
 
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
-  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
-    return side.log.drainChannel(processId);
-  }, processId);
+  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId, bool registered) {
+    return registered ? side.writerHost().rotate(processId) : side.log.drainChannel(processId);
+  }, processId, writerChannels);
 }
 
 template <typename Func, typename... Args>

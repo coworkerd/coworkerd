@@ -9,7 +9,7 @@
 int main(int argc, char** argv) {
   using namespace workerd;
   using namespace workerd::server;
-  KJ_REQUIRE(argc == 2);
+  KJ_REQUIRE(argc == 2 || (argc == 3 && std::string_view(argv[2]) == "dispatch"));
   auto io = kj::setupAsyncIo();
   auto fs = kj::newDiskFilesystem();
   auto& timer = io.provider->getTimer();
@@ -27,8 +27,20 @@ int main(int argc, char** argv) {
     while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
   };
   timer.timeoutAfter(15 * kj::SECONDS, ready()).wait(io.waitScope);
-  auto home = log.attachHome([](uint64_t, ThreadedWalLog::CloseReason) {
-    KJ_FAIL_REQUIRE("unexpected close during write");
+  bool drain = false;
+  if (argc == 3) {
+    // The process is ready, but the node has not yet dispatched an
+    // invocation. This private fixture delivers it on stdin.
+    std::cout << "ready" << std::endl;
+    std::string event;
+    std::getline(std::cin, event);
+    drain = event == "run-close";
+    KJ_REQUIRE(drain || event == "run");
+  }
+  auto close = kj::newPromiseAndFulfiller<uint64_t>();
+  auto home = log.attachHome([&](uint64_t id, ThreadedWalLog::CloseReason reason) {
+    KJ_REQUIRE(drain && reason == ThreadedWalLog::CloseReason::DRAIN && close.fulfiller->isWaiting());
+    close.fulfiller->fulfill(kj::mv(id));
   });
   auto unique = kj::str("coworkerd-do-root-v1-", std::string(64, 'a').c_str());
   auto name = kj::str(std::string(64, 'a').c_str(), "/0000000000000003", std::string(48, 'f').c_str(), "/1");
@@ -54,4 +66,15 @@ int main(int argc, char** argv) {
   KJ_REQUIRE(writer.database->run("SELECT SUM(value) FROM proof").getInt(0) == 42);
   shipper.onCheckpointAsked();
   KJ_REQUIRE(!shipper.position().frames && shipper.position().through == 2);
+  if (drain) {
+    std::cout << "checkpointed" << std::endl;
+    auto id = timer.timeoutAfter(10 * kj::SECONDS, kj::mv(close.promise)).wait(io.waitScope);
+    KJ_REQUIRE(id == shipper.getOpenId());
+    writer.shipper = nullptr;
+    writer.database = nullptr;
+    KJ_REQUIRE(!home->hasRegistrations() && !log.unconfirmedCloseIdentities());
+    std::string exit;
+    std::getline(std::cin, exit);
+    KJ_REQUIRE(exit == "exit");
+  }
 }

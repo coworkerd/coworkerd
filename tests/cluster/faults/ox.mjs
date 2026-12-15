@@ -413,8 +413,14 @@ export async function oxFirstTerm(binary, keys, {
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  let attached = false, held = false;
+  let introduced = false, attached = false, held = false, closedWriter = false;
   const logWriter = typeof processWriter?.waitForExit === 'function';
+  if (logWriter) {
+    assert.equal(typeof processWriter.waitForReady, 'function');
+    assert.equal(typeof processWriter.dispatch, 'function');
+  }
+  const closeWriter = logWriter && typeof processWriter.waitForCheckpoint === 'function';
+  if (closeWriter) assert.equal(typeof processWriter.releaseExit, 'function');
   const mode = logWriter ? 'data-port-log' : processWriter ? 'data-port-process' : resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
     returning === 'release' ? (retained ? 'data-port-tail-release' : 'data-port-release') :
     rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
@@ -439,15 +445,36 @@ export async function oxFirstTerm(binary, keys, {
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {
+      if (line === 'ox-writer-started') {
+        assert.ok(logWriter && !introduced);
+        await processWriter.waitForReady();
+        introduced = true;
+        child.stdin.write('ready\n');
+        continue;
+      }
       if (line === 'ox-control-held') {
-        assert.ok(logWriter && !held);
+        assert.ok(introduced && !held);
         held = true;
+        await processWriter.dispatch();
+        if (closeWriter) {
+          await processWriter.waitForCheckpoint();
+          child.stdin.write('checkpointed\n');
+          continue;
+        }
+        await processWriter.waitForExit();
+        child.stdin.write('exited\n');
+        continue;
+      }
+      if (line === 'ox-writer-closed') {
+        assert.ok(closeWriter && held && !closedWriter);
+        closedWriter = true;
+        await processWriter.releaseExit();
         await processWriter.waitForExit();
         child.stdin.write('exited\n');
         continue;
       }
       if (line === 'ox-writer-attached') {
-        assert.ok(held && !attached);
+        assert.ok(held && !attached && closedWriter === closeWriter);
         attached = true;
         await processWriter.attached?.();
         continue;

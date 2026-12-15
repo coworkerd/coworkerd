@@ -568,13 +568,32 @@ independently fixed test vector. Update the two fixture binaries together.
 
 ### Keep the control loop stopped through both confirmations
 
-For the log-loop case supply `writerSockets.process.waitForExit` as well
-as the pid and descriptor. It must wait for the threaded child's stdout
-to reach EOF and retain its two `confirmed` lines. Collect stderr and
-check the child exit status independently. Use a bounded outer timeout.
-The node blocks the control thread on stdin until the callback finishes.
-It can only make progress on the durable log loop and its workers.
-Compare the second checksum with the subsequent `confirmed` callback.
+Pass `dispatch` after the descriptor to the fixture child. Give it a
+private stdin pipe and add these callbacks to `writerSockets.process`.
+Use a bounded outer timeout.
+
+- `waitForReady()` consumes the child's `ready` line after revision 3
+  negotiation. The node has registered the actual child pid, generation
+  and inherited socket through the process pool's launch callback.
+- `dispatch()` writes `run` and a newline to the child once the node
+  holds the reservation. The node has also started rotating the process
+  and rejected a new request. The outstanding hold protects this one.
+- `waitForExit()` collects the two `confirmed` lines and waits for actual
+  child exit. Check the status and stderr separately. Keep another copy
+  of the child descriptor open through replay. That copy must not delay
+  processing the exit or let a later writer extend the captured input.
+
+The node blocks the control thread on stdin until child exit. It can
+only make progress on the durable log loop and its workers. Compare
+the second checksum with the subsequent `confirmed` callback.
+
+For a graceful rotation write `run-close` instead. Add
+`waitForCheckpoint()` to collect both confirmations and the subsequent
+`checkpointed` line. CONTROL resumes at this point and returns the
+request hold. LOG asks the live root to close. The kernel must close
+SQLite, send CLOSED and keep running. Only after the node reports
+drain does `releaseExit()` write `exit` and a newline to the child.
+Here `waitForExit()` only needs to collect the exit status.
 
 This case withdraws a provisional registration at `serve`, retries the
 same cut and rejects a conflicting dispatch. `serve` means the node

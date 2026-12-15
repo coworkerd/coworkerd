@@ -8,6 +8,7 @@
 #include "writer-admission.h"
 #include "writer-frames.h"
 #include "writer-host.h"
+#include "writer-channels.h"
 #include "ox-write-probe.h"
 #include "test-owner-recovery.h"
 #include "bucket-members.h"
@@ -19,6 +20,8 @@
 
 #include <cstdlib>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <iostream>
 #include <thread>
 
@@ -586,6 +589,83 @@ std::string little(uint64_t value, size_t width) {
   return bytes;
 }
 
+void processExit(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  auto header = little(25, 4) + little(1, 1) + little(123, 4) + little(11, 8) + little(3, 4) + little(7, 8);
+  for (size_t split: {0, 5, 13, 20, 28}) {
+    int fd[2];
+    KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    auto node = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[0]));
+    kj::OwnFd extra(fd[1]);
+    auto give = [&](std::string data) {
+      KJ_REQUIRE(::write(fd[1], data.data(), data.size()) == ssize_t(data.size()));
+    };
+    ProcessWriters channel(123, 7);
+    auto running = channel.run(*node, [] { return 10; }).eagerlyEvaluate(nullptr);
+    if (split) give(header.substr(0, split));
+    KJ_REQUIRE(!running.poll(wait));
+    int left;
+    KJ_SYSCALL(::ioctl(fd[0], FIONREAD, &left));
+    KJ_REQUIRE(!left, "reader held up on a partial header");
+    // The dead child wrote a full HELLO, then one partial message.
+    // A second holder tries to complete it after the exit snapshot.
+    give(header.substr(split) + header.substr(0, 14));
+    channel.reaped();
+    give(header.substr(14));
+    timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
+    KJ_REQUIRE(!channel.ready());
+    KJ_SYSCALL(::ioctl(fd[0], FIONREAD, &left));
+    KJ_REQUIRE(size_t(left) == header.size() - 14, "consumed a late suffix");
+  }
+}
+
+void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  auto channel = writerChannels(port);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { writerChannels(port); }) != kj::none);
+  DurableLog::ObjectIdentity object{scope.namespaceId, std::string(64, 'f'), "blue", 1, 1, scope.number};
+  for (uint64_t generation: {3, 4, 5}) {
+    auto name = "slot-" + std::to_string(generation);
+    auto previous = "slot-" + std::to_string(generation - 1);
+    int fd[2];
+    KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    auto caller = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[1]));
+    channel.launch(name, generation, 123, kj::OwnFd(fd[0]));
+    auto place = [&] { return port.reserveObject(object, 1, "slot", generation, "v").wait(wait); };
+    auto pending = place();
+    KJ_REQUIRE(!pending.ready && pending.notReady && !pending.channelMissing);
+    // A late exit or drain for the preceding registration cannot close this one.
+    channel.ended(previous).wait(wait);
+    channel.drain(previous).wait(wait);
+    auto greeting = little(25, 4) + little(1, 1) + little(generation == 3 ? 122 : 123, 4) +
+        little(11, 8) + little(3, 4) + little(generation == 4 ? 3 : generation, 8);
+    caller->write(kj::arrayPtr(greeting.data(), greeting.size()).asBytes()).wait(wait);
+    char reply[17];
+    auto read = caller->tryRead(reply, sizeof(reply), sizeof(reply));
+    if (generation == 5) {
+      KJ_REQUIRE(timer.timeoutAfter(kj::SECONDS, kj::mv(read)).wait(wait) == sizeof(reply) &&
+          std::string_view(reply, sizeof(reply)) ==
+          little(13, 4) + little(5, 1) + little(3, 4) + little(generation, 8));
+      auto drained = channel.drain(name);
+      timer.timeoutAfter(kj::SECONDS, kj::mv(drained)).wait(wait);
+      KJ_REQUIRE(place().notReady);
+      channel.ended(name).wait(wait);
+    } else {
+      // Wrong pid or generation. The node must refuse all reservations
+      // and cannot answer drain until actual process exit.
+      KJ_REQUIRE(!timer.timeoutAfter(kj::SECONDS, kj::mv(read)).wait(wait));
+      KJ_REQUIRE(place().channelMissing);
+      auto drained = channel.drain(name);
+      KJ_REQUIRE(!drained.poll(wait));
+      channel.ended(name).wait(wait);
+      timer.timeoutAfter(kj::SECONDS, kj::mv(drained)).wait(wait);
+    }
+    KJ_REQUIRE(place().channelMissing);
+  }
+}
+
 void processHello(kj::WaitScope& wait) {
   auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(3, 4) + little(7, 8);
   for (auto index: {0, 1, 13, 17, 24, 25}) {
@@ -687,7 +767,7 @@ kj::Promise<void> pumpWriter(ProcessWriters& process, kj::AsyncIoStream& socket)
 // CONTROL deliberately waits on the isolated fixture's stdin while a
 // threaded child uses LOG. The caller answers only after child exit.
 // No event on the control loop can help a grant, flush, ACK or RECORD.
-void logWriter(kj::WaitScope& wait, DurableLogPort& port, NodeGrant& grant,
+void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, NodeGrant& grant,
     const state::Bucket& bucket, const std::string& stack) {
   std::string line;
   std::getline(std::cin, line);
@@ -696,7 +776,13 @@ void logWriter(kj::WaitScope& wait, DurableLogPort& port, NodeGrant& grant,
   const Term term{WRITE_GENERATION, 1};
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
-  auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{pid, 7, 1,
+  auto channel = writerChannels(port);
+  KJ_REQUIRE(!channel.opened && channel.spawned);
+  channel.launch("durable-7", 7, pid, kj::OwnFd(3));
+  std::cout << "ox-writer-started" << std::endl;
+  std::getline(std::cin, line);
+  KJ_REQUIRE(line == "ready");
+  auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{"durable", 7, 1,
       {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}});
   auto request = NodeOpen{db, term, 4096, slot, {},
       [](NodeImage image, auto listing) -> kj::Promise<void> {
@@ -726,12 +812,44 @@ void logWriter(kj::WaitScope& wait, DurableLogPort& port, NodeGrant& grant,
   refused(grant.openDatabase(request), wait);
   auto attached = grant.writerAttached(db, term);
   KJ_REQUIRE(!attached.poll(wait), "slot installation reported a child open");
-  auto done = port.serveWriters(pid, 7, kj::OwnFd(3));
+  DurableLog::ObjectIdentity object{scope.namespaceId, db.object.objectId, "blue", 1, 1, scope.number};
+  auto reserve = [&](DurableLog::ObjectIdentity target, uint64_t generation = 7, std::string code = "v1") {
+    return port.reserveObject(std::move(target), 1, "durable", generation, std::move(code)).wait(wait);
+  };
+  KJ_REQUIRE(reserve(object, 6).channelMissing);
+  auto place = reserve(object);
+  KJ_REQUIRE(place.ready, place.code.c_str(), place.reason.c_str(), place.channelMissing, place.notReady, place.generationMustClose);
+  place.hold.neverSent();
+  for (auto change: {0, 1, 2, 3}) {
+    auto wrong = object;
+    if (change == 0) ++wrong.dataEpoch;
+    if (change == 1) ++wrong.shardEpoch;
+    if (change == 2) ++wrong.shard;
+    if (change == 3) wrong.tenant = "other";
+    KJ_REQUIRE(reserve(wrong).status == 409);
+  }
+  place = reserve(object, 7, "v2");
+  KJ_REQUIRE(place.ready && reserve(object).generationMustClose);
+  place.hold.sent();
+  auto rotating = channel.drain("durable-7");
+  KJ_REQUIRE(!rotating.poll(wait) && reserve(object, 7, "v2").notReady);
   std::cout << "ox-control-held" << std::endl;
   std::getline(std::cin, line);
-  KJ_REQUIRE(line == "exited");
-  kj::mv(done).wait(wait);
+  bool graceful = line == "checkpointed";
   kj::mv(attached).wait(wait);
+  place.hold.finish();
+  if (graceful) {
+    // Drain must finish while the process is alive, after the actual
+    // SQLite close. It cannot use EOF as a substitute for CLOSED.
+    timer.timeoutAfter(10 * kj::SECONDS, kj::mv(rotating)).wait(wait);
+    KJ_REQUIRE(reserve(object, 7, "v2").notReady);
+    std::cout << "ox-writer-closed" << std::endl;
+    std::getline(std::cin, line);
+  }
+  KJ_REQUIRE(line == "exited");
+  channel.ended("durable-7").wait(wait);
+  if (!graceful) kj::mv(rotating).wait(wait);
+  KJ_REQUIRE(reserve(object).channelMissing);
   std::cout << "ox-writer-attached" << std::endl;
 
   auto fs = kj::newDiskFilesystem();
@@ -1718,6 +1836,7 @@ void nodePortTest(std::string_view mode) {
   } else {
     config.backend = "directory";
     processHello(wait);
+    processExit(io);
     partnerDiskTest(io, std::filesystem::path(root) / "peer");
     config.directory = std::filesystem::path(root) / "objects";
     config.endpoint = "unused";
@@ -1897,6 +2016,7 @@ void nodePortTest(std::string_view mode) {
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
   refused(shards.dataGrant(scope), wait);
   port.start(1).wait(wait);
+  if (!bucket) processRegistration(port, io);
   KJ_REQUIRE(reads == 2 && std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
   KJ_REQUIRE(bucket || !std::filesystem::exists(covered), "unreconciled partner startup");
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
@@ -2000,7 +2120,7 @@ void nodePortTest(std::string_view mode) {
     }
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
     if (mode == "data-port-log") {
-      logWriter(wait, port, *grant, expected, root);
+      logWriter(wait, timer, port, *grant, expected, root);
       grant->release({WRITE_GENERATION, 1});
       KJ_REQUIRE(!catalog.pins && port.stop(0).wait(wait));
       return;

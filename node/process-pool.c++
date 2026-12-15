@@ -2534,7 +2534,7 @@ public:
     // Not before: a generation that did not start has no channel that anybody would have to end.
     KJ_IF_SOME(channel, durableChannel) {
       if (durableLogFd >= 0) {
-        channel.opened(durableChannelId(*p), p->generation, kj::mv(durableLogNodeEnd));
+        channel.launch(durableChannelId(*p), p->generation, p->pid, kj::mv(durableLogNodeEnd));
         p->logged = true;
       }
     }
@@ -3880,6 +3880,10 @@ kj::Promise<uint32_t> ProcessPool::resetDurableAndWait(const std::string& reason
 }
 
 void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
+  KJ_IF_SOME(endpoint, channel) {
+    KJ_REQUIRE(bool(endpoint.opened) != bool(endpoint.spawned) && endpoint.ended && endpoint.drain,
+        "a durable process needs one channel receiver");
+  }
   impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;
 }

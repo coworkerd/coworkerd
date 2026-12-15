@@ -212,9 +212,9 @@ public:
   // The end of the process may be made known when this is answered, and not before.
   kj::Promise<void> processEnded(const std::string& processId);
   kj::Promise<void> drainChannel(const std::string& processId);
-  // The log owns the inherited writer socket until EOF. The endpoint
-  // survives the channel to settle or recover its original reservations.
-  kj::Promise<void> serveWriters(uint32_t pid, uint64_t generation, kj::OwnFd nodeEnd);
+  // Set once by the data entry point before launching a process.
+  void useWriterChannels();
+  void writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd);
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled() { heartbeatSettled.raise(); }
@@ -298,6 +298,7 @@ private:
   const bool logEnabled;
   const std::shared_ptr<NodeLease> dataLease;
   std::shared_ptr<data::NodeControl> dataControl;
+  bool writerChannels = false;
   bool started = false;
   kj::Timer& timer;
   DurableLog::Hooks hooks;
@@ -346,7 +347,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> restoreOwners(data::SessionStart start);
   void bindSessions(data::SessionStart start);
   kj::Promise<void> stop(double sealUntilMs);
-  kj::Promise<void> processEnded(const std::string& processId);
+  kj::Promise<void> processEnded(const std::string& processId, bool registered);
 
   const std::string nodeId;
   Shared& shared;
@@ -369,19 +370,21 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   std::unique_ptr<data::LocalPartner> localPartner;
   std::shared_ptr<data::WriterHost> writers;
   data::WriterHost& writerHost();
+  ObjectReservation reserveWriter(const DurableLog::ObjectIdentity&, const std::string&, uint64_t, std::string);
   data::LocalPartner& partner();
   kj::Promise<void> checkPartner(data::PartnerAuthority);
   kj::Promise<void> partnerClock();
   uint64_t requestedEpoch = 0;
   bool dataBound = false;
-  // What the commands started.
-  kj::TaskSet commands;
   kj::PromiseFulfillerPair<void> started = kj::newPromiseAndFulfiller<void>();
   kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
   // The processes whose last words are being read, and the stop that waits for them.
   uint32_t ending = 0;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> allEnded;
   kj::Maybe<kj::ForkedPromise<void>> stopping;
+  // May hold the last branch of a reaped process. Cancel while the
+  // counter and stop waiter above are still alive.
+  kj::TaskSet commands;
   LoopEnd<LogSide> end;
 
 private:
