@@ -145,11 +145,13 @@ test('upload listing: an explicit rejection is allowed, an empty page in its pla
   violates('uploadListing', c => {
     c.runs[0].pages = [{ uploads: [], marker: null }];
   }, /omitted k1\/1, k2\/0/);
-  // A transport failure or the client's own guard is no rejection by the store.
-  violates('uploadListing', c => {
-    rejected(c.runs[0]);
-    c.runs[0].rejected.status = 0;
-  }, /without an answer of the store/);
+  // A transport failure, the client's own guard or a server error is no refusal by the store.
+  for (const status of [0, 503]) {
+    violates('uploadListing', c => {
+      rejected(c.runs[0]);
+      c.runs[0].rejected.status = status;
+    }, new RegExp(`failed with ${status}, not an explicit refusal`));
+  }
   violates('uploadListing', c => { c.runs[0].freshScan = ['k2/0']; }, /fresh scan missed a survivor/);
 });
 

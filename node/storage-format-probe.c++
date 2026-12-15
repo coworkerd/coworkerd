@@ -331,7 +331,9 @@ std::string uploadListingRun(ObjectStore& store, kj::WaitScope& wait, const std:
   expected.erase(boundary);
   bool held = firstPage.size() == 1 && firstPage[0] == boundary && guard.empty() &&
       action == (complete ? "completed" : "aborted") && std::multiset<std::string>(fresh.begin(), fresh.end()) == expected;
-  if (!rejected) held = held && seen == expected;
+  // A 4xx answer refuses the continuation, which is allowed; a server error is no refusal.
+  if (rejected) held = held && rejected->status >= 400 && rejected->status < 500;
+  else held = held && seen == expected;
   ok = held;
   return facts + ",\"continuationRejected\":" + boolean(rejected.has_value()) + ",\"ok\":" + boolean(held) + "}";
 }

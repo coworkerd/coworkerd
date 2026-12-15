@@ -106,8 +106,9 @@ function judgeUploadRun(run, action) {
   if (new Set(listed).size !== listed.length) reasons.push(`${where}: an upload was listed twice`);
   if (listed.some(label => !later.includes(label))) reasons.push(`${where}: an upload outside the later ones was listed`);
   const rejected = run.rejected !== null && run.rejected !== undefined;
-  if (rejected && !isRefusal(run.rejected.status) && !(run.rejected.status >= 500))
-    reasons.push(`${where}: the continuation failed without an answer of the store`);
+  // A 4xx answer refuses; a transport failure, the client's own guard or a 5xx is no refusal.
+  if (rejected && !isRefusal(run.rejected.status))
+    reasons.push(`${where}: the continuation failed with ${run.rejected.status}, not an explicit refusal`);
   if (!rejected) {
     const missing = later.filter(label => !listed.includes(label));
     if (missing.length) reasons.push(`${where}: the continuation omitted ${missing.join(', ')}`);
