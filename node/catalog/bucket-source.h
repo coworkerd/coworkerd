@@ -148,7 +148,8 @@ public:
   // A writer's edit still bears the base revision and computation. New
   // versions and namespaces already name the revision that would commit.
   // Check that prospective shape before following any uploaded references.
-  kj::Promise<Tenant> trialView(Revision base, state::Manifest edit, std::function<bool()> current) {
+  kj::Promise<Tenant> trialView(Revision base, state::Manifest edit, const VersionPin& target,
+      std::function<bool()> current) {
     const auto& old = base->view()->manifest;
     KJ_REQUIRE(edit.status == "active" && edit.tenantId == old.tenantId &&
         edit.revision == old.revision && edit.computation == old.computation &&
@@ -156,7 +157,10 @@ public:
     ++edit.revision;
     KJ_REQUIRE(std::holds_alternative<std::string>(state::tryEncodeManifest(edit, {readBudget})),
         "invalid trial edit");
-    auto objects = co_await inventory(edit, std::move(base), std::move(current));
+    auto objects = co_await inventory(edit, std::move(base), std::move(current), &target);
+    // A trial always has an active definition. An empty inventory means
+    // that verified definition contradicts the request's package hash.
+    if (objects.empty()) co_return nullptr;
     --edit.revision;
     co_return std::make_shared<const LoadedTenant>(LoadedTenant{std::move(edit), {},
         std::make_shared<const std::vector<state::CodeObject>>(std::move(objects))});
@@ -164,7 +168,7 @@ public:
 
 private:
   kj::Promise<std::vector<state::CodeObject>> inventory(const state::Manifest& manifest,
-      Revision base, std::function<bool()> current) {
+      Revision base, std::function<bool()> current, const VersionPin* target = nullptr) {
     // Group uses within this one snapshot only. Two tenants can use the
     // same bytes, and two versions can share a directory or a missing leaf.
     struct Use {
@@ -201,6 +205,8 @@ private:
         continue;
       }
       auto version = state::readDefinition(result.back());
+      if (target && root.hash == target->definitionHash && versionPin(version) != *target)
+        co_return std::vector<state::CodeObject>();
       auto& use = directories.try_emplace(version.contentHash, Use{version.assets, {}}).first->second;
       requireStorage(use.assets == version.assets, "inconsistent asset declarations");
       if (!version.mainModule.empty()) use.mains.insert(version.mainModule);

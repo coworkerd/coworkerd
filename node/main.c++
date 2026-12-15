@@ -1,6 +1,7 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
 #include "catalog/gateway-ingress.h"
+#include "catalog/trial-input.h"
 #include "catalog/worker-loads.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
@@ -8559,7 +8560,7 @@ public:
       coworkerd::DurableLogPort& logPort,
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
-      kj::Function<kj::Promise<void>(kj::HttpMethod, kj::AsyncInputStream&, Response&)> trial,
+      kj::Function<kj::Promise<void>(kj::HttpMethod, const kj::HttpHeaders&, kj::AsyncInputStream&, Response&)> trial,
       WorkerLogsEndpoint& logs, kj::Function<kj::Promise<std::string>()> state, coworkerd::PeerAuth& peerAuth,
       std::shared_ptr<coworkerd::PeerInboundSessionBudget> inboundBudget = {})
       : server(server), headerTable(headerTable),
@@ -8607,7 +8608,7 @@ public:
       server.managementRefused("peer", method, url, refused);
       return sendUnauthorized(response, headerTable);
     }
-    if (url == "/__coworkerd/trial-load") return trial(method, body, response);
+    if (url == "/__coworkerd/trial-load") return trial(method, headers, body, response);
     if (WorkerLogsEndpoint::matches(url)) return logs.serve(method, url, response);
     // One SQL statement on a tenant's database, as the control plane forwards it (POST
     // /v1/tenants/{t}/databases/{d}/query): sent on to the shard's owner like any request to an object.
@@ -8750,7 +8751,7 @@ public:
 private:
   ServerCore& server;
   const kj::HttpHeaderTable& headerTable;
-  kj::Function<kj::Promise<void>(kj::HttpMethod, kj::AsyncInputStream&, Response&)> trial;
+  kj::Function<kj::Promise<void>(kj::HttpMethod, const kj::HttpHeaders&, kj::AsyncInputStream&, Response&)> trial;
   WorkerLogsEndpoint& logs;
   kj::Function<kj::Promise<std::string>()> state;
   coworkerd::PeerAuth& peerAuth;
@@ -11595,7 +11596,8 @@ private:
 
 // ---------------------------------------------------------------------------
 // Trial load: POST /__coworkerd/trial-load, served on the HTTP listener
-// and on the peer listener (a member's advertised address). The body names a
+// and on the peer listener (a member's advertised address). Both listeners
+// use one authenticated service on CONTROL. A file deployment's JSON names a
 // published version, {"workerId","versionId","definitionHash"}, with optional
 // "contentHash" (lets the definition be fetched from the object store),
 // "revision" (the tenant index's revision that published it, which this Server's view
@@ -11603,6 +11605,14 @@ private:
 // (the Worker has routes, so its default export must serve fetch), and "limits"
 // (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.
+//
+// A bucket deployment uses application/x-ndjson. Line one carries workerId,
+// contentHash, revision (the base) and timeoutMs in at most 8192 bytes
+// including LF. The rest is the exact proposed manifest at base + 1 with
+// the base computation id, up to one manifest read budget. Excess is 413.
+// The node derives routes, limits and version pins from this private view.
+// The two slots cover concurrent writers from body read through dispatch.
+// Further attempts get 503 without buffering a third view.
 //
 // Verdict categories: MISSING_MODULE, SYNTAX_ERROR, TOP_LEVEL_THROW,
 // TOP_LEVEL_AWAIT (a top-level await that never settles: workerd refuses it
@@ -11634,9 +11644,40 @@ public:
       : server(server), timer(timer), factory(factory), headers(headers) {}
 
   static constexpr uint64_t BODY_LIMIT = 8192;
-  kj::Promise<void> serve(kj::HttpMethod method, kj::AsyncInputStream& body, kj::HttpService::Response& response) {
+  kj::Promise<void> serve(kj::HttpMethod method, const kj::HttpHeaders& requestHeaders,
+      kj::AsyncInputStream& body, kj::HttpService::Response& response) {
     if (method != kj::HttpMethod::POST) {
       co_return co_await send(response, 405, "Method Not Allowed", "{\"error\":\"trial-load requires POST\"}");
+    }
+    if (auto* catalog = server.catalogIngress()) {
+      using namespace coworkerd::catalog;
+      auto type = requestHeaders.get(kj::HttpHeaderId::CONTENT_TYPE);
+      if (type == kj::none || KJ_ASSERT_NONNULL(type) != coworkerd::state::ActivationTrial::MEDIA_TYPE)
+        co_return co_await invalidTrial(response);
+      if (pending >= MAX_TRIALS) {
+        co_return co_await send(response, 503, "Service Unavailable", "{\"error\":\"trial capacity reached\"}");
+      }
+      std::optional<std::string> answer;
+      {
+        ++pending;
+        KJ_DEFER(--pending);
+        TrialInput input = TrialInputError::INVALID;
+        try {
+          input = co_await timer.timeoutAfter(60 * kj::SECONDS, readTrial(body, catalog->manifestReadBudget()));
+        } catch (const kj::Exception&) {}
+        if (auto error = std::get_if<TrialInputError>(&input)) {
+          if (*error == TrialInputError::TOO_LARGE)
+            co_return co_await send(response, 413, "Payload Too Large", "{\"error\":\"trial record too large\"}");
+          co_return co_await invalidTrial(response);
+        }
+        auto& trial = std::get<coworkerd::state::ActivationTrial>(input);
+        auto& pin = trial.target;
+        TrialRequest request{std::move(pin.workerId), std::move(pin.versionId), std::move(pin.definitionHash),
+            std::move(pin.contentHash), trial.edit.revision, trial.timeoutMs, trial.routed, {}, std::move(trial.edit)};
+        answer = co_await run(std::move(request));
+      }
+      if (!answer) co_return co_await invalidTrial(response);
+      co_return co_await send(response, 200, "OK", std::move(*answer));
     }
     // At most BODY_LIMIT bytes (read with one more: KJ's limit fails once it is reached).
     kj::Maybe<kj::String> read;
@@ -11655,7 +11696,7 @@ public:
           "{\"error\":\"invalid trial request\",\"reason\":\"" + jsonEscape(invalid) + "\"}");
     }
     auto answer = co_await run(std::move(request));
-    co_return co_await send(response, 200, "OK", answer);
+    co_return co_await send(response, 200, "OK", std::move(answer.value()));
   }
 
 private:
@@ -11663,6 +11704,12 @@ private:
   kj::Timer& timer;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headers;
+  static constexpr unsigned MAX_TRIALS = 2;
+  unsigned pending = 0;
+
+  kj::Promise<void> invalidTrial(kj::HttpService::Response& response) {
+    return send(response, 400, "Bad Request", "{\"error\":\"invalid trial request\"}");
+  }
 
   static TrialRequest parse(kj::StringPtr text) {
     capnp::MallocMessageBuilder message;
@@ -11733,7 +11780,7 @@ private:
   }
 
 
-  kj::Promise<std::string> run(TrialRequest request) {
+  kj::Promise<std::optional<std::string>> run(TrialRequest request) {
     const auto started = monotonicTimeMs();
     const auto startedAtUnixMs = wallTimeMsForTest();
     const double deadline = started + request.timeoutMs;
@@ -11759,6 +11806,8 @@ private:
       try {
         auto prepared = co_await timer.timeoutAfter(micros(deadline - monotonicTimeMs()) * kj::MICROSECONDS,
             catalog->trial(pin, std::move(*request.edit)));
+        if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared); error && error->status == 400)
+          co_return std::nullopt;
         auto result = std::get_if<coworkerd::catalog::ReceivedWorker>(&prepared);
         if (result && result->placement && result->source && result->source->bound().pin == pin &&
             result->source->tenant()->manifest.revision == request.revision &&
@@ -13406,7 +13455,7 @@ private:
       co_return co_await sendText(response, 200, "OK", server.deploymentJson(), "application/json");
     }
     if (url == TrialService::PATH) {
-      co_return co_await trials.serve(method, requestBody, response);
+      co_return co_await trials.serve(method, headers, requestBody, response);
     }
     if (WorkerLogsEndpoint::matches(url)) {
       co_return co_await logs.serve(method, url, response);
@@ -15443,8 +15492,9 @@ int run(Launch launch) {
       server, peerForwarder, durable, httpOverCapnpFactory, *headerTable);
   PeerRpcService peerRpc(
       server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
-      [&trials](kj::HttpMethod method, kj::AsyncInputStream& body, kj::HttpService::Response& response) {
-        return trials.serve(method, body, response);
+      [&trials](kj::HttpMethod method, const kj::HttpHeaders& headers, kj::AsyncInputStream& body,
+          kj::HttpService::Response& response) {
+        return trials.serve(method, headers, body, response);
       },
       workerLogs, [&server, &peerForwarder]() { return server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()); },
       peerAuth, inboundBudget);

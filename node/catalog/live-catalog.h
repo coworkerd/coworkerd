@@ -227,6 +227,7 @@ public:
       state::Manifest edit, WorkerLimits limits, OpenSecret open) {
     auto stale = [] { return Refusal{503, "STORAGE_UNAVAILABLE", "Cannot verify trial base", true, {}}; };
     auto invalid = [] { return Refusal{503, "WORKER_INVALID", "Cannot prepare trial Worker", false, {}}; };
+    auto mismatch = [] { return Refusal{400, "INVALID_TRIAL", "Trial view mismatch", false, {}}; };
     if (!running()) co_return stale();
     auto id = tenantOf(target.workerId);
     auto name = workerNameOf(target.workerId);
@@ -242,11 +243,14 @@ public:
       // runtime keeps the index for the same revision and computation.
       if (!selected || !base || runtime.retain(*selected) != base->revision) co_return stale();
       const auto revision = edit.revision;
+      const auto& manifest = (*selected)->manifest;
+      if (revision != manifest.revision || edit.computation != manifest.computation) co_return mismatch();
       auto current = [&] {
         return running() && catalog.isCurrent(*selected) && progress.trialReady(id, revision);
       };
       if (!current()) co_return stale();
-      auto view = co_await source.trialView(base->revision, std::move(edit), current);
+      auto view = co_await source.trialView(base->revision, std::move(edit), target, current);
+      if (!view) co_return mismatch();
       if (!current()) co_return stale();
 
       Dependencies trialDependencies(catalog);

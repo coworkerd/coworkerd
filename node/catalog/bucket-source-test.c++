@@ -4,6 +4,7 @@
 #include "live-catalog.h"
 #include "state/tenant-ids.h"
 #include "worker-loads.h"
+#include "trial-input.h"
 
 #include <capnp/message.h>
 #include <kj/async-io.h>
@@ -2399,6 +2400,98 @@ void bindingSources(kj::WaitScope& wait) {
   }
 }
 
+void trialRecords(kj::WaitScope& wait) {
+  Fixture f;
+  auto pin = versionPin(readDefinition(f.add("site", "new", package("a", f.contents))));
+  auto& m = f.tenant;
+  m.revision = 9007199254740993ull;
+  m.workers.at("site").versions.at("new").uploadedRevision = m.revision + 1;
+  m.workers.at("site").active->limits = {47, 256};
+  m.workers.at("site").routes = {{"*", "/a"}};
+  auto bytes = ActivationTrial::encode(pin, 60000, m, {});
+  auto split = bytes.find('\n');
+  auto header = bytes.substr(0, split);
+  auto view = bytes.substr(split + 1);
+  auto wire = m;
+  ++wire.revision;
+  check(view == encodeManifest(wire, {}) && header.find("9007199254740993") != header.npos &&
+      header.find("versionId") == header.npos, "trial rewrote the manifest or rounded the base");
+  struct Input final: kj::AsyncInputStream {
+    std::string_view text;
+    size_t chunk;
+    Input(std::string_view text, size_t chunk): text(text), chunk(chunk) {}
+    kj::Promise<size_t> tryRead(void* into, size_t, size_t max) override {
+      check(max > 0, "trial reader stalled at its limit");
+      auto count = std::min({text.size(), chunk, max});
+      text.copy(static_cast<char*>(into), count);
+      text.remove_prefix(count);
+      return count;
+    }
+  };
+  auto read = [&](const std::string& text, size_t budget, size_t chunk = 8192) {
+    Input input(text, chunk);
+    return readTrial(input, budget).wait(wait);
+  };
+  auto bad = [&](const std::string& text, TrialInputError error = TrialInputError::INVALID) {
+    check(std::get<TrialInputError>(read(text, view.size() + 128)) == error, "wrong trial rejection");
+  };
+  auto exact = header + std::string(8191 - header.size(), ' ');
+  for (auto chunk: {1, 17, 8191, 8192}) {
+    auto got = std::get<ActivationTrial>(read(exact + "\n" + view, view.size(), chunk));
+    check(got.edit == m && got.target == pin && got.timeoutMs == 60000 && got.routed, "changed trial view");
+  }
+  check(std::get<TrialInputError>(read(bytes, view.size() - 1)) == TrialInputError::TOO_LARGE,
+      "short header lent space to a large manifest");
+  bad(exact + " \n{}", TrialInputError::TOO_LARGE);
+  bad(exact + " ", TrialInputError::TOO_LARGE);
+  bad(header);
+  bad(bytes + "\n");
+  bad(bytes + " ");
+  bad("not-json\n" + view);
+  bad("{\"timeoutMs\":1," + bytes.substr(1));
+  bad("{\"routed\":false," + bytes.substr(1));
+  auto replace = [&](std::string from, std::string to) {
+    auto changed = bytes;
+    changed.replace(header.find(from), from.size(), to);
+    bad(changed);
+  };
+  replace("60000", "60001");
+  replace("60000", "0");
+  replace("60000", "1.00000000000000001");
+  replace("60000", "4294967297");
+  replace("9007199254740993", "9007199254740992");
+  replace("9007199254740993", "18446744073709551615");
+  replace("9007199254740993", "0");
+  replace("\"revision\"", "\"timeoutMs\"");
+  replace("a/site", "aa/site");
+  replace("a/site", "a/missing");
+  replace("a/site", "a/site\\u0000bad");
+  replace(pin.contentHash, "bad");
+  replace(pin.contentHash, std::string(64, 'G'));
+  auto refuse = [&](VersionPin target, Manifest edit) {
+    try { ActivationTrial::encode(target, 1, edit, {}); }
+    catch (const kj::Exception&) { return; }
+    catch (const std::exception&) { return; }
+    throw std::runtime_error("sent trial for a different pointer");
+  };
+  auto other = pin;
+  other.versionId = "different";
+  refuse(other, m);
+  other = pin;
+  other.definitionHash = other.contentHash;
+  refuse(other, m);
+  auto changed = m;
+  changed.revision = UINT64_MAX;
+  refuse(pin, changed);
+  changed = m;
+  changed.workers.at("site").active.reset();
+  refuse(pin, changed);
+  m.workers.at("site").routes.clear();
+  auto plain = ActivationTrial::encode(pin, 1, m, {});
+  auto unrouted = std::get<ActivationTrial>(read(plain, view.size()));
+  check(!unrouted.routed && unrouted.timeoutMs == 1, "invented a route or lost the deadline");
+}
+
 void trialSources(kj::WaitScope& wait) {
   Node n(wait, {3, 8, 100, 32, 2500, 10});
   n.tenant.defaultLimits = {11, 128, 31, 53};
@@ -2429,7 +2522,7 @@ void trialSources(kj::WaitScope& wait) {
   check(control.manifestReadBudget() == ManifestLimits{}.encodedBytes, "trial lost manifest read limit");
   auto prepare = [&](Manifest m, VersionPin p) { return control.trial(std::move(p), std::move(m)); };
   auto refused = [&](Manifest m, VersionPin p) {
-    check(std::holds_alternative<Refusal>(prepare(std::move(m), p).wait(wait)), "invalid trial admitted");
+    return std::get<Refusal>(prepare(std::move(m), p).wait(wait));
   };
   auto unchanged = [&] {
     check(ticket == n.live.consumers().current("a") && n.live.tenants().isCurrent(old) &&
@@ -2441,10 +2534,10 @@ void trialSources(kj::WaitScope& wait) {
   auto provider = key(TenantIdKey{"b", false});
   auto bad = proposed;
   bad.computation[0] ^= 1;
-  refused(bad, pin);
+  check(refused(bad, pin).status == 400, "wrong trial computation");
   bad = proposed;
   ++bad.revision;
-  refused(bad, pin);
+  check(refused(bad, pin).status == 400, "wrong trial revision");
   bad = proposed;
   bad.status = "deleting";
   refused(bad, pin);
@@ -2492,7 +2585,9 @@ void trialSources(kj::WaitScope& wait) {
   unchanged();
   wrong = pin;
   wrong.contentHash = n.script.key.hash;
-  refused(proposed, wrong);
+  auto packageReads = n.store.reads.at(key(dir.key));
+  check(refused(proposed, wrong).status == 400 && n.store.reads.at(key(dir.key)) == packageReads,
+      "trial followed a mismatched package");
   for (auto& object: {site, dir, trial.script}) {
     auto name = key(object.key);
     n.store.data.erase(name);
@@ -3293,6 +3388,7 @@ int main(int argc, char** argv) {
   workerSources(wait);
   peerSources(wait);
   policySources(wait);
+  trialRecords(wait);
   trialSources(wait);
   bindingSources(wait);
   workerLoads(wait);
