@@ -182,6 +182,38 @@ void revisit(kj::WaitScope& wait) {
       o.data.contains(dead) && o.changes.size() == 2, "late data survived retirement");
 }
 
+void restartRetirement(kj::WaitScope& wait) {
+  Rig restarted;
+  {
+    Rig first;
+    auto& o = first.o;
+    o.add(database);
+    o.data[dead] = encodeDeletion(TenantDeletion{"a", 30});
+    o.data[mark] = encodeDeletion(NamespaceDeletion{db, 1});
+    o.beforeRead = [&](const auto& name) {
+      if (name == reg && o.count("remove " + reg)) failStorage("stop after registration DELETE");
+    };
+    failed(wait, first.registry.sweepNamespaceMarks(10, 20, 30));
+    check(!o.data.contains(reg) && o.data.contains(mark) && !o.count("remove " + mark),
+        "did not stop between retirement deletes");
+    restarted.o.data = o.data;
+  }
+  auto& o = restarted.o;
+  // Let the sweep see the missing registration. Break only the final
+  // exact check made by the adapter after the idempotent DELETE.
+  o.beforeRead = [&](const auto& name) {
+    if (name == reg && o.count("remove " + reg)) o.afterRemoval = ObjectResponse{503, {}};
+  };
+  failed(wait, restarted.registry.sweepNamespaceMarks(10, 20, 30));
+  check(o.afterRemoval && o.count("get " + reg) == 2 && !o.count("remove " + mark) && o.data.contains(mark),
+      "restart retired the mark on uncertain registration absence");
+  o.beforeRead = {};
+  o.afterRemoval.reset();
+  restarted.registry.sweepNamespaceMarks(10, 20, 30).wait(wait);
+  check(o.count("get " + reg) == 4 && o.count("remove " + mark) == 1 && !o.data.contains(mark),
+      "restart did not retire the mark after confirmed absence");
+}
+
 void retirement(kj::WaitScope& wait) {
   for (int fault: {0, 1, 2}) {
     Rig r;
@@ -438,6 +470,7 @@ int main() try {
   expiredMark(wait);
   tenantDeletion(wait);
   revisit(wait);
+  restartRetirement(wait);
   retirement(wait);
   return 0;
 } catch (const std::exception& e) {
