@@ -2,6 +2,7 @@
 
 #include "append-transfer.h"
 #include "peer-events.h"
+#include "peer-registration.h"
 #include "../membership.h"
 #include "../peer-session-pool.h"
 
@@ -17,6 +18,7 @@ public:
     std::function<kj::Promise<kj::Rc<PeerSession>>(std::string, std::string, std::string)> dial;
     std::function<bool(const std::string&, const PeerSession&)> retained;
     std::function<PeerEvents&(const std::string&)> events;
+    std::function<PeerRegistrations::Pair(const std::string&)> registrations;
   };
 
   NodeSessions(state::Bucket expected, Member local, std::string instance, Hooks hooks,
@@ -93,15 +95,17 @@ private:
     KJ_REQUIRE(member, "no compatible durable member");
     AppendGenerations generations{b->generation, member->interNodeGeneration};
     KJ_REQUIRE(generations.compatible(), "incompatible data protocol");
+    auto pair = b->hooks.registrations(remote.nodeId);
+    KJ_REQUIRE(pair.current(), "peer registration withdrawn");
     auto address = member->address;
     auto instance = member->instance;
     auto identity = address + "#" + member->epoch + "#" + instance;
     auto dial = b->hooks.dial(remote.nodeId, address, identity);
     b.reset();
     auto session = std::make_shared<kj::Rc<PeerSession>>(co_await dial);
-    auto current = [origin, session, remote, address, instance, identity] {
+    auto current = [origin, session, remote, address, instance, identity, pair] {
       auto active = origin.lock();
-      if (!active || (*session)->isDisconnected() || (*session)->identity() != identity) return false;
+      if (!active || !pair.current() || (*session)->isDisconnected() || (*session)->identity() != identity) return false;
       auto now = active->destination(remote);
       return now && now->address == address && now->instance == instance &&
           active->hooks.retained(remote.nodeId, **session);

@@ -65,10 +65,21 @@ DurableLogPeers::~DurableLogPeers() noexcept(false) {
   cleanup.clear();
 }
 
-void DurableLogPeers::membersChanging(const MemberTable& next) {
-  for (auto& [_, state]: states) {
-    if (state.dataEvents.changed(log.members(), next)) state.stale = true;
+void DurableLogPeers::membersChanging(data::PeerRegistrations::View next) {
+  for (auto& [id, state]: states) {
+    if (registrations.pair(config.nodeId, id).current()) continue;
+    state.dataEvents.lost();
+    // Also retire a dial which has not yet produced its first event.
+    // A late completion must not install the old socket in the new slot.
+    if (state.dataDial) {
+      ++state.generation;
+      state.connection = kj::none;
+      state.connecting = kj::none;
+      state.connectingSettled = false;
+      state.dataDial = false;
+    }
   }
+  registrations = std::move(next);
 }
 
 kj::Promise<kj::Rc<PeerSession>> DurableLogPeers::session(const std::string& nodeId, const std::string& address,

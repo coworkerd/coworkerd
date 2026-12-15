@@ -3,6 +3,7 @@
 #include "leaving.h"
 #include "partner-coverage.h"
 #include "peer-events.h"
+#include "../membership.h"
 
 #include <capnp/message.h>
 

@@ -63,8 +63,9 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
           start.settings.instance, start.settings.peerTimeoutMs, start.peers.capabilities, start.peers.sockets}, log,
           *peerControl, io) : kj::Own<DurableLogPeers>()),
       log(std::move(start.settings), start.store, io.provider->getNetwork(), timer, *io.lowLevelProvider,
-          std::move(start.members), asking(start)),
+          std::move(start.table.members), asking(start)),
       seeds(log, timer), commands(*this), end(*this, shared.toLog, timer, *this) {
+  if (peers) peers->membersChanging(std::move(start.table.registrations));
   auto& toControl = *shared.toControl;
   log.setLease(std::move(start.lease), [&toControl](uint64_t epoch) {
     toControl.send([](DurableLogPort& port, uint64_t epoch) { port.events.leaseEnded(epoch); }, epoch);
@@ -234,13 +235,14 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
     const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooksParam, PeerSessions peers)
     : nodeId(settings.nodeId), config(settings.config), logEnabled(DurableLog::enabled(settings, store)), timer(timer),
       hooks(std::move(hooksParam)), peerSessions(std::move(peers)), heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
-      table(shared.toLog, [](LogSide& side, MemberTable&& members) {
-        if (side.peers) side.peers->membersChanging(members);
-        side.log.setMembers(std::move(members));
+      table(shared.toLog, [](LogSide& side, data::PeerTable&& next) {
+        if (side.peers) side.peers->membersChanging(std::move(next.registrations));
+        side.log.setMembers(std::move(next.members));
       }),
       catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) { side.log.setCatalog(std::move(applied)); }),
       end(*this, shared.toControl, timer, *this), watching(watchTurns().eagerlyEvaluate(nullptr)),
-      thread([&shared = shared, start = Start{std::move(settings), store, members, std::move(lease),
+      thread([&shared = shared, start = Start{std::move(settings), store,
+          {members, registrations.update(members)}, std::move(lease),
           bool(hooks.closeObjects), peerSessions}]() mutable {
         runLog(shared, std::move(start));
       }) {

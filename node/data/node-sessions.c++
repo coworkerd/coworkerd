@@ -8,6 +8,7 @@ data::NodeSessions DurableLogPeers::dataSessions(state::Bucket expected, uint64_
   return data::NodeSessions(std::move(expected), {config.nodeId, epoch}, config.instance, {
     [this]() -> const MemberTable& { return log.members(); },
     [this](std::string id, std::string address, std::string identity) {
+      states[id].dataDial = true;
       return session(id, address, identity);
     },
     [this](const std::string& id, const PeerSession& peer) {
@@ -18,7 +19,8 @@ data::NodeSessions DurableLogPeers::dataSessions(state::Bucket expected, uint64_
       KJ_IF_SOME(active, found->second.connection) return &*active == &peer;
       return false;
     },
-    [this](const std::string& id) -> data::PeerEvents& { return states.at(id).dataEvents; }
+    [this](const std::string& id) -> data::PeerEvents& { return states.at(id).dataEvents; },
+    [this](const std::string& id) { return registrations.pair(config.nodeId, id); }
   }, std::move(observe));
 }
 

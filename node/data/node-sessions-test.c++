@@ -50,6 +50,9 @@ struct Fixture {
   bool retained = true, wrongIdentity = false;
   unsigned calls = 0;
   PeerEvents events;
+  PeerRegistrations registrations;
+  PeerRegistrations::View delivered;
+  PeerRegistrations::Pair pair() const { return delivered.pair(local.nodeId, other.nodeId); }
   std::vector<PeerEvent> changes;
   std::unique_ptr<NodeSessions> peers;
   coworkerd::Member& target() { return table.members.at(other.nodeId); }
@@ -58,6 +61,7 @@ struct Fixture {
   explicit Fixture(uint32_t generation = 2) {
     table.members[local.nodeId] = {"owner", "a", "23", 1, "active", 0, 0, 1, "left", 0, generation};
     table.members[other.nodeId] = {"peer", "b", "41", 2, "active", 0, 0, 1, "right", 0, generation};
+    delivered = registrations.update(table);
     peers = std::make_unique<NodeSessions>(bucket, local, "left", NodeSessions::Hooks{
       [this]() -> const MemberTable& { return table; },
       [this](std::string id, std::string address, std::string identity) -> kj::Promise<kj::Rc<PeerSession>> {
@@ -79,6 +83,10 @@ struct Fixture {
       [this](const std::string& id) -> PeerEvents& {
         KJ_REQUIRE(id == other.nodeId);
         return events;
+      },
+      [this](const auto& id) {
+        KJ_REQUIRE(id == other.nodeId);
+        return pair();
       }}, [this](PeerEvent event) {
         if (!event.connected && onLoss) onLoss();
         changes.push_back(std::move(event));
@@ -147,10 +155,17 @@ void sessionLifetime(kj::WaitScope& wait) {
       f.changes == std::vector<PeerEvent>({{local, other, 1, true}}));
   auto update = f.table;
   ++update.members.at(other.nodeId).heartbeatUnixMs;
-  KJ_REQUIRE(!f.events.changed(f.table, update) && first.current() && second.current());
+  f.delivered = f.registrations.update(update);
+  KJ_REQUIRE(f.pair().current() && first.current() && second.current());
   update.members.erase(other.nodeId);
   f.onLoss = [&] { KJ_REQUIRE(!first.current() && !second.current()); };
-  KJ_REQUIRE(f.events.changed(f.table, update));
+  f.registrations.update(update);
+  auto restored = f.registrations.update(f.table);
+  KJ_REQUIRE(!f.pair().current());
+  reject(f.peers->connect(remote), wait);
+  KJ_REQUIRE(f.calls == 2);
+  f.delivered = std::move(restored);
+  KJ_REQUIRE(f.pair().current());
   // No member is missing now. The original calls still have to fail.
   KJ_REQUIRE(!first.current() && !second.current());
   f.events.lost();
@@ -168,8 +183,25 @@ void sessionLifetime(kj::WaitScope& wait) {
     if (kind == "generation") ++member.interNodeGeneration;
     if (kind == "count") member.durableProcesses = 0;
     if (kind == "local") next.members.erase(local.nodeId);
-    KJ_REQUIRE(active.events.changed(active.table, next) && !session.current(), change);
+    active.registrations.update(next);
+    active.delivered = active.registrations.update(active.table);
+    KJ_REQUIRE(active.pair().current() && !session.current(), change);
   }
+  Fixture loss;
+  auto original = loss.peers->connect(remote).wait(wait);
+  loss.onLoss = [&] { KJ_REQUIRE(!original.current()); };
+  loss.events.lost();
+  KJ_REQUIRE(!original.current() && loss.pair().current());
+
+  Fixture pending;
+  pending.dialing = [&] {
+    auto removed = pending.table;
+    removed.members.erase(other.nodeId);
+    pending.registrations.update(removed);
+    pending.delivered = pending.registrations.update(pending.table);
+  };
+  reject(pending.peers->connect(remote), wait);
+  KJ_REQUIRE(pending.changes.empty() && pending.pair().current());
   Fixture closed;
   auto connection = closed.peers->connect(remote).wait(wait);
   closed.peers.reset();

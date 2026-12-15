@@ -20,6 +20,7 @@ namespace coworkerd {
 // What a struct of these holds is a value, or nobody changes it any more.
 template <> inline constexpr bool crossesLoops<ObjectResponse> = plainStruct<ObjectResponse>;
 template <> inline constexpr bool crossesLoops<MemberTable> = plainStruct<MemberTable>;
+template <> inline constexpr bool crossesLoops<data::PeerTable> = plainStruct<data::PeerTable>;
 template <> inline constexpr bool crossesLoops<ShardRoute> = plainStruct<ShardRoute>;
 template <> inline constexpr bool crossesLoops<DatabaseSeedInput> = plainStruct<DatabaseSeedInput>;
 template <> inline constexpr bool crossesLoops<DurableTailAsk> = plainStruct<DurableTailAsk>;
@@ -115,7 +116,9 @@ public:
   void setNodeEpoch(uint64_t epoch);
 
   // The members changed (Membership::onMembers).
-  void setMembers(const MemberTable& members) { table.set(members); }
+  void setMembers(const MemberTable& members) {
+    table.set({members, registrations.update(members)});
+  }
 
   // The node has applied another state of the catalog. What is asked after this is judged by it.
   void setCatalog(DurableLog::Catalog applied) { catalog.set(std::move(applied)); }
@@ -235,7 +238,7 @@ private:
   struct Start {
     DurableLog::Settings settings;
     ObjectStoreConfig store;
-    MemberTable members;
+    data::PeerTable table;
     std::shared_ptr<NodeLease> lease;
     bool closesObjects;  // the hook that the node has
     PeerSessions peers;
@@ -288,7 +291,8 @@ private:
   // Why the log cannot go on.
   kj::PromiseFulfillerPair<void> lost = kj::newPromiseAndFulfiller<void>();
   LoopSignal<LogSide> heartbeatSettled;
-  LoopValue<LogSide, MemberTable> table;
+  data::PeerRegistrations registrations;
+  LoopValue<LogSide, data::PeerTable> table;
   LoopValue<LogSide, DurableLog::Catalog> catalog;
   double silent = 0;
   double standsStillAfterMs() const { return std::max<double>(config.confirmTimeoutMs, SILENCE_FLOOR_MS); }
