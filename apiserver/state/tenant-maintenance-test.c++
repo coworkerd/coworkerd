@@ -793,16 +793,22 @@ void window(kj::WaitScope& wait) {
 }
 }  // namespace
 
-int main() {
+// An optional argument runs only the named test.
+int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
-  repairs(wait);
-  admission(wait);
-  repeats(wait);
-  pruning(wait);
-  unreferenced(wait);
-  damage(wait);
-  orphans(wait);
-  deletedTenant(wait);
-  window(wait);
+  const std::pair<std::string_view, void (*)(kj::WaitScope&)> tests[] = {
+      {"repairs", repairs},
+      {"admission", admission},
+      {"repeats", repeats},
+      {"pruning", pruning},
+      {"unreferenced", unreferenced},
+      {"damage", damage},
+      {"orphans", orphans},
+      {"deletedTenant", deletedTenant},
+      {"window", window},
+  };
+  for (auto& [name, test]: tests) {
+    if (argc < 2 || name == argv[1]) test(wait);
+  }
 }
