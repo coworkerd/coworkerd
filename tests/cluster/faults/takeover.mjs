@@ -43,11 +43,13 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
   if (released) assert.ok(old.released, 'release disappeared');
   if (returningHolder) {
     assert.equal(old.partners.length, 0);
-    assert.equal(candidate, old.number + 1, 'intervening term');
     assert.equal(returningHolder.node, old.owner);
     assert.ok(!votes.has(old.owner), 'retired holder returned');
     assert.equal(returningHolder.uploadedTerm, old.number);
-    votes.add(old.owner);
+    if (candidate.owner === old.owner) {
+      assert.equal(candidate.number, old.number + 1, 'intervening term');
+      votes.add(old.owner);
+    }
   }
   if (skipRound || !old.partners.length) {
     assert.equal(asked, undefined, 'unexpected partner round');
@@ -55,7 +57,7 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
   } else {
     assert.equal(asked, old.number, 'wrong finish term');
   }
-  const due = dueNow(hints, candidate);
+  const due = dueNow(hints, candidate.number);
   for (const { node, databases } of answers) {
     assert.ok(old.partners.includes(node), 'outsider answered');
     votes.add(node);

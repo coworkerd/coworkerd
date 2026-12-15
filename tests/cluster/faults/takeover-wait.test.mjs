@@ -9,7 +9,7 @@ const view = { namespaceId: old.namespaceId, shard: 7, candidateTerm: '2', lastO
   requiredAnswers: 2, receivedAnswers: 1, missingPartners: ['b'] };
 const response = { status: 503, body: { ...view, code: 'DO_SHARD_WAITING', dispatched: false } };
 const waiting = { old, candidate, completed: new Set(['a']), status: view, response, writes: [] };
-const opening = { history: [old], candidate: 2, asked: 1, answers: [{ node: 'a', databases: [] }],
+const opening = { history: [old], candidate, asked: 1, answers: [{ node: 'a', databases: [] }],
   bucket: new Set(['prior']), confirmed: ['prior'], hints: [] };
 
 test('reject stale waiting evidence, writes during a wait and opening on timeout', () => {
@@ -117,11 +117,19 @@ test('require the sole holder and reject partner calls on a released term', () =
   const retired = [sole.owner];
   checkOpening({ ...alone, retired });
   const returningHolder = { node: sole.owner, uploadedTerm: sole.number };
-  checkOpening({ ...alone, returningHolder });
-  assert.throws(() => checkOpening({ ...alone, returningHolder, retired }), /retired holder/);
-  assert.throws(() => checkOpening({ ...alone, returningHolder, candidate: 3 }), /intervening term/);
+  // Term 2 exists in either order. Only its winning record tells us
+  // whether the original holder can proceed on its own upload.
+  const own = { ...alone, returningHolder, candidate: { ...candidate, owner: sole.owner } };
+  checkOpening(own);
+  assert.throws(() => checkOpening({ ...own, retired }), /retired holder/);
+  assert.throws(() => checkOpening({ ...own, candidate: { ...own.candidate, number: 3 } }), /intervening term/);
+  const other = { ...alone, returningHolder, candidate, releasedAtCheck: false };
+  assert.throws(() => checkOpening(other), /uncovered/);
+  const released = { ...other, history: [{ ...sole, released: true }] };
+  assert.throws(() => checkOpening(released), /uncovered/);
+  checkOpening({ ...released, releaseSeenByOpen: true });
   for (const change of [{ node: 'other' }, { uploadedTerm: 2 }]) {
-    assert.throws(() => checkOpening({ ...alone, returningHolder: { ...returningHolder, ...change } }),
+    assert.throws(() => checkOpening({ ...own, returningHolder: { ...returningHolder, ...change } }),
       assert.AssertionError);
   }
   for (const term of [sole, old]) {

@@ -48,7 +48,7 @@ function verify(s, lane) {
   const answers = lane.replies.map(node => ({
     node, databases: records(s, lane.cursor, node).map(object => ({ object, number: 0 })),
   }));
-  checkOpening({ history, candidate: lane.number, asked: lane.asked, answers,
+  checkOpening({ history, candidate: s.terms[lane.number - 1], asked: lane.asked, answers,
     confirmed: s.confirmed, bucket: new Set(s.bucket), hints: s.hints });
 }
 
