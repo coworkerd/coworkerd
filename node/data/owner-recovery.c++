@@ -99,6 +99,29 @@ void RecoveryJournal::inherit(const FileKey& cut, const VerifiedHistory& history
   save(evidence);
 }
 
+void RecoveryJournal::reopen(const FileKey& answered, const VerifiedHistory& history) {
+  (void)key(answered);
+  auto& cut = answered.file;
+  auto& plan = history.plan();
+  KJ_REQUIRE(answered.database == database && history.database() == database &&
+      cut.kind == File::CUT && cut.term <= term && cut.start - 1 <= plan.through,
+      "unrelated owner replay");
+  if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut.term) {
+    KJ_REQUIRE(plan.cutChain.front() == cut, "another opening cut");
+  } else {
+    KJ_REQUIRE(plan.snapshot.has_value() && plan.snapshot->term >= cut.term &&
+        plan.snapshot->end >= cut.start, "missing answered cut");
+  }
+  auto current = [&](const File& file) { return file.term <= term; };
+  KJ_REQUIRE((!plan.snapshot || current(*plan.snapshot)) &&
+      std::ranges::all_of(plan.logs, current), "newer owner replay");
+  auto saved = read();
+  KJ_REQUIRE(!saved.settled && plan.through >= saved.published && plan.through >= saved.exposed,
+      "owner replay needs recovery");
+  saved.published = plan.through;
+  save(saved);
+}
+
 void RecoveryJournal::settle(uint64_t through, DeletionBasis basis) {
   auto evidence = read();
   KJ_REQUIRE(through && through >= evidence.exposed && through >= evidence.published);

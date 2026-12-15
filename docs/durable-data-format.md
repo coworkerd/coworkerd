@@ -774,6 +774,51 @@ The owner syncs the file and the containing directory before returning charged b
 A retry verifies the same stream and boundary. Settlement preserves confirmation history
 and possible exposure without advancing publication. These lines are private to the node.
 
+**Local owner commit records**
+
+One file in the node's private `owner-records` directory holds one SQLite
+commit. Replace the stream name's `.recovery` suffix with
+`-<commit>.commit` using the decimal commit number. The stream journal
+lives in the same directory. Neither file is a bucket object.
+
+Offsets count bytes from zero. Integers are unsigned little endian unless
+specified otherwise. The header occupies 209 bytes.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `COWOWN01` |
+| 8 | 64 | Namespace id in canonical text |
+| 72 | 64 | Object id in canonical text |
+| 136 | 4 | Database number |
+| 140 | 4 | Registered shard number |
+| 144 | 4 | Generation |
+| 148 | 8 | Term number |
+| 156 | 8 | Commit number |
+| 164 | 8 | Database checksum before the commit, zero before commit 1 |
+| 172 | 8 | Database checksum after the commit |
+| 180 | 8 | Signed Unix time in milliseconds, two's complement |
+| 188 | 4 | SQLite page size |
+| 192 | 1 | One for an alarm on database zero, otherwise zero |
+| 193 | 8 | Alarm due time in Unix milliseconds, zero if absent or due now |
+| 201 | 8 | Byte length N of the WAL frames |
+| 209 | N | Original WAL frames including their 24-byte headers, without the WAL file header |
+| 209 + N | 32 | Raw SHA-256 digest of the header and frames |
+
+The reservation includes all 241 bytes of framing and digest. For example,
+one 4,096-byte page costs 4,361 bytes with its WAL header. The single-log
+request bound in section 8 applies separately to the encoded LTX file.
+
+Prepare the journal from the verified bucket position under the answered
+cut. A continuous owner can carry the cut into a later term. A remaining
+local tail beyond the verified position blocks a fresh start. Recover that
+tail first. Sync the new file, install it without replacement and sync its
+directory. Persist the possible exposure position before returning a
+flush receipt. A retry at the same position must match every byte.
+Reject a missing exposed record or a mismatch in the identity, length or
+digest. For each accepted publication, save its contiguous coverage before
+removing the newly covered records and syncing the directory. Retrying a
+partial removal uses the same previous endpoint and accepted file.
+
 **Local database cache**
 
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.

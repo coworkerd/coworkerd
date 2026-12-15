@@ -44,6 +44,10 @@ public:
   // Seed a later term from the selected and verified snapshot/log chain
   // at its cut. Neither the cut alone nor a local position proves coverage.
   void inherit(const FileKey& cut, const VerifiedHistory&);
+  // Service has independently replayed the captured bucket history.
+  // Under continuous ownership the original cut can predate the term
+  // or have been replaced by a covering snapshot.
+  void reopen(const FileKey& answered, const VerifiedHistory&);
   void settle(uint64_t through, DeletionBasis);
 
   // For SuffixRecovery::retainedPrefix after fencing. Even if no file

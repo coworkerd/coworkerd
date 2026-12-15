@@ -1,4 +1,5 @@
 #include "owner-recovery.h"
+#include "owner-files.h"
 #include "owner-log.h"
 
 #include "bucket-history.h"
@@ -208,6 +209,128 @@ void lateBorrow(kj::WaitScope& wait) {
   drained.wait(wait);
 }
 
+void records(const kj::Directory& dir) {
+  const auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  auto at = [](const Database& db, File cut) {
+    std::vector<ListedObject> names{{key(FileKey{db, cut})}};
+    return std::get<VerifiedHistory>(VerifiedHistory::resolve(db, names, {}));
+  };
+  Term epoch{1, 20};
+  File cut{File::CUT, 1, 1, epoch};
+  OwnerFiles records(dir, root, epoch, shard);
+  auto base = at(root, cut);
+  Commit first{root, shard, epoch, 1, 0, 23, {-1, 512, std::string(536, 'a'), 0}};
+  reject([&] { records.append(first); });
+  auto other = space;
+  other.namespaceId[0] = 'f';
+  reject([&] { records.prepare(other, cut, base); });
+  reject([&] { records.prepare(space, cut, at(facet, cut)); });
+  reject([&] { OwnerFiles(dir, root, epoch, shard + 1).prepare(space, cut, base); });
+  auto different = cut;
+  --different.term.number;
+  reject([&] { records.prepare(space, different, base); });
+  reject([&] { OwnerFiles(dir, root, different.term, shard).prepare(space, cut, base); });
+  records.prepare(space, cut, base);
+  expect(records.evidence().registered && !records.read(1), "wrong empty owner journal");
+  auto second = first;
+  second.number = 2;
+  second.preChecksum = first.postChecksum;
+  second.postChecksum = 31;
+  second.payload.unixMs = 123;
+  second.payload.alarmDueUnixMs.reset();
+  reject([&] { records.append(second); });
+  for (int i = 0; i < 5; ++i) {
+    auto bad = first;
+    if (i == 0) bad.database = facet;
+    if (i == 1) ++bad.term.number;
+    if (i == 2) ++bad.shard;
+    if (i == 3) bad.payload.frames.pop_back();
+    if (i == 4) ++bad.preChecksum;
+    reject([&] { records.append(bad); });
+  }
+  expect(!records.read(1) && !records.evidence().exposed, "bad record left exposure evidence");
+  records.append(first);
+  OwnerFiles restarted(dir, root, epoch, shard);
+  restarted.append(first);
+  auto changed = first;
+  ++changed.payload.unixMs;
+  reject([&] { restarted.append(changed); });
+  changed = first;
+  changed.payload.frames.back() = 'c';
+  reject([&] { restarted.append(changed); });
+  reject([&] { restarted.prepare(space, cut, base); });
+  auto one = restarted.read(1);
+  expect(one && one->payload.frames == first.payload.frames && one->payload.unixMs == -1 &&
+      one->payload.alarmDueUnixMs == 0 && one->postChecksum == 23 && restarted.evidence().exposed == 1 &&
+      !restarted.evidence().published, "changed durable owner record");
+  auto findRecord = [&] {
+    for (auto& name: dir.listNames()) {
+      if (name.endsWith(".commit")) return kj::Path::parse(name);
+    }
+    KJ_FAIL_REQUIRE("missing owner record");
+  };
+  auto path = findRecord();
+  auto file = dir.openFile(path, kj::WriteMode::MODIFY);
+  auto original = file->readAllBytes();
+  expect(original.size() == ownerRecordBytes(536) && original.size() == 777, "wrong journal reservation");
+  reject([&] { (void)ownerRecordBytes(UINT64_MAX); });
+  // The file sync can win a race with a crash before exposure is saved.
+  auto lost = dir.openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE);
+  OwnerFiles uncertain(*lost, root, epoch, shard);
+  uncertain.prepare(space, cut, base);
+  lost->openFile(path, kj::WriteMode::CREATE)->writeAll(original);
+  reject([&] { uncertain.prepare(space, cut, base); });
+  expect(!uncertain.evidence().exposed, "invented exposure after restart");
+  uncertain.append(first);
+  expect(uncertain.evidence().exposed == 1, "exact append retry did not resync exposure");
+  for (auto position: {0u, 136u, 165u, 208u, 209u, 776u}) {
+    original[position] ^= 1;
+    file->writeAll(original);
+    reject([&] { restarted.read(1); });
+    original[position] ^= 1;
+    file->writeAll(original);
+  }
+  // A file can be lost even though the exposure counter survived.
+  file = nullptr;
+  dir.remove(path);
+  reject([&] { restarted.append(first); });
+  file = dir.openFile(path, kj::WriteMode::CREATE);
+  file->writeAll(original);
+  file->truncate(original.size() - 1);
+  reject([&] { restarted.read(1); });
+  file->writeAll(original);
+  reject([&] { OwnerFiles(dir, root, epoch, shard + 1).read(1); });
+  restarted.append(second);
+  auto two = restarted.read(2);
+  expect(two && two->payload.unixMs == 123 && !two->payload.alarmDueUnixMs &&
+      two->preChecksum == 23 && two->postChecksum == 31, "wrong second commit");
+  FileKey log{root, {File::SMALL_LOG, 1, 1, epoch}};
+  reject([&] { restarted.published({root, {File::SMALL_LOG, 1, 3, epoch}}, 0); });
+  reject([&] { restarted.published({root, {File::MERGED_LOG, 1, 2, epoch}}, 1); });
+  reject([&] { restarted.published({facet, log.file}, 0); });
+  reject([&] { restarted.published({root, {File::SMALL_LOG, 2, 2, epoch}}, 0); });
+  reject([&] { restarted.published(log, 1); });
+  expect(restarted.read(1) && restarted.read(2), "trimmed without proof");
+  restarted.published(log, 0);
+  restarted.published(log, 0);
+  expect(!restarted.read(1) && restarted.read(2) && restarted.evidence().published == 1 &&
+      restarted.evidence().exposed == 2, "publication crossed an endpoint");
+  reject([&] { restarted.append(first); });
+  // Coverage can precede the reply that retires the file. Emulate a
+  // restart after the journal sync but before the removal.
+  FileKey snapshot{root, {File::SNAPSHOT, 1, 2, epoch}};
+  RecoveryJournal(dir, root, epoch).published(snapshot);
+  expect(restarted.read(2).has_value(), "unexpected early trim");
+  OwnerFiles(dir, root, epoch, shard).published(snapshot, 1);
+  expect(!restarted.read(2) && restarted.evidence().published == 2, "retained published frames");
+  reject([&] { restarted.prepare(space, cut, base); });
+  RecoveryJournal(dir, root, epoch).settle(2, DeletionBasis::NAMESPACE);
+  auto next = second;
+  next.number = 3;
+  reject([&] { restarted.append(next); });
+}
+
 void laterTerm(const kj::Directory& dir) {
   Database db{facet.object, 10};
   FileKey cut{db, {File::CUT, 10, 10, term}};
@@ -415,6 +538,7 @@ int main() {
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
   auto fs = kj::newDiskFilesystem();
   auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
+  records(*dir->openSubdir(kj::Path({"records"}), kj::WriteMode::CREATE));
   offline(*dir, wait);
   settlement(*dir, facet, wait);
   settlement(*dir, root, wait);
