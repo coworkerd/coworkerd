@@ -225,6 +225,23 @@ even after the write limit falls. Both budgets default to 8 MiB.
 Deletion must remain possible without operator intervention even for
 an existing manifest at the limit or after a limit reduction.
 
+Publish the first `deleting` successor described above when it fits the
+read budget, even if a lowered write limit would refuse it. Preserve the
+note and all other retained fields. Each subsequent removal of a purged
+namespace under section 9 step 5 uses the same read budget and changes
+only the matching entry and revision identity. These removals shrink
+the manifest. Version and route counts on the mark and these removals
+stay unchanged and may exceed newly reduced aggregate limits.
+Ordinary edits still use the current write and count limits. Keep every
+reader's budget at least as large as each write limit under which
+retained revisions were written. The reservation on each ordinary
+write then guarantees room for its deletion mark.
+
+If a mark would exceed the read budget, return `413 MANIFEST_TOO_LARGE`
+with its encoded size and the read budget. Keep the previous revision
+usable. A revision written under the rules above cannot cause this
+refusal with a correctly configured read budget.
+
 ## 5. Reading
 
 1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory. `current` is a
@@ -435,6 +452,8 @@ The hostname and sequence come from the key. The claim body has these JSON field
    claim won, remove the pair in a new revision only while both sequence and number still match, and answer
    that the hostname is taken. Recheck that condition on each recomputation.
 4. To give a hostname up, commit a revision that no longer lists it. Nothing is deleted.
+   A tenant deletion mark withdraws all its hostname pairs directly, including pending pairs.
+   Do not repair or acquire them first. On a conflict, withdraw the pairs on the latest revision.
 5. A helper reads the claim at the sequence in the manifest. If absent it retries the same create. If the
    claim matches, it keeps the pair. Only a different claim there permits a new attempt. The helper repeats
    step 1 and, before step 3, replaces the pending pair in a new revision with a fresh random number and the
@@ -474,8 +493,10 @@ the record, so they need not be in commit order and never decide which writer wo
   a manifest nor a deletion mark, the caller may complete the interrupted create. Require a confirmed
   registration before attempting revision 1. A conflict with a create still in flight is insufficient. Whoever
   creates revision 1 is the creator.
-- To delete a tenant, a revision marks it as deleting and it stops serving. For a registration without a
-  manifest, deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
+- To delete a tenant, a revision marks it as deleting and it stops serving.
+  Every reader treats every mapping of a deleting tenant as deleting, regardless
+  of the state recorded on the entry. For a registration without a manifest,
+  deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
   wins, deletion marks the latest revision instead. The control plane deletes each namespace (section 9)
   and then removes the tenant's credentials.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
@@ -828,6 +849,8 @@ Both records are JSON objects. All fields listed for a record are required.
 Deleting a class, a database or a tenant uses one flow:
 
 1. A manifest revision marks it as being deleted. From this revision on it takes no request.
+   The tenant's deletion revision covers every mapping it contains, so each namespace
+   proceeds directly to step 2. In an active tenant each namespace needs its own mark.
 2. `namespaces/<namespace id>.deleted` is created, and a change-list entry names it.
 3. Nodes that see the mark stop serving and let their shards go. A candidate checks the registration and mark
    before and after creating a term. A delayed `open` can land after the mark. The record alone grants no

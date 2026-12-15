@@ -1,5 +1,6 @@
 #include "restore-reservation.h"
 #include "support.h"
+#include "tenant-identity.h"
 
 #include <kj/debug.h>
 
@@ -112,6 +113,7 @@ struct Names final: NamespaceStore {
 // Only the encoded revisions survive a client restart. Every read decodes
 // the actual bytes. No shadow map of proposals can supply a missing digest.
 struct Bucket final: TenantStorage {
+  uint64_t manifestReadBudget() const override { return ManifestLimits{}.encodedBytes; }
   Names names;
   std::map<uint64_t, std::string> revisions;
   bool removed = false, loseReply = false, offline = false;
@@ -518,23 +520,44 @@ void namesAndExpiry(kj::WaitScope& wait) {
 }
 
 void exactWinner(kj::WaitScope& wait) {
-  for (auto mode: {"exact", "releaseOnRead", "releaseOnWrite"}) {
+  for (auto mode: {"exact", "short", "releaseOnRead", "releaseOnWrite"}) {
     Bucket b;
-    while (b.latest().revision < 8) b.edit([](Manifest&) {});
+    while (b.latest().revision < 7) b.edit([](Manifest&) {});
     auto winner = b.latest();
-    winner.revision = 9;
+    winner.revision = 8;
     auto id = std::string(64, 'e');
     RestorePosition p{source.object.objectId, 0, first.through, first.checksum, first.imageSha256};
-    winner.databases["copy"] = {{id, 9, "restoring", 1024}, RestoreIntent{request.operationId, sourceId, int64_t{30}, p}};
+    winner.databases["copy"] = {{id, 8, "restoring", 1024}, RestoreIntent{request.operationId, sourceId, int64_t{30}, p}};
     auto bytes = encodeManifest(winner, {});
-    winner.revision = 10;
-    check(encodeManifest(winner, {}).size() == bytes.size() + 1, "wrong manifest boundary");
+    // The winner at 8 fits exactly with its deletion mark at 9. Writing
+    // another revision instead of accepting the winner would need room for 10.
+    auto mark = winner;
+    markTenantDeleting(mark);
+    ++mark.revision;
+    auto limit = encodeManifest(mark, {}).size();
+    ++mark.revision;
+    check(encodeManifest(mark, {}).size() == limit + 1, "wrong deletion boundary");
     std::string_view race(mode);
-    Client c{b, race == "exact" ? ManifestLimits{bytes.size()} : ManifestLimits{}};
+    if (race == "short") {
+      Client c{b, ManifestLimits{limit - 1}};
+      try {
+        c.reserve().wait(wait);
+        throw std::runtime_error("reserved without deletion space");
+      } catch (const kj::Exception& error) {
+        auto refusal = tenantRefusal(error);
+        check(refusal && refusal->status == 413 && refusal->code == "MANIFEST_TOO_LARGE" &&
+            refusal->reason == "deleting manifest bytes: attempted " + std::to_string(limit) +
+            ", limit " + std::to_string(limit - 1), "wrong restore size refusal");
+      }
+      check(b.puts.empty() && b.latest().revision == 7 && b.names.entries.size() == 1,
+          "oversized reservation published a revision or namespace");
+      continue;
+    }
+    Client c{b, race == "exact" ? ManifestLimits{limit} : ManifestLimits{}};
     auto release = [&] { b.abandon("copy"); b.purge("copy"); };
     b.beforeCreate = [&] {
       b.names.entries[id] = {id, "org", NamespaceRegistration::DATABASE, 1024, 2};
-      b.revisions.emplace(9, bytes);
+      b.revisions.emplace(8, bytes);
       if (race == "releaseOnRead") b.names.onRead = release;
       if (race == "releaseOnWrite") b.beforeCreate = release;
     };
@@ -543,7 +566,7 @@ void exactWinner(kj::WaitScope& wait) {
       check(!b.latest().databases.contains("copy"), "release did not race verification");
     } else {
       auto result = c.reserve().wait(wait);
-      check(result.reservation.target.object.namespaceId == id && b.latest().revision == 9,
+      check(result.reservation.target.object.namespaceId == id && b.latest().revision == 8,
           "published over the winning revision");
     }
     check(b.computations == 1 && b.puts.size() == 1 && b.names.draws.size() == 1,

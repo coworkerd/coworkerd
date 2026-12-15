@@ -58,7 +58,7 @@ export function exampleSecretNames(text) {
 }
 // Names as the deployment checks them: JavaScript identifiers of ASCII letters, digits, '_' and '$'; at most 64.
 const environmentName = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-// A name within a tenant (a database): the same shape as a tenant or Worker name.
+// A name within a tenant (a database): the same shape as a Worker name.
 const resourceName = /^[a-z0-9][a-z0-9-]{0,62}$/;
 // Local value files: kept out of the staged copy of a project (the build does not need them).
 const localValues = name => (name === ".dev.vars" || name.startsWith(".dev.vars.") || name === ".env" || name.startsWith(".env.")) &&
