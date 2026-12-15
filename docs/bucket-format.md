@@ -528,6 +528,11 @@ Thus once a node sees a later position, it can recover any gap before it from cu
   the read. The writer can remain visible for one extra scan.
   Carrying forward an unchanged cursor supplies no such evidence. This rule needs
   no ordering field in the bucket. Discovery alone never acknowledges an entry.
+  For example, the catalog has processed W through 7. A complete discovery
+  finds no writers. After a successful full recheck, retire W's cursor and
+  retry state. If the same delivery also processes W's entry 8 by exact read,
+  keep 8 in either order. A later complete discovery can retire it. A missing
+  discovery retires nothing. A late completion cannot restore a retired cursor.
 - A tenant that is being loaded for the first time counts as loaded: an entry that names it during the load
   makes the node read its latest revision again when the load ends, so a change made during the load is not
   missed.

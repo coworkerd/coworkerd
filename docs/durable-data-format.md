@@ -116,6 +116,11 @@ retired ids. On a partner change also recheck reachability and each return's con
 interval (6.3). Refuse a mismatch or uncertainty. A later join leaves the winning list and
 count intact even if it precedes acceptance. Fill any missing slots under 6.3.
 
+For example, a returning partner qualifies before a membership read but loses
+its connection during the read. Even if membership is unchanged, the owner
+must check again after the read and refuse that proposal before dispatch.
+A disconnect after dispatch leaves the winning term's list and count intact.
+
 - A write that will be refused is refused before it commits: over quota, object too large, commit too large. A refused request has certainly not written.
 - A commit is first written on the owner's own disk.
 - The owner sends it to the shard's partner nodes. The record carries the term, the commit number, the commit's wall-clock time and the database checksum before and after it.
@@ -418,6 +423,12 @@ All listed fields are required where shown. The first term omits `previous`. Bot
 Ordinary traffic produces at most two levels of nesting. Reaching the nesting bound would require an extension. The 32-bit count would require more than four billion partners, and even a million term or membership changes per second would take over 580,000 years to exhaust a 64-bit epoch. The timestamp bound is more than 280,000 years from the Unix epoch. The format number changes only on a format change. Node id and nonce lengths are fixed when constructing identities, independent of traffic.
 
 For a fresh proposal the confirmation count can be raised from half of the partners rounded up, up to the whole list. Use the actual length of the list, including retained silent partners even if the configured partner limit fell during a drain. Choose partners starting just after the proposed owner in the shard's fixed order and wrap once. Changing only the confirmation count requires the same drain and new term as changing partners. A reader uses the recorded count and list even if current policy would choose differently.
+
+Suppose term 7 is the latest. A candidate loses eligibility before it sends
+the create for 8. This attempt consumes no term number. If the candidate
+qualifies again and 7 is still the latest, it can compete for 8. A successful
+open and the authority checks above allow it to proceed. A delayed report
+of an earlier open cannot restore authority after release or replacement.
 
 ### 6.2 Who takes over
 
@@ -1026,6 +1037,11 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   the named upload disappears. Record that error in the acceptance report. The
   cleaner ends that pass and starts from the beginning on the next scheduled
   pass, without retrying in between. Under churn, parts can remain longer.
+  For example, complete or abort upload A, then continue from its marker.
+  If that request succeeds and returns a marker for a still outstanding B,
+  continuation from B must succeed. A fresh scan finding all the survivors
+  cannot excuse a refusal at B. Record the continuation result separately
+  from the fresh scan, even if the fresh scan fails.
 - Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 
