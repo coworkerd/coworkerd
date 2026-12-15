@@ -98,3 +98,62 @@ export function checkRetirement(warning, record, decision) {
   assert.equal(record.requestedBy, decision.requestedBy);
   assert.match(record.unixMs, /^[1-9][0-9]*$/);
 }
+
+// A cold root with a small, fixed history and no concurrent compaction.
+// The independent probe supplies the selected LTX keys and their HEADs.
+// Use only this attempt's actual pipe receipts. A later attempt can see
+// the same cut, validator and file names in a different process.
+export function checkBucketRecovery(events, open, { prefix, cut, through, files }) {
+  const rows = events.filter(({ action, step, detail }) => action === 'reach' &&
+    step.attempt === open.attempt && (step.position === open.position || detail?.parent === open.position));
+  const one = operation => {
+    const found = rows.filter(e => e.step.operation === operation);
+    assert.equal(found.length, 1, 'expected one ' + operation);
+    assert.equal(found[0].step.position, open.position, 'wrong open position');
+    return found[0];
+  };
+  const first = one('first-open');
+  const answer = one('cut-answer');
+  const serve = one('serve');
+  assert.ok(first.sequence < answer.sequence && answer.sequence < serve.sequence, 'cut outside open');
+  assert.equal(answer.detail.key, cut.key, 'wrong cut key');
+  assert.equal(answer.detail.start, cut.start, 'wrong cut boundary');
+  assert.equal(serve.detail.through, through, 'wrong recovery position');
+
+  const ranges = new Map();
+  let listed = false;
+  for (const { step, detail, sequence } of rows) {
+    assert.equal(step.case, open.case, 'wrong case');
+    assert.equal(step.node, open.node, 'wrong node');
+    assert.equal(detail.instance, open.instance, 'wrong instance');
+    assert.equal(detail.term, open.term, 'wrong term');
+    if (step.operation !== 'listing' && step.operation !== 'read') continue;
+    assert.equal(detail.parent, open.position, 'wrong database');
+    assert.equal(detail.openAttempt, open.attempt, 'wrong open attempt');
+    if (step.operation === 'listing') {
+      assert.equal(detail.key, prefix, 'wrong listing prefix');
+      assert.ok(first.sequence < sequence && sequence < answer.sequence, 'listing outside selection');
+      if (detail.offset === 0 && detail.count > 0) listed = true;
+      continue;
+    }
+    assert.ok(answer.sequence < sequence && sequence < serve.sequence, 'read outside replay');
+    const { key, etag, begin, end } = detail;
+    const file = files.get(key);
+    assert.ok(file, 'unexpected recovery file');
+    assert.ok(etag && etag === file.etag, 'changed recovery file');
+    assert.ok(Number.isSafeInteger(begin) && Number.isSafeInteger(end) &&
+      0 <= begin && begin < end && end <= file.size, 'invalid recovery range');
+    if (!ranges.has(key)) ranges.set(key, []);
+    ranges.get(key).push({ begin, end });
+  }
+  assert.ok(listed, 'missing directory listing');
+  assert.ok(files.size > 0, 'expected a nonempty history');
+  for (const [key, file] of files) {
+    let covered = 0;
+    for (const { begin, end } of (ranges.get(key) ?? []).sort((a, b) => a.begin - b.begin)) {
+      assert.ok(begin <= covered, 'gap in recovery reads');
+      covered = Math.max(covered, end);
+    }
+    assert.ok(covered > 0 && covered === file.size, 'incomplete recovery file');
+  }
+}
