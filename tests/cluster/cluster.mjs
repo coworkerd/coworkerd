@@ -428,8 +428,8 @@ export class Cluster {
     return json(await request(this.urls.apiserver, path, { ...requestOptions, token }), status, path);
   }
 
-  async state(node) {
-    return json(await request(this.urls[node], '/__coworkerd/state', { token: this.management }), 200, `${node} state`);
+  async state(node, { timeout } = {}) {
+    return json(await request(this.urls[node], '/__coworkerd/state', { token: this.management, timeout }), 200, `${node} state`);
   }
 
   async forwardingLoopCount(node) {

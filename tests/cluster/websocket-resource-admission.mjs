@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import { rename, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { eventually, request } from './cluster.mjs';
 
 const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
@@ -26,23 +27,28 @@ async function sampleDaemon(cluster, node, bytes) {
   }, { timeout: 3000, interval: 25 });
 }
 
-// With no quarantine process, the deployment trial uses an ordinary native session
-// on CONTROL. It counts against the node budget but has no ingress owner in checkPlaces.
-async function waitForTrialSession(cluster, node) {
-  const { processes } = await cluster.state(node);
-  const linger = processes.configuration.ordinaryCopyLingerMs;
-  assert.ok(Number.isSafeInteger(linger) && linger >= 0);
-  let native = processes.invocationDescriptors.native;
-  if (native === 0) return;
+// Set the linger in both fixtures so even the first state read has a known deadline.
+export const admissionCopyLingerMs = 1000;
 
-  const timeout = linger + 2000;
-  const deadline = performance.now() + timeout;
+// The trial uses an ordinary session on CONTROL. Its descriptor counts against
+// the node budget but its owner is absent from the ingress records in checkPlaces.
+export async function waitForTrialSession(cluster, node, { now = () => performance.now(), sleep = delay } = {}) {
+  const timeout = admissionCopyLingerMs + 2000;
+  const deadline = now() + timeout;
+  let native = 'unavailable';
   try {
-    await eventually('the deployment trial releases its native session', async () => {
-      native = (await cluster.state(node)).processes.invocationDescriptors.native;
-      assert.equal(native, 0);
-      assert.ok(performance.now() <= deadline, 'the last state read exceeded the drain deadline');
-    }, { timeout, interval: 50 });
+    for (;;) {
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      const { processes } = await cluster.state(node, { timeout: Math.ceil(remaining) });
+      native = processes.invocationDescriptors.native;
+      assert.equal(processes.configuration.ordinaryCopyLingerMs, admissionCopyLingerMs);
+      const left = deadline - now();
+      if (left <= 0) break;
+      if (native === 0) return;
+      await sleep(Math.min(50, left));
+    }
+    throw new Error(`deployment trial did not drain within ${timeout} ms`);
   } catch (error) {
     // The trial is absent from state.executions. Include the session IDs and any drain notices.
     const sessions = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node], { timeout: 2000 })

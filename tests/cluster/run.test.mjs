@@ -10,6 +10,7 @@ import { Cluster } from './cluster.mjs';
 import { main, runSuite } from './run.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
+import { waitForTrialSession } from './websocket-resource-admission.mjs';
 
 const prefix = 'websocket-maximum-message-';
 const local = prefix + 'local';
@@ -53,6 +54,79 @@ test('the regular project checks the database release before other SQL work and 
   const named = await projects(release);
   assert.deepEqual(named.map(p => p.selected), [[[release, threadedDatabaseRelease]]]);
   assert.equal(named[0].options, undefined);
+});
+
+test('WebSocket resource projects trace trial sessions and disable later load checks', async () => {
+  for (const resource of ['memory', 'descriptors']) {
+    const name = 'websocket-admission-' + resource;
+    for (const starts of [await projects(), await projects(name)]) {
+      const matching = starts.filter(p => p.names.includes(name));
+      assert.deepEqual(matching.map(p => p.names), [[name]]);
+      const { options } = matching[0];
+      const config = options.configureNode(nodes[0]);
+      assert.equal(config.loadCheck, false);
+      assert.equal(config.processPool.ordinaryCopyLingerMs, 1000);
+      assert.equal(options.nodeEnvironment(nodes[0]).COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST, '1');
+    }
+  }
+});
+
+test('trial drain charges the first read and all polls to the same deadline', async t => {
+  const trace = '[native-shared-test] {"kind":"trial","session":7}';
+  const drain = '[native-shared-drain-test] notified ordinary generation=1 session=7';
+  const timeouts = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    timeouts.push(ms);
+    return new AbortController().signal;
+  });
+  let read;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const native = read();
+    return Response.json({ processes: {
+      configuration: { ordinaryCopyLingerMs: 1000 }, invocationDescriptors: { native },
+    } });
+  });
+
+  async function check(replies, expected, failure, logsAvailable = true) {
+    let time = 0;
+    let logReads = 0;
+    timeouts.length = 0;
+    read = () => {
+      const [elapsed, result] = replies.shift();
+      time += elapsed;
+      if (result instanceof Error) throw result;
+      return result;
+    };
+    const cluster = Object.create(Cluster.prototype);
+    cluster.urls = { 'node-1': 'http://node-1' };
+    cluster.compose = async (_args, options) => {
+      ++logReads;
+      assert.equal(options.timeout, 2000);
+      if (!logsAvailable) throw new Error('logs offline');
+      return ['unrelated', trace, drain].join('\n');
+    };
+    const wait = waitForTrialSession(cluster, 'node-1', { now: () => time, sleep: ms => { time += ms; } });
+    if (failure) {
+      await assert.rejects(wait, error => {
+        assert.match(error.message, failure);
+        const sessions = JSON.parse(error.message.split('session trace: ')[1]);
+        assert.deepEqual(sessions, logsAvailable ? [trace, drain] : ['session trace unavailable: logs offline']);
+        return true;
+      });
+    } else {
+      await wait;
+    }
+    assert.equal(logReads, failure ? 1 : 0);
+    assert.deepEqual(timeouts, expected);
+    assert.equal(replies.length, 0);
+  }
+
+  await check([[0, 0]], [3000]);
+  await check([[10, 1], [20, 0]], [3000, 2940]);
+  await check([[3250, 0]], [3000], /within 3000 ms.*native descriptors: 0/);
+  await check([[2900, 1], [2000, 0]], [3000, 50], /within 3000 ms.*native descriptors: 0/);
+  await check([[3000, new Error('read timeout')]], [3000], /read timeout.*native descriptors: unavailable/);
+  await check([[2900, 1], [30, 1]], [3000, 50], /within 3000 ms.*native descriptors: 1/, false);
 });
 
 test('maximum messages share only the two ingress-placement routes', async () => {

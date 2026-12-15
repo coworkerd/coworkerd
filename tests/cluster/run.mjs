@@ -44,7 +44,7 @@ import { webSocketMaximumMessage } from './websocket-maximum-message.mjs';
 import { cpuLimitOptimizedLoops, memoryLimitObject, memoryLimitResizable, memoryLimitWorker }
   from './memory-limit.mjs';
 import { forwardedWebSocket } from './forwarded-websocket.mjs';
-import { durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResourceAdmission }
+import { admissionCopyLingerMs, durableWebSocketAdmission, forwardedWebSocketAdmission, webSocketResourceAdmission }
   from './websocket-resource-admission.mjs';
 import { parkedWebSocketDefaultPlacement, forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
@@ -338,7 +338,7 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
-    // The upgrade stalls local binding dispatch with ingress placement disabled.
+    // After local binding dispatch, pause CONTROL while the upgraded socket carries the echo.
     { selected: [['accepting-binding-upgrade-control-stall', cluster => acceptingControlStall(cluster, 2, true)]], options: {
       singleNode: true, platformFixture: () => [],
       configureNode: () => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
@@ -392,7 +392,7 @@ function defaultSuites() {
         processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
-    // Pin the service to the only Object node and mount the control gate on every node.
+    // Pin the service to the only Object node and pause CONTROL on the caller and owner.
     { selected: [['remote-object-control-stall', remoteObjectControlStall]], options: {
       platformFixture: () => [],
       nodeComposeResources: { cpus: 2 },
@@ -519,7 +519,7 @@ function defaultSuites() {
       apiserverMembership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 2500 },
       configureNode: configureNodeStateSummary,
     } },
-    // The generation hook targets one Worker and observes its replacement process.
+    // The hook reuses an invocation ID to check the replacement dispatch slot and its lease.
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
@@ -533,7 +533,7 @@ function defaultSuites() {
       singleNode: true, nodeComposeResources: { cpus: billingCpuQuota },
       nodeEnvironment: () => ({ COWORKERD_CPU_BILLING_WORKER_FOR_TEST: billingWorker }),
     } },
-    // The waiting calls share a test origin and a process limited to one in-flight call.
+    // The single-node fixture holds four calls on one copy with streams and a slow test origin.
     { selected: [['stateless-waits', statelessWaits]], options: {
       singleNode: true, budgetLifetime: statelessOrigin,
       configureNode: () => ({ processPool: { inFlightLimit: 1 } }),
@@ -792,9 +792,10 @@ function defaultSuites() {
           const limit = (resource === 'memory' ? 775 : 771) + forwardingFixedDescriptors(loops);
           return { ...(override === undefined && { cpus: 1 }), ulimits: { nofile: { soft: limit, hard: limit } } };
         },
-        // Allow a spare ordinary invocation and three places for the memory case, without idle preconnects.
+        // After the trial drains, a load check could open another CONTROL session during warmup.
         configureNode: () => ({
-          quarantineProcesses: 0, processPool: { count: 1 }, durableObjects: { processes: 0 },
+          loadCheck: false, quarantineProcesses: 0, durableObjects: { processes: 0 },
+          processPool: { count: 1, ordinaryCopyLingerMs: admissionCopyLingerMs },
           ...(resource === 'memory' && { ingress: { webSocketsPerNode: 3 } }),
         }),
       },
