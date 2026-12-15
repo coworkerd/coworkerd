@@ -2,6 +2,9 @@
 #include "http-ingress.h"
 #include "live-catalog.h"
 
+#include <capnp/message.h>
+#include <algorithm>
+#include <fstream>
 #include <functional>
 #include <stdexcept>
 
@@ -835,6 +838,93 @@ struct Gateway final: kj::HttpService {
   }
 };
 
+// The release gateway has its own producer inventory. Compare the 0.7
+// table directly with replies from the catalog's HTTP admission path.
+void catalogErrors(kj::WaitScope& wait, const char* guide) {
+  std::set<std::string> replies;
+  auto record = [&](Node& node, kj::StringPtr path) {
+    Gateway http(node);
+    auto reply = http.send(wait, path);
+    check(!http.calls && reply.type == "application/json", "expected a pre-dispatch JSON refusal");
+    capnp::MallocMessageBuilder message;
+    auto body = message.initRoot<json::Json>();
+    capnp::JsonCodec codec;
+    codec.decodeRaw(kj::arrayPtr(reply.bytes.data(), reply.bytes.size()), body);
+    auto code = json::text(body, "code");
+    check(json::field(body, "status").getNumber() == reply.status &&
+        !json::field(body, "dispatched").getBoolean(), "documented refusal was dispatched or changed status");
+    auto retry = json::field(body, "retryable").getBoolean();
+    auto row = "| " + std::to_string(reply.status) + " | `" + code + "` | " + (retry ? "true" : "false") + " | ";
+    check(replies.insert(row).second, "two distinct refusal cases produced the same row");
+    check((code == "MISS_LIMIT") == !reply.delay.empty(), "wrong Retry-After source");
+  };
+  Node unavailable(wait), miss(wait), invalid(wait);
+  unavailable.store.errors[unavailable.hint] = {503, {}};
+  record(unavailable, "/asset");
+  record(miss, "/missing");
+  Node limited(wait, {3, 4, 100, 0, 2500, 10});
+  record(limited, "/asset");
+  Node pinned(wait, {1, 4, 100, 2, 2500, 10});
+  record(pinned, "/asset");
+  invalid.tenant.outbound = TenantOutbound{"b/missing"};
+  invalid.store.publish(invalid.tenant);
+  record(invalid, "/asset");
+
+  std::ifstream source(guide);
+  bool catalog = false;
+  for (std::string line; std::getline(source, line);) {
+    if (line.starts_with("## ")) catalog = line == "## 1a. Tenant catalog admission in 0.7";
+    if (!catalog || !line.starts_with("| ") || line.starts_with("| HTTP ") || line.starts_with("| --- ")) continue;
+    auto found = std::ranges::find_if(replies, [&](const auto& prefix) { return line.starts_with(prefix); });
+    if (found == replies.end()) throw std::runtime_error("unexpected or duplicate catalog refusal " + line);
+    check(line.size() > found->size() + 2 && line.ends_with(" |"), "missing catalog refusal guidance");
+    if (found->contains("`MISS_LIMIT`")) check(line.contains("`Retry-After`"), "missing retry header guidance");
+    replies.erase(found);
+  }
+  if (!replies.empty()) throw std::runtime_error("undocumented catalog refusal " + *replies.begin());
+}
+
+void interruptedFallback(kj::WaitScope& wait) {
+  Node n(wait, {4, 0, 0, 2, 2500, 10});
+  Fixture blue("blue");
+  blue.add("fallback", "one", package("blue", blue.contents));
+  blue.tenant.workers.at("fallback").routes = {{"*", "/blue"}};
+  n.store.data.merge(blue.store.data);
+  n.store.publish(blue.tenant);
+  n.tenant.workers.at("site").routes = {{n.host, "/blue"}};
+  n.store.publish(n.tenant);
+  auto claim = n.store.data.extract(key(HostnameKey{n.host, 7}));
+  auto fallback = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = key(TenantIdKey{"blue", false});
+  n.store.gate = &fallback.promise;
+  Gateway gateway(n);
+  auto client = kj::newHttpClient(gateway);
+  kj::HttpHeaders headers(gateway.table);
+  headers.setPtr(kj::HttpHeaderId::HOST, "site.test");
+  auto request = client->request(kj::HttpMethod::GET, "/blue", headers, uint64_t{0});
+  check(!request.response.poll(wait) && !n.store.gate && n.store.reads[n.hint] == 1,
+      "hostname miss did not reach the pending path tenant");
+
+  n.store.data.insert(std::move(claim));
+  auto verifying = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = key(TenantIdKey{"a", false});
+  n.store.gate = &verifying.promise;
+  {
+    auto observer = n.live.prepare(n.host, "/blue");
+    check(!observer.poll(wait) && !n.store.gate && n.store.reads[n.hint] == 2,
+        "first claim was not observed before cancellation");
+  }
+  check(!verifying.fulfiller->isWaiting(), "cancelled observer kept checking the new owner");
+  fallback.fulfiller->fulfill();
+  auto reply = request.response.wait(wait);
+  check(reply.statusCode == 204 && gateway.calls == 1 && gateway.worker->selection.workerId == "a/site" &&
+      n.store.reads[n.hint] == 3 && n.report().pending.empty(),
+      "stale path selected or first claim did not reuse the original reservation");
+  auto reads = n.store.reads;
+  check(std::get<Refusal>(n.live.prepare("other.test", "/blue").wait(wait)).code == "MISS_LIMIT" &&
+      n.store.reads == reads, "cancelled observer refunded the cold lookup");
+}
+
 void httpAdmission(kj::WaitScope& wait) {
   Node n(wait, {2, 8, 100, 32, 2500, 10});
   n.add("child", "child-v1", package("a", {{{"main.js", "esm", n.script.key.hash, n.script.bytes.size()}}, {}}));
@@ -946,9 +1036,13 @@ void residentContent(kj::WaitScope& wait) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  if (argc == 2) {
+    catalogErrors(wait, argv[1]);
+    return 0;
+  }
   claimDirectory(wait);
   inventory(wait);
   invalid(wait);
@@ -962,6 +1056,7 @@ int main() {
   contraryEvidence(wait);
   stalledDelivery(wait);
   superseded(wait);
+  interruptedFallback(wait);
   httpAdmission(wait);
   residentContent(wait);
 }
