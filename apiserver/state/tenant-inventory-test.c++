@@ -1,4 +1,7 @@
 #include "tenant-inventory.h"
+#include "tenant-identity.h"
+
+#include <capnp/message.h>
 
 #include <kj/debug.h>
 
@@ -591,7 +594,7 @@ void refreshed(kj::WaitScope& wait) {
 
 // Use the production deletion and creation flows with the same facts seen
 // by the inventory. Start with an already marked id and interrupt its purge.
-struct Registry final: TenantRegistry {
+struct Registry: TenantRegistry {
   Source& source;
   std::map<std::string, std::string> bytes;
   bool interrupt = true;
@@ -627,6 +630,87 @@ struct Registry final: TenantRegistry {
   kj::Promise<void> revisitNamespace(NamespaceRegistration) override { KJ_FAIL_REQUIRE("unused"); }
 };
 
+
+TenantCreation parseCreate(const std::string& body) {
+  capnp::MallocMessageBuilder message;
+  auto object = message.initRoot<json::Json>();
+  capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), object);
+  return tenantCreation(object.asReader());
+}
+
+struct Creator final: Registry {
+  using Registry::Registry;
+  TenantCreation request;
+  std::set<std::string> registeredIds;
+  unsigned next = 0;
+  std::string randomId() override { return "generated-" + std::to_string(++next); }
+  kj::Promise<bool> registerOnce(TenantRegistration r) override {
+    co_return registeredIds.insert(r.tenantId).second;
+  }
+  kj::Promise<unsigned> successors(std::string id, uint64_t revision) override {
+    co_return source.views.contains(id) && source.views.at(id).revision > revision ? 1u : 0u;
+  }
+  kj::Promise<bool> initialManifest(std::string id, InitialState) override {
+    auto m = manifest(id);
+    request.initialize(m);
+    co_return source.views.emplace(id, std::move(m)).second;
+  }
+  kj::Promise<void> publish(ManifestKey) override { return kj::READY_NOW; }
+  CreatedTenant create(std::string body, kj::WaitScope& wait) {
+    request = parseCreate(body);
+    return request.start(*this, 1).wait(wait);
+  }
+};
+
+void identity(kj::WaitScope& wait) {
+  Source s;
+  Creator registry(s);
+  for (auto body: {R"({"id":"a","name":"b"})", R"({"name":"default"})", R"({"id":"default"})",
+      R"({"id":"a-"})", R"({"id":"-a"})", R"({"id":""})", R"({"id":"A"})",
+      R"({"id":null})", R"({"note":1})", R"({"id":"a","id":"b"})"}) {
+    try {
+      parseCreate(body);
+      throw std::runtime_error("accepted invalid creation");
+    } catch (const kj::Exception&) {}
+  }
+  registry.registeredIds.insert("a");
+  auto created = registry.create(R"({"name":"a","note":"b"})", wait);
+  check(created.result == Creation::CREATED && created.tenantId == "a" &&
+      s.views.at("a").revision == 1 && s.views.at("a").note == "b", "resume registered id");
+  check(registry.create(R"({"id":"a","name":"a"})", wait).result == Creation::ALREADY_EXISTS,
+      "overwrote revision one");
+  for (auto expected: {"generated-1", "generated-2"}) {
+    auto result = registry.create(R"({"note":"b"})", wait);
+    check(result.result == Creation::CREATED && result.tenantId == expected &&
+        s.views.at(expected).note == "b", "resolved note or reused generated id");
+  }
+  TenantInventory inventory(s, 1);
+  check(!inventory.edit(admin, "b").wait(wait), "looked up a note");
+  auto& m = s.views.at("a");
+  capnp::MallocMessageBuilder message;
+  auto input = message.initRoot<json::Json>();
+  const std::string quotas = R"({"secretBytes":456,"secrets":2})";
+  capnp::JsonCodec().decodeRaw(kj::arrayPtr(quotas.data(), quotas.size()), input);
+  applyManifestQuotas(m.quotas, input.asReader());
+  auto json = tenantApiJson(m, a);
+  for (auto field: {R"("id":"a")", R"("name":"a")", R"("note":"b")", R"("secretBytes":456)", R"("secrets":2)"})
+    check(json.find(field) != std::string::npos, "tenant reply");
+  try {
+    tenantApiJson(m, TenantScope{"b"});
+    throw std::runtime_error("authorized by note");
+  } catch (const kj::Exception&) {}
+  s.pages[""] = {{"absent"}, "a +/"};
+  s.pages["a +/"] = {{"a"}, ""};
+  check(tenantListJson(inventory, admin).wait(wait) == R"({"tenants":[],"cursor":"a +/"})" &&
+      s.trace[s.trace.size() - 2] == "list /1000", "lost cursor on empty page");
+  auto page = tenantListJson(inventory, admin, "1", "a +/").wait(wait);
+  check(page.find(R"("id":"a")") != std::string::npos && page.ends_with(R"(],"cursor":""})") &&
+      s.trace[s.trace.size() - 2] == "list a +//1", "explicit page");
+  for (auto limit: {"", "-1", "0", "2a", "1001"}) fails(tenantListJson(inventory, admin, limit), wait);
+  s.marks.insert("a");
+  check(registry.create(R"({"id":"a"})", wait).result == Creation::DELETED, "reused a deleted tenant");
+}
+
 void purge(kj::WaitScope& wait) {
   Source s;
   Registry r(s);
@@ -654,10 +738,32 @@ void purge(kj::WaitScope& wait) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   try {
+    // Exercise the same request and response adapters from the cowctl HTTP fixture.
+    if (argc > 1) {
+      Source source;
+      Creator registry(source);
+      std::string input;
+      while (std::getline(std::cin, input)) {
+        if (input.starts_with("POST ")) {
+          auto result = registry.create(input.substr(5), wait);
+          check(result.result == Creation::CREATED, "unexpected creation result");
+          std::cout << R"({"tenant":)" << tenantApiJson(source.views.at(result.tenantId), admin)
+                    << "}" << std::endl;
+        } else {
+          check(input == "GET " || input == "GET a +/", "unexpected list cursor");
+          source.pages[""] = {{"generated-1"}, "a +/"};
+          source.pages["a +/"] = {{"east-2"}, ""};
+          TenantInventory inventory(source, 1);
+          std::cout << tenantListJson(inventory, admin, "1", input.substr(4)).wait(wait) << std::endl;
+        }
+      }
+      return 0;
+    }
+    identity(wait);
     filtered(wait);
     recheckTrial(wait);
     providers(wait);

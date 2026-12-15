@@ -107,7 +107,10 @@ enum class ManifestError { TOO_LARGE, SECRETS, SECRET_BYTES, VERSIONS, ROUTES, I
 // Use validateContent below to do the verification with a byte reader.
 std::optional<ManifestError> validate(const Manifest&, ManifestLimits,
     const std::function<bool(const CodeKey&)>& existsBelowTenant);
+std::variant<std::string, ManifestError> tryEncodeManifest(const Manifest&, ManifestLimits);
 std::string encodeManifest(const Manifest&, ManifestLimits);
+// For reporting an encoded-size refusal. Does not authorize a write.
+uint64_t encodedManifestSize(const Manifest&);
 Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision);
 // The default read budget is 8 MiB. Keep it large enough for retained
 // history, even when the admission limit for new revisions is lowered.

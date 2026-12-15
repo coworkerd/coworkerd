@@ -1,4 +1,5 @@
 #include "tenant-store.h"
+#include "tenant-identity.h"
 
 #include "support.h"
 
@@ -1715,6 +1716,108 @@ void restoreAfterCommit(kj::WaitScope& wait) {
   check(b.content.size() == 3, "post-commit check missed a staged module");
 }
 
+// Use the wire sizes of a GCM nonce and tag. This fake never decrypts.
+SealedSecret sealed(std::string bytes) {
+  return {std::string(12, 'a'), {json::base64(std::string(12, 'n')), json::base64(bytes + std::string(16, 't')), 1}};
+}
+
+Edit addSecret(std::string name) {
+  return [name](const Manifest& m) {
+    Revision r{m};
+    r.manifest.workers["w"].secrets[name] = sealed("α");
+    return r;
+  };
+}
+
+void checkRefusal(const kj::Exception& error, unsigned status, const std::string& reason) {
+  auto refusal = tenantRefusal(error);
+  check(refusal && refusal->status == status && refusal->reason == reason &&
+      refusal->code == (status == 422 ? "QUOTA_EXCEEDED" : "MANIFEST_TOO_LARGE"), "wrong tenant refusal");
+}
+
+void budgets(kj::WaitScope& wait) {
+  auto m = initial("a", 9);
+  check(m.quotas.secretBytes == 2 * 1024 * 1024 && m.quotas.secrets == 1000 &&
+      ManifestLimits{}.encodedBytes == 8 * 1024 * 1024, "tenant defaults");
+  m.quotas.secrets = 2;
+  m.quotas.secretBytes = 59;
+  m.workers["old"].secrets["OLD"] = sealed("a");
+  m = addSecret("NEW")(m).manifest;
+  check(sealedBytes(m.workers.at("w").secrets.at("NEW")) == 30, "charge UTF-8 and seal overhead");
+  auto accepted = encodeTenantWrite(m, {});
+  BucketFacts backing;
+  Client tool(backing);
+  check(tool.storage.TenantStorage::encode(m, {}) == accepted, "storage and tool encoded different revisions");
+  auto refused = [](const Manifest& m, ManifestLimits limits, unsigned status, std::string reason) {
+    try {
+      encodeTenantWrite(m, limits);
+      throw std::runtime_error("accepted over-limit tool write");
+    } catch (const kj::Exception& e) {
+      checkRefusal(e, status, reason);
+    }
+  };
+  --m.quotas.secrets;
+  refused(m, {}, 422, "secrets: attempted 2, limit 1");
+  ++m.quotas.secrets;
+  --m.quotas.secretBytes;
+  refused(m, {}, 422, "secretBytes: attempted 59, limit 58");
+  ++m.quotas.secretBytes;
+  check(encodeTenantWrite(m, {}) == accepted, "lost exact fit");
+  m.note = std::string(5000, '"');
+  auto size = encodeManifest(m, {}).size();
+  check(encodeTenantWrite(m, {size}).size() == size, "rejected exact encoded fit");
+  ++m.revision;
+  refused(m, {size}, 413, "manifest bytes: attempted " + std::to_string(size + 1) +
+      ", limit " + std::to_string(size));
+
+  BucketFacts b;
+  m.note.reset();
+  b.seed(m);
+  Client c(b);
+  auto replace = [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers["w"].secrets["NEW"] = sealed("xy");
+    return r;
+  };
+  auto previous = c.commit("a", replace).wait(wait);
+  auto larger = [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers["w"].secrets["NEW"] = sealed("xyz");
+    return r;
+  };
+  checkRefusal(fails(c.commit("a", larger), wait), 422, "secretBytes: attempted 60, limit 59");
+  check(c.store.read("a").wait(wait) == previous, "refusal changed previous revision");
+  c.commit("a", [](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers.at("old").secrets.clear();
+    return r;
+  }).wait(wait);
+  check(c.commit("a", larger).wait(wait).revision == previous.revision + 2, "removal did not credit bytes");
+}
+
+void encodedRetry(kj::WaitScope& wait) {
+  // A conflict at revision 9 costs one more decimal digit on the retry.
+  auto base = initial("a", 8);
+  base.note = "";
+  base.note->assign(8192 - encodeManifest(base, {}).size(), 'x');
+  BucketFacts b;
+  b.seed(base);
+  Client c(b);
+  auto winner = base;
+  winner.revision = 9;
+  c.io.before = [&](const Step& step) {
+    if (step.write && step.name == key(ManifestKey{"a", 9})) b.history["a"].emplace(9, winner);
+  };
+  unsigned edits = 0;
+  auto error = fails(c.commit("a", [&](const Manifest& m) {
+    ++edits;
+    return Revision{m};
+  }), wait);
+  checkRefusal(error, 413, "manifest bytes: attempted 8193, limit 8192");
+  check(edits == 2 && c.storage.creates.size() == 1 && c.store.read("a").wait(wait) == winner,
+      "encoded limit retry changed the winner");
+}
+
 void conflicts(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
@@ -2047,7 +2150,7 @@ void claimRaces(kj::WaitScope& wait) {
 // pending steps commute, sleeping the first until a conflicting step of
 // the second avoids replaying equivalent permutations of independent I/O.
 // Every prefix is reconstructed with fresh clients, including their edits.
-enum class Race { SAME, DIFFERENT, DELETE_TENANT };
+enum class Race { SAME, DIFFERENT, DELETE_TENANT, LAST_BYTES };
 
 kj::Promise<Manifest> erase(Client& c) {
   auto m = co_await c.commit("a", [](auto& base) {
@@ -2065,15 +2168,18 @@ kj::Promise<Manifest> erase(Client& c) {
 
 size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "", bool sleeping = false) {
   BucketFacts b;
-  b.seed(initial("a"));
+  auto initialA = initial("a");
+  if (race == Race::LAST_BYTES) initialA.quotas.secretBytes = 30;
+  b.seed(initialA);
   b.seed(initial("b"));
   Client x(b, writerId), y(b, secondId);
   x.io.paused = y.io.paused = true;
-  auto first = x.commit("a", [](const Manifest& base) {
+  auto first = race == Race::LAST_BYTES ? x.commit("a", addSecret("X")) : x.commit("a", [](const Manifest& base) {
     KJ_REQUIRE(base.status == "active", "tenant deleting");
     return append("x")(base);
   });
-  auto second = race == Race::DELETE_TENANT ? erase(y)
+  auto second = race == Race::LAST_BYTES ? y.commit("a", addSecret("Y"))
+      : race == Race::DELETE_TENANT ? erase(y)
       : y.commit(race == Race::SAME ? "a" : "b", append("y"));
   auto ready = [&] { first.poll(wait); second.poll(wait); };
   ready();
@@ -2092,6 +2198,25 @@ size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "",
     return count;
   }
   x.io.paused = y.io.paused = false;
+  if (race == Race::LAST_BYTES) {
+    auto current = x.store.read("a").wait(wait).value();
+    const auto& secrets = current.workers.at("w").secrets;
+    check(current.revision == 2 && secrets.size() == 1 && b.changes.size() == 1, "one last-byte winner");
+    bool won = secrets.contains("X");
+    check((won ? first : second).wait(wait) == current, "winner mismatch");
+    const std::string reason = "secretBytes: attempted 60, limit 30";
+    checkRefusal(fails(kj::mv(won ? second : first), wait), 422, reason);
+    // Redeliver both writes after publication. Only the winner can replace itself.
+    for (bool retryX: {true, false}) {
+      auto& client = retryX ? x : y;
+      auto retry = client.commit("a", addSecret(retryX ? "X" : "Y"));
+      if (retryX == won) current = retry.wait(wait);
+      else checkRefusal(fails(kj::mv(retry), wait), 422, reason);
+      check(client.store.read("a").wait(wait) == current && current.workers.at("w").secrets.size() == 1,
+          "late retry replaced committed state");
+    }
+    return 1;
+  }
   auto other = second.wait(wait);
   if (race == Race::DELETE_TENANT) {
     bool committed = false;
@@ -2919,6 +3044,8 @@ int main() {
   interruptedRegistration(wait);
   registrationFactsAfterCommit(wait);
   retiredRegistration(wait);
+  budgets(wait);
+  encodedRetry(wait);
   conflicts(wait);
   concurrentSameTenantClaim(wait);
   forgedDeletion(wait);
@@ -2937,6 +3064,7 @@ int main() {
   ambiguousHistories(wait);
   interruptedPreparation(wait);
   identicalEdits(wait);
+  check(schedules(wait, Race::LAST_BYTES) > 1, "last-byte schedules");
   check(schedules(wait, Race::SAME) > 1, "same tenant schedules");
   check(schedules(wait, Race::DIFFERENT) == 1, "independent tenant schedules");
   check(schedules(wait, Race::DELETE_TENANT) > 1, "delete schedules");

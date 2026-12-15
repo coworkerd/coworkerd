@@ -70,6 +70,8 @@ public:
   kj::Promise<std::optional<state::Manifest>> edit(InventoryAccess, std::string id);
   kj::Promise<TrialInputs> trial(InventoryAccess, std::string id);
   // Filtered show/get uses a direct read. An absent filter lists all tenants.
+  // One administrative page. An empty page may have a nonempty cursor.
+  kj::Promise<std::string> visitPage(InventoryAdmin, std::string cursor, uint32_t limit, Visitor);
   kj::Promise<void> visit(InventoryAccess, std::optional<std::string> filter, Visitor);
   kj::Promise<void> history(InventoryAccess, std::optional<std::string> filter, UsageVisitor);
   kj::Promise<void> maintain(InventoryAccess, InventoryJob);

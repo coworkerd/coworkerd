@@ -118,7 +118,8 @@ public:
   virtual kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey) = 0;
   // Validate quotas and return the complete deterministic encoding, writer
   // identity included. Check the actual stored bytes after an ambiguous PUT.
-  virtual std::string encode(const state::Manifest&, state::ManifestLimits) const = 0;
+  // The default uses the same complete manifest and typed quota errors as the tool.
+  virtual std::string encode(const state::Manifest&, state::ManifestLimits) const;
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
 };

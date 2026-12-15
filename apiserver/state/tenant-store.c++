@@ -1,4 +1,5 @@
 #include "tenant-store.h"
+#include "tenant-identity.h"
 
 #include "object-store.h"
 
@@ -11,6 +12,10 @@
 #include <utility>
 
 namespace coworkerd::control {
+std::string TenantStorage::encode(const state::Manifest& m, state::ManifestLimits limits) const {
+  return encodeTenantWrite(m, limits);
+}
+
 namespace {
 using namespace state;
 
@@ -391,7 +396,10 @@ kj::Promise<std::vector<CodeObject>> stage(TenantStorage& storage, const Content
     if (it == verified.end()) return std::nullopt;
     return it->second;
   };
-  KJ_REQUIRE(!validateContent(edit.manifest, limits, fetch), "invalid tenant content graph or manifest");
+  if (auto error = validateContent(edit.manifest, limits, fetch)) {
+    reportTenantLimit(*error, edit.manifest, limits);
+    KJ_FAIL_REQUIRE("invalid tenant content graph or manifest");
+  }
   std::vector<CodeObject> introduced;
   for (auto& [name, object]: verified) {
     if (!prior.contains(name)) introduced.push_back(std::move(object));
