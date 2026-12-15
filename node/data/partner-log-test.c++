@@ -4762,6 +4762,7 @@ void deletionDuringMark(kj::WaitScope& wait) {
   auto notice = log.uploaded({facet, shard.number, old, 2}, 1000);
   KJ_REQUIRE(!notice.poll(wait) && io.streams.front().notifiedThrough == 2);
   io.status = PartnerNamespace::MARKED_DELETED;
+  io.unreadable = facet;  // Reclaim before consulting the obsolete position.
   io.markRead.release();
   KJ_REQUIRE(leaving.poll(wait) && io.listed == 0);
   leaving.wait(wait);
