@@ -277,7 +277,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   size_t parkedChecks = 0, parkedVisits = 0;
   std::optional<uint64_t> pendingTime;
   bool pendingPressure = false;
-  uint32_t cleanups = 0;
+  UploadSlots backgroundDiscards{PAGE};
   std::map<StreamId, Stream> streams;
   uint64_t settlementVisits = 0;
   size_t pendingDiscards = 0;
@@ -1283,30 +1283,36 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   kj::Promise<void> clean(PartnerPosition pos) {
-    ++cleanups;
-    KJ_DEFER(--cleanups);
+    --backgroundDiscards.available;
+    KJ_DEFER(++backgroundDiscards.available; backgroundDiscards.wakeScan());
     co_await discardDeleted(pos);
   }
 
+  struct Cleanup {
+    uint32_t active = 0;
+    bool overflow = false;
+  };
+
   kj::Promise<void> visit(PartnerRecovery entry, uint64_t now, bool force, bool scoped, bool spare,
-      uint32_t& cleaning) {
+      Cleanup& cleanup) {
     auto& pos = entry.durable;
     auto& ns = pos.database.object.namespaceId;
     KJ_REQUIRE(validId(ns), "invalid namespace");
     auto state = checkedNamespace(ns);
     if (state.status != PartnerNamespace::REGISTERED) {
       // A page of deleted rows must not consume the upload window.
-      // Periodic scans leave excess cleanup on disk for another tick.
-      // A finish or departure must still join all required discards.
+      // Only the primary walk owns the overflow. Supplemental checks
+      // must remain available for new deadlines during slow cleanup.
       if (scoped || stopping) {
+        co_await discardDeleted(pos);
+      } else if (!backgroundDiscards.available) {
+        if (!spare) cleanup.overflow = true;
+      } else if (spare) {
+        tasks.add(clean(pos));
+      } else {
+        ++cleanup.active;
+        KJ_DEFER(--cleanup.active);
         co_await clean(pos);
-      } else if (cleanups < PAGE) {
-        if (spare) tasks.add(clean(pos));
-        else {
-          ++cleaning;
-          KJ_DEFER(--cleaning);
-          co_await clean(pos);
-        }
       }
       co_return;
     }
@@ -1374,10 +1380,35 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
   };
 
+  kj::Promise<void> revisitDeletion(PartnerPosition pos) {
+    auto& ns = pos.database.object.namespaceId;
+    KJ_REQUIRE(validId(ns), "invalid namespace");
+    if (checkedNamespace(ns).status == PartnerNamespace::REGISTERED) co_return;
+    auto it = streams.find({pos.database, pos.shard, pos.term});
+    if (it != streams.end() && it->second.discarding) co_return;
+    co_await clean(std::move(pos));
+  }
+
+  // Either pass can run out of cleanup slots, even on an earlier page
+  // in the timer pass. Once uploads have had their turn, revisit confirmed
+  // deletions from the start without retaining rows or needing another tick.
+  kj::Promise<void> finishCleanup(Window& window) {
+    std::string cursor;
+    do {
+      while (!backgroundDiscards.available) co_await backgroundDiscards.waitForSlot();
+      auto limit = backgroundDiscards.available;
+      auto page = io.recover({}, cursor, limit);
+      KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != cursor));
+      for (auto& row : page.positions) window.add(revisitDeletion(std::move(row.durable)));
+      cursor = std::move(page.next);
+      if (!cursor.empty()) co_await kj::evalLater([] {});
+    } while (!cursor.empty());
+  }
+
   kj::Promise<void> drain(std::optional<PartnerScope> scope, uint64_t now, bool force,
       bool spareOnly = false) {
     std::string cursor;
-    uint32_t cleaning = 0;
+    Cleanup cleanup;
     Window window;
     auto& pool = scope ? finishUploads : recoveryUploads;
     // A timer-only page says nothing about durable refusals on later
@@ -1389,11 +1420,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     do {
       // A publisher can return its slot while its visit is still
       // persisting coverage. A full window still needs a visit to finish.
-      while (window.active && (window.active - cleaning >= PAGE || !pool.available)) {
-        if (window.active - cleaning >= PAGE) co_await window.progress();
+      while (window.active && (window.active - cleanup.active >= PAGE || !pool.available)) {
+        if (window.active - cleanup.active >= PAGE) co_await window.progress();
         else co_await window.progress().exclusiveJoin(pool.waitForSlot());
       }
-      auto limit = PAGE - (window.active - cleaning);
+      auto limit = PAGE - (window.active - cleanup.active);
       auto page = io.recover(scope, cursor, limit);
       KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != cursor));
       auto fenced = [&](const PartnerRecovery& entry) {
@@ -1421,7 +1452,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           KJ_REQUIRE(scope->first.namespaceId == pos.database.object.namespaceId &&
               scope->first.number == pos.shard && scope->second == pos.term);
         }
-        window.add(visit(std::move(entry), now, force, scope.has_value(), spareOnly, cleaning));
+        window.add(visit(std::move(entry), now, force, scope.has_value(), spareOnly, cleanup));
       }
       cursor = std::move(page.next);
       // A priority walk may defer every row. Give ready callbacks and
@@ -1446,6 +1477,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       resumeChecks();
     }
     KJ_DEFER(if (parked) { --parkedChecks; parkedVisits -= parked; });
+    if (cleanup.overflow) co_await finishCleanup(window);
     if (!window.jobs.isEmpty()) co_await window.jobs.onEmpty();
     if (window.failure) kj::throwRecoverableException(kj::mv(*window.failure));
   }
