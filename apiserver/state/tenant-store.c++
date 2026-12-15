@@ -234,6 +234,8 @@ void checkTransition(const Manifest& base, const Revision& edit) {
     if (replacement.status == "active") {
       const auto& expected = db.status == "restoring" ? db.restore : db.restoreReceipt;
       KJ_REQUIRE(replacement.restoreReceipt == expected, "missing or changed restore receipt");
+      KJ_REQUIRE(db.status == "restoring" || replacement.restoredAtUnixMs == db.restoredAtUnixMs,
+          "changed restore time");
     }
   }
   for (const auto& [name, db]: next.databases) {
@@ -276,6 +278,7 @@ void checkTransition(const Manifest& base, const Revision& edit) {
       db.status = "deleting";
       db.restore.reset();
       db.restoreReceipt.reset();
+      db.restoredAtUnixMs.reset();
     }
   }
   for (auto& [name, worker]: allowed.workers) {
