@@ -615,6 +615,16 @@ A shard without enough answers does not write; its existing data is unaffected. 
 
 The table shows the default numbers of 4.1. In a 2-node cluster that lost the partner, confirmed writes are on one disk until the next upload. If the owner is then lost for good, declaring it lost loses the writes after its last upload. When the partner returns, the owner uploads what it holds and opens a term with the partner; the switch pauses writes briefly.
 
+**A partner drops out of membership.** Exclude it immediately, even if its
+connection stays up. While the shard is idle, keep the open term unless
+another change requires a new one. If a write is waiting and the remaining
+eligible partners cannot confirm it, change partners at once (6.1), without
+waiting for the silence interval. This applies whether the write or the
+membership change comes first. If bucket coverage settles the last wait
+before fencing, skip this drain. Once fenced, the old term stays fenced.
+A surviving quorum needs no replacement. A stop notice that breaks quorum
+still acts immediately, even when idle (6.4).
+
 **Nodes that cannot reach each other but both reach the bucket.** The membership drops neither. For unannounced silence the owner changes partners only when a write awaits confirmation and too few partners remain to confirm it after excluding those silent for longer than the membership loss interval. An announced stop that breaks quorum triggers the change immediately, even when idle (6.4). The owner follows 6.1 and selects reachable partners in the order of 6.2, possibly none. While confirmations can still be collected, a silent partner stays in the list. Successors keep to the two cases above. A returning partner may fill a vacancy in a new term only after a full interval of stable reachability, measured separately for each returning node (6.2).
 
 If bucket coverage settles the last waiting write before the decision, silence alone does not
@@ -1021,6 +1031,17 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   that resolves dot segments, collapses empty segments or decodes the path twice fails
   storage acceptance. Check the remaining keys and upload ids through that endpoint
   after deleting a listed object or aborting an upload.
+
+  For each spelling in the acceptance check, report whether the product's
+  key builders can produce it. Every spelling they can produce must be stored
+  and read back literally. Test object creation and upload initiation separately.
+  For other spellings only, accept a repeatable refusal confined to that spelling
+  with 400 `InvalidArgument`, 400 `InvalidRequest` or 403 `SignatureDoesNotMatch`.
+  Record the code. The same operation must succeed on the ordinary controls
+  (`a/x` and `x`) before and after the refusal. Verify both inventories. A
+  refused request must create nothing and leave every neighbour intact.
+  Storing `a//x` as `a/x` fails even if the store reports success. Throttling,
+  authorization failures, transport errors and missing controls also fail.
 - A listing made after a create returned contains that object.
 - Create-if-absent holds in one request up to the largest encoded small log the owner or a partner writes. The default limit is **68 MiB (71,303,168 bytes)**. At that size the first conditional write succeeds and a second under the same name fails without changing the object.
 - A ranged read with `If-Match` is refused once the object changed.
@@ -1029,19 +1050,31 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   starting at a saved continuation seeds its history with that token or pair.
   A restart without the earlier history cannot certify the preceding pages
   as part of a complete scan. Check each continuation before using its page.
-- A returned multipart marker pair gives the continuation in listing order. Treat
-  it as opaque. Storage acceptance tests both completion and abort of the named
-  upload between pages. A successful listing must enumerate every later upload
-  outstanding throughout the scan, including another id for the same key. An
-  omission fails acceptance. The store may explicitly reject continuation after
-  the named upload disappears. Record that error in the acceptance report. The
-  cleaner ends that pass and starts from the beginning on the next scheduled
-  pass, without retrying in between. Under churn, parts can remain longer.
-  For example, complete or abort upload A, then continue from its marker.
-  If that request succeeds and returns a marker for a still outstanding B,
-  continuation from B must succeed. A fresh scan finding all the survivors
-  cannot excuse a refusal at B. Record the continuation result separately
-  from the fresh scan, even if the fresh scan fails.
+- On a truncated multipart page, pass the returned key marker and upload id
+  marker back together as an opaque cursor. Require a fresh, complete pair within the
+  prefix. Follow it even on an empty page or when it differs from the last
+  upload on the page. Use the pair only for continuation. With pairs
+  P, Q, P, stop before using the page that repeats P. A successful scan must include
+  every later upload outstanding throughout, including another id for the
+  same key and an upload for a later key. An omission fails acceptance.
+
+  The cleaner ends its pass on a continuation error. It starts from the
+  beginning on the next scheduled pass without retrying in between. Under
+  churn, parts can remain longer.
+
+  Storage acceptance tests completion and abort separately. For a pair
+  naming a returned upload A, confirm that continuation succeeds immediately
+  before removing A. Repeat the identical request after removal. If refused,
+  the probe must reproduce the refusal on a second attempt and record the code.
+  Allow 400 `InvalidArgument`, 400 `InvalidRequest`, a generic 404 or 404
+  `NoSuchUpload` only with these controls and a fresh scan showing that only A
+  disappeared. Report the continuation and fresh scan separately even if the
+  scan fails.
+
+  Refusal at a pair naming no returned upload fails acceptance. So does
+  refusal after advancing to a live upload B, even if a fresh scan
+  finds all survivors. A 429, a 5xx, a timeout, an authorization failure or
+  a client guard failure never qualifies as refusal due to disappearance.
 - Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 

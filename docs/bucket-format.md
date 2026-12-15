@@ -1201,7 +1201,7 @@ retired nodes, with or without usage rows. If a retired node's only object
 is its marker, that marker still supplies its bound. Cleanup may remove a
 row only after the corresponding node's marker permits it.
 
-The incomplete mark warns that a delivered total may be smaller than the
+The incomplete mark on an hourly total warns that it may be smaller than the
 amount recorded. It applies only when the query delivers at least one count
 for the tenant and hour. Also mark that total incomplete if the query suppresses
 an expired contribution or the hour precedes any such node's first retained
@@ -1222,6 +1222,16 @@ the hour.
 In ordinary use this affects hours at the retention boundary while cleanup
 has advanced further on some nodes than others. An older marker on a retired
 node leaves hours at or after its bound unaffected.
+
+For the range `total`, sum each delivered hourly count once. Mark the total
+incomplete if any returned hour is incomplete or unavailable. If every
+returned hour is unavailable, give no count. A proven zero is a count.
+Expired or absent hours add neither counts nor marks.
+
+For example, H returns 5 marked incomplete and H+1 is unavailable. In either
+page order the total is **5 marked incomplete**. A proven replacement of 8
+at H+1 brings it to 13, still incomplete. If the only missing contribution
+at H is then proven to be 2, the total is 15 and complete.
 
 The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic
