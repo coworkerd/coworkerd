@@ -268,7 +268,9 @@ kj::Promise<bool> registrationActive(NodeDirectory& directory, NodeRegistration 
 }
 
 kj::Promise<Error> initialize(MarkerStore& store, Bucket proposal) {
-  if (!validId(proposal.clusterId)) co_return BucketError::FORMAT;
+  // No release admits a zero marker (section 11), and the create cannot be
+  // undone, so a zero proposal is refused before anything is sent.
+  if (proposal.format == 0 || !validId(proposal.clusterId)) co_return BucketError::FORMAT;
   if (!(co_await store.clusterEmpty())) co_return BucketError::NONEMPTY;
   // A lost reply may still have created the object. Never retry a PUT here.
   std::optional<kj::Exception> lost;

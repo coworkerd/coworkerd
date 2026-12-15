@@ -1035,6 +1035,19 @@ void zeroFormat(kj::WaitScope& wait) {
     check(!delayedTerm(s, d, writer, epoch, kj::READY_NOW).wait(wait) && s.terms.contains(1),
         "the term attempt was not eligible");
   }
+  // Setup refuses a zero proposal before it sends the create, on an empty
+  // bucket or beside a competitor. An existing zero marker is never replaced.
+  Store empty;
+  check(initialize(empty, zero).wait(wait) == BucketError::FORMAT && !empty.creates && !empty.marker,
+      "a zero proposal sent its create");
+  Store competing;
+  competing.marker = a;
+  check(initialize(competing, zero).wait(wait) == BucketError::FORMAT && !competing.creates &&
+      competing.marker == a, "a zero proposal reached a competing marker");
+  Store stranded;
+  stranded.marker = zero;
+  check(initialize(stranded, a).wait(wait) == BucketError::NONEMPTY && !stranded.creates &&
+      stranded.marker == zero, "setup replaced a zero marker");
 }
 
 void termRaces(kj::WaitScope& wait) {
