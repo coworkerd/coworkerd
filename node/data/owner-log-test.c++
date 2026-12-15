@@ -1147,6 +1147,54 @@ void drainAfterCoverage(kj::WaitScope& wait) {
   KJ_REQUIRE(log.drained() && disk.registrations.size() == 1 && disk.sent.empty());
 }
 
+// A store answer confirms a commit only together with the owner's own
+// contiguous flush. A flush that fails under an accepted snapshot answers
+// NOT_CONFIRMED and keeps the hole, with partners (none confirmed 2) and
+// without.
+void failedFlushUnderSnapshot(kj::WaitScope& wait) {
+  for (bool partners : {false, true}) {
+    Disk disk;
+    disk.budget = makeNodeUploadBudget(3 * recordSize);
+    auto log = makeLog(disk, record(partners ? 2 : 1));
+    // Records still charged to the node, and this log's pending count.
+    auto charged = [&](uint64_t records, uint64_t count) {
+      auto left = (3 - records) * recordSize;
+      KJ_REQUIRE(!left || bool(disk.budget->reserve(facet, nextTerm, left)));
+      KJ_REQUIRE(!disk.budget->reserve(facet, nextTerm, left + 1));
+      KJ_REQUIRE(log.pending().count == count && log.pending().bytes == count * recordSize);
+    };
+    auto a = append(log, writePage(), 5000);
+    auto b = append(log, writePage('b'), 5000);
+    auto c = append(log, writePage('c'), 5000);
+    disk.land(0, wait);
+    if (partners) ack(log, "p", 1);
+    KJ_REQUIRE(a.poll(wait) && a.wait(wait) == yes);
+    charged(3, 2);
+    const FileKey snapshot{root, {File::SNAPSHOT, 1, 2, first}};
+    log.uploaded(snapshot);
+    KJ_REQUIRE(!b.poll(wait) && !c.poll(wait));
+    charged(2, 2);
+    disk.flushes.at(1)->reject(KJ_EXCEPTION(FAILED, "flush failed"));
+    wait.poll();
+    KJ_REQUIRE(b.poll(wait) && b.wait(wait) == no);
+    // No later flush or repeated answer passes the hole, and commits 2
+    // and 3 keep their charges.
+    disk.land(2, wait);
+    log.uploaded(snapshot);
+    KJ_REQUIRE(!c.poll(wait) && log.unuploaded(0, 3).empty() && !canAdmit(log, 1));
+    charged(2, 2);
+    if (partners) {
+      KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>{1} && disk.sent["p"].size() == 1);
+    } else {
+      KJ_REQUIRE(disk.notices.empty() && disk.sent.empty());
+    }
+    disk.advance(5000);
+    wait.poll();
+    KJ_REQUIRE(c.poll(wait) && c.wait(wait) == no);
+    charged(2, 2);
+  }
+}
+
 // Flushes land out of order behind a snapshot answer and a duplicate. In
 // one run the lease expires before the first flush lands.
 void snapshotBeforeFlushes(kj::WaitScope& wait) {
@@ -3608,6 +3656,7 @@ int main() {
   retainedPastFlush(wait);
   drainAfterCoverage(wait);
   snapshotBeforeFlushes(wait);
+  failedFlushUnderSnapshot(wait);
   noticeFailure(wait);
   retryPressure(wait);
   reconnectAndRefuse(wait);
