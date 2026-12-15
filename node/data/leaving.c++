@@ -404,8 +404,10 @@ std::optional<PartnerFence> LeavingIO::partnerFence(const TermRecord&) const {
   return std::nullopt;
 }
 
-void LeavingIO::beginPartnerDrain(const TermRecord& term, PartnerFence) {
-  stopConfirming(term);
+void LeavingIO::beginPartnerDrain(const TermRecord&, PartnerFence) {
+  // Without shared state the decision would be lost, and a later attempt
+  // would find a fenced term without it. Refuse before stopping.
+  throw std::logic_error("partner drains must be implemented");
 }
 
 PartnerView LeavingIO::refreshPartners(const TermRecord&, const PartnerView& decision) const {
@@ -812,8 +814,15 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
   uint32_t available = 0;
   uint32_t longSilentCount = 0;
   uint32_t announcedStopCount = 0;
+  uint32_t droppedCount = 0;
 
   for (const auto& partnerId : currentTerm.partners) {
+    if (!bucketMembersInShardOrder.empty() && !memberEpochById.contains(partnerId)) {
+      // A membership drop excludes the partner whatever its connection
+      // reports, as planPartners() does (§6.4).
+      ++droppedCount;
+      continue;
+    }
     const auto it = peers.find(partnerId);
     if (it == peers.end()) {
       // A partner with no established connection is NOT reachable (§6.3).
@@ -877,8 +886,9 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
   // require pending writes, insufficient available partners, AND long silence
   // strictly longer than membershipLossMs pushing remaining partners below confirmations.
   if (writesPending && available < currentTerm.confirmations &&
-      longSilentCount > 0 &&
-      (currentTerm.partners.size() - longSilentCount - announcedStopCount) < currentTerm.confirmations) {
+      longSilentCount + droppedCount > 0 &&
+      (currentTerm.partners.size() - longSilentCount - droppedCount - announcedStopCount) <
+          currentTerm.confirmations) {
     return PartnerChange::REPLACE;
   }
 
@@ -944,7 +954,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
       nextTerm.nonce.empty() ||
       !validPartnerList(nextTerm.owner.nodeId, nextTerm.partners) ||
       !validNewTermConfirmations(nextTerm.partners.size(), nextTerm.confirmations) ||
-      !guards.isTermOpen || !guards.revalidateProposal ||
+      !guards.isTermOpen || !guards.revalidateProposal || !guards.proposalNeeded ||
       !stillAuthorized()) {
     co_return out;
   }
@@ -972,8 +982,20 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   }
   if (!stillAuthorized()) co_return out;
 
-  // 1. Stop confirming writes under the old term.
-  drain.stopConfirming(oldTerm);
+  // 1. Stop confirming writes under the old term and record the old slots
+  //    this proposal vacates, as changePartners() does. A later attempt on
+  //    the same term then resumes the drain instead of reading the stop as
+  //    a lost term. A fresh decision samples pending writes and eligibility
+  //    here, after the last wait and with none before the fence: coverage or
+  //    a return during the reads above can make it unnecessary (§6.4).
+  if (!drain.partnerFence(oldTerm)) {
+    if (!retryingOwnNext && !guards.proposalNeeded(nextTerm)) co_return out;
+    PartnerFence fence;
+    for (const auto& id : oldTerm.partners) {
+      if (std::ranges::find(nextTerm.partners, id) == nextTerm.partners.end()) fence.vacated.push_back(id);
+    }
+    drain.beginPartnerDrain(oldTerm, std::move(fence));
+  }
 
   // 2. Upload everything held of the old term before creating the next term.
   co_await drain.uploadAll(oldTerm);

@@ -52,6 +52,15 @@ TermRecord makeTerm(Shard shard, uint64_t number, Member owner,
   return r;
 }
 
+// A record that passes the term file's own checks (§6.1): a 32-digit hex
+// nonce, and the owner of the predecessor when there is one.
+TermRecord validTerm(TermRecord t, Member previousOwner) {
+  t.nonce = std::string(32, static_cast<char>('0' + t.number % 10));
+  if (t.previousTerm != 0) t.previousOwner = std::move(previousOwner);
+  (void)encodeTerm(t, 1);  // throws on an invalid record
+  return t;
+}
+
 template <typename Fn>
 bool throwsAny(Fn&& fn) {
   try {
@@ -700,6 +709,7 @@ public:
   uint64_t uploadCalls = 0;
   uint64_t uploadPartnerCalls = 0;
   uint64_t retireCalls = 0;
+  uint64_t stopCalls = 0;
   bool admissionClosedFlag = false;
   bool ownershipExcludedFlag = false;
 
@@ -712,7 +722,7 @@ public:
   kj::Promise<bool> namespaceActive(std::string) override { co_return true; }
   kj::Promise<void> reclaimDeletedNamespace(std::string) override { co_return; }
   kj::Promise<void> publishHintsBeforeUpload(TermRecord) override { co_return; }
-  void stopConfirming(const TermRecord&) override {}
+  void stopConfirming(const TermRecord&) override { ++stopCalls; }
   kj::Promise<void> uploadAll(TermRecord) override { ++uploadCalls; co_return; }
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { co_return; }
   kj::Promise<void> markRestart(Member, uint64_t) override { co_return; }
@@ -809,11 +819,17 @@ public:
     }
   }
 
-  std::optional<PartnerFence> partnerFence(const TermRecord&) const override {
-    return std::nullopt;
+  std::map<std::tuple<std::string, uint32_t, uint64_t>, PartnerFence> fences;
+
+  std::optional<PartnerFence> partnerFence(const TermRecord& t) const override {
+    auto it = fences.find({t.shard.namespaceId, t.shard.number, t.number});
+    if (it == fences.end()) return std::nullopt;
+    return it->second;
   }
 
-  void beginPartnerDrain(const TermRecord& t, PartnerFence) override {
+  void beginPartnerDrain(const TermRecord& t, PartnerFence fence) override {
+    KJ_REQUIRE(fences.emplace(std::tuple{t.shard.namespaceId, t.shard.number, t.number}, std::move(fence)).second,
+        "replaced an existing partner fence");
     stopConfirming(t);
   }
 
@@ -861,6 +877,10 @@ public:
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldMarkers;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldCreateStarts;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldReleasedReads;
+  // When set, the release read with this call number returns the reply
+  // the test fulfills through heldReleaseReplies.
+  std::optional<uint64_t> replyReleasedOnCallNumber;
+  std::deque<kj::Own<kj::PromiseFulfiller<std::optional<Release>>>> heldReleaseReplies;
   std::optional<uint64_t> failActiveOnCallNumber;
   std::function<void()> onAfterActive;
   std::function<void()> onAfterCreateTerm;
@@ -956,8 +976,20 @@ public:
     co_return it->second;
   }
 
+  // A held reply is the promise itself, so the caller's await resolves
+  // when the test fulfills it, with no step in between.
   kj::Promise<std::optional<Release>> release(Shard s, uint64_t term) override {
     ++releasedCalls;
+    if (replyReleasedOnCallNumber && releasedCalls == *replyReleasedOnCallNumber) {
+      replyReleasedOnCallNumber.reset();
+      auto paf = kj::newPromiseAndFulfiller<std::optional<Release>>();
+      heldReleaseReplies.push_back(kj::mv(paf.fulfiller));
+      return kj::mv(paf.promise);
+    }
+    return readRelease(s, term);
+  }
+
+  kj::Promise<std::optional<Release>> readRelease(Shard s, uint64_t term) {
     // Observe bucket state BEFORE delaying the reply (Item 5 & Item 6!).
     const bool wasReleased = bucket.isReleased(s, term);
     if (holdReleasedOnCallNumber && releasedCalls == *holdReleasedOnCallNumber) {
@@ -976,8 +1008,12 @@ public:
     co_return Release{s, term, std::move(owner)};
   }
 
-  bool fenced(const TermRecord&) const override {
-    return false;
+  // When set, fenced() reports the drain's stopped terms, as TermStore
+  // requires after OwnerDrain::stopConfirming().
+  const SwitchDrainFake* sharedFence = nullptr;
+
+  bool fenced(const TermRecord& t) const override {
+    return sharedFence && sharedFence->fencedTerms.contains({t.shard.namespaceId, t.shard.number, t.number});
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
@@ -2009,17 +2045,31 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     constexpr uint64_t LONG_AFTER_BOOT = 1'000'000;
     PartnerTracker tracker(LONG_AFTER_BOOT);
     const auto term = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1);
-    const std::vector<Member> withoutB = {NODE_A, NODE_C};
+    const std::vector<Member> withB = {NODE_A, NODE_B, NODE_C};
 
     // Immediate evaluation long after boot -> MUST wait (KEEP), NOT replace!
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT, LOSS_MS) == PartnerChange::KEEP,
+    KJ_REQUIRE(tracker.evaluate(term, withB, true, LONG_AFTER_BOOT, LOSS_MS) == PartnerChange::KEEP,
         "constructing tracker long after boot must not replace before observing silence interval");
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT + LOSS_MS, LOSS_MS) == PartnerChange::KEEP,
+    KJ_REQUIRE(tracker.evaluate(term, withB, true, LONG_AFTER_BOOT + LOSS_MS, LOSS_MS) == PartnerChange::KEEP,
         "at exact loss boundary must still wait (strict >)");
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
+    KJ_REQUIRE(tracker.evaluate(term, withB, true, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
         PartnerChange::REPLACE, "past full silence interval must trigger REPLACE");
-    KJ_REQUIRE(tracker.evaluate(term, withoutB, false, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
+    KJ_REQUIRE(tracker.evaluate(term, withB, false, LONG_AFTER_BOOT + LOSS_MS + 1, LOSS_MS) ==
         PartnerChange::KEEP, "without pending writes stays KEEP");
+
+    // A partner the membership dropped is excluded at once, as in
+    // planPartners(), even while its connection is still up (§6.4).
+    PartnerTracker dropped(0);
+    dropped.onReachability("node-b", true, 0, 1);
+    const std::vector<Member> withoutB = {NODE_A, NODE_C};
+    KJ_REQUIRE(dropped.evaluate(term, withB, true, 10, LOSS_MS) == PartnerChange::KEEP,
+        "reachable member B must keep the term");
+    KJ_REQUIRE(dropped.evaluate(term, withoutB, true, 10, LOSS_MS) == PartnerChange::REPLACE,
+        "dropped partner with a live connection kept the term");
+    KJ_REQUIRE(dropped.evaluate(term, withoutB, false, 10, LOSS_MS) == PartnerChange::KEEP,
+        "membership drop changed an idle term");
+    KJ_REQUIRE(tracker.evaluate(term, withoutB, true, LONG_AFTER_BOOT, LOSS_MS) == PartnerChange::REPLACE,
+        "dropped, unseen partner waited for the silence interval");
 
     // Even on a tracker constructed at boot (t=0), first encountering an unseen partner
     // long after boot (t=500,000) must ALSO observe a full silence interval from t=500,000!
@@ -2273,7 +2323,8 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
 
 void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitScope& wait) {
   auto makeGuards = [](SharedBucket& bucket, bool& leaseAlive, bool& localRel,
-      std::function<bool(const TermRecord&)> reval = nullptr) -> PartnerSwitchGuards {
+      std::function<bool(const TermRecord&)> reval = nullptr,
+      std::function<bool(const TermRecord&)> needed = nullptr) -> PartnerSwitchGuards {
     return PartnerSwitchGuards{
       .leaseValid = [&]() { return leaseAlive; },
       .locallyReleased = [&]() { return localRel; },
@@ -2282,6 +2333,9 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       },
       .revalidateProposal = [reval = std::move(reval)](const TermRecord& next) -> kj::Promise<bool> {
         co_return reval ? reval(next) : true;
+      },
+      .proposalNeeded = [needed = std::move(needed)](const TermRecord& next) {
+        return needed ? needed(next) : true;
       },
     };
   };
@@ -2364,6 +2418,11 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingLocalGuard).wait(wait).status ==
         PartnerSwitchResult::SUPERSEDED, "missing locallyReleased guard must be refused");
     KJ_REQUIRE(drain.stopCalls == 0 && store.createTermCalls == 0);
+    auto missingNeeded = makeGuards(bucket, leaseAlive, localRel);
+    missingNeeded.proposalNeeded = {};
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingNeeded).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED, "missing proposalNeeded guard must be refused");
+    KJ_REQUIRE(drain.stopCalls == 0 && store.createTermCalls == 0 && !drain.partnerFence(t5));
   }
   for (const bool stepDownLocally : {true, false}) {
     SharedBucket bucket;
@@ -2447,7 +2506,7 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
         }));
     KJ_REQUIRE(!p.poll(wait));
     KJ_REQUIRE(store.releasedCalls == 2 && store.heldReleasedReads.size() == 1);
-    KJ_REQUIRE(revalCalls == 0, "revalidateProposal must run AFTER the post-upload release read");
+    KJ_REQUIRE(revalCalls == 0, "the dispatch check ran before the post-upload release read");
 
     // During that release read wait, B leaves and C joins!
     liveMembers.erase("node-b");
@@ -2638,6 +2697,136 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
         makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
     KJ_REQUIRE(drain.stopCalls == 0 && drain.uploadCalls == 0);
   }
+
+  // A switch that stops confirming and then fails leaves the decision
+  // behind: a later partner change on this term resumes the drain instead
+  // of finding a stopped term without a fence.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b", "node-c"}, 1, "nonce-5");
+    const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
+    bucket.seedTerm(t5, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false;
+    int checks = 0;
+    auto refuseAtDispatch = [&](const TermRecord&) { ++checks; return false; };
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6,
+        makeGuards(bucket, leaseAlive, localRel, refuseAtDispatch)).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED && checks == 1);
+    KJ_REQUIRE(drain.partnerFence(t5) == PartnerFence{{"node-b"}} && !drain.canConfirmWrite(t5) &&
+        store.createTermCalls == 0, "stopped the old term without recording the partner fence");
+    // The retry keeps the recorded decision and opens the next term.
+    const auto res = switchPartnersWithoutRelease(store, drain, t5, t6,
+        makeGuards(bucket, leaseAlive, localRel)).wait(wait);
+    KJ_REQUIRE(res.status == PartnerSwitchResult::OPEN && drain.stopCalls == 1 &&
+        drain.partnerFence(t5) == PartnerFence{{"node-b"}}, "retry replaced the partner fence");
+  }
+
+  // Sole partner B silent past the interval with one pending write. The
+  // first release read of the old term is the last wait before the fence.
+  // The bucket confirms that write while the read is held, or after the
+  // reply the switch awaits has resolved with the write still pending and
+  // before the switch resumes. The pending write is
+  // sampled after that wait, so B is neither recorded as vacated nor
+  // fenced (§6.4). Coverage queued behind the reply comes after a sample
+  // and fence that have no wait between them and the reply, so B is
+  // fenced and the switch completes.
+  enum class Coverage { DURING_READ, AFTER_REPLY, BEHIND_SWITCH };
+  for (const auto coverage : {Coverage::DURING_READ, Coverage::AFTER_REPLY, Coverage::BEHIND_SWITCH}) {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto t5 = validTerm(makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, {}, 4), NODE_C);
+    const auto t6 = validTerm(makeTerm(SHARD_1, 6, NODE_A, {}, 0, {}, 5), NODE_A);
+    bucket.seedTerm(t5, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    store.replyReleasedOnCallNumber = 1;
+    bool leaseAlive = true, localRel = false, writePending = true;
+    int samples = 0;
+    auto p = switchPartnersWithoutRelease(store, drain, t5, t6, makeGuards(bucket, leaseAlive, localRel,
+        nullptr, [&](const TermRecord&) { ++samples; return writePending; }));
+    KJ_REQUIRE(!p.poll(wait) && store.heldReleaseReplies.size() == 1 && samples == 0,
+        "first release read was not held");
+    auto reply = kj::mv(store.heldReleaseReplies.front());
+    store.heldReleaseReplies.pop_front();
+    if (coverage == Coverage::DURING_READ) writePending = false;
+    reply->fulfill(std::optional<Release>{});
+    if (coverage == Coverage::AFTER_REPLY) writePending = false;
+    // Queued after the reply: the switch resumes ahead of it, and a wait
+    // in the switch would let it run first.
+    bool fencedBeforeCoverage = false;
+    auto behind = (coverage == Coverage::BEHIND_SWITCH ? kj::evalLater([&] {
+      fencedBeforeCoverage = drain.partnerFence(t5).has_value();
+      writePending = false;
+    }) : kj::Promise<void>(kj::READY_NOW)).eagerlyEvaluate(nullptr);
+    const auto res = p.wait(wait);
+    behind.wait(wait);
+    KJ_REQUIRE(samples == 1, "pending writes were not sampled once", static_cast<int>(coverage));
+    if (coverage == Coverage::BEHIND_SWITCH) {
+      KJ_REQUIRE(res.status == PartnerSwitchResult::OPEN && fencedBeforeCoverage &&
+          drain.partnerFence(t5) == PartnerFence{{"node-b"}} && drain.stopCalls == 1 &&
+          store.createTermCalls == 1, "the check before the fence waited after the last read");
+    } else {
+      KJ_REQUIRE(res.status == PartnerSwitchResult::SUPERSEDED && !drain.partnerFence(t5) &&
+          drain.stopCalls == 0 && drain.uploadCalls == 0 && drain.canConfirmWrite(t5) &&
+          store.createTermCalls == 0, "coverage before the fence still fenced B", static_cast<int>(coverage));
+    }
+  }
+
+  // Departure IO without shared drain state refuses a switch before it
+  // stops confirming: the decision would otherwise be lost.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto t5 = validTerm(makeTerm(SHARD_1, 5, NODE_A, {"node-b", "node-c"}, 1, {}, 4), NODE_D);
+    const auto t6 = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, {}, 5), NODE_A);
+    bucket.seedTerm(t5, Start::OPEN);
+    PartialHooksLeavingIO io;
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false;
+    auto error = kj::runCatchingExceptions([&] {
+      (void)switchPartnersWithoutRelease(store, io, t5, t6, makeGuards(bucket, leaseAlive, localRel)).wait(wait);
+    });
+    KJ_IF_SOME(e, error) {
+      KJ_REQUIRE(std::string_view(e.getDescription().cStr()).find("partner drains must be implemented") !=
+          std::string_view::npos, "the refusal did not come from the inherited drain hook", e);
+    } else {
+      KJ_FAIL_REQUIRE("inherited hooks did not refuse the switch");
+    }
+    KJ_REQUIRE(io.stopCalls == 0 && io.uploadCalls == 0 && !io.partnerFence(t5) &&
+        store.createTermCalls == 0, "inherited hooks stopped confirming without keeping the decision");
+  }
+
+  // A switch whose upload fails hands its drain to changePartners(). Both
+  // share the fence: the retry keeps the decision, does not stop again and
+  // opens the next term.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    auto t1 = makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c"}, 1, std::string(32, '1'));
+    auto t2 = makeTerm(SHARD_1, 2, NODE_A, {"node-c"}, 1, std::string(32, '2'), 1);
+    t2.previousOwner = NODE_A;
+    bucket.seedTerm(t1, Start::OPEN);
+    SwitchDrainFake drain(timeline, &bucket);
+    SwitchTermStoreFake store(bucket, timeline);
+    store.sharedFence = &drain;
+    drain.failNextUpload = true;
+    bool leaseAlive = true, localRel = false;
+    auto error = kj::runCatchingExceptions([&] {
+      (void)switchPartnersWithoutRelease(store, drain, t1, t2, makeGuards(bucket, leaseAlive, localRel)).wait(wait);
+    });
+    KJ_REQUIRE(error != kj::none && drain.stopCalls == 1 && store.fenced(t1) &&
+        drain.partnerFence(t1) == PartnerFence{{"node-b"}} && store.createTermCalls == 0,
+        "failed switch did not leave its decision");
+    // B is gone from the membership; C alone remains.
+    PartnerView view{{NODE_A, NODE_C}, {}, false, 100};
+    auto res = changePartners(store, drain, t1, t2, view).wait(wait);
+    KJ_REQUIRE(res.status == Takeover::OPEN && drain.stopCalls == 1 && drain.uploadCalls == 2 &&
+        drain.partnerFence(t1) == PartnerFence{{"node-b"}} && bucket.isOpen(SHARD_1, 2) &&
+        bucket.latestOf(SHARD_1) == t2, "changePartners did not resume the switch's drain");
+  }
 }
 
 // Item 21: Restored regression cases — temporary maintenance (reusable ID),
@@ -2764,6 +2953,7 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
     };
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, guards).wait(wait).status ==
         PartnerSwitchResult::SUPERSEDED,
@@ -3062,6 +3252,7 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
     };
 
     // Start A's switch: reads latest==1 and pauses inside uploadAll(1)!
@@ -3108,6 +3299,7 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
     };
 
     auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
@@ -3152,6 +3344,7 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
     };
 
     // Term 2 does NOT exist yet; A legitimately switches and obtains PartnerSwitchResult::OPEN!
@@ -3200,6 +3393,7 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .locallyReleased = [&]() { return localRel; },
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
+      .proposalNeeded = [](const TermRecord&) { return true; },
     };
 
     auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
