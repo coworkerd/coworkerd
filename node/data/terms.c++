@@ -267,12 +267,13 @@ std::optional<Member> successor(std::span<const std::string> order, std::string_
     std::span<const Member> members) {
   auto at = std::ranges::find(order, lost);
   if (at == order.end()) return {};
+  // The walk wraps once and ends at the owner itself (§6.2).
   auto it = at;
   for (;;) {
     if (++it == order.end()) it = order.begin();
-    if (it == at) return {};
     auto member = std::ranges::find(members, *it, &Member::nodeId);
     if (member != members.end()) return *member;
+    if (it == at) return {};
   }
 }
 
@@ -621,7 +622,13 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
     }
     if (latest) {
       if (next.owner.nodeId == latest->owner.nodeId) {
-        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch || (co_await released(store, *latest))) co_return result;
+        // The release is read before the member count, so a failed read
+        // stops a protected return before any term exists (§6.4). A
+        // released owner back at a higher epoch is its own successor
+        // only when no other member comes before it (§6.2). eligible()
+        // has checked that the owner is a member and ids are distinct.
+        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch) co_return result;
+        if ((co_await released(store, *latest)) && members.size() > 1) co_return result;
       } else if (present(members, latest->owner.nodeId) && !(co_await released(store, *latest))) {
         co_return result;
       }
