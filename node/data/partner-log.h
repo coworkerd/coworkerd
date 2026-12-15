@@ -37,8 +37,11 @@ struct PartnerRecovery {
   // Size at uploadedThrough when known from a local boundary record.
   // A checksum or a prefix proof alone supplies no page size.
   std::optional<uint32_t> uploadedPageSize = std::nullopt;
-  // Durable §§4.1, 6.1. Set by settleDeleted() for a permanently deleted
-  // facet: its durable settlement position. The stream stays closed.
+  // Durable §§4.1, 6.1, for a permanently deleted facet. closeDeleted()
+  // sets the closure bound, an upper bound on admitted records; the stream
+  // stays closed from then on. settleDeleted() sets the durable settlement
+  // position, which must reach the closure bound and durable.through.
+  std::optional<uint64_t> closedThrough = std::nullopt;
   std::optional<uint64_t> settledThrough = std::nullopt;
 };
 using PartnerScope = std::pair<Shard, Term>;
@@ -145,12 +148,18 @@ public:
   // in between, and before each finish page that names the facet.
   virtual kj::Promise<bool> facetDeleted(Database) = 0;
   // Only for a facet whose mark facetDeleted() confirmed in a live
-  // namespace. Settle or fence all admitted disk work of this exact stream,
-  // even worker-owned copies, then persist settledThrough: through or the
+  // namespace, before any other settlement step. Durably record through
+  // as the closure bound of this exact stream, never lowering an earlier
+  // one, creating the row if there is none. From then on lookup() and
+  // recover() report closedThrough. Idempotent. Never touch the bucket.
+  virtual kj::Promise<void> closeDeleted(PartnerPosition) = 0;
+  // Only after closeDeleted(), with through at least the closure bound.
+  // Settle or fence all admitted disk work of this exact stream, even
+  // worker-owned copies, then persist settledThrough: through or the
   // journal's last admitted position, whichever is higher. Reclaim the
-  // frames. Keep the row with its admission bound and its entry in
-  // uploadedFor() as evidence of possible exposure. Never admit to the
-  // stream again. Idempotent across restart. Never touch the bucket.
+  // frames. Keep the row with both bounds and its entry in uploadedFor()
+  // as evidence of possible exposure. Never admit to the stream again.
+  // Idempotent across restart. Never touch the bucket.
   virtual kj::Promise<void> settleDeleted(PartnerPosition) = 0;
   // Charge totalBytes of WAL plus framing and metadata against the configured
   // record limit, with overflow checked. Use the owner's accounting rules,
@@ -163,7 +172,8 @@ public:
   virtual bool membershipValid() const = 0;
   // Commit owns the assembled WAL bytes and metadata. The caller keeps it
   // alive through the flush. On cancellation release the borrow immediately.
-  // Only confirmed namespace deletion or shutdown can cancel the disk wait.
+  // Only confirmed namespace deletion, a closed facet (closeDeleted()) or
+  // shutdown can cancel the disk wait.
   // Preserve the database and any certified
   // uploaded prefix with the record so restart cannot invent a hole.
   // Record the first outstanding receipt, without postponing it on later
@@ -198,8 +208,9 @@ public:
   // The flag proves coverage through n-1 for this database and term. It is
   // not an owner notice and alone neither adds nor retires a held database.
   // Index by scope when supplied. Enumerate streams still holding frames,
-  // including covered ones. Also surface metadata-only streams of deleted
-  // namespaces for reclamation. Resolve uncertain registrations before
+  // including covered ones, and every closed facet stream (closedThrough)
+  // while its row exists, metadata-only or not. Also surface metadata-only
+  // streams of deleted namespaces for reclamation. Resolve uncertain registrations before
   // declaring such cleanup complete. Read one exact commit by position
   // without walking its predecessors. Missing or unreadable frames fail.
   virtual RecoveryPage recover(const std::optional<PartnerScope>& scope,
