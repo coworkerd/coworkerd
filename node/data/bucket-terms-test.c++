@@ -1,6 +1,7 @@
 #include "node-grant.h"
 #include "bucket-terms.h"
 #include "partner-switch.h"
+#include "bucket-members.h"
 #include "append-transfer.h"
 
 #include <capnp/message.h>
@@ -207,6 +208,87 @@ struct Switching {
   auto terms() { return store.terms(codec, self, &owner); }
   auto proposal() { return owner.propose(std::string(32, 'b'), 11).value(); }
 };
+
+void bucketMembers() {
+  using Directory = BucketMembers;
+  using Candidates = std::vector<Directory::Candidate>;
+  ObjectListing listing{{}, 20000, 2};
+  auto add = [&](std::string key, uint64_t stamp, uint64_t date) {
+    listing.objects.push_back({std::move(key), stamp, "", 0, date});
+  };
+  add(memberHeartbeatKey("local", 19), 20000, 20000);
+  add(memberHeartbeatKey("peer", 26), 15000, 20500);
+  add(memberHeartbeatKey("peer", 27), 14999, 20500);
+  add(memberHeartbeatKey("held", 2), 8000, 20500);
+  add(memberRegistrationKey("returning", 3), 12000, 20500);
+  Directory::Recovery anchor{20001, {{"held", 2}, {"peer", 27}, {"absent", 4}}};
+  std::vector<Directory::Restart> restarts{{{"returning", 3}, 20001}, {{"peer", 22}, 21000}};
+  auto pick = [&] { return Directory::select(listing, self, 5, 500, anchor, restarts); };
+  auto initial = pick();
+  expect(initial == Candidates{{{"held", 2}, true}, {self, true}, {{"peer", 26}, true},
+      {{"returning", 3}, false}}, "incorrect recovery or restart membership");
+  expect(initial.front().recordKey() == memberHeartbeatKey("held", 2) &&
+      initial.back().recordKey() == memberRegistrationKey("returning", 3),
+      "wrong membership record on restart");
+  anchor.untilUnixMs = restarts.front().backByUnixMs = listing.dateUnixMs;
+  expect(pick() == Candidates{{self, true}, {{"peer", 26}, true}}, "retained an expired protection");
+  auto invalid = [&](auto read) {
+    try { read(); } catch (const kj::Exception&) { return; }
+    throw std::runtime_error("accepted incomplete bucket membership");
+  };
+  listing.dateUnixMs = 0;
+  invalid(pick);
+  listing.dateUnixMs = 20000;
+  listing.pages = 0;
+  invalid(pick);
+  listing.pages = 2;
+  restarts.push_back({{"unknown", 22}, 21000});
+  invalid(pick);
+  add(memberDrainKey("unknown", 22), 19900, 20500);
+  invalid(pick);
+  listing.objects.pop_back();
+  restarts.pop_back();
+  listing.objects.back().key = memberHeartbeatKey("peer", 28);
+  listing.objects.back().lastModifiedUnixMs = 20200;
+  expect(pick() == Candidates{{self, true}, {{"peer", 28}, true}}, "ignored newest live epoch");
+  listing.objects.back().pageDateUnixMs = 0;
+  invalid(pick);
+  listing.objects.pop_back();
+  listing.objects.front().key = memberHeartbeatKey("local", 20);
+  invalid(pick);
+  listing.objects.erase(listing.objects.begin());
+  invalid(pick);
+
+  MemberRecord record;
+  record.nodeId = self.nodeId;
+  record.epoch = self.nodeEpoch;
+  record.instance = "registered";
+  record.durableProcesses = 0;
+  auto active = [&] { return Directory::participates(self, memberRecordJson(record)); };
+  expect(!active(), "included a member without durable processes");
+  record.durableProcesses = 1;
+  expect(active(), "lost a durable member");
+  ++record.epoch;
+  invalid(active);
+  --record.epoch;
+  record.nodeId = "peer";
+  invalid(active);
+  invalid([&] { Directory::participates(self, "invalid"); });
+
+  std::vector<Member> unordered{self, {"peer", 26}, {"held", 2}, {"returning", 3}};
+  for (auto scope: {shard, other, Shard{shard.namespaceId, 4}}) {
+    auto expected = rendezvousOrder(scope.namespaceId + "/" + std::to_string(scope.number),
+        {"local", "held", "returning", "peer"});
+    auto members = Directory::ordered(scope, unordered);
+    expect(members.size() == expected.size(), "missing shard members");
+    for (size_t i = 0; i < expected.size(); ++i) {
+      expect(members[i].nodeId == expected[i] &&
+          members[i].nodeEpoch == memberEpoch(unordered, expected[i]), "changed shard order or epoch");
+    }
+  }
+  unordered.push_back(self);
+  invalid([&] { Directory::ordered(shard, unordered); });
+}
 
 void guardedSwitches(kj::WaitScope& wait) {
   for (bool direct: {false, true}) {
@@ -1156,6 +1238,7 @@ int main() {
   winners(wait);
   queuedCreate(wait);
   returningPartner(wait);
+  bucketMembers();
   guardedSwitches(wait);
   retainedSwitch(wait);
   liveDrain(wait);
