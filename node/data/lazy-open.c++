@@ -111,7 +111,8 @@ struct Attempt {
       KJ_REQUIRE(cut.kind == File::CUT && cut.term <= term && (!sent || *sent == cut),
           "inconsistent holder answer");
       KJ_REQUIRE((head && *head == cut) ||
-          ((!head || head->term < cut.term) && plan.snapshot && plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start),
+          ((!head || head->term < cut.term) && plan.snapshot &&
+              plan.snapshot->term >= cut.term && plan.snapshot->end >= cut.start),
           "lost opening boundary");
       co_return directory;
     }
@@ -142,10 +143,12 @@ struct Attempt {
       live();
       requireStorage(result.created || result.status == 409 || result.status == 412,
           "uncertain cut creation");
+      directory = {};  // release the provisional capture before the second LIST
       directory = co_await scan();
       requireStorage(!plan.cutChain.empty() && plan.cutChain.front() == cut, "opening cut unconfirmed");
       co_await authority();
     }
+    live();
     local.acknowledgeCut(cut);
     co_return directory;
   }
@@ -176,7 +179,7 @@ struct Image {
       if (file.term != position.term || file.end != position.through ||
           endpoint->checksum != position.checksum ||
           (plan.snapshot != file && std::ranges::find(plan.logs, file) == plan.logs.end())) return false;
-      auto name = key(endpoint->key);
+      auto name = key(FileKey{a.db, file});
       auto item = std::ranges::lower_bound(listing, name, {}, &ListedObject::key);
       if (item == listing.end() || item->key != name || item->etag != endpoint->etag ||
           !item->size || item->size != endpoint->bytes) return false;
@@ -216,6 +219,7 @@ struct Image {
   }
 
   kj::Promise<void> apply(const File& file, const ListedObject& item) {
+    const auto previous = checksum;
     uint32_t width = 0, last = 0;
     size_t changed = 0;
     auto page = [&](uint32_t n, std::string_view bytes) {
@@ -223,7 +227,10 @@ struct Image {
       if (!width) {
         KJ_REQUIRE(bytes.size() >= 512 && bytes.size() <= 65536 && std::has_single_bit(bytes.size()));
         width = bytes.size();
-        if (size != width || file.start == 1) slots.clear();
+        if (size != width || file.start == 1) {
+          slots.clear();
+          checksum = a.sums.databaseChecksum(width, {});
+        }
       }
       auto lock = 0x40000000u / width + 1;
       KJ_REQUIRE(n > last && n != lock && bytes.size() == width, "invalid page");
@@ -232,28 +239,41 @@ struct Image {
         KJ_REQUIRE(n == slots.size() + 1, "missing new page");
         slots.push_back(0);
       }
-      slots[n - 1] = a.sums.pageChecksum(n, bytes);
+      auto next = a.sums.pageChecksum(n, bytes);
+      checksum = a.sums.replacePage(checksum, slots[n - 1], next);
+      slots[n - 1] = next;
       if (a.install) a.local.stagePage(n, bytes);
       last = n;
       ++changed;
     };
+    a.live();
     auto metadata = co_await a.store.read({a.db, file}, item, a.codec, page);
     a.live();
     const auto& h = metadata.header;
-    KJ_REQUIRE(h.first == file.start && h.last == file.end && h.pageSize >= 512 &&
+    KJ_REQUIRE(h.first && h.first - 1 <= through && through < h.last &&
+        h.first == file.start && h.last == file.end && h.pageSize >= 512 &&
         h.pageSize <= 65536 && std::has_single_bit(h.pageSize) && (!width || width == h.pageSize) &&
         last <= h.pageCount, "wrong LTX header");
     KJ_REQUIRE(file.start != 1 || h.preChecksum == 0, "wrong initial checksum");
-    KJ_REQUIRE(file.start != through + 1 || h.preChecksum == checksum, "wrong predecessor");
+    KJ_REQUIRE(file.start != through + 1 || h.preChecksum == previous, "wrong predecessor");
     auto lock = 0x40000000u / h.pageSize + 1;
     if (size != h.pageSize || file.start == 1) {
       KJ_REQUIRE(changed == h.pageCount - (h.pageCount >= lock), "incomplete replacement image");
+    } else {
+      KJ_REQUIRE(slots.size() >= h.pageCount ||
+          (h.pageCount == lock && slots.size() == lock - 1), "missing resulting pages");
     }
-    if (h.pageCount == lock && slots.size() == lock - 1) slots.push_back(0);
-    KJ_REQUIRE(slots.size() >= h.pageCount, "missing resulting pages");
+    // A sparse update touches only overwritten and dropped slots. A
+    // committed truncation to zero retains the LTX empty-set checksum.
+    if (!h.pageCount) {
+      checksum = a.sums.databaseChecksum(h.pageSize, {});
+    } else {
+      for (size_t i = h.pageCount; i < slots.size(); ++i) {
+        if (i + 1 != lock) checksum = a.sums.replacePage(checksum, slots[i], 0);
+      }
+    }
     slots.resize(h.pageCount);
     size = h.pageSize;
-    checksum = a.sums.databaseChecksum(size, slots);
     KJ_REQUIRE(checksum == metadata.trailer.postChecksum, "wrong resulting checksum");
     through = file.end;
     if (a.install) a.local.finishFile(size, h.pageCount);
@@ -265,7 +285,7 @@ kj::Promise<OpenedDatabase> Attempt::run() const {
   auto directory = co_await select(cut);
   live();
   auto& plan = directory.plan;
-  Image image{*this};
+  Image image{*this, 0, {}};
   if (install && !image.recover(plan, directory.objects)) local.reset();
   live();
   auto entry = [&](const File& file) -> const ListedObject& {
@@ -285,6 +305,7 @@ kj::Promise<OpenedDatabase> Attempt::run() const {
   live();
   if (install) co_await local.checkpoint();
   co_await authority();
+  live();
   LocalPosition position{term, image.through, image.checksum};
   auto count = uint32_t(image.slots.size());
   if (install) {
