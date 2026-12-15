@@ -1168,34 +1168,63 @@ void successiveGaps(kj::WaitScope& wait) {
     }
   };
   for (bool cold : {false, true}) {
-    Walks walks;
-    Fixture f;
-    f.rules = &walks;
     const File two{File::SMALL_LOG, 1, 2, t1}, three{File::SMALL_LOG, 3, 3, t1};
     const File four{File::SMALL_LOG, 4, 4, t1}, five{File::SMALL_LOG, 5, 5, t1};
+    const File six{File::SMALL_LOG, 6, 6, t1}, seven{File::SMALL_LOG, 7, 7, t1};
     const auto behindTwo = key(FileKey{root, two}) + ".ignored";
     const auto behindFour = key(FileKey{root, four}) + ".ignored";
-    f.bucket[behindTwo] = {};
-    f.bucket[behindFour] = {};
-    f.bucket[databasePrefix(root) + "z"] = {};
-    f.onList = [&](auto& page) {
-      if (f.scans == 1 && page.nextToken == behindTwo) {
-        f.put(two, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
-        f.put(three, {512, 1, fake.sum("b"), fake.sum("c"), {{1, 'c'}}});
+    const auto behindSix = key(FileKey{root, six}) + ".ignored";
+    enum ThirdWalk { RESOLVES, SAME_STOP, MOVES_AGAIN };
+    for (auto third : {RESOLVES, SAME_STOP, MOVES_AGAIN}) {
+      Walks walks;
+      Fixture f;
+      f.rules = &walks;
+      f.bucket[behindTwo] = {};
+      f.bucket[behindFour] = {};
+      f.bucket[behindSix] = {};
+      f.bucket[databasePrefix(root) + "z"] = {};
+      f.onList = [&](auto& page) {
+        expect(third != SAME_STOP || f.scans <= 3, "retried after stops at 0, 3, 3");
+        if (f.scans == 1 && page.nextToken == behindTwo) {
+          f.put(two, {512, 1, 0, fake.sum("b"), {{1, 'b'}}});
+          f.put(three, {512, 1, fake.sum("b"), fake.sum("c"), {{1, 'c'}}});
+        }
+        if (f.scans == 2 && page.nextToken == behindFour) {
+          if (third != SAME_STOP) f.put(four, {512, 1, fake.sum("c"), fake.sum("d"), {{1, 'd'}}});
+          f.put(five, {512, 1, fake.sum("d"), fake.sum("e"), {{1, 'e'}}});
+        }
+        if (third == MOVES_AGAIN && f.scans == 3 && page.nextToken == behindSix) {
+          f.put(six, {512, 1, fake.sum("e"), fake.sum("f"), {{1, 'f'}}});
+          f.put(seven, {512, 1, fake.sum("f"), fake.sum("g"), {{1, 'g'}}});
+        }
+      };
+      // Compare with the immediately preceding stop, even after it moves.
+      if (third == SAME_STOP) {
+        auto error = cold ? rejected(f.measure(), wait) : rejected(f.open(), wait);
+        expect(error.getDescription().contains("broken database history") && f.scans == 3 &&
+            walks.inputs == std::vector<std::vector<File>>{{three}, {two, three, five}, {two, three, five}} &&
+            f.creates.empty() && f.reads.empty() && !f.serves && !f.resets,
+            "failed to confirm a repeated stop after a moving gap");
+        continue;
       }
-      if (f.scans == 2 && page.nextToken == behindFour) {
-        f.put(four, {512, 1, fake.sum("c"), fake.sum("d"), {{1, 'd'}}});
-        f.put(five, {512, 1, fake.sum("d"), fake.sum("e"), {{1, 'e'}}});
+      auto result = cold ? f.measure().wait(wait).position : f.open().wait(wait);
+      std::vector<std::vector<File>> expected{{three}, {two, three, five}};
+      std::vector<File> logs{two, three, four, five};
+      if (third == MOVES_AGAIN) {
+        expected.push_back({two, three, four, five, seven});  // stops at 0, 3, 5
+        logs.insert(logs.end(), {six, seven});
       }
-    };
-    auto result = cold ? f.measure().wait(wait).position : f.open().wait(wait);
-    File cut{File::CUT, 6, 6, t3};
-    expect(walks.inputs == std::vector<std::vector<File>>{{three}, {two, three, five},
-        {two, three, four, five}, {cut, two, three, four, five}}, "carried names between walks");
-    expect(result == LocalPosition{t1, 5, fake.sum("e")} && f.scans == 4 &&
-        f.creates == std::vector{File{File::CUT, 6, 6, t3}} &&
-        f.reads == std::vector{two, three, four, five} && f.serves == !cold &&
-        (cold ? f.image.empty() : f.image == "e"), "combined walks or rejected a moving gap");
+      uint64_t end = third == MOVES_AGAIN ? 7 : 5;
+      std::string bytes = third == MOVES_AGAIN ? "g" : "e";
+      File cut{File::CUT, end + 1, end + 1, t3};
+      expected.push_back(logs);
+      expected.push_back({cut});
+      expected.back().insert(expected.back().end(), logs.begin(), logs.end());
+      expect(walks.inputs == expected, "carried names between walks");
+      expect(result == LocalPosition{t1, end, fake.sum(bytes)} && f.scans == expected.size() &&
+          f.creates == std::vector{cut} && f.reads == logs && f.serves == !cold &&
+          (cold ? f.image.empty() : f.image == bytes), "combined walks or rejected a moving gap");
+    }
 
     // A different witness of the same missing first commit is still
     // a confirmed gap. The second walk must not silently start a third.
