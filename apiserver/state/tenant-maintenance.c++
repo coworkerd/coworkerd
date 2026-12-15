@@ -1,0 +1,432 @@
+#include "tenant-maintenance.h"
+
+#include "object-store.h"
+
+#include <kj/debug.h>
+
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <memory>
+#include <set>
+#include <utility>
+
+namespace coworkerd::control {
+namespace {
+using namespace state;
+
+kj::Promise<std::optional<StoredManifest>> fact(TenantStorage& storage, const std::string& id, uint64_t revision) {
+  auto value = co_await storage.read(ManifestKey{id, revision});
+  if (value) {
+    KJ_REQUIRE(value->manifest.tenantId == id && value->manifest.revision == revision, "manifest identity mismatch");
+  }
+  co_return value;
+}
+
+// Names strictly after one revision, through every page. Each listing
+// has its own guard. Current and names of other directories are skipped.
+template <typename Visit>
+kj::Promise<void> revisions(TenantStorage& storage, const std::string& id, uint64_t after, Visit visit) {
+  ListingProgress progress;
+  std::string cursor;
+  do {
+    auto page = co_await storage.listRevisions(id, after, cursor);
+    progress.advance(page.nextToken);
+    for (auto& object: page.objects) {
+      auto parsed = parseKey(object.key);
+      if (!parsed) continue;
+      auto key = std::get_if<ManifestKey>(&*parsed);
+      if (key && key->tenantId == id && key->revision && *key->revision > after && !visit(*key->revision)) {
+        co_return;
+      }
+    }
+    cursor = std::move(page.nextToken);
+  } while (!cursor.empty());
+}
+
+bool oversized(const kj::Exception& error) {
+  return error.getDetail(TenantStorage::OVERSIZED_CANDIDATE_DETAIL) != kj::none;
+}
+
+kj::Promise<std::optional<uint64_t>> readHint(TenantStorage& storage, const std::string& id) {
+  try {
+    co_return co_await storage.current(id);
+  } catch (const kj::Exception& error) {
+    if (!oversized(error)) throw;
+    co_return std::nullopt;
+  }
+}
+
+struct Head {
+  bool deleted;
+  std::optional<StoredManifest> revision;
+};
+
+// §5 rule 1 as the request path reads it: the hinted revision, then the
+// names after it until a listing finds none, then the permanent mark.
+kj::Promise<Head> latest(TenantStorage& storage, const std::string& id, std::optional<uint64_t> hint) {
+  uint64_t after = hint.value_or(0);
+  for (;;) {
+    std::optional<StoredManifest> head;
+    std::optional<kj::Exception> sizeError;
+    if (after) {
+      try {
+        head = co_await fact(storage, id, after);
+      } catch (const kj::Exception& error) {
+        if (!oversized(error)) throw;
+        sizeError.emplace(error.clone());
+      }
+      if (!head && !sizeError) {
+        if (after != hint) {
+          if (co_await storage.deleted(id)) co_return Head{true};
+          KJ_FAIL_REQUIRE("listed manifest disappeared");
+        }
+        after = 0;
+        hint.reset();
+      }
+    }
+    uint64_t largest = after;
+    co_await revisions(storage, id, after, [&](uint64_t n) {
+      largest = std::max(largest, n);
+      return true;
+    });
+    if (largest == after) {
+      if (co_await storage.deleted(id)) co_return Head{true};
+      if (sizeError) kj::throwFatalException(kj::mv(*sizeError));
+      co_return Head{false, std::move(head)};
+    }
+    after = largest;
+  }
+}
+
+// The admission of one maintenance page (§7.2). It is never reused for
+// a later page, and the writes of an admitted page make their own checks.
+struct Tenant {
+  enum Status { ABSENT, LIVE, DELETING, DELETED };
+  Status status = ABSENT;
+  std::optional<Manifest> latest;  // a live registration may have none yet
+  std::optional<uint64_t> hint;    // usable hint as read, before the listing
+};
+
+kj::Promise<Tenant> check(TenantStorage& storage, const std::string& id) {
+  Tenant tenant;
+  if (co_await storage.deleted(id)) {
+    tenant.status = Tenant::DELETED;
+    co_return tenant;
+  }
+  if (!(co_await storage.registered(id))) co_return tenant;
+  tenant.hint = co_await readHint(storage, id);
+  auto head = co_await latest(storage, id, tenant.hint);
+  if (head.deleted) {
+    tenant.status = Tenant::DELETED;
+    co_return tenant;
+  }
+  tenant.status = Tenant::LIVE;
+  if (head.revision) {
+    tenant.latest = std::move(head.revision->manifest);
+    const auto& status = tenant.latest->status;
+    KJ_REQUIRE(status == "active" || status == "deleting", "unknown tenant status");
+    if (status == "deleting") tenant.status = Tenant::DELETING;
+  }
+  co_return tenant;
+}
+
+uint64_t wallClockMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+// Ids the latest revision maps, including restore sources. Only a filter:
+// the orphan checks still ask for references from every retained revision.
+bool refers(const Manifest& m, const std::string& id) {
+  for (auto& [name, db]: m.databases) {
+    if (db.id == id) return true;
+    if (db.restore && db.restore->sourceNamespaceId == id) return true;
+  }
+  for (auto& [name, worker]: m.workers) {
+    for (auto& [cls, entry]: worker.namespaces) {
+      if (entry.id == id) return true;
+    }
+  }
+  return false;
+}
+
+// One sweep pass of one tenant across calls (§5, docs/bucket-format.md).
+struct Scan {
+  std::string token;  // the continuation this pass returned last
+  ListingProgress guard{ListingProgress::Scope::INCREMENTAL};
+  uint64_t used = 0;
+  // The latest content graph, walked once per pass before its first page.
+  // Only a filter: latestReferences decides with the latest revision.
+  bool walked = false;
+  std::set<std::string> reachable;
+};
+
+struct Candidate {
+  uint64_t used;
+  std::shared_ptr<OrphanSweep> sweep;
+};
+
+class Checks final: public OrphanChecks {
+public:
+  Checks(TenantStorage& storage, TenantMaintenanceStorage& maintenance): storage(storage), maintenance(maintenance) {}
+  // A permanent mark stands in for a later revision, even without manifests.
+  kj::Promise<NamespaceBase> current(std::string tenantId) override {
+    auto tenant = co_await check(storage, tenantId);
+    co_return NamespaceBase{tenant.latest ? tenant.latest->revision : 0, tenant.status == Tenant::DELETED};
+  }
+  uint64_t monotonicMs() const override { return storage.monotonicMs(); }
+  uint64_t nowUnixMs() const override { return wallClockMs(); }
+  // A registration that is gone has no age that permits marking.
+  kj::Promise<uint64_t> ageMs(std::string namespaceId) override {
+    auto age = co_await storage.ageMs(NamespaceKey{namespaceId, false});
+    co_return age.value_or(0);
+  }
+  kj::Promise<bool> dataEmpty(std::string namespaceId) override {
+    return maintenance.dataEmpty(std::move(namespaceId));
+  }
+  kj::Promise<bool> retainedReferences(std::string namespaceId) override {
+    return maintenance.retainedReferences(std::move(namespaceId));
+  }
+
+private:
+  TenantStorage& storage;
+  TenantMaintenanceStorage& maintenance;
+};
+}  // namespace
+
+struct TenantMaintenance::State {
+  TenantStorage& storage;
+  TenantMaintenanceStorage& maintenance;
+  state::NamespaceStore& namespaces;
+  const state::ContentGraph& graph;
+  Checks checks{storage, maintenance};
+  std::map<std::string, Scan> scans;
+  std::map<std::string, Candidate> orphans;
+  std::set<std::string> busy;  // a candidate never runs twice at once
+  uint64_t clock = 0;
+
+  // A retained pass continues only with the token it returned. Any other
+  // token starts a pass seeded once with that token (§5, S1 guard).
+  Scan take(const std::string& id, const std::string& continuation) {
+    if (auto it = scans.find(id); it != scans.end()) {
+      auto scan = std::move(it->second);
+      scans.erase(it);
+      if (!continuation.empty() && scan.token == continuation) return scan;
+    }
+    Scan fresh;
+    if (!continuation.empty()) fresh.guard.advance(continuation);
+    return fresh;
+  }
+
+  void keep(const std::string& id, Scan scan) {
+    if (scan.token.empty()) return;
+    scan.used = ++clock;
+    scans.insert_or_assign(id, std::move(scan));
+    if (scans.size() <= MAINTENANCE_OPEN_SCANS) return;
+    auto oldest = std::min_element(scans.begin(), scans.end(),
+        [](auto& a, auto& b) { return a.second.used < b.second.used; });
+    scans.erase(oldest);
+  }
+
+  // Report every version naming a missing or corrupt object and every
+  // mapping whose registration is missing, mismatched or marked (§6.1).
+  kj::Promise<void> walk(const Manifest& m, Scan& scan) {
+    scan.walked = true;
+    struct Node {
+      bool present;
+      std::vector<CodeKey> children;
+    };
+    std::map<std::string, Node> nodes;
+    for (auto& [worker, value]: m.workers) {
+      for (auto& [label, version]: value.versions) {
+        std::vector<CodeKey> pending{CodeKey{m.tenantId, CodeKey::DEFINITION, version.definitionHash}};
+        std::set<std::string> seen;
+        while (!pending.empty()) {
+          auto ref = std::move(pending.back());
+          pending.pop_back();
+          KJ_REQUIRE(ref.tenantId == m.tenantId, "foreign content reference");
+          auto name = key(ref);
+          if (!seen.insert(name).second) continue;
+          scan.reachable.insert(name);
+          auto it = nodes.find(name);
+          if (it == nodes.end()) {
+            Node node{false, {}};
+            if (ref.kind == CodeKey::MODULE) {
+              // A leaf needs only its existence here. Its bytes are checked
+              // by the writer that refers to it.
+              node.present = (co_await storage.ageMs(ref)).has_value();
+            } else {
+              auto object = co_await storage.fetch(ref);
+              if (object && key(object->content.key) == name && verifyContent(object->content)) {
+                node.present = true;
+                node.children = graph.references(object->content);
+              }
+            }
+            it = nodes.emplace(name, std::move(node)).first;
+          }
+          if (!it->second.present) {
+            maintenance.reportMissing(m.tenantId, worker, label, ref);
+            continue;
+          }
+          for (auto& child: it->second.children) pending.push_back(child);
+        }
+      }
+    }
+    // A deleting mapping belongs to the §9 flow, which marks it on purpose.
+    for (auto& [name, db]: m.databases) {
+      if (db.status != "deleting") co_await mapping(m.tenantId, db.id, NamespaceRegistration::DATABASE, db.shards);
+    }
+    for (auto& [worker, value]: m.workers) {
+      for (auto& [cls, entry]: value.namespaces) {
+        if (entry.status != "deleting") co_await mapping(m.tenantId, entry.id, NamespaceRegistration::CLASS, entry.shards);
+      }
+    }
+  }
+
+  kj::Promise<void> mapping(const std::string& tenantId, const std::string& id, NamespaceRegistration::Kind kind,
+      uint32_t shards) {
+    auto found = co_await namespaces.registration(id);
+    bool usable = found && found->namespaceId == id && found->tenantId == tenantId && found->kind == kind &&
+        found->shards == shards;
+    if (usable && (co_await namespaces.deleted(id))) usable = false;
+    if (!usable) maintenance.reportDeleted(tenantId, id);
+  }
+
+  // Old content outside the latest graph is reported and never deleted.
+  // Recheck the age first and the references last.
+  kj::Promise<void> content(const CodeKey& ref, uint64_t listedAge, const Scan& scan) {
+    auto minimum = storage.sweepAgeMs();
+    if (listedAge <= minimum || scan.reachable.contains(key(ref))) co_return;
+    auto age = co_await storage.ageMs(ref);
+    if (!age || *age <= minimum) co_return;
+    if (co_await maintenance.latestReferences(ref)) co_return;
+    maintenance.reportUnreferenced(ref, *age);
+  }
+
+  // §6.1: observe the registration, then the tenant revision, and leave
+  // marking to the T5 sweep once a later revision or the permanent tenant
+  // mark is visible. A registration with a mark belongs to the §9 flow.
+  kj::Promise<void> orphan(const std::string& tenantId, const std::string& id, const Tenant& tenant) {
+    if (tenant.latest && refers(*tenant.latest, id)) {
+      orphans.erase(id);
+      co_return;
+    }
+    if (busy.contains(id)) co_return;
+    busy.insert(id);
+    KJ_DEFER(busy.erase(id));
+    auto record = co_await namespaces.registration(id);
+    if (!record || record->namespaceId != id || record->tenantId != tenantId ||
+        (co_await namespaces.deleted(id))) {
+      orphans.erase(id);
+      co_return;
+    }
+    auto it = orphans.find(id);
+    if (it == orphans.end()) {
+      it = orphans.emplace(id, Candidate{0, std::make_shared<OrphanSweep>(id)}).first;
+    }
+    it->second.used = ++clock;
+    auto sweep = it->second.sweep;
+    if (orphans.size() > MAINTENANCE_ORPHAN_CANDIDATES) {
+      orphans.erase(std::min_element(orphans.begin(), orphans.end(),
+          [](auto& a, auto& b) { return a.second.used < b.second.used; }));
+    }
+    if (co_await sweep->run(namespaces, checks, storage.sweepAgeMs(), maintenance.sweepWindowMs())) {
+      if (auto done = orphans.find(id); done != orphans.end() && done->second.sweep == sweep) orphans.erase(done);
+    }
+  }
+};
+
+TenantMaintenance::TenantMaintenance(TenantStorage& storage, TenantMaintenanceStorage& maintenance,
+    state::NamespaceStore& namespaces, const state::ContentGraph& graph)
+    : state(std::make_unique<State>(storage, maintenance, namespaces, graph)) {}
+TenantMaintenance::~TenantMaintenance() = default;
+
+kj::Promise<void> TenantMaintenance::prune(std::string id, uint64_t keep) {
+  KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
+  KJ_REQUIRE(keep >= 2, "pruning keeps the latest two revisions");
+  auto& s = *state;
+  auto tenant = co_await check(s.storage, id);
+  if (tenant.status != Tenant::LIVE || !tenant.latest || tenant.latest->revision <= keep) co_return;
+  // Later commits only add above the latest, so this bound stays safe.
+  auto keepFrom = tenant.latest->revision - keep + 1;
+  co_await s.storage.checkWriter();
+  ListingProgress progress(ListingProgress::Scope::INCREMENTAL);
+  std::string cursor;
+  uint64_t removed = 0;
+  for (;;) {
+    auto page = co_await s.storage.listRevisions(id, 0, cursor);
+    progress.advance(page.nextToken);
+    for (auto& object: page.objects) {
+      auto parsed = parseKey(object.key);
+      if (!parsed) continue;
+      auto key = std::get_if<ManifestKey>(&*parsed);
+      if (!key || key->tenantId != id || !key->revision) continue;
+      auto n = *key->revision;
+      if (n >= keepFrom) co_return;
+      requireStorage(n > removed, "revision listing out of order");
+      // One request each, upward, and the next only once this one is gone.
+      co_await s.maintenance.removeRevision(id, n);
+      requireStorage(!(co_await s.storage.ageMs(ManifestKey{id, n})).has_value(), "pruned revision still listed");
+      removed = n;
+    }
+    cursor = std::move(page.nextToken);
+    if (cursor.empty()) co_return;
+    // Each further page is admitted by a fresh check of the tenant.
+    auto again = co_await check(s.storage, id);
+    if (again.status != Tenant::LIVE) co_return;
+  }
+}
+
+kj::Promise<std::string> TenantMaintenance::repair(std::string id, std::string continuation, uint32_t limit) {
+  KJ_REQUIRE(state::validTenantId(id) && limit > 0, "invalid repair page");
+  // The §5 read already pages the manifest directory, so a repair has one page.
+  KJ_REQUIRE(continuation.empty(), "repair has no further page");
+  auto& s = *state;
+  auto tenant = co_await check(s.storage, id);
+  if (tenant.status != Tenant::LIVE || !tenant.latest || tenant.hint == tenant.latest->revision) {
+    co_return std::string();
+  }
+  co_await s.storage.checkWriter();
+  auto target = tenant.latest->revision;
+  for (unsigned round = 0; round < MAINTENANCE_HINT_ROUNDS; ++round) {
+    // Only the hint is written, from a verified fact. Never a manifest.
+    co_await s.storage.publishCurrent(ManifestKey{id, target});
+    // A concurrent publication may have written a later hint first.
+    auto after = co_await check(s.storage, id);
+    if (after.status != Tenant::LIVE || !after.latest || after.latest->revision <= target) break;
+    target = after.latest->revision;
+  }
+  co_return std::string();
+}
+
+kj::Promise<std::string> TenantMaintenance::sweep(std::string id, std::string continuation, uint32_t limit) {
+  KJ_REQUIRE(state::validTenantId(id) && limit > 0, "invalid sweep page");
+  auto& s = *state;
+  auto scan = s.take(id, continuation);
+  auto tenant = co_await check(s.storage, id);
+  if (tenant.status == Tenant::ABSENT || tenant.status == Tenant::DELETING) co_return std::string();
+  bool live = tenant.status == Tenant::LIVE;
+  co_await s.storage.checkWriter();
+  if (live && !scan.walked) {
+    if (tenant.latest) co_await s.walk(*tenant.latest, scan);
+    scan.walked = true;
+  }
+  auto page = co_await s.maintenance.scan(id, continuation, limit);
+  requireStorage(page.entries.size() <= limit, "oversized maintenance page");
+  scan.guard.advance(page.continuation);
+  for (auto& entry: page.entries) {
+    if (auto code = std::get_if<CodeKey>(&entry.key)) {
+      requireStorage(code->tenantId == id, "foreign maintenance entry");
+      // The deletion of a tenant removes its directory. Only live content is reported.
+      if (live) co_await s.content(*code, entry.ageMs, scan);
+    } else if (auto ns = std::get_if<NamespaceKey>(&entry.key); ns && !ns->deleted) {
+      co_await s.orphan(id, ns->namespaceId, tenant);
+    }
+  }
+  scan.token = page.continuation;
+  s.keep(id, std::move(scan));
+  co_return std::move(page.continuation);
+}
+
+}  // namespace coworkerd::control
