@@ -41,6 +41,25 @@ inline Packet encode(Action action, const KernelWrite& offer) {
 }
 }  // namespace admission
 
+// One per selected writer. The transport may go away while a LIVE
+// response or its settlement is in flight. Only an exclusive reopen
+// can release a reservation after that boundary.
+class WriterAdmission {
+public:
+  explicit WriterAdmission(OwnerWrites& writes): writes(writes) {}
+  KJ_DISALLOW_COPY_AND_MOVE(WriterAdmission);
+  ~WriterAdmission() noexcept { disconnect(); }
+  admission::Answer propose(KernelWrite offer, bool current);
+  admission::Answer answer(admission::Action action, WriteAttempt attempt, bool current);
+  void disconnect() noexcept;
+  bool pending() const { return waiting.has_value(); }
+
+private:
+  OwnerWrites& writes;
+  std::optional<WriteAttempt> waiting;
+  bool exposed = false, checked = false;
+};
+
 // The owner loop services the socket asynchronously. The ledger and the
 // original eligibility check outlive this call and any recovery it leaves
 // behind. A successful LIVE reply can be followed by a local publication

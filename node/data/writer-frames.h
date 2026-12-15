@@ -25,6 +25,9 @@ struct ShipperOpen {
     std::string header, end;
   };
   std::optional<Prepared> prepared = {};
+  // The child's local tree index need not use the durable database numbers.
+  struct Local { uint32_t facet, parent; };
+  std::optional<Local> local = {};
 };
 
 struct NodeImage;
@@ -42,6 +45,8 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
 class WriterFrames {
 public:
   using Current = std::function<bool()>;
+  static kj::Own<WriterFrames> bind(NodeImage& image, ShipperOpen open, OwnerWrites& writes,
+      SizeHistory& history, ObjectSize& sizes, OwnerLog& owner);
   WriterFrames(ShipperOpen open, OwnerWrites& writes, SizeHistory& history, ObjectSize& sizes,
       OwnerLog& owner, Current current, Current leased, WalDelivery& delivered)
       : open(std::move(open)), writes(writes), history(history), sizes(sizes),

@@ -1,0 +1,45 @@
+#pragma once
+
+#include "node-opening.h"
+#include "writer-frames.h"
+#include "writer-admission.h"
+
+namespace coworkerd::data {
+
+// Only a registered dispatch can supply a route and an owner account.
+// The socket, registrations and accounting must live on the log loop.
+// Keep the original account alive beyond disconnect for reconciliation.
+struct WriterRoute {
+  std::string objectName, uniqueKey, storageId;
+  uint32_t facet = 0, parent = 0;
+  std::string name = {};
+  bool operator==(const WriterRoute&) const = default;
+};
+
+class ProcessWriters {
+public:
+  ProcessWriters(uint32_t pid, uint64_t generation);
+  ~ProcessWriters() noexcept;
+  KJ_DISALLOW_COPY_AND_MOVE(ProcessWriters);
+  void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
+      SizeHistory& history, ObjectSize& sizes, OwnerLog& owner);
+
+  // Bodies exclude the length prefix. Do not wait for peer votes or the
+  // file worker on the socket's read loop. Calls for each individual
+  // writer remain in wire order. Retain this table through cancellation.
+  kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
+  bool ready() const { return negotiated && !stopped; }
+  void disconnect() noexcept;
+  uint64_t pendingBytes() const;
+  size_t active() const { return bindings.size(); }
+
+private:
+  struct Slot;
+  uint32_t pid;
+  uint64_t generation;
+  bool negotiated = false, stopped = false;
+  std::map<std::string, std::unique_ptr<Slot>, std::less<>> routes;
+  std::map<uint64_t, Slot*> bindings, opens;
+};
+
+}  // namespace coworkerd::data

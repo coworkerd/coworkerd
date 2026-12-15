@@ -7,6 +7,7 @@
 #include "partner-files.h"
 #include "writer-admission.h"
 #include "writer-frames.h"
+#include "process-writers.h"
 #include "ox-write-probe.h"
 #include "test-owner-recovery.h"
 #include "bucket-members.h"
@@ -578,6 +579,83 @@ kj::Promise<void> recordPositions(const NodeImage& image, kj::Own<kj::AsyncIoStr
   KJ_REQUIRE(records && records <= 2);
 }
 
+std::string little(uint64_t value, size_t width) {
+  std::string bytes(width, 0);
+  for (size_t i = 0; i < width; ++i) bytes[i] = char(value >> (8 * i));
+  return bytes;
+}
+
+void processHello(kj::WaitScope& wait) {
+  auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(3, 4) + little(7, 8);
+  for (auto index: {0, 1, 13, 17, 24, 25}) {
+    ProcessWriters process(123, 7);
+    auto wrong = hello;
+    if (index == 25) wrong.push_back(0);
+    else wrong[index] ^= 1;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { process.receive(wrong, 10).wait(wait); }) != kj::none);
+    KJ_REQUIRE(!process.ready());
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { process.receive(hello, 10).wait(wait); }) != kj::none);
+  }
+  ProcessWriters process(123, 7);
+  KJ_REQUIRE(process.receive(hello, 10).wait(wait) == little(5, 1) + little(3, 4) + little(7, 8));
+  KJ_REQUIRE(process.ready());
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { process.receive(hello, 10).wait(wait); }) != kj::none);
+  KJ_REQUIRE(!process.ready());
+}
+
+void wrongDispatch(kj::WaitScope& wait, const WriterRoute& route, NodeImage& image,
+    probe::GuardedWrite& guard, OwnerStream& owner) {
+  auto text = [](std::string_view value) { return little(value.size(), 2) + std::string(value); };
+  for (auto change: {"missing", "namespace", "storage", "name", "parent", "repeat", "early", "unknown"}) {
+    ProcessWriters process(123, 7);
+    std::string_view test = change;
+    if (test != "missing") process.registerWriter(route, image, guard.writes,
+        guard.history, guard.sizes, owner.owner());
+    auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(3, 4) + little(7, 8);
+    KJ_REQUIRE(process.receive(hello, 10).wait(wait).size() == 13);
+    auto registration = little(12, 1) + little(2, 8) + little(1, 8) + little(1, 1) +
+        text(route.objectName) + text(test == "namespace" ? "foreign" : route.uniqueKey) +
+        text(test == "storage" ? std::string(64, 'e') : route.storageId) +
+        little(0, 4) + little(test == "parent", 4) + text(test == "name" ? "changed" : "");
+    if (test == "repeat" || test == "early" || test == "unknown") {
+      KJ_REQUIRE(process.receive(registration, 10).wait(wait).size() == 195);
+      if (test == "early" || test == "unknown") {
+        registration = little(12, 1) + little(3, 8) + little(test == "early" ? 1 : 2, 8) +
+            little(test == "early" ? 4 : 3, 1) + (test == "early" ? little(4, 8) + little(0, 4) : "");
+      }
+    }
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { process.receive(registration, 10).wait(wait); }) != kj::none);
+    KJ_REQUIRE(!process.ready() && !*image.writerBound && guard.writes.empty());
+  }
+}
+
+// Single registered slot on the real threaded connection. Finish after
+// the kernel exits and all its confirmed frames reach the owner.
+kj::Promise<void> pumpWriter(ProcessWriters& process, kj::AsyncIoStream& socket) {
+  KJ_DEFER(process.disconnect());
+  unsigned records = 0;
+  for (;;) {
+    kj::byte size[4];
+    auto n = co_await socket.tryRead(size, 4, 4);
+    if (!n) break;
+    KJ_REQUIRE(n == 4);
+    uint32_t length = 0;
+    for (unsigned i = 0; i < 4; ++i) length |= uint32_t(size[i]) << (8 * i);
+    KJ_REQUIRE(length && length <= (512u << 10) + process.pendingBytes());
+    std::string body(length, 0);
+    co_await socket.read(kj::arrayPtr(body.data(), body.size()).asBytes());
+    if (body[0] == 12 && body.size() >= 18 && body[17] == 9) ++records;
+    auto reply = co_await process.receive(std::move(body), 1000);
+    if (!reply.empty()) {
+      std::string framed(4, 0);
+      for (unsigned i = 0; i < 4; ++i) framed[i] = char(reply.size() >> (8 * i));
+      framed += reply;
+      co_await socket.write(kj::arrayPtr(framed.data(), framed.size()).asBytes());
+    }
+  }
+  KJ_REQUIRE(process.ready() && records == 2 && !process.pendingBytes());
+}
+
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
     catalog::NamespaceDispatch& dispatch, kj::LowLevelAsyncIoProvider* writer,
     std::shared_ptr<NamespaceRevocations> rotate, std::string_view mode,
@@ -720,10 +798,10 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     (void)initial->attachOwner(delivery, budget, defaultPendingLimits(1000), policy, {});
   }) != kj::none);
   if (writer) {
-    // The kernel has one private control socket and sends the actual
-    // shipper messages on a separate socket. No files mediate admission.
+    // The threaded writer uses a single inherited socket. Direct
+    // shipper fixtures isolate the control and frames streams.
     auto admission = writer->wrapSocketFd(kj::OwnFd(3));
-    auto shipper = writer->wrapSocketFd(kj::OwnFd(4));
+
     Database sibling{db.object, 1};
     auto siblingSlot = std::make_shared<ProbeSlot>();
     siblingSlot->term = term;
@@ -750,39 +828,52 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     } else {
       KJ_REQUIRE(!visits);
     }
-    auto channel = serveWriter(*initial, {23, db, "obj", db.object.objectId, {}}, guard.writes,
-        guard.history, guard.sizes, stream->owner(), kj::mv(admission), kj::mv(shipper),
-        [&] {
-      if (mode == "data-port-fenced") {
-        // The entire batch is present. Both local settlements have
-        // landed, but the log has not consumed either reservation.
-        KJ_REQUIRE(guard.history.current().through == 2 && !delivery->number &&
-            !guard.writes.empty() && initial->writerCurrent());
-        stream->stop();
-        KJ_REQUIRE(!initial->writerCurrent() && initial->ownerCurrent());
-      }
-      return 1000;
-    });
-    if (mode == "data-port-fenced") {
-      refused(kj::mv(channel), wait);
-      timer.timeoutAfter(10 * kj::SECONDS, kj::mv(flushed.promise)).wait(wait);
-      KJ_REQUIRE(guard.writes.empty() && guard.history.writesPending() && delivery->number == 2);
-      kj::evalLater([] {}).wait(wait);
-      auto tail = stream->owner().unuploaded(0, 2);
-      auto pending = stream->owner().pending();
-      KJ_REQUIRE(tail.size() == 2 && pending.count == 2 &&
-          pending.bytes == tail[0].payload.frames.size() + tail[1].payload.frames.size() + 2 * 241,
-          "pending batch lost owner framing");
-      refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
-      initial->evictOwner().wait(wait);
-      KJ_REQUIRE(!guard.history.writesPending() && !initial->ownerCurrent());
-    } else if (mode == "data-port-resume") {
-      auto positions = recordPositions(*initial, writer->wrapSocketFd(kj::OwnFd(7)));
-      auto delivered = channel.then([](uint64_t through) { KJ_REQUIRE(through == 2); });
-      kj::joinPromisesFailFast(kj::arr(kj::mv(positions), kj::mv(delivered))).wait(wait);
-      KJ_REQUIRE(delivery->number == 2);
+    if (mode == "data-port-process") {
+      std::string pid;
+      std::getline(std::cin, pid);
+      ProcessWriters process(std::stoul(pid), 7);
+      WriterRoute route{"obj", "coworkerd-do-root-v1-" + db.object.namespaceId, db.object.objectId};
+      wrongDispatch(wait, route, *initial, guard, *stream);
+      process.registerWriter(route, *initial, guard.writes, guard.history, guard.sizes, stream->owner());
+      pumpWriter(process, *admission).wait(wait);
+      KJ_REQUIRE(delivery->number == 2 && guard.writes.empty() && !guard.writes.fenced() &&
+          *initial->writerBound && !guard.history.writesPending() && guard.history.current().through == 2);
     } else {
-      KJ_REQUIRE(kj::mv(channel).wait(wait) == 2 && delivery->number == 2);
+      auto shipper = writer->wrapSocketFd(kj::OwnFd(4));
+      auto channel = serveWriter(*initial, {23, db, "obj", db.object.objectId, {}}, guard.writes,
+          guard.history, guard.sizes, stream->owner(), kj::mv(admission), kj::mv(shipper),
+          [&] {
+        if (mode == "data-port-fenced") {
+          // The entire batch is present. Both local settlements have
+          // landed, but the log has not consumed either reservation.
+          KJ_REQUIRE(guard.history.current().through == 2 && !delivery->number &&
+              !guard.writes.empty() && initial->writerCurrent());
+          stream->stop();
+          KJ_REQUIRE(!initial->writerCurrent() && initial->ownerCurrent());
+        }
+        return 1000;
+      });
+      if (mode == "data-port-fenced") {
+        refused(kj::mv(channel), wait);
+        timer.timeoutAfter(10 * kj::SECONDS, kj::mv(flushed.promise)).wait(wait);
+        KJ_REQUIRE(guard.writes.empty() && guard.history.writesPending() && delivery->number == 2);
+        kj::evalLater([] {}).wait(wait);
+        auto tail = stream->owner().unuploaded(0, 2);
+        auto pending = stream->owner().pending();
+        KJ_REQUIRE(tail.size() == 2 && pending.count == 2 &&
+            pending.bytes == tail[0].payload.frames.size() + tail[1].payload.frames.size() + 2 * 241,
+            "pending batch lost owner framing");
+        refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
+        initial->evictOwner().wait(wait);
+        KJ_REQUIRE(!guard.history.writesPending() && !initial->ownerCurrent());
+      } else if (mode == "data-port-resume") {
+        auto positions = recordPositions(*initial, writer->wrapSocketFd(kj::OwnFd(7)));
+        auto delivered = channel.then([](uint64_t through) { KJ_REQUIRE(through == 2); });
+        kj::joinPromisesFailFast(kj::arr(kj::mv(positions), kj::mv(delivered))).wait(wait);
+        KJ_REQUIRE(delivery->number == 2);
+      } else {
+        KJ_REQUIRE(kj::mv(channel).wait(wait) == 2 && delivery->number == 2);
+      }
     }
     if (rotate) {
       serving = growPartners(wait, objects, grant, *second, *initial, *stream, guard.history, rotate);
@@ -1482,7 +1573,7 @@ void nodePortTest(std::string_view mode) {
   bool rotate = mode == "data-port-switch" || loss;
   bool retained = mode == "data-port-tail-return" || mode == "data-port-tail-release";
   bool restart = retained || mode == "data-port-resume" || mode == "data-port-return" || mode == "data-port-release";
-  bool writer = mode == "data-port-writer" || mode == "data-port-cold" ||
+  bool writer = mode == "data-port-writer" || mode == "data-port-process" || mode == "data-port-cold" ||
       mode == "data-port-fenced" || rotate || restart;
   bool opening = mode == "data-port-open" || writer;
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
@@ -1509,6 +1600,7 @@ void nodePortTest(std::string_view mode) {
     config.secretKey = line();
   } else {
     config.backend = "directory";
+    processHello(wait);
     partnerDiskTest(io, std::filesystem::path(root) / "peer");
     config.directory = std::filesystem::path(root) / "objects";
     config.endpoint = "unused";

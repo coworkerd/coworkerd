@@ -201,6 +201,10 @@ test('a fenced delivery reports replay separately from confirmation', async () =
 
 test('owner return needs its own higher registration and live writer', async () => {
   for (const settings of [{ ownerReturn: 'same' }, { ownerReturn: 'release', switchPartners: true },
+    { process: { fd: 3, pid: 1 } },
+    { admission: undefined, frames: undefined, process: { fd: 2, pid: 1 } },
+    { admission: undefined, frames: undefined, process: { fd: 3, pid: 0 } },
+    { admission: undefined, frames: undefined, process: { fd: 3, pid: 1 }, coldSibling: true },
     { ownerReturn: 'reopen', coldSibling: true }, { retainedOwner: true },
     { ownerReturn: 'release', resume: { admission: 5, frames: 6, cursor: 7 } },
     { ownerReturn: 'reopen', resume: { admission: 4, frames: 6, cursor: 7 } },

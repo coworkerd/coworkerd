@@ -369,6 +369,7 @@ export async function oxFirstTerm(binary, keys, {
   const channel = race && oxReceiver(race.barriers, race.node);
   // The writer exchanges two guarded commits in a private directory.
   // Waiting here holds only the corresponding test process.
+  const processWriter = writerSockets?.process;
   const fenced = writerSockets?.fenceBeforeDelivery === true;
   if (writerSockets) {
     assert.ok(imageDirectory && !race && !write);
@@ -378,7 +379,14 @@ export async function oxFirstTerm(binary, keys, {
       assert.equal(typeof writerSockets.confirmed, 'function');
     }
     const { admission, frames } = writerSockets;
-    assert.ok([admission, frames].every(fd => Number.isInteger(fd) && fd >= 3) && admission !== frames);
+    if (processWriter !== undefined) {
+      assert.ok(!fenced && !writerSockets.resume && !writerSockets.ownerReturn && !writerSockets.coldSibling &&
+        !writerSockets.switchPartners && admission === undefined && frames === undefined);
+      assert.ok(Number.isInteger(processWriter.fd) && processWriter.fd >= 3 &&
+        Number.isInteger(processWriter.pid) && processWriter.pid > 0 && processWriter.pid <= 0xffffffff);
+    } else {
+      assert.ok([admission, frames].every(fd => Number.isInteger(fd) && fd >= 3) && admission !== frames);
+    }
   } else {
     assert.ok(!imageDirectory || (!race && typeof write === 'function'));
   }
@@ -405,13 +413,14 @@ export async function oxFirstTerm(binary, keys, {
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  const mode = resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
+  const mode = processWriter ? 'data-port-process' : resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
     returning === 'release' ? (retained ? 'data-port-tail-release' : 'data-port-release') :
     rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
     writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
-  if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
+  if (processWriter) stdio.push(processWriter.fd);
+  else if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
   if (resumed) stdio.push(resumed.admission, resumed.frames, resumed.cursor);
   const child = spawn(imageDirectory ? resolve(binary) : binary, [mode], {
     cwd: imageDirectory,
@@ -424,6 +433,7 @@ export async function oxFirstTerm(binary, keys, {
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   try {
     child.stdin.write([port, bucket, accessKey, secretKey].join('\n') + '\n');
+    if (processWriter) child.stdin.write(String(processWriter.pid) + '\n');
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {

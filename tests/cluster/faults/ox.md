@@ -536,6 +536,34 @@ same verified publication and zero local exposure. These checks use the
 node file worker. The fixture's two frame copies remain independent inputs
 to the SQLite comparison.
 
+### One threaded writer on the inherited process connection
+
+Use the [matching threaded WAL factory](https://github.com/coworkerd/workerd/pull/88)
+with [ox-threaded-writer.c++](./ox-threaded-writer.c++) and the LTX library.
+Give this child one end of a single Unix socket pair as its only argument.
+Run it in a fresh directory. Supply the other end and the child pid as
+`writerSockets.process = { fd, pid }` with the usual checksum callback.
+Omit the direct writer descriptors and all restart and partner modes.
+Close spare descriptors in the parent. Run the port in a separate
+directory and use a fresh bucket.
+
+The fixture registers a root after opening it on the selected term. It
+rejects an absent registration, a different namespace, storage id, facet
+name or parent, a repeated selection, an early attach and a foreign
+binding. None may consume the real slot. The real child negotiates
+revision 3, receives the empty selection and attaches one shipper.
+Creating a table and inserting a row use one admission reply each.
+The settlement precedes FRAMES without waiting for another reply.
+Require two frame confirmations, then a durable WAL receipt and its
+zero-frame replacement before truncation. No pending reservation can
+remain. Require the independent listing to contain the locator, term,
+start, cut and small log. Verify the kernel checksum at commit 2, SQLite
+integrity, value 42 and payload length 150000 after replay.
+
+This case uses the fork's threaded storage factory, socket and SQLite
+admission. The fixture supplies registration and the grant. The daemon
+and a routed JavaScript request need separate coverage.
+
 ### Return after publishing both commits
 
 Use a new bucket for each case. Run the direct writer above with

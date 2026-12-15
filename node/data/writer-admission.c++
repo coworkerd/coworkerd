@@ -62,17 +62,44 @@ kj::Promise<WriterRecovery::Outcome> OwnerWrites::reconcile(WriteCheck original,
   co_return proof.outcome;
 }
 
+admission::Answer WriterAdmission::propose(KernelWrite offer, bool current) {
+  using namespace admission;
+  KJ_REQUIRE(!waiting, "overlapping WAL proposals");
+  if (!current) return Answer::REFUSED;
+  auto attempt = offer.attempt;
+  if (auto denied = writes.propose(std::move(offer))) return refusal(*denied);
+  waiting = attempt;
+  exposed = checked = false;
+  return Answer::ACCEPT;
+}
+
+admission::Answer WriterAdmission::answer(admission::Action action, WriteAttempt attempt, bool current) {
+  using namespace admission;
+  KJ_REQUIRE(waiting == attempt, "unrelated WAL admission reply");
+  if (action == Action::LIVE) {
+    KJ_REQUIRE(!checked, "repeated final WAL check");
+    checked = true;
+    exposed = current && writes.live(attempt);
+    return exposed ? Answer::ACCEPT : Answer::REFUSED;
+  }
+  KJ_REQUIRE(action == Action::ROLLED_BACK || action == Action::RECOVERY_REQUIRED ||
+      (action == Action::COMMITTED && exposed), "ungranted WAL publication");
+  KJ_REQUIRE(writes.settle(attempt, action), "stale WAL settlement");
+  waiting.reset();
+  return Answer::ACCEPT;
+}
+
+void WriterAdmission::disconnect() noexcept {
+  using admission::Action;
+  if (waiting) writes.settle(*waiting, exposed ? Action::RECOVERY_REQUIRED : Action::ROLLED_BACK);
+  waiting.reset();
+}
+
 kj::Promise<void> serveWriterAdmission(kj::AsyncIoStream& socket, OwnerWrites& writes,
     const Database& database, std::function<bool()> current) {
   using namespace admission;
-  std::optional<WriteAttempt> pending;
   Packet original{};
-  bool exposed = false, checked = false;
-  KJ_DEFER({
-    // Before a live grant the writer cannot have published. Once a grant
-    // could have arrived, only exclusive recovery can decide the outcome.
-    if (pending) writes.settle(*pending, exposed ? Action::RECOVERY_REQUIRED : Action::ROLLED_BACK);
-  });
+  WriterAdmission gate(writes);
   for (;;) {
     Packet packet;
     auto n = co_await socket.tryRead(packet.data(), packet.size(), packet.size());
@@ -81,30 +108,14 @@ kj::Promise<void> serveWriterAdmission(kj::AsyncIoStream& socket, OwnerWrites& w
     auto action = static_cast<Action>(packet[1]);
     auto answer = Answer::ACCEPT;
     if (action == Action::PROPOSE) {
-      KJ_REQUIRE(!pending, "overlapping WAL proposals");
       auto offer = decode(packet);
       KJ_REQUIRE(offer.database == database, "foreign database on writer socket");
-      if (!current()) answer = Answer::REFUSED;
-      else if (auto denied = writes.propose(offer)) answer = refusal(*denied);
-      else {
-        original = packet;
-        pending = offer.attempt;
-        exposed = checked = false;
-      }
+      original = packet;
+      answer = gate.propose(std::move(offer), current());
     } else {
       original[1] = packet[1];
-      KJ_REQUIRE(pending.has_value() && original == packet, "unrelated WAL admission reply");
-      if (action == Action::LIVE) {
-        KJ_REQUIRE(!checked, "repeated final WAL check");
-        checked = true;
-        exposed = current() && writes.live(*pending);
-        if (!exposed) answer = Answer::REFUSED;
-      } else {
-        KJ_REQUIRE(action == Action::ROLLED_BACK || action == Action::RECOVERY_REQUIRED ||
-            (action == Action::COMMITTED && exposed), "ungranted WAL publication");
-        KJ_REQUIRE(writes.settle(*pending, action), "stale WAL settlement");
-        pending.reset();
-      }
+      KJ_REQUIRE(original == packet, "unrelated WAL admission reply");
+      answer = gate.answer(action, decode(packet).attempt, action == Action::LIVE && current());
     }
     packet[2] = static_cast<kj::byte>(answer);
     co_await socket.write(kj::arrayPtr(packet.data(), packet.size()));

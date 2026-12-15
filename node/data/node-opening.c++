@@ -633,6 +633,11 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
       node->peers.bucket(), [current] { return current(true); }, [current] { return current(false); }};
   image.facet = request.facet;
+  image.checksumAt = [attachment](uint64_t through) {
+    auto owner = attachment->stream.lock();
+    KJ_REQUIRE(bool(owner));
+    return owner->checksumAt(through);
+  };
   image.recordCursor = [node = node, attachment, delivered = image.delivered, current = image.writerCurrent,
       db, term, local = local, ticket = node->peers.ticket(local)](WalCursor cursor) {
     ReplayJob job{db, term, local, ticket, {}};

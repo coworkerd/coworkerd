@@ -95,6 +95,10 @@ public:
     verified = true;
   }
 
+  uint64_t checksumAt(uint64_t through) const {
+    KJ_REQUIRE(through && through == flushed);
+    return checksum;
+  }
   bool matches(uint64_t through, uint64_t sum) const {
     return through && through == flushed && sum == checksum;
   }

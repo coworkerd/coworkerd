@@ -36,6 +36,7 @@ struct NodeImage {
   // A checkpoint request must match it before recycling the WAL.
   std::shared_ptr<WalDelivery> delivered = std::make_shared<WalDelivery>();
   std::function<kj::Promise<void>(WalCursor)> recordCursor = {};
+  std::function<uint64_t(uint64_t)> checksumAt = {};
 };
 
 // One local slot per database. Concurrent callers share its first open.

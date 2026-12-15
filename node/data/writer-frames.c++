@@ -4,9 +4,8 @@
 
 namespace coworkerd::data {
 
-kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites& writes,
-    SizeHistory& history, ObjectSize& sizes, OwnerLog& owner, kj::Own<kj::AsyncIoStream> admission,
-    kj::Own<kj::AsyncIoStream> frames, std::function<uint64_t()> deadline) {
+kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, OwnerWrites& writes,
+    SizeHistory& history, ObjectSize& sizes, OwnerLog& owner) {
   auto& db = image.image->history.database();
   auto& base = history.current();
   Term term{WRITE_GENERATION, image.winner.number};
@@ -30,9 +29,17 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
     KJ_REQUIRE(image.image->reused == p && p.through == base.through &&
         p.checksum == image.image->history.checksum(), "WAL does not cover the opening image");
   }
-  WriterFrames receiver(std::move(open), writes, history, sizes, owner, image.writerCurrent,
-      image.ownerCurrent, *image.delivered);
+  auto receiver = kj::heap<WriterFrames>(std::move(open), writes, history, sizes, owner,
+      image.writerCurrent, image.ownerCurrent, *image.delivered);
   *image.writerBound = true;
+  return receiver;
+}
+
+kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites& writes,
+    SizeHistory& history, ObjectSize& sizes, OwnerLog& owner, kj::Own<kj::AsyncIoStream> admission,
+    kj::Own<kj::AsyncIoStream> frames, std::function<uint64_t()> deadline) {
+  auto& db = image.image->history.database();
+  auto receiver = WriterFrames::bind(image, std::move(open), writes, history, sizes, owner);
   bool accepting = true;
   auto control = [&]() -> kj::Promise<void> {
     co_await serveWriterAdmission(*admission, writes, db,
@@ -40,12 +47,12 @@ kj::Promise<uint64_t> serveWriter(NodeImage image, ShipperOpen open, OwnerWrites
     KJ_REQUIRE(!writes.interrupted(), "writer disconnected during publication");
   };
   auto deliver = [&]() -> kj::Promise<void> {
-    while (co_await receiver.receive(*frames, deadline)) {}
+    while (co_await receiver->receive(*frames, deadline)) {}
     accepting = false;
   };
   co_await kj::joinPromisesFailFast(kj::arr(control(), deliver()));
   KJ_REQUIRE(writes.empty() && !writes.fenced(), "writer closed with unresolved publication");
-  co_return receiver.position();
+  co_return receiver->position();
 }
 
 kj::Promise<bool> WriterFrames::receive(kj::AsyncIoStream& stream, std::function<uint64_t()> deadline) {
@@ -79,8 +86,8 @@ kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineM
   auto record = readShippedCommitBatch(body, open.id, request);
   std::string().swap(body);
   KJ_REQUIRE(request > lastRequest && record.objectName == open.objectName &&
-      record.storageId == open.storageId && record.facetId == open.db.number &&
-      record.parentFacetId == (open.facet ? open.facet->parent : 0) &&
+      record.storageId == open.storageId && record.facetId == (open.local ? open.local->facet : open.db.number) &&
+      record.parentFacetId == (open.local ? open.local->parent : open.facet ? open.facet->parent : 0) &&
       record.facetName == (open.facet ? open.facet->name : ""), "foreign or repeated WAL request");
   KJ_REQUIRE(!lastRequest || (record.generation == generation ? record.header.empty() :
       record.generation > generation && !record.header.empty() && record.firstFrame == 1),
