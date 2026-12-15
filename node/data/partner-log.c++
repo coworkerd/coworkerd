@@ -1376,9 +1376,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
   }
 
-  // Up to one page of upload visits per walk. For example, fast PUTs
-  // followed by 32 slow local trims fill this window even with a free
-  // slot. Advance as soon as a visit completes, including on failure.
+  // Join the visits and retain errors through the last trim reply.
+  // A completed send gives its slot back before the visit completes.
   // Background namespace cleanup has its own shared page allowance.
   struct Window final: kj::TaskSet::ErrorHandler {
     uint32_t active = 0;
@@ -1448,13 +1447,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     bool prioritize = !scope && !stopping;
     bool timers = false;
     do {
-      // A publisher can return its slot while its visit is still
-      // persisting coverage. A full window still needs a visit to finish.
-      while (window.active && (window.active - cleanup.active >= PAGE || !pool.available)) {
-        if (window.active - cleanup.active >= PAGE) co_await window.progress();
-        else co_await window.progress().exclusiveJoin(pool.waitForSlot());
-      }
-      auto limit = PAGE - (window.active - cleanup.active);
+      while (window.active && !pool.available)
+        co_await window.progress().exclusiveJoin(pool.waitForSlot());
+      // Keep the usual page of lookahead. With a full page of slow trim
+      // replies, advance one row at a time while a send slot is free.
+      auto visits = window.active - cleanup.active;
+      auto limit = visits < PAGE ? PAGE - visits : 1u;
       auto page = io.recover(scope, cursor, limit);
       KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != cursor));
       auto fenced = [&](const PartnerRecovery& entry) {
@@ -1489,7 +1487,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       cursor = std::move(page.next);
       // A priority walk may defer every row. Give ready callbacks and
       // completed discards a turn even when no upload used a slot.
-      if (prioritize && !cursor.empty()) co_await kj::evalLater([] {});
+      if ((prioritize || visits >= PAGE) && !cursor.empty()) co_await kj::evalLater([] {});
       if (!cursor.empty()) continue;
       if (!deferred) break;
       timers = true;
