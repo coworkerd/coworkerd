@@ -76,7 +76,7 @@ std::string encodeCompact(Json::Reader value) {
 std::string quote(const std::string& value) {
   capnp::MallocMessageBuilder message;
   auto json = message.initRoot<Json>();
-  json.setString(value.c_str());
+  json.setString(kj::StringPtr(value.c_str(), value.size()));
   return capnp::JsonCodec().encodeRaw(json).cStr();
 }
 Json::Reader field(Json::Reader object, const char* name) {
