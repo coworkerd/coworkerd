@@ -234,6 +234,10 @@ the write limit falls. Both budgets default to 8 MiB.
 3. For the requested hostname, the claim with the largest sequence must name the active tenant
    whose current manifest lists that hostname with both that sequence and that claim number.
    Otherwise the hostname has no owner. A manifest entry alone cannot establish ownership.
+   For example, suppose the highest claim names red at sequence 1 with
+   number N, but red's manifest lists sequence 2 with the same number N.
+   The hostname has no owner. Readers check both fields even though
+   writers must never reuse a known number for a new attempt (section 6.2).
    A verified claim stays valid while that tenant remains active and keeps the exact pair
    in its manifest (section 6.2). Find the claim with the largest sequence by
    listing the names after the sequence the hostname's `current` gives, to the end of the listing, or the whole
