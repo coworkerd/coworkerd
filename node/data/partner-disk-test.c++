@@ -64,6 +64,8 @@ void write(kj::WaitScope& wait, Disk& disk) {
       disk.readCommit(at(3)).payload.frames == record(3).payload.frames);
   auto append = disk.appendAndFlush(record(4), false, 8);
   auto trim = disk.trim(at(3), true, 9).wait(wait);
+  auto outstanding = disk.recover(PartnerScope{shard, term}, "", 1);
+  KJ_REQUIRE(outstanding.positions.size() == 1 && outstanding.positions.front().firstRetained == 4);
   KJ_REQUIRE(trim.firstRetained == 4 && trim.uploadedThrough == 3 && trim.notifiedThrough == 3 &&
       trim.uploadedPageSize == 4096 && trim.lastNoticeMs == 9);
   append.wait(wait);
@@ -122,6 +124,13 @@ void interrupt(kj::WaitScope& wait, Disk& disk, const std::filesystem::path& dir
   auto saved = disk.lookup(at(0));
   KJ_REQUIRE(saved->uploadedThrough == 4 && saved->notifiedThrough == 3 &&
       saved->uploadedChecksum == bit + 4 && !saved->firstRetained);
+  const PartnerScope scope{shard, term};
+  KJ_REQUIRE(disk.recover(scope, "", 1).positions.empty() && disk.recover({}, "", 1).positions.size() == 1);
+  for (auto status: {PartnerNamespace::UNVERIFIED, PartnerNamespace::REMOVED, PartnerNamespace::MARKED_DELETED}) {
+    disk.status = status;
+    KJ_REQUIRE(disk.recover(scope, "", 1).positions.size() == 1);
+  }
+  disk.status = PartnerNamespace::REGISTERED;
   { auto lost = disk.closeAdmissionAndFlush(); }
   disk.settleFailedAppend(at(4)).wait(wait);
   KJ_REQUIRE(disk.admissionClosed());
@@ -150,7 +159,10 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
       else {
         KJ_REQUIRE(disk->admissionClosed() && disk->fenced(shard, term) &&
             disk->uploadedFor(shard, term, "", 1).wait(wait).databases == std::vector{db});
+        KJ_REQUIRE(disk->recover(PartnerScope{shard, term}, "", 1).positions.empty());
         disk->trim(at(4), true, 19).wait(wait);
+        disk->trim(at(4), true, 20).wait(wait);
+        KJ_REQUIRE(disk->lookup(at(4))->notifiedThrough == 4 && disk->recover({}, "", 1).positions.size() == 1);
         KJ_REQUIRE(disk->uploadedFor(shard, term, "", 1).wait(wait).databases.empty());
       }
     }

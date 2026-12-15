@@ -113,7 +113,21 @@ std::optional<PartnerRecovery> PartnerDisk::lookup(const PartnerPosition& pos) c
 }
 RecoveryPage PartnerDisk::recover(const std::optional<PartnerScope>& scope,
     std::string cursor, uint32_t limit) const {
-  return queue.view->recover(scope, std::move(cursor), limit);
+  auto page = queue.view->recover(scope, std::move(cursor), limit);
+  // Keep the full inventory for cleanup, point lookups and answer pages.
+  // A confirmed live finish needs work, not a second drain reservation
+  // for a trim-only row. Filter after paging so the cursor still advances
+  // over a whole page of such rows without a longer index lock.
+  if (scope) {
+    auto ns = namespaceState(scope->first.namespaceId);
+    if (ns.status == PartnerNamespace::REGISTERED && ns.shardCount) {
+      std::erase_if(page.positions, [&](const PartnerRecovery& row) {
+        return !row.firstRetained && !row.lastRetained && row.uploadedThrough == row.durable.through &&
+            shardOf(row.durable.database.object.objectId, ns.shardCount) == scope->first.number;
+      });
+    }
+  }
+  return page;
 }
 Commit PartnerDisk::readCommit(const PartnerPosition& pos) const {
   return queue.view->read(pos);

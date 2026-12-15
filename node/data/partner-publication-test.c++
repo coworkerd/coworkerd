@@ -27,12 +27,16 @@ struct Store final: HintStore {
   std::string facet;
   size_t marks = 0;
   std::function<void()> onMark;
+  PartnerFacetReads<Store> reads{*this};
+  kj::Promise<void>* hold = nullptr;
   kj::Promise<ObjectResponse> get(std::string key) {
     ++marks;
     KJ_REQUIRE(key == facet && checks >= marks);
+    auto served = mark;
+    if (hold) co_await *std::exchange(hold, nullptr);
     co_await kj::yield();
     if (onMark) onMark();
-    co_return mark;
+    co_return served;
   }
 
   bool namespaceDeleted(const std::string& ns) const override {
@@ -79,7 +83,7 @@ struct Store final: HintStore {
 void boundaries(kj::WaitScope& wait) {
   Store store;
   using Writer = PartnerPublication<Store>;
-  Writer writer(store, store, db, shard, term, 3, store.access());
+  Writer writer(store.reads, store, db, shard, term, 3, store.access());
   auto send = [&] { writer.createSmallLog(file, "wal").wait(wait); };
   auto hint = [&] { writer.ensureHint(due).wait(wait); };
   reject(send);
@@ -125,23 +129,23 @@ void boundaries(kj::WaitScope& wait) {
   auto facet = file;
   facet.database.number = 4;
   store.facet = key(FacetKey{facet.database, true});
-  Writer other(store, store, facet.database, shard, term, 3, store.access());
+  Writer other(store.reads, store, facet.database, shard, term, 3, store.access());
   auto prior = store.hints;
   reject([&] { other.ensureHint(due).wait(wait); });
   other.createSmallLog(facet, "wal").wait(wait);
   KJ_REQUIRE(store.creates == 2 && store.hints == prior && store.name == key(facet));
   auto outside = shard;
   outside.number = 1;
-  reject([&] { Writer wrong(store, store, db, outside, term, 3, store.access()); });
+  reject([&] { Writer wrong(store.reads, store, db, outside, term, 3, store.access()); });
   auto future = term;
   ++future.generation;
-  reject([&] { Writer wrong(store, store, db, shard, future, 3, store.access()); });
+  reject([&] { Writer wrong(store.reads, store, db, shard, future, 3, store.access()); });
 }
 
 void authority(kj::WaitScope& wait) {
   for (int i = 0; i < 8; ++i) {
     Store store;
-    PartnerPublication<Store> writer(store, store, db, shard, term, 3, store.access());
+    PartnerPublication<Store> writer(store.reads, store, db, shard, term, 3, store.access());
     auto hint = [&] { writer.ensureHint(due).wait(wait); };
     auto send = [&] { writer.createSmallLog(file, "wal").wait(wait); };
     if (!i) {
@@ -179,7 +183,7 @@ void deletedFacet(kj::WaitScope& wait) {
   for (int i = 0; i < 7; ++i) {
     Store store;
     store.facet = key(FacetKey{target.database, true});
-    PartnerPublication<Store> writer(store, store, target.database, shard, term, 3, store.access());
+    PartnerPublication<Store> writer(store.reads, store, target.database, shard, term, 3, store.access());
     auto send = [&] { writer.createSmallLog(target, "wal").wait(wait); };
     send();
     KJ_REQUIRE(store.marks == 1 && store.creates == 1 && store.name == key(target));
@@ -200,10 +204,53 @@ void deletedFacet(kj::WaitScope& wait) {
   }
 }
 
+void overlapping(kj::WaitScope& wait) {
+  auto target = file;
+  target.database.number = 8;
+  for (unsigned i = 0; i < 6; ++i) {
+    Store store;
+    store.facet = key(FacetKey{target.database, true});
+    PartnerPublication<Store> writer(store.reads, store, target.database, shard, term, 3, store.access());
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.hold = &gate.promise;
+    auto older = writer.createSmallLog(target, "wal");
+    KJ_REQUIRE(!older.poll(wait) && store.marks == 1 && !store.creates);
+    // Another term, or a finish answer, checks the exact name while
+    // the older NoSuchKey is already served but not yet delivered.
+    auto other = target;
+    ++other.file.term.number;
+    if (i == 1) ++other.database.number;
+    if (i == 2) other.database.object.objectId.front() = 'd';
+    if (i == 3) other.database.object.namespaceId.front() = 'c';
+    store.facet = key(FacetKey{other.database, true});
+    store.mark = {200, ""};
+    if (i == 4) {
+      PartnerPublication<Store> next(store.reads, store, other.database, shard, other.file.term, 3, store.access());
+      reject([&] { next.createSmallLog(other, "wal").wait(wait); });
+    } else {
+      store.access().check().wait(wait);
+      KJ_REQUIRE(store.reads.deleted(other.database).wait(wait));
+    }
+    store.access().check().wait(wait);
+    if (i == 5) {
+      store.mark = {503, ""};
+      reject([&] { store.reads.deleted(other.database).wait(wait); });
+    } else {
+      KJ_REQUIRE(store.reads.deleted(other.database).wait(wait));
+    }
+    KJ_REQUIRE(store.marks == 3 && !store.creates);
+    gate.fulfiller->fulfill();
+    bool same = other.database == target.database;
+    if (same) reject([&] { older.wait(wait); });
+    else older.wait(wait);
+    KJ_REQUIRE(store.creates == size_t(!same) && !store.probes);
+  }
+}
+
 void uncertainty(kj::WaitScope& wait) {
   for (unsigned status: {409, 412, 503, 0, 400}) {
     Store store;
-    PartnerPublication<Store> writer(store, store, db, shard, term, 3, store.access());
+    PartnerPublication<Store> writer(store.reads, store, db, shard, term, 3, store.access());
     auto send = [&] {
       writer.ensureHint(due).wait(wait);
       writer.createSmallLog(file, "wal").wait(wait);
@@ -242,5 +289,6 @@ int main() {
   boundaries(wait);
   authority(wait);
   deletedFacet(wait);
+  overlapping(wait);
   uncertainty(wait);
 }

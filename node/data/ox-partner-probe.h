@@ -111,7 +111,8 @@ inline void drainPartner(const Database& db, const Shard& shard, Term epoch, con
   auto hints = makeHintStore(objects, state::formatOnlyBody(expected.format), live, 1,
       std::make_shared<NamespaceRevocations>());
   constexpr uint64_t limit = 68u << 20;
-  PartnerPublication<ObjectStore> writer(objects, *hints, db, shard, epoch, limit,
+  PartnerFacetReads marks(objects);
+  PartnerPublication<ObjectStore> writer(marks, *hints, db, shard, epoch, limit,
       {std::move(check), live, [] { return PartnerNamespace{PartnerNamespace::REGISTERED, 1}; }});
   Drain disk(entry, directory, *journal, writer, std::move(observe));
   disk.event("partner-recovered").wait(wait);

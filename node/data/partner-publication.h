@@ -5,8 +5,36 @@
 #include "partner-log.h"
 
 #include <kj/debug.h>
+#include <map>
 
 namespace coworkerd::data {
+
+// Share one per bucket on the log loop. Both PartnerIO::facetDeleted
+// and the final publication check use this object. Every caller does
+// its own GET, including each finish page. Keep a positive observation
+// only while an overlapping reply for that exact key could still arrive.
+template <class Objects>
+class PartnerFacetReads {
+public:
+  explicit PartnerFacetReads(Objects& objects): objects(objects) {}
+  KJ_DISALLOW_COPY_AND_MOVE(PartnerFacetReads);
+
+  kj::Promise<bool> deleted(const Database& db) {
+    KJ_REQUIRE(db.number, "missing facet number");
+    auto path = key(FacetKey{db, true});
+    auto it = pending.try_emplace(path).first;
+    ++it->second.readers;
+    KJ_DEFER(if (!--it->second.readers) pending.erase(it));
+    if (co_await facetMarkerPresent(objects, std::move(path))) it->second.present = true;
+    co_return it->second.present;
+  }
+
+  Objects& objects;
+
+private:
+  struct Group { size_t readers = 0; bool present = false; };
+  std::map<std::string, Group> pending;
+};
 
 // One stream under the partner's original node registration. Publication
 // can outlive the owner and its term. The caller supplies the checked
@@ -22,9 +50,9 @@ public:
     std::function<PartnerNamespace()> placement;
   };
 
-  PartnerPublication(Objects& objects, HintStore& hints, Database db, Shard shard,
+  PartnerPublication(PartnerFacetReads<Objects>& marks, HintStore& hints, Database db, Shard shard,
       Term term, uint64_t singleRequestBytes, Access access)
-      : objects(objects), hints(hints), db(std::move(db)), shard(std::move(shard)), term(term),
+      : marks(marks), objects(marks.objects), hints(hints), db(std::move(db)), shard(std::move(shard)), term(term),
         limit(singleRequestBytes), access(std::move(access)) {
     (void)databasePrefix(this->db);
     (void)key(EpochKey{this->shard, term.number, EpochKey::TERM});
@@ -65,7 +93,7 @@ public:
     // namespace or marker read. The exact permanent mark must be the
     // final bucket operation before this conditional create.
     if (db.number) {
-      bool deleted = co_await facetMarkerPresent(objects, key(FacetKey{db, true}));
+      bool deleted = co_await marks.deleted(db);
       live();
       KJ_REQUIRE(!deleted, "partner facet deleted before publication");
     }
@@ -90,6 +118,7 @@ public:
   }
 
 private:
+  PartnerFacetReads<Objects>& marks;
   Objects& objects;
   HintStore& hints;
   Database db;
