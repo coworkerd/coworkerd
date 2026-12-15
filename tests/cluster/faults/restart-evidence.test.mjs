@@ -65,10 +65,16 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
       boot: kind === 'process' ? 'boot1' : 'boot2', at: 3 });
     barriers.observe(step('partner-upload', 'shard', 'node-2'), { term: 7n, key: 'withheld' });
     barriers.observe(step('term-open'), current);
+    function page(parent, id, fields) {
+      barriers.observe(step('listing', parent + '/list/' + id), {
+        ...current, parent, openAttempt: 1, ok: true, scan: 1, cursor: '', next: '', offset: 0, ...fields,
+      });
+    }
     const broken = operation => step(operation, 'broken');
     barriers.observe(broken('first-open'), { ...current, trigger: 'request' });
     for (const scan of [1, 2]) {
-      barriers.observe(broken('listing'), { ...current, scan, ranges: [[1n, 1n], [3n, 3n]] });
+      page('broken', scan + '/1', { scan, count: 1, next: 'more', ranges: [[1n, 1n]] });
+      page('broken', scan + '/2', { scan, count: 1, cursor: 'more', offset: 1, ranges: [[3n, 3n]] });
     }
     barriers.clientResult(broken('result'), { error: 'gap' });
     async function createCut(database, key, start) {
@@ -81,7 +87,7 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     }
     const empty = operation => step(operation, 'empty');
     barriers.observe(empty('first-open'), { ...current, trigger: 'request' });
-    barriers.observe(step('listing', 'empty/list/1'), { ...current, parent: 'empty', openAttempt: 1, offset: 0, count: 0 });
+    page('empty', 1, { count: 0 });
     await createCut('empty', 'empty-cut', 1n);
     barriers.observe(empty('position-saved'), { ...current, openId: 22n, recordedTerm: 0n,
       through: 0n, checksum: 0n, frames: 0, pageSize: 0 });
@@ -92,7 +98,7 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     const database = prefix ? 'alarm' : 'root';
     const record = (operation, data) => barriers.observe(step(operation, database), { ...current, ...data });
     record('first-open', { trigger: prefix ? 'alarm' : 'request' });
-    barriers.observe(step('listing', database + '/list/1'), { ...current, parent: database, openAttempt: 1 });
+    page(database, 1, { count: prefix ? 2 : 1 });
     function range(key, begin, end) {
       barriers.observe(step('read', database + '/' + key + '/' + begin), {
         ...current, parent: database, openAttempt: 1, key, begin, end,
@@ -213,6 +219,20 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   checkCold(events, 'cold');
   assert.throws(() => checkCold(change(events, 'first-open', e => ({ ...e, step: { ...e.step, position: 'cold' } })),
     'cold'), /cold database touched/);
+});
+
+test('a nonempty scan belongs to the triggering open and finishes before creation', async () => {
+  const events = await trace('process');
+  const owner = checkRestart(events, 'shard', 'process');
+  const check = rows => checkOpen(rows, owner, match);
+  assert.throws(() => check(change(events, 'listing', () => [])), /listing/);
+  for (const sequence of [1, 999]) {
+    assert.throws(() => check(change(events, 'listing', e => ({ ...e, sequence }))), /listing/);
+  }
+  for (const bad of [{ count: 0 }, { count: -1 }, { count: 0.5 }, { cursor: 'resumed' }, { next: 'more' },
+    { next: undefined }, { openAttempt: 2 }, { ok: false }, { scan: 2 }]) {
+    assert.throws(() => check(change(events, 'listing', e => ({ ...e, detail: { ...e.detail, ...bad } }))), /listing/);
+  }
 });
 
 test('the first save names the selected endpoint independently of the serving grant', async () => {
@@ -578,13 +598,24 @@ test('a repeated gap fails while an empty directory starts at one', async () => 
     assert.throws(() => checkEmpty(change(events, 'position-saved', e =>
       ({ ...e, detail: { ...e.detail, ...bad } }))), /saved position/);
   }
-  assert.throws(() => checkEmpty(change(events, 'listing', () => [])), /empty listing/);
+  function twoPages(second) {
+    return change(events, 'listing', e => e.detail.parent !== 'empty' ? e : [
+      { ...e, detail: { ...e.detail, next: 'more' } },
+      { ...e, step: { ...e.step, position: 'empty/list/2' }, sequence: e.sequence + 0.5,
+        detail: { ...e.detail, cursor: 'more', ...second } },
+    ]);
+  }
+  checkEmpty(twoPages({}));
+  for (const bad of [{ ok: false, error: 'timeout' }, { count: 1 }, { cursor: 'wrong' }, { next: 'more' }]) {
+    assert.throws(() => checkEmpty(twoPages(bad)), /listing/);
+  }
+  assert.throws(() => checkEmpty(change(events, 'listing', () => [])), /listing/);
   for (const bad of [{ offset: 1 }, { count: 1 }, { openAttempt: 2 }]) {
     assert.throws(() => checkEmpty(change(events, 'listing', e =>
-      ({ ...e, detail: { ...e.detail, ...bad } }))), /empty listing/);
+      ({ ...e, detail: { ...e.detail, ...bad } }))), /listing/);
   }
   for (const sequence of [1, 999]) {
-    assert.throws(() => checkEmpty(change(events, 'listing', e => ({ ...e, sequence }))), /empty listing/);
+    assert.throws(() => checkEmpty(change(events, 'listing', e => ({ ...e, sequence }))), /listing/);
   }
   assert.throws(() => checkEmpty(change(events, 'position-saved', e =>
     [e, { ...e, step: { ...e.step, operation: 'reopen-verified' } }])), /repair at zero/);
@@ -593,7 +624,18 @@ test('a repeated gap fails while an empty directory starts at one', async () => 
   const check = rows => checkBroken(rows, owner, 'broken', 'gap');
   check(events);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, detail: { value: '' } }))), /error/);
-  assert.throws(() => check(events.filter(e => e.detail?.scan !== 1)), /fresh listing/);
+  assert.throws(() => check(events.filter(e => e.detail?.scan !== 1)), /listing/);
+  for (const scan of [1, 2]) {
+    const revise = (id, update) => change(events, 'listing',
+      e => e.step.position === 'broken/list/' + scan + '/' + id ? update(e) : e);
+    for (const bad of [{ offset: 1 }, { cursor: 'resumed' }, { openAttempt: 2 }]) {
+      assert.throws(() => check(revise(1, e => ({ ...e, detail: { ...e.detail, ...bad } }))), /listing/);
+    }
+    assert.throws(() => check(revise(2, () => [])), /listing/);
+    for (const bad of [{ next: 'unfinished' }, { offset: 0 }, { cursor: 'other' }, { count: 2 }]) {
+      assert.throws(() => check(revise(2, e => ({ ...e, detail: { ...e.detail, ...bad } }))), /listing/);
+    }
+  }
   assert.throws(() => check(change(events, 'listing', e => ({ ...e, detail: { ...e.detail, scan: 1 } }))),
-    /repeated listing/);
+    /listing/);
 });

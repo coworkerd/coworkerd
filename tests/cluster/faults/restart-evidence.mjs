@@ -207,9 +207,39 @@ function checkRefusal(events, owner, database, refusal, history, published) {
   assert.ok(published.files.every(file => file.last <= seed.detail.through), 'refused write uploaded');
 }
 
+// Pair the opener's page receipts with the fixture store's request and
+// response cursors. A zero count says nothing about continuation.
+function checkListings(rows, first, until, expected) {
+  const pages = rows.filter(e => e.step.operation === 'listing' && e.sequence < until.sequence);
+  ordered(first, ...pages, until);
+  const scans = [];
+  let offset = 0, cursor = '', scan = [];
+  for (const page of pages) {
+    const detail = page.detail;
+    assert.ok(detail.parent === first.step.position && detail.openAttempt === first.step.attempt, 'listing open');
+    assert.equal(detail.scan, scans.length + 1, 'repeated listing result');
+    assert.equal(detail.ok, true, 'failed listing');
+    assert.equal(detail.cursor, cursor, 'listing cursor');
+    assert.equal(detail.offset, offset, 'listing offset');
+    assert.ok(Number.isSafeInteger(detail.count) && detail.count >= 0, 'listing count');
+    assert.equal(typeof detail.next, 'string', 'listing continuation');
+    offset += detail.count;
+    cursor = detail.next;
+    scan.push(detail);
+    if (!cursor) {
+      scans.push({ count: offset, pages: scan });
+      offset = 0;
+      scan = [];
+    }
+  }
+  assert.equal(cursor, '', 'unfinished listing');
+  assert.equal(scans.length, expected, 'missing fresh listing');
+  return scans;
+}
+
 // The serving grant labels the event. The durable record names the file
 // proving the replayed tip. A save for the first write is already too late.
-function checkSavedPosition(rows, first, written, cut, serve, tip) {
+function checkSavedPosition(rows, cut, serve, tip) {
   const saved = one(rows.filter(e => e.sequence < serve.sequence), 'position-saved');
   ordered(cut, saved);
   for (const e of rows) {
@@ -219,14 +249,6 @@ function checkSavedPosition(rows, first, written, cut, serve, tip) {
   const { recordedTerm, through, checksum } = saved.detail;
   assert.deepEqual({ term: recordedTerm, through, checksum },
     tip ?? { term: 0n, through: 0n, checksum: 0n }, 'saved position');
-  if (!tip) {
-    // This fixture starts with a truly empty directory. A post-create
-    // listing or a failed LIST cannot establish that initial state.
-    assert.ok(rows.some(e => e.step.operation === 'listing' &&
-      first.sequence < e.sequence && e.sequence < written.sequence &&
-      e.detail.openAttempt === first.step.attempt && e.detail.offset === 0 && e.detail.count === 0),
-      'missing empty listing');
-  }
   return saved;
 }
 
@@ -289,7 +311,9 @@ export function checkOpen(events, owner, {
   if (position?.through === 0n || !files.length) {
     assert.ok(!rows.some(e => e.step.operation === 'reopen-verified'), 'repair at zero');
   }
-  const saved = checkSavedPosition(rows, first, written, cut, serve, history.positions.at(-1));
+  const [scan] = checkListings(rows, first, written, 1);
+  assert.equal(scan.count === 0, listed.length === 0, 'listing emptiness');
+  const saved = checkSavedPosition(rows, cut, serve, history.positions.at(-1));
   const read = owner.kind === 'process' && checkPosition(rows, first, cursor, position);
   const file = files.find(f => f.last === position?.through);
   const eligible = read && positionMatches && eligibleForRepair(file, endpoint);
@@ -348,12 +372,9 @@ export function checkBroken(events, owner, database, error) {
     assert.equal(detail.instance, owner.instance);
     assert.equal(detail.term, owner.term);
   }
-  const scans = rows.filter(e => e.step.operation === 'listing');
-  assert.equal(scans.length, 2, 'gap needs a fresh listing');
-  ordered(first, ...scans, client);
-  for (const [index, scan] of scans.entries()) {
-    assert.equal(scan.detail.scan, index + 1, 'repeated listing result');
-    assert.deepEqual(scan.detail.ranges, [[1n, 1n], [3n, 3n]]);
+  for (const scan of checkListings(rows, first, client, 2)) {
+    for (const page of scan.pages) assert.equal(page.ranges.length, page.count, 'gap listing count');
+    assert.deepEqual(scan.pages.flatMap(page => page.ranges), [[1n, 1n], [3n, 3n]], 'gap ranges');
   }
   assert.ok(!rows.some(e => ['serve', 'commit'].includes(e.step.operation)), 'served broken chain');
   assert.equal(client.action, 'client');
