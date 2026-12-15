@@ -317,10 +317,11 @@ void testRegistrationDirectory() {
   } authority;
   bool owned = true;
   unsigned stops = 0;
-  auto open = [&](std::string instance) {
+  auto connect = [&](std::string instance) {
     return catalog::nodeAdmission(path, bucket, local, instance, authority, authority,
         [&] { return owned; }, [&] { ++stops; });
   };
+  auto open = [&](const std::string& instance) { return connect(instance).membership; };
   auto rejects = [](auto operation) {
     try { operation(); }
     catch (const kj::Exception&) { return; }
@@ -451,6 +452,16 @@ void testRegistrationDirectory() {
         readFile(file) == firstBytes + "2 " + next.instance + "\n", "lost the previous registration");
     authority.allow = true;
   }
+  const auto archive = path / "node-registration.1";
+  KJ_REQUIRE(readFile(archive) == firstBytes, "replaced earlier evidence");
+  std::filesystem::rename(archive, path / "earlier");
+  std::ofstream(archive) << bucket.clusterId << "\nwest\n1 " << next.instance << '\n';
+  {
+    auto binding = open(next.instance);
+    rejects([&] { activate(binding, next); });
+    KJ_REQUIRE(!store.objects.contains(two), "ignored conflicting historical proof");
+  }
+  std::filesystem::rename(path / "earlier", archive);
   next.instance.assign(32, '3');
   auto retired = state::key(state::RetiredNodeKey{"west"});
   const auto retirement = data::encodeRetirement({"west", "done", "operator", 1}, bucket.format);
@@ -481,8 +492,12 @@ void testRegistrationDirectory() {
   auto third = next;
   third.instance = membership->view().instance;
   third.epoch = 3;
-  auto admitted = open(third.instance);
-  membership->installEpochAdmission(admitted);
+  auto live = connect(third.instance);
+  auto& evidence = *live.directory;
+  state::NodeRegistration originalId{first.nodeId, first.instance, first.epoch};
+  state::NodeRegistration currentId{third.nodeId, third.instance, third.epoch};
+  KJ_REQUIRE(!evidence.boundNodeId() && !evidence.recorded(originalId), "inactive directory provided evidence");
+  membership->installEpochAdmission(live.membership);
   store.objects.at(two).lastModified = "2000-01-01T00:00:00Z";
   store.objects.at(one).lastModified = "2000-01-01T00:00:00Z";
   membership->start().wait(io.waitScope);
@@ -490,22 +505,82 @@ void testRegistrationDirectory() {
       before == bucket.clusterId + "\nwest\n2 " + next.instance + "\n3 " + membership->view().instance + "\n" &&
       authority.writes == 3 && !authority.pending, "restart did not preserve the last winner");
   authority.held = false;
-  KJ_REQUIRE(admitted.current(third), "required publication exclusion throughout service");
+  KJ_REQUIRE(evidence.recorded(originalId) && evidence.recorded(currentId) &&
+      evidence.boundNodeId() == first.nodeId && state::registrationActive(evidence, currentId).wait(io.waitScope),
+      "lost first epoch after two restarts");
+  KJ_REQUIRE(!evidence.recorded({"other", first.instance, 1}) && !evidence.recorded({"west", next.instance, 1}) &&
+      !evidence.activateIfCurrent(originalId) && !evidence.activateIfCurrent({"west", next.instance, 3}) &&
+      !evidence.activateIfCurrent({"west", third.instance, 1}) && !evidence.activateIfCurrent({"east", third.instance, 3}) &&
+      !evidence.bindAndFlush(originalId).wait(io.waitScope), "old evidence granted authority");
+  rejects([&] { evidence.newest("other").wait(io.waitScope); });
+  store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == memberRegistrationKey("west", 3)) co_return 503u;
+    co_return std::nullopt;
+  };
+  rejects([&] { evidence.newest("west").wait(io.waitScope); });
+  store.onGet = {};
+  KJ_REQUIRE(live.membership.current(third), "lost registration on read outage or window release");
+  auto waiting = kj::newPromiseAndFulfiller<void>();
+  bool checkedRetirement = false;
+  store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == retired) {
+      checkedRetirement = true;
+      co_await waiting.promise;
+    }
+    co_return std::nullopt;
+  };
+  auto stale = evidence.retired("west").eagerlyEvaluate(nullptr);
+  pumpUntil(io, [&] { return checkedRetirement; }, 2000, "retirement observation");
   owned = false;
-  KJ_REQUIRE(!admitted.current(third), "accepted a lost directory");
+  waiting.fulfiller->fulfill();
+  rejects([&] { stale.wait(io.waitScope); });
+  store.onGet = {};
+  KJ_REQUIRE(!evidence.recorded(originalId) && !evidence.boundNodeId() && !evidence.activateIfCurrent(currentId),
+      "lost ownership during observation");
+  KJ_REQUIRE(!live.membership.current(third), "accepted a lost directory");
   owned = true;
-  KJ_REQUIRE(!admitted.current(third), "restored a fenced process");
+  KJ_REQUIRE(!live.membership.current(third), "restored a fenced process");
   authority.held = true;
   membership->stop().wait(io.waitScope);
   membership = nullptr;
-  admitted = {};
-  next.instance.assign(32, '4');
-  next.epoch = 4;
+  live = {};
+  for (unsigned step = 0; step < 3; ++step) {
+    next.instance.assign(32, char('4' + step));
+    next.epoch = 4 + step;
+    auto restarted = connect(next.instance);
+    KJ_REQUIRE(activate(restarted.membership, next), "could not restart");
+    const auto key = memberRegistrationKey("west", next.epoch);
+    auto previous = store.objects.at(key);
+    const auto prior = stops;
+    if (step == 0) {
+      store.onGet = [&](const std::string& request) -> kj::Promise<std::optional<uint>> {
+        if (request == key) owned = false;
+        co_return std::nullopt;
+      };
+      rejects([&] { restarted.directory->newest("west").wait(io.waitScope); });
+      store.onGet = {};
+      owned = true;
+    } else if (step == 1) {
+      auto other = local;
+      other.clusterId = state::newBucket(bucket.format).clusterId;
+      store.put(key, state::encodeNodeRegistration(next, other));
+      rejects([&] { restarted.directory->newest("west").wait(io.waitScope); });
+      store.objects[key] = previous;
+    } else {
+      store.put(retired, retirement);
+      KJ_REQUIRE(restarted.directory->retired("west").wait(io.waitScope), "missed retirement");
+      store.objects.erase(retired);
+    }
+    KJ_REQUIRE(stops == prior + 1 && !restarted.membership.current(next) &&
+        !restarted.directory->recorded(originalId), "observation left a fenced process active", step);
+  }
+  next.instance.assign(32, '7');
+  next.epoch = 7;
   auto last = open(next.instance);
   store.holdPutReply = true;
   {
     auto held = last.activate(client, next, timer, 0).eagerlyEvaluate(nullptr);
-    pumpUntil(io, [&] { return store.objects.contains(memberRegistrationKey("west", 4)); },
+    pumpUntil(io, [&] { return store.objects.contains(memberRegistrationKey("west", 7)); },
         2000, "held publication");
     KJ_REQUIRE(!last.current(next), "activated while the registration was outstanding");
   }
@@ -513,7 +588,7 @@ void testRegistrationDirectory() {
   auto loads = authority.loads;
   ++next.epoch;
   KJ_REQUIRE(authority.pending && !activate(last, next) && authority.loads == loads &&
-      !store.objects.contains(memberRegistrationKey("west", 5)), "forgot an outstanding request");
+      !store.objects.contains(memberRegistrationKey("west", 8)), "forgot an outstanding request");
 }
 
 void testVerifiedEpoch() {

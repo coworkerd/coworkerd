@@ -1207,7 +1207,15 @@ Epochs are positive unsigned 64-bit decimal numbers without leading
 zeros, in increasing order. The node generates its local instances as
 32 lowercase hexadecimal digits. Ordinary re-registration needs both
 rows so that a crash before the new publication leaves proof of the
-previous winner. Retain that proof until a newer winner is verified.
+previous winner. Before replacing this file, keep a hard link to the
+snapshot containing the verified winner as `node-registration.<epoch>`,
+using its unpadded decimal epoch. Flush the directory before replacement.
+Never overwrite a link or use it as authority to serve. This keeps one
+small snapshot per confirmed epoch, independent of tenant count. A sole
+holder can restart repeatedly before returning to an old term and still
+prove the original identity by exact lookup. One restart per day adds
+at most 365 such entries in an ordinary year without other epoch changes.
+
 The newest registration check reads all pages under this node's
 `epochs/` prefix, keeping one page and the continuation history.
 With full 1,000-key pages the incremental listing guard would need

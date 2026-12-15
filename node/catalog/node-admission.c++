@@ -50,7 +50,27 @@ public:
       KJ_REQUIRE(errno == ENOENT, "cannot read node registration", errno);
       return;
     }
+    saved = read(fd, node);
+  }
+
+  bool archived(const Registration& id) const {
+    int fd = ::openat(root, archiveName(id).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+      KJ_REQUIRE(errno == ENOENT, "cannot read old node identity");
+      return false;
+    }
+    auto entries = read(fd, id.nodeId);
+    return std::ranges::find(entries, id) != entries.end();
+  }
+
+private:
+  static std::string archiveName(const Registration& id) {
+    return "node-registration." + std::to_string(id.epoch);
+  }
+
+  std::vector<Registration> read(int fd, const std::string& node) const {
     kj::AutoCloseFd file(fd);
+    std::vector<Registration> rows;
     auto bytes = readLocal(fd, header.size() + 2 * (20 + 1 + 32 + 1));
     KJ_REQUIRE(bytes.starts_with(header), "node registration belongs to another directory identity");
     std::string_view rest(bytes);
@@ -60,20 +80,35 @@ public:
       const auto end = rest.data() + rest.size();
       auto [at, error] = std::from_chars(rest.data(), end, epoch);
       KJ_REQUIRE(error == std::errc{} && epoch && rest.front() != '0' && end - at >= 34 &&
-          *at == ' ' && at[33] == '\n' && saved.size() < 2 &&
-          (saved.empty() || epoch > saved.back().epoch), "invalid node registration history");
+          *at == ' ' && at[33] == '\n' && rows.size() < 2 &&
+          (rows.empty() || epoch > rows.back().epoch), "invalid node registration history");
       std::string instance(at + 1, 32);
       KJ_REQUIRE(instanceId(instance), "invalid saved instance");
-      saved.push_back({node, std::move(instance), epoch});
+      rows.push_back({node, std::move(instance), epoch});
       rest.remove_prefix(at + 34 - rest.data());
     } while (!rest.empty());
+    return rows;
   }
 
+  // A sole holder may restart more than once before recovering its old
+  // term. Keep the exact winning tuple addressable without a disk scan.
+  // Linking the existing snapshot also covers a crash before replacement.
+  void preserve(const Registration& id) {
+    if (::linkat(root, "node-registration", root, archiveName(id).c_str(), 0) != 0) {
+      KJ_REQUIRE(errno == EEXIST && archived(id), "conflicting old node registration");
+    }
+    KJ_SYSCALL(::fsync(root));
+  }
+
+public:
   // Keep the previous confirmed tuple until a newer one actually wins.
   // A refused or interrupted attempt must not evict that evidence.
   void save(const std::optional<Registration>& previous, const Registration& next) {
     std::vector<Registration> updated;
-    if (previous && *previous != next) updated.push_back(*previous);
+    if (previous && *previous != next) {
+      preserve(*previous);
+      updated.push_back(*previous);
+    }
     updated.push_back(next);
     std::string bytes = header;
     for (auto& entry: updated) bytes += std::to_string(entry.epoch) + " " + entry.instance + "\n";
@@ -99,6 +134,8 @@ private:
   const std::string header;
   kj::AutoCloseFd root, lock;
 };
+
+class Evidence;
 
 class Session final: private state::NodeDirectory, private RegistrationWindow<ObjectStore> {
 public:
@@ -143,6 +180,7 @@ public:
   }
 
 private:
+  friend class Evidence;
   const state::Bucket expected;
   const state::MemberFeatures local;
   const std::string instance;
@@ -194,6 +232,11 @@ private:
     return retirements->retired(std::move(node));
   }
   kj::Promise<std::optional<Registration>> newest(std::string node) override {
+    latest = co_await readNewest(std::move(node));
+    co_return latest;
+  }
+
+  kj::Promise<std::optional<Registration>> readNewest(std::string node) {
     const auto prefix = state::memberEpochsPrefix(node);
     ListingProgress progress(ListingProgress::Scope::INCREMENTAL);
     uint64_t epoch = 0;
@@ -219,12 +262,14 @@ private:
     KJ_REQUIRE(!latest || epoch >= latest->epoch, "newest registration went backwards");
     auto found = std::ranges::find(history->saved, epoch, &Registration::epoch);
     KJ_REQUIRE(found != history->saved.end(), "newest registration missing from node directory");
+    // An observation can overlap a replacement. Never retain a vector
+    // iterator across the GET or update the preparing gate from a reader.
+    auto candidate = *found;
     auto response = co_await objects->get(state::key(state::MemberKey{node, epoch, state::MemberKey::REGISTRATION}));
     requireStorage(response.status == 200, "cannot verify newest registration");
-    auto member = state::decodeNodeRegistration(response.bytes, *found);
+    auto member = state::decodeNodeRegistration(response.bytes, candidate);
     KJ_REQUIRE(member.has_value() && state::sameCluster(expected, *member), "node registration identity changed");
-    latest = *found;
-    co_return latest;
+    co_return candidate;
   }
   kj::Promise<bool> bindAndFlush(Registration next) override {
     if (!heldFor(*objects, expected, local, next)) co_return false;
@@ -236,19 +281,76 @@ private:
   }
 };
 
+// Restrict data recovery to evidence for the same currently active
+// process. An older registration can prove disk continuity without
+// reactivating that epoch or publishing another one.
+class Evidence final: public state::NodeDirectory {
+public:
+  explicit Evidence(std::shared_ptr<Session> session): session(std::move(session)) {}
+
+  std::optional<std::string> boundNodeId() const override {
+    if (!active()) return {};
+    return session->boundNodeId();
+  }
+  bool recorded(const Registration& id) const override {
+    return active() && id.nodeId == session->local.memberId && id.epoch && id.epoch <= session->proposed &&
+        (session->recorded(id) || session->history->archived(id));
+  }
+  kj::Promise<std::optional<Registration>> newest(std::string node) override {
+    const auto epoch = checked(node);
+    std::optional<Registration> found;
+    try {
+      found = co_await session->readNewest(node);
+    } catch (const kj::Exception& error) {
+      // A late observation from a previous epoch cannot stop its
+      // successor. A transport outage withholds proof for this use.
+      if (!isStorageFailure(error) && active() && session->proposed == epoch) session->halt();
+      throw;
+    }
+    KJ_REQUIRE(checked(node) == epoch, "node epoch changed during lookup");
+    co_return found;
+  }
+  kj::Promise<bool> retired(std::string node) override {
+    const auto epoch = checked(node);
+    if (co_await session->retired(node)) {
+      session->halt();
+      co_return true;
+    }
+    KJ_REQUIRE(checked(node) == epoch, "node epoch changed during retirement check");
+    co_return false;
+  }
+  kj::Promise<bool> bindAndFlush(Registration) override { co_return false; }
+  bool activateIfCurrent(const Registration& id) override {
+    return active() && id.nodeId == session->local.memberId &&
+        id.instance == session->instance && id.epoch == session->proposed;
+  }
+
+private:
+  std::shared_ptr<Session> session;
+  bool active() const {
+    return !session->attempt && session->gate && session->gate->activeEpoch() == session->proposed &&
+        session->owned();
+  }
+  uint64_t checked(const std::string& node) const {
+    KJ_REQUIRE(node == session->local.memberId && active(), "no active directory for node");
+    return session->proposed;
+  }
+};
+
 }  // namespace
 
-Membership::EpochAdmission nodeAdmission(std::filesystem::path directory, state::Bucket expected,
+NodeAdmission nodeAdmission(std::filesystem::path directory, state::Bucket expected,
     state::MemberFeatures local, std::string instance, data::VoluntaryDepartureStore& departures,
     RegistrationWindow<ObjectStore>& window, std::function<bool()> owns, std::function<void()> stop) {
   auto session = std::make_shared<Session>(directory, std::move(expected), std::move(local),
       std::move(instance), departures, window, std::move(owns), std::move(stop));
-  return {
+  Membership::EpochAdmission hooks{
     [session](ObjectStore& client, MemberRecord record, kj::Timer& timer, uint32_t delay) {
       return session->activate(client, std::move(record), timer, delay).attach(kj::cp(session));
     },
     [session](const MemberRecord& record) { return session->current(record); }
   };
+  return {std::move(hooks), std::make_shared<Evidence>(std::move(session))};
 }
 
 }  // namespace coworkerd::catalog
