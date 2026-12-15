@@ -741,6 +741,33 @@ void vanishedBoundary(kj::WaitScope& wait) {
   }
 }
 
+void opaqueUploadCursors(kj::WaitScope& wait) {
+  const auto prefix = dataPrefix(ns);
+  const auto z = prefix + "z", a = prefix + "a", x = prefix + "x", y = prefix + "y";
+  for (bool repeat: {false, true}) {
+    Store s;
+    Registry r(s);
+    s.page("do/", "", "");
+    s.uploads[{}] = {{}, z, "1", 100};
+    s.uploads[{z, "1"}] = {{}, a, "2", 100};
+    // Only the listed names identify work. A repeated pair invalidates
+    // its entire page, even if all the uploads on it are old enough.
+    auto& last = s.uploads[{a, "2"}];
+    last = {{{x, "one", 2}, {x, "two", 1}, {y, "later", 3}}, "", "", 100};
+    if (repeat) {
+      last.nextKey = z;
+      last.nextUploadId = "1";
+      fails(wait, r.sweepUnregisteredData(10));
+      check(s.aborted.empty() && s.namespaceReads.empty(), "used a page with a repeated opaque cursor");
+    } else {
+      r.sweepUnregisteredData(10).wait(wait);
+      check(s.aborted == std::vector<Store::Upload>{{x, "one"}, {x, "two"}, {y, "later"}},
+          "lost an upload behind a backwards key marker");
+    }
+    check(s.cursors == std::vector<Store::Upload>{{}, {z, "1"}, {a, "2"}}, "changed a continuation pair");
+  }
+}
+
 void orphanCursors(kj::WaitScope& wait) {
   Store s;
   Registry r(s);
@@ -779,5 +806,6 @@ int main() {
   lostDuringLookup(wait);
   orphanChecks(wait);
   vanishedBoundary(wait);
+  opaqueUploadCursors(wait);
   orphanCursors(wait);
 }
