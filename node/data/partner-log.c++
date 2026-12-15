@@ -1019,9 +1019,18 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         // checksum nor a complete image proves the size before the range.
         if (first > 1 && !published.uploadedPageSize) {
           // Cleanup may already have removed a deleted facet's files.
-          if (id.database.number && co_await io.facetDeleted(id.database)) {
-            co_await settleFacet(id, stream);
-            co_return;
+          if (id.database.number) {
+            if (co_await io.facetDeleted(id.database)) {
+              co_await settleFacet(id, stream);
+              co_return;
+            }
+            // A notice can reach disk during the mark read, before the
+            // predecessor read has a cancellation waiter.
+            if (!live(ns)) {
+              co_await discardDeleted(id.position(0));
+              co_return;
+            }
+            if (!pending()) continue;
           }
           std::optional<PartnerImage> image;
           std::exception_ptr failure;
