@@ -756,7 +756,8 @@ the term and completing the usual checks.
 Apply each stop notice to its sender. If enough partners remain when it arrives,
 a later loss of another connection follows the silence rule in 6.3. For that
 decision exclude the stopping partner at once and each silent partner only after
-its own interval. A duplicate notice cannot start a change. A fresh notice that
+its own interval. A partner the membership has dropped is excluded at once, even
+while its connection is still up. A duplicate notice cannot start a change. A fresh notice that
 leaves too few reachable partners to confirm triggers the change at once, even when idle.
 For silence, sample pending writes and eligibility just before fencing, without
 an intervening wait. For an announced stop keep the decision across a failed
@@ -876,11 +877,22 @@ transition whenever they encounter it.
 - A file is a header (format version, flags, page size, number of pages, first and last commit number, time, pre-apply checksum), the pages (ascending by page number, one version per page, each compressed on its own), a page index and a trailer (post-apply checksum, file checksum).
 - A snapshot is an LTX file that starts at commit 1 and holds every page of the database except SQLite's lock page, which LTX leaves out. A large snapshot or merged log is one object. The owner completes a multipart upload with `If-None-Match: *`. A replay or a competing completion cannot replace an existing object (section 12).
 - After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object.
-- Pin each range with `If-Match`. If the validator changes, discard the
-  staged bytes for that file, obtain fresh evidence and start again at
-  byte zero. Apply the retry limit separately to each file. If X changes
-  while being read and Y changes during replay, both get a restart.
-  Never publish an image or merge built from mixed versions of a file.
+- Pin each range with `If-Match`. Each file key gets one restart per
+  attempt. On the first validator change for that key, discard the file's
+  staged bytes, obtain fresh evidence and read it again from byte zero.
+  A second change of the same key ends the attempt with empty staging
+  and no publication. Never mix versions of a file.
+
+  Keep each key's count through replay under the same answered cut, through
+  a restore lookup and within a merge pass. A later independent attempt
+  starts fresh. Ordinary traffic can reach the limit when cleanup and
+  delayed creates replace the same file twice during one attempt.
+
+  For example, let X change between ranges and again during its restarted
+  read while Y stays stable. The attempt fails with empty staging. Instead,
+  let X, Y and Z each change once during their reads and then stay stable.
+  Whether the changes occur in the order X, Y, Z or Z, Y, X, each file
+  gets its own restart and replay succeeds.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header's time is the wall-clock time of the file's last commit.
 - If the lookup after a conflict or a lost completion reply finds the exact file, that lookup establishes
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
@@ -1071,6 +1083,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
   include an unconfirmed commit that the cut later excludes from the source.
   Its request never received an answer. The copy leaves the source unchanged and
   writes to a new namespace (bucket-format.md, section 9).
+- The destination's first file carries the time at which the restore writes it, not the source commit's time. Activation records that time in the database entry (bucket-format.md, section 4.1). Timestamp selection on the destination finds no point before the restore: a time request below the recorded time is refused, even when a later owner's file carries an earlier time or the first file is pruned.
 
 ## 11. Alarms
 

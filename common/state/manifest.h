@@ -65,6 +65,9 @@ std::string databaseRootId(std::string_view namespaceId);
 struct DatabaseEntry: ManifestNamespace {
   std::optional<RestoreIntent> restore;  // required exactly while restoring
   std::optional<RestoreIntent> restoreReceipt;  // retained while the restored destination is active
+  // Exactly with restoreReceipt: the header time of the destination's first
+  // file. A time request below it for this database is refused (§4.1).
+  std::optional<uint64_t> restoredAtUnixMs;
   bool operator==(const DatabaseEntry&) const = default;
 };
 struct ManifestQuotas: TenantQuotas {
