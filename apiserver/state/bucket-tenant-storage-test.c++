@@ -132,6 +132,7 @@ void candidates(kj::WaitScope& wait) {
   auto bytes = encodeManifest(m, {});
   bytes.insert(1, " ");
   BucketTenantStorage store(o, o, o.marker, o.local, [&] { return o.writer; }, 50, bytes.size());
+  check(store.manifestReadBudget() == bytes.size(), "writer lost the actual read budget");
   check(!store.current("a").wait(wait) && !store.read(name).wait(wait), "invented manifest");
   o.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 7);
   o.data[hint].resize(bytes.size(), ' ');

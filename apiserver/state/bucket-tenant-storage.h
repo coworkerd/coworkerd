@@ -119,9 +119,7 @@ public:
     co_return StoredCode{{std::move(name), std::move(response.bytes)}, elapsed};
   }
 
-  std::string encode(const state::Manifest& view, state::ManifestLimits limits) const override {
-    return state::encodeManifest(view, limits);
-  }
+  uint64_t manifestReadBudget() const override { return readBudget; }
 
   kj::Promise<CreatedRevision> createRevision(state::ManifestKey name, std::string bytes) override {
     KJ_REQUIRE(name.revision.value_or(0), "expected numbered manifest");

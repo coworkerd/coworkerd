@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <iostream>
 #include <map>
+#include <source_location>
 #include <stdexcept>
 
 namespace coworkerd::control::fixture {
@@ -17,13 +18,14 @@ inline void check(bool ok, const char* message) {
   if (!ok) throw std::runtime_error(message);
 }
 template <typename T>
-kj::Exception failed(kj::WaitScope& wait, kj::Promise<T> request) {
+kj::Exception failed(kj::WaitScope& wait, kj::Promise<T> request,
+    std::source_location where = std::source_location::current()) {
   try {
     request.wait(wait);
   } catch (const kj::Exception& e) {
     return e.clone();
   }
-  throw std::runtime_error("expected failure");
+  throw std::runtime_error("expected failure at line " + std::to_string(where.line()));
 }
 
 const std::string db(64, 'a'), cls(64, 'b'), other(64, 'c');
@@ -198,13 +200,18 @@ struct Objects final: MarkerStore, ChangeStore {
 };
 
 struct Rig {
-  explicit Rig(MemberFeatures::Role role = MemberFeatures::CONTROL_PLANE): o(role) { claims.bind(names.tenants); }
+  explicit Rig(MemberFeatures::Role role = MemberFeatures::CONTROL_PLANE, ManifestLimits limits = {},
+      uint64_t budget = ManifestLimits{}.encodedBytes)
+      : limits(limits), o(role), storage(o, o, o.marker, o.local, [this] { return o.writerAllowed; }, 60000, budget) {
+    claims.bind(names.tenants);
+  }
+  const ManifestLimits limits;
   Objects o;
-  BucketTenantStorage<Objects> storage{o, o, o.marker, o.local, [this] { return o.writerAllowed; }, 60000};
+  BucketTenantStorage<Objects> storage;
   BucketClaims<Objects> claims{storage, "entry.test"};
   NamespaceObjects<Objects> transport{o, storage, o.local.role};
   ManifestContentGraph graph;
-  BucketNamespaces<Objects> names{transport, claims, o, {writer, 1}, {notices, 1}, {}, graph, [this](Record r) {
+  BucketNamespaces<Objects> names{transport, claims, o, {writer, 1}, {notices, 1}, limits, graph, [this](Record r) {
     o.events.push_back("stop " + r.namespaceId);
     return kj::Promise<void>(kj::READY_NOW);
   }};

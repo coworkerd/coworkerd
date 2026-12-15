@@ -1,4 +1,5 @@
 #include "bucket-test-support.h"
+#include "tenant-identity.h"
 
 namespace {
 using namespace coworkerd;
@@ -190,6 +191,83 @@ void expiredMark(kj::WaitScope& wait) {
   }
 }
 
+void deletionBudget(kj::WaitScope& wait) {
+  Rig setup;
+  setup.seed();
+  auto before = setup.o.revision(1);
+  auto closed = before;
+  markTenantDeleting(closed);
+  closed.revision = 2;
+  const auto activeBytes = encodedManifestSize(before);
+  const auto needed = encodedManifestSize(closed);
+  check(needed > activeBytes, "unexpected deletion size");
+  const auto role = MemberFeatures::CONTROL_PLANE;
+  auto markTenant = [](Rig& r, std::string id = "a") {
+    return static_cast<TenantRegistry&>(r.registry).markDeleting(std::move(id));
+  };
+
+  // The storage encoder must enforce the reserved deletion space on
+  // revision one as well, before the first conditional create.
+  auto assertTooLarge = [](const kj::Exception& e) {
+    auto reply = tenantRefusal(e);
+    check(reply && reply->status == 413 && reply->code == "MANIFEST_TOO_LARGE", "untyped manifest rejection");
+  };
+  bool rejected = false;
+  try { setup.storage.encode(before, {needed - 1}); }
+  catch (const kj::Exception& e) { assertTooLarge(e); rejected = true; }
+  check(rejected && setup.storage.encode(before, {needed}) == encodeManifest(before, {}),
+      "storage encoder ignored deletion reserve");
+
+  Rig small(role, {activeBytes}, needed - 1);
+  small.seed();
+  assertTooLarge(failed(wait, markTenant(small)));
+  check(!small.o.data.contains(key(ManifestKey{"a", 2})) && small.o.changes.empty(), "oversized mark reached storage");
+
+  Rig r(role, {activeBytes - 1}, needed);
+  r.seed();
+  r.o.failHint = 2;
+  failed(wait, markTenant(r));
+  check(r.o.revision(2).status == "deleting" && r.o.changes.empty(), "unpublished tenant mark");
+  r.o.failHint = 0;
+  markTenant(r).wait(wait);
+  check(r.o.count("write " + key(ManifestKey{"a", 2})) == 1 && r.o.changes.size() == 1,
+      "lost or replayed the tenant mark");
+
+  // Another process has no in-memory Publication for the tenant mark.
+  // It must still validate each mapping and purge under the read budget.
+  Rig restarted(role, {activeBytes - 1}, needed);
+  restarted.seed();
+  restarted.o.data = r.o.data;
+  markTenant(restarted).wait(wait);
+  markTenant(restarted).wait(wait);
+  failed(wait, markTenant(restarted, "aa"));
+  check(restarted.o.changes.empty() && !restarted.o.data.contains(key(ManifestKey{"a", 3})),
+      "wrote another tenant mark on restart");
+  auto& registry = static_cast<TenantRegistry&>(restarted.registry);
+  registry.deleteNamespaces("a").wait(wait);
+  auto head = restarted.o.revision(4);
+  check(head.databases.empty() && head.workers.at("worker").namespaces.empty() &&
+      restarted.o.uploads.empty() && !restarted.o.data.contains(prefix + "data") &&
+      !restarted.o.data.contains(key(ManifestKey{"a", 5})), "lowered limit blocked or repeated namespace release");
+
+  for (auto target: {database, worker}) {
+    for (auto mismatch: {0, 1, 2}) {
+      Rig stale;
+      stale.seed();
+      stale.o.seed(closed);
+      auto wrong = target;
+      if (mismatch == 0) ++wrong.shards;
+      if (mismatch == 1) wrong.kind = target.kind == Record::DATABASE ? Record::CLASS : Record::DATABASE;
+      if (mismatch == 2) wrong.namespaceId = other;
+      // Exercise the adapter itself. The registration codec also rejects
+      // invalid shard counts before reaching this call.
+      failed(wait, static_cast<NamespaceStore&>(stale.names).markDeleting(wrong));
+      check(!stale.o.data.contains(key(NamespaceKey{wrong.namespaceId, true})) && stale.o.changes.empty() &&
+          !stale.o.count("stop " + wrong.namespaceId), "closed tenant authorized a different namespace");
+    }
+  }
+}
+
 void tenantDeletion(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -200,21 +278,22 @@ void tenantDeletion(kj::WaitScope& wait) {
   o.data[dataPrefix(cls) + "x"] = "class";
   o.failDelete = true;
   failed(wait, deleteTenant(r.registry, "a", 30));
-  check(o.revision(2).status == "deleting" && o.revision(3).databases.at("db").status == "deleting" &&
+  check(o.revision(2).status == "deleting" && o.revision(2).databases.at("db").id == db &&
+      !o.data.contains(key(ManifestKey{"a", 3})) && o.data.contains(mark) &&
       o.data.contains(cred) && !o.data.contains(dead), "closed credentials before purge");
   // Expiry can remove every settled change before the purge resumes.
   failed(wait, static_cast<TenantRegistry&>(r.registry).markDeleting("aa"));
   o.changes.clear();
   o.failDelete = false;
-  o.failHint = 4;
+  o.failHint = 3;
   failed(wait, deleteTenant(r.registry, "a", 30));
-  check(o.revision(4).databases.empty() && o.data.contains(cred), "interrupted release lost credentials");
+  check(o.revision(3).databases.empty() && o.data.contains(cred), "interrupted release lost credentials");
   o.failHint = 0;
   o.beforeDelete = [&](auto name) {
     if (name != cred) return;
-    auto head = o.revision(6);
+    auto head = o.revision(4);
     check(head.databases.empty() && head.workers.at("worker").namespaces.empty() &&
-        o.changes.at(key(ChangeKey{writer, 3})).revisions.at("a") == 4 &&
+        o.changes.at(key(ChangeKey{writer, 2})).revisions.at("a") == 3 &&
         !o.data.contains(dead), "credentials removed out of order");
   };
   deleteTenant(r.registry, "a", 30).wait(wait);
@@ -468,7 +547,7 @@ void missingRegistration(kj::WaitScope& wait) {
     auto name = key(NamespaceKey{id, false});
     unsigned hits = 0;
     o.beforeRead = [&](const auto& k) {
-      if (k != name || !o.data.contains(key(ManifestKey{"a", id == db ? 2u : 4u}))) return;
+      if (k != name || !o.data.contains(key(ManifestKey{"a", id == db ? 2u : 3u}))) return;
       // The purge request read a registration. A later read by T5 sees it
       // retired. It can return without releasing a still-visible mapping.
       if (++hits == 2) o.data.erase(name);
@@ -542,6 +621,7 @@ int main() try {
   systemAndRestore(wait);
   expiredMark(wait);
   tenantDeletion(wait);
+  deletionBudget(wait);
   revisit(wait);
   restartRetirement(wait);
   retirement(wait);

@@ -149,6 +149,18 @@ void repair(kj::WaitScope& wait) {
     pending.hostnames[host] = {"01", 1};
     o.seed(pending);
     o.data[slot(1)] = encodeClaim({host, "aa", "1", 1});
+    if (!foreignOwner) {
+      // Deletion withdraws the losing pair in the reserved revision.
+      // No replacement claim or intermediate repair may consume it.
+      Rig retiring;
+      retiring.seed();
+      retiring.o.data = o.data;
+      static_cast<TenantRegistry&>(retiring.registry).markDeleting("a").wait(wait);
+      auto mark = retiring.o.revision(2);
+      check(mark.status == "deleting" && mark.hostnames.empty() &&
+          !retiring.o.data.contains(slot(2)) && !retiring.o.data.contains(rev(3)),
+          "tenant deletion repaired a losing claim");
+    }
     if (foreignOwner) {
       auto other = pending;
       other.tenantId = "aa";
@@ -158,18 +170,18 @@ void repair(kj::WaitScope& wait) {
       o.data[key(TenantIdKey{"aa", false})] = encodeRegistration(TenantRegistration{"aa", 1});
       o.seed(other);
     }
-    // T8 calls T3 before the ordinary edit. T3 must perform a single
-    // conditional revision without invoking this repair pass again.
+    // The writer previews the edit to distinguish a tenant deletion.
+    // Repair must discard that proposal and reload the repaired base.
     std::optional<Publication> attempt;
-    unsigned edits = 0;
+    std::vector<uint64_t> bases;
     auto result = r.names.tenants.commit("a", [&](const Manifest& base) {
-      ++edits;
-      check(base.revision == 2, "repair did not reload the base");
+      bases.push_back(base.revision);
       return Revision{base};
     }, attempt).wait(wait);
     auto repaired = o.revision(2);
     auto owner = resolveHostname(r.claims, host).wait(wait);
-    check(edits == 1 && std::get<Manifest>(result).revision == 3 &&
+    check(bases == std::vector<uint64_t>{1, 2}, "repair did not reload the base");
+    check(std::get<Manifest>(result).revision == 3 &&
         repaired.databases == pending.databases && repaired.workers == pending.workers &&
         o.revision(3).databases == pending.databases && o.revision(3).hostnames == repaired.hostnames &&
         owner.has_value(), "lost unrelated manifest fields");

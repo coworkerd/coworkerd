@@ -140,26 +140,34 @@ private:
     return *pending;
   }
 
-  static Revision deleting(const state::Manifest& base, const Record& record) {
+  static std::optional<Revision> deleting(const state::Manifest& base, const Record& record) {
     KJ_REQUIRE(base.tenantId == record.tenantId, "foreign deletion");
     Revision edit{base};
     auto match = [&](ManifestNamespace& entry) {
       if (entry.id != record.namespaceId) return false;
       KJ_REQUIRE(entry.shards == record.shards, "wrong namespace shard count");
-      entry.status = "deleting";
       return true;
     };
     if (record.kind == Record::DATABASE) {
       for (auto& [name, db]: edit.manifest.databases) {
         if (!match(db)) continue;
+        // The tenant mark already closes every mapping. Still verify
+        // identity before allowing §9 to stop and purge this namespace.
+        if (base.status == "deleting") return std::nullopt;
+        db.status = "deleting";
         db.restore.reset();
         db.restoreReceipt.reset();
         return edit;
       }
     } else {
-      for (auto& [name, worker]: edit.manifest.workers)
-        for (auto& [cls, entry]: worker.namespaces)
-          if (match(entry)) return edit;
+      for (auto& [name, worker]: edit.manifest.workers) {
+        for (auto& [cls, entry]: worker.namespaces) {
+          if (!match(entry)) continue;
+          if (base.status == "deleting") return std::nullopt;
+          entry.status = "deleting";
+          return edit;
+        }
+      }
     }
     KJ_FAIL_REQUIRE("namespace no longer mapped");
   }
