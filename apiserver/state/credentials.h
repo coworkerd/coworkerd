@@ -69,9 +69,11 @@ public:
     auto result = co_await objects.create(std::move(name), encodeCredential(record));
     co_return result.created;
   }
+  // For both reads only 404 NoSuchKey proves absence (§10). Any other 404,
+  // such as NoSuchBucket or one without an error code, is a store failure.
   kj::Promise<std::optional<Credential>> read(state::CredentialKey key) override {
     auto response = co_await objects.get(state::key(key));
-    if (response.status == 404) co_return std::nullopt;
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     requireStorage(response.status == 200, "credential read failed");
     auto record = decodeCredential(response.bytes);
     requireStorage(record.has_value(), "invalid credential record");
@@ -79,7 +81,7 @@ public:
   }
   kj::Promise<std::optional<Revocation>> readRevocation(state::CredentialKey key) override {
     auto response = co_await objects.get(state::key(key));
-    if (response.status == 404) co_return std::nullopt;
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     requireStorage(response.status == 200, "credential status read failed");
     auto mark = decodeRevocation(response.bytes);
     requireStorage(mark.has_value(), "invalid credential revocation");
