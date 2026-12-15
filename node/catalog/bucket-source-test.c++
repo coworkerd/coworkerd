@@ -3,7 +3,7 @@
 #include "http-ingress.h"
 #include "live-catalog.h"
 #include "state/tenant-ids.h"
-#include "worker-source.h"
+#include "worker-loads.h"
 
 #include <capnp/message.h>
 #include <kj/async-io.h>
@@ -2272,6 +2272,80 @@ void workerSources(kj::WaitScope& wait) {
   check(loaderPayload(forwarded) == payload, "forwarded request lost its private package");
 }
 
+void workerLoads(kj::WaitScope& wait) {
+  Node n(wait);
+  Gateway gateway(n);
+  check(gateway.send(wait, "/asset/to-worker").status == 204, "missing Worker load admission");
+  auto& admitted = gateway.worker.value();
+  auto source = std::make_shared<const WorkerSource>(
+      std::make_shared<const RuntimeClosure>(std::move(admitted.execution.source)),
+      versionPin(*admitted.selection.version));
+  auto pin = source->loaderPin();
+  auto expected = source->sourceJson(pin);
+  InvocationLeases leases;
+  WorkerLoads loads(leases);
+  auto refuse = [](auto action) {
+    try { action(); } catch (const kj::Exception&) { return; }
+    throw std::runtime_error("unowned Worker load");
+  };
+  auto publish = [&](uint64_t generation) {
+    InvocationLeaseState lease{"tree", {4, 2}, 0, 30, admitted.selection.pins, "node"};
+    lease.workerSource = source;
+    lease.executionSource = InvocationExecutionSource{pin.workerId, pin.versionId, "process", generation};
+    return leases.add("call", std::move(lease));
+  };
+  auto read = [&](std::string id, std::string process = "process", std::string generation = "12", double now = 19) {
+    return loads.fetch(id, pin, process, generation, now);
+  };
+  refuse([&] { read("call"); });
+  refuse([&] { WorkerLoads::Probe bad(loads, "call", "call", "process", 12, 20, source); });
+  {
+    WorkerLoads::Probe probe(loads, "check", "call", "process", 12, 20, source);
+    auto reply = read("check");
+    check(leases.records().empty() && reply.invocationId == "call" && reply.body == expected,
+        "probe published an execution or lost attribution");
+    refuse([&] { WorkerLoads::Probe duplicate(loads, "check", "other", "process", 12, 20, source); });
+    refuse([&] { read("call"); });
+    refuse([&] { read("check", "other"); });
+    refuse([&] { read("check", "process", "13"); });
+    refuse([&] { read("check", "process", "12", 20); });
+    auto bad = pin;
+    bad.definitionHash = n.asset.key.hash;
+    refuse([&] { loads.fetch("check", bad, "process", "12", 19); });
+    auto collision = leases.add("check", InvocationLeaseState{"tree", {4, 2}, 0, 30, {}, "node"});
+    refuse([&] { read("check"); });
+    leases.discard("check", collision);
+    check(read("check").body == expected, "lost live probe");
+  }
+  refuse([&] { read("check"); });
+  auto first = publish(12);
+  refuse([&] { WorkerLoads::Probe collision(loads, "call", "other", "process", 12, 23, source); });
+  refuse([&] { read("check"); });
+  auto reply = read("call");
+  check(reply.invocationId == "call" && reply.body == expected, "lost execution source");
+  refuse([&] { read("call", "other"); });
+  refuse([&] { read("call", "process", "012"); });
+  refuse([&] { read("call", "process", "12", 30); });
+  auto* active = leases.find("call");
+  active->executionSource->worker = "b/site";
+  refuse([&] { read("call"); });
+  active->executionSource->worker = pin.workerId;
+  active->executionSource->version = "late";
+  refuse([&] { read("call"); });
+  active->executionSource.reset();
+  refuse([&] { read("call"); });
+  leases.discard("call", first);
+  auto next = publish(13);
+  leases.discard("call", first);
+  refuse([&] { read("call"); });
+  std::weak_ptr<const WorkerSource> held = source;
+  source.reset();
+  check(read("call", "process", "13").body == expected, "old completion revoked the replacement");
+  leases.discard("call", next);
+  check(held.expired(), "lease retained code after release");
+  refuse([&] { read("call", "process", "13"); });
+}
+
 void dispatchPlans() {
   Fixture f;
   f.withAssets();
@@ -2450,6 +2524,7 @@ int main(int argc, char** argv) {
   gatewayHandoff(wait);
   httpAdmission(wait);
   workerSources(wait);
+  workerLoads(wait);
   dispatchPlans();
   outageStatus(wait);
   residentContent(wait);
