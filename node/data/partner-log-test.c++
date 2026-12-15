@@ -5325,6 +5325,34 @@ void unclosedAcrossRestart(kj::WaitScope& wait) {
   KJ_REQUIRE(io.appends == 4 && io.durable.size() == 2 && io.closeRequests == 2);
 }
 
+// A delayed owner notice that trims a facet held at startup before its
+// first append leaves the row without frames or closure. The mark read
+// is still owed.
+void noticeBeforeFirstAppend(kj::WaitScope& wait) {
+  Fake io;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+    confirmed(Record{2, facet}.send(log).wait(wait), 2, facet);
+    io.deletedFacets.insert(Fake::markOf(facet));
+    io.failClose = true;
+    fails(log.tick(90000), wait, "closure failed");
+    KJ_REQUIRE(io.closeRequests == 1 && io.markReads == 1);
+  }
+  io.failClose = false;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  log.uploaded({facet, shard.number, old, 2}, 5).wait(wait);
+  auto& row = io.streams.front();
+  // No frames and no closure: recovery no longer lists the row.
+  KJ_REQUIRE(io.durable.empty() && io.active.empty() && !row.closedThrough && io.markReads == 1);
+  refused(Record{2, facet}.send(log).wait(wait), PartnerReply::FULL);
+  wait.poll();
+  KJ_REQUIRE(io.markReads == 2 && row.closedThrough == 2 && row.settledThrough == 2);
+  refused(Record{2, facet}.send(log).wait(wait), PartnerReply::INVALID);
+  refused(Record{3, facet}.send(log).wait(wait), PartnerReply::INVALID);
+  KJ_REQUIRE(io.appends == 2 && io.durable.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -5478,4 +5506,5 @@ int main() {
   deletionDuringClosedCheck(wait);
   admittedAcrossEviction(wait);
   unclosedAcrossRestart(wait);
+  noticeBeforeFirstAppend(wait);
 }
