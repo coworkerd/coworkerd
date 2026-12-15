@@ -16,6 +16,8 @@
 namespace coworkerd::data {
 
 enum class Handoff { RELEASED, SAME_PROCESS, PROCESS_RESTART, MACHINE_RESTART, TAKEOVER };
+// The term of the selected file ending at through, independent of the
+// serving grant. At commit zero all fields are zero and nothing is reused.
 struct LocalPosition {
   Term term;
   uint64_t through, checksum;
@@ -56,6 +58,8 @@ public:
   // #582 resolveFacetBeforeCut with this holder's facetOwnership slot.
   virtual kj::Promise<FacetOpening> beforeFirstCut() = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
+  // A retry can carry an earlier term. Require the holder's exact pending
+  // name under the current live grant, including across partner changes.
   virtual kj::Promise<CreateResult> createCutOnce(FileKey) = 0;
   // Pin the selected entry by HEAD, checking LIST size and opaque ETag.
   // Decode on the worker with If-Match on every range. A changed validator
@@ -67,7 +71,8 @@ struct Opening;
 // One instance per database on the holder's event loop. Back the cut
 // methods with shard state, outside the local image. Losing ownership
 // invalidates outstanding adapters and drops the decisions. A change of
-// partners keeps the answered cut. A retry takes the exact pending name.
+// partners keeps both pending and answered names. sentCut(currentGrant)
+// returns the outstanding file even if sent under an earlier grant.
 class LocalDatabase {
 public:
   virtual ~LocalDatabase() = default;

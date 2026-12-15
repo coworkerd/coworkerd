@@ -215,7 +215,7 @@ struct Fixture: OpenStore, LocalDatabase {
   }
   bool openAndLeased(Term t) const override { return live && t == term; }
   std::optional<File> sentCut(Term t) const override {
-    return pending && pending->term == t ? pending : std::nullopt;
+    return openAndLeased(t) ? pending : std::nullopt;
   }
   void rememberCut(File f) override { pending = f; }
   void acknowledgeCut(File f) override {
@@ -293,8 +293,8 @@ struct Fixture: OpenStore, LocalDatabase {
       plan = selected;
     }, fake);
   }
-  kj::Promise<OpenedDatabase> measure() {
-    return measureDatabase(*this, *this, db, term, Handoff::TAKEOVER, fake, fake, fake);
+  kj::Promise<OpenedDatabase> measure(Handoff how = Handoff::TAKEOVER) {
+    return measureDatabase(*this, *this, db, term, how, fake, fake, fake);
   }
 };
 
@@ -606,16 +606,91 @@ void damagedCache(kj::WaitScope& wait) {
   }
 }
 
+void endpointTerm(kj::WaitScope& wait) {
+  Fixture f;
+  f.term = t2;
+  f.seed();
+  auto position = f.open().wait(wait);
+  expect(position == LocalPosition{t1, 1, fake.sum("ab")} && position == f.position->position,
+      "saved the opener instead of the selected endpoint");
+  f.restart(t3);
+  f.bucket.clear();
+  const File replacement{File::SNAPSHOT, 1, 1, t2};
+  f.put(replacement, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}});
+  auto next = f.open(Handoff::PROCESS_RESTART).wait(wait);
+  expect(next.term == t2 && f.position->position == next && !f.repairs && f.resets == 1 &&
+      f.reads == std::vector{replacement}, "different-term snapshot reused old proof");
+}
+
+void pendingPartnerChange(kj::WaitScope& wait) {
+  for (bool landedBefore : {false, true}) {
+    for (bool landedAfter : {false, true}) {
+      Facets f;
+      f.term = f.acquired = t2;
+      f.land = landedBefore;
+      f.lost = true;
+      rejected(f.open(), wait);
+      auto intent = File{File::CUT, 1, 1, t2};
+      expect(f.pending == intent && f.creates == std::vector{intent}, "missing first intent");
+      f.request(t1);
+      f.term = t3;
+      f.evict();
+      f.land = landedAfter;
+      if (!landedBefore) {
+        rejected(f.measure(Handoff::SAME_PROCESS), wait);
+        expect(f.pending == intent && f.creates == std::vector{intent, intent} &&
+            !f.answer && !f.installs && !f.serves, "lost retry granted access or changed term");
+      }
+      f.lost = false;
+      f.land = true;
+      auto result = f.measure(Handoff::SAME_PROCESS).wait(wait);
+      f.open(Handoff::SAME_PROCESS).wait(wait);
+      auto expected = landedBefore ? 1 : landedAfter ? 2 : 3;
+      expect(f.creates == std::vector<File>(expected, intent) && result.cut == intent &&
+          f.answer == intent && f.plan.cutChain == std::vector{intent} && f.gates == 1 &&
+          f.requests.size() == 1 && f.marks.empty() && f.serves == 1 && f.installs == 1,
+          "changed pending cut or reopened deletion after partner change");
+    }
+  }
+
+  for (auto how : {Handoff::PROCESS_RESTART, Handoff::RELEASED}) {
+    for (bool landed : {false, true}) {
+      Facets f;
+      f.term = f.acquired = t2;
+      f.lost = true;
+      f.land = landed;
+      rejected(f.open(), wait);
+      f.request(t1);
+      f.restart(t3);
+      f.acquired = t3;
+      f.lost = false;
+      f.land = true;
+      if (landed) {
+        f.open(how).wait(wait);
+        expect(f.creates == std::vector{File{File::CUT, 1, 1, t3}} && f.marks.empty() &&
+            f.requests.size() == 1 && f.serves == 1, "old cut did not exclude request on restart");
+      } else {
+        rejected(f.open(how), wait);
+        expect(f.creates.empty() && f.marks == std::vector{FacetKey{f.db, true}} &&
+            f.requests.back().term == t3 && !f.serves, "absent old cut excluded request on restart");
+      }
+      expect(f.gates == 2, "new acquisition skipped deletion resolution");
+    }
+  }
+}
+
 void emptyPositions(kj::WaitScope& wait) {
   Fixture f;
-  expect(!f.open().wait(wait).checksum, "nonzero checksum at position zero");
+  auto zero = f.open().wait(wait);
+  expect(zero == LocalPosition{} && f.position->position == zero && !f.position->endpoint,
+      "nonzero position before the first commit");
   f.restart({1, 4});
   f.position->position.checksum = empty;
   expect(!f.open(Handoff::PROCESS_RESTART).wait(wait).checksum && f.resets == 1,
       "accepted committed-empty sum at zero");
   f.restart({1, 5});
   f.open(Handoff::PROCESS_RESTART).wait(wait);
-  expect(f.repairs == 1 && !f.resets, "rejected empty verified image");
+  expect(!f.repairs && f.resets == 1, "reused position zero without a proving file");
   Fixture g;
   g.seed();
   g.put({File::SMALL_LOG, 2, 2, t1}, {512, 0, fake.sum("ab"), empty, {}});
@@ -972,6 +1047,8 @@ int main() {
   restartImages(wait);
   damagedCache(wait);
   emptyPositions(wait);
+  endpointTerm(wait);
+  pendingPartnerChange(wait);
   staleSlots(wait);
   checkpointOrder(wait);
   eviction(wait);

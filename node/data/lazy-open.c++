@@ -65,7 +65,7 @@ struct Attempt {
           if (!file) continue;
           KJ_REQUIRE(file->term <= term, "newer database owner");
           requireStorage(objects.empty() || objects.back().key < item.key, "unordered database listing");
-          if (pending && file->kind == File::CUT && file->term == term) {
+          if (pending && file->kind == File::CUT && file->term >= pending->term) {
             KJ_REQUIRE(*pending == *file, "different cut for this term");
             found = true;
           }
@@ -95,7 +95,12 @@ struct Attempt {
     live();
     auto sent = local.sentCut(term);
     auto answered = local.answeredCut();
-    if (answered && answered->term != term && handoff != Handoff::SAME_PROCESS) answered.reset();
+    // Decision 120 binds the *sent* name to the whole uninterrupted
+    // ownership. The current grant authorizes the retry, not a new name.
+    if (handoff != Handoff::SAME_PROCESS) {
+      if (sent && sent->term != term) sent.reset();
+      if (answered && answered->term != term) answered.reset();
+    }
     if (db.number && !sent && !answered) {
       auto decision = co_await store.beforeFirstCut();
       live();
@@ -116,7 +121,7 @@ struct Attempt {
           "lost opening boundary");
       co_return directory;
     }
-    if (head && head->term == term) {
+    if (head && head->term == (sent ? sent->term : term)) {
       KJ_REQUIRE(!sent || *sent == *head, "conflicting opening cut");
       cut = *head;
       co_await authority();
@@ -135,7 +140,7 @@ struct Attempt {
           }
         }
       }
-      KJ_REQUIRE(cut.kind == File::CUT && cut.term == term, "foreign cut intent");
+      KJ_REQUIRE(cut.kind == File::CUT && cut.term <= term, "foreign cut intent");
       co_await authority();
       if (!sent) local.rememberCut(cut);
       live();
@@ -171,33 +176,26 @@ struct Image {
     auto record = a.local.recorded();
     if (!record) return false;
     const auto& [position, endpoint] = *record;
-    if (!position.term.generation || !position.term.number || position.term > a.term ||
-        position.through > plan.through) return false;
-    if (position.through) {
-      if (!endpoint || endpoint->key.database != a.db || endpoint->etag.empty()) return false;
-      auto& file = endpoint->key.file;
-      if (file.term != position.term || file.end != position.through ||
-          endpoint->checksum != position.checksum ||
-          (plan.snapshot != file && std::ranges::find(plan.logs, file) == plan.logs.end())) return false;
-      auto name = key(FileKey{a.db, file});
-      auto item = std::ranges::lower_bound(listing, name, {}, &ListedObject::key);
-      if (item == listing.end() || item->key != name || item->etag != endpoint->etag ||
-          !item->size || item->size != endpoint->bytes) return false;
-    } else if (endpoint || position.checksum) {
-      return false;
-    }
+    // At zero there is no file to prove a local position (decision 119).
+    if (!position.through || !endpoint || position.through > plan.through ||
+        endpoint->key.database != a.db || endpoint->etag.empty()) return false;
+    const auto& file = endpoint->key.file;
+    if (file.term != position.term || file.end != position.through ||
+        endpoint->checksum != position.checksum ||
+        (plan.snapshot != file && std::ranges::find(plan.logs, file) == plan.logs.end())) return false;
+    auto name = key(FileKey{a.db, file});
+    auto item = std::ranges::lower_bound(listing, name, {}, &ListedObject::key);
+    if (item == listing.end() || item->key != name || item->etag != endpoint->etag ||
+        !item->size || item->size != endpoint->bytes) return false;
     auto pin = a.local.truncateAndVerify(position);
-    if (!pin || !pin->pages) return false;
-    if (endpoint) {
-      if (pin->pageSize != endpoint->pageSize || pin->pageCount != endpoint->pageCount ||
-          pin->pageSize < 512 || pin->pageSize > 65536 || !std::has_single_bit(pin->pageSize))
-        return false;
-    } else if (pin->pageCount) return false;
+    if (!pin || !pin->pages || pin->pageSize != endpoint->pageSize ||
+        pin->pageCount != endpoint->pageCount || pin->pageSize < 512 ||
+        pin->pageSize > 65536 || !std::has_single_bit(pin->pageSize)) return false;
 
     // Rebuild every slot from the pin. A sidecar written before a swap
     // can have the right total and the wrong checksum for both pages.
     std::vector<uint64_t> rebuilt;
-    auto lock = endpoint ? 0x40000000u / pin->pageSize + 1 : 0;
+    auto lock = 0x40000000u / pin->pageSize + 1;
     bool complete = true;
     pin->pages([&](uint32_t n, std::string_view bytes) {
       if (rebuilt.size() + 1 == lock) rebuilt.push_back(0);
@@ -210,9 +208,9 @@ struct Image {
     });
     if (pin->pageCount == lock && rebuilt.size() + 1 == lock) rebuilt.push_back(0);
     if (!complete || rebuilt.size() != pin->pageCount) return false;
-    if (endpoint && a.sums.databaseChecksum(pin->pageSize, rebuilt) != position.checksum) return false;
+    if (a.sums.databaseChecksum(pin->pageSize, rebuilt) != position.checksum) return false;
     slots = std::move(rebuilt);
-    size = endpoint ? pin->pageSize : 0;
+    size = pin->pageSize;
     through = position.through;
     checksum = position.checksum;
     return true;
@@ -306,15 +304,14 @@ kj::Promise<OpenedDatabase> Attempt::run() const {
   if (install) co_await local.checkpoint();
   co_await authority();
   live();
-  LocalPosition position{term, image.through, image.checksum};
+  const File* end = plan.logs.empty() ? (plan.snapshot ? &*plan.snapshot : nullptr) : &plan.logs.back();
+  LocalPosition position{end ? end->term : Term{}, image.through, image.checksum};
   auto count = uint32_t(image.slots.size());
   if (install) {
     LocalCheckpoint saved{position, {}};
-    if (plan.through) {
-      const auto& end = plan.logs.empty() ? *plan.snapshot : plan.logs.back();
-      const auto& item = entry(end);
-      saved.position.term = end.term;
-      saved.endpoint = VerifiedEndpoint{{db, end}, item.etag, item.size, image.checksum, image.size, count};
+    if (end) {
+      const auto& item = entry(*end);
+      saved.endpoint = VerifiedEndpoint{{db, *end}, item.etag, item.size, image.checksum, image.size, count};
     }
     local.save(std::move(saved), {image.size, std::move(image.slots)});
     live();
