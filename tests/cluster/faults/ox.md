@@ -395,6 +395,14 @@ empty directory with the two other descriptors and `single` or `batch` as
 its arguments. Close all extra copies of the descriptors. Ensure both
 children exit and remove their directories on cancellation as well.
 
+Set `writerSockets.coldSibling` to `true` with the original live owner to
+exercise object size preparation. The fixture registers a child and
+measures it before allowing root growth. After the writer exits, the
+fixture seeds that child with a copy of the two-commit root log. A fresh
+account must include the exact bytes of both images. Neither measurement
+can install a writer or serve the child. The independent listing checks
+the additional facet entry, cut and small log under database 1.
+
 The writer installs the real SQLite admission hook. On the first socket it
 requests a hold, checks the same proposal immediately before publication and
 settles the original attempt. The owner handles these operations on its

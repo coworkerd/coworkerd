@@ -109,20 +109,47 @@ private:
 // database and original term. The store and local database outlive it.
 // The cut's name carries the whole decision. Its body is the same verified
 // state::formatOnlyBody used for the other immutable markers.
+struct OpenInputs {
+  ListingSpace listing;
+  std::function<kj::Promise<std::optional<ltx::Metadata>>(
+      FileKey, ListedObject, const ltx::Codec&, ltx::Page)> read;
+  std::function<kj::Promise<void>(FileKey, bool after)> cut = {};
+};
+
 template <typename Objects, typename Progress = ListingProgress>
 class BucketOpenStore final: public OpenStore, public FacetOpenStore {
 public:
   // Bound to this shard. Read its latest term from the bucket on each call.
   using CheckLatest = std::function<kj::Promise<bool>(Term)>;
   BucketOpenStore(Objects& objects, LocalDatabase& local, Database database, Term term,
-      const state::Bucket& expected, CheckLatest checkLatest, ShardOpenings& openings)
+      const state::Bucket& expected, CheckLatest checkLatest, ShardOpenings& openings,
+      std::optional<OpenInputs> inputs = {})
       : objects(objects), local(local), database(std::move(database)), term(term),
         formatBody(state::formatOnlyBody(expected.format)), checkLatest(std::move(checkLatest)),
-        openings(openings) {}
+        openings(openings), inputs(std::move(inputs)) {}
+
+  ListingSpace listingSpace() const override {
+    checkLive();
+    KJ_REQUIRE(inputs.has_value() && !inputs->listing.tenantId.empty(), "missing open scratch account");
+    return inputs->listing;
+  }
+  kj::Promise<std::optional<ltx::Metadata>> read(FileKey file, ListedObject item,
+      const ltx::Codec& codec, ltx::Page page) override {
+    checkScope(file.database);
+    KJ_REQUIRE(inputs.has_value() && inputs->read && file.file.term <= term &&
+        file.file.kind != File::CUT && key(file) == item.key);
+    auto result = co_await inputs->read(std::move(file), std::move(item), codec,
+        [this, page = std::move(page)](uint32_t n, std::string_view bytes) {
+      checkLive();
+      page(n, bytes);
+    });
+    checkLive();
+    co_return result;
+  }
 
   // Before a first cut choice, including a size lookup. A sent cut follows
   // the normal exact-name retry path. Only a numbered database is a facet.
-  kj::Promise<FacetOpening> beforeFirstCut() {
+  kj::Promise<FacetOpening> beforeFirstCut() override {
     checkLive();
     KJ_REQUIRE(!local.sentCut(term) && !openings.pendingCut(database, term) &&
         !openings.answeredCut(database), "cut already chosen");
@@ -223,7 +250,17 @@ public:
     // Only lazy open can decide to retry. Preserve 409, 412 and unknown
     // outcomes so it can look for this exact name under a live lease.
     openings.remember(cut, term);
+    if (inputs && inputs->cut) {
+      co_await inputs->cut(cut, false);
+      checkLive();
+      if (database.number) {
+        KJ_REQUIRE(!co_await facetDeleted({database, true}), "deleted before cut dispatch");
+      }
+      KJ_REQUIRE(co_await latest(term), "lost grant before cut dispatch");
+    }
     auto result = co_await objects.createOnce(key(cut), formatBody);
+    checkLive();
+    if (inputs && inputs->cut) co_await inputs->cut(cut, true);
     checkLive();
     co_return result;
   }
@@ -236,6 +273,7 @@ private:
   std::string formatBody, cursor;
   CheckLatest checkLatest;
   ShardOpenings& openings;
+  std::optional<OpenInputs> inputs;
   std::optional<Progress> scan;
   bool listing = false;
 

@@ -2,6 +2,10 @@
 
 #include "control-peers.h"
 
+#include <set>
+
+namespace kj { class LowLevelAsyncIoProvider; }
+
 namespace coworkerd {
 class DurableShards;
 class DurableLogPort;
@@ -14,6 +18,14 @@ class NodeGrant;
 struct OpenedShard;
 struct OwnerInventory;
 class NodeUploadBudget;
+class OpenScratch;
+
+// One reserved scratch pool and the CONTROL loop's file descriptor
+// provider. The node keeps both alive until the last open has stopped.
+struct NodeRecovery {
+  kj::LowLevelAsyncIoProvider& io;
+  OpenScratch& scratch;
+};
 
 // Install once on CONTROL before the port starts. XW owns the shared
 // marker store, dispatch and tenant catalog until the port has stopped.
@@ -22,6 +34,7 @@ struct DataHooks {
   std::function<kj::Promise<void>()> checkMarker;
   catalog::NamespaceDispatch& dispatch;
   catalog::TenantAccess& tenants;
+  NodeRecovery recovery;
 };
 
 struct NodeControl {
@@ -30,9 +43,12 @@ struct NodeControl {
   catalog::TenantAccess& tenants;
   AlarmSchedule& alarms;
   DurableLogPort& port;
+  NodeRecovery recovery;
   // One node account across grants, databases and membership rotations.
   std::shared_ptr<NodeUploadBudget> uploads = {};
   std::shared_ptr<const OwnerInventory> retained = {};
+  // A cold sibling lookup never walks another object's inventory.
+  std::set<std::string> pendingSizes = {};
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();

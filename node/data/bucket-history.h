@@ -53,6 +53,7 @@ public:
   const std::optional<PageBoundary>& boundary() const { return last; }
 
 private:
+  friend class OpeningImage;
   VerifiedHistory(Database db, ReadPlan plan, uint64_t checksum, std::optional<PageBoundary> last)
       : db(std::move(db)), selected(std::move(plan)), sum(checksum), last(std::move(last)) {}
   Database db;

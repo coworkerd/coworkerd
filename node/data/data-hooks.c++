@@ -17,7 +17,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   };
   port.dataControl.reset(new NodeControl{
     {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held)},
-    hooks.dispatch, hooks.tenants, alarms, port
+    hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery
   });
   shards.dataControl = port.dataControl;
 }
@@ -27,9 +27,9 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
 namespace coworkerd {
 
 // The only shared resources in this exchange are immutable captures,
-// weak lifetime tokens and an unlinked file descriptor.
+// weak lifetime tokens and descriptors for staging and page delivery.
 template <> inline constexpr bool crossesLoops<data::ReplayJob> = plainStruct<data::ReplayJob>;
-template <> inline constexpr bool crossesLoops<data::ReplayResult> = plainStruct<data::ReplayResult>;
+template <> inline constexpr bool crossesLoops<data::ReplayReply> = plainStruct<data::ReplayReply>;
 
 template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
 template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStruct<data::OwnerFileReply>;
@@ -74,6 +74,11 @@ kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart star
         "obsolete owner recovery");
     auto budget = data::makeNodeUploadBudget();
     inventory->restore(*budget);
+    std::set<std::string> pending;
+    for (auto& stream: inventory->streams) {
+      if (!stream.bytes.empty()) pending.insert(data::databasePrefix(stream.evidence.database));
+    }
+    control->pendingSizes = std::move(pending);
     control->retained = std::move(inventory);
     control->uploads = std::move(budget);
   }, start, std::move(inventory));
@@ -92,10 +97,10 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLogPort::ownerFi
   co_return answer;
 }
 
-kj::Promise<std::shared_ptr<const data::ReplayResult>> DurableLogPort::stageDatabase(
+kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLogPort::stageDatabase(
     std::shared_ptr<const data::ReplayJob> job) {
   KJ_REQUIRE(bool(dataControl) && job && job->current() && dataControl->peers.ready(job->owner));
-  auto image = co_await end.ask<std::shared_ptr<const data::ReplayResult>>(shared.toLog,
+  auto image = co_await end.ask<std::shared_ptr<const data::ReplayReply>>(shared.toLog,
       [](LogSide& side, std::shared_ptr<const data::ReplayJob> job) {
     return side.log.stageDatabase(std::move(job));
   }, job);

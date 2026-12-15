@@ -128,7 +128,7 @@ public:
   // has been verified, saved and delivered to the uploader.
   template <class Store>
   kj::Promise<void> serve(Store& store, const VerifiedHistory& image,
-      std::function<bool()> admitted = {}) const {
+      std::function<bool()> admitted = {}, std::function<void()> publish = {}) const {
     auto cut = holder.answeredCut(db);
     const auto& plan = image.plan();
     KJ_REQUIRE(image.database() == db && cut && holder.cutAnswered(db, term), "unproved opening image");
@@ -136,6 +136,7 @@ public:
     co_await emit({"serve", {}, {}, 0, 0, plan.through});
     co_await checkAuthority(store);
     KJ_REQUIRE(!admitted || admitted(), "database admission revoked");
+    if (publish) publish();
     local.serve();
   }
 

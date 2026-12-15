@@ -47,12 +47,17 @@ struct Local final: LocalDatabase {
     expect(sent == cut, "answered a different intent");
     ack = true;
   }
-  bool continuousSinceCut() const override { return false; }
-  std::optional<LocalPosition> recorded() override { return std::nullopt; }
-  bool truncateAndVerify(LocalPosition) override { return false; }
+  std::optional<File> answeredCut() const override { return ack ? sent : std::nullopt; }
+  std::optional<LocalCheckpoint> recorded() override { return {}; }
+  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
+    return std::optional<PinnedImage>{};
+  }
   void reset() override { KJ_FAIL_REQUIRE("unexpected reset"); }
-  kj::Promise<Verification> apply(FileKey, const ltx::Codec&) override { KJ_FAIL_REQUIRE("unexpected apply"); }
-  void save(LocalPosition) override { KJ_FAIL_REQUIRE("unexpected save"); }
+  void stagePage(uint32_t, std::string_view) override { KJ_FAIL_REQUIRE("unexpected stage"); }
+  void finishFile(uint32_t, uint32_t) override { KJ_FAIL_REQUIRE("unexpected finish"); }
+  kj::Promise<void> checkpoint() override { KJ_FAIL_REQUIRE("unexpected checkpoint"); }
+  void save(LocalCheckpoint, ltx::Sidecar) override { KJ_FAIL_REQUIRE("unexpected save"); }
+  void evict() override { KJ_FAIL_REQUIRE("unexpected eviction"); }
   void serve() override { served = true; }
 };
 

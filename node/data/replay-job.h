@@ -11,38 +11,59 @@
 
 namespace coworkerd::data {
 
-// Only owned values go to the recovery worker. The attempt is live while
-// the original caller waits for this particular image. The worker cannot
-// extend either lifetime. Losing a caller discards its private staging file.
+// One selected file per recovery job. An empty selection requests a
+// checkpoint. Only the worker writes the private, unlinked staging file.
+// A new scan after a validator change starts with no such file.
+using ReplayFd = std::shared_ptr<const kj::OwnFd>;
 struct ReplayJob {
   Database db;
   Term term;
   Member owner;
   std::weak_ptr<const Member> epoch;
   std::weak_ptr<const Database> attempt;
-  uint32_t emptyPageSize;
-  OpenBoundary::Directory directory;
+  ReplayFd staging = {};
+  struct Input {
+    File file;
+    ListedObject item;
+    ReplayFd output;
+    bool measure;
+  };
+  std::optional<Input> input = {};
+  LocalPosition point{};
+  uint32_t pageSize = 0, pageCount = 0;
 
   bool current() const { return !epoch.expired() && !attempt.expired(); }
 };
 
-// The descriptor owns an unlinked file. No SQLite connection, path or
-// writable handle is published by a worker. A subsequent install must use
-// the original authority on the requesting loop.
+struct ReplayReply {
+  ReplayFd staging;
+  std::optional<ltx::Metadata> metadata;
+  std::optional<ltx::Sidecar> verified;
+};
+
+// Only the completed image can reach the owner. No SQLite connection,
+// pathname or event loop object crosses through the job or its result.
 class ReplayResult {
 public:
-  ReplayResult(VerifiedHistory history, RecoveredImage recovered, kj::OwnFd fd)
-      : history(std::move(history)), recovered(std::move(recovered)),
-        file(std::make_shared<const kj::OwnFd>(kj::mv(fd))) {}
+  ReplayResult(VerifiedHistory history, RecoveredImage recovered, ReplayFd fd)
+      : history(std::move(history)), recovered(std::move(recovered)), file(std::move(fd)) {}
   VerifiedHistory history;
   RecoveredImage recovered;
   kj::Own<kj::ReadableFile> reader() const;
 
 private:
-  std::shared_ptr<const kj::OwnFd> file;
+  ReplayFd file;
 };
 
-std::shared_ptr<const ReplayResult> replayDatabase(const ReplayJob&, ObjectStoreConfig,
+using RunReplay = std::function<kj::Promise<std::shared_ptr<const ReplayReply>>(
+    std::shared_ptr<const ReplayJob>)>;
+
+// Deliver pages to the opener on its own loop. Never call the opener
+// from a worker, or retain the caller's callback in an outstanding job.
+kj::Promise<std::optional<ltx::Metadata>> streamSelected(kj::LowLevelAsyncIoProvider&, ReplayJob&,
+    FileKey, ListedObject, bool measure, ltx::Page, const RunReplay&);
+
+std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob&, ObjectStoreConfig,
     const std::filesystem::path& directory, const std::function<bool()>& held);
 
 }  // namespace coworkerd::data

@@ -149,7 +149,7 @@ public:
   // Brings the object's files up to date (DurableLog::openObject). It promises nothing: reserveObject() does.
   kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       bool background = false, bool waitForRebuild = true);
-  kj::Promise<std::shared_ptr<const data::ReplayResult>> stageDatabase(
+  kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
       std::shared_ptr<const data::ReplayJob>);
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);

@@ -1,6 +1,7 @@
 target_sources(coworkerd-node PRIVATE node/data/open-boundary.c++ node/data/open-image.c++
   node/data/replay-job.c++ node/data/node-opening.c++ node/data/writer-admission.c++ node/data/writer-frames.c++)
-target_sources(coworkerd-durable-channel-test PRIVATE node/data/open-boundary.c++ node/data/open-image.c++
+target_sources(coworkerd-durable-channel-test PRIVATE node/data/lazy-open.c++
+  node/data/open-boundary.c++ node/data/open-image.c++
   node/data/node-opening.c++ node/data/facet-registry.c++ node/data/writer-admission.c++ node/data/writer-frames.c++
   node/data/owner-log.c++ node/data/commit-guard.c++ node/data/uploader.c++ node/data/append-transfer.c++
   node/data/replay-job.c++ node/data/recovered-position.c++ node/data/read-rules.c++
@@ -19,3 +20,12 @@ add_executable(coworkerd-data-ox-open EXCLUDE_FROM_ALL node/data/ox-open-probe.c
   node/data/uploader.c++ node/data/terms.c++ "${GENERATED_DIR}/peer-messages.capnp.h")
 target_link_libraries(coworkerd-data-ox-open PRIVATE coworkerd-data-bucket-history-tests coworkerd-ltx)
 add_dependencies(check coworkerd-data-ox-open)
+
+add_executable(coworkerd-data-opening-image-test EXCLUDE_FROM_ALL
+  node/data/opening-image-test.c++ node/data/lazy-open.c++ node/data/replay-job.c++
+  node/data/recovered-position.c++ node/data/upload-pruning.c++
+  "${GENERATED_DIR}/peer-messages.capnp.h")
+target_link_libraries(coworkerd-data-opening-image-test PRIVATE coworkerd-data-bucket-history-tests coworkerd-ltx)
+add_test(NAME data-opening-image COMMAND coworkerd-data-opening-image-test)
+set_tests_properties(data-opening-image PROPERTIES TIMEOUT 60)
+add_dependencies(check coworkerd-data-opening-image-test)

@@ -74,8 +74,7 @@ public:
     check(proposal);
     KJ_REQUIRE(!busy, "overlapping partner attempt");
     busy = true;
-    switching = &proposal;
-    KJ_DEFER({ switching = nullptr; busy = false; });
+    KJ_DEFER(busy = false);
     const auto& old = refresh.open;
     // A new store adapter has no matched-proposal cache. On retry pin the
     // original bytes before asking it to create the missing start record.
@@ -93,9 +92,13 @@ public:
       co_return (co_await store.start(shard, term)) == Start::OPEN;
     };
     guards.expectedMembers = proposal.decision.members;
-    guards.revalidateProposal = [&](const TermRecord& next) -> kj::Promise<bool> {
+    // A pending commit can become covered during the last release read.
+    // Sample again in the same turn that records a fresh fence.
+    guards.proposalNeeded = [&](const TermRecord& next) {
       return next == proposal.next && eligible(proposal);
     };
+    guards.revalidateProposal = [needed = guards.proposalNeeded](const TermRecord& next)
+        -> kj::Promise<bool> { return needed(next); };
     guards.checkPartners = [&] { return eligible(proposal); };
     co_return co_await switchPartnersWithoutRelease(store, *this, old, proposal.next, std::move(guards));
   }
@@ -111,7 +114,6 @@ private:
   std::optional<PartnerFence> decision;
   bool stopped = false;
   bool busy = false;
-  const Proposal* switching = nullptr;
 
   bool authorized() const {
     return worker.leaseValid() && !released() && worker.selfMember() == refresh.open.owner;
@@ -174,14 +176,8 @@ private:
   }
   void stopConfirming(const TermRecord& old) override {
     KJ_REQUIRE(old == refresh.open && authorized());
-    if (decision) return;
-    KJ_REQUIRE(switching && eligible(*switching), "stale partner selection");
-    PartnerFence fence;
-    const auto& chosen = switching->next.partners;
-    for (auto& id: old.partners) {
-      if (std::ranges::find(chosen, id) == chosen.end()) fence.vacated.push_back(id);
-    }
-    beginPartnerDrain(old, std::move(fence));
+    KJ_REQUIRE(decision.has_value(), "partner stop without a recorded decision");
+    ensureStopped(old);
   }
   kj::Promise<void> uploadAll(TermRecord old) override {
     KJ_REQUIRE(old == refresh.open && decision && authorized(), "unfenced partner drain");

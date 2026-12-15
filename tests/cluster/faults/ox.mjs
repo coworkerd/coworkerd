@@ -227,10 +227,12 @@ export async function oxFirstTerm(binary, keys, {
   let turn = 0;
   let proposal;
   const rotate = writerSockets?.switchPartners === true;
+  const cold = writerSockets?.coldSibling === true;
+  if (cold) assert.ok(!fenced && !rotate, 'cold sizing needs the original live owner');
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  const mode = rotate ? switchMode : fenced ? 'data-port-fenced' :
+  const mode = rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
     writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
@@ -337,6 +339,11 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'cut', ...database, objectId: '0000000000000003' + 'e'.repeat(48),
         last: '1', previousCut: null });
     }
+    if (cold) {
+      expected.push({ kind: 'facet', namespaceId: database.namespaceId, objectId: database.objectId, number: 1 },
+        { kind: 'cut', ...database, number: 1, last: '1', previousCut: null },
+        { kind: 'small-log', ...database, number: 1, last: '2' });
+    }
     expected.push({ kind: 'cut', ...database, last: '1', previousCut: null },
       { kind: 'small-log', ...database, last: '2' });
   }
@@ -344,7 +351,7 @@ export async function oxFirstTerm(binary, keys, {
   for (const entry of expected) {
     assert.deepEqual(authority.find(row =>
       row.parsed?.kind === entry.kind && row.parsed.term === entry.term &&
-      row.parsed.objectId === entry.objectId)?.parsed, entry);
+      row.parsed.objectId === entry.objectId && row.parsed.number === entry.number)?.parsed, entry);
   }
   return records;
 }

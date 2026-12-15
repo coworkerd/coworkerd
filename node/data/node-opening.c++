@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "opening-image.h"
 #include "node-partners.h"
 #include "../durable-log-port.h"
 
@@ -33,7 +34,8 @@ struct JoinedOpen {
   LocalDatabase* slot;
   std::optional<FacetName> facet;
   uint32_t pageSize;
-  kj::ForkedPromise<void> work;
+  bool serving;
+  kj::ForkedPromise<OpenedDatabase> work;
 };
 
 // Publication precedes OPEN. The candidate has no authority to read
@@ -297,6 +299,13 @@ kj::Promise<Takeover> NodePartners::change() {
     // the shard. Never undo an existing drain to do so.
     if (!active()) {
       pending.reset();
+    } else if (result.status == Takeover::UNCHANGED || result.status == Takeover::DRAINING) {
+      // Membership or coverage changed before this proposal was sent.
+      // Retire just the selection. A previous fence still owns its drain.
+      KJ_REQUIRE(!dispatched && held->draining == (result.status == Takeover::DRAINING),
+          "inconsistent partner fence");
+      pending.reset();
+      coverage.progress(original.number, PartnerBlocker::ELIGIBILITY);
     } else if (!dispatched && (result.status == Takeover::INELIGIBLE ||
         (result.status == Takeover::SUPERSEDED && !terms.fenced(pending->next)))) {
       pending.reset();
@@ -346,9 +355,73 @@ void NodeGrant::release(Term term) {
   node->dispatch.release(shard, term);
 }
 
+ObjectSizeHooks NodeGrant::sizeHooks(const NodeImage& source, ObjectSizeHooks hooks, LocalSlot slot,
+    uint32_t emptyPageSize) const {
+  KJ_REQUIRE(live() && source.image && source.writerCurrent && source.writerCurrent() &&
+      source.winner.owner == local && source.winner.shard == shard && slot && hooks.current &&
+      hooks.local && hooks.install && hooks.coldVersion && hooks.update, "incomplete size binding");
+  auto binding = node->openings.find({shard.namespaceId, shard.number});
+  KJ_REQUIRE(binding != node->openings.end() && &binding->second->cuts == source.holder.get() &&
+      binding->second->winner == source.winner, "foreign size inventory");
+  auto grant = std::shared_ptr<NodeGrant>(new NodeGrant(node, shard, local, objects, eligible, record));
+  auto object = source.image->history.database().object;
+  Term term{WRITE_GENERATION, source.winner.number};
+  auto allowed = [grant, object, term, current = std::move(hooks.current), writer = source.writerCurrent] {
+    return grant->live() && writer() && current(object, term, grant->registration().tenantId);
+  };
+  hooks.current = [grant, object, term, allowed](const Object& other, Term epoch, std::string_view tenant) {
+    return other == object && epoch == term && tenant == grant->registration().tenantId && allowed();
+  };
+  hooks.facets = [grant, object, allowed](Object scope) -> kj::Promise<std::vector<Database>> {
+    KJ_REQUIRE(scope == object && allowed(), "unrelated size inventory");
+    FacetRegistry<ObjectStore> registry(grant->objects, object, grant->node->peers.bucket(), allowed);
+    co_return co_await registry.unmarked();
+  };
+  hooks.cold = [grant, object, term, allowed, slot = std::move(slot), emptyPageSize](
+      Database db, Term epoch) -> kj::Promise<DatabaseSize> {
+    KJ_REQUIRE(db.object == object && epoch == term && allowed(), "unrelated cold database");
+    KJ_REQUIRE(bool(grant->retainedOwners()) && !grant->node->pendingSizes.contains(databasePrefix(db)),
+        "missing local recovery size");
+    std::optional<FacetName> facet;
+    if (db.number) {
+      // Resolve the exact parent/name pair again in the normal first-open
+      // gate. A colliding name or an unconfirmed deletion cannot count as
+      // an empty sibling.
+      auto response = co_await grant->objects.get(key(FacetKey{db, false}));
+      KJ_REQUIRE(allowed() && response.status == 200, "missing cold facet registration");
+      facet = decodeFacet(response.bytes, grant->node->peers.bucket().format);
+      KJ_REQUIRE(facet.has_value() && facet->parent < db.number, "invalid cold facet binding");
+    }
+    auto local = slot(db);
+    KJ_REQUIRE(bool(local) && allowed(), "missing local slot for cold database");
+    NodeOpen request{db, term, emptyPageSize, std::move(local), std::move(facet), {}};
+    auto measured = co_await grant->measureDatabase(std::move(request));
+    KJ_REQUIRE(allowed() && measured.cut.term <= term, "expired cold inventory");
+    // A cold suffix is already independently recoverable in the bucket.
+    // Owners with any local debt must have contributed their SizeHistory
+    // through hooks.local. Never substitute this measurement for one.
+    DatabaseSize size{db, term, measured.cut.start, measured.position.through,
+        measured.position.through ? measured.pageSize : emptyPageSize, measured.pageCount,
+        uint64_t(measured.pageSize) * measured.pageCount};
+    KJ_REQUIRE(size.charge().has_value(), "unverified cold database size");
+    co_return size;
+  };
+  return hooks;
+}
+
 kj::Promise<void> NodeGrant::openDatabase(NodeOpen request) {
+  KJ_REQUIRE(bool(request.prepare), "missing local installation");
+  return joinOpening(std::move(request)).ignoreResult();
+}
+
+kj::Promise<OpenedDatabase> NodeGrant::measureDatabase(NodeOpen request) {
+  KJ_REQUIRE(!request.prepare && !request.peer, "cold measurement cannot install an owner");
+  return joinOpening(std::move(request));
+}
+
+kj::Promise<OpenedDatabase> NodeGrant::joinOpening(NodeOpen request) {
   auto it = node->openings.find({shard.namespaceId, shard.number});
-  KJ_REQUIRE(live() && it != node->openings.end() && request.slot && request.prepare &&
+  KJ_REQUIRE(live() && it != node->openings.end() && request.slot &&
       bool(request.db.number) == request.facet.has_value(), "missing OPEN or database binding");
   auto held = it->second;
   KJ_REQUIRE(!held->draining && held->winner.owner == local && held->cuts.owns(request.db, request.term) &&
@@ -362,7 +435,7 @@ kj::Promise<void> NodeGrant::openDatabase(NodeOpen request) {
     // predicate and registration until all joined callers have left.
     auto copy = std::unique_ptr<NodeGrant>(new NodeGrant(node, shard, local, objects, eligible, record));
     opening = std::make_shared<JoinedOpen>(JoinedOpen{request.slot.get(), request.facet, request.emptyPageSize,
-        copy->recover(held, std::move(request)).attach(std::move(copy)).fork()});
+        bool(request.prepare), copy->recover(held, std::move(request)).attach(std::move(copy)).fork()});
     pending = opening;
   } else {
     KJ_REQUIRE(opening->slot == request.slot.get() && opening->facet == request.facet &&
@@ -373,10 +446,18 @@ kj::Promise<void> NodeGrant::openDatabase(NodeOpen request) {
     if (pos != held->pending.end() && opening.use_count() == 1 && pos->second.lock() == opening)
       held->pending.erase(pos);
   });
-  co_await opening->work.addBranch();
+  auto result = co_await opening->work.addBranch();
+  if (!opening->serving && request.prepare) {
+    // A read-only walk has established the cut, but cannot install an
+    // image. Retire just that walk, then start or join the serving pass.
+    auto pos = held->pending.find(key);
+    if (pos != held->pending.end() && pos->second.lock() == opening) held->pending.erase(pos);
+    co_return co_await joinOpening(std::move(request));
+  }
+  co_return result;
 }
 
-kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen request) {
+kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen request) {
   const auto& db = request.db;
   auto term = request.term;
   auto alive = [&] {
@@ -409,25 +490,41 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
       KJ_REQUIRE(found == db && admitted(), "changed facet binding");
     }
   };
-  BucketOpenStore<ObjectStore> store(objects, *request.slot, db, term, node->peers.bucket(), latest, held->cuts);
+  const bool observed = bool(request.observe);
   OpenBoundary boundary(db, term, held->cuts, *request.slot, marker, std::move(request.observe));
-  auto directory = co_await boundary.select(store);
+  co_await boundary.emit({"first-open"});
+  co_await marker();
+  auto attempt = std::make_shared<const Database>(db);
+  OpeningImage privateImage(*request.slot, held->cuts, {db, term, local, node->peers.ticket(local), attempt},
+      request.emptyPageSize, !request.prepare, admitted,
+      [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); });
+  OpenInputs inputs{{node->recovery.scratch, record.tenantId},
+    [&](FileKey file, ListedObject item, const ltx::Codec& codec, ltx::Page page) {
+      return privateImage.read(node->recovery.io, std::move(file), std::move(item), codec, std::move(page));
+    }
+  };
+  if (observed) {
+    inputs.cut = [&](FileKey file, bool after) {
+      return boundary.emit({after ? "cut-after" : "cut-before", key(file), {}, 0, 0, file.file.start});
+    };
+  }
+  BucketOpenStore<ObjectStore> store(objects, privateImage, db, term, node->peers.bucket(), latest,
+      held->cuts, std::move(inputs));
+  // Only this live holder can supply an earlier cut. A new acquisition
+  // has an empty table and cannot reuse a previous process's decision.
+  if (!request.prepare) {
+    auto measured = co_await data::measureDatabase(store, privateImage, db, term,
+        Handoff::SAME_PROCESS, bucketReadRules(), ltx::codec());
+    KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
+    co_return measured;
+  }
+  auto position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
+      bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
+    privateImage.install(logs, plan);
+  });
+  auto staged = privateImage.result(position);
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");
-  if (!request.slot->continuousSinceCut()) {
-    request.slot->rememberCut(*cut);
-    request.slot->acknowledgeCut(*cut);
-  }
-
-  auto attempt = std::make_shared<const Database>(db);
-  auto job = std::make_shared<const ReplayJob>(ReplayJob{db, term, local, node->peers.ticket(local),
-      attempt, request.emptyPageSize, std::move(directory)});
-  auto staged = co_await node->port.stageDatabase(job);
-  KJ_REQUIRE(co_await latest(term) && admitted(), "expired database replay");
-  if (db.number) {
-    auto deleted = co_await store.facetDeleted({db, true});
-    KJ_REQUIRE(!deleted && admitted(), "deleted during replay");
-  }
   auto served = std::make_shared<bool>(false);
   auto attachment = std::make_shared<Attachment>();
   auto current = [served, attachment, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
@@ -470,15 +567,15 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   };
   image.attachOwner = [access = std::shared_ptr<NodeGrant>(
       new NodeGrant(node, shard, local, objects, eligible, record)),
-      capture = std::weak_ptr(job), files, attachment, current, served, slot = std::weak_ptr(request.slot),
+      capture = std::weak_ptr(privateImage.window()), db, files, attachment, current, served, slot = std::weak_ptr(request.slot),
       staged, held, term, facet = request.facet, peer = std::move(request.peer)](
           std::shared_ptr<OwnerIO> io, std::shared_ptr<NodeUploadBudget> budget, PendingLimits limits,
           UploadPolicy policy, PublicationHooks hooks) {
     auto opening = capture.lock();
     auto local = slot.lock();
-    KJ_REQUIRE(attachment->preparing && !attachment->attempted && !*served && opening && opening->current() &&
+    KJ_REQUIRE(attachment->preparing && !attachment->attempted && !*served && opening &&
         access->live() && local && io && budget && budget == access->uploadBudget() &&
-        !held->draining && held->cuts.owns(opening->db, term),
+        !held->draining && held->cuts.owns(db, term),
         "obsolete or duplicate owner attachment");
     attachment->attempted = true;
     // A partner change stops confirmations synchronously. Keep the old
@@ -499,7 +596,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
         std::move(budget), nullptr});
     std::shared_ptr<OwnerDelivery> outbound;
     if (!held->winner.partners.empty()) {
-      outbound = std::make_shared<OwnerDelivery>(opening->db, held->winner, access->node->peers.bucket(),
+      outbound = std::make_shared<OwnerDelivery>(db, held->winner, access->node->peers.bucket(),
           OwnerDelivery::Hooks{peer, current,
         [node = access->node](std::shared_ptr<const OwnerTransfer> request) {
           return node->port.transfer(std::move(request));
@@ -520,7 +617,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
     }
     storage->stream = std::make_unique<OwnerStream>(staged->history, held->winner, facet, held->cuts,
         access->objects, access->node->peers.bucket(), *storage->disk, *storage->budget, limits, policy,
-        std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized), files,
+        std::move(hooks), staged->recovered, *opening, std::move(authorized), files,
         std::move(outbound));
     auto result = std::shared_ptr<OwnerStream>(storage, storage->stream.get());
     attachment->budget = storage->budget;
@@ -529,7 +626,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   };
   {
     KJ_DEFER(attachment->preparing = false);
-    co_await request.prepare(std::move(image), job->directory.objects);
+    co_await request.prepare(std::move(image), *privateImage.window());
   }
   KJ_REQUIRE(admitted(), "lost database while preparing local storage");
   auto ownerStream = attachment->stream.lock();
@@ -539,13 +636,14 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
     co_await files(std::move(base));
     KJ_REQUIRE(admitted(), "owner expired while preparing the journal");
   }
-  request.slot->save(verifiedPosition(staged->history));
-  co_await boundary.serve(store, staged->history, admitted);
+  co_await boundary.serve(store, staged->history, admitted, [&] { privateImage.publish(); });
   KJ_REQUIRE(admitted(), "lost authority while serving");
   if (ownerStream) {
     KJ_REQUIRE(held->owners.emplace(key, ownerStream).second, "duplicate live owner");
   }
   *served = true;
+  auto& last = staged->history.boundary();
+  co_return OpenedDatabase{position, *cut, last ? last->pageSize : 0, last ? last->pageCount : 0};
 }
 
 }  // namespace coworkerd::data

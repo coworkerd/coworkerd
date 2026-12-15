@@ -9,6 +9,10 @@
 namespace coworkerd::data {
 
 struct NodeOpen;
+struct OpenedDatabase;
+struct NodeImage;
+struct ObjectSizeHooks;
+class LocalDatabase;
 
 // Use the node-wide registry shared with NamespaceDispatch. The caller
 // supplies its process fence. Only the node can prove a candidate's
@@ -116,6 +120,13 @@ public:
   }
 
   kj::Promise<void> openDatabase(NodeOpen request);
+  // A cold sibling uses the same slot and cut but has no prepare callback.
+  kj::Promise<OpenedDatabase> measureDatabase(NodeOpen request);
+  // Keep the local inventory, reservations and cold ledger on CONTROL.
+  // The caller supplies its unique local slot and serializes binding
+  // changes and settlements with ObjectSize.
+  using LocalSlot = std::function<std::shared_ptr<LocalDatabase>(const Database&)>;
+  ObjectSizeHooks sizeHooks(const NodeImage&, ObjectSizeHooks, LocalSlot, uint32_t emptyPageSize) const;
   void release(Term term);
 
 private:
@@ -125,7 +136,8 @@ private:
   bool canAcquire(const TermRecord&) const;
   bool stopped(const TermRecord&) const;
   void rememberOpen(const TermRecord& proposal);
-  kj::Promise<void> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);
+  kj::Promise<OpenedDatabase> joinOpening(NodeOpen request);
+  kj::Promise<OpenedDatabase> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);
 
   NodeGrant(std::shared_ptr<NodeControl> node, Shard shard, Member local, ObjectStore& objects,
       std::function<bool()> eligible, state::NamespaceRegistration record)

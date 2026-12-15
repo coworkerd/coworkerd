@@ -24,17 +24,32 @@ struct ProbeSlot final: LocalDatabase {
     KJ_REQUIRE(intent == file);
     answered = file;
   }
-  bool continuousSinceCut() const override { return answered.has_value(); }
-  std::optional<LocalPosition> recorded() override {
-    if (!position || !position->through) return {};
-    return position;
+  std::optional<File> answeredCut() const override { return answered; }
+  std::optional<LocalCheckpoint> checkpointed;
+  std::optional<LocalCheckpoint> recorded() override { return checkpointed; }
+  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
+    return std::optional<PinnedImage>{};
   }
-  bool truncateAndVerify(LocalPosition) override { return false; }
-  void reset() override { KJ_FAIL_REQUIRE("unexpected prior image"); }
-  kj::Promise<Verification> apply(FileKey, const ltx::Codec&) override {
-    KJ_FAIL_REQUIRE("the staged worker owns certificate and page verification");
+  void reset() override { KJ_FAIL_REQUIRE("worker stages the private image"); }
+  void stagePage(uint32_t, std::string_view) override { KJ_FAIL_REQUIRE("worker stages pages"); }
+  void finishFile(uint32_t, uint32_t) override { KJ_FAIL_REQUIRE("worker finishes files"); }
+  kj::Promise<void> checkpoint() override { KJ_FAIL_REQUIRE("worker checkpoints"); }
+  void save(LocalCheckpoint value, ltx::Sidecar sums) override {
+    KJ_REQUIRE(value.position.through == 0 ? !value.endpoint && sums.checksums.empty() :
+        value.endpoint && value.endpoint->pageSize == sums.pageSize &&
+        value.endpoint->pageCount == sums.checksums.size() &&
+        value.endpoint->checksum == value.position.checksum &&
+        ltx::databaseChecksum(sums.pageSize, sums.checksums) == value.position.checksum);
+    position = value.position;
+    if (position->through) checkpointed = std::move(value);
+    else checkpointed.reset();
   }
-  void save(LocalPosition value) override { position = value; }
+  void evict() override {
+    checkpointed.reset();
+    position.reset();
+    served = false;
+  }
+  void save(LocalPosition value) { position = value; }
   void serve() override {
     KJ_REQUIRE(position.has_value() && position->term <= term && answered && !served);
     KJ_REQUIRE(position->through ? position->term.number != 0 : position->term == Term{});

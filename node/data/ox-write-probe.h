@@ -65,11 +65,12 @@ struct GuardedWrite {
   OwnerWrites writes;
   KernelWrite request{};
 
+  using BindSizes = std::function<ObjectSizeHooks(ObjectSizeHooks)>;
   GuardedWrite(const VerifiedHistory& image, const FileKey& cut, ShardOpenings& holder,
       OwnerStream& stream, const UploadPolicy& policy, kj::WaitScope& wait,
-      std::string tenant = "fixture", bool fileOffer = true)
+      std::string tenant = "fixture", bool fileOffer = true, BindSizes bind = {})
       : history(stream.sizes()),
-        sizes(cut.database.object, cut.file.term, tenant, hooks(holder)),
+        sizes(cut.database.object, cut.file.term, tenant, bind ? bind(hooks(holder)) : hooks(holder)),
         writes(history, sizes, growth, stream.owner(),
             PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
             [&stream](uint64_t frames) { return stream.recordBytes(frames); },
@@ -98,13 +99,15 @@ struct GuardedWrite {
     h.current = [this, &holder](auto&, Term term, auto) {
       return holder.owns(history.current().database, term);
     };
-    // This fixture provisions only the root and never creates facets.
+    // The standalone root probe has no catalog. Node tests bind the actual registry.
     h.facets = [](Object) -> kj::Promise<std::vector<Database>> { return std::vector<Database>{}; };
     h.local = [this](auto&) { return std::vector{history.current()}; };
     h.coldVersion = [this](auto& ns) { return growth.coldVersion(ns); };
     h.install = [this](auto& object, auto, auto, auto charges) {
-      KJ_REQUIRE(charges.size() == 1 && charges.contains(0));
-      growth.loadVerifiedObject(object, {{0, charges.at(0).currentBytes}});
+      KJ_REQUIRE(charges.contains(0));
+      std::vector<std::pair<uint32_t, uint64_t>> live;
+      for (auto& [number, charge]: charges) live.emplace_back(number, charge.currentBytes);
+      growth.loadVerifiedObject(object, live);
     };
     h.update = [this](auto& db, auto charge) {
       return growth.databaseBytes(db) == charge.currentBytes;

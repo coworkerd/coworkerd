@@ -39,7 +39,7 @@
 // unclean.
 namespace coworkerd {
 
-namespace data { struct ReplayJob; class ReplayResult; struct OwnerFileJob; struct OwnerFileReply; struct OwnerInventory; }
+namespace data { struct ReplayJob; struct ReplayReply; struct OwnerFileJob; struct OwnerFileReply; struct OwnerInventory; }
 class DurableRootGuard;
 
 struct SegmentReadStats;  // node/recovery-history.h
@@ -412,7 +412,7 @@ public:
   void leaseSettled();
   // Stage only. The requesting loop checks the winning term and
   // namespace again before it can publish the worker's private file.
-  kj::Promise<std::shared_ptr<const data::ReplayResult>> stageDatabase(
+  kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
       std::shared_ptr<const data::ReplayJob> job);
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> restoreJournals();
   bool holdsDataEpoch(uint64_t epoch) const;

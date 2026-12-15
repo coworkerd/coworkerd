@@ -1278,6 +1278,10 @@ private:
 class DurableLog::RebuildFileWorkers {
 public:
   explicit RebuildFileWorkers(size_t concurrency): concurrency(concurrency) {}
+
+  // In-flight page producers can be waiting for a reader on CONTROL.
+  // Do not wait for that loop during shutdown.
+  bool running() const { return !stopping.load(); }
   ~RebuildFileWorkers() {
     stop();
     for (auto& thread : threads) thread.join();
@@ -1360,7 +1364,7 @@ private:
   std::condition_variable ready;
   std::list<Job> jobs;
   std::set<std::string> activeObjects;
-  bool stopping = false;
+  std::atomic<bool> stopping = false;
   std::vector<std::thread> threads;
 };
 
@@ -6821,16 +6825,18 @@ kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
   });
 }
 
-kj::Promise<std::shared_ptr<const data::ReplayResult>> DurableLog::stageDatabase(
+kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
     std::shared_ptr<const data::ReplayJob> job) {
   KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
       "expired or unrelated database recovery");
   auto name = data::databasePrefix(job->db);
-  return runRebuildFileJob(name, [job = std::move(job), lease = lease,
+  if (!rebuildFileWorkers)
+    rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
+  return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
       root = settings.stackDirectory, config = workerStoreConfig]() mutable {
     return data::replayDatabase(*job, std::move(config), root, [&] {
-      return lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+      return pool->running() && lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
     });
   });
 }

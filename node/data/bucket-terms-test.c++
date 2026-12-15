@@ -98,6 +98,7 @@ struct Store {
   std::vector<Member> current = original;
   std::function<kj::Promise<void>()> queued = [] { return kj::READY_NOW; };
   std::function<void()> afterRead = [] {};
+  std::function<void()> atRelease = [] {};
   unsigned writes = 0, reads = 0, lists = 0, markers = 0, checks = 0;
   std::map<std::string, std::string> bucket;
   std::function<kj::Promise<void>()> onWrite = [] { return kj::READY_NOW; };
@@ -117,6 +118,7 @@ struct Store {
   }
   kj::Promise<ObjectResponse> get(std::string path) {
     ++reads;
+    if (path == name(1, EpochKey::RELEASED)) atRelease();
     if (expireOnRead) live = false;
     if (unavailable) return ObjectResponse{503, {}};
     if (!bucket.contains(path)) return ObjectResponse{404, missing};
@@ -512,11 +514,17 @@ void liveDrain(kj::WaitScope& wait) {
     SizeHistory::Change commit(history, 4096, 1);
     commit.commit();
     auto stale = owner.propose(nonce, 11).value();
-    expect(stale.next.partners.empty() &&
-        history.confirmed(db, term, 1), "missing first silence decision");
-    bool won = false;
-    try { won = run(stale).wait(wait); } catch (const kj::Exception&) {}
-    expect(!won && !owner.fence() && !worker.stops && !store.writes,
+    expect(stale.next.partners.empty(), "missing first silence decision");
+    bool covered = false;
+    store.atRelease = [&] { covered = history.confirmed(db, term, 1); };
+    if (direct) {
+      auto result = owner.change(terms, stale).wait(wait);
+      expect(result.status == Takeover::UNCHANGED, "mistook coverage for displacement");
+    } else {
+      expect(!run(stale).wait(wait), "switched after coverage");
+    }
+    store.atRelease = [] {};
+    expect(covered && !owner.fence() && !terms.fenced(old) && !worker.stops && !store.writes,
         "used a stale write after coverage");
     view.links[0].announcedStop = true;
     owner.stopping();
@@ -585,9 +593,9 @@ void linkNotices() {
       "lost a new partner's stop before OPEN");
 
   PartnerLinks recovering(next, timing, [&] { return now; }, [] {});
-  recovering.membership({self});
+  recovering.membership(original);
   now += 1004;
-  recovering.membership({self});
+  recovering.membership(original);
   auto pending = recovering.bind(4, {}).sample();
   pending.writesPending = true;
   expect(planPartners(next, pending).change == PartnerChange::KEEP,
@@ -596,10 +604,16 @@ void linkNotices() {
   pending.links = recovering.bind(4, {}).sample().links;
   expect(planPartners(next, pending).change == PartnerChange::REPLACE,
       "forgot silence across membership reads");
+  recovering.membership({self});
   recovering.membership(original);
   recovering.connection({self, peer, 8, true}, true);
   expect(!recovering.bind(4, {}).sample().links.at(0).newToShard,
       "treated a missing recorded partner as a newcomer");
+  recovering.membership({self});
+  auto dropped = recovering.bind(4, {}).sample();
+  dropped.writesPending = true;
+  expect(planPartners(next, dropped).change == PartnerChange::REPLACE,
+      "waited for connection silence after a membership drop");
 }
 
 void controlEvents(kj::WaitScope& wait) {

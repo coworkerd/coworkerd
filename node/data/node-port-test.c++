@@ -266,7 +266,7 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
     slot->term = grantTerm;
     auto prepare = [&](NodeImage image, std::span<const ListedObject> listing) -> kj::Promise<void> {
       KJ_REQUIRE(image.holder == initial.holder && image.cut == sent && image.winner.number == next.number &&
-          !image.image->history.plan().through && listing.size() == 1);
+          !image.image->history.plan().through && listing.empty());
       co_return;
     };
     auto observe = [&](OpenEvent event) -> kj::Promise<void> {
@@ -484,7 +484,8 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   KJ_REQUIRE(worker.stops == 1 && !reopened.writerCurrent() && stale.has_value() &&
       stale->partners.size() == 2);
   links.connection({self, {"later", 1}, 2, false});
-  KJ_REQUIRE(binding->change().wait(wait).status == Takeover::SUPERSEDED && binding->active() &&
+  KJ_REQUIRE(binding->change().wait(wait).status == Takeover::DRAINING && binding->active() &&
+      !reopened.writerCurrent() && worker.stops == 1 &&
       reopened.holder->answeredCut(db) == reopened.cut && !dispatches && !worker.uploads);
   // A new eligible choice gets fresh bytes. The stale plan did not
   // transfer ownership or release the stopped term.
@@ -581,7 +582,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
         result->recovered.sidecar.checksums.size() == meta.pageCount &&
         file->stat().size == uint64_t(meta.pageCount) * meta.pageSize);
     if (++preparations == 1) {
-      KJ_REQUIRE(!meta.through && !meta.checksum && !meta.pageCount && meta.pageSize == 4096 && listing.size() == 1);
+      KJ_REQUIRE(!meta.through && !meta.checksum && !meta.pageCount && meta.pageSize == 4096 && listing.empty());
       empty = kj::mv(file);
       delivery = std::make_shared<probe::Delivery>(*slot, directory, *KJ_ASSERT_NONNULL(empty), receipt,
           PublicationPoint{{db, term, 0, meta.pageSize, 0}, 0});
@@ -596,7 +597,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       KJ_REQUIRE(std::get<Refusal>(stream->owner().reserve(1)) == Refusal::TERM_INACTIVE);
       initial = std::move(opening);
     } else {
-      KJ_REQUIRE(meta.through == 2 && meta.pageCount > 1 && meta.checksum == published && listing.size() == 2);
+      KJ_REQUIRE(meta.through == 2 && meta.pageCount > 1 && meta.checksum == published &&
+          listing.size() == 1 && listing.front().key == key(FileKey{db, result->history.plan().logs.at(0)}));
       if (writer && !revoke) std::cout << "ox-replayed " << meta.checksum << std::endl;
       if (!revoke) {
         auto copy = directory.openFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
@@ -630,9 +632,19 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   slot = std::make_shared<ProbeSlot>();
   auto second = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(bool(budget) && second->uploadBudget() == budget && grant.retainedOwners()->streams.empty());
+  auto cold = [&] {
+    auto r = request();
+    r.prepare = {};
+    r.peer = {};
+    return r;
+  };
   auto first = grant.openDatabase(request());
   auto joined = second->openDatabase(request());
+  auto measuring = second->measureDatabase(cold());
   kj::mv(joined).wait(wait);
+  auto emptySize = kj::mv(measuring).wait(wait);
+  KJ_REQUIRE(emptySize.cut == cut && emptySize.position == LocalPosition{} &&
+      !emptySize.pageSize && !emptySize.pageCount, "cold sibling did not join the opening");
   kj::mv(first).wait(wait);
   KJ_REQUIRE(slot->served && slot->position.has_value() && !slot->recorded() && slot->position->term == Term{} &&
       preparations == 1 && serves == 1 && attempts == 1);
@@ -650,8 +662,32 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     // shipper messages on a separate socket. No files mediate admission.
     auto admission = writer->wrapSocketFd(kj::OwnFd(3));
     auto shipper = writer->wrapSocketFd(kj::OwnFd(4));
+    Database sibling{db.object, 1};
+    auto siblingSlot = std::make_shared<ProbeSlot>();
+    siblingSlot->term = term;
+    unsigned visits = 0;
+    if (mode == "data-port-cold") {
+      FacetRegistry<ObjectStore> registry(objects, db.object, initial->expected, initial->writerCurrent);
+      KJ_REQUIRE(registry.resolve({0, "child"}, FacetAccess::CREATE).wait(wait) == sibling);
+    }
+    auto bind = [&](ObjectSizeHooks hooks) {
+      return grant.sizeHooks(*initial, std::move(hooks), [&](const Database& other) {
+        KJ_REQUIRE(other == sibling && mode == "data-port-cold");
+        ++visits;
+        return siblingSlot;
+      }, 4096);
+    };
     probe::GuardedWrite guard(initial->image->history, {db, cut}, *initial->holder, *stream, policy, wait,
-        grant.registration().tenantId, false);
+        grant.registration().tenantId, false, bind);
+    if (mode == "data-port-cold") {
+      KJ_REQUIRE(visits == 1 && siblingSlot->answered == cut && !siblingSlot->served &&
+          !siblingSlot->position && guard.sizes.prepared(sibling) &&
+          guard.growth.databaseBytes(sibling) == 0 && guard.sizes.siblingReserve(db) == 0);
+      guard.sizes.prepare().wait(wait);
+      KJ_REQUIRE(visits == 1);
+    } else {
+      KJ_REQUIRE(!visits);
+    }
     auto channel = serveWriter(*initial, {23, db, "obj", db.object.objectId, {}}, guard.writes,
         guard.history, guard.sizes, stream->owner(), kj::mv(admission), kj::mv(shipper),
         [&] {
@@ -747,11 +783,55 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   delivery.reset();
   slot = std::make_shared<ProbeSlot>();
   KJ_REQUIRE(!initial->writerCurrent());
-  second->openDatabase(request()).wait(wait);
+  // A cold measurement alone does not install SQLite or an uploader.
+  auto measured = second->measureDatabase(cold()).wait(wait);
+  KJ_REQUIRE(measured.cut == cut && measured.position.term == term && measured.position.through == 2 &&
+      measured.position.checksum == published && measured.pageSize == 4096 && measured.pageCount > 1 &&
+      !slot->served && !slot->recorded() && !slot->position && preparations == 1 && serves == 1);
+  // Serving requests queued behind a cold walk share one following
+  // installation, even across grants. They must never publish the walk.
+  auto walk = second->measureDatabase(cold());
+  auto warm = grant.openDatabase(request());
+  auto again = second->openDatabase(request());
+  KJ_REQUIRE(kj::mv(walk).wait(wait).position == measured.position);
+  kj::mv(warm).wait(wait);
+  kj::mv(again).wait(wait);
+  auto saved = slot->recorded();
+  KJ_REQUIRE(saved.has_value() && saved->position == measured.position && saved->endpoint &&
+      saved->endpoint->key.database == db && saved->endpoint->key.file.term == term &&
+      saved->endpoint->key.file.end == 2 && saved->endpoint->checksum == published &&
+      saved->endpoint->pageSize == measured.pageSize && saved->endpoint->pageCount == measured.pageCount &&
+      saved->endpoint->bytes && !saved->endpoint->etag.empty());
   KJ_REQUIRE(slot->served && slot->position->through == 2 && slot->position->term == term &&
       slot->term == serving && preparations == 2 && serves == 2 && attempts == 1);
 
   KJ_REQUIRE(reopened.has_value() && stream->accepting() && reopened->writerCurrent());
+  if (mode == "data-port-cold") {
+    // The original writer has exited and its account is gone. Seed the
+    // cold sibling with the same two real commits under its answered cut.
+    // A fresh account must count both images without opening sibling SQL.
+    Database sibling{db.object, 1};
+    auto log = File{File::SMALL_LOG, 1, 2, term};
+    auto copy = objects.get(key(FileKey{db, log})).wait(wait);
+    KJ_REQUIRE(copy.status == 200 && objects.createOnce(key(FileKey{sibling, log}), copy.bytes).wait(wait).created);
+    auto coldSlot = std::make_shared<ProbeSlot>();
+    coldSlot->term = term;
+    unsigned visits = 0;
+    probe::GuardedWrite rebuilt(reopened->image->history, {db, cut}, *reopened->holder,
+        *stream, policy, wait, grant.registration().tenantId, false, [&](ObjectSizeHooks hooks) {
+      return grant.sizeHooks(*reopened, std::move(hooks), [&](const Database& other) {
+        KJ_REQUIRE(other == sibling);
+        ++visits;
+        return coldSlot;
+      }, 4096);
+    });
+    auto bytes = uint64_t(measured.pageSize) * measured.pageCount;
+    KJ_REQUIRE(bytes && visits == 1 && !coldSlot->served && !coldSlot->position &&
+        rebuilt.growth.databaseBytes(db) == bytes && rebuilt.growth.stats().evictedDatabases == 1 &&
+        rebuilt.growth.objectBytes(db.object) == bytes * 2 &&
+        rebuilt.growth.localTenantBytes(grant.registration().tenantId) == bytes * 2 &&
+        rebuilt.sizes.prepared(sibling) && !rebuilt.sizes.siblingReserve(db) && reopened->writerCurrent());
+  }
   auto recovered = OwnerFiles(*records(), db, serving, scope.number).evidence();
   KJ_REQUIRE(recovered.registered && recovered.published == 2 &&
       recovered.exposed == (serving == term ? 2 : 0), "wrong evidence after reopen");
@@ -815,7 +895,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   revoke = true;
   slot = std::make_shared<ProbeSlot>();
   refused(grant.openDatabase(request()), wait);
-  KJ_REQUIRE(preparations == 3 && serves == 3 && !slot->served && attempts == 1);
+  KJ_REQUIRE(preparations == 3 && serves == 3 && !slot->served && !slot->recorded() && attempts == 1);
   grant.release(serving);
   KJ_REQUIRE(!initial->holder->owns(db, serving) && !initial->holder->answeredCut(db));
 }
@@ -829,7 +909,7 @@ void nodePortTest(std::string_view mode) {
   bool race = mode == "data-port-race";
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
   bool rotate = mode == "data-port-switch" || loss;
-  bool writer = mode == "data-port-writer" || mode == "data-port-fenced" || rotate;
+  bool writer = mode == "data-port-writer" || mode == "data-port-cold" || mode == "data-port-fenced" || rotate;
   bool opening = mode == "data-port-open" || writer;
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
@@ -899,7 +979,9 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(!fail, "fixture marker failure");
     if (bucket) { KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member))); }
   };
-  DataHooks hooks{expected, marker, dispatch, catalog};
+  OpenScratch scratch(8u << 20, 4u << 20);
+  NodeRecovery recovery{*io.lowLevelProvider, scratch};
+  DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   {
     DurableLogPort blocked({"owner", "one", root, {}}, config, timer, membership, lease, {});
     bindDataHooks(shards, blocked, alarms, hooks);
@@ -987,7 +1069,7 @@ void nodePortTest(std::string_view mode) {
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
         DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {}, {&auth});
-        bindDataHooks(replacement, nextPort, alarms, {expected, marker, freshDispatch, catalog});
+        bindDataHooks(replacement, nextPort, alarms, {expected, marker, freshDispatch, catalog, recovery});
         nextPort.start(2).wait(wait);
         auto fresh = replacement.dataGrant(scope).wait(wait);
         auto restored = fresh->retainedOwners();
