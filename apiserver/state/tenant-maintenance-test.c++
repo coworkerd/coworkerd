@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <functional>
 #include <map>
 #include <set>
@@ -35,7 +36,7 @@ bool mentions(const kj::Exception& error, std::string_view text) {
   return std::string_view(error.getDescription().cStr()).find(text) != std::string_view::npos;
 }
 
-constexpr uint64_t AGE = 100, OLD = 1000, WINDOW = 50;
+constexpr uint64_t AGE = 100, OLD = 10000, WINDOW = 50;
 const std::string writerA(16, 'a'), writerB(16, 'b');
 std::string nsid(char c) { return std::string(64, c); }
 std::string tag(const std::string& id) { return id.substr(0, 1); }
@@ -72,13 +73,23 @@ struct Bucket {
   std::map<std::string, uint64_t> hints;
   std::set<std::string> tenants, deleted;
   std::map<std::string, CodeObject> content;
-  std::map<std::string, uint64_t> ages;  // store age by key
   std::map<std::string, NamespaceRegistration> namespaces;
   std::set<std::string> marks, nonempty;
+  // One clock for store ages and local elapsed time. Ages grow with it.
+  // With wholeSeconds the store reports Date minus Last-Modified, both
+  // truncated to whole seconds.
+  uint64_t now = 0;
+  bool wholeSeconds = false;
+  std::map<std::string, int64_t> written;  // store write time by key
+  void setAge(const std::string& name, uint64_t age) { written[name] = int64_t(now) - int64_t(age); }
+  uint64_t age(const std::string& name) {
+    auto second = [&](int64_t t) { return wholeSeconds ? (t >= 0 ? t / 1000 : -((999 - t) / 1000)) * 1000 : t; };
+    return uint64_t(second(int64_t(now)) - second(written[name]));
+  }
 
   void put(const CodeObject& o, uint64_t age = OLD) {
     content.insert_or_assign(key(o.key), o);
-    ages[key(o.key)] = age;
+    setAge(key(o.key), age);
   }
   void deploy(const Version& v, uint64_t age = OLD) {
     put(v.script, age);
@@ -101,7 +112,7 @@ struct Bucket {
   void registerNamespace(const std::string& id, const std::string& tenant, uint64_t age = OLD,
       NamespaceRegistration::Kind kind = NamespaceRegistration::CLASS) {
     namespaces.insert_or_assign(id, NamespaceRegistration{id, tenant, kind, 1024, 1});
-    ages[key(NamespaceKey{id, false})] = age;
+    setAge(key(NamespaceKey{id, false}), age);
   }
   void purgeTenant(const std::string& tenant) {
     deleted.insert(tenant);
@@ -153,7 +164,6 @@ struct Trace {
 struct Storage final: TenantStorage {
   Bucket& b;
   Trace& io;
-  uint64_t elapsed = 0;
   size_t pageSize = 100;
   Storage(Bucket& b, Trace& io): b(b), io(io) {}
   kj::Promise<void> checkWriter() override { co_await io.visit("writer check"); }
@@ -194,7 +204,7 @@ struct Storage final: TenantStorage {
   }
   kj::Promise<TenantPage> list(std::string, uint32_t) override { KJ_UNREACHABLE; }
   uint64_t sweepAgeMs() const override { return AGE; }
-  uint64_t monotonicMs() const override { return elapsed; }
+  uint64_t monotonicMs() const override { return b.now; }
   kj::Promise<std::optional<uint64_t>> ageMs(Key k) override {
     auto name = key(k);
     co_await io.visit("age " + name);
@@ -206,7 +216,7 @@ struct Storage final: TenantStorage {
     } else if (!b.content.contains(name)) {
       co_return std::nullopt;
     }
-    co_return b.ages[name];
+    co_return b.age(name);
   }
   kj::Promise<void> upload(CodeObject object) override {
     auto name = key(object.key);
@@ -218,7 +228,7 @@ struct Storage final: TenantStorage {
     co_await io.visit("fetch " + name);
     auto it = b.content.find(name);
     if (it == b.content.end()) co_return std::nullopt;
-    co_return StoredCode{it->second, b.ages[name]};
+    co_return StoredCode{it->second, b.age(name)};
   }
   std::string encode(const Manifest&, ManifestLimits) const override { KJ_UNREACHABLE; }
   kj::Promise<CreatedRevision> createRevision(ManifestKey, std::string) override { KJ_UNREACHABLE; }
@@ -231,9 +241,8 @@ struct Storage final: TenantStorage {
 struct Maintenance final: TenantMaintenanceStorage {
   Bucket& b;
   Trace& io;
-  Storage& clock;
   ManifestContentGraph graph;
-  Maintenance(Bucket& b, Trace& io, Storage& clock): b(b), io(io), clock(clock) {}
+  Maintenance(Bucket& b, Trace& io): b(b), io(io) {}
 
   std::function<MaintenancePage(const std::string&)> script;
   uint64_t sweepWindowMs() const override { return WINDOW; }
@@ -244,14 +253,14 @@ struct Maintenance final: TenantMaintenanceStorage {
     if (script) co_return script(cursor);
     std::map<std::string, MaintenanceEntry> names;
     for (auto& [name, object]: b.content) {
-      if (object.key.tenantId == tenant) names.emplace(name, MaintenanceEntry{object.key, b.ages[name]});
+      if (object.key.tenantId == tenant) names.emplace(name, MaintenanceEntry{object.key, b.age(name)});
     }
     for (auto& [n, m]: b.history[tenant]) {
       names.emplace(key(ManifestKey{tenant, n}), MaintenanceEntry{ManifestKey{tenant, n}, OLD});
     }
     for (auto& [id, record]: b.namespaces) {
       NamespaceKey k{id, false};
-      if (record.tenantId == tenant) names.emplace(key(k), MaintenanceEntry{k, b.ages[key(k)]});
+      if (record.tenantId == tenant) names.emplace(key(k), MaintenanceEntry{k, b.age(key(k))});
     }
     MaintenancePage page;
     auto it = names.upper_bound(cursor);
@@ -288,7 +297,7 @@ struct Maintenance final: TenantMaintenanceStorage {
     co_await io.visit("retained " + tag(id));
     if (slowCalls) {
       --slowCalls;
-      clock.elapsed += WINDOW + 1;
+      b.now += WINDOW + 1;
     }
     if (retained.contains(id)) co_return true;
     for (auto& [tenant, revisions]: b.history) {
@@ -347,7 +356,7 @@ struct Names final: NamespaceStore {
   kj::Promise<bool> registerOnce(NamespaceRegistration r) override {
     co_await io.visit("w register " + tag(r.namespaceId));
     bool created = b.namespaces.emplace(r.namespaceId, r).second;
-    if (created) b.ages[key(NamespaceKey{r.namespaceId, false})] = 0;
+    if (created) b.setAge(key(NamespaceKey{r.namespaceId, false}), 0);
     co_return created;
   }
   kj::Promise<void> markDeleting(NamespaceRegistration) override { KJ_UNREACHABLE; }
@@ -390,7 +399,7 @@ struct World {
   Bucket b;
   Trace io;
   Storage storage{b, io};
-  Maintenance maintenance{b, io, storage};
+  Maintenance maintenance{b, io};
   Names names{b, io};
   ManifestContentGraph graph;
   std::unique_ptr<TenantMaintenance> job = std::make_unique<TenantMaintenance>(storage, maintenance, names, graph);
@@ -576,76 +585,132 @@ void pruning(kj::WaitScope& wait) {
   check(mentions(fails(w.job->prune("a", 1), wait), "latest two"), "kept fewer than two");
 }
 
-// A writer under §6.1, one step at a time: prepare (refresh each object
-// older than half the sweep age), commit the next revision mapping its
-// version, then look again and re-upload anything missing.
+// A writer under §6.1. It reads its base, refreshes each new object that
+// is missing or older than half the sweep age, and confirms every hash. It
+// creates the next revision only if absent, and after a definite loss it
+// prepares again against the new base. Its second look reads every new
+// object back, verifies it and uploads it again if missing or corrupt.
+// Only then does it publish current. Every object here is new to its base.
 struct Writer {
   World& w;
-  std::string name, id;
+  std::string name, id, label;
   Version v;
+  uint64_t base = 0, revision = 0;
   unsigned reuploads = 0;
   std::array<const CodeObject*, 3> objects() const { return {&v.script, &v.directory, &v.root}; }
   kj::Promise<void> prepare() {
     co_await w.io.visit(name + " prepare");
+    base = w.b.history.at("a").rbegin()->first;
     for (auto object: objects()) {
       auto age = co_await w.storage.ageMs(object->key);
       if (!age || *age > AGE / 2) co_await w.storage.upload(*object);
+      auto stored = co_await w.storage.fetch(object->key);
+      check(stored && verifyContent(stored->content), "preparation found no verified copy");
     }
   }
-  kj::Promise<void> commit() {
+  // False after a definite loss.
+  kj::Promise<bool> commit() {
     co_await w.io.visit(name + " commit");
-    addVersion(w.b.commit("a", w.b.history.at("a").rbegin()->first + 1, id), v, "v2");
+    auto& revisions = w.b.history.at("a");
+    if (revisions.contains(base + 1)) co_return false;
+    Manifest m = revisions.at(base);
+    m.revision = base + 1;
+    m.writer = id;
+    addVersion(m, v, label);
+    revisions.emplace(base + 1, m);
+    revision = base + 1;
+    co_return true;
   }
   kj::Promise<void> look() {
     co_await w.io.visit(name + " second look");
     for (auto object: objects()) {
-      if (!(co_await w.storage.fetch(object->key))) {
+      auto stored = co_await w.storage.fetch(object->key);
+      if (!stored || key(stored->content.key) != key(object->key) || !verifyContent(stored->content)) {
         ++reuploads;
         co_await w.storage.upload(*object);
       }
     }
   }
+  kj::Promise<void> publish() { return w.storage.publishCurrent(ManifestKey{"a", revision}); }
 };
 
 // Old unreferenced content is reported after an age check, a reference
-// check and a second age check. Two writers refresh, publish and look
-// again around a paused sweep. Nothing in the sweep deletes content.
+// check and a second age read. Two writers introduce that staged content
+// under §6.1 while a sweep is paused on one of its objects. The second
+// writer loses revision 2 and prepares again. The sweep resumes before,
+// between and after every step. Nothing in the sweep deletes content.
 void writers(kj::WaitScope& wait) {
-  for (std::string pause: {"age ", "refs "}) {
-    for (int resumeAt = 0; resumeAt <= 6; ++resumeAt) {
-      World w;
-      auto v1 = version("a", "one", "v1");
-      auto stale = version("a", "stale", "v2");
-      w.b.deploy(v1);
-      w.b.put(stale.script);
-      auto young = module("a", "young");
-      w.b.put(young, AGE / 2);
-      addVersion(w.b.commit("a", 1), v1, "v1");
-      auto X1 = key(stale.script.key);
-      w.io.pauseAt = pause + X1;
-      auto sweep = w.job->sweep("a", "", 100);
-      sweep.poll(wait);
-      check(w.io.paused(), "sweep did not pause");
-      Writer first{w, "first", writerA, stale}, second{w, "second", writerB, stale};
-      std::function<kj::Promise<void>()> steps[] = {
-          [&] { return first.prepare(); }, [&] { return second.prepare(); },
-          [&] { return first.commit(); }, [&] { return second.commit(); },
-          [&] { return first.look(); }, [&] { return second.look(); }};
-      for (int step = 0; step <= 6; ++step) {
-        if (step == resumeAt) {
-          w.io.resume();
-          check(sweep.wait(wait).empty(), "one page expected");
-          check(w.maintenance.removals.empty() && w.b.marks.empty(), "the sweep submitted a delete");
+  for (char target: {'A', 'B'}) {
+    for (std::string pause: {"age ", "refs "}) {
+      for (int resumeAt = 0; resumeAt <= 10; ++resumeAt) {
+        World w;
+        auto v1 = version("a", "one", "v1");
+        auto a = version("a", "first", "va");
+        auto b = version("a", "second", "vb");
+        w.b.deploy(v1);
+        addVersion(w.b.commit("a", 1), v1, "v1");
+        // Staged code of interrupted changes, old and unreferenced.
+        w.b.deploy(a);
+        w.b.deploy(b);
+        auto young = module("a", "young");
+        w.b.put(young, AGE / 2);
+        std::map<std::string, char> staged;
+        for (auto object: {&a.script, &a.directory, &a.root}) staged[key(object->key)] = 'A';
+        for (auto object: {&b.script, &b.directory, &b.root}) staged[key(object->key)] = 'B';
+        Writer first{w, "first", writerA, "va", a}, second{w, "second", writerB, "vb", b};
+        auto paused = key((target == 'A' ? a : b).script.key);
+        w.io.pauseAt = pause + paused;
+        auto sweep = w.job->sweep("a", "", 100);
+        sweep.poll(wait);
+        check(w.io.paused(), "sweep did not pause");
+        auto lost = [](bool won) { check(!won, "a stale commit won"); };
+        auto won = [](bool won) { check(won, "a commit lost"); };
+        std::function<kj::Promise<void>()> steps[] = {
+            [&] { return first.prepare(); },
+            [&] { return second.prepare(); },
+            [&] { return first.commit().then(won); },
+            [&] { return second.commit().then(lost); },
+            [&] { return second.prepare(); },
+            [&] { return second.commit().then(won); },
+            [&] { return first.look(); },
+            [&] { return second.look(); },
+            [&] { return first.publish(); },
+            [&] { return second.publish(); }};
+        for (int step = 0; step <= 10; ++step) {
+          if (step == resumeAt) {
+            w.io.resume();
+            check(sweep.wait(wait).empty(), "one page expected");
+            check(w.maintenance.removals.empty() && w.b.marks.empty(), "the sweep submitted a delete");
+          }
+          if (step < 10) steps[step]().wait(wait);
         }
-        if (step < 6) steps[step]().wait(wait);
+        // An object read before the pause was old and unreferenced. One
+        // read at the resume is reported only before its writer's refresh
+        // (step 0 for the first writer, step 1 for the second).
+        std::vector<std::string> expected;
+        for (auto& [name, writer]: staged) {
+          bool atResume = name >= paused;
+          bool refreshed = resumeAt > (writer == 'A' ? 0 : 1);
+          if (!atResume || !refreshed) expected.push_back(name);
+          bool firstReadAtResume = name > paused || (name == paused && pause == "age ");
+          if (firstReadAtResume && refreshed) {
+            check(w.io.count("refs " + name) == 0, "a refreshed object went to the reference check");
+          }
+        }
+        check(w.maintenance.unreferenced == expected, "wrong unreferenced report");
+        if (w.io.count("refs " + paused)) {
+          check(w.io.position("age " + paused) < w.io.position("refs " + paused), "references checked first");
+        }
+        check(w.io.count("age " + key(young.key)) == 0 && w.io.count("refs " + key(young.key)) == 0,
+            "young content was checked");
+        check(first.reuploads == 0 && second.reuploads == 0, "a second look found content missing");
+        for (auto& [name, writer]: staged) {
+          check(w.b.content.contains(name) && verifyContent(w.b.content.at(name)), "content went missing");
+        }
+        check(first.revision == 2 && second.revision == 3 && w.b.hints.at("a") == 3, "unexpected publication");
+        check(w.maintenance.removals.empty() && w.io.count("w remove") == 0 && w.b.marks.empty(),
+            "the sweep submitted a delete");
       }
-      // Old and unreferenced at one moment only before the first refresh.
-      auto expected = resumeAt == 0 ? std::vector<std::string>{X1} : std::vector<std::string>{};
-      check(w.maintenance.unreferenced == expected, "wrong unreferenced report");
-      check(w.io.position("age " + X1) < w.io.position("refs " + X1) || resumeAt > 0, "references checked first");
-      check(w.io.count("refs " + key(young.key)) == 0, "young content went to the reference check");
-      check(first.reuploads == 0 && second.reuploads == 0 && w.b.content.contains(X1), "content went missing");
-      check(w.maintenance.removals.empty() && w.b.marks.empty(), "the sweep submitted a delete");
     }
   }
   // A concurrent purge of the tenant leaves another tenant's copy alone.
@@ -709,8 +774,13 @@ void staleFilter(kj::WaitScope& wait) {
   }
 }
 
-// One writer re-uploads identical bytes and another drops the last
-// reference between the age check and the reference check.
+// X is published young in revision 2 and ages while referenced. After the
+// sweep's first age read, one writer uploads identical X again and another
+// drops its last reference in revision 3, so the reference check finds
+// none. The first writer publishes X again 10 ms after its refresh, and the
+// second age read comes when that copy is older than the first read was.
+// X was never old and unreferenced at once. Store ages have whole-second
+// resolution, so the ages are seconds apart.
 void replacedDuringCheck(kj::WaitScope& wait) {
   World w;
   auto v1 = version("a", "one", "v1");
@@ -724,10 +794,11 @@ void replacedDuringCheck(kj::WaitScope& wait) {
   m.databases["db"] = db;
   w.b.registerNamespace(nsid('1'), "a", OLD, NamespaceRegistration::DATABASE);
   auto token = w.job->sweep("a", "", 1).wait(wait);
-  auto X1 = key(x.script.key);
   check(!token.empty(), "one page only");
-  w.b.deploy(x);
+  w.b.deploy(x, 0);
   addVersion(w.b.commit("a", 2), x, "vx");
+  w.b.now += 5000;
+  auto X1 = key(x.script.key);
   w.io.pauseAt = "refs " + X1;
   bool interleaved = false;
   while (!token.empty()) {
@@ -737,13 +808,79 @@ void replacedDuringCheck(kj::WaitScope& wait) {
       interleaved = true;
       w.storage.upload(x.script).wait(wait);
       w.b.commit("a", 3, writerB).workers["worker"].versions.erase("vx");
+      w.io.on["age " + X1] = [&] {
+        w.b.now += 10;
+        addVersion(w.b.commit("a", 4), x, "vx");
+        w.b.now += 4991;
+      };
       w.io.resume();
     }
     token = page.wait(wait);
   }
   auto& reported = w.maintenance.unreferenced;
-  check(interleaved && std::find(reported.begin(), reported.end(), X1) == reported.end(),
-      "reported a young object as old and unreferenced");
+  check(interleaved && w.io.count("age " + X1) == 2 && w.b.age(X1) == 5001, "the order did not happen");
+  check(std::find(reported.begin(), reported.end(), X1) == reported.end(),
+      "reported an object that was never old and unreferenced at once");
+}
+
+// Store ages are whole seconds. Revision 2 lands while the page is listed,
+// so the walked graph filters nothing. X is refreshed 1 ms before a second
+// boundary while the reference check waits, and its last reference is
+// dropped. The second age read 1 ms later shows a whole second.
+void roundedAges(kj::WaitScope& wait) {
+  World w;
+  w.b.wholeSeconds = true;
+  w.b.now = 20999;
+  auto x = version("a", "x", "vx");
+  w.b.deploy(x);
+  addVersion(w.b.commit("a", 1), x, "vx");
+  auto X1 = key(x.script.key);
+  w.maintenance.script = [&](const std::string&) {
+    addVersion(w.b.commit("a", 2), x, "vx");
+    MaintenancePage page;
+    page.entries = {{x.script.key, w.b.age(X1)}, {x.directory.key, w.b.age(key(x.directory.key))}};
+    return page;
+  };
+  w.io.pauseAt = "refs " + X1;
+  auto sweep = w.job->sweep("a", "", 100);
+  sweep.poll(wait);
+  check(w.io.paused(), "the reference check was not reached");
+  w.storage.upload(x.script).wait(wait);
+  w.b.commit("a", 3).workers["worker"].versions.erase("vx");
+  w.io.on["age " + X1] = [&] { w.b.now += 1; };
+  w.io.resume();
+  sweep.wait(wait);
+  auto& reported = w.maintenance.unreferenced;
+  check(w.b.age(X1) == 1000 && w.io.count("age " + X1) == 2, "the order did not happen");
+  check(std::find(reported.begin(), reported.end(), key(x.directory.key)) != reported.end(),
+      "old unreferenced content was not reported");
+  check(std::find(reported.begin(), reported.end(), X1) == reported.end(), "a copy written 1 ms ago was reported");
+}
+
+// The page is admitted and the graph walked under revision 1, which refers
+// to old X and not to old Y. Before the listing, revision 2 drops X and
+// revision 3 publishes a refreshed Y, which then ages. The page returns Y
+// before X.
+void changeBeforeListing(kj::WaitScope& wait) {
+  World w;
+  auto vx = version("a", "x", "vx");
+  auto vy = version("a", "y", "vy");
+  w.b.deploy(vx);
+  w.b.deploy(vy);
+  addVersion(w.b.commit("a", 1), vx, "vx");
+  auto X1 = key(vx.script.key), Y1 = key(vy.script.key);
+  w.maintenance.script = [&](const std::string&) {
+    w.b.commit("a", 2).workers["worker"].versions.erase("vx");
+    w.b.deploy(vy, 0);
+    addVersion(w.b.commit("a", 3), vy, "vy");
+    w.b.now += OLD;
+    MaintenancePage page;
+    page.entries = {{vy.script.key, w.b.age(Y1)}, {vx.script.key, w.b.age(X1)}};
+    return page;
+  };
+  w.pass(wait, "a");
+  check(w.io.count("refs " + Y1) == 1, "Y skipped the reference check");
+  check(w.maintenance.unreferenced == std::vector<std::string>{X1}, "the walked graph hid a dropped reference");
 }
 
 // Corrupt bytes under the same key and age are damage of every version
@@ -785,6 +922,27 @@ void deletingMappings(kj::WaitScope& wait) {
   std::sort(reported.begin(), reported.end());
   check(reported == (std::vector<std::string>{"a 5", "a 6", "a 7"}), "a deleting mapping was not reported");
   check(w.io.count("w ") == 0, "the sweep wrote");
+}
+
+// A deleting mapping's mark is retired with its registration (§9 steps 5
+// and 6) between the sweep's registration read and its mark lookup. The
+// registration was never usable during the pass.
+void retiredDuringCheck(kj::WaitScope& wait) {
+  World w;
+  auto& m = w.b.commit("a", 1);
+  m.workers["worker"].namespaces["Gone"] = {nsid('5'), 1, "deleting", 1024};
+  w.b.registerNamespace(nsid('5'), "a");
+  w.b.marks = {nsid('5')};
+  w.maintenance.script = [](const std::string&) { return MaintenancePage{}; };
+  w.io.pauseAt = "mark? 5";
+  auto sweep = w.job->sweep("a", "", 100);
+  sweep.poll(wait);
+  check(w.io.paused(), "the mark lookup was not reached");
+  w.b.marks.erase(nsid('5'));
+  w.b.namespaces.erase(nsid('5'));
+  w.io.resume();
+  sweep.wait(wait);
+  check(w.maintenance.damaged == std::vector<std::string>{"a 5"}, "a retired registration was taken as usable");
 }
 
 // Every pass reports damage of the latest revision even with an empty
@@ -907,7 +1065,7 @@ void introductions(kj::WaitScope& wait) {
     auto attempt = intro.start(bases);
     attempt.poll(wait);
     check(intro.release.get() != nullptr, "introduction not held");
-    w.b.ages[key(NamespaceKey{X, false})] = OLD;
+    w.b.setAge(key(NamespaceKey{X, false}), OLD);
     w.pass(wait, "a");
     check(w.io.count("w mark") == 0, "marked before a later revision");
     intro.release->fulfill();
@@ -915,8 +1073,10 @@ void introductions(kj::WaitScope& wait) {
     check(won && won->namespaceId == X && maps(w.b.history.at("a").at(2), X), "the introduction did not win");
     w.b.commit("a", 3, writerB);
     check(maps(w.b.history.at("a").at(3), X), "the second client's write lost the mapping");
+    w.b.nonempty.insert(X);  // a second client writes data to X
     w.pass(wait, "a");
     check(w.b.marks.empty() && w.io.count("w mark") == 0, "marked an introduced namespace");
+    check(w.b.nonempty.contains(X) && w.io.count("w purge d") == 0, "the second client's data did not survive");
     check(w.maintenance.damaged.empty(), "damage reported for a live namespace");
     w.b.namespaces.erase(X);
     w.pass(wait, "a");
@@ -929,11 +1089,11 @@ void introductions(kj::WaitScope& wait) {
     Bases bases(w.b);
     Introduction intro{w};
     w.b.commit("a", 1);
-    w.names.ids = {X, X, Y};
+    w.names.ids = {X, Y};
     auto stale = intro.start(bases);
     stale.poll(wait);
     check(intro.release.get() != nullptr, "introduction not held");
-    w.b.ages[key(NamespaceKey{X, false})] = OLD;
+    w.b.setAge(key(NamespaceKey{X, false}), OLD);
     w.b.commit("a", 2, writerB);
     w.pass(wait, "a");
     intro.release->fulfill();
@@ -957,6 +1117,7 @@ void introductions(kj::WaitScope& wait) {
     auto proposal = again.wait(wait);
     auto& four = w.b.history.at("a").at(4);
     check(proposal && proposal->namespaceId == Y && maps(four, Y) && !maps(four, X), "the new proposal kept X");
+    check(w.io.count("w register d") == 1, "a second create for X was sent");
     w.io.resume();
     sweep.wait(wait);
     check(w.b.marks == std::set<std::string>{X} && w.io.count("announce d") == 1, "orphan not marked once");
@@ -971,41 +1132,80 @@ std::string numbered(unsigned n) {
   return id;
 }
 
-// A full candidate table never starves a tenant: a candidate keeps its
-// evidence until its first revisit.
+// A full candidate table never lets one tenant's orphans keep another
+// tenant's from being checked.
 void crowding(kj::WaitScope& wait) {
-  World w;
-  w.b.commit("a", 1);
-  w.b.commit("b", 1);
-  for (unsigned n = 1; n <= MAINTENANCE_ORPHAN_CANDIDATES; ++n) w.b.registerNamespace(numbered(n), "a");
-  w.b.registerNamespace(numbered(MAINTENANCE_ORPHAN_CANDIDATES + 1), "b");
-  for (uint64_t round = 2; round <= 4; ++round) {
+  const auto C = MAINTENANCE_ORPHAN_CANDIDATES;
+  {
+    // Tenant A holds C old empty orphans and B one. Both advance between
+    // passes, and every orphan is cleaned.
+    World w;
+    w.b.commit("a", 1);
+    w.b.commit("b", 1);
+    for (unsigned n = 1; n <= C; ++n) w.b.registerNamespace(numbered(n), "a");
+    w.b.registerNamespace(numbered(C + 1), "b");
+    for (uint64_t round = 2; round <= 8 && w.b.marks.size() < C + 1; ++round) {
+      w.pass(wait, "a", 1000);
+      w.pass(wait, "b", 1000);
+      w.b.commit("a", round);
+      w.b.commit("b", round);
+    }
+    check(w.b.marks.size() == C + 1, "orphans starved in a full table");
+  }
+  {
+    // Quiet A holds 2C orphans in two halves. A is swept once, then B, A,
+    // A, A repeat while only B advances. B is cleaned, and so is all of A
+    // once A advances.
+    World w;
+    w.b.commit("a", 1);
+    w.b.commit("b", 1);
+    for (unsigned n = 1; n <= 2 * C; ++n) w.b.registerNamespace(numbered(n), "a");
+    auto other = numbered(2 * C + 1);
+    w.b.registerNamespace(other, "b");
     w.pass(wait, "a", 1000);
-    w.pass(wait, "b", 1000);
-    w.b.commit("a", round);
-    w.b.commit("b", round);
+    for (uint64_t round = 2; round <= 6 && !w.b.marks.contains(other); ++round) {
+      w.pass(wait, "b", 1000);
+      w.b.commit("b", round);
+      for (int i = 0; i < 3; ++i) w.pass(wait, "a", 1000);
+    }
+    check(w.b.marks == std::set<std::string>{other}, "a quiet tenant starved another");
+    for (uint64_t round = 2; round <= 8 && w.b.marks.size() < 2 * C + 1; ++round) {
+      w.b.commit("a", round);
+      w.pass(wait, "a", 1000);
+    }
+    check(w.b.marks.size() == 2 * C + 1, "the quiet tenant was not cleaned after advancing");
   }
-  check(w.b.marks.size() == MAINTENANCE_ORPHAN_CANDIDATES + 1, "orphans starved in a full table");
-
-  // A tenant that never advances does not starve another one, and its own
-  // candidates are checked once it advances.
-  World s;
-  s.b.commit("a", 1);
-  s.b.commit("b", 1);
-  for (unsigned n = 1; n <= MAINTENANCE_ORPHAN_CANDIDATES; ++n) s.b.registerNamespace(numbered(n), "a");
-  auto other = numbered(MAINTENANCE_ORPHAN_CANDIDATES + 1);
-  s.b.registerNamespace(other, "b");
-  for (uint64_t round = 2; round <= 4; ++round) {
-    s.pass(wait, "a", 1000);
-    s.pass(wait, "b", 1000);
-    s.b.commit("b", round);
+  {
+    // C quiet tenants hold one candidate each. A tenant with a permanent
+    // deletion mark needs no slot (§6.3).
+    World w;
+    for (unsigned n = 1; n <= C; ++n) {
+      auto tenant = "t" + std::to_string(n);
+      w.b.commit(tenant, 1);
+      w.b.registerNamespace(numbered(n), tenant);
+      w.pass(wait, tenant, 10);
+    }
+    auto gone = numbered(C + 1);
+    w.b.commit("d", 1);
+    w.b.registerNamespace(gone, "d");
+    w.b.purgeTenant("d");
+    w.pass(wait, "d", 10);
+    check(w.b.marks == std::set<std::string>{gone}, "a deleted tenant's orphan waited for a slot");
+    // A live newcomer waits and takes no tenant's last candidate. The
+    // first tenant advances, its candidate is checked, and the newcomer
+    // gets the freed slot.
+    auto late = numbered(C + 2);
+    w.b.commit("n", 1);
+    w.b.registerNamespace(late, "n");
+    w.pass(wait, "n", 10);
+    w.b.commit("t1", 2);
+    w.pass(wait, "t1", 10);
+    check(w.b.marks.contains(numbered(1)), "a newcomer took another tenant's last candidate");
+    w.pass(wait, "n", 10);
+    w.b.commit("n", 2);
+    w.pass(wait, "n", 10);
+    check(w.b.marks.contains(late), "the newcomer was not checked once a slot was free");
   }
-  check(s.b.marks == std::set<std::string>{other}, "a stuck tenant starved another");
-  for (uint64_t round = 2; round <= 4; ++round) {
-    s.b.commit("a", round);
-    s.pass(wait, "a", 1000);
-  }
-  check(s.b.marks.size() == MAINTENANCE_ORPHAN_CANDIDATES + 1, "the stuck tenant was not cleaned after advancing");
 }
 
 // §6.3: a permanent tenant mark stands in for the later revision, even
@@ -1030,6 +1230,30 @@ void deletedTenant(kj::WaitScope& wait) {
     check(w.b.marks.contains(X) == marked && w.io.count("w mark d") == marked, "wrong orphan mark");
     check(w.io.count("announce d") == marked && w.io.count("w unmap") == 0, "deletion flow not run once");
   }
+}
+
+// On an admitted page, a deleting revision counts as the later revision for
+// the orphan check (§6.1). X is observed at revision 1. The next page is
+// admitted at revision 1, and the deletion commits revision 2 before the
+// check reads the tenant. X is marked inside that page. The §6.3 revisit
+// after the permanent mark then completes with X's mark already present.
+void deletionInsidePage(kj::WaitScope& wait) {
+  World w;
+  w.b.commit("a", 1);
+  w.b.registerNamespace(X, "a");
+  w.pass(wait, "a");
+  check(w.b.marks.empty() && w.io.count("w mark") == 0, "marked without a later revision");
+  w.io.on["ns d"] = [&] { w.b.commit("a", 2).status = "deleting"; };
+  w.pass(wait, "a");
+  check(w.b.history.at("a").at(2).status == "deleting", "the deletion did not commit inside the page");
+  check(w.b.marks == std::set<std::string>{X} && w.io.count("w mark d") == 1 && w.io.count("announce d") == 1,
+      "the admitted page did not mark X");
+  w.b.purgeTenant("a");
+  check(revisitDeletedNamespace(w.names, "a", X, 0).wait(wait), "the tenant deletion did not finish X");
+  check(w.io.count("w mark d") == 1 && w.io.count("w purge d") == 2, "the tenant deletion marked X again");
+  auto writes = w.io.count("w ");
+  w.pass(wait, "a");
+  check(w.io.count("w ") == writes, "a pass after the tenant deletion wrote");
 }
 
 // The checks restart when the local window expires, and an uncertain mark
@@ -1083,15 +1307,27 @@ int main(int argc, char** argv) {
       {"writers", writers},
       {"staleFilter", staleFilter},
       {"replacedDuringCheck", replacedDuringCheck},
+      {"roundedAges", roundedAges},
+      {"changeBeforeListing", changeBeforeListing},
       {"corruption", corruption},
       {"deletingMappings", deletingMappings},
+      {"retiredDuringCheck", retiredDuringCheck},
       {"damage", damage},
       {"introductions", introductions},
       {"crowding", crowding},
       {"deletedTenant", deletedTenant},
+      {"deletionInsidePage", deletionInsidePage},
       {"window", window},
   };
+  bool ran = false;
   for (auto& [name, test]: tests) {
-    if (argc < 2 || name == argv[1]) test(wait);
+    if (argc < 2 || name == argv[1]) {
+      test(wait);
+      ran = true;
+    }
+  }
+  if (!ran) {
+    fprintf(stderr, "no test named %s\n", argv[1]);
+    return 1;
   }
 }

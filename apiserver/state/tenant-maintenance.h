@@ -23,8 +23,15 @@
 // - reportDeleted is called for every mapping of the latest revision whose
 //   registration is missing, mismatched or marked, deleting mappings
 //   included, on every sweep pass.
+// - Old content in the graph walked at the start of a pass is skipped on a
+//   page only while a §5 read after that page's listing still finds the
+//   walked revision. Otherwise it goes through the checks below.
 // - reportUnreferenced follows an age check, a reference check and a second
-//   age check that shows the object was not replaced in between.
+//   age read. That read must show that the copy present then was written
+//   before the reference check began and was old by then: its age covers
+//   the minimum, MAINTENANCE_AGE_RESOLUTION_MS and the local time since the
+//   reference check began. Local time is taken to run at the store clock's
+//   rate during one check.
 // - reportUnreferenced is the only outcome for old unreferenced content.
 //   Nothing here deletes content. removeRevision is used by prune alone.
 // - The namespace store supplies permanentlyDeleted for the §9 flow that an
@@ -48,14 +55,23 @@ namespace coworkerd::control {
 inline constexpr size_t MAINTENANCE_OPEN_SCANS = 64;
 
 // Orphan registrations observed and waiting for a later tenant revision.
-// When the table is full, a new registration displaces only a candidate
-// that was already revisited, and otherwise waits for a later sweep. A
-// candidate whose tenant advances before its first revisit is therefore
-// checked whatever other tenants hold. A candidate dropped later is
-// observed again, which delays its cleanup to a later revision.
-// Ordinary traffic reaches this bound when more than 4,096 interrupted
-// namespace introductions wait at once for a later revision of their tenants.
+// When the table is full, a tenant takes a candidate from the tenant holding
+// the most if that one holds at least two more. Otherwise it may only replace
+// one of its own candidates that was already revisited, or its registration
+// waits for a later sweep. A tenant's last candidate is never taken by
+// another tenant, so one tenant's orphans cannot keep another's from being
+// checked. Orphans of a permanently deleted tenant need no evidence and take
+// no slot (§6.3). A candidate that is dropped is observed again, which delays
+// its cleanup to a later revision of its tenant. Ordinary traffic reaches this
+// bound when more than 4,096 interrupted namespace introductions wait at once
+// for later revisions. A tenant without a candidate waits only while 4,096
+// other tenants each hold one.
 inline constexpr size_t MAINTENANCE_ORPHAN_CANDIDATES = 4096;
+
+// Store ages are differences of whole-second HTTP dates (Date minus
+// Last-Modified), so a reported age can exceed the true age by up to this
+// much. It delays an unreferenced-content report by at most this long.
+inline constexpr uint64_t MAINTENANCE_AGE_RESOLUTION_MS = 1000;
 
 // A repair rereads the tenant after writing its hint and corrects a hint
 // that a concurrent publication overtook. Ordinary traffic reaches this

@@ -165,6 +165,7 @@ struct Scan {
 };
 
 struct Candidate {
+  std::string tenant;
   uint64_t used = 0;
   unsigned visits = 0;
   std::shared_ptr<OrphanSweep> sweep;
@@ -206,7 +207,8 @@ struct TenantMaintenance::State {
   Checks checks{storage, maintenance};
   std::map<std::string, Scan> scans;
   std::map<std::string, Candidate> orphans;
-  std::set<std::string> busy;  // a candidate never runs twice at once
+  std::map<std::string, size_t> held;  // candidates per tenant
+  std::set<std::string> busy;          // a candidate never runs twice at once
   uint64_t clock = 0;
 
   // A retained pass continues only with the token it returned. Any other
@@ -290,23 +292,59 @@ struct TenantMaintenance::State {
     bool usable = found && found->namespaceId == id && found->tenantId == tenantId && found->kind == kind &&
         found->shards == shards;
     if (usable && (co_await namespaces.deleted(id))) usable = false;
+    // A mark retired after the registration read takes the registration
+    // with it (§9), so read the registration once more.
+    if (usable && (co_await namespaces.registration(id)) != found) usable = false;
     if (!usable) maintenance.reportDeleted(tenantId, id);
   }
 
   // Old content outside the latest graph is reported and never deleted.
-  // Recheck the age first and the references last, then confirm that the
-  // object was not replaced meanwhile: it was old and unreferenced at the
-  // moment of the reference check.
-  kj::Promise<void> content(const CodeKey& ref, uint64_t listedAge, const Scan& scan, uint64_t latest) {
+  // Recheck the age first and the references last. Then read the age once
+  // more: the copy present now was written before the reference check
+  // began, and was old by then, only if its age covers the minimum, the
+  // resolution of store ages and all local time since that check began. A
+  // copy written later, a refresh included, is younger than that. So the
+  // object was old and unreferenced at the moment of the reference check.
+  kj::Promise<void> content(const CodeKey& ref) {
     auto minimum = storage.sweepAgeMs();
-    if (listedAge <= minimum) co_return;
-    if (latest == scan.walkedRevision && scan.reachable.contains(key(ref))) co_return;
     auto age = co_await storage.ageMs(ref);
     if (!age || *age <= minimum) co_return;
+    auto start = storage.monotonicMs();
     if (co_await maintenance.latestReferences(ref)) co_return;
     auto again = co_await storage.ageMs(ref);
-    if (!again || *again < *age) co_return;
+    auto end = storage.monotonicMs();
+    if (!again || end < start || *again < minimum + MAINTENANCE_AGE_RESOLUTION_MS + (end - start)) co_return;
     maintenance.reportUnreferenced(ref, *again);
+  }
+
+  void drop(std::map<std::string, Candidate>::iterator it) {
+    auto count = held.find(it->second.tenant);
+    if (--count->second == 0) held.erase(count);
+    orphans.erase(it);
+  }
+  void forget(const std::string& id) {
+    if (auto it = orphans.find(id); it != orphans.end()) drop(it);
+  }
+
+  // Room for one more candidate of this tenant. A full table gives up a
+  // candidate of the tenant holding the most, if that tenant holds at
+  // least two more than this one. Otherwise this tenant may only replace
+  // one of its own candidates that was already revisited. So a tenant's
+  // last candidate is never taken by another tenant, and no tenant's
+  // orphans can keep another tenant from being checked (§6.1).
+  bool admit(const std::string& tenant) {
+    if (orphans.size() < MAINTENANCE_ORPHAN_CANDIDATES) return true;
+    auto own = held.contains(tenant) ? held.at(tenant) : 0;
+    auto most = std::max_element(held.begin(), held.end(), [](auto& a, auto& b) { return a.second < b.second; });
+    auto from = most != held.end() && most->second > own + 1 ? most->first : tenant;
+    auto victim = orphans.end();
+    for (auto c = orphans.begin(); c != orphans.end(); ++c) {
+      if (c->second.tenant != from || (from == tenant && c->second.visits < 2)) continue;
+      if (victim == orphans.end() || c->second.used < victim->second.used) victim = c;
+    }
+    if (victim == orphans.end()) return false;
+    drop(victim);
+    return true;
   }
 
   // §6.1: observe the registration, then the tenant revision, and leave
@@ -314,7 +352,7 @@ struct TenantMaintenance::State {
   // mark is visible. A registration with a mark belongs to the §9 flow.
   kj::Promise<void> orphan(const std::string& tenantId, const std::string& id, const Tenant& tenant) {
     if (tenant.latest && refers(*tenant.latest, id)) {
-      orphans.erase(id);
+      forget(id);
       co_return;
     }
     if (busy.contains(id)) co_return;
@@ -323,31 +361,29 @@ struct TenantMaintenance::State {
     auto record = co_await namespaces.registration(id);
     if (!record || record->namespaceId != id || record->tenantId != tenantId ||
         (co_await namespaces.deleted(id))) {
-      orphans.erase(id);
+      forget(id);
       co_return;
     }
-    auto it = orphans.find(id);
-    if (it == orphans.end()) {
-      if (orphans.size() >= MAINTENANCE_ORPHAN_CANDIDATES) {
-        // Make room only from candidates already revisited, least recently
-        // used first. Otherwise this registration waits for a later sweep.
-        // No candidate is dropped before its first revisit, so one tenant's
-        // orphans cannot keep another tenant's from being checked (§6.1).
-        auto oldest = orphans.end();
-        for (auto c = orphans.begin(); c != orphans.end(); ++c) {
-          if (c->second.visits > 1 && (oldest == orphans.end() || c->second.used < oldest->second.used)) oldest = c;
-        }
-        if (oldest == orphans.end()) co_return;  // a later sweep observes it
-        orphans.erase(oldest);
+    std::shared_ptr<OrphanSweep> sweep;
+    if (tenant.status == Tenant::DELETED) {
+      // The permanent tenant mark stands in for the later revision (§6.3),
+      // so there is no evidence to keep and no slot to take.
+      forget(id);
+      sweep = std::make_shared<OrphanSweep>(id);
+    } else {
+      auto it = orphans.find(id);
+      if (it == orphans.end()) {
+        if (!admit(tenantId)) co_return;  // a later sweep observes it
+        it = orphans.emplace(id, Candidate{tenantId}).first;
+        it->second.sweep = std::make_shared<OrphanSweep>(id);
+        ++held[tenantId];
       }
-      it = orphans.emplace(id, Candidate{}).first;
-      it->second.sweep = std::make_shared<OrphanSweep>(id);
+      it->second.used = ++clock;
+      ++it->second.visits;
+      sweep = it->second.sweep;
     }
-    it->second.used = ++clock;
-    ++it->second.visits;
-    auto sweep = it->second.sweep;
     if (co_await sweep->run(namespaces, checks, storage.sweepAgeMs(), maintenance.sweepWindowMs())) {
-      if (auto done = orphans.find(id); done != orphans.end() && done->second.sweep == sweep) orphans.erase(done);
+      if (auto done = orphans.find(id); done != orphans.end() && done->second.sweep == sweep) drop(done);
     }
   }
 };
@@ -430,11 +466,23 @@ kj::Promise<std::string> TenantMaintenance::sweep(std::string id, std::string co
   auto page = co_await s.maintenance.scan(id, continuation, limit);
   requireStorage(page.entries.size() <= limit, "oversized maintenance page");
   scan.guard.advance(page.continuation);
+  // The walked graph filters this page's old candidates only if a §5 read
+  // after the listing still finds the walked revision. A skipped object was
+  // then referenced at a moment after it was listed.
+  std::optional<bool> filter;
   for (auto& entry: page.entries) {
     if (auto code = std::get_if<CodeKey>(&entry.key)) {
       requireStorage(code->tenantId == id, "foreign maintenance entry");
       // The deletion of a tenant removes its directory. Only live content is reported.
-      if (live) co_await s.content(*code, entry.ageMs, scan, tenant.latest ? tenant.latest->revision : 0);
+      if (!live || entry.ageMs <= s.storage.sweepAgeMs()) continue;
+      if (scan.reachable.contains(key(*code))) {
+        if (!filter) {
+          auto now = co_await check(s.storage, id);
+          filter = now.status == Tenant::LIVE && now.latest && now.latest->revision == scan.walkedRevision;
+        }
+        if (*filter) continue;
+      }
+      co_await s.content(*code);
     } else if (auto ns = std::get_if<NamespaceKey>(&entry.key); ns && !ns->deleted) {
       co_await s.orphan(id, ns->namespaceId, tenant);
     }
