@@ -963,6 +963,12 @@ uint64_t TenantCatalog::missRetryAfterMs() const {
   return state->misses.remainingMs(state->source.monotonicMs(), state->limits);
 }
 
+bool TenantCatalog::isCurrent(const Tenant& tenant) const {
+  if (!tenant) return false;
+  auto it = state->residents.find(tenant->manifest.tenantId);
+  return it != state->residents.end() && !it->second.unavailable && it->second.tenant == tenant;
+}
+
 void TenantCatalog::pin(const Tenant& tenant) {
   auto it = state->residents.find(tenant->manifest.tenantId);
   KJ_REQUIRE(it != state->residents.end() && !it->second.unavailable, "tenant unavailable for pinning");

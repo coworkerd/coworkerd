@@ -240,6 +240,12 @@ the write limit falls. Both budgets default to 8 MiB.
    directory when that hint is absent or names a sequence that does not exist, and never by reading one sequence
    after another from the first. Claims are never removed (section 6.2), so a claim that was read is the one
    created under its sequence. The name `current` is not a sequence.
+   Observing a new claim also invalidates a cached miss for that hostname
+   immediately, even when the claim turns up while loading a tenant by id.
+   For example, a request for H is waiting for the path tenant. A load of
+   red by id finds H's first claim and pauses before confirming red's
+   manifest. Neither the waiting request nor a new request may use the
+   cached miss to dispatch. A failed confirmation cannot revive that miss.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
@@ -603,7 +609,7 @@ Only the internal tool changes the system tenant's manifest.
   This takes precedence even when the node's miss allowance is exhausted.
   Free a slot and retry in the same exhausted window to get `MISS_LIMIT`.
 - Pending hostname decisions have their own table. A caller joining a
-  pending decision needs no new slot or reservation.
+  claim read in progress needs no new slot or reservation.
   If the table has no room for another distinct hostname, return
   `CACHE_FULL` before checking the miss allowance, reading the store or
   dispatching. A slot frees when its decision finishes.
@@ -621,17 +627,41 @@ Only the internal tool changes the system tenant's manifest.
 - A caller can join a hostname's claim read for free while it is in
   progress. Once that read ends, a second request can reuse the
   hostname's slot while path fallback waits. The slot alone shares no
-  result. Without a valid cache hit or a read to join, the caller must
-  reserve a new claim read.
+  result. Each request needs its own reservation to start an independent
+  cold read, even if it joined an earlier read for free.
   For example, disable negative caching and allow one miss. A spends it
   checking hostname H, finds no owner and waits for the path tenant.
   B requests the same host and path. The completed miss cannot be reused,
   so B gets `MISS_LIMIT` without a read or dispatch. With one miss to
   spare, B reads H again and, if still unowned, joins the pending tenant
-  load. A caller joining the original claim read before it ends pays
-  nothing for that read. Starting a separate cold load for a different
-  path tenant still requires admission. If a new claim is observed,
-  discard the old fallback result and check ownership again.
+  load. The two requests then make two claim reads and one tenant load.
+  Starting a separate cold load for a different path tenant still
+  requires admission.
+- Observing a new claim invalidates an earlier path fallback immediately,
+  even for the first claim on that hostname. Verify ownership under
+  section 5 before dispatching. With negative caching disabled, A requests
+  `/blue` on H, finds no claim and waits for blue's manifest listing.
+  B reads the first claim for H, naming red, and waits for red's manifest.
+  Give blue a wildcard route for `/blue` and resume A. Neither request can dispatch
+  to blue during verification. Once red's active manifest confirms the
+  sequence and claim number, only red's routes apply. A failed read
+  cannot establish that H is unowned.
+- An admitted request keeps its reservation through any required ownership
+  recheck for that hostname. For example, let A and B above spend the last
+  two reservations. B sees red's first claim and cancels before verification.
+  With no cached answer or read to join, A discards the stale fallback and
+  rereads H under A's original reservation, even in the exhausted window.
+  B's charge stands. A checks the exact sequence and claim number in red's
+  active manifest and selects red on success. That makes three claim reads
+  for two reservations. A first claim arriving while A waits ordinarily
+  causes one recheck.
+- A new announcement can invalidate a recheck even when the claim is
+  unchanged. For example, let A alone check H and wait for blue. Announce
+  red's first claim, then pause A's recheck while it reads red's manifest.
+  Repeat the add under section 6.2, step 6. The claim keeps its sequence
+  and number. When the node sees H announced again at a new change-list
+  position (section 7.1), discard the pending result and read H again.
+  A makes three claim reads in all under its original reservation.
 - Each admitted cold lookup, including one for an existing tenant, draws
   on the node's miss allowance. With room in the cache and two lookups left,
   start a load for A, join it while its read waits, then load B. B gets
@@ -815,9 +845,11 @@ write to the active database leaves its receipt intact and requires no recopy.
 Each live restored database therefore takes extra manifest space.
 
 For example, reserve at revision 7, activate at 8 and lose the reply.
-Commit an unrelated change at 9 before pruning 7 (section 6.1). A retry
-can still verify the original operation and request in the live receipt
-without copying over writes made since activation.
+Write to the active destination. Commit unrelated changes at 9 and 10,
+then prune 7 and 8 in order (section 6.1). Let the source restore point
+expire and restart. Match the operation id and original request against
+the live receipt in revision 10. Return the same destination without
+selecting the source point again or copying over the intervening write.
 
 An operation id stays bound only while a reservation or receipt holds it. The
 revision that marks a database as deleting clears both fields and releases
@@ -827,6 +859,12 @@ a different name and a fresh destination. Refuse a late retry for the old
 name whether the id is free or held by that other request. Never return the
 other destination. Once step 5 frees the name, an identical request with a
 free id creates a new destination. Retries of that request share that destination.
+
+If `current` still names revision 9 after revision 10 commits, follow
+section 5 through revision 10 before accepting a receipt. If 10 keeps
+the same live receipt, the retry can succeed even after the source point
+expires. If 10 marks the destination deleting, the receipt in 9 cannot
+authorize success.
 
 After the namespace checks and before authorizing a copy, read the live
 manifest under section 5 and verify the same reservation again. Activation
@@ -1138,9 +1176,10 @@ compatibility window. Three rules hold:
    with a retired id is ignored, and a node that finds its own id retired stops for good. Only after that record
    exists are the node's membership record and its `nodes/<node id>/durable-usage` removed; this order makes a
    late delete harmless. Hourly usage objects stay for their retention time. Before permanent departure the
-   node closes partner append admission across restarts, settles admitted appends, uploads all outstanding
-   live data and completes durable settlement for permanently deleted facets and
-   namespaces before retirement (durable-data-format.md, sections 6.1 and 6.4). An operator can retire an unreachable node only
+   node closes partner append admission across restarts, settles admitted appends,
+   uploads all live data still owed and completes durable settlement for superseded
+   partner records, permanently deleted facets and deleted namespaces
+   (durable-data-format.md, sections 6.1, 6.3 and 6.4). An operator can retire an unreachable node only
    after preventing further activity under that id and waiting out its membership leases (section 6.4
    of the same document). A node checks retirement after registration and before using a new epoch.
    Require a confirmed create of a valid record or a verified read of the exact key,

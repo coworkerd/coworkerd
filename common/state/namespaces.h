@@ -47,8 +47,10 @@ public:
   void noticeDeletion(std::string_view namespaceId);
   // Check an expected registration inside the same deletion watch,
   // including the first read. No separate preflight read is needed.
+  // onDeleted runs synchronously on a positive mark in either check.
+  // Cancellation or a registration mismatch alone never invokes it.
   kj::Promise<bool> confirm(std::string id, std::string tenant, std::function<kj::Promise<bool>()> create,
-      std::optional<NamespaceRegistration> expected = {});
+      std::optional<NamespaceRegistration> expected = {}, std::function<void()> onDeleted = {});
 
 private:
   struct Pending { std::string id; bool cancelled; };
