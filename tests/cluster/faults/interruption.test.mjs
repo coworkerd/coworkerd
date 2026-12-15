@@ -154,6 +154,53 @@ test('acknowledgement and readback are independent, incomplete cases stay in the
     start: 33, end: 38, returned: 'wrong' }] }), /incorrect value/);
 });
 
+const oldHolder = { nodeId: 'a', instance: '10', epoch: '9007199254740992', shard: 7, namespaceId: '0123456789abcdef' };
+const survivor = { ...oldHolder, nodeId: 'b', instance: '11', shard: 2 };
+const taken = { ...oldHolder, nodeId: 'b', instance: '11', epoch: '9007199254740993', type: 'held', at: 34 };
+const stopped = { type: 'exit', at: 16, nodeId: 'a', epoch: oldHolder.epoch };
+const released = { event: 'released', nodeId: 'a', epoch: oldHolder.epoch, shard: 7, namespaceId: '0123456789ab',
+  markerWritten: true, elapsedMs: 4 };
+const acquired = { event: 'acquired', nodeId: 'b', nodeEpoch: '11', epoch: taken.epoch, shard: 7,
+  namespaceId: '0123456789ab', previous: { nodeId: 'a', nodeEpoch: '10', epoch: oldHolder.epoch, released: true } };
+const baseline = { protocol: '0.6', mode: 'departure', before: oldHolder, control: survivor, controlAfter: survivor,
+  stop: 10, until: 60, events: [stopped, taken], evidence: { release: released, acquired }, probes: [] };
+
+test('0.6 requires held and acquired evidence for the same successor and a released predecessor', () => {
+  const result = analyse(baseline);
+  assert.equal(result.change.ready, 34);
+  assert.equal(result.change.releaseOperationMs, 4);
+  assert.equal(result.database, null);
+  for (const edit of [{ markerWritten: false }, { epoch: '5' }, { shard: 8 }, { namespaceId: 'other' }, { nodeId: 'b' }]) {
+    assert.throws(() => analyse({ ...baseline, evidence: { release: { ...released, ...edit }, acquired } }), /marker/);
+  }
+  for (const edit of [{ epoch: oldHolder.epoch }, { nodeId: 'a' }, { nodeEpoch: '12' }, { shard: 9 },
+    { namespaceId: 'wrong' }, ...[{ released: false }, { epoch: '8' }, { nodeEpoch: '2' }, { nodeId: 'b' }]
+      .map(previous => ({ previous: { ...acquired.previous, ...previous } }))]) {
+    assert.throws(() => analyse({ ...baseline, evidence: { release: released, acquired: { ...acquired, ...edit } } }));
+  }
+  assert.throws(() => analyse({ ...baseline, controlAfter: { ...survivor, epoch: '9' } }), /control/);
+  assert.throws(() => analyse({ ...baseline, events: [stopped, { ...taken, epoch: oldHolder.epoch }] }), /stale/);
+  const waiting = analyse({ ...baseline, events: [stopped], evidence: { release: released, acquired: null } });
+  assert.equal(waiting.change.ready, null);
+  assert.equal(waiting.change.waitingMs, 50);
+});
+
+test('0.6 restart releases even with an intact directory and loss requires membership observations', () => {
+  const restart = { ...baseline, mode: 'restart', events: [stopped, { type: 'launch', at: 20 },
+    { type: 'process-ready', at: 31, nodeId: 'a', instance: '12' }, taken] };
+  assert.equal(analyse(restart).change.startupMs, 11);
+  assert.throws(() => analyse({ ...restart, evidence: { release: null, acquired } }), /marker/);
+  const returned = { ...restart, events: [...restart.events.slice(0, 3), { ...taken, nodeId: 'a', instance: '12' }],
+    evidence: { release: released, acquired: { ...acquired, nodeId: 'a', nodeEpoch: '12' } } };
+  assert.equal(analyse(returned).change.ready, 34);
+  assert.throws(() => analyse({ ...returned, mode: 'departure' }));
+  const abrupt = { ...baseline, mode: 'takeover', events: [stopped, { type: 'membership-lost', nodeId: 'a', at: 32 }, taken],
+    evidence: { release: null, acquired: { ...acquired, previous: { ...acquired.previous, released: false } } } };
+  assert.equal(analyse(abrupt).change.detectionMs, 16);
+  assert.throws(() => analyse({ ...abrupt, events: [stopped, taken] }), /membership/);
+  assert.throws(() => analyse({ ...abrupt, evidence: { ...abrupt.evidence, release: released } }), /release/);
+});
+
 test('real HTTP probes audit every confirmed key, including when cleanup brings the shard back', async t => {
   const { createServer } = await import('node:http');
   const { once } = await import('node:events');
@@ -249,4 +296,41 @@ test('measurement checks both kernel provenance and executable bytes before coll
     files: { workerd: 'wrong hash' } }));
   await writeFile(join(dir, 'workerd'), 'wrong binary');
   await assert.rejects(provenance(dir), /workerd/);
+});
+
+test('baseline fixture scopes service records and follows a real held row instead of a routing hint', async () => {
+  const { selectObject, records, interrupt } = await import('../durable-interruption-baseline.mjs');
+  const nodes = ['a', 'b', 'c', 'd'];
+  const space = { namespaceId: oldHolder.namespaceId, shards: 1024 };
+  const target = selectObject(space, nodes, ['a', 'b']);
+  const control = selectObject(space, nodes, ['b'], target.shard);
+  assert.notEqual(target.shard, control.shard);
+  const event = { nodeId: 'b', nodeEpoch: '11', event: 'rebuilt', object: space.namespaceId + '/object/8',
+    ms: 22, laps: { setupMs: 5 }, segments: { bytes: 80 } };
+  const log = [released, acquired, { ...released, epoch: '7' }, { ...acquired, shard: 10 }]
+    .map(row => '[do-shard] ' + JSON.stringify(row)).concat([event, { ...event, nodeEpoch: '10' },
+      { ...event, object: space.namespaceId + '/other/8' }].map(row => '[do-log] ' + JSON.stringify(row)));
+  assert.deepEqual(records(log.join('\n'), oldHolder, { ...taken, dataEpoch: '8' }, 'object'), {
+    release: released, acquired, rebuilds: [{ ms: 22, laps: event.laps, segments: event.segments }],
+  });
+  const commands = [];
+  for (const mode of ['departure', 'restart', 'takeover']) {
+    const events = [];
+    const cluster = {
+      nodes,
+      async compose(args) { commands.push(args); },
+      async refreshUrl(node) { assert.equal(node, 'a'); },
+      async state(node) {
+        const shards = node === 'b' ? [{ ...taken, nodeEpoch: '11' }] : [];
+        return { durableLog: { localRecovery: { startupReady: true }, nodeEpoch: '12' },
+          membership: { members: [] }, durableShards: { held: { namespaces: { [space.namespaceId]: { shards } } } } };
+      },
+    };
+    await interrupt(cluster, oldHolder, mode, e => events.push(e), undefined, performance.now() + 2000);
+    const expected = mode === 'takeover' ? ['exit', 'held', 'membership-lost'] :
+      mode === 'restart' ? ['exit', 'held', 'launch', 'process-ready'] : ['exit', 'held'];
+    assert.deepEqual(events.map(e => e.type).sort(), expected);
+    assert.equal(events.find(e => e.type === 'held').instance, '11');
+  }
+  assert.deepEqual(commands.map(args => args[0]), ['stop', 'stop', 'start', 'kill']);
 });

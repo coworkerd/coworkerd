@@ -57,13 +57,15 @@ export const worker = `
       const storage = this.ctx.storage;
       if (request.method === 'PUT') {
         await storage.put(key, value);
-        return Response.json({ id, confirmed: true, value });
+        return Response.json({ id, confirmed: true, value,
+          ...(key === 'seed' && { databaseBytes: storage.sql.databaseSize, objectId: this.ctx.id.toString() }) });
       }
       return Response.json({ id, value: await storage.get(key) ?? null });
     }
   }
   export default { fetch(request, env) {
     const name = new URL(request.url).pathname.split('/').at(-1);
+    if (name === 'ready') return Response.json({ ready: true });
     return env.RECORDS.getByName(name).fetch(request);
   } };
 `;
@@ -96,7 +98,7 @@ export async function populate(url, bytes, signal) {
   const seed = { key: 'seed', value: randomUUID() };
   const reply = await send(url, { ...seed, id: randomUUID() }, true, 10000, signal);
   assert.equal(reply.confirmed, true);
-  return seed;
+  return { ...seed, databaseBytes: reply.databaseBytes, objectId: reply.objectId };
 }
 
 async function probe(lane, kind, state, run, options) {
@@ -137,7 +139,7 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
   assert.notEqual(target.url, control.url);
   assert.notEqual(target.owner.nodeId, control.owner.nodeId);
   assert.notEqual(target.owner.shard, control.owner.shard);
-  const run = { mode, before: structuredClone(target.owner), control: structuredClone(control.owner),
+  const run = { mode, protocol: fixture.protocol, before: structuredClone(target.owner), control: structuredClone(control.owner),
     cadenceMs, timeoutMs, events: [], probes: [] };
   const options = { timeoutMs, signal };
   const pending = new Set();
@@ -163,7 +165,7 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
           run.stop = performance.now();
           start(fixture.interrupt(mode, event => {
             if (run.until == null) run.events.push({ ...structuredClone(event), at: performance.now() });
-          }, signal));
+          }, signal, run.stop + durationMs));
         } else {
           assert.ok(now < begin + warmupMs + timeoutMs, 'no successful baseline');
         }
@@ -182,9 +184,10 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
   if (failure) throw failure;
   run.until = performance.now();
   run.controlAfter = await fixture.controlOwner();
+  if (fixture.evidence) run.evidence = await fixture.evidence(run.events);
   // Once observation ends, even a waiting shard may need its original
   // owner back to audit writes. No recovery during cleanup counts.
-  const urls = await fixture.prepareAudit();
+  const urls = await fixture.prepareAudit(run.events);
   run.readback = { target: {}, control: {} };
   for (const p of run.probes) {
     if (p.kind !== 'write' || !p.confirmed) continue;
@@ -196,18 +199,19 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
 
 // The integrated fixture owns the cluster and its OX hooks. Allocate and
 // close it on every repetition, including when the case or audit fails.
-export async function measure({ kernel, report, repetitions, createFixture, signal, ...timing }) {
+export async function measure({ kernel, report, repetitions, createFixture, signal, productCommit, ...timing }) {
   assert.ok(Number.isSafeInteger(repetitions) && repetitions > 0);
   const source = await provenance(kernel);
   const record = row => appendFile(report, JSON.stringify(row) + '\n');
   await writeFile(report, '', { flag: 'wx' });
-  await record({ source, repetitions, timing });
+  await record({ source, productCommit, repetitions, timing });
   for (const nodes of [2, 4]) for (const payloadBytes of [4096, 8 * 1024 * 1024]) {
     for (const temperature of ['hot', 'cold']) for (const mode of ['restart', 'departure', 'takeover']) {
       const scenario = { nodes, payloadBytes, temperature, mode };
       const results = [];
       for (let repetition = 1; repetition <= repetitions; ++repetition) {
         signal?.throwIfAborted();
+        console.log(JSON.stringify({ scenario, repetition }));
         const fixture = await createFixture(scenario, signal);
         try {
           const { storeVersion, timers, databaseBytes, kernelHash } = fixture;

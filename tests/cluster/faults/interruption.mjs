@@ -186,10 +186,75 @@ export function firstUse(events, ready) {
   };
 }
 
+// Before the 0.7 cutover a clean stop drains and releases, including on
+// restart. Prove ownership with the held table and the matching acquire
+// record. Neither a routing hint nor a log's wall clock is a ready time.
+function held(term) {
+  assert.ok(term.nodeId && term.namespaceId && Number.isSafeInteger(term.shard) && term.shard >= 0);
+  epoch(term.epoch);
+  epoch(term.instance);
+}
+
+function baseline({ before, mode, events, stop, until, evidence }) {
+  held(before);
+  assert.ok(['restart', 'departure', 'takeover'].includes(mode));
+  interval(time(stop), time(until));
+  for (const event of events) assert.ok(time(event.at) >= stop && event.at <= until);
+  const get = name => events.find(e => e.type === name);
+  const exit = get('exit');
+  assert.ok(exit && exit.nodeId === before.nodeId && exit.epoch === before.epoch);
+  const { release, acquired } = evidence;
+  if (mode === 'takeover') {
+    assert.equal(release, null, 'release on abrupt stop');
+  } else {
+    assert.ok(release?.markerWritten && release.nodeId === before.nodeId && release.epoch === before.epoch &&
+      release.shard === before.shard && release.namespaceId === before.namespaceId.slice(0, 12), 'no release marker');
+  }
+  const launch = get('launch');
+  const started = get('process-ready');
+  if (mode === 'restart') {
+    assert.ok(launch && started && started.nodeId === before.nodeId && started.instance !== before.instance);
+    epoch(started.instance);
+    interval(exit.at, launch.at);
+  } else {
+    assert.ok(!launch && !started);
+  }
+  const next = get('held');
+  const lost = get('membership-lost');
+  if (next) {
+    held(next);
+    assert.equal(next.namespaceId, before.namespaceId);
+    assert.equal(next.shard, before.shard);
+    assert.ok(epoch(next.epoch) > epoch(before.epoch), 'stale holder');
+    if (next.nodeId === before.nodeId) {
+      assert.equal(mode, 'restart');
+      assert.equal(next.instance, started.instance);
+      interval(launch.at, next.at);
+    }
+    if (mode === 'takeover') assert.ok(lost && lost.nodeId === before.nodeId, 'no membership loss');
+    assert.ok(acquired && acquired.nodeId === next.nodeId && acquired.nodeEpoch === next.instance &&
+      acquired.shard === next.shard && acquired.namespaceId === next.namespaceId.slice(0, 12) &&
+      acquired.epoch === next.epoch, 'missing acquisition');
+    assert.ok(acquired.previous?.nodeId === before.nodeId && acquired.previous.nodeEpoch === before.instance &&
+      acquired.previous.epoch === before.epoch && acquired.previous.released === (mode !== 'takeover'),
+    'wrong predecessor');
+  } else {
+    assert.equal(acquired, null);
+  }
+  return {
+    ready: next?.at ?? null, waitingMs: next ? null : until - stop,
+    startupMs: interval(launch?.at, started?.at), detectionMs: interval(exit.at, lost?.at),
+    releaseOperationMs: release?.elapsedMs ?? null,
+  };
+}
+
 export function analyse(run) {
-  const change = transition(run);
-  owner(run.control);
-  owner(run.controlAfter);
+  const legacy = run.protocol === '0.6';
+  const change = legacy ? baseline(run) : transition(run);
+  const check = legacy ? held : owner;
+  check(run.control);
+  check(run.controlAfter);
+  if (legacy) assert.equal(run.controlAfter.epoch, run.control.epoch, 'control changed epoch');
   assert.equal(run.control.namespaceId, run.before.namespaceId);
   assert.notEqual(run.control.shard, run.before.shard);
   assert.notEqual(run.control.nodeId, run.before.nodeId);
@@ -204,7 +269,7 @@ export function analyse(run) {
     assert.ok(p.expected && p.end <= run.until);
     if (p.kind === 'write') assert.equal(p.key, p.id, 'wrong write key');
   }
-  const report = { change, database: firstUse(run.events, change.ready) };
+  const report = { change, database: legacy ? null : firstUse(run.events, change.ready) };
   for (const lane of ['target', 'control']) {
     const ready = lane === 'target' ? change.ready : run.stop;
     report[lane] = {};

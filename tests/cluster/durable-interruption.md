@@ -6,12 +6,56 @@ the analyser locally or independently recompute an existing report, run
 
 ```sh
 node --test tests/cluster/faults/interruption.test.mjs
+node tests/cluster/faults/interruption-mutations.mjs
 node tests/cluster/durable-interruption-measure.mjs /path/to/report.jsonl
 ```
 
 Replay uses the raw observations and readbacks. It ignores stored summaries.
 A partial file can establish only the samples present. Check for 24 groups
 and the requested repetition count in each before publishing a comparison.
+
+The mutation command first runs the unchanged analyser against the pure
+trace tests. It makes each change in isolation and requires an assertion to
+fail. A broken import, invalid program or timeout fails the check.
+
+## Comparing with 0.6
+
+Use the manual **Durable acceptance measurement** workflow on the observer
+branch before the cutover. Select `interruption-baseline` explicitly. It
+runs on a dedicated Linux runner, outside the default measurement set.
+
+```sh
+gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-baseline
+```
+
+The workflow checks that the measured sources equal the branch point on
+main apart from this workflow and these measurement and test files. The
+first line in `baseline.jsonl` gives the main revision (`productCommit`),
+observer checkout (`source.commit`), binary hashes, host and probe settings.
+The artifact includes the raw report, independent replay, compiler and disk
+information. The 24 cases each run three times in fresh projects, in series.
+Each case has 5 seconds of warmup and 90 seconds of traffic after the stop
+request. Each lane tries one read and one write every 100 ms, with separate
+5 second client deadlines. SQLite reports database bytes after seeding.
+
+In [the 0.6 fixture](durable-interruption-baseline.mjs), both clean stops
+drain and release. Restart starts the same container with its directory
+intact. Departure leaves it stopped. Abrupt loss kills the holder without
+a drain. A survivor provides the same ingress throughout. The hot setup
+first places the object on the preferred survivor, then moves it away and
+brings the survivor back with its disk. Cold starts with no such previous
+ownership. Check `evidence.prior` against the eventual holder. The setup
+describes history and cannot prove that a matching local image was used.
+
+For a clean stop the analyser checks the marker on the original shard and
+epoch. For abrupt loss the observer checks the surviving membership views.
+The recovery boundary is observation of a higher held epoch, verified
+against the new holder's acquisition log and predecessor. Service log
+durations and segment cache counters are diagnostic only. They do not
+measure total storage transfers. The observer samples state at roughly
+200 ms intervals. Exit and startup observations include command latency.
+The release operation duration excludes draining. The 0.6 report leaves
+0.7 first-open, partner and local reuse data unavailable.
 
 ## Running on the integrated candidate
 
