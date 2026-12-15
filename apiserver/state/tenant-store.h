@@ -210,7 +210,9 @@ public:
   // permits neither removal nor success. After verification, finish the
   // claims, update current and append the change entry before reporting
   // success.
-  // Across restart the next write repairs claims and nodes recheck state.
+  // Compute edits without side effects. The input may contain pending
+  // hostname pairs. Tenant deletion withdraws them directly. Otherwise
+  // repair them and recompute the edit from a fresh read.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, ConditionalEdit, std::optional<Publication>& attempt);
   // For NamespaceStore::removeFromManifest only after §9 step 4 has

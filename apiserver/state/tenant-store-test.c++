@@ -2207,6 +2207,49 @@ void delayedClaims(kj::WaitScope& wait) {
       b.claims[host].at(1).number == "request", "retargeted delayed claim");
 }
 
+void deleteWithPendingClaim(kj::WaitScope& wait) {
+  for (bool occupied: {false, true}) {
+    BucketFacts b;
+    auto m = initial("red", 9);
+    m.hostnames[host] = {"pending", 1};
+    m.note = "";
+    m.note->assign(8192 - encodeManifest(m, {}).size(), 'x');
+    check(encodeTenantWrite(m, {8192}).size() == 8192, "active revision not at limit");
+    auto replacement = m;
+    replacement.hostnames[host] = {"another", 2};
+    ++replacement.revision;
+    check(encodedManifestSize(replacement) == 8193, "repair still fits");
+    b.seed(m);
+    b.seed(initial("blue"));
+    if (occupied) b.claims[host][1] = {host, "blue", "other", 1};
+    Client c(b, writerId, 4096);
+    c.storage.readLimit = 8192;
+    c.storage.useManifestCodec = true;
+    c.io.before = [&](const Step& step) {
+      // Repair cannot replace the losing pair at this limit. Even with
+      // a vacant slot, deletion must not acquire the name first.
+      check(!step.write || (step.name != manifestsPrefix("red") && step.name != hostnamePrefix(host)),
+          "deletion attempted a hostname repair");
+      if (!occupied || !step.write || step.name != key(ManifestKey{"red", 10})) return;
+      auto winner = m;
+      ++winner.revision;
+      winner.note->pop_back();
+      winner.hostnames[host].number = "changed";
+      b.seed(winner);
+    };
+    auto removed = c.commit("red", [](const Manifest& base) {
+      Revision edit{base};
+      markTenantDeleting(edit.manifest);
+      return edit;
+    }).wait(wait);
+    check(removed.status == "deleting" && removed.hostnames.empty() && removed.revision == (occupied ? 11 : 10) &&
+        removed.note == b.history.at("red").at(removed.revision - 1).note &&
+        b.claims[host].size() == (occupied ? 1 : 0) && (!occupied || b.claims[host].at(1).tenantId == "blue") &&
+        b.changes.size() == 1 && b.changes.begin()->second.claimedHostnames.empty(),
+        "deletion failed to withdraw only the current manifest's pending pairs");
+  }
+}
+
 void claimSlots(kj::WaitScope& wait) {
   for (bool occupied: {false, true}) {
     BucketFacts b;
@@ -2217,18 +2260,18 @@ void claimSlots(kj::WaitScope& wait) {
     b.claims[host][4] = {host, "b", "former", 4};
     if (occupied) b.claims[host][5] = {host, "b", "released", 5};
     Client c(b);
-    unsigned edits = 0;
-    auto result = c.commit("a", [&](const Manifest& base) {
-      if (++edits == 1) {
-        auto other = base;
-        ++other.revision;
-        other.note = "other";
-        b.seed(other);
-      }
-      return append(" edit")(base);
-    }).wait(wait);
+    // Race the first ordinary PUT after repair, independently of when
+    // the store computes the edit on the pending pair.
+    c.io.before = [&](const Step& step) {
+      if (!step.write || step.name != key(ManifestKey{"a", occupied ? 3u : 2u})) return;
+      auto other = b.history.at("a").rbegin()->second;
+      ++other.revision;
+      other.note = "other";
+      b.seed(other);
+    };
+    auto result = c.commit("a", append(" edit")).wait(wait);
     auto pair = result.hostnames.at(host);
-    check(edits == 2 && result.note == "other edit" && pair.sequence == (occupied ? 6 : 5) &&
+    check(c.storage.creates.size() == 2 && result.note == "other edit" && pair.sequence == (occupied ? 6 : 5) &&
         (pair.number != "pending") == occupied && ownsHostname(b.claims.at(host).at(pair.sequence), result) &&
         c.io.count(key(HostnameKey{host, 5})) > 0, "lost the intended claim slot across repair or recomputation");
     if (occupied) {
@@ -3339,6 +3382,7 @@ int main() {
   claimRaces(wait);
   delayedClaims(wait);
   delayedLoser(wait);
+  deleteWithPendingClaim(wait);
   claimSlots(wait);
   stopAtEveryOperation(wait);
   retries(wait);

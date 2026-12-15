@@ -432,6 +432,8 @@ The hostname and sequence come from the key. The claim body has these JSON field
    claim won, remove the pair in a new revision only while both sequence and number still match, and answer
    that the hostname is taken. Recheck that condition on each recomputation.
 4. To give a hostname up, commit a revision that no longer lists it. Nothing is deleted.
+   A tenant deletion mark withdraws all its hostname pairs directly, including pending pairs.
+   Do not repair or acquire them first. On a conflict, withdraw the pairs on the latest revision.
 5. A helper reads the claim at the sequence in the manifest. If absent it retries the same create. If the
    claim matches, it keeps the pair. Only a different claim there permits a new attempt. The helper repeats
    step 1 and, before step 3, replaces the pending pair in a new revision with a fresh random number and the

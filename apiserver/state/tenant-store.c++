@@ -681,18 +681,23 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
     } else {
       Revision proposal;
       if (auto edit = std::get_if<ConditionalEdit>(&operation)) {
-        bool reload = false;
-        for (auto& [host, pair]: base.hostnames) {
-          KJ_REQUIRE(pair.sequence > 0, "missing original claim sequence");
-          auto claim = co_await s.claims.readClaim(host, pair.sequence);
-          state::Claim expected{host, id, pair.number, pair.sequence};
-          if (claim && matches(*claim, expected)) continue;
-          auto result = co_await state::repairHostname(s.claims, id, host);
-          KJ_REQUIRE(result != state::ClaimResult::PENDING, "unresolved hostname");
-          reload = true;
-        }
-        if (reload) continue;
+        // The tenant mark withdraws every pair in the conditional write.
+        // Repairing a losing claim first could require a larger revision
+        // than the reserved mark. Ordinary edits still reload after repair.
         auto edited = (*edit)(base);
+        if (!edited || edited->manifest.status != "deleting") {
+          bool reload = false;
+          for (auto& [host, pair]: base.hostnames) {
+            KJ_REQUIRE(pair.sequence > 0, "missing original claim sequence");
+            auto claim = co_await s.claims.readClaim(host, pair.sequence);
+            state::Claim expected{host, id, pair.number, pair.sequence};
+            if (claim && matches(*claim, expected)) continue;
+            auto result = co_await state::repairHostname(s.claims, id, host);
+            KJ_REQUIRE(result != state::ClaimResult::PENDING, "unresolved hostname");
+            reload = true;
+          }
+          if (reload) continue;
+        }
         if (!edited) co_return CommitResult{std::move(base)};
         proposal = std::move(*edited);
         checkTransition(base, proposal);
