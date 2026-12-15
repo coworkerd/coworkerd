@@ -778,7 +778,9 @@ void usageBudget(kj::WaitScope& wait) {
   }).wait(wait);
   check(names == std::vector<std::string>{"a", "b", "c"} && s.visits.size() == 9, "unbounded batch");
   Pass small(s, 1);
-  rejected(wait, small.source.usage({}, "", 2));
+  auto error = fixture::failed(wait, small.source.usage({}, "", 2));
+  check(!isStorageFailure(error) && error.getDetail(decltype(small.source)::TENANT_REQUIRED) != kj::none,
+      "wide node-hour classified as a failed store read");
   // C filled two slots before we saw A. Evicting C has to make both
   // slots available for the remaining tenants of A and B.
   Pass exactFit(s, 4);
@@ -796,6 +798,55 @@ void usageBudget(kj::WaitScope& wait) {
   Pass scoped(s, 1);
   auto first = scoped.source.usage("x", "", 2).wait(wait);
   check(first.hours.size() == 1 && first.hours[0].tenants.size() == 1, "unscoped slot budget");
+}
+
+void usageScope(kj::WaitScope& wait) {
+  Store s;
+  const std::string first = "2026-01-01T05", second = "2026-01-01T06";
+  auto from = usageHourStartMs(first), middle = usageHourStartMs(second), to = middle + 3600000;
+  auto read = [&](std::optional<std::string> tenant = {}, bool earlierOnly = false) {
+    s.visits.clear();
+    s.nodeTokens.clear();
+    s.expected = tenant;
+    Pass pass(s, 2);
+    return pass.source.usageAnswer(InventoryAdmin{}, tenant, from, earlierOnly ? middle : to, {}, 2).wait(wait);
+  };
+  auto total = [](const ApiAnswer& reply, unsigned rows, unsigned count, bool complete) {
+    check(reply.status == 200, "refused a usage query that fits");
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(reply.body.data(), reply.body.size()), root);
+    auto sum = json::field(root, "total");
+    check(json::field(root, "rows").getArray().size() == rows &&
+        json::field(sum, "requests").getNumber() == count && json::boolean(sum, "complete") == complete,
+        "wrong counts or marks at the usage budget");
+  };
+  for (bool reverse: {false, true}) {
+    RawUsage::Row earlier{{"a", first, "x"}, 1, {3}}, newer{{"b", second, "x"}, 1, {8}};
+    NodeUsageHour legacy{"b", second, 1, {{"x", {1}}, {"y", {2}}}};
+    RawUsage a{{legacy}, {earlier}, {}}, b{{}, {newer}, {}};
+    s.hours = {{"", reverse ? b : a}, {"more", reverse ? a : b}};
+    s.hours[""].next = "more";
+    total(read(), 3, 13, true);  // Exactly two tenants on b. The replacement uses the same slot.
+    s.unproven = "y";
+    total(read(), 3, 11, false);
+    s.unproven.clear();
+    auto& extra = s.hours[reverse ? "" : "more"].rows;
+    extra.push_back({{"b", second, "z"}, 1, {7}});
+    auto wide = read();
+    check(wide.status == 422 && wide.code == "USAGE_TENANT_REQUIRED" && wide.body.empty() &&
+        wide.reason.find("2 tenants") != std::string::npos &&
+        wide.reason.find("GET /v1/tenants/{t}/usage") != std::string::npos,
+        "oversized node-hour suggested a retry or returned a partial result");
+    total(read("x"), 2, 11, true);
+    total(read("z"), 1, 7, true);
+    total(read({}, true), 1, 3, true);
+    extra.pop_back();
+    s.hours[""].next = "lost";
+    auto failed = read();
+    check(failed.status == 503 && failed.code == "STORAGE_UNAVAILABLE" && failed.body.empty(),
+        "actual failed read mistaken for a tenant limit");
+  }
 }
 
 void maintenance(kj::WaitScope& wait) {
@@ -985,6 +1036,7 @@ int main() {
   rangeResponse(wait);
   retention(wait);
   usageBudget(wait);
+  usageScope(wait);
   maintenance(wait);
   permanentMarks(wait);
   maintenanceBinding(wait);

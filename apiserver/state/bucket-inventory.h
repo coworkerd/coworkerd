@@ -37,16 +37,20 @@ template <typename Storage, typename Reader = TenantStore, typename Jobs = Tenan
 class BucketInventory final: public InventorySource {
 public:
   // One slot per (node, hour, tenant), even across repeated observations.
-  // 64 nodes serving 1,024 tenants each in the same hour fill the default
-  // batch. Defer whole hours to the next pass. If one node serves more
-  // than the budget in a single hour, fail that query without a partial
-  // answer. A tenant-scoped read needs just one slot per node-hour.
+  // 64 nodes serving 1,024 tenants each fill the default batch. Defer
+  // whole hours to the next pass. If 65,537 tenants each run once on
+  // the same node in an hour, that hour cannot fit even by itself.
+  // Ask for a tenant-scoped read, which needs one slot per node-hour.
   // In addition to the selection and its output, hold one input page
   // or one authoritative reread, one proof and two S1 continuation
   // histories. Release the raw scan before listing retention markers.
   BucketInventory(Storage& storage, Reader& reader, Jobs& jobs, size_t usageSlots = 65536)
       : storage(storage), reader(reader), jobs(jobs), usageSlots(usageSlots) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketInventory);
+
+  // Propagate this selection limit through the async history visitor
+  // separately from failed reads. Retrying the same scan cannot help.
+  static constexpr kj::Exception::DetailTypeId TENANT_REQUIRED = 0x636f776b2d757367ull;
 
   // Run one authorized pass. Never expose earlier sums if a later page,
   // exact reread or retention check fails. The caller supplies member IDs
@@ -80,8 +84,13 @@ public:
       } while (!token.empty());
       co_return result.finish();
     } catch (const kj::Exception& e) {
-      if (!isStorageFailure(e)) throw;
-      co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot read usage history");
+      if (isStorageFailure(e))
+        co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot read usage history");
+      if (!tenant && e.getDetail(TENANT_REQUIRED) != kj::none)
+        co_return ApiAnswer::error(422, "USAGE_TENANT_REQUIRED",
+            "More than " + std::to_string(usageSlots) + " tenants used one node in an hour. "
+            "Request one tenant at a time with GET /v1/tenants/{t}/usage.");
+      throw;
     }
   }
 
@@ -298,7 +307,11 @@ private:
       if (++used > slots || selected.size() > limit) {
         // Keep a prefix of whole node-hours. Once we drop an hour we
         // cannot reintroduce it on this pass, even if space opens up.
-        requireStorage(selected.size() > 1, "usage hour exceeds inventory budget");
+        if (selected.size() == 1) {
+          auto error = KJ_EXCEPTION(FAILED, "usage hour exceeds inventory budget");
+          error.setDetail(TENANT_REQUIRED, kj::heapArray<kj::byte>(0));
+          kj::throwFatalException(kj::mv(error));
+        }
         auto last = std::prev(selected.end());
         deferred = last->first;
         used -= last->second.tenants.size();
