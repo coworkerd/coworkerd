@@ -293,7 +293,7 @@ struct Fake final: PartnerIO, TestCodec {
     auto it = objectFiles.find(markOf(d));
     return it == objectFiles.end() ? files : it->second;
   }
-  Gate imageRead;
+  Gate markRead, imageRead;
   bool failMarkRead = false, failImageRead = false;
   unsigned markReads = 0, listed = 0, verified = 0;
   std::string calls;  // 'L' per listing, 'V' per verification
@@ -303,6 +303,7 @@ struct Fake final: PartnerIO, TestCodec {
   kj::Promise<bool> facetDeleted(Database database) override {
     KJ_REQUIRE(database.number != 0, "mark read for database zero");
     ++markReads;
+    co_await markRead.pass();
     KJ_REQUIRE(!failMarkRead, "facet mark read failed");
     co_return deletedFacets.contains(markOf(database));
   }
@@ -4637,6 +4638,64 @@ void coveredDuringVerification(kj::WaitScope& wait) {
   KJ_REQUIRE(io.attempts.size() == 1 && io.listed == 1);
 }
 
+// Durable §6.3: coverage can arrive before the predecessor read has a
+// cancellation waiter. The negative mark must not start a stale listing
+// or keep the only finish slot, even if the owner's trim reply is late.
+void coveredDuringMark(kj::WaitScope& wait) {
+  for (bool lateReply : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.finishUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    Record a{2, facet};
+    a.proven = true;
+    confirmed(a.send(log).wait(wait), 2, facet);
+    auto other = otherTenant();
+    confirmed(Record{1, other, old, tenantB.number}.send(log).wait(wait), 1, other);
+    io.markRead.hold = io.imageRead.hold = true;
+    auto first = log.finish(shard, old, successor, {}, 4);
+    KJ_REQUIRE(!first.poll(wait) && io.markReads == 1 && io.listed == 0);
+    auto second = log.finish(tenantB, old, successor, {}, 4);
+    KJ_REQUIRE(!second.poll(wait) && log.activity().queuedUploads == 1);
+    io.trimReply.hold = lateReply;
+    auto notice = log.uploaded({facet, shard.number, old, 2}, 1000);
+    KJ_REQUIRE(notice.poll(wait) == !lateReply && io.streams.front().notifiedThrough == 2);
+    io.trimReply.hold = false;  // B can trim while A's reply stays held.
+    io.markRead.release();
+    KJ_REQUIRE(second.poll(wait) && first.poll(wait));
+    KJ_REQUIRE(log.activity().slotHandoffs == 1 && io.listed == 0 && io.verified == 0);
+    KJ_REQUIRE(first.wait(wait).databases.empty());
+    KJ_REQUIRE(second.wait(wait).databases == std::vector<Database>{other});
+    io.trimReply.release();
+    notice.wait(wait);
+    io.imageRead.release();
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().database == other);
+  }
+}
+
+// Namespace deletion still requires reclaiming the covered row (§10).
+void deletionDuringMark(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  Record a{2, facet};
+  a.proven = true;
+  confirmed(a.send(log).wait(wait), 2, facet);
+  io.markRead.hold = io.imageRead.hold = true;
+  auto leaving = log.leavePermanently();
+  KJ_REQUIRE(!leaving.poll(wait) && io.markReads == 1 && io.listed == 0);
+  io.trimReply.hold = true;
+  auto notice = log.uploaded({facet, shard.number, old, 2}, 1000);
+  KJ_REQUIRE(!notice.poll(wait) && io.streams.front().notifiedThrough == 2);
+  io.status = PartnerNamespace::MARKED_DELETED;
+  io.markRead.release();
+  KJ_REQUIRE(leaving.poll(wait) && io.listed == 0);
+  leaving.wait(wait);
+  KJ_REQUIRE(io.rows.empty() && io.discards == 1 && io.attempts.empty());
+  io.trimReply.release();
+  notice.wait(wait);
+}
+
 // Durable §4.1: a deleted facet's charges, including a worker-owned copy,
 // survive a held and then failed settlement and return exactly once.
 void facetWorkerCharge(kj::WaitScope& wait) {
@@ -4876,6 +4935,8 @@ int main() {
   proofDuringVerification(wait);
   deletionAfterNoticeDuringRead(wait);
   coveredDuringVerification(wait);
+  coveredDuringMark(wait);
+  deletionDuringMark(wait);
   facetWorkerCharge(wait);
   predecessorReadCounts(wait);
   predecessorTriggers(wait);
