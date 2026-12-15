@@ -53,6 +53,8 @@ struct Objects final: MarkerStore, ChangeStore {
   bool failReadBack = false, fenceAfterMark = false;
   bool lostFirst = false, ambiguousFirst = false, holdRegistration = false, cycle = false;
   uint64_t date = 5000, failHint = 0;
+  bool loseRevision = false;
+  kj::Promise<void>* publishing = nullptr;
   unsigned pages = 0;
   std::optional<ObjectResponse> afterRemoval;
   std::function<void(std::string)> afterCreate, beforeDelete, beforeRead;
@@ -74,6 +76,15 @@ struct Objects final: MarkerStore, ChangeStore {
   kj::Promise<bool> createOnce(ChangeKey k, Change change) override {
     if (!change.claimedHostnames.empty()) events.push_back("change " + key(k));
     auto inserted = changes.emplace(key(k), change).second;
+    if (!change.revisions.empty()) {
+      if (publishing) co_await *std::exchange(publishing, nullptr);
+      if (std::exchange(loseRevision, false)) {
+        failReadBack = true;
+        auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost deployment notice"));
+        markWriteOutcomeUnknown(error);
+        kj::throwFatalException(kj::mv(error));
+      }
+    }
     if (fenceAfterMark && !change.revisions.empty()) writerAllowed = false;
     if (!change.deletedNamespaces.empty()) {
       auto id = change.deletedNamespaces.at(0);

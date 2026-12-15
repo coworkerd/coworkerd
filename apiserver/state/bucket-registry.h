@@ -2,6 +2,7 @@
 
 #include "bucket-namespaces.h"
 #include "bucket-tenants.h"
+#include "deployment-write.h"
 
 namespace coworkerd::control {
 
@@ -21,6 +22,13 @@ public:
         local == storage.local && local.role == namespaces.io.role, "inconsistent tenant writer");
     KJ_REQUIRE(this->initial.workers.empty() && this->initial.databases.empty() &&
         this->initial.hostnames.empty(), "tenant registration requires an empty manifest");
+  }
+
+  DeploymentWrite beginDeployment(std::string id, ConditionalEdit edit) {
+    namespaces.requireResolved();
+    KJ_REQUIRE(state::validTenantId(id) && (id != "default" || storage.local.role == state::MemberFeatures::TOOL),
+        "invalid tenant for deployment");
+    return DeploymentWrite(namespaces.tenants, std::move(id), std::move(edit));
   }
 
   // Scan the marks themselves. A previous sweep may have retired the
