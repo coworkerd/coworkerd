@@ -22,18 +22,38 @@ class BucketTenantStorage final: public TenantStorage {
 public:
   BucketTenantStorage(Objects& objects, state::MarkerStore& markers, const state::Bucket& expected,
       state::MemberFeatures local, std::function<bool()> canWrite,
-      uint64_t minimumAge, uint64_t readBudget = state::ManifestLimits{}.encodedBytes)
+      uint64_t minimumAge, uint64_t readBudget = state::ManifestLimits{}.encodedBytes,
+      std::function<void()> incompatible = {})
       : objects(objects), markers(markers), local(std::move(local)),
-        canWrite(std::move(canWrite)), minimumAge(minimumAge), readBudget(readBudget) {
+        canWrite(std::move(canWrite)), minimumAge(minimumAge), readBudget(readBudget),
+        incompatible(std::move(incompatible)) {
     KJ_REQUIRE(expected.format == state::integration::FORMAT && state::sameCluster(expected, this->local),
         "unbound manifest writer");
     KJ_REQUIRE(readBudget && minimumAge && bool(this->canWrite), "missing storage limits or writer check");
   }
   KJ_DISALLOW_COPY_AND_MOVE(BucketTenantStorage);
 
+  kj::Promise<void> checkCompatibility(state::Access access) {
+    try {
+      auto error = co_await state::integration::check(markers, access, local);
+      if (!error) co_return;
+      // A REWRITE refusal alone cannot distinguish a new optional
+      // field from an incompatible member. Only the former permits
+      // continued reads. A transport error proves neither.
+      KJ_REQUIRE(access == state::Access::REWRITE && error == state::BucketError::UNKNOWN_FEATURE,
+          "incompatible control bucket");
+      auto readError = co_await state::integration::check(markers, state::Access::READ, local);
+      KJ_REQUIRE(!readError, "incompatible control bucket");
+    } catch (const kj::Exception& e) {
+      if (incompatible && !isStorageFailure(e)) incompatible();
+      throw;
+    }
+    KJ_FAIL_REQUIRE("unknown feature prevents a whole-object write");
+  }
+
   kj::Promise<void> checkWriter() override {
-    auto error = co_await state::integration::check(markers, state::Access::REWRITE, local);
-    KJ_REQUIRE(!error && canWrite(), "cannot publish to this bucket");
+    co_await checkCompatibility(state::Access::REWRITE);
+    KJ_REQUIRE(canWrite(), "cannot publish to this bucket");
   }
 
   state::ComputationId randomComputation() override {
@@ -147,6 +167,7 @@ private:
   const state::MemberFeatures local;
   std::function<bool()> canWrite;
   const uint64_t minimumAge, readBudget;
+  std::function<void()> incompatible;
 
   struct Body { std::string bytes, etag; };
 

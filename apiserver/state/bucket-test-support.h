@@ -189,6 +189,7 @@ struct Objects final: MarkerStore, ChangeStore {
     if (beforeCreate) beforeCreate(k);
     bool inserted = data.emplace(k, bytes).second;
     if (afterCreate) afterCreate(k);
+    if (publishing && k.starts_with(changesPrefix())) co_await *std::exchange(publishing, nullptr);
     if (lostFirst && k == key(ManifestKey{"a", 1})) {
       auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost first revision"));
       markWriteOutcomeUnknown(error);
