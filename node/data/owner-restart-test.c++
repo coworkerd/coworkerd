@@ -59,11 +59,15 @@ struct ReturnedWriter {
     std::array<uint64_t, 4> reply;
     co_await control->read(kj::arrayPtr(reply.data(), reply.size()).asBytes());
     KJ_REQUIRE(reply[0] == 4096 && reply[1] > 1 && reply[1] < 100 &&
-        reply[2] && reply[2] < UINT32_MAX && reply[3] == reply[2] + 1);
+        reply[2] < UINT32_MAX && reply[3] == reply[2] + 1);
     cursor.emplace(ShipperOpen::Prepared{db, point, uint32_t(reply[0]), uint32_t(reply[2]),
-        std::string(32, 0), std::string(16, 0)});
-    for (auto* bytes: {&cursor->header, &cursor->end})
-      co_await control->read(kj::arrayPtr(bytes->data(), bytes->size()).asBytes());
+        {}, {}});
+    if (cursor->frames) {
+      cursor->header.resize(32);
+      cursor->end.resize(16);
+      for (auto* bytes: {&cursor->header, &cursor->end})
+        co_await control->read(kj::arrayPtr(bytes->data(), bytes->size()).asBytes());
+    }
     co_return PinnedImage{cursor->pageSize, uint32_t(reply[1]),
         [this](uint32_t first, uint32_t count, ltx::Page page) -> kj::Promise<void> {
       KJ_REQUIRE(first == next);
@@ -147,9 +151,15 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
     };
     reject([](auto& p) { ++p.position.term.number; });
     reject([](auto& p) { ++p.db.number; });
-    reject([](auto& p) { p.header[31] ^= 1; });
-    reject([](auto& p) { p.end[0] ^= 1; });
-    reject([](auto& p) { p.frames = 0; });
+    if (resumed->cursor->frames) {
+      reject([](auto& p) { p.header[31] ^= 1; });
+      reject([](auto& p) { p.end[0] ^= 1; });
+      reject([](auto& p) { p.frames = 0; });
+    } else {
+      reject([](auto& p) { p.header.resize(32); });
+      reject([](auto& p) { p.end.resize(16); });
+      reject([](auto& p) { p.frames = 1; });
+    }
     kj::byte start = 's';
     resumed->control->write(kj::arrayPtr(&start, 1)).wait(wait);
     ShipperOpen open{24, db, "obj", db.object.objectId, {}, resumed->cursor};

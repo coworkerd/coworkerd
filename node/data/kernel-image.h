@@ -3,6 +3,8 @@
 #include "ltx.h"
 
 #include <array>
+#include <functional>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -29,6 +31,60 @@ uint64_t kernelChecksum(const Snapshot& snapshot) {
   auto sidecar = ltx::buildSidecar(snapshot.pageSize(), snapshot.pageCount(), pages);
   return ltx::checksums().databaseChecksum(snapshot.pageSize(), sidecar.checksums);
 }
+
+// One per kernel writer, on its event loop. The caller binds persist to
+// the database and term and atomically syncs the physical position. A
+// replication ACK alone never grants permission to recycle the WAL.
+template <class Position>
+class KernelCheckpoint {
+public:
+  using Persist = std::function<void(const Position&, uint64_t checksum)>;
+  explicit KernelCheckpoint(Persist persist): persist(std::move(persist)) {}
+  KernelCheckpoint(const KernelCheckpoint&) = delete;
+  KernelCheckpoint& operator=(const KernelCheckpoint&) = delete;
+
+  template <class Shipper>
+  bool record(Shipper& log, const Position& position, uint64_t checksum) {
+    if (failed || !position.frames || position != log.position()) return false;
+    if (tip && (position.openId != tip->openId || position.database != tip->database ||
+        position.pageSize != tip->pageSize || position.through <= tip->through)) return false;
+    // onRecorded may invoke backfilled synchronously. Publish the exact
+    // tip to this callback after sync and before releasing the checkpoint.
+    failed = true;
+    persist(position, checksum);
+    tip = position;
+    sum = checksum;
+    failed = false;
+    try {
+      if (log.onRecorded(position)) return true;
+    } catch (...) {
+      failed = true;
+      throw;
+    }
+    failed = true;
+    return false;
+  }
+
+  // Called between FULL backfill and TRUNCATE. Do not reenter SQLite.
+  // Failure must escape to the shipper and retire this open.
+  void backfilled(const Position& base) {
+    if (failed || !tip || !tip->frames) throw std::runtime_error("unrecorded WAL checkpoint");
+    failed = true;
+    auto expected = *tip;
+    expected.frames = 0;
+    expected.end = {};
+    if (base != expected) throw std::runtime_error("checkpoint changed the recorded position");
+    persist(base, sum);
+    tip = base;
+    failed = false;
+  }
+
+private:
+  Persist persist;
+  std::optional<Position> tip;
+  uint64_t sum = 0;
+  bool failed = false;
+};
 
 // Caller holds the exclusive open after matching the recorded position
 // against bucket history. Only the kernel can remove a tail or clear its

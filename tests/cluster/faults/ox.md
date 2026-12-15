@@ -598,6 +598,15 @@ Give the port its own image directory.
    integrity, a 150000-byte payload on the first row and exactly the values
    42 and 7. The local 99 must be absent.
 
+Repeat with a new bucket and `record-base` as the first mode. Ask for a
+checkpoint before recording. The WAL must stay intact until the physical
+cursor is synced. Between FULL backfill and TRUNCATE the shipper replaces
+that cursor with a zero-frame position for the same database, commit and
+checksum. This time the extra row is frame 1 of a new WAL. Require 1 → 0
+on exclusive reopen and a new frame 1 with a fresh header after service.
+A zero-frame binding must carry no header or last-frame bytes. Check the
+same ten keys, byte comparisons, checksums and SQL results.
+
 The kernel writer is a new process. Registration receipts, the lease,
 socket pairing and the private database slot come from the fixture.
 Daemon restart and client routing require separate coverage.

@@ -65,7 +65,7 @@ private:
 };
 
 void saveCursor(const kj::Directory& directory, const DurablePosition& cursor, uint64_t checksum) {
-  auto file = directory.replaceFile(kj::Path({"position"}), kj::WriteMode::CREATE);
+  auto file = directory.replaceFile(kj::Path({"position"}), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
   std::array<uint64_t, 5> point{cursor.openId, cursor.through, cursor.pageSize, cursor.frames, checksum};
   file->get().writeAll(kj::arrayPtr(point.data(), point.size()).asBytes());
   file->get().write(sizeof(point), kj::arrayPtr(cursor.end.data(), cursor.end.size()));
@@ -76,7 +76,7 @@ void saveCursor(const kj::Directory& directory, const DurablePosition& cursor, u
   directory.sync();
 }
 
-void write(int control, int frames, bool batch, bool fenced, bool record) {
+void write(int control, int frames, bool batch, bool fenced, bool record, bool checkpoint) {
   auto io = kj::setupAsyncIo();
   auto fs = kj::newDiskFilesystem();
   DurableStorage storage(fs->getCurrent().clone());
@@ -85,10 +85,14 @@ void write(int control, int frames, bool batch, bool fenced, bool record) {
   auto ns = kj::str(std::string(64, 'a').c_str());
   auto key = kj::str("coworkerd-do-root-v1-", ns);
   auto id = kj::str("0000000000000003", std::string(48, 'f').c_str());
+  KernelCheckpoint<DurablePosition> checkpointed([&](const auto& position, uint64_t checksum) {
+    saveCursor(fs->getCurrent(), position, checksum);
+  });
   auto db = storage.open(key, id);
   auto log = storage.ship(key, {.objectName = kj::str("obj"), .storageId = kj::str(id)},
       *db, io.provider->getTimer(), channel, {}, 0);
-  log->startPositions(0, kj::Function<void(const DurablePosition&)>([](auto&) {}));
+  log->startPositions(0, kj::Function<void(const DurablePosition&)>(
+      [&](const auto& base) { checkpointed.backfilled(base); }));
   bool tail = false;
   auto check = KernelAdmission::check<SqliteDatabase>(std::make_shared<KernelAdmission>(kj::OwnFd(control)));
   db->setWalAdmission({kj::str(ns), kj::str(id), 0},
@@ -117,8 +121,14 @@ void write(int control, int frames, bool batch, bool fenced, bool record) {
   KJ_REQUIRE(db->run("SELECT SUM(value) FROM proof").getInt(0) == 42);
   if (record) {
     auto saved = log->position();
-    saveCursor(fs->getCurrent(), saved, kernelChecksum(log->snapshot()));
-    KJ_REQUIRE(log->onRecorded(saved));
+    auto sum = kernelChecksum(log->snapshot());
+    if (checkpoint) {
+      log->onCheckpointAsked();
+      KJ_REQUIRE(log->position() == saved);
+    }
+    KJ_REQUIRE(checkpointed.record(*log, saved, sum));
+    saved = log->position();
+    KJ_REQUIRE((saved.frames == 0) == checkpoint);
     tail = true;
     db->run("INSERT INTO proof(value) VALUES(99)");
     KJ_REQUIRE(log->position().frames == saved.frames + 1);
@@ -161,7 +171,7 @@ void resume(int control, int frames) {
   saved.pageSize = point[2];
   saved.frames = point[3];
   KJ_REQUIRE(point[0] == 23 && saved.through == request[0] && request[1] == point[4] &&
-      saved.pageSize == point[2] && saved.frames == point[3] && saved.frames);
+      saved.pageSize == point[2] && saved.frames == point[3]);
 
   DurableStorage storage(dir.clone());
   auto wal = storage.walImage(key, id, 0);
@@ -182,8 +192,10 @@ void resume(int control, int frames) {
     KJ_REQUIRE(kernelChecksum(pin) == request[1] && pin.through() == saved.through);
     std::array<uint64_t, 4> header{pin.pageSize(), pin.pageCount(), prepared.frames, before.frames};
     exchangeBytes(control, header.data(), sizeof(header), ::write);
-    exchangeBytes(control, prepared.header.data(), prepared.header.size(), ::write);
-    exchangeBytes(control, saved.end.data(), saved.end.size(), ::write);
+    if (prepared.frames) {
+      exchangeBytes(control, prepared.header.data(), prepared.header.size(), ::write);
+      exchangeBytes(control, saved.end.data(), saved.end.size(), ::write);
+    }
     uint32_t next = 1;
     kernelPages(pin)([&](uint32_t n, std::string_view page) {
       if (next == 0x40000000u / pin.pageSize() + 1) ++next;
@@ -218,7 +230,8 @@ int main(int argc, char** argv) {
     resume(std::stoi(argv[1]), std::stoi(argv[2]));
     return 0;
   }
-  KJ_REQUIRE(mode == "single" || mode == "batch" || mode == "fenced" || mode == "record");
+  bool record = mode == "record" || mode == "record-base";
+  KJ_REQUIRE(mode == "single" || mode == "batch" || mode == "fenced" || record);
   write(std::stoi(argv[1]), std::stoi(argv[2]), mode == "batch" || mode == "fenced",
-      mode == "fenced", mode == "record");
+      mode == "fenced", record, mode == "record-base");
 }

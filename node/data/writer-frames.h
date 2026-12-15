@@ -54,7 +54,8 @@ public:
       auto& p = *this->open.prepared;
       KJ_REQUIRE(p.db == this->open.db && p.position.through == through && through &&
           p.pageSize == history.current().pageSize &&
-          wal.resumeValidation(p.header, p.pageSize, p.frames, p.end), "invalid prepared WAL");
+          (p.frames ? wal.resumeValidation(p.header, p.pageSize, p.frames, p.end)
+                    : p.header.empty() && p.end.empty()), "invalid prepared WAL");
     }
   }
   KJ_DISALLOW_COPY_AND_MOVE(WriterFrames);
