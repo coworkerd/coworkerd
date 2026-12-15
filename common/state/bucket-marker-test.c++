@@ -1037,6 +1037,21 @@ void zeroFormat(kj::WaitScope& wait) {
   }
   // Setup refuses a zero proposal before it sends the create, on an empty
   // bucket or beside a competitor. An existing zero marker is never replaced.
+  // First the competitor's create is still in flight: the zero attempt sends
+  // nothing, the held create lands with its reply lost, and the positive
+  // setup converges on its own marker with one create in all.
+  Store racing;
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  racing.holdCreate = [&] { return kj::mv(gate.promise); };
+  auto positive = initialize(racing, a);
+  check(!positive.poll(wait) && racing.creates == 1 && !racing.marker, "positive setup was not held at its create");
+  racing.holdCreate = nullptr;
+  check(initialize(racing, zero).wait(wait) == BucketError::FORMAT && racing.creates == 1 && !racing.marker,
+      "a zero proposal sent a create beside a held positive create");
+  racing.loseReply = true;
+  gate.fulfiller->fulfill();
+  check(!positive.wait(wait) && racing.creates == 1 && racing.marker == a,
+      "the held positive setup did not keep its marker");
   Store empty;
   check(initialize(empty, zero).wait(wait) == BucketError::FORMAT && !empty.creates && !empty.marker,
       "a zero proposal sent its create");
