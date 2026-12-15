@@ -181,6 +181,7 @@ struct Target {
   bool complete = false;
   int64_t timestampMs = 0;  // the first file's header time
   int64_t finishedAt = 0;  // the clock when the finish was sent
+  std::optional<Bookmark> firstFile;  // the point the first file holds
   Image image() const {
     return {declared ? declared->pageSize : PAGE, declared ? declared->pageCount : 0, pages};
   }
@@ -208,7 +209,7 @@ struct World {
   std::map<std::string, Target> targets;
   std::vector<Late> late;
   std::vector<uint64_t> changes;  // change entries of published activations
-  uint64_t activatedAt = 0;
+  std::map<std::string, uint64_t> activatedAt;  // the activation commit of each destination
   int64_t clock = 1000;  // wall time in ms, one step later than the source commits
   unsigned drawn = 0, selections = 0, reads = 0, grants = 0, stageCalls = 0, stages = 0, finishes = 0;
   unsigned activateCalls = 0, activations = 0, dropped = 0, steps = 0;
@@ -257,8 +258,10 @@ struct World {
     if (hintFollows) hint = std::max(hint, revision);
     changes.push_back(revision);
   }
-  bool published() const {
-    return activatedAt && std::ranges::any_of(changes, [&](uint64_t r) { return r >= activatedAt; });
+  // The change entry of this destination's activation is written.
+  bool published(const std::string& id) const {
+    auto it = activatedAt.find(id);
+    return it != activatedAt.end() && std::ranges::find(changes, it->second) != changes.end();
   }
   // Retention removes the oldest revisions first and keeps the latest.
   void pruneThrough(uint64_t revision) {
@@ -298,9 +301,9 @@ struct World {
       // its header time. Timestamp selection admits it at or after that time.
       auto t = targets.find(c.source.object.namespaceId);
       auto time = std::get_if<int64_t>(&c.requested);
-      KJ_REQUIRE(time && t != targets.end() && t->second.complete && t->second.timestampMs <= *time,
+      KJ_REQUIRE(time && t != targets.end() && t->second.firstFile && t->second.timestampMs <= *time,
           "no restore point");
-      point = pointOf(t->second.declared->through, t->second.image(), c.source);
+      point = *t->second.firstFile;
     } else if (auto time = std::get_if<int64_t>(&c.requested)) {
       auto it = history.upper_bound(*time / 10);
       KJ_REQUIRE(it != history.begin(), "no restore point");
@@ -324,13 +327,14 @@ struct World {
         it->second.restore != intent) {
       return 0;
     }
-    activatedAt = edit([&](Manifest& m) {
+    auto revision = edit([&](Manifest& m) {
       auto& db = m.databases.at(name);
       db.restoreReceipt = std::exchange(db.restore, std::nullopt);
       db.status = "active";
     }, false);
+    activatedAt[id] = revision;
     ++activations;
-    return activatedAt;
+    return revision;
   }
   bool holds(const std::string& name, const std::string& id, const RestoreIntent& intent) const {
     auto m = latest();
@@ -359,6 +363,7 @@ struct World {
     t.next = 1;
     t.complete = false;
     t.timestampMs = t.finishedAt = 0;
+    t.firstFile.reset();
     edit([&](Manifest& m) { m.databases.erase(name); });
   }
 
@@ -395,10 +400,13 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
   std::optional<kj::ForkedPromise<void>> resume;
   bool paused = false, stopped = false;
   std::optional<Manifest> lastLive;
-  // The activation adapter's memory: a receipt it failed to publish and the
-  // destinations whose receipt it published.
-  std::optional<uint64_t> unpublished;
-  std::set<std::string> publishedIds;
+  // What reserve answered. Every copy call names exactly this binding.
+  std::optional<Reservation> binding;
+  // The activation adapter's memory per binding, keyed by destination: a
+  // receipt it failed to publish, a publication in flight and the receipts
+  // it published.
+  std::map<std::string, uint64_t> unpublished;
+  std::set<std::string> publishing, publishedIds;
 
   Node(World& w, std::string who = "node"): w(w), who(std::move(who)) {}
   ~Node() noexcept override {}
@@ -434,22 +442,25 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     if (name == stopAfter && --stopCount == 0) stopped = true;
     if (stopped || (w.lose && w.lose(name))) KJ_FAIL_REQUIRE("lost reply");
   }
-  // Destination calls name database 0 of a reserved namespace, never the source.
-  void addressed(const Database& db) const {
-    const auto& id = db.object.namespaceId;
-    contract(db == root(id) && id != sourceId && w.registrations.contains(id), "addressed another database");
-  }
+  // Destination calls name exactly the destination of this call's binding,
+  // never its source, even when that source is a restored destination.
+  bool addresses(const Database& db) const { return binding && db == binding->target; }
+  void addressed(const Database& db) const { contract(addresses(db), "addressed another database"); }
 
   kj::Promise<Reservation> reserve(RestoreCall c) override {
     co_await step("reserve");
-    if (replay) co_return *replay;
+    if (replay) {
+      binding = *replay;
+      co_return *replay;
+    }
     auto r = w.reserve(c);
+    binding = r;
     reply("reserve");
     co_return r;
   }
 
   kj::Promise<bool> readSource(const Bookmark& point, RestorePages& sink) override {
-    contract(point.database == source, "read another database of the source");
+    contract(binding && point == binding->resolved, "read another point of another source");
     auto wanted = point;
     co_await step("source");
     ++w.reads;
@@ -552,6 +563,7 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     t.complete = true;
     t.timestampMs = timestampMs;
     t.finishedAt = sentAt;
+    t.firstFile = pointOf(declared.through, t.image(), db);
     ++w.finishes;
     w.log.push_back(who + " finished");
     reply("finish");
@@ -570,20 +582,25 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     co_await step("activate");
     KJ_REQUIRE(tenant == TENANT, "another tenant");
     if (auto revision = w.activate(name, id, intent)) {
-      unpublished = revision;
+      unpublished[id] = revision;
       w.log.push_back(who + " activated");
     } else if (!w.holds(name, id, intent)) {
       reply("activate");
       co_return;
-    } else if (!unpublished && !publishedIds.contains(id)) {
-      // Without a record here, publish the live revision again.
-      unpublished = w.latest().revision;
     }
-    if (unpublished) {
+    // A publication in flight for this binding answers this call too.
+    while (publishing.contains(id)) co_await kj::evalLater([] {});
+    if (!unpublished.contains(id) && !publishedIds.contains(id)) {
+      // Without a record here, publish this binding's activation again.
+      unpublished[id] = w.activatedAt.at(id);
+    }
+    if (unpublished.contains(id)) {
+      publishing.insert(id);
+      KJ_DEFER(publishing.erase(id));
       co_await step("publish");
       if (w.refuse && w.refuse("publish")) KJ_FAIL_REQUIRE("current write refused");
-      w.publish(*unpublished);
-      unpublished.reset();
+      w.publish(unpublished.at(id));
+      unpublished.erase(id);
       publishedIds.insert(id);
     }
     reply("activate");
@@ -609,7 +626,7 @@ kj::Promise<Database> run(Node& node, RestoreCall c) {
 // Every answer comes after the receipt's publication.
 kj::Promise<Database> answered(World& w, Node& node, RestoreCall c) {
   auto target = co_await run(node, std::move(c));
-  contract(w.published(), "answered before the receipt was published");
+  contract(w.published(target.object.namespaceId), "answered before the receipt was published");
   co_return target;
 }
 
@@ -998,6 +1015,7 @@ void lockPages(kj::WaitScope& wait) {
     check(run(b, c).wait(wait) == root(id) && sawReceipt(b, c, root(id), point), "resume next to the lock page");
     check(w.stored(id) == image && !t.pages.contains(lock) && t.complete && w.activations == 1,
         "store every page but the lock page");
+    check(w.stages == count - 1, "stage every page but the lock page once");
     // Ending on the lock page, every stored page was staged already.
     check(w.reads == (count == lock ? 1u : 2u), "read the source only for missing pages");
   }
@@ -1032,7 +1050,9 @@ void restoreTime(kj::WaitScope& wait) {
       refuses(run(c, again), wait, "the destination had a point before its restore");
       check(w.drawn == drawn && !w.latest().databases.contains("again"), "reserved before the restore");
     }
-    // At the time of the write the destination has its first point.
+    // At the time of the write the destination has its first point, the
+    // copied commit, even after a client write.
+    w.userWrite("copy", 1, USER);
     auto again = call("again", "Restore-00000009", t.finishedAt);
     again.source = target;
     Node c(w, "c");
@@ -1041,6 +1061,7 @@ void restoreTime(kj::WaitScope& wait) {
     auto held = w.latest().databases.at("again").restore;
     check(held && held->sourceNamespaceId == id && held->resolved == position(pointOf(3, pagesAt(3), target)),
         "the destination selects its first file at the time of the write");
+    check(c.addresses(root(w.idOf("again"))) && !c.addresses(target), "the restored source is no destination");
   }
 }
 
@@ -1157,6 +1178,39 @@ void copyAuthorization(kj::WaitScope& wait) {
     check(w.dropped == 1 && w.targets.at(id).pages.at(1) == USER, "A's delayed write reached the active database");
   }
   {
+    // A complete target still takes another grant before activation. A
+    // holds grant 1 and pauses before reading progress. B takes grant 2,
+    // finishes with a duplicate of page 1 still in flight and stops before
+    // its last grant. A finds the complete target and activates it. A
+    // client then writes page 1 and B's duplicate arrives.
+    World w;
+    Node a(w, "a");
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    a.pause("progress", kj::mv(gate.promise));
+    auto pa = run(a, call());
+    while (!a.paused) turns(wait);
+    bool sent = false;
+    w.before = [&](std::string_view step) {
+      if (step != "stage" || std::exchange(sent, true)) return;
+      auto id = w.idOf("copy");
+      w.late.push_back({id, w.targets[id].grants, 1, pagesAt(3).pages.at(1)});
+    };
+    {
+      Node b(w, "b");
+      b.stopAfter = "finish";
+      refuses(run(b, call()), wait, "B returned after its finish reply was lost");
+    }
+    auto id = w.idOf("copy");
+    check(sent && w.targets.at(id).complete && w.late.size() == 1 && w.activations == 0,
+        "B finished with a write in flight");
+    gate.fulfiller->fulfill();
+    check(pa.wait(wait) == root(id) && w.activations == 1 && w.finishes == 1 && w.stageCalls == PAGES,
+        "A activated the complete target without copying");
+    w.userWrite("copy", 1, USER);
+    w.deliverLate();
+    check(w.dropped == 1 && w.targets.at(id).pages.at(1) == USER, "B's delayed write reached the active database");
+  }
+  {
     // Restart order: A's finish lands but its reply is lost, and a duplicate
     // of A's last page write is still in flight when A stops.
     World w;
@@ -1206,7 +1260,7 @@ void publication(kj::WaitScope& wait) {
     auto e = failure(run(a, c), wait);
     check(says(e, "current write refused"), "a refused publication was answered as done");
     auto id = w.idOf("copy");
-    check(w.live().databases.at("copy").restoreReceipt == intentOf(c, pointAt(3)) && w.activatedAt == 8,
+    check(w.live().databases.at("copy").restoreReceipt == intentOf(c, pointAt(3)) && w.activatedAt.at(id) == 8,
         "the receipt is committed at 8");
     check(w.changes.empty() && w.hint == 7, "nothing is published yet");
     // A retry in the same process publishes the kept receipt once.
@@ -1223,11 +1277,57 @@ void publication(kj::WaitScope& wait) {
       a.stopBefore = "publish";
       refuses(run(a, call()), wait, "returned before publication");
     }
-    check(w.activatedAt == 8 && w.changes.empty() && w.hint == 7, "committed at 8, not published");
+    check(w.activatedAt.at(w.idOf("copy")) == 8 && w.changes.empty() && w.hint == 7, "committed at 8, not published");
     Node b(w, "b");
     check(run(b, call()).wait(wait) == root(w.idOf("copy")) && w.changes == std::vector<uint64_t>{8} &&
         w.hint == 8, "a new process publishes the receipt");
     check(w.activations == 1 && w.stageCalls == PAGES, "commit and copy once");
+  }
+  {
+    // Publication is kept per binding. A commits X's receipt and both of
+    // its publications fail. B commits Y's receipt and stops before
+    // publishing it. A retry of Y in A publishes Y's commit, not X's.
+    World w;
+    Node a(w, "a");
+    unsigned left = 2;
+    w.refuse = [&](std::string_view step) {
+      if (step != "publish" || left == 0) return false;
+      --left;
+      return true;
+    };
+    auto x = call();
+    check(says(failure(run(a, x), wait), "current write refused") && w.changes.empty(), "X was published");
+    auto xId = w.idOf("copy");
+    auto y = call("other", "Restore-00000002");
+    {
+      Node b(w, "b");
+      b.stopBefore = "publish";
+      refuses(run(b, y), wait, "returned before publication");
+    }
+    auto yId = w.idOf("other");
+    check(w.activatedAt.at(xId) == 8 && w.activatedAt.at(yId) == 10 && w.changes.empty(),
+        "X committed at 8, Y at 10, neither published");
+    check(answered(w, a, y).wait(wait) == root(yId) && w.changes == std::vector<uint64_t>{10},
+        "Y answered with its own receipt published");
+    check(answered(w, a, x).wait(wait) == root(xId) && w.changes == std::vector<uint64_t>({10, 8}),
+        "X's kept receipt published by its own retry");
+  }
+  {
+    // Concurrent attempts for one binding share one publication.
+    World w;
+    Node a(w, "a");
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    a.pause("publish", kj::mv(gate.promise));
+    auto first = answered(w, a, call());
+    while (!a.paused) turns(wait);
+    auto second = answered(w, a, call());
+    turns(wait, 200);
+    check(w.activateCalls == 2, "the second attempt did not reach activation");
+    check(w.changes.empty(), "the second attempt published beside the first");
+    gate.fulfiller->fulfill();
+    auto id = w.idOf("copy");
+    check(first.wait(wait) == root(id) && second.wait(wait) == root(id), "both attempts answer");
+    check(w.activations == 1 && w.changes == std::vector<uint64_t>{8}, "one commit, published once");
   }
 }
 

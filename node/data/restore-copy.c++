@@ -209,8 +209,8 @@ struct Attempt {
 
   kj::Promise<Database> run() {
     if (co_await current() == Live::ACTIVE) co_return co_await done();
-    // Take the grant first, even for a complete target. It excludes every
-    // earlier attempt, a stopped one included, before anything is read.
+    // Take the grant first. It excludes every earlier attempt, a stopped one
+    // included, before progress is read.
     auto grant = co_await copy.fence(r.target);
     auto progress = co_await copy.progress(r.target);
     // Authorize copying: namespaces first, then the live reservation.
@@ -218,13 +218,13 @@ struct Attempt {
     co_await registered(targetId());
     if (source) co_await registered(call.source.object.namespaceId);
     if (co_await current(source) == Live::ACTIVE) co_return co_await done();
-    if (!progress.complete) {
-      co_await resume(grant, progress);
-      // Close our grant before the last read: its delayed writes settle or
-      // are fenced, so none can land on the active database.
-      co_await copy.fence(r.target);
-    }
-    // A later grant finds the target complete and writes nothing.
+    if (!progress.complete) co_await resume(grant, progress);
+    // Take another grant before the last read, also for a target that was
+    // already complete. Delayed writes under every earlier grant, ours and
+    // those of a writer that finished, settle or are fenced, so none can
+    // land on the active database. A later grant finds the target complete
+    // and writes nothing.
+    co_await copy.fence(r.target);
     co_await verify();
     co_await registered(targetId());
     co_await current();
