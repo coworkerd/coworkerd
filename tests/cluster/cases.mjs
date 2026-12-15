@@ -592,7 +592,7 @@ async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candid
   return { databases, revision };
 }
 
-async function threadedDatabaseRelease(cluster) {
+export async function threadedDatabaseRelease(cluster) {
   const tenant = await cluster.tenant('sql-release');
   const path = `${tenant.path}/databases/ledger`;
   await waitForDurableMembership(cluster);
@@ -6625,9 +6625,6 @@ export const durableGatedCases = {
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
   },
   'durable-threaded-rotation-recovery': { test: durableRotationRecovery, nodes: ['node-1', 'node-2', 'node-3'] },
-  'durable-threaded-database-release': {
-    test: threadedDatabaseRelease, holdPeerAcks: false,
-  },
   'durable-threaded-database-alarm': {
     test: threadedDatabaseAlarm, nodes: ['node-1', 'node-2', 'node-3'],
     databaseAlarmFixture: true, holdPeerAcks: false,

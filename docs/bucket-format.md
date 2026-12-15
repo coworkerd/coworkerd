@@ -101,9 +101,16 @@ Four kinds of objects are not below a tenant's directory:
 - Credentials: nodes never read them, and a directory of their own lets the store's access policy say so.
 - Tenant-id registrations: they outlive the tenant, which is what keeps the id from being used again.
 
-All names are built and parsed in one module (`common/state/keys`). Until the format number of 0.7.0 is stamped
-they may still change there, for example if the fill test shows that a flat directory with millions of entries
-needs a fan-out level.
+Product reads and writes build and parse names in one module (`common/state/keys`).
+Until the format number of 0.7.0 is stamped, names may still change there, for example
+if the fill test shows that a flat directory with millions of entries needs a fan-out level.
+
+The isolated fill benchmark may generate both layouts in [durable data section 2](durable-data-format.md#2-layout)
+itself. Keep the experimental parser out of the product. On every change, CI compares the
+benchmark's names for the supported layout with the product builders' output for the same
+inputs. Check all six database keys, complete tenant paths and the deletion marks at indices
+9 and 19. A change to a product prefix alone must fail this check before any fill runs.
+Until the candidate layout has a builder, check its names against the proposal's full examples.
 
 ### 4.1 Tenant manifests and content
 
@@ -217,6 +224,23 @@ Readers need a byte budget large enough for every retained revision,
 even after the write limit falls. Both budgets default to 8 MiB.
 Deletion must remain possible without operator intervention even for
 an existing manifest at the limit or after a limit reduction.
+
+Publish the first `deleting` successor described above when it fits the
+read budget, even if a lowered write limit would refuse it. Preserve the
+note and all other retained fields. Each subsequent removal of a purged
+namespace under section 9 step 5 uses the same read budget and changes
+only the matching entry and revision identity. These removals shrink
+the manifest. Version and route counts on the mark and these removals
+stay unchanged and may exceed newly reduced aggregate limits.
+Ordinary edits still use the current write and count limits. Keep every
+reader's budget at least as large as each write limit under which
+retained revisions were written. The reservation on each ordinary
+write then guarantees room for its deletion mark.
+
+If a mark would exceed the read budget, return `413 MANIFEST_TOO_LARGE`
+with its encoded size and the read budget. Keep the previous revision
+usable. A revision written under the rules above cannot cause this
+refusal with a correctly configured read budget.
 
 ## 5. Reading
 
@@ -374,6 +398,16 @@ must-understand feature for every writer (section 11). Deleting a tenant still r
 Before marking an orphan registration of a live tenant, the sweep observes the registration, reads the
 tenant's current revision and waits for a later revision. This settles the slot in which the id could first
 appear. Without that evidence the sweep defers removal, so a quiet tenant can retain empty registrations.
+
+Measure the advance from the revision read after observing the registration. The check that admitted
+the page (section 7.2) came too early. For example, a page starts at revision 7. A writer reads revision 8,
+registers X and sends revision 9. The write stalls. The sweep first sees X, then reads 8. It must wait
+even if X is old and empty. Revision 9 can still introduce X. If another writer wins 9 without X, the
+sweep can proceed to the checks below once it sees 9.
+
+On a page already admitted, a `deleting` revision counts as the later revision because it also settles
+the slot. A new ordinary page stops if its admission check sees `deleting` (section 7.2).
+
 For a deleted tenant, its permanent deletion mark substitutes for the later revision, even if no manifest remains.
 In both cases the sweep checks, in order, that the registration is older than the sweep age by the store's
 clock, that its data prefix is empty and that no retained revision refers to it. If too much time passes on
@@ -418,6 +452,8 @@ The hostname and sequence come from the key. The claim body has these JSON field
    claim won, remove the pair in a new revision only while both sequence and number still match, and answer
    that the hostname is taken. Recheck that condition on each recomputation.
 4. To give a hostname up, commit a revision that no longer lists it. Nothing is deleted.
+   A tenant deletion mark withdraws all its hostname pairs directly, including pending pairs.
+   Do not repair or acquire them first. On a conflict, withdraw the pairs on the latest revision.
 5. A helper reads the claim at the sequence in the manifest. If absent it retries the same create. If the
    claim matches, it keeps the pair. Only a different claim there permits a new attempt. The helper repeats
    step 1 and, before step 3, replaces the pending pair in a new revision with a fresh random number and the
@@ -457,8 +493,10 @@ the record, so they need not be in commit order and never decide which writer wo
   a manifest nor a deletion mark, the caller may complete the interrupted create. Require a confirmed
   registration before attempting revision 1. A conflict with a create still in flight is insufficient. Whoever
   creates revision 1 is the creator.
-- To delete a tenant, a revision marks it as deleting and it stops serving. For a registration without a
-  manifest, deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
+- To delete a tenant, a revision marks it as deleting and it stops serving.
+  Every reader treats every mapping of a deleting tenant as deleting, regardless
+  of the state recorded on the entry. For a registration without a manifest,
+  deletion competes for revision 1 with an empty tenant already marked as deleting. If a creator
   wins, deletion marks the latest revision instead. The control plane deletes each namespace (section 9)
   and then removes the tenant's credentials.
   `tenant-ids/<id>.deleted` is created; its directory is removed. The registration and the mark stay. Each step
@@ -535,9 +573,18 @@ Thus once a node sees a later position, it can recover any gap before it from cu
 - A node reports the position processed for each writer and any pending tenant
   refreshes. Deployment confirmation uses both.
 
-When a change hint has an unknown entry version, discard its body and recover the position
-as a gap. Other writers and periodic rechecks continue. A failed store read is an error and gives
-no evidence of absence. The bucket marker and must-understand features still follow section 11.
+Compare the hint's version exactly before rounding. `1`, `1.0` and `1e0` all mean version 1.
+For an unknown version or one that is not an exact positive integer, discard the body
+and recover the position as a gap. Advance that writer's cursor after recovery from
+current facts. Other writers and periodic rechecks continue. For a version that is not
+an exact positive integer, such as `0`, `2.5` or `1.00000000000000001`, also log the
+damaged entry and increment a counter.
+
+For example, if A's second entry uses version 1 and B's second entry uses version
+`18446744073709551616`, deliver A's entry and recover B's position. The hint's version
+can exceed the range of the bucket marker. Skip the unknown version's fields without
+decoding them. A failed store read remains an error. It establishes neither
+a gap nor absence. The bucket marker and must-understand features still follow section 11.
 
 Pruning uses the age of each listed entry on its own page's store clock and stops at the first retained
 entry or uncertain age for that writer. Once the position has expired, an identical late create gives
@@ -802,6 +849,8 @@ Both records are JSON objects. All fields listed for a record are required.
 Deleting a class, a database or a tenant uses one flow:
 
 1. A manifest revision marks it as being deleted. From this revision on it takes no request.
+   The tenant's deletion revision covers every mapping it contains, so each namespace
+   proceeds directly to step 2. In an active tenant each namespace needs its own mark.
 2. `namespaces/<namespace id>.deleted` is created, and a change-list entry names it.
 3. Nodes that see the mark stop serving and let their shards go. A candidate checks the registration and mark
    before and after creating a term. A delayed `open` can land after the mark. The record alone grants no
@@ -931,7 +980,10 @@ times, so offering it later changes no object.
   mistaken. Verification reads only that key and its revocation mark under `credentials/`.
   It never lists credentials. It then requires a registered, active tenant using section 5,
   including the listing of that tenant's manifest names and the final deletion check.
-  Incomplete evidence grants no access.
+  Incomplete evidence grants no access. For either credential lookup, only an
+  answer that identifies the requested key as missing proves absence. On S3,
+  a 404 with `NoSuchKey` does so. A 404 with `NoSuchBucket` or without a
+  conclusive error code is a store failure.
 - Revoking creates `<key id>.revoked`; the key's object is not changed.
   An administrative listing must not report a key already revoked before the listing
   as live if tenant cleanup removes its mark during the read. Fail the listing if needed.
@@ -1027,6 +1079,10 @@ Both objects are JSON. The marker and every feature use the same format number.
 | `cluster/features/<feature>` | `kind` | `may-ignore` or `must-understand` |
 
 For example, format 41 requires `41`. Reject `41.0`, `41e0` and `"41"`.
+The marker can represent zero. Before enabling object data, require a supported
+positive format. Reject zero in the marker at that check and in every term, start
+and release record (durable data section 6.1).
+
 Each listed field is required exactly once. Readers ignore unknown fields, even repeated ones. The marker
 and feature readers accept up to 128 nested objects and arrays including the outer object. Ordinary traffic
 reaches this bound when a future extension nests 127 containers inside one of these otherwise flat records.
@@ -1129,6 +1185,13 @@ of membership. A final read of 5 after an older write overwrote an acknowledged
 7 cannot prove the count. Some hours of a departed node on an older installation
 may therefore be incomplete.
 
+If a store read fails or times out, fail the entire history request with
+the store-unavailable error. This includes a page, an authoritative reread,
+a node listing or a retention check. Return no hours, even those already
+proven. Discard the partial result so the caller can retry from the start.
+If an authoritative reread confirms absence, continue reconciliation
+with the tie unresolved.
+
 Before delivering any count for a node and hour, the inventory source
 reconciles all its pages in this order.
 
@@ -1141,12 +1204,11 @@ reconciles all its pages in this order.
    page and any rereads. Waiting until then for an earlier listing to finish can
    miss a marker published between pages. Check the current bound as above,
    even if the node has left. Suppress this node's counts for hours before
-   its bound. Keep the hour at the bound. If the check fails, report an
-   incomplete result and deliver no counts for that node and hour.
-3. For a retained hour, an unresolved tie or a legacy count without proof
-   makes the result incomplete. Deliver no counts for that node and hour,
-   even as unverified values. Seed no replacement from uncertain evidence.
-   Otherwise deliver each tenant's selected count exactly once.
+   its bound. Keep the hour at the bound.
+3. For a retained hour, assess proof separately for each node and tenant.
+   If a tie remains unresolved or a legacy count lacks proof, exclude only
+   that contribution. Seed no replacement from uncertain evidence.
+   Deliver each proven contribution exactly once.
 
 For example, a legacy hour contains 5 for X and a proven 4 for Y. Later revisions
 replace X with 6 and then 7. While the hour remains in retention, the summing
@@ -1159,16 +1221,20 @@ query. The sum can mix observation times. It need not match the total at
 any single instant. Apply the proof, expiry, deduplication and completeness
 rules above separately for each node and UTC hour.
 
-In a query spanning several hours, return the proven hours in UTC order.
-If a retained contribution still lacks proof after reconciliation, mark
-that hour unavailable. Return no count for it, including zero. Keep the
-other hours. An unavailable hour is distinct from an omitted hour and
-from a delivered total marked incomplete because of expiry.
+After a complete read, return the hours in UTC order. If only some retained
+contributions for a tenant and hour have proof, return their sum marked
+incomplete. If the hour has retained contributions but none has proof, mark
+the hour unavailable and return no count for it, including zero. Keep the
+other hours.
 
 For example, suppose H has a proven count of 5 and H+1 has only a legacy
 count of 7 without proof. In either page order return 5 for H and mark
 H+1 unavailable. A proven replacement of 8 for H+1 gives 5 then 8.
 If instead both hours expire, omit both.
+
+For the same tenant and hour, suppose A's 5 lacks proof and B's 7 is
+proven. Return **7 marked incomplete**. Once A's count is proven, return
+12 if both contributions are retained and no other share is missing.
 
 For each hourly total, count every node whose `usage-retention/` prefix the query
 lists as a node read in the query. Include live, offline and
@@ -1178,7 +1244,7 @@ row only after the corresponding node's marker permits it.
 
 The incomplete mark warns that a delivered total may be smaller than the
 amount recorded. It applies only when the query delivers at least one count
-for the tenant and hour. Mark that total incomplete if the query suppresses
+for the tenant and hour. Also mark that total incomplete if the query suppresses
 an expired contribution or the hour precedes any such node's first retained
 hour, even when cleanup already removed the row. If every contribution is
 expired or absent, omit the hour entirely. Return neither a zero nor an

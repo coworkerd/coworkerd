@@ -59,6 +59,16 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Regular project
+
+`durable-threaded-database-release` runs just after `ingress-placement-default`, before the other
+database cases. It uses the default peer settings and checks the pinned executable and the SQL
+dispatch for its own tenant and namespace. `durable-takeover` runs last because it kills the owner.
+Selecting the release case by name still starts a fresh project for that case alone.
+
+Custom runners can request at most one shard per project. Sharing the regular project reduces
+the default maximum from 153 to 152. CI still runs seven shards.
+
 ### Node.js module guide
 
 `node-module-guide` reads the builtin import list from the compatibility guide and compares it with
