@@ -1,6 +1,7 @@
 #include "data/commit-guard.h"
 #include "json.h"
 #include "object-store.h"
+#include "state/keys.h"
 #include "storage-format-probe.h"
 
 #include <kj/debug.h>
@@ -18,7 +19,8 @@ namespace coworkerd {
 // The object-store behaviours the 0.7 data format relies on (docs/durable-data-format.md section 12), checked through
 // the client the format's modules use (common/object-store.h) and its shared listing guard (ListingProgress). Each check
 // prints one JSON line of facts, which the storage acceptance judges again (tests/cluster/storage/format-probe.mjs),
-// and returns whether it held. Every check works below its own prefix and removes what it made.
+// and returns whether it held. Every check works below a directory of its own, removes what it made there and reports
+// whether that removal left the directory empty.
 namespace {
 using Query = std::vector<std::pair<std::string, std::string>>;
 
@@ -73,6 +75,37 @@ std::string list(const std::vector<std::string>& values) {
   return text + "]";
 }
 
+// The answers S3 gives when it refuses the operation under test, by status and code. Throttling (429, 503 SlowDown),
+// timeouts, authorisation failures and server errors are no evidence of such a refusal.
+using Answers = std::vector<std::pair<uint, std::string>>;
+const Answers ABORTED_UPLOAD_REFUSED = {{404, "NoSuchUpload"}};
+const Answers EXISTING_NAME_REFUSED = {{412, "PreconditionFailed"}, {409, "ConditionalRequestConflict"}};
+// The winner's own id once more: the store may also no longer know that upload.
+const Answers REPEAT_REFUSED = {{412, "PreconditionFailed"}, {409, "ConditionalRequestConflict"}, {404, "NoSuchUpload"}};
+const Answers CONTINUATION_REFUSED = {{400, "InvalidArgument"}, {400, "InvalidRequest"}, {404, "NoSuchUpload"}};
+// An unusual name refused as such, or its path normalised so that it no longer matches the signature.
+const Answers NAME_REFUSED = {{400, "InvalidArgument"}, {400, "InvalidRequest"}, {400, "InvalidURI"},
+    {403, "SignatureDoesNotMatch"}};
+bool refusedAs(uint status, const std::string& code, const Answers& answers) {
+  return std::find(answers.begin(), answers.end(), std::pair<uint, std::string>(status, code)) != answers.end();
+}
+
+// What removing a check's leftovers did: the requests that failed (an upload already gone is no failure), and whether
+// listings of the objects and of the unfinished uploads below its directory then came back empty.
+struct Cleanup {
+  uint32_t failures = 0;
+  std::string error;
+  bool empty = true;
+  void failed(const kj::Exception& exception) {
+    if (failures++ == 0) error = describe(exception);
+  }
+  bool ok() const { return failures == 0 && empty; }
+  std::string json() const {
+    return "{\"failures\":" + std::to_string(failures) + ",\"error\":" + (error.empty() ? "null" : quote(error)) +
+        ",\"empty\":" + boolean(empty) + "}";
+  }
+};
+
 // Every object below a prefix, page after page, under one guard.
 std::vector<ListedObject> listAll(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix,
     uint32_t pageSize = 1000, std::string startAfter = {}, uint32_t* pages = nullptr) {
@@ -113,28 +146,63 @@ std::string begin(ObjectStore& store, kj::WaitScope& wait, const std::string& ke
   return id;
 }
 
-// Removes what a check left behind: the uploads it started, unfinished uploads and objects below its prefix.
-void sweep(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix) {
+// Removes what a check left below its directory (a random name of this run's: nothing else is there): the uploads it
+// started, then whatever the listings of unfinished uploads and of objects show. Both listings must then be empty.
+void sweep(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix, Cleanup& cleanup) {
   for (const auto& [key, id] : startedUploads) {
     try {
       store.abortMultipart(key, id).wait(wait);
-    } catch (const kj::Exception&) {}
+    } catch (const kj::Exception& error) {
+      cleanup.failed(error);
+    }
   }
   startedUploads.clear();
   try {
     for (const auto& upload : listUploads(store, wait, prefix)) store.abortMultipart(upload.key, upload.uploadId).wait(wait);
-  } catch (const kj::Exception&) {}
-  try {
     for (const auto& object : listAll(store, wait, prefix)) store.remove(object.key).wait(wait);
-  } catch (const kj::Exception&) {}
+  } catch (const kj::Exception& error) {
+    cleanup.failed(error);
+  }
+  bool empty = false;
+  try {
+    empty = listUploads(store, wait, prefix).empty() && listAll(store, wait, prefix).empty();
+  } catch (const kj::Exception& error) {
+    cleanup.failed(error);
+  }
+  cleanup.empty = cleanup.empty && empty;
+}
+
+// The listing's entry for exactly `key`: a scan below it under the shared guard, past empty pages.
+std::optional<ListedObject> listedEntry(ObjectStore& store, kj::WaitScope& wait, const std::string& key) {
+  for (auto& object : listAll(store, wait, key)) if (object.key == key) return std::move(object);
+  return std::nullopt;
+}
+
+// Waits (at most 10 s) until the store's clock, read from a listing's Date, is past the second of `unixMs`: a later
+// write would then show in a LastModified. Returns the last Date read.
+uint64_t waitPastSecond(ObjectStore& store, kj::WaitScope& wait, const std::string& key, uint64_t unixMs) {
+  uint64_t storeDate = 0;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (std::chrono::steady_clock::now() < deadline) {
+    storeDate = store.listPage(key, 1).wait(wait).dateUnixMs;
+    if (storeDate / 1000 > unixMs / 1000) break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  }
+  return storeDate;
+}
+
+std::string tick(uint64_t lastModifiedMs, uint64_t storeDateMs) {
+  return "{\"lastModifiedMs\":" + std::to_string(lastModifiedMs) + ",\"storeDateMs\":" + std::to_string(storeDateMs) + "}";
 }
 
 constexpr uint64_t MiB = 1024 * 1024;
 
-// 1. A create-if-absent of the largest encoded small log in one request, refused the second time without a change.
+// 1. A create-if-absent of the largest encoded small log in one request, refused the second time without a change:
+// the length, the bytes, the ETag and the listing's LastModified, the second create sent once the store's clock has
+// passed the first one's second.
 bool largeCreate(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix) {
   const uint64_t size = data::DEFAULT_ENCODED_SMALL_LOG_LIMIT;
-  const auto key = prefix + "large";
+  const auto directory = prefix + "large/", key = directory + "log";
   std::string facts = "{\"check\":\"largeCreate\",\"bytes\":" + std::to_string(size);
   bool ok = false;
   try {
@@ -142,12 +210,20 @@ bool largeCreate(ObjectStore& store, kj::WaitScope& wait, const std::string& pre
     auto first = store.createOnce(key, original).wait(wait);
     facts += ",\"first\":{\"status\":" + std::to_string(first.status) + ",\"created\":" + boolean(first.created) + "}";
     auto before = store.headObject(key).wait(wait);
+    auto listedBefore = listedEntry(store, wait, key);
+    const uint64_t modifiedBefore = listedBefore ? listedBefore->lastModifiedUnixMs : 0;
+    const auto storeDate = waitPastSecond(store, wait, key, modifiedBefore);
+    facts += ",\"clockTick\":" + tick(modifiedBefore, storeDate);
     auto second = store.createOnce(key, pattern(size, 2)).wait(wait);
     facts += ",\"second\":{\"status\":" + std::to_string(second.status) + ",\"created\":" + boolean(second.created) + "}";
     auto after = store.headObject(key).wait(wait);
+    auto listedAfter = listedEntry(store, wait, key);
+    const uint64_t modifiedAfter = listedAfter ? listedAfter->lastModifiedUnixMs : 0;
     const bool etagUnchanged = before && after && before->etag == after->etag;
     facts += ",\"lengthBefore\":" + std::to_string(before ? before->size : 0) + ",\"lengthAfter\":" +
-        std::to_string(after ? after->size : 0) + ",\"etagUnchanged\":" + boolean(etagUnchanged);
+        std::to_string(after ? after->size : 0) + ",\"etagUnchanged\":" + boolean(etagUnchanged) +
+        ",\"lastModifiedBefore\":" + std::to_string(modifiedBefore) + ",\"lastModifiedAfter\":" +
+        std::to_string(modifiedAfter);
     // A read answers at most 64 MiB: the bytes come back in ranges pinned to the first ETag.
     bool match = before.has_value();
     uint32_t ranges = 0;
@@ -158,18 +234,20 @@ bool largeCreate(ObjectStore& store, kj::WaitScope& wait, const std::string& pre
     }
     facts += ",\"readBack\":{\"ranges\":" + std::to_string(ranges) + ",\"bytesMatch\":" + boolean(match) + "}";
     ok = first.created && first.status == 200 && !second.created && (second.status == 409 || second.status == 412) &&
-        before && after && before->size == size && after->size == size && etagUnchanged && match;
+        before && after && before->size == size && after->size == size && etagUnchanged && match &&
+        modifiedBefore > 0 && storeDate / 1000 > modifiedBefore / 1000 && modifiedAfter == modifiedBefore;
   } catch (const kj::Exception& error) {
     facts += ",\"error\":" + refusal(error).json();
   }
-  sweep(store, wait, key);
-  std::cout << facts << ",\"ok\":" << boolean(ok) << "}" << std::endl;
-  return ok;
+  Cleanup cleanup;
+  sweep(store, wait, directory, cleanup);
+  std::cout << facts << ",\"cleanup\":" << cleanup.json() << ",\"ok\":" << boolean(ok && cleanup.ok()) << "}" << std::endl;
+  return ok && cleanup.ok();
 }
 
 // 2. A ranged read with If-Match is refused once the object changed, never answered with the new bytes.
 bool rangeIfMatch(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix) {
-  const auto key = prefix + "range";
+  const auto directory = prefix + "range/", key = directory + "object";
   const auto oldBytes = pattern(2 * MiB, 3), newBytes = pattern(2 * MiB, 4);
   std::string facts = "{\"check\":\"rangeIfMatch\"";
   bool ok = false;
@@ -204,9 +282,10 @@ bool rangeIfMatch(ObjectStore& store, kj::WaitScope& wait, const std::string& pr
   } catch (const kj::Exception& error) {
     facts += ",\"error\":" + refusal(error).json();
   }
-  sweep(store, wait, key);
-  std::cout << facts << ",\"ok\":" << boolean(ok) << "}" << std::endl;
-  return ok;
+  Cleanup cleanup;
+  sweep(store, wait, directory, cleanup);
+  std::cout << facts << ",\"cleanup\":" << cleanup.json() << ",\"ok\":" << boolean(ok && cleanup.ok()) << "}" << std::endl;
+  return ok && cleanup.ok();
 }
 
 std::vector<std::string> sendParts(ObjectStore& store, kj::WaitScope& wait, const std::string& key,
@@ -234,7 +313,7 @@ bool abortedUpload(ObjectStore& store, kj::WaitScope& wait, const std::string& p
       answer.status = 200;
     } catch (const kj::Exception& error) {
       answer = refusal(error);
-      refused = answer.status >= 400 && answer.status < 500;
+      refused = refusedAs(answer.status, answer.code, ABORTED_UPLOAD_REFUSED);
     }
     facts += ",\"complete\":{\"refused\":" + std::string(boolean(refused)) + ",\"status\":" + std::to_string(answer.status) +
         ",\"code\":" + quote(answer.code) + "}";
@@ -244,16 +323,18 @@ bool abortedUpload(ObjectStore& store, kj::WaitScope& wait, const std::string& p
   } catch (const kj::Exception& error) {
     facts += ",\"error\":" + refusal(error).json();
   }
-  sweep(store, wait, directory);
-  std::cout << facts << ",\"ok\":" << boolean(ok) << "}" << std::endl;
-  return ok;
+  Cleanup cleanup;
+  sweep(store, wait, directory, cleanup);
+  std::cout << facts << ",\"cleanup\":" << cleanup.json() << ",\"ok\":" << boolean(ok && cleanup.ok()) << "}" << std::endl;
+  return ok && cleanup.ok();
 }
 
-// 4. Unfinished uploads can be listed by prefix, one per page, and the returned marker pair continues by order after
-// the named upload completed or was discarded (decision 41): every later upload outstanding throughout is listed,
-// the second id of the same key included. An explicit refusal of that continuation is recorded, and allowed.
-std::string uploadListingRun(ObjectStore& store, kj::WaitScope& wait, const std::string& directory, bool complete,
-    bool& ok) {
+// 4. Unfinished uploads can be listed by prefix, one per page, and the returned marker pair continues by order (decision
+// 41): after the named upload completed, after it was discarded, and while it is still outstanding. Every later upload
+// outstanding throughout is listed, the second id of the same key included. Only the first continuation, from the
+// marker of an upload that is gone, may be refused, and only explicitly; that refusal is recorded as such.
+std::string uploadListingRun(ObjectStore& store, kj::WaitScope& wait, const std::string& directory,
+    const std::string& action, bool& ok) {
   std::map<std::pair<std::string, std::string>, std::string> labels;
   std::map<std::string, std::pair<std::string, std::vector<std::string>>> uploads;  // label -> key, part ETags
   std::vector<std::string> order;
@@ -272,7 +353,7 @@ std::string uploadListingRun(ObjectStore& store, kj::WaitScope& wait, const std:
     auto found = labels.find({key, id});
     return found == labels.end() ? std::string("unknown") : found->second;
   };
-  std::string facts = "{\"action\":" + quote(complete ? "complete" : "abort") + ",\"uploads\":" + list(order);
+  std::string facts = "{\"action\":" + quote(action) + ",\"uploads\":" + list(order);
   ListingProgress progress(ListingProgress::Scope::INCREMENTAL);
   auto first = store.listMultipartPage(directory, {}, {}, 1).wait(wait);
   progress.advance(first.nextKey, first.nextUploadId);
@@ -280,21 +361,24 @@ std::string uploadListingRun(ObjectStore& store, kj::WaitScope& wait, const std:
   for (const auto& upload : first.uploads) firstPage.push_back(label(upload.key, upload.uploadId));
   const auto boundary = first.nextKey.empty() ? std::string() : label(first.nextKey, first.nextUploadId);
   facts += ",\"firstPage\":" + list(firstPage) + ",\"firstMarker\":" + (boundary.empty() ? "null" : quote(boundary));
-  std::string action = "none";
-  if (!boundary.empty() && boundary != "unknown") {
+  std::string result = "none";
+  if (!boundary.empty() && boundary != "unknown" && action != "keep") {
     const auto key = directory + boundary.substr(0, boundary.find('/'));
     const auto& [id, etags] = uploads[boundary];
-    if (complete) {
+    if (action == "complete") {
       store.completeMultipart(key, id, etags).wait(wait);
-      action = "completed";
+      result = "completed";
     } else {
-      action = store.abortMultipart(key, id).wait(wait) ? "aborted" : "NoSuchUpload";
+      result = store.abortMultipart(key, id).wait(wait) ? "aborted" : "NoSuchUpload";
     }
   }
-  facts += ",\"actionResult\":" + quote(action);
+  facts += ",\"actionResult\":" + quote(result);
+  // The continuation: its pages, then how it ended. `failure` is a request the store answered with an error status;
+  // `guard` the client's own check or a request without an answer.
   std::string pages, guard;
   std::vector<std::string> listed;
-  std::optional<Refusal> rejected;
+  std::optional<Refusal> failure;
+  uint32_t pageCount = 0;
   std::string key = first.nextKey, id = first.nextUploadId;
   while (!key.empty()) {
     MultipartPage page;
@@ -302,11 +386,11 @@ std::string uploadListingRun(ObjectStore& store, kj::WaitScope& wait, const std:
       page = store.listMultipartPage(directory, key, id, 1).wait(wait);
     } catch (const kj::Exception& error) {
       auto answer = refusal(error);
-      // An HTTP error status is the store's explicit refusal; anything else is the client's guard or a transport failure.
-      if (answer.status != 0) rejected = answer;
+      if (answer.status != 0) failure = answer;
       else guard = answer.error;
       break;
     }
+    ++pageCount;
     std::vector<std::string> names;
     for (const auto& upload : page.uploads) names.push_back(label(upload.key, upload.uploadId));
     for (const auto& name : names) listed.push_back(name);
@@ -321,40 +405,55 @@ std::string uploadListingRun(ObjectStore& store, kj::WaitScope& wait, const std:
     key = std::move(page.nextKey);
     id = std::move(page.nextUploadId);
   }
-  facts += ",\"pages\":[" + pages + "],\"rejected\":" + (rejected ? rejected->json() : "null") + ",\"guard\":" +
-      (guard.empty() ? "null" : quote(guard));
+  const bool rejected = failure && action != "keep" && pageCount == 0 &&
+      refusedAs(failure->status, failure->code, CONTINUATION_REFUSED);
+  facts += ",\"pages\":[" + pages + "],\"failure\":" + (failure ? failure->json() : "null") + ",\"guard\":" +
+      (guard.empty() ? "null" : quote(guard)) + ",\"continuationRejected\":" + boolean(rejected);
+  // A new scan from the start, whatever the continuation did.
   std::vector<std::string> fresh;
-  for (const auto& upload : listUploads(store, wait, directory)) fresh.push_back(label(upload.key, upload.uploadId));
-  facts += ",\"freshScan\":" + list(fresh);
-  // The later uploads: every one but the boundary, which the first page named.
-  std::multiset<std::string> expected(order.begin(), order.end()), seen(listed.begin(), listed.end());
-  expected.erase(boundary);
-  bool held = firstPage.size() == 1 && firstPage[0] == boundary && guard.empty() &&
-      action == (complete ? "completed" : "aborted") && std::multiset<std::string>(fresh.begin(), fresh.end()) == expected;
-  // A 4xx answer refuses the continuation, which is allowed; a server error is no refusal.
-  if (rejected) held = held && rejected->status >= 400 && rejected->status < 500;
-  else held = held && seen == expected;
+  std::string freshError;
+  try {
+    for (const auto& upload : listUploads(store, wait, directory)) fresh.push_back(label(upload.key, upload.uploadId));
+  } catch (const kj::Exception& error) {
+    freshError = describe(error);
+  }
+  facts += ",\"freshScan\":" + (freshError.empty() ? list(fresh) : std::string("null")) + ",\"freshScanError\":" +
+      (freshError.empty() ? "null" : quote(freshError));
+  // The later uploads: every one but the boundary, which the first page named. The survivors: the later ones, and the
+  // boundary too while it is kept.
+  std::multiset<std::string> later(order.begin(), order.end()), seen(listed.begin(), listed.end());
+  later.erase(boundary);
+  auto survivors = later;
+  if (action == "keep") survivors.insert(boundary);
+  const auto expectedResult = action == "complete" ? "completed" : action == "abort" ? "aborted" : "none";
+  bool held = firstPage.size() == 1 && firstPage[0] == boundary && guard.empty() && result == expectedResult &&
+      freshError.empty() && std::multiset<std::string>(fresh.begin(), fresh.end()) == survivors;
+  held = held && (rejected || (!failure && seen == later));
   ok = held;
-  return facts + ",\"continuationRejected\":" + boolean(rejected.has_value()) + ",\"ok\":" + boolean(held) + "}";
+  return facts + ",\"ok\":" + boolean(held) + "}";
 }
 
 bool uploadListing(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix) {
   std::string facts = "{\"check\":\"uploadListing\",\"runs\":[";
   bool all = true;
-  for (bool complete : {true, false}) {
-    const auto directory = prefix + (complete ? "uploads-complete/" : "uploads-abort/");
+  Cleanup cleanup;
+  bool firstRun = true;
+  for (const std::string action : {"complete", "abort", "keep"}) {
+    const auto directory = prefix + "uploads-" + action + "/";
     bool ok = false;
     try {
-      facts += (complete ? "" : ",") + uploadListingRun(store, wait, directory, complete, ok);
+      facts += (firstRun ? "" : ",") + uploadListingRun(store, wait, directory, action, ok);
     } catch (const kj::Exception& error) {
-      facts += std::string(complete ? "" : ",") + "{\"action\":" + quote(complete ? "complete" : "abort") +
-          ",\"error\":" + refusal(error).json() + ",\"ok\":false}";
+      facts += std::string(firstRun ? "" : ",") + "{\"action\":" + quote(action) + ",\"error\":" + refusal(error).json() +
+          ",\"ok\":false}";
     }
+    firstRun = false;
     all = all && ok;
-    sweep(store, wait, directory);
+    sweep(store, wait, directory, cleanup);
   }
-  std::cout << facts << "],\"ok\":" << boolean(all) << "}" << std::endl;
-  return all;
+  std::cout << facts << "],\"cleanup\":" << cleanup.json() << ",\"ok\":" << boolean(all && cleanup.ok()) << "}"
+      << std::endl;
+  return all && cleanup.ok();
 }
 
 kj::Promise<uint32_t> createKeys(ObjectStore& store, std::vector<std::string> keys) {
@@ -370,12 +469,22 @@ kj::Promise<uint32_t> createKeys(ObjectStore& store, std::vector<std::string> ke
   co_return failures;
 }
 
-kj::Promise<void> removeKeys(ObjectStore& store, std::vector<std::string> keys) {
+kj::Promise<void> removeKeys(ObjectStore& store, std::vector<std::string> keys, Cleanup& cleanup) {
   for (const auto& key : keys) {
     try {
       co_await store.remove(key);
-    } catch (...) {}
+    } catch (const kj::Exception& error) {
+      cleanup.failed(error);
+    }
   }
+}
+
+// The SHA-256 of names relative to a directory, each followed by a newline, in the order given: the reader derives the
+// names a listing must return and compares them by this digest.
+std::string namesSha256(const std::vector<std::string>& names, size_t from) {
+  std::string text;
+  for (const auto& name : names) text += name.substr(from) + "\n";
+  return objectSha256(text);
 }
 
 constexpr uint32_t WRITERS = 8, KEYS_PER_WRITER = 200, LISTING_PAGE = 100, LISTING_REPEATS = 20;
@@ -390,7 +499,8 @@ std::string suffix(ObjectStore& store, kj::WaitScope& wait, const std::string& p
   const bool exact = names == expected;
   ok = ok && exact;
   return "{\"startAfter\":" + quote(startAfter.substr(prefix.size())) + ",\"expected\":" + std::to_string(expected.size()) +
-      ",\"listed\":" + std::to_string(names.size()) + ",\"exact\":" + boolean(exact) + "}";
+      ",\"listed\":" + std::to_string(names.size()) + ",\"sha256\":" + quote(namesSha256(names, prefix.size())) +
+      ",\"exact\":" + boolean(exact) + "}";
 }
 
 // 5a. A listing started after the last create returned contains every created key, in byte order, over several pages,
@@ -399,6 +509,7 @@ bool listingAfterCreate(ObjectStore& store, kj::WaitScope& wait, const std::stri
   std::string facts = "{\"check\":\"listingAfterCreate\",\"writers\":" + std::to_string(WRITERS) + ",\"keysPerWriter\":" +
       std::to_string(KEYS_PER_WRITER) + ",\"pageSize\":" + std::to_string(LISTING_PAGE) + ",\"repeats\":[";
   bool all = true;
+  Cleanup cleanup;
   for (uint32_t repeat = 0; repeat < LISTING_REPEATS; ++repeat) {
     const auto directory = prefix + "listing-" + std::to_string(repeat) + "/";
     // Decimal names without padding: byte order ("10" < "9") differs from numeric order. Half of them sit one level
@@ -431,6 +542,9 @@ bool listingAfterCreate(ObjectStore& store, kj::WaitScope& wait, const std::stri
       }
       uint32_t missing = 0;
       for (const auto& key : sorted) if (!unique.contains(key)) ++missing;
+      std::vector<std::string> names;
+      for (const auto& object : listed) names.push_back(object.key);
+      entry += ",\"sha256\":" + quote(namesSha256(names, directory.size()));
       entry += ",\"created\":" + std::to_string(keys.size() - failures) + ",\"createFailures\":" + std::to_string(failures) +
           ",\"listed\":" + std::to_string(listed.size()) + ",\"pages\":" + std::to_string(pages) + ",\"missing\":" +
           std::to_string(missing) + ",\"unexpected\":" + std::to_string(unexpected) + ",\"duplicates\":" +
@@ -445,33 +559,20 @@ bool listingAfterCreate(ObjectStore& store, kj::WaitScope& wait, const std::stri
       entry += ",\"error\":" + refusal(error).json();
     }
     kj::Vector<kj::Promise<void>> removers;
-    for (auto& share : shares) removers.add(removeKeys(store, share));
+    for (auto& share : shares) removers.add(removeKeys(store, share, cleanup));
     kj::joinPromises(removers.releaseAsArray()).wait(wait);
+    sweep(store, wait, directory, cleanup);
     facts += (repeat ? "," : "") + entry + ",\"ok\":" + boolean(ok) + "}";
     all = all && ok;
   }
-  std::cout << facts << "],\"ok\":" << boolean(all) << "}" << std::endl;
-  return all;
+  std::cout << facts << "],\"cleanup\":" << cleanup.json() << ",\"ok\":" << boolean(all && cleanup.ok()) << "}"
+      << std::endl;
+  return all && cleanup.ok();
 }
 
 // 5b. Through the configured endpoint, a listed name addresses exactly its own object and upload: empty segments,
 // literal dot segments and percent text are neither resolved, collapsed nor decoded twice.
 const std::vector<std::string> LITERAL_NAMES = {"a/./x", "a/../x", "a//x", "a/%2E/x", "a/%2E%2E/x", "a/x", "x"};
-
-std::string uploadIdOf(const std::string& xml) {
-  const auto open = xml.find("<UploadId>"), close = xml.find("</UploadId>");
-  KJ_REQUIRE(open != std::string::npos && close != std::string::npos && close > open, "no upload id in the answer");
-  std::string id = xml.substr(open + 10, close - open - 10), text;
-  for (size_t i = 0; i < id.size(); ++i) {
-    if (id[i] != '&') { text += id[i]; continue; }
-    const auto end = id.find(';', i);
-    KJ_REQUIRE(end != std::string::npos, "invalid upload id");
-    const auto entity = id.substr(i + 1, end - i - 1);
-    text += entity == "amp" ? '&' : entity == "lt" ? '<' : entity == "gt" ? '>' : entity == "quot" ? '"' : '\'';
-    i = end;
-  }
-  return text;
-}
 
 // What a listing shows below the literal-name directory: every object (whose content it reads back) and every
 // unfinished upload, by name. A failed listing of uploads is recorded, never guessed around.
@@ -525,7 +626,7 @@ LiteralInventory inventory(ObjectStore& store, kj::WaitScope& wait, const std::s
   return result;
 }
 
-// A refusal to create an unusual name (4xx) is allowed: the store never lists such a name, so no listed name can
+// An explicit refusal to create an unusual name is allowed: the store never lists such a name, so no listed name can
 // stand for it. The plain names must be accepted.
 bool plainName(const std::string& name) { return name == "a/x" || name == "x"; }
 
@@ -540,15 +641,29 @@ struct LiteralFixture {
     };
     return "{\"objectRefused\":" + map(objectRefused) + ",\"uploadRefused\":" + map(uploadRefused) + "}";
   }
+  // The same names refused, and two uploads for every other name.
+  bool sameAs(const LiteralFixture& other) const {
+    auto names = [](const std::map<std::string, std::string>& values) {
+      std::set<std::string> result;
+      for (const auto& [name, why] : values) result.insert(name);
+      return result;
+    };
+    bool same = names(objectRefused) == names(other.objectRefused) && names(uploadRefused) == names(other.uploadRefused);
+    for (const auto& name : LITERAL_NAMES)
+      if (!uploadRefused.contains(name)) same = same && ids.contains(name) && ids.at(name).size() == 2;
+    return same;
+  }
 };
 
-// Each name an object of its own content and two uploads, through the endpoint as a listed name is sent.
+// Each name an object of its own content and two uploads, through the endpoint as a listed name is sent. An upload
+// id is read as the client reads its own initiations.
 LiteralFixture createFixture(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix,
     const std::map<std::string, std::string>& contents) {
   LiteralFixture fixture;
   auto refused = [](const ObjectResponse& response) {
-    KJ_REQUIRE(response.status >= 400 && response.status < 500, "literal name request failed", response.status);
-    return std::to_string(response.status) + " " + objectErrorCode(response.bytes);
+    const auto code = objectErrorCode(response.bytes);
+    KJ_REQUIRE(refusedAs(response.status, code, NAME_REFUSED), "literal name request failed", response.status, code.c_str());
+    return std::to_string(response.status) + " " + code;
   };
   for (const auto& name : LITERAL_NAMES) {
     auto put = store.probe(kj::HttpMethod::PUT, prefix, {}, contents.at(name), prefix + name).wait(wait);
@@ -559,66 +674,122 @@ LiteralFixture createFixture(ObjectStore& store, kj::WaitScope& wait, const std:
         fixture.uploadRefused[name] = refused(started);
         break;
       }
-      fixture.ids[name].push_back(uploadIdOf(started.bytes));
-      startedUploads.emplace_back(prefix + name, fixture.ids[name].back());
+      std::string id;
+      try {
+        id = multipartInitiationId(started, store.config().bucket, prefix + name);
+      } catch (const kj::Exception&) {
+        // An upload the store started under another name, or without an id: no listed name stands for this one.
+        throw kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__,
+            kj::str("the initiation of ", name.c_str(), " was answered for another name or without an id"));
+      }
+      fixture.ids[name].push_back(id);
+      startedUploads.emplace_back(prefix + name, id);
     }
   }
   return fixture;
 }
 
-void resetFixture(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix) {
+// Removes the fixture by its own names only: the uploads it started, each name as it was sent, and a listed name only
+// when it is one of the fixture's (a store that rewrites a name stores it under another of them).
+void resetFixture(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix, Cleanup& cleanup) {
   for (const auto& [key, id] : startedUploads) {
     try {
       store.abortMultipart(key, id).wait(wait);
-    } catch (const kj::Exception&) {}
+    } catch (const kj::Exception& error) {
+      cleanup.failed(error);
+    }
   }
   startedUploads.clear();
-  // Each name as it was sent, then whatever the listing names: a store whose listing fails is cleaned up too.
+  // A name the store refused is refused again here; the listing below shows whether anything stayed.
   for (const auto& name : LITERAL_NAMES) {
     try {
       store.probe(kj::HttpMethod::DELETE, prefix, {}, {}, prefix + name).wait(wait);
-    } catch (const kj::Exception&) {}
+    } catch (const kj::Exception& error) {
+      cleanup.failed(error);
+    }
   }
+  auto own = [&](const std::string& key) {
+    return std::find(LITERAL_NAMES.begin(), LITERAL_NAMES.end(), key.substr(prefix.size())) != LITERAL_NAMES.end();
+  };
   try {
-    for (const auto& object : listAll(store, wait, prefix)) store.removeListed(prefix, object.key).wait(wait);
-  } catch (const kj::Exception&) {}
+    for (const auto& object : listAll(store, wait, prefix))
+      if (own(object.key)) store.removeListed(prefix, object.key).wait(wait);
+  } catch (const kj::Exception& error) {
+    cleanup.failed(error);
+  }
+  // An upload started under a name other than the one sent has no id of the fixture's; it lists under one of its names.
+  try {
+    for (const auto& upload : listUploads(store, wait, prefix))
+      if (own(upload.key)) store.abortMultipart(upload.key, upload.uploadId).wait(wait);
+  } catch (const kj::Exception& error) {
+    cleanup.failed(error);
+  }
+}
+
+// What a fresh namespace id's registration, deletion mark and data directory show (bucket-format.md section 8): an
+// empty string when there is nothing, else what was found.
+std::string collision(ObjectStore& store, kj::WaitScope& wait, const std::string& id) {
+  if (store.headObject(state::key(state::NamespaceKey{id, false})).wait(wait)) return "registration";
+  if (store.headObject(state::key(state::NamespaceKey{id, true})).wait(wait)) return "deletion mark";
+  if (!listAll(store, wait, state::dataPrefix(id)).empty()) return "objects";
+  if (!listUploads(store, wait, state::dataPrefix(id)).empty()) return "uploads";
+  return {};
 }
 
 bool literalKeys(ObjectStore& store, kj::WaitScope& wait) {
-  // An isolated data directory of its own: a namespace id nothing else uses.
-  const auto prefix = "do/" + randomHex(32) + "/";
+  // An isolated data directory of its own: a fresh namespace id. An observed collision fails the check, which then
+  // writes and removes nothing.
+  const auto id = randomHex(32);
+  const auto prefix = state::dataPrefix(id);
   const auto nonce = randomHex(8);
   std::map<std::string, std::string> contents;
   for (const auto& name : LITERAL_NAMES) contents[name] = "literal " + name + " " + nonce + "\n";
   std::string facts = "{\"check\":\"literalKeys\",\"names\":" + list(LITERAL_NAMES);
+  std::string clash;
+  try {
+    clash = collision(store, wait, id);
+  } catch (const kj::Exception& error) {
+    clash = "unknown: " + describe(error);
+  }
+  if (!clash.empty()) {
+    std::cout << facts << ",\"collision\":" << quote(clash) << ",\"ok\":false}" << std::endl;
+    return false;
+  }
+  facts += ",\"collision\":null";
+  Cleanup cleanup;
   bool all = true;
   try {
     // What the store takes: the names it creates, and those it refuses.
-    auto fixture = createFixture(store, wait, prefix, contents);
-    facts += ",\"create\":" + fixture.json();
+    const auto initial = createFixture(store, wait, prefix, contents);
+    facts += ",\"create\":" + initial.json();
     auto created = inventory(store, wait, prefix, contents);
-    facts += ",\"created\":" + created.json(fixture.ids);
+    facts += ",\"created\":" + created.json(initial.ids);
     std::vector<std::string> objectNames, uploadNames;
     for (const auto& name : LITERAL_NAMES) {
-      if (!fixture.objectRefused.contains(name)) objectNames.push_back(name);
-      if (!fixture.uploadRefused.contains(name)) uploadNames.push_back(name);
-      if (plainName(name)) all = all && !fixture.objectRefused.contains(name) && !fixture.uploadRefused.contains(name);
+      if (!initial.objectRefused.contains(name)) objectNames.push_back(name);
+      if (!initial.uploadRefused.contains(name)) uploadNames.push_back(name);
+      if (plainName(name)) all = all && !initial.objectRefused.contains(name) && !initial.uploadRefused.contains(name);
     }
     std::sort(objectNames.begin(), objectNames.end());
-    // Exactly the accepted names, each listed as itself, reading its own bytes, with both of its uploads.
-    auto holds = [&](const LiteralInventory& seen, const std::string& removed, const std::string& abortedId) {
+    // Exactly the accepted names, each listed as itself and reading its own bytes, with the uploads of `fixture`:
+    // all of them, or all but the target's aborted one.
+    auto holds = [&](const LiteralInventory& seen, const LiteralFixture& fixture, const std::string& target,
+        bool removed, const std::string& abortedId) {
       std::vector<std::string> objects;
-      for (const auto& name : objectNames) if (name != removed) objects.push_back(name);
+      for (const auto& name : objectNames) if (!(removed && name == target)) objects.push_back(name);
       bool ok = seen.objects == objects && seen.uploadError.empty();
       for (const auto& [name, whose] : seen.reads) ok = ok && whose == "own";
       std::map<std::string, std::multiset<std::string>> expected, listed;
-      for (const auto& name : uploadNames)
-        for (const auto& id : fixture.ids[name]) if (id != abortedId) expected[name].insert(id);
+      for (const auto& name : uploadNames) {
+        if (!fixture.ids.contains(name)) continue;
+        for (const auto& upload : fixture.ids.at(name))
+          if (!(name == target && upload == abortedId)) expected[name].insert(upload);
+      }
       for (const auto& [name, ids] : seen.uploads) listed[name] = std::multiset<std::string>(ids.begin(), ids.end());
       return ok && listed == expected;
     };
-    all = all && holds(created, {}, {});
-    resetFixture(store, wait, prefix);
+    all = all && holds(created, initial, {}, false, {});
+    resetFixture(store, wait, prefix, cleanup);
     facts += ",\"targets\":[";
     bool first = true;
     for (const auto& target : LITERAL_NAMES) {
@@ -628,8 +799,9 @@ bool literalKeys(ObjectStore& store, kj::WaitScope& wait) {
       std::string entry = "{\"target\":" + quote(target);
       bool ok = false;
       try {
-        // The fixture again for every target.
-        fixture = createFixture(store, wait, prefix, contents);
+        // The fixture again for every target: the same names refused, two uploads for every other.
+        const auto fixture = createFixture(store, wait, prefix, contents);
+        entry += ",\"create\":" + fixture.json();
         auto before = inventory(store, wait, prefix, contents);
         std::string removal = "skipped", abort = "skipped", abortedId;
         if (object) {
@@ -640,8 +812,8 @@ bool literalKeys(ObjectStore& store, kj::WaitScope& wait) {
             removal = describe(error);
           }
         }
-        if (upload && !fixture.ids[target].empty()) {
-          abortedId = fixture.ids[target][0];
+        if (upload && fixture.ids.contains(target)) {
+          abortedId = fixture.ids.at(target)[0];
           try {
             abort = store.abortMultipart(prefix + target, abortedId).wait(wait) ? "aborted" : "NoSuchUpload";
           } catch (const kj::Exception& error) {
@@ -651,12 +823,12 @@ bool literalKeys(ObjectStore& store, kj::WaitScope& wait) {
         auto after = inventory(store, wait, prefix, contents);
         entry += ",\"before\":" + before.json(fixture.ids) + ",\"remove\":" + quote(removal) + ",\"abort\":" +
             quote(abort) + ",\"after\":" + after.json(fixture.ids);
-        ok = holds(before, {}, {}) && (!object || removal == "ok") && (!upload || abort == "aborted") &&
-            holds(after, object ? target : std::string(), abortedId);
+        ok = fixture.sameAs(initial) && holds(before, fixture, {}, false, {}) && (!object || removal == "ok") &&
+            (!upload || abort == "aborted") && holds(after, fixture, target, object, abortedId);
       } catch (const kj::Exception& error) {
         entry += ",\"error\":" + refusal(error).json();
       }
-      resetFixture(store, wait, prefix);
+      resetFixture(store, wait, prefix, cleanup);
       facts += (first ? "" : ",") + entry + ",\"ok\":" + boolean(ok) + "}";
       first = false;
       all = all && ok;
@@ -666,20 +838,24 @@ bool literalKeys(ObjectStore& store, kj::WaitScope& wait) {
     all = false;
     facts += ",\"error\":" + refusal(error).json();
   }
-  resetFixture(store, wait, prefix);
+  resetFixture(store, wait, prefix, cleanup);
   bool empty = false;
   try {
-    empty = listAll(store, wait, prefix).empty();
-  } catch (const kj::Exception&) {}
-  std::cout << facts << ",\"emptyAfter\":" << boolean(empty) << ",\"ok\":" << boolean(all && empty) << "}" << std::endl;
-  return all && empty;
+    empty = listAll(store, wait, prefix).empty() && listUploads(store, wait, prefix).empty();
+  } catch (const kj::Exception& error) {
+    cleanup.failed(error);
+  }
+  cleanup.empty = empty;
+  std::cout << facts << ",\"cleanup\":" << cleanup.json() << ",\"ok\":" << boolean(all && cleanup.ok()) << "}"
+      << std::endl;
+  return all && cleanup.ok();
 }
 
 // What a reader of the file sees: its bytes, its ETag and the listing's LastModified for it.
 struct Observed {
   bool present = false;
   std::string sha256, etag;
-  uint64_t lastModifiedMs = 0, storeDateMs = 0;
+  uint64_t lastModifiedMs = 0;
   std::string json() const {
     if (!present) return "null";
     return "{\"sha256\":" + quote(sha256) + ",\"etag\":" + quote(etag) + ",\"lastModifiedMs\":" +
@@ -695,23 +871,27 @@ Observed observe(ObjectStore& store, kj::WaitScope& wait, const std::string& key
   auto head = store.headObject(key).wait(wait);
   if (!head) return result;
   auto body = store.get(key).wait(wait);
-  auto page = store.listPage(key, 1).wait(wait);
-  result.present = body.status == 200 && !page.objects.empty() && page.objects.front().key == key;
+  auto listed = listedEntry(store, wait, key);
+  result.present = body.status == 200 && listed.has_value();
   result.sha256 = objectSha256(body.bytes);
   result.etag = head->etag;
-  result.lastModifiedMs = page.objects.empty() ? 0 : page.objects.front().lastModifiedUnixMs;
-  result.storeDateMs = page.dateUnixMs;
+  result.lastModifiedMs = listed ? listed->lastModifiedUnixMs : 0;
   return result;
 }
 
 // 6. Completing an upload under an existing name is refused, with the winning id again or with another, and neither
-// attempt changes the bytes, the ETag or the listing's LastModified; discarding the loser leaves the winner.
+// attempt changes the bytes, the ETag or the listing's LastModified; discarding the loser leaves the winner. The loser
+// starts a second after the winner, so a completion that takes its upload's start as LastModified shows as well.
 std::string multipartVariant(ObjectStore& store, kj::WaitScope& wait, const std::string& directory, bool equal,
     bool& ok, std::string& etagFacts) {
   const auto key = directory + "file";
   std::string facts = "{\"payloads\":" + quote(equal ? "equal" : "distinct");
   const auto winnerId = begin(store, wait, key);
+  const auto started = store.listPage(key, 1).wait(wait).dateUnixMs;
+  const auto loserStarted = waitPastSecond(store, wait, key, started);
   const auto loserId = begin(store, wait, key);
+  facts += ",\"initiation\":{\"winnerStoreDateMs\":" + std::to_string(started) + ",\"loserStoreDateMs\":" +
+      std::to_string(loserStarted) + "}";
   const auto winnerParts = sendParts(store, wait, key, winnerId, {pattern(5 * MiB, 10), pattern(1024, 11)});
   const auto loserParts = sendParts(store, wait, key, loserId,
       {pattern(5 * MiB, equal ? 10 : 12), pattern(1024, equal ? 11 : 13)});
@@ -719,16 +899,10 @@ std::string multipartVariant(ObjectStore& store, kj::WaitScope& wait, const std:
   auto winner = observe(store, wait, key);
   facts += ",\"first\":{\"status\":200},\"winner\":" + winner.json();
   // Wait for the store's clock to pass the second of the winner's LastModified: a rewrite would then show in it.
-  uint64_t storeDate = 0;
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (std::chrono::steady_clock::now() < deadline) {
-    storeDate = store.listPage(key, 1).wait(wait).dateUnixMs;
-    if (storeDate / 1000 > winner.lastModifiedMs / 1000) break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
-  }
-  facts += ",\"clockTick\":{\"lastModifiedMs\":" + std::to_string(winner.lastModifiedMs) + ",\"storeDateMs\":" +
-      std::to_string(storeDate) + "}";
-  bool held = winner.present && storeDate / 1000 > winner.lastModifiedMs / 1000;
+  const auto storeDate = waitPastSecond(store, wait, key, winner.lastModifiedMs);
+  facts += ",\"clockTick\":" + tick(winner.lastModifiedMs, storeDate);
+  bool held = winner.present && storeDate / 1000 > winner.lastModifiedMs / 1000 && started > 0 &&
+      loserStarted / 1000 > started / 1000;
   std::string attempts;
   for (bool again : {true, false}) {
     Refusal answer;
@@ -738,7 +912,7 @@ std::string multipartVariant(ObjectStore& store, kj::WaitScope& wait, const std:
       answer.status = 200;
     } catch (const kj::Exception& error) {
       answer = refusal(error);
-      refused = answer.status >= 400 && answer.status < 500;
+      refused = refusedAs(answer.status, answer.code, again ? REPEAT_REFUSED : EXISTING_NAME_REFUSED);
     }
     auto after = observe(store, wait, key);
     attempts += std::string(again ? "" : ",") + "{\"upload\":" + quote(again ? "repeat" : "other") + ",\"refused\":" +
@@ -761,12 +935,6 @@ std::string multipartVariant(ObjectStore& store, kj::WaitScope& wait, const std:
   auto again = store.headObject(key).wait(wait);
   if (!equal) etagFacts = "{\"etag\":" + quote(winner.etag) + ",\"stableAcrossReads\":" +
       boolean(again && again->etag == winner.etag) + "}";
-  // Abandon whatever is left: the winner's id once more, then anything a listing still shows.
-  for (const auto& id : {winnerId, loserId}) {
-    try {
-      store.abortMultipart(key, id).wait(wait);
-    } catch (const kj::Exception&) {}
-  }
   ok = held;
   return facts + ",\"ok\":" + boolean(held) + "}";
 }
@@ -774,6 +942,7 @@ std::string multipartVariant(ObjectStore& store, kj::WaitScope& wait, const std:
 bool multipartCreateIfAbsent(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix, std::string& etagFacts) {
   std::string facts = "{\"check\":\"multipartCreateIfAbsent\",\"variants\":[";
   bool all = true;
+  Cleanup cleanup;
   for (bool equal : {false, true}) {
     const auto directory = prefix + (equal ? "multipart-equal/" : "multipart-distinct/");
     bool ok = false;
@@ -784,37 +953,54 @@ bool multipartCreateIfAbsent(ObjectStore& store, kj::WaitScope& wait, const std:
           refusal(error).json() + ",\"ok\":false}";
     }
     all = all && ok;
-    sweep(store, wait, directory);
+    // Whatever is left: the winner's id once more (already completed), the loser's if its discard failed.
+    sweep(store, wait, directory, cleanup);
   }
-  std::cout << facts << "],\"ok\":" << boolean(all) << "}" << std::endl;
-  return all;
+  std::cout << facts << "],\"cleanup\":" << cleanup.json() << ",\"ok\":" << boolean(all && cleanup.ok()) << "}"
+      << std::endl;
+  return all && cleanup.ok();
 }
 
-// 7. Informational: whether the bucket takes a rule that expires unfinished uploads. Tried only on a bucket without a
-// lifecycle configuration (a new one would replace the operator's), limited to check/, and removed again.
-void storeFacts(ObjectStore& store, kj::WaitScope& wait, const std::string& etagFacts) {
+// 7. Informational: whether the store takes a bucket rule that expires unfinished uploads. Tried on a bucket of its own,
+// created for this under a random name and deleted again, never on the configured bucket: an operator's rules there stay
+// as they are. A store or identity that creates no such bucket leaves the answer unknown.
+void storeFacts(ObjectStore& store, kj::Network& network, kj::Timer& timer, kj::WaitScope& wait,
+    const std::string& etagFacts) {
   std::string lifecycle;
+  auto config = store.config();
+  config.bucket = "coworkerd-check-" + randomHex(8);
   try {
-    auto existing = store.probe(kj::HttpMethod::GET, "", {{"lifecycle", ""}}).wait(wait);
-    if (existing.status == 200) {
-      lifecycle = "{\"result\":\"skipped\",\"reason\":\"the bucket has a lifecycle configuration\"}";
-    } else if (existing.status != 404) {
-      lifecycle = "{\"result\":\"unknown\",\"readStatus\":" + std::to_string(existing.status) + ",\"code\":" +
-          quote(objectErrorCode(existing.bytes)) + "}";
+    ObjectStore scratch(config, network, timer);
+    auto created = scratch.request(kj::HttpMethod::PUT, "").wait(wait);
+    if (created.status != 200) {
+      lifecycle = "{\"result\":\"unknown\",\"bucketStatus\":" + std::to_string(created.status) + ",\"code\":" +
+          quote(objectErrorCode(created.bytes)) + "}";
     } else {
       const std::string rule = "<LifecycleConfiguration><Rule><ID>coworkerd-check-unfinished-uploads</ID>"
-          "<Filter><Prefix>check/</Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload>"
+          "<Filter><Prefix></Prefix></Filter><Status>Enabled</Status><AbortIncompleteMultipartUpload>"
           "<DaysAfterInitiation>1</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule></LifecycleConfiguration>";
-      auto put = store.probe(kj::HttpMethod::PUT, "", {{"lifecycle", ""}}, rule, {}, true).wait(wait);
+      std::string result = "unknown", code;
+      uint putStatus = 0;
       bool readBack = false;
-      if (put.status == 200) {
-        auto read = store.probe(kj::HttpMethod::GET, "", {{"lifecycle", ""}}).wait(wait);
-        readBack = read.status == 200 && read.bytes.find("AbortIncompleteMultipartUpload") != std::string::npos;
-        store.probe(kj::HttpMethod::DELETE, "", {{"lifecycle", ""}}).wait(wait);
+      try {
+        auto put = scratch.probe(kj::HttpMethod::PUT, "", {{"lifecycle", ""}}, rule, {}, true).wait(wait);
+        putStatus = put.status;
+        code = objectErrorCode(put.bytes);
+        result = put.status == 200 ? "accepted" : "refused";
+        if (put.status == 200) {
+          auto read = scratch.probe(kj::HttpMethod::GET, "", {{"lifecycle", ""}}).wait(wait);
+          readBack = read.status == 200 && read.bytes.find("AbortIncompleteMultipartUpload") != std::string::npos;
+        }
+      } catch (const kj::Exception& error) {
+        code = describe(error);
       }
-      lifecycle = "{\"result\":" + quote(put.status == 200 ? "accepted" : "refused") + ",\"putStatus\":" +
-          std::to_string(put.status) + ",\"code\":" + quote(objectErrorCode(put.bytes)) + ",\"readBack\":" +
-          boolean(readBack) + "}";
+      bool removed = false;
+      try {
+        auto gone = scratch.request(kj::HttpMethod::DELETE, "").wait(wait);
+        removed = gone.status == 204 || gone.status == 200;
+      } catch (const kj::Exception&) {}
+      lifecycle = "{\"result\":" + quote(result) + ",\"putStatus\":" + std::to_string(putStatus) + ",\"code\":" +
+          quote(code) + ",\"readBack\":" + boolean(readBack) + ",\"bucketRemoved\":" + boolean(removed) + "}";
     }
   } catch (const kj::Exception& error) {
     lifecycle = "{\"result\":\"unknown\",\"error\":" + refusal(error).json() + "}";
@@ -830,8 +1016,10 @@ const std::vector<std::string>& dataFormatCheckNames() {
   return names;
 }
 
-std::string runDataFormatChecks(ObjectStore& store, kj::WaitScope& wait, const std::string& prefix,
-    const std::set<std::string>& selected) {
+std::string runDataFormatChecks(ObjectStore& store, kj::Network& network, kj::Timer& timer, kj::WaitScope& wait,
+    const std::string& checkPrefix, const std::set<std::string>& selected) {
+  // A directory no other run shares, whatever its process id and start time.
+  const auto prefix = checkPrefix + randomHex(8) + "/";
   std::string results, failed;
   auto record = [&](const std::string& name, bool ok) {
     results += "," + quote(name) + ":" + boolean(ok);
@@ -847,7 +1035,7 @@ std::string runDataFormatChecks(ObjectStore& store, kj::WaitScope& wait, const s
   if (wanted("literalKeys")) record("literalKeys", literalKeys(store, wait));
   if (wanted("multipartCreateIfAbsent"))
     record("multipartCreateIfAbsent", multipartCreateIfAbsent(store, wait, prefix, etagFacts));
-  if (wanted("storeFacts")) storeFacts(store, wait, etagFacts);
+  if (wanted("storeFacts")) storeFacts(store, network, timer, wait, etagFacts);
   return "{\"failed\":[" + failed + "]" + results + ",\"ok\":" + boolean(failed.empty()) + "}";
 }
 }  // namespace coworkerd

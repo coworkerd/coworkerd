@@ -1028,6 +1028,29 @@ void individualOperations() {
   KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, {}, {}, 1)));  // more uploads than the page asked for
   KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 2);
   KJ_REQUIRE(!fake.seen.back().target.contains("max-uploads"));
+  // A page of no uploads, or of more than S3's 1,000, is the caller's error, refused before any request.
+  const auto sent = fake.seen.size();
+  for (uint32_t size : {0u, 1001u}) {
+    bool refused = false;
+    try {
+      within(io, store.listMultipartPage(prefix, {}, {}, size));
+    } catch (const kj::Exception& error) {
+      refused = !isStorageFailure(error);
+    }
+    KJ_REQUIRE(refused, size);
+  }
+  KJ_REQUIRE(fake.seen.size() == sent);
+  // An initiation's id read as the client reads its own: every XML reference decoded as such, the key echoed.
+  const std::string initiated = "<InitiateMultipartUploadResult><Bucket>coworkerd</Bucket><Key>do/test/a</Key>"
+      "<UploadId>a&#47;b&amp;c</UploadId></InitiateMultipartUploadResult>";
+  KJ_REQUIRE(multipartInitiationId({200, initiated}, "coworkerd", "do/test/a") == "a/b&c");
+  bool otherKey = false;
+  try {
+    multipartInitiationId({200, initiated}, "coworkerd", "do/test/b");
+  } catch (const kj::Exception&) {
+    otherKey = true;
+  }
+  KJ_REQUIRE(otherKey);
   // Keys in byte order; the ids of one key in the store's own order, never twice.
   auto two = [](const char* first, const char* second, const char* firstId, const char* secondId) {
     return std::string("<ListMultipartUploadsResult><Upload><Key>do/test/") + first + "</Key><UploadId>" + firstId +

@@ -177,7 +177,8 @@ int runStorageCheck(int argc, char** argv) {
     std::string dataFormat = "null";
     bool dataFormatOk = true;
     if (!formatChecks.empty()) {
-      dataFormat = coworkerd::runDataFormatChecks(store, io.waitScope, prefix + "format/", formatChecks);
+      dataFormat = coworkerd::runDataFormatChecks(store, io.provider->getNetwork(), io.provider->getTimer(), io.waitScope,
+          prefix + "format/", formatChecks);
       dataFormatOk = dataFormat.ends_with(",\"ok\":true}");
     }
     const bool sequential = first.created && !second.created && kept.bytes == "first\n";

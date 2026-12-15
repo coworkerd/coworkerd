@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { cases, durableGatedCases, waitForDurableMembership } from './cases.mjs';
 import { assertStatus, Cluster, eventually, json, request } from './cluster.mjs';
 import { storageCorrectness, summarizeBenchmark } from './storage/benchmark.mjs';
-import { FORMAT_CHECKS, formatFailures, judgeFormatChecks, readFormatChecks } from './storage/format-probe.mjs';
+import { FORMAT_CHECKS, contractFailures, formatFailures, judgeFormatChecks, readFormatChecks } from './storage/format-probe.mjs';
 import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe, summarizeProbeLogs }
   from './storage/native-probe.mjs';
 import { nativeProbeEndpoint, productGateways, rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
@@ -362,9 +362,10 @@ async function dataFormat(cluster) {
     const read = readFormatChecks(output);
     const judged = judgeFormatChecks(read, expected);
     const exit = Number(output.match(/^\{"exit":(\d+)\}$/m)?.[1] ?? -1);
-    evidence.dataFormat[endpoint] = { exit, ...judged, facts: read.checks };
+    const contract = contractFailures(read, exit, expected);
+    evidence.dataFormat[endpoint] = { exit, contract, ...judged, facts: read.checks };
     for (const [name, { ok }] of Object.entries(judged.results)) console.log(`${ok ? 'HOLDS' : 'FAILS'} ${backend} ${endpoint} ${name}`);
-    failed.push(...formatFailures(backend, judged).map(failure => `${endpoint} ${failure}`));
+    failed.push(...[...contract, ...formatFailures(backend, judged)].map(failure => `${endpoint} ${failure}`));
   }
   assert.deepEqual(failed, [], 'storage checks of the data format');
 }

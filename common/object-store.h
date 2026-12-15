@@ -355,6 +355,9 @@ private:
 };
 
 std::string objectSha256(const std::string& bytes);
+// The upload id of an InitiateMultipartUpload answer for `key` in `bucket`, read as beginMultipart() reads its own
+// (storage acceptance sends some initiations itself).
+std::string multipartInitiationId(const ObjectResponse& response, const std::string& bucket, const std::string& key);
 // The code of an error answer's body (<Error><Code>AccessDenied</Code>...), "" when it has none; never the rest of it (a
 // signature mismatch echoes the canonical request, with the access key's identifier).
 std::string objectErrorCode(const std::string& body);

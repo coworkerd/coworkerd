@@ -454,6 +454,10 @@ void failConflict(const std::string& description) {
 }
 bool isWriteConflict(const kj::Exception& error) { return error.getDetail(WRITE_CONFLICT_DETAIL) != kj::none; }
 
+std::string multipartInitiationId(const ObjectResponse& response, const std::string& bucket, const std::string& key) {
+  return uploadResult(response, "InitiateMultipartUploadResult", bucket, key, "UploadId");
+}
+
 std::string objectSha256(const std::string& bytes) {
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);

@@ -1,15 +1,27 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { FORMAT_CHECKS, KNOWN_FAILURES, LARGE_CREATE_BYTES, LITERAL_NAMES, formatFailures, judgeFormatChecks,
-  readFormatChecks } from './format-probe.mjs';
+import { FORMAT_CHECKS, KNOWN_FAILURES, LARGE_CREATE_BYTES, LITERAL_NAMES, contractFailures, formatFailures,
+  judgeFormatChecks, readFormatChecks } from './format-probe.mjs';
 
 const clone = value => structuredClone(value);
 const winner = { sha256: 'a'.repeat(64), etag: '"e-2"', lastModifiedMs: 1797313326534 };
+const cleanup = () => ({ failures: 0, error: null, empty: true });
+const digest = names => createHash('sha256').update(names.map(name => `${name}\n`).join('')).digest('hex');
+// The listing workload as RustFS 1.0.7 reported it: 1,600 names, 1,066 after 338/y and 799 after 459-x/y-.
+const workload = (() => {
+  const names = [];
+  for (let n = 0; n < 800; ++n) names.push(`${n}/y`, `${n}-x/y`);
+  names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return names;
+})();
+const later = start => workload.filter(name => Buffer.compare(Buffer.from(name), Buffer.from(start)) > 0);
 
 // What a store that holds every behaviour reports, one check at a time.
 function clean() {
   const multipart = payloads => ({
-    payloads, first: { status: 200 }, winner: { ...winner },
+    payloads, initiation: { winnerStoreDateMs: 1797313324000, loserStoreDateMs: 1797313325000 },
+    first: { status: 200 }, winner: { ...winner },
     clockTick: { lastModifiedMs: winner.lastModifiedMs, storeDateMs: 1797313327000 },
     attempts: ['repeat', 'other'].map(upload => ({ upload, refused: true, status: 412, code: 'PreconditionFailed',
       after: { ...winner } })),
@@ -17,13 +29,16 @@ function clean() {
   });
   const run = action => ({
     action, uploads: ['k1/0', 'k1/1', 'k2/0'], firstPage: ['k1/0'], firstMarker: 'k1/0',
-    actionResult: action === 'complete' ? 'completed' : 'aborted',
+    actionResult: { complete: 'completed', abort: 'aborted', keep: 'none' }[action],
     pages: [{ uploads: ['k1/1'], marker: 'k1/1' }, { uploads: ['k2/0'], marker: null }],
-    rejected: null, guard: null, freshScan: ['k1/1', 'k2/0'], continuationRejected: false, ok: true,
+    failure: null, guard: null, continuationRejected: false,
+    freshScan: action === 'keep' ? ['k1/0', 'k1/1', 'k2/0'] : ['k1/1', 'k2/0'], freshScanError: null, ok: true,
   });
-  const repeat = index => ({ repeat: index, created: 1600, createFailures: 0, listed: 1600, pages: 16, missing: 0,
-    unexpected: 0, duplicates: 0, byteOrder: true, afterExisting: { startAfter: '338/y', expected: 1066, listed: 1066,
-      exact: true }, afterAbsent: { startAfter: '499/y-', expected: 800, listed: 800, exact: true }, ok: true });
+  const suffix = startAfter => ({ startAfter, expected: later(startAfter).length, listed: later(startAfter).length,
+    sha256: digest(later(startAfter)), exact: true });
+  const repeat = index => ({ repeat: index, sha256: digest(workload), created: 1600, createFailures: 0, listed: 1600,
+    pages: 16, missing: 0, unexpected: 0, duplicates: 0, byteOrder: true, afterExisting: suffix('338/y'),
+    afterAbsent: suffix('459-x/y-'), ok: true });
   // RustFS 1.0.7's answers: dot segments and empty segments refused, percent text kept.
   const refused = { 'a/../x': '403 SignatureDoesNotMatch', 'a/./x': '403 SignatureDoesNotMatch', 'a//x': '400 InvalidArgument' };
   const accepted = LITERAL_NAMES.filter(name => !Object.hasOwn(refused, name)).sort();
@@ -34,31 +49,38 @@ function clean() {
   });
   return {
     largeCreate: { check: 'largeCreate', bytes: LARGE_CREATE_BYTES, first: { status: 200, created: true },
+      clockTick: { lastModifiedMs: 1797313320000, storeDateMs: 1797313321000 },
       second: { status: 412, created: false }, lengthBefore: LARGE_CREATE_BYTES, lengthAfter: LARGE_CREATE_BYTES,
-      etagUnchanged: true, readBack: { ranges: 2, bytesMatch: true }, ok: true },
+      etagUnchanged: true, lastModifiedBefore: 1797313320000, lastModifiedAfter: 1797313320000,
+      readBack: { ranges: 2, bytesMatch: true }, cleanup: cleanup(), ok: true },
     rangeIfMatch: { check: 'rangeIfMatch', firstRange: { status: 206, bytesMatch: true }, etagChanged: true,
-      secondRange: { status: 412, code: 'PreconditionFailed', servedBytes: 'none' }, ok: true },
+      secondRange: { status: 412, code: 'PreconditionFailed', servedBytes: 'none' }, cleanup: cleanup(), ok: true },
     abortedUpload: { check: 'abortedUpload', parts: 2, abort: 'aborted',
-      complete: { refused: true, status: 404, code: 'NoSuchUpload' }, keyExists: false, ok: true },
-    uploadListing: { check: 'uploadListing', runs: [run('complete'), run('abort')], ok: true },
-    listingAfterCreate: { check: 'listingAfterCreate', writers: 8, keysPerWriter: 200, pageSize: 100,
-      repeats: Array.from({ length: 20 }, (_, index) => repeat(index)), ok: true },
-    literalKeys: { check: 'literalKeys', names: LITERAL_NAMES, create: { objectRefused: refused, uploadRefused: refused },
-      created: inventory(null, null),
-      targets: accepted.map(target => ({ target, before: inventory(null, null), remove: 'ok', abort: 'aborted',
-        after: inventory(target, target), ok: true })),
-      emptyAfter: true, ok: true },
-    multipartCreateIfAbsent: { check: 'multipartCreateIfAbsent', variants: [multipart('distinct'), multipart('equal')],
+      complete: { refused: true, status: 404, code: 'NoSuchUpload' }, keyExists: false, cleanup: cleanup(), ok: true },
+    uploadListing: { check: 'uploadListing', runs: [run('complete'), run('abort'), run('keep')], cleanup: cleanup(),
       ok: true },
+    listingAfterCreate: { check: 'listingAfterCreate', writers: 8, keysPerWriter: 200, pageSize: 100,
+      repeats: Array.from({ length: 20 }, (_, index) => repeat(index)), cleanup: cleanup(), ok: true },
+    literalKeys: { check: 'literalKeys', names: LITERAL_NAMES, collision: null,
+      create: { objectRefused: refused, uploadRefused: refused }, created: inventory(null, null),
+      targets: accepted.map(target => ({ target, create: { objectRefused: refused, uploadRefused: refused },
+        before: inventory(null, null), remove: 'ok', abort: 'aborted', after: inventory(target, target), ok: true })),
+      cleanup: cleanup(), ok: true },
+    multipartCreateIfAbsent: { check: 'multipartCreateIfAbsent', variants: [multipart('distinct'), multipart('equal')],
+      cleanup: cleanup(), ok: true },
     storeFacts: { check: 'storeFacts', lifecycleRule: { result: 'accepted', putStatus: 200, code: '', readBack: true },
       multipartEtag: { etag: '"e-2"', stableAcrossReads: true } },
   };
 }
 
+// The command's output: the check lines, then the contract line as node/storage-probe.c++ writes it.
 function output(checks, dataFormat) {
   const lines = Object.values(checks).map(check => JSON.stringify(check));
   const results = dataFormat ?? Object.fromEntries(FORMAT_CHECKS.map(name => [name, checks[name]?.ok]));
-  lines.push(JSON.stringify({ contract: { dataFormat: results, ok: true } }));
+  const failed = FORMAT_CHECKS.filter(name => results[name] !== true);
+  const stages = failed.length ? ['dataFormat'] : [];
+  lines.push(JSON.stringify({ contract: { dataFormat: { failed, ...results, ok: failed.length === 0 },
+    failedStages: stages, ok: stages.length === 0 } }));
   return lines.join('\n') + '\n';
 }
 
@@ -134,9 +156,9 @@ test('upload listing: a reused marker pair fails', () => {
 });
 
 test('upload listing: an explicit rejection is allowed, an empty page in its place is an omission', () => {
-  const rejected = run => {
+  const rejected = (run, status = 400, code = 'InvalidArgument') => {
     run.pages = [];
-    run.rejected = { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400' };
+    run.failure = { status, code, error: `multipart listing failed: HTTP ${status} ${code}` };
     run.continuationRejected = true;
   };
   const allowed = verdict('uploadListing', c => rejected(c.runs[0]), true);
@@ -145,21 +167,60 @@ test('upload listing: an explicit rejection is allowed, an empty page in its pla
   violates('uploadListing', c => {
     c.runs[0].pages = [{ uploads: [], marker: null }];
   }, /omitted k1\/1, k2\/0/);
-  // A transport failure, the client's own guard or a server error is no refusal by the store.
-  for (const status of [0, 503]) {
-    violates('uploadListing', c => {
-      rejected(c.runs[0]);
-      c.runs[0].rejected.status = status;
-    }, new RegExp(`failed with ${status}, not an explicit refusal`));
-  }
   violates('uploadListing', c => { c.runs[0].freshScan = ['k2/0']; }, /fresh scan missed a survivor/);
+});
+
+test('upload listing: only the first continuation from a gone upload may be refused, and only explicitly', () => {
+  // A refusal after a page that continued, from the marker of k1/1, which is still outstanding.
+  violates('uploadListing', c => {
+    Object.assign(c.runs[1], { pages: [{ uploads: ['k1/1'], marker: 'k1/1' }], continuationRejected: true,
+      failure: { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' } });
+  }, /abort run: the continuation failed with 400 InvalidArgument after 1 pages, not an allowed refusal/);
+  // A refusal of the continuation from an upload that is still outstanding.
+  violates('uploadListing', c => {
+    Object.assign(c.runs[2], { pages: [], continuationRejected: true,
+      failure: { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' } });
+  }, /keep run: the continuation failed with 400 InvalidArgument after 0 pages/);
+  // Throttling, a server error or no answer at all is no refusal, and is not recorded as one.
+  for (const [status, code] of [[429, 'SlowDown'], [503, 'ServiceUnavailable'], [0, '']]) {
+    violates('uploadListing', c => {
+      Object.assign(c.runs[0], { pages: [], continuationRejected: true, failure: { status, code, error: 'failed' } });
+    }, new RegExp(`complete run: the continuation failed with ${status} ${code} after 0 pages`));
+  }
+  violates('uploadListing', c => {
+    Object.assign(c.runs[0], { pages: [], continuationRejected: false,
+      failure: { status: 503, code: 'ServiceUnavailable', error: 'failed' } });
+  }, /complete run: the continuation failed with 503/);
+});
+
+test('upload listing: a recorded rejection and a failed fresh scan are both reported', () => {
+  const result = verdict('uploadListing', c => {
+    Object.assign(c.runs[0], { pages: [], continuationRejected: true, freshScan: null,
+      freshScanError: 'multipart listing failed: HTTP 503 ServiceUnavailable',
+      failure: { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' } });
+  });
+  assert.deepEqual(result.reasons, ['complete run: a fresh scan failed: multipart listing failed: HTTP 503 ServiceUnavailable']);
 });
 
 test('listing after create: a missing key, a wrong order or a wrong suffix fails', () => {
   violates('listingAfterCreate', c => { c.repeats[7].missing = 1; c.repeats[7].listed = 1599; }, /repeat 7: 1 created keys missing/);
   violates('listingAfterCreate', c => { c.repeats[3].byteOrder = false; }, /not in byte order/);
-  violates('listingAfterCreate', c => { c.repeats[0].afterAbsent.exact = false; }, /after an absent key/);
+  violates('listingAfterCreate', c => { c.repeats[0].afterAbsent.exact = false; }, /after the absent name 459-x\/y-/);
   violates('listingAfterCreate', c => { c.repeats.pop(); }, /19 repeats/);
+});
+
+test('listing after create: boundaries, counts, names and rounds are derived, not taken from the probe', () => {
+  // The suffix after the existing name reported for the absent one too.
+  violates('listingAfterCreate', c => {
+    for (const r of c.repeats) r.afterAbsent = clone(r.afterExisting);
+  }, /repeat 0: the listing after the absent name 459-x\/y- is not exactly the later names/);
+  // Counts that agree with each other, for names that are not the later ones.
+  violates('listingAfterCreate', c => {
+    Object.assign(c.repeats[4].afterExisting, { expected: 1065, listed: 1065, sha256: digest(later('338/y').slice(1)) });
+  }, /repeat 4: the listing after the existing name 338\/y/);
+  violates('listingAfterCreate', c => { c.repeats[9].sha256 = digest([...workload].reverse()); }, /repeat 9: the listed names/);
+  // Round zero reported twenty times.
+  violates('listingAfterCreate', c => { c.repeats = c.repeats.map(() => clone(c.repeats[0])); }, /repeat 0 reported as round 1/);
 });
 
 test('literal keys: collapsed segments fail', () => {
@@ -198,6 +259,24 @@ test('literal keys: a removal or abort that reports success but leaves its targe
   violates('literalKeys', c => { c.create.objectRefused.x = '400 InvalidArgument'; }, /the object x was refused/);
 });
 
+test('literal keys: throttling is no refusal of a name, and the fixture must be rebuilt alike', () => {
+  violates('literalKeys', c => {
+    for (const refusal of [c.create.objectRefused, ...c.targets.map(entry => entry.create.objectRefused)])
+      refusal['a//x'] = '429 SlowDown';
+  }, /the object a\/\/x failed with 429 SlowDown, not a refusal of the name/);
+  // The second upload of x refused when the fixture was rebuilt for a/x: x keeps one upload, which the reduced
+  // inventory shows.
+  violates('literalKeys', c => {
+    const entry = c.targets.find(target => target.target === 'a/x');
+    entry.create.uploadRefused = { ...entry.create.uploadRefused, x: '400 InvalidRequest' };
+    for (const inventory of [entry.before, entry.after]) inventory.uploads.x = [0];
+  }, /a\/x: the fixture was rebuilt with other refusals/);
+  violates('literalKeys', c => {
+    Object.assign(c, { collision: 'registration', create: undefined, created: undefined, targets: undefined,
+      cleanup: undefined });
+  }, /the fresh namespace id collided: registration/);
+});
+
 test('multipart create-if-absent: a successful overwrite fails', () => {
   violates('multipartCreateIfAbsent', c => {
     Object.assign(c.variants[0].attempts[1], { refused: false, status: 200, code: '' });
@@ -222,12 +301,51 @@ test('multipart create-if-absent: a winner lost on discard fails', () => {
 test('multipart create-if-absent: a probe that never saw a distinct clock tick fails', () => {
   violates('multipartCreateIfAbsent', c => { c.variants[0].clockTick.storeDateMs = 1797313326000; },
     /clock was never seen past/);
+  // Both uploads started in one second: a loser that takes its start as LastModified would not show.
+  violates('multipartCreateIfAbsent', c => { c.variants[1].initiation.loserStoreDateMs = 1797313324999; },
+    /equal payloads: the loser did not start in a later second than the winner/);
 });
 
-test('known store failures must keep failing, and nothing else may fail', () => {
+test('refusals: throttling or an unrelated error is no refusal of a completion', () => {
+  violates('abortedUpload', c => { c.complete = { refused: true, status: 429, code: 'SlowDown' }; },
+    /completion after the abort answered 429 SlowDown/);
+  violates('multipartCreateIfAbsent', c => {
+    Object.assign(c.variants[0].attempts[1], { status: 429, code: 'SlowDown' });
+  }, /distinct payloads: completing the other upload answered 429 SlowDown/);
+  // The loser's own upload is still there: NoSuchUpload refuses no precondition.
+  violates('multipartCreateIfAbsent', c => {
+    Object.assign(c.variants[1].attempts[1], { status: 404, code: 'NoSuchUpload' });
+  }, /equal payloads: completing the other upload answered 404 NoSuchUpload/);
+});
+
+test('large create-if-absent: a retry that rewrites only the timestamp fails', () => {
+  violates('largeCreate', c => { c.lastModifiedAfter += 1000; }, /the LastModified changed/);
+  violates('largeCreate', c => { c.clockTick.storeDateMs = c.clockTick.lastModifiedMs + 999; },
+    /clock was never seen past the first create/);
+});
+
+test('cleanup: a failed removal or a directory left with objects or uploads fails the check', () => {
+  violates('largeCreate', c => { c.cleanup = { failures: 1, error: 'object DELETE failed: HTTP 503', empty: true }; },
+    /cleanup: 1 requests failed: object DELETE failed: HTTP 503/);
+  violates('literalKeys', c => { c.cleanup.empty = false; }, /cleanup: the directory was not empty afterwards/);
+  violates('uploadListing', c => { delete c.cleanup; }, /cleanup: not reported/);
+});
+
+test('each fact of the first checks is judged on its own', () => {
+  violates('largeCreate', c => { c.first.created = false; }, /the first create-if-absent did not create/);
+  violates('largeCreate', c => { c.lengthAfter = LARGE_CREATE_BYTES - 1; }, /the length changed/);
+  violates('rangeIfMatch', c => { c.firstRange.status = 200; }, /the first range failed/);
+  violates('rangeIfMatch', c => { c.etagChanged = false; }, /the replacement kept the ETag/);
+  violates('abortedUpload', c => { c.parts = 0; }, /0 parts uploaded, not 2/);
+  violates('uploadListing', c => {
+    c.runs[1].pages = [{ uploads: ['k2/0'], marker: 'k2/0' }, { uploads: ['k1/1'], marker: null }];
+  }, /abort run: listed out of key order/);
+});
+
+test('known store failures must keep failing with their own reasons, and nothing else may fail', () => {
   const checks = clean();
-  checks.uploadListing.runs[0] = { action: 'complete', error: { status: 0, code: '', error: 'invalid multipart continuation' },
-    ok: false };
+  checks.uploadListing.runs = ['complete', 'abort', 'keep'].map(action => ({ action,
+    error: { status: 0, code: '', error: 'invalid multipart continuation' }, ok: false }));
   checks.uploadListing.ok = false;
   const judged = judgeFormatChecks(readFormatChecks(output(checks)));
   assert.ok(Object.hasOwn(KNOWN_FAILURES.seaweedfs, 'uploadListing'));
@@ -237,4 +355,49 @@ test('known store failures must keep failing, and nothing else may fail', () => 
   assert.match(formatFailures('rustfs', judged).join(), /^uploadListing: complete run: error/);
   assert.match(formatFailures('seaweedfs', judgeFormatChecks(readFormatChecks(output(clean())))).join(),
     /uploadListing now holds on seaweedfs/);
+});
+
+test('a known failure that is missing, timed out or fails otherwise is no evidence of that failure', () => {
+  const failing = () => {
+    const checks = clean();
+    checks.uploadListing.runs = ['complete', 'abort', 'keep'].map(action => ({ action,
+      error: { status: 0, code: '', error: 'invalid multipart continuation' }, ok: false }));
+    checks.uploadListing.ok = false;
+    return checks;
+  };
+  const failures = checks => formatFailures('seaweedfs', judgeFormatChecks(readFormatChecks(output(checks))))
+    .filter(failure => failure.startsWith('uploadListing'));
+  assert.deepEqual(failures(failing()), []);
+  const missing = failing();
+  delete missing.uploadListing;
+  assert.match(failures(missing).join(), /uploadListing fails otherwise than known on seaweedfs: not reported/);
+  const timedOut = failing();
+  timedOut.uploadListing.runs[1].error.error = 'timed out';
+  assert.match(failures(timedOut).join(), /fails otherwise than known on seaweedfs: abort run: error: timed out/);
+  const twice = output(failing()) + JSON.stringify(failing().uploadListing) + '\n';
+  assert.match(formatFailures('seaweedfs', judgeFormatChecks(readFormatChecks(twice))).join(), /otherwise than known.*reported twice/);
+});
+
+test('the contract line and the exit status must agree with the checks', () => {
+  const read = text => readFormatChecks(text);
+  assert.deepEqual(contractFailures(read(output(clean())), 0), []);
+  // Seven passing checks, then the command killed before its contract line.
+  const lines = output(clean()).trim().split('\n');
+  assert.deepEqual(contractFailures(read(lines.slice(0, -1).join('\n')), 137), ['no contract line (exit status 137)']);
+  assert.match(contractFailures(read(output(clean())), 1).join(), /exit status 1, not 0/);
+  // Another stage of the contract failed.
+  const contract = JSON.parse(lines.at(-1));
+  Object.assign(contract.contract, { failedStages: ['concurrency'], ok: false });
+  const concurrency = read([...lines.slice(0, -1), JSON.stringify(contract)].join('\n'));
+  assert.match(contractFailures(concurrency, 1).join(), /failed stages are \["concurrency"\]/);
+  // A failed list that leaves out a failed check, and results for a check that did not run.
+  const checks = clean();
+  checks.literalKeys.cleanup.empty = false;
+  checks.literalKeys.ok = false;
+  const failedOne = JSON.parse(output(checks).trim().split('\n').at(-1));
+  failedOne.contract.dataFormat.failed = [];
+  assert.match(contractFailures(read(JSON.stringify(failedOne)), 1).join(), /lists \[\] as failed/);
+  assert.match(contractFailures(read(output(clean())), 0, ['literalKeys']).join(), /the contract names/);
+  // Without a contract line every check fails as well.
+  assert.match(judgeFormatChecks(read(lines.slice(0, -1).join('\n'))).results.largeCreate.reasons.join(), /no contract line/);
 });
