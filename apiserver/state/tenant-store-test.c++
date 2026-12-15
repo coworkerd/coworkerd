@@ -80,14 +80,14 @@ const std::string host = "app.example";
 const RestorePosition sourcePoint{databaseRootId(std::string(64, 'd')), 0, 10, 16908839861277043643ull,
     "95aeb9a3b5838e489bc6203b4c4d5e71a00a105230144250f58acfdfc9ddfb1e"};
 CodeObject makeDefinition(const CodeObject& directory, std::string label = "v", bool assets = false,
-    std::string main = "entry") {
+    std::string main = "entry", std::string worker = "worker") {
   VersionDefinition version;
   version.compatibilityDate = "2025-01-01";
   version.versionId = label;
   version.mainModule = main;
   version.contentHash = directory.key.hash;
   version.assets = assets;
-  return definition(directory.key.tenantId, "worker", version);
+  return definition(directory.key.tenantId, worker, version);
 }
 
 const auto script = module("a", "test");
@@ -1856,6 +1856,53 @@ void budgets(kj::WaitScope& wait) {
   check(c.commit("a", larger).wait(wait).revision == previous.revision + 2, "removal did not credit bytes");
 }
 
+void versionAndRouteLimits(kj::WaitScope& wait) {
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client c(b);
+  c.storage.useManifestCodec = true;
+  auto previous = c.commit("a", [](const Manifest& base) {
+    auto r = addVersion(base);
+    auto second = makeDefinition(directory, "second");
+    r.manifest.workers.at("worker").versions["second"] = {second.key.hash, base.revision + 1};
+    r.content.push_back(second);
+    r.manifest.workers.at("worker").routes = {{"*", "/a"}, {"*", "/b"}};
+    r.manifest.workers["other"].routes = {{"*", "/c"}};
+    return r;
+  }).wait(wait);
+  auto refused = [&](Edit edit, const char* reason) {
+    checkRefusal(fails(c.commit("a", edit), wait), 422, reason);
+    check(c.store.read("a").wait(wait) == previous && c.storage.creates.size() == 1,
+        "count refusal changed retained versions or routes");
+    auto candidate = edit(previous).manifest;
+    ++candidate.revision;
+    try {
+      encodeTenantWrite(candidate, {8192, 2, 3});
+      throw std::runtime_error("tool accepted excessive version or route count");
+    } catch (const kj::Exception& e) {
+      checkRefusal(e, 422, reason);
+    }
+  };
+  refused([](const Manifest& base) {
+    Revision r{base};
+    r.manifest.quotas.versionsPerWorker = 1;
+    return r;
+  }, "versionsPerWorker: attempted 2, limit 1");
+  refused([](const Manifest& base) {
+    Revision r{base};
+    auto extra = makeDefinition(directory, "third", false, "entry", "other");
+    r.manifest.workers.at("other").versions["third"] = {extra.key.hash, base.revision + 1};
+    r.content.push_back(extra);
+    return r;
+  }, "versions: attempted 3, limit 2");
+  refused([](const Manifest& base) {
+    Revision r{base};
+    r.manifest.workers.at("other").routes.push_back({"*", "/d"});
+    r.manifest.workers["z"].routes.push_back({"*", "/e"});
+    return r;
+  }, "routes: attempted 5, limit 3");
+}
+
 void encodedRetry(kj::WaitScope& wait) {
   // A conflict at revision 9 costs one more decimal digit on the retry.
   auto base = initial("a", 8);
@@ -1911,10 +1958,10 @@ void conflicts(kj::WaitScope& wait) {
     }
   };
   unsigned calls = 0;
-  fails(c.commit("a", [&](auto& m) {
+  checkRefusal(fails(c.commit("a", [&](auto& m) {
     ++calls;
     return addVersion(m);
-  }), wait);
+  }), wait), 422, "versionsPerWorker: attempted 2, limit 1");
   check(calls == 2 && b.history["a"].size() == 2 && b.changes.empty(), "quota not checked after conflict");
 
   for (bool ours: {true, false}) {
@@ -3124,6 +3171,7 @@ int main() {
   registrationFactsAfterCommit(wait);
   retiredRegistration(wait);
   budgets(wait);
+  versionAndRouteLimits(wait);
   encodedRetry(wait);
   conflicts(wait);
   concurrentSameTenantClaim(wait);

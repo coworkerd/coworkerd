@@ -169,6 +169,21 @@ void reportTenantLimit(state::ManifestError error, const state::Manifest& m, sta
   if (error == Error::TOO_LARGE) {
     refuse(MANIFEST_SIZE, "manifest bytes", state::encodedManifestSize(m), limits.encodedBytes);
   }
+  if (error == Error::VERSIONS || error == Error::ROUTES) {
+    uint64_t versions = 0, routes = 0;
+    for (const auto& [name, w]: m.workers) {
+      // Match the codec's first failing check, but report the full
+      // candidate count even if it crossed the aggregate limit earlier.
+      if (error == Error::VERSIONS && versions <= limits.versions &&
+          w.versions.size() > m.quotas.versionsPerWorker) {
+        refuse(QUOTA, "versionsPerWorker", w.versions.size(), m.quotas.versionsPerWorker);
+      }
+      versions += w.versions.size();
+      routes += w.routes.size();
+    }
+    if (error == Error::VERSIONS) refuse(QUOTA, "versions", versions, limits.versions);
+    refuse(QUOTA, "routes", routes, limits.routes);
+  }
   if (error != Error::SECRETS && error != Error::SECRET_BYTES) return;
   uint64_t count = 0, bytes = 0;
   for (const auto& [worker, w]: m.workers) {

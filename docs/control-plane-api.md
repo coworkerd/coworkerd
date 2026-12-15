@@ -179,6 +179,11 @@ application configuration in the same tenant. A refusal such as `422 QUOTA_EXCEE
 `secretBytes: attempted 2097153, limit 2097152` calls for smaller or fewer secrets or a
 higher byte quota. Raising `secrets` changes only the count.
 
+For version and route counts, the `422 QUOTA_EXCEEDED` reason names
+`versionsPerWorker` for one Worker, or `versions` or `routes` for the tenant total.
+For example, lowering the per-Worker quota to one while a Worker retains two versions
+returns `versionsPerWorker: attempted 2, limit 1`. Both versions remain available.
+
 The complete encoded manifest has a separate 8 MiB limit (8,388,608 bytes by default).
 Ordinary traffic reaches this bound when retained versions, routes and sealed values
 together fill a revision. For `413 MANIFEST_TOO_LARGE` with
