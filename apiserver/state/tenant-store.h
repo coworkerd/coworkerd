@@ -98,6 +98,9 @@ public:
   static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
 
   virtual ~TenantStorage() = default;
+  // The same per-object bound used by read(). The tenant mark and
+  // subsequent purge releases must fit it even if the write limit fell.
+  virtual uint64_t manifestReadBudget() const = 0;
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
   virtual kj::Promise<void> checkWriter() = 0;
@@ -124,7 +127,8 @@ public:
   virtual kj::Promise<std::optional<StoredCode>> fetch(state::CodeKey) = 0;
   // Validate quotas and return the complete deterministic encoding, writer
   // identity included. Check the actual stored bytes after an ambiguous PUT.
-  virtual std::string encode(const state::Manifest&, state::ManifestLimits) const = 0;
+  // The default uses the same complete manifest and typed quota errors as the tool.
+  virtual std::string encode(const state::Manifest&, state::ManifestLimits) const;
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
 };
@@ -206,13 +210,16 @@ public:
   // permits neither removal nor success. After verification, finish the
   // claims, update current and append the change entry before reporting
   // success.
-  // Across restart the next write repairs claims and nodes recheck state.
+  // Compute edits without side effects. The input may contain pending
+  // hostname pairs. Tenant deletion withdraws them directly. Otherwise
+  // repair them and recompute the edit from a fresh read.
   // The change list cannot deduplicate arbitrary edits.
   kj::Promise<CommitResult> commit(std::string tenantId, ConditionalEdit, std::optional<Publication>& attempt);
   // For NamespaceStore::removeFromManifest only after §9 step 4 has
   // purged data and aborted unfinished uploads. The caller owns that
   // proof. A deletion mark alone is insufficient. Release just this id
-  // while still deleting. Keep attempt for retries of this release only.
+  // while the entry or its tenant is deleting. Keep attempt for retries
+  // of this release only.
   kj::Promise<CommitResult> removeAfterPurge(state::NamespaceRegistration completed,
       std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
