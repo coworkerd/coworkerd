@@ -136,6 +136,17 @@ const webSocketAdmissionOptions = {
   configureNode: () => ({ processPool: { count: 1 } }),
 };
 
+// The accounting case checks that one Worker's second request reuses its live
+// native session. Sessions belong to the receiving forwarding loop, and
+// SO_REUSEPORT picks that loop per TCP connection, so with several loops the
+// declined upgrade can land on another loop and open that loop's own session.
+// One loop keeps every connection on the same owner, as the control loop did
+// before forwarding loops became the default.
+const webSocketAccountingOptions = {
+  ...webSocketAdmissionOptions,
+  nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
+};
+
 // Opt in only when a fixture checks which loop accepted its connection.
 function affinityEnvironment(loops) {
   return {
@@ -874,7 +885,7 @@ export async function main(args, executeSuite = runSuite) {
         egress: {defaultPolicy: 'deny', timeoutMs: 15_000, concurrency: 1}}),
     }}];
   } else if (args.length === 2 && !list && selection === 'websocket-admission-accounting') {
-    suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAdmissionOptions }];
+    suites = [{ selected: [[selection, webSocketAdmissionAccounting]], options: webSocketAccountingOptions }];
   } else if (args.length === 2 && !list && selection === 'live-request-lease-capacity') {
     suites = [{
       selected: [[selection, liveRequestCapacity]],

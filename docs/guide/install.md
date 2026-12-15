@@ -500,6 +500,14 @@ credential at a time. Require `contract.ok`, `conditionalPutAtomic` and `policy.
 count in `concurrency.statuses.error` to be zero or absent. A nonzero count is a failed check even
 when each key had one winner. `concurrency.errors` lists each failure with its HTTP status and S3 code
 when the store gave them.
+With `COWORKERD_CHECK_DATA_FORMAT=all` the same check also tests what the durable data format needs from the store
+([section 12](../durable-data-format.md#12-what-the-store-must-do)): one JSON line per check and its result in
+`contract.dataFormat`. These checks take minutes and write an object of 68 MiB, so `init` leaves them out. The deploy
+policy above grants the multipart listing and abort they need. To see whether the store takes a rule that expires
+unfinished uploads, name a bucket reserved for this check in `COWORKERD_CHECK_LIFECYCLE_BUCKET`: while that
+bucket has no rules, the check sets the rule there, reads it back and removes the bucket's rules again. It never creates
+or deletes a bucket and never reads or changes the configured bucket's rules; without a reserved bucket this fact stays
+unknown.
 After the check passes, initialize the bucket with the operations tool as described below.
 
 **The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):
@@ -948,6 +956,7 @@ the API is `/v1/tenants/...` (the control plane, compose's `apiserver` service, 
 | --- | --- | --- |
 | `workers`, `versionsPerWorker` | 100, 50 | In the control plane when a new version is uploaded, and `workers` also when a secret is set for a Worker the tenant does not have yet. When full, delete an inactive version with `cowctl versions delete <version>`, or stop serving a Worker and delete its versions with `cowctl remove --versions`; both ask for confirmation unless `--yes` is given. To free its `workers` quota place, also delete each remaining secret with `cowctl secret delete <NAME>`. A Worker with a Durable Object namespace keeps its place even after the namespace is marked deleting; ask the administrator for a higher `workers` quota. Versions are not cleaned up automatically. |
 | `packageBytes`, `assetFiles`, `assetBytes` | 160 MiB, 20000, 100 MiB | In the control plane on upload |
+| `secretBytes` (0.7) | 2 MiB | Total sealed bytes across Workers, including nonce and tag. Allow space inside the separate [8 MiB manifest bound](../control-plane-api.md#5-quotas-and-limits) for versions and routes |
 | `secrets`, `hostnames` | 1000, 100 | In the control plane when a secret is set or a hostname registered |
 | `logLinesPerSecond`, `logBufferBytes` | 100, 1 MiB | On each node, per tenant (lines over the limit are counted in `[dropped]`; requests are not affected) |
 | `maxWorkerCpuMs`, `maxWorkerMemoryMiB` | 30000, 512 | In the control plane when Worker-level limits are set (the limits themselves: see the end of section 5) |

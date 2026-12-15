@@ -26,7 +26,13 @@ const ADAPTER = new URL("../adapter.mjs", import.meta.url);
 const CONFIG_FILE = "cowctl.json";
 const DEFAULTS = { controlPlane: "http://127.0.0.1:18090", ingress: "http://127.0.0.1:18080", tokenFile: "~/.cowctl/token" };
 const WRANGLER_CONFIGS = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
-// A tenant's and a Worker's name in the API; a version keeps the deployment names.
+// Worker and database names retain their own grammar.
+const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+function checkTenantId(id, { allowSystem = false } = {}) {
+  if (typeof id !== "string" || !TENANT_ID.test(id) || (id === "default" && !allowSystem))
+    throw usage("tenant id must be 1–63 lowercase letters, digits or interior hyphens (default is reserved)");
+  return id;
+}
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const VERSION_NAME = /^[A-Za-z0-9._-]{1,255}$/;
 const SECRET_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -72,10 +78,10 @@ usage: cowctl <command> [options]              (in the project's directory)
                               one file and its ledger row in one transaction (--json for structured results)
 
   administrator (the administrator's credential):
-  tenant create <name> [--hostname HOST]... [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
+  tenant create [id] [--note TEXT] [--hostname HOST]... [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
                        [--default-subrequests N] [--default-d1-queries N]
-  tenant list | get <name> | delete <name> [--yes]
-  tenant update <name> [--hostname HOST]... [--no-hostnames] [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
+  tenant list [--limit N] [--cursor C] [--json] | get <id> | delete <id> [--yes]
+  tenant update <id> [--hostname HOST]... [--no-hostnames] [--quota NAME=N]... [--default-cpu-ms N] [--default-memory-mib N]
                        [--default-subrequests N] [--default-d1-queries N]
      create/update also take --outbound-worker TENANT/WORKER [--outbound-entrypoint NAME]
                        [--outbound-params-file FILE], or --no-outbound;
@@ -87,7 +93,7 @@ usage: cowctl <command> [options]              (in the project's directory)
   usage [--all] [--since 24h] [--until <time>] [--json]
                               hourly usage: requests, CPU ms, egress bytes, log lines, isolate time
 
-  --tenant T selects the tenant (default: cowctl.json's tenant); --worker NAME the Worker (default: cowctl.json, else
+  --tenant T selects the tenant id (default: cowctl.json's tenant); --worker NAME the Worker (default: cowctl.json, else
   the Wrangler configuration's name). Names are [a-z0-9][a-z0-9-]{0,62}.
   The credential: COWCTL_TOKEN, else the file named by cowctl.json's tokenFile (default ~/.cowctl/token).
   COWCTL_CONTROL_PLANE overrides cowctl.json's controlPlane.`;
@@ -212,11 +218,10 @@ function workerOf(options, config) {
   if (!NAME.test(worker)) throw new Failure(`not a Worker name: ${worker} (lowercase letters, digits and '-', at most 63; set another with --worker)`);
   return worker;
 }
-function tenantOf(options, config) {
+function tenantOf(options, config, policy) {
   const tenant = options.tenant ?? config.tenant;
   if (!tenant) throw new Failure("no tenant: pass --tenant T, or name it in cowctl.json (cowctl init --tenant T)");
-  if (!NAME.test(tenant)) throw new Failure(`not a tenant name: ${tenant} (lowercase letters, digits and '-', at most 63)`);
-  return tenant;
+  return checkTenantId(tenant, policy);
 }
 const tenantPath = (tenant) => `/v1/tenants/${tenant}`;
 const workerPath = (tenant, worker) => `${tenantPath(tenant)}/workers/${worker}`;
@@ -230,7 +235,7 @@ function failedBeforeSend(error) {
   return ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(error?.code);
 }
 
-async function call(config, method, path, { body, headers = {}, expect = [200], signal, deploymentWrite = false } = {}) {
+async function call(config, method, path, { body, headers = {}, expect = [200], signal, deploymentWrite = false, reviver } = {}) {
   const token = tokenOf(config);
   let response;
   try {
@@ -257,7 +262,7 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
     throw failure;
   }
   let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch {}
+  try { json = text ? JSON.parse(text, reviver) : null; } catch {}
   if (expect.includes(response.status)) return { status: response.status, json, text };
   const reason = json?.reason ?? (text.slice(0, 400) || `HTTP ${response.status}`);
   // A gateway can lose the upstream reply after applying a write. A structured API
@@ -394,7 +399,7 @@ async function init(args) {
   const file = resolve(CONFIG_FILE);
   if (existsSync(file) && !options.force) throw new Failure(`${file} exists (--force replaces it)`);
   if (!options.tenant) throw usage("init takes the tenant: cowctl init --tenant T");
-  if (!NAME.test(options.tenant)) throw new Failure(`not a tenant name: ${options.tenant} (lowercase letters, digits and '-', at most 63)`);
+  checkTenantId(options.tenant);
   const name = options.worker ?? wranglerName(wranglerConfig());
   if (name !== null && name !== undefined && !NAME.test(name))
     throw new Failure(`not a Worker name: ${name} (lowercase letters, digits and '-', at most 63; pass --worker NAME)`);
@@ -1082,7 +1087,11 @@ function quotaFields(list = []) {
   for (const item of list) {
     const match = /^([A-Za-z]+)=([0-9]+)$/.exec(item);
     if (!match) throw usage(`--quota takes NAME=N (for example workers=10): ${item}`);
-    quotas[match[1]] = Number(match[2]);
+    const digits = match[2].replace(/^0+/, "");
+    if (!digits || digits.length > 20 || BigInt(digits) > 0xffffffffffffffffn)
+      throw usage("quota must be a positive unsigned 64-bit integer");
+    if (Object.hasOwn(quotas, match[1])) throw usage("duplicate quota " + match[1]);
+    quotas[match[1]] = JSON.rawJSON(digits);
   }
   return quotas;
 }
@@ -1124,10 +1133,22 @@ function tenantBody(options, creating) {
     throw usage("tenant update takes hostname, quota, default limit, outbound Worker or network grant options");
   return body;
 }
+// Keep integers beyond binary64's safe range as their original JSON tokens.
+// This also preserves large quotas in the pretty-printed --json response.
+function tenantCall(config, method, path, options) {
+  return call(config, method, path, { ...options, reviver(key, value, context) {
+    return typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)
+      ? JSON.rawJSON(context.source) : value;
+  } });
+}
+function numberToken(value) {
+  return JSON.isRawJSON(value) ? value.rawJSON : value;
+}
 function printTenant(tenant, extra = {}) {
-  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${v}`).join(" ");
-  console.log(`${tenant.name}  ${tenant.status}  created ${new Date(tenant.createdAtUnixMs).toISOString()}`);
-  console.log(`  hostnames: ${(tenant.hostnames ?? []).join(", ") || "none (path routes under * /" + tenant.name + "/ only)"}`);
+  const id = tenant.id ?? tenant.name;
+  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${numberToken(v)}`).join(" ");
+  console.log(`${id}  ${tenant.status}  created ${new Date(tenant.createdAtUnixMs).toISOString()}`);
+  console.log(`  hostnames: ${(tenant.hostnames ?? []).join(", ") || "none (path routes under * /" + id + "/ only)"}`);
   console.log(`  quotas: ${quotas}`);
   const limits = Object.entries(tenant.defaultLimits ?? {}).map(([k, v]) => `${k} ${v}`).join(", ");
   console.log(`  default limits: ${limits || "the nodes' own"}`);
@@ -1141,6 +1162,34 @@ function printTenant(tenant, extra = {}) {
   if (extra.usageLast24h) console.log(`  last 24 h: ${usageText(extra.usageLast24h)}`);
   if (tenant.deletion) console.log(`  deletion: ${JSON.stringify(tenant.deletion)}`);
 }
+async function listTenants(config, options) {
+  const explicit = options.limit !== undefined || options.cursor !== undefined;
+  const query = new URLSearchParams();
+  if (options.limit !== undefined) {
+    if (!/^[0-9]+$/.test(options.limit) || Number(options.limit) < 1 || Number(options.limit) > 1000)
+      throw usage("--limit takes an integer from 1 to 1000");
+    query.set("limit", options.limit);
+  }
+  const seen = new Set();
+  let cursor = options.cursor ?? "", printed = false;
+  do {
+    if (cursor) {
+      seen.add(cursor);
+      query.set("cursor", cursor);
+    }
+    const answer = (await tenantCall(config, "GET", "/v1/tenants" + (query.size ? "?" + query : ""))).json;
+    cursor = answer.cursor;
+    if (typeof cursor !== "string" || seen.has(cursor)) throw new Failure("invalid tenant list cursor");
+    if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
+    for (const t of answer.tenants) {
+      console.log(`${(t.id ?? t.name).padEnd(20)} ${t.status.padEnd(9)} ${(t.hostnames ?? []).join(",")}`);
+      printed = true;
+    }
+    if (explicit && cursor) console.log("next cursor: " + cursor);
+  } while (cursor && !explicit);
+  if (!printed && !cursor) console.log("no tenants");
+}
+
 async function tenant(args) {
   const [operation, ...rest] = args;
   const spec = { hostname: "list", quota: "list", "default-cpu-ms": "value", "default-memory-mib": "value",
@@ -1148,47 +1197,51 @@ async function tenant(args) {
     "outbound-worker": "value", "outbound-entrypoint": "value", "outbound-params-file": "value", "no-outbound": "flag",
     "private-network": "flag", "no-private-network": "flag" };
   if (!["create", "list", "get", "update", "delete"].includes(operation)) throw usage("tenant create|list|get|update|delete");
+  if (operation === "create") spec.note = "value";
+  if (operation === "list") Object.assign(spec, { limit: "value", cursor: "value" });
   const { options, positional } = parse(rest, spec);
   const config = loadConfig();
   if (operation === "list") {
     if (positional.length) throw usage("tenant list takes no arguments");
-    const answer = (await call(config, "GET", "/v1/tenants")).json;
-    if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
-    if (!answer.tenants.length) console.log("no tenants");
-    for (const t of answer.tenants) console.log(`${t.name.padEnd(20)} ${t.status.padEnd(9)} ${(t.hostnames ?? []).join(",")}`);
-    return;
+    return listTenants(config, options);
   }
-  if (positional.length !== 1 || !NAME.test(positional[0])) throw usage(`tenant ${operation} takes the tenant's name ([a-z0-9][a-z0-9-]{0,62})`);
-  const [name] = positional;
   if (operation === "create") {
-    const answer = (await call(config, "POST", "/v1/tenants", { body: JSON.stringify({ name, ...tenantBody(options, true) }),
-      headers: { "content-type": "application/json" } })).json;
+    if (positional.length > 1) throw usage("tenant create takes at most one id");
+    const id = positional.length ? checkTenantId(positional[0]) : undefined;
+    // A plain supplied id still works with a pre-cutover /v1 server.
+    const identity = options.note === undefined ? { name: id } : { id, note: options.note };
+    const answer = (await tenantCall(config, "POST", "/v1/tenants", {
+      body: JSON.stringify({ ...identity, ...tenantBody(options, true) }),
+      headers: { "content-type": "application/json" }, expect: [200, 201] })).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
+    const assigned = checkTenantId(answer.tenant.id ?? answer.tenant.name);
     printTenant(answer.tenant);
-    console.log(`  next: cowctl credential create --tenant ${name} (its credential, printed once)`);
+    console.log(`  next: cowctl credential create --tenant ${assigned} (its credential, printed once)`);
     return;
   }
+  if (positional.length !== 1) throw usage(`tenant ${operation} takes one tenant id`);
+  const id = checkTenantId(positional[0], { allowSystem: operation === "get" });
   if (operation === "get") {
-    const answer = (await call(config, "GET", tenantPath(name))).json;
+    const answer = (await tenantCall(config, "GET", tenantPath(id))).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
     printTenant(answer.tenant, answer);
     return;
   }
   if (operation === "update") {
-    const answer = (await call(config, "PATCH", tenantPath(name), { body: JSON.stringify(tenantBody(options, false)),
+    const answer = (await tenantCall(config, "PATCH", tenantPath(id), { body: JSON.stringify(tenantBody(options, false)),
       headers: { "content-type": "application/json" } })).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
     printTenant(answer.tenant);
     return;
   }
   if (!options.yes) {
-    if (!process.stdin.isTTY) throw new Failure(`tenant delete removes tenant ${name} with every Worker, version, secret and credential: pass --yes to confirm`);
-    const typed = await prompt(`delete tenant ${name} and everything of it? type its name to confirm: `);
-    if (typed.trim() !== name) throw new Failure("not deleted");
+    if (!process.stdin.isTTY) throw new Failure(`tenant delete removes tenant ${id} with every Worker, version, secret and credential: pass --yes to confirm`);
+    const typed = await prompt(`delete tenant ${id} and everything of it? type its id to confirm: `);
+    if (typed.trim() !== id) throw new Failure("not deleted");
   }
-  const answer = (await call(config, "DELETE", tenantPath(name))).json;
+  const answer = (await tenantCall(config, "DELETE", tenantPath(id))).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
-  console.log(`tenant ${name} deleted`);
+  console.log(`tenant ${id} deleted`);
   for (const step of answer.steps ?? []) console.log(`  ${step.step}: ${JSON.stringify(step.result)}`);
 }
 function durationMs(text) {
@@ -1263,8 +1316,9 @@ async function node(args) {
   }
 }
 function usageText(row) {
-  return `${row.requests} requests, ${Number(row.cpuMs).toFixed(1)} CPU ms, ${row.egressBytes} egress bytes, ${row.logLines} log lines, ` +
-    `${(Number(row.isolateMs) / 1000).toFixed(1)} isolate-seconds`;
+  return `${numberToken(row.requests)} requests, ${Number(numberToken(row.cpuMs)).toFixed(1)} CPU ms, ` +
+    `${numberToken(row.egressBytes)} egress bytes, ${numberToken(row.logLines)} log lines, ` +
+    `${(Number(numberToken(row.isolateMs)) / 1000).toFixed(1)} isolate-seconds`;
 }
 async function usage_(args) {
   const { options, positional } = parse(args, { tenant: "value", all: "flag", since: "value", until: "value", json: "flag" });
@@ -1272,8 +1326,8 @@ async function usage_(args) {
   const config = loadConfig();
   const to = options.until ? sinceOf(options.until) : Date.now(), from = sinceOf(options.since ?? "24h");
   const query = `from=${Math.floor(from)}&to=${Math.ceil(to)}&by=hour`;
-  const all = options.all, tenant = all ? null : tenantOf(options, config);
-  const answer = (await call(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
+  const all = options.all, tenant = all ? null : tenantOf(options, config, { allowSystem: true });
+  const answer = (await tenantCall(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   console.log(`${all ? "every tenant" : `tenant ${tenant}`}, ${new Date(answer.from).toISOString()} to ${new Date(answer.to).toISOString()} ` +
     `(${answer.nodes.length} node${answer.nodes.length === 1 ? "" : "s"})`);
@@ -1326,7 +1380,8 @@ async function main(argv) {
   await run(args);
   return 0;
 }
-main(process.argv.slice(2)).then(code => process.exit(code), error => {
+// Let Node drain pending pipe writes before a successful exit.
+main(process.argv.slice(2)).then(code => { process.exitCode = code; }, error => {
   if (error instanceof Failure) {
     console.error(`cowctl ${process.argv[2] ?? ""}: ${error.message}`.replace(/^cowctl\s+: /, "cowctl: "));
     process.exit(error.exitCode);

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe }
   from '../tests/cluster/storage/native-probe.mjs';
+import { contractFailures, judgeFormatChecks, readFormatChecks } from '../tests/cluster/storage/format-probe.mjs';
 
 const run = promisify(execFile);
 const [binary, scenario, apiserver] = process.argv.slice(2);
@@ -33,6 +34,59 @@ const reply = (response, status, body = '') => response.writeHead(status, {
   'Content-Length': Buffer.byteLength(body),
 }).end(body);
 
+// literal-cleanup: the literal-name check's directory, kept by name as sent (no URL parser that resolves %2E segments),
+// with its objects and unfinished uploads. The first DELETE of x answers 503; a later one is served.
+const literalObjects = new Map();
+const literalUploads = new Map();
+let literalUploadCount = 0;
+let literalDeletes = 0;
+const xml = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const byteOrder = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+async function literalRequest(request, response) {
+  const [path, search = ''] = request.url.split('?');
+  const query = new URLSearchParams(search);
+  const key = path.slice('/coworkerd/'.length).split('/').map(decodeURIComponent).join('/');
+  const prefix = query.get('prefix') ?? '';
+  if (!key.includes('/literal/') && !prefix.includes('/literal/')) return false;
+  let body = '';
+  for await (const part of request) body += part;
+  if (!key && query.has('uploads')) {
+    const uploads = [...literalUploads].filter(([, upload]) => upload.key.startsWith(prefix))
+      .sort(([idA, a], [idB, b]) => byteOrder(a.key, b.key) || byteOrder(idA, idB))
+      .map(([id, upload]) => `<Upload><Key>${xml(upload.key)}</Key><UploadId>${id}</UploadId>` +
+        `<Initiated>${upload.initiated}</Initiated></Upload>`).join('');
+    reply(response, 200, `<ListMultipartUploadsResult><Bucket>coworkerd</Bucket><Prefix>${xml(prefix)}</Prefix>` +
+      `<IsTruncated>false</IsTruncated>${uploads}</ListMultipartUploadsResult>`);
+  } else if (!key) {
+    const contents = [...literalObjects.keys()].filter(name => name.startsWith(prefix)).sort(byteOrder)
+      .map(name => `<Contents><Key>${xml(name)}</Key><LastModified>${new Date().toISOString()}</LastModified>` +
+        `<Size>${Buffer.byteLength(literalObjects.get(name))}</Size></Contents>`).join('');
+    reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`);
+  } else if (request.method === 'POST' && query.has('uploads')) {
+    const id = `u${++literalUploadCount}`;
+    literalUploads.set(id, { key, initiated: new Date().toISOString() });
+    reply(response, 200, `<InitiateMultipartUploadResult><Bucket>coworkerd</Bucket><Key>${xml(key)}</Key>` +
+      `<UploadId>${id}</UploadId></InitiateMultipartUploadResult>`);
+  } else if (request.method === 'DELETE' && query.has('uploadId')) {
+    const id = query.get('uploadId');
+    if (literalUploads.get(id)?.key !== key) return reply(response, 404, s3Error('NoSuchUpload')), true;
+    literalUploads.delete(id);
+    reply(response, 204);
+  } else if (request.method === 'DELETE') {
+    if (key.endsWith('/literal/x') && ++literalDeletes === 1) return reply(response, 503, s3Error('ServiceUnavailable')), true;
+    literalObjects.delete(key);
+    reply(response, 204);
+  } else if (request.method === 'PUT') {
+    literalObjects.set(key, body);
+    reply(response, 200);
+  } else if (literalObjects.has(key)) {
+    reply(response, 200, literalObjects.get(key));
+  } else {
+    reply(response, 404, s3Error('NoSuchKey'));
+  }
+  return true;
+}
+
 const store = createServer(async (request, response) => {
   const { pathname, searchParams } = new URL(request.url, 'http://localhost');
   const key = pathname.slice('/coworkerd'.length).replace(/^\//, '');
@@ -47,6 +101,7 @@ const store = createServer(async (request, response) => {
     request.resume();
     return reply(response, 403, s3Error('AccessDenied'));
   }
+  if (scenario === 'literal-cleanup' && await literalRequest(request, response)) return;
   const firstRound = key.includes('/concurrent-') && key.endsWith('-0');
   if (request.method === 'PUT') {
     let body = '';
@@ -194,6 +249,22 @@ try {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  } else if (scenario === 'literal-cleanup') {
+    // A DELETE of an accepted name that the store does not serve is a cleanup failure, even when the listing's removal
+    // then takes the object away and the directory ends empty.
+    const result = await run(binary, ['check', 'storage', endpoint, 'coworkerd'],
+      { env: { ...env, COWORKERD_CHECK_DATA_FORMAT: 'literalKeys' } }).catch(error => error);
+    assert.equal(result.code, 1);
+    const read = readFormatChecks(result.stdout);
+    const facts = read.checks.literalKeys;
+    assert.deepEqual(facts.cleanup, { failures: 1, error: 'x: 503 ServiceUnavailable', empty: true });
+    assert.ok(facts.targets.length === 7 && facts.targets.every(entry => entry.ok), 'every target held');
+    assert.deepEqual(judgeFormatChecks(read, ['literalKeys']).results.literalKeys,
+      { ok: false, reasons: ['cleanup: 1 requests failed: x: 503 ServiceUnavailable'] });
+    assert.deepEqual(contractFailures(read, result.code, ['literalKeys']), []);
+    assert.equal(literalDeletes > 1, true);
+    assert.deepEqual([literalObjects.size, literalUploads.size], [0, 0]);
+    console.log(JSON.stringify({ scenario, exit: result.code, cleanup: facts.cleanup }));
   } else {
     const expectedErrors = {
       http: [

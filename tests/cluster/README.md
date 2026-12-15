@@ -193,6 +193,71 @@ the CLI, trial-load and convergence times and the first recovered read and succe
 The release results include the SeaweedFS shared-key create rounds that exceeded the six-second completion target.
 They retain all HTTP responses and the window counts. [Coworkerd 0.6.0 object storage acceptance](../../docs/object-storage-acceptance.md)
 
+### Bucket fill
+
+`bucket-fill.mjs` fills one object store with the names of the 0.7 bucket format and reports where the store
+stops being usable ([#564](https://github.com/coworkerd/coworkerd/issues/564)). It needs Node.js 22.5 or newer and
+Docker or Podman; it starts the store, a client on the store's network and a helper that reads the store's disk.
+
+```sh
+node tests/cluster/bucket-fill.mjs --store seaweedfs --series databases --layout subdirs --out build/fill
+node tests/cluster/bucket-fill.mjs --store rustfs --series tenants --out build/fill --engine podman --sizes 10000,100000
+```
+
+The `databases` series writes 100,000, 1,000,000 and 3,000,000 databases into one namespace, one per object,
+each with one snapshot, one merged log, three small logs and one cut marker of 300 bytes. `--layout subdirs`
+puts them in `snapshot/`, `log/1/`, `log/0/` and `cut/`; `--layout prefixed` puts them in the database's own
+directory with the kind as a name prefix. At each size it times creating one more database, listing one database
+(first page), deleting one database by listing its prefix and deleting each file, and the first page of
+`objects/`. The `tenants` series writes 1,000,000 and 3,000,000 tenants with `tenant-ids/<id>`,
+`tenants/<id>/manifest/<revision>` and `tenants/<id>/current`, and a `.deleted` mark beside every tenth flat
+entry. It times a GET of a flat entry, deleting one tenant's directory by prefix, and pages of 1,000 flat
+entries. Each timed step sends one request at a time, up to `--samples` times. The page step has a limit of its
+own: it reads up to `--pages` pages, and only pages of exactly 1,000 entries are samples, so it can have more or
+fewer samples than the other steps. The report gives the median, the maximum and the number of samples, also
+when that is 0. Every sample leaves the store with the names it had: the extra database is deleted again and a
+deleted unit is written again. A unit is deleted only after its listing shows exactly its names, and the extra
+database only goes into an empty prefix; other names are never overwritten or deleted (section 1 of
+`docs/durable-data-format.md`), and the series stops there. If a refusal interrupts such a change, the names are
+written or deleted again and the report says whether that worked; a name whose own request in the change got no
+reply is reported as uncertain instead, since that request can still arrive. At each size the report also gives
+the fill rate, the store's memory, and the bytes and inodes its file system gained.
+
+A series stops when a step's median exceeds ten times its median at the first size; when the store refuses a
+request (a write refused with 429, 5xx or no reply is sent again up to five times first), and the report says
+whether a timed request or a check around it was refused; when it answers wrongly (a unit that does not list
+exactly its names before or after a timed step, a name in the prefix of the extra database before its creation,
+a name still listed after its deletion, other bytes read back, a repeated or missing continuation token, names
+out of byte order, or a complete listing of the flat prefix with another count); when the next chunk would take
+the store's file system below the run's reserve of 2 GiB and 200,000 inodes; or at `--deadline-minutes`, after
+which no fill write starts, also within a unit or as a retry, no size is measured, and no sample or page of the
+probe starts (a sample in progress ends, leaving the names it had). A size with incomplete units is not
+measured. Every reason found is reported; a refused write reports the complete units, the objects written in
+incomplete ones, and whether the store's file system was full (no room for one more unit: the runner's limit) or
+below the reserve. A name listed again after its deletion that the fill wrote with a request that got no reply
+is reported apart, as an uncertain write and not as a store failure: such a request can still arrive. After more
+than 5,000 fill writes without a reply the series stops before measuring the size, since such a name can then no
+longer be told from a store error. The fill runs in chunks of `--chunk` units (the first one of at most 1,000,
+to learn the pace and the bytes per unit)
+with `--concurrency` requests in flight. A run claims the `--out` directory by linking a complete `report.json`
+into it, and a second run given a directory that holds a report stops; `report.md` and `report.json` are
+replaced whole after every chunk, so a reader never finds them partly written and a stopped run keeps what it
+measured. SeaweedFS runs with the bundled entrypoint and server flags of
+`docker/docker-compose.yml` (without the gRPC certificates); RustFS runs as one server with one drive, with the
+image of the storage acceptance run. The store starts on an empty data directory and an empty bucket, and the
+run refuses anything else. The containers, network and volumes are removed at the end unless `--keep` is given;
+`--data` puts the store's files in an empty host directory (a path with a slash) or an existing, empty volume
+instead.
+
+The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
+workflow, one dispatch per store, series and layout. It removes preinstalled toolchains, gives the store an XFS
+file system of its own in a file on the runner's largest file system (XFS allocates inodes as files are created),
+stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill log and the runner's details.
+
+```sh
+gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases -f layout=prefixed
+```
+
 The stateless placement-receipt and thread-rotation cases use the kernel's
 `//src/workerd/threaded:coworkerd-threaded-ordinary-test` binary. Set
 `COWORKERD_CLUSTER_ORDINARY_TEST_BINARY` to that binary and select
