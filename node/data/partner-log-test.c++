@@ -2908,23 +2908,28 @@ void yieldDuringPriorityWalk(kj::WaitScope& wait) {
 }
 
 void cleanupBeforeTimerPass(kj::WaitScope& wait) {
-  Fake io;
-  PartnerLog log("peer", io, 30000, io.limit, io);
-  auto b = otherTenant();
-  confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
-  for (uint32_t n = 1; n <= 32; ++n) {
-    Record row{1, {db.object, n}};
-    io.save({row.database, shard.number, old, 1, 0, row.post, {100, pageSize, row.frames}});
+  // A primary walk must finish its overflow after making progress on
+  // live uploads, even if no later tick arrives.
+  for (uint32_t count : {32u, 35u, 97u}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    auto b = otherTenant();
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    for (uint32_t n = 1; n <= count; ++n) {
+      Record row{1, {db.object, n}};
+      io.save({row.database, shard.number, old, 1, 0, row.post, {100, pageSize, row.frames}});
+    }
+    io.fences.emplace_back(shard, old);
+    io.status = PartnerNamespace::MARKED_DELETED;
+    io.discardGate.hold = true;
+    auto scan = log.tick(90000);
+    wait.poll();
+    KJ_REQUIRE(io.discardRequests == 32 && io.attempts.size() == 1 && io.attempts.front().database == b);
+    io.discardGate.release();
+    scan.wait(wait);
+    KJ_REQUIRE(io.discards == count);
+    KJ_REQUIRE(io.rows.size() == 1);
   }
-  io.fences.emplace_back(shard, old);
-  io.status = PartnerNamespace::MARKED_DELETED;
-  io.discardGate.hold = true;
-  auto scan = log.tick(90000);
-  wait.poll();
-  KJ_REQUIRE(io.discardRequests <= 32 && io.attempts.size() == 1 && io.attempts.front().database == b);
-  io.discardGate.release();
-  scan.wait(wait);
-  KJ_REQUIRE(io.discards == 32);
 }
 
 void observedCoverage(kj::WaitScope& wait) {
