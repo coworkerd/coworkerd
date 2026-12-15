@@ -231,8 +231,9 @@ state::ManifestLimits tenantWriteLimits(const state::Manifest& base, const state
   if (required > readBudget) {
     refuse(MANIFEST_SIZE, "deleting manifest bytes (read budget)", required, readBudget);
   }
-  limits.encodedBytes = readBudget;
-  return limits;
+  // The comparison above proves that the worker inventory is unchanged.
+  // Lower aggregate version and route limits apply only to new admissions.
+  return state::ManifestLimits{readBudget};
 }
 
 std::string encodeTenantWrite(const state::Manifest& m, state::ManifestLimits limits) {

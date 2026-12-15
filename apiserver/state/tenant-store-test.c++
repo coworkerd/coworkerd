@@ -2021,6 +2021,36 @@ void versionAndRouteLimits(kj::WaitScope& wait) {
     r.manifest.workers["z"].routes.push_back({"*", "/e"});
     return r;
   }, "routes: attempted 5, limit 3");
+
+  // Lower each aggregate limit independently. Retaining the existing
+  // entries on the exact deletion mark is mandatory. No edit inherits it.
+  for (bool versions: {true, false}) {
+    auto retained = b;
+    Client lower(retained, secondId);
+    lower.storage.useManifestCodec = true;
+    auto limits = versions ? ManifestLimits{8192, 1, 3} : ManifestLimits{8192, 2, 2};
+    TenantStore store(lower.storage, lower.namespaces, lower.claims, lower.changes, {secondId, 1}, limits, lower.graph);
+    auto reason = versions ? "versions: attempted 2, limit 1" : "routes: attempted 3, limit 2";
+    auto mark = [](const Manifest& m) {
+      Revision r{m};
+      markTenantDeleting(r.manifest);
+      return r;
+    };
+    std::optional<Publication> attempt;
+    checkRefusal(fails(store.commit("a", [&](const Manifest& m) {
+      auto r = mark(m);
+      ++r.manifest.updatedAtUnixMs;
+      return r;
+    }, attempt), wait), 422, reason);
+    check(!attempt && lower.storage.creates.empty(), "ordinary edit bypassed reduced count limit");
+    auto result = std::get<Manifest>(store.commit("a", mark, attempt).wait(wait));
+    check(result.status == "deleting" && result.workers == previous.workers &&
+        decodeManifest(lower.storage.creates.at(0), "a", result.revision, 8192) == result,
+        "deletion after count reduction changed the retained inventory");
+    attempt.reset();
+    checkRefusal(fails(store.commit("a", mark, attempt), wait), 422, reason);
+    check(lower.storage.creates.size() == 1, "count exception leaked to a later edit");
+  }
 }
 
 void encodedRetry(kj::WaitScope& wait, bool successorOnly) {
