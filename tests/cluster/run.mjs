@@ -8,7 +8,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
-  webSocketLocalPlacement } from './cases.mjs';
+  threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
@@ -145,7 +145,12 @@ function affinityEnvironment(loops) {
 }
 
 function defaultSuites() {
-  const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
+  // Run the release check before other SQL work. Its sql-release tenant uses the default peer settings.
+  const regularCases = {
+    'ingress-placement-default': ingressPlacementDefault,
+    'durable-threaded-database-release': threadedDatabaseRelease,
+    ...cases,
+  };
   const placementCases = {
     'ingress-placement': { test: ingressPlacementEnabled },
     'ingress-placement-saturation': { test: ingressPlacementSaturation, cpuPermilleOnThird: 949 },
@@ -163,8 +168,8 @@ function defaultSuites() {
       nodeComposeResources: { cpus: 2 },
     } },
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
-    // Keep the shared projects together, including the owner kill at the end of the regular group.
-    { selected: Object.entries(regularCases), weight: 6 },
+    // Keep the owner kill last. Seven units keep the seven shards balanced after removing the SQL project.
+    { selected: Object.entries(regularCases), weight: 7 },
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
     // Placement needs fresh close counters. Log delivery replaces the source socket, so it must run last.
     {
