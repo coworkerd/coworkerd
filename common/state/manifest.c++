@@ -1,6 +1,7 @@
 #include "manifest.h"
 
 #include "deployment.h"
+#include "number-tokens.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -72,7 +73,8 @@ auto parse(std::string_view bytes, F read, unsigned depth = TENANT_POLICY_JSON_D
   capnp::JsonCodec codec;
   codec.setMaxNestingDepth(depth);
   codec.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
-  return read(root.asReader());
+  NumberTokens tokens(bytes, root.asReader());
+  return read(root.asReader(), tokens);
 }
 
 std::string text(Value v) {
@@ -385,7 +387,7 @@ struct Encoder {
     else {
       // Deletion is one level below the root, outbound.params is two.
       auto depth = TENANT_POLICY_JSON_DEPTH - (v.field == JsonField::DELETION ? 1 : 2);
-      out += parse(v.bytes, [&](Value value) { return objectJson(value, v.field); }, depth);
+      out += parse(v.bytes, [&](Value value, const auto&) { return objectJson(value, v.field); }, depth);
     }
   }
   void write(const ComputationId& id) {
@@ -442,21 +444,25 @@ struct Encoder {
   }
 };
 
+// Protocol numbers are compared by their tokens, before rounding (§4.1).
 struct Decoder {
+  const NumberTokens& tokens;
   bool unknown = false;
 
-  void read(Value v, Format) {
-    require(v.isNumber() && v.getNumber() == OBJECT_FORMAT);
+  std::optional<uint64_t> integer(Value v) {
+    require(v.isNumber());
+    return exactInteger(tokens(v));
   }
+  void read(Value v, Format) { require(integer(v) == OBJECT_FORMAT); }
   void read(Value v, std::string& s) { s = text(v); }
   void read(Value v, bool& flag) {
     require(v.isBoolean());
     flag = v.getBoolean();
   }
   void read(Value v, uint32_t& n) {
-    require(v.isNumber() && v.getNumber() >= 0 && v.getNumber() <= UINT32_MAX);
-    n = static_cast<uint32_t>(v.getNumber());
-    require(n == v.getNumber());
+    auto exact = integer(v);
+    require(exact && *exact <= UINT32_MAX);
+    n = static_cast<uint32_t>(*exact);
   }
   void read(Value v, uint64_t& n) { n = decimal<uint64_t>(v); }
   void read(Value v, JsonObject<std::string> data) { data.bytes = objectJson(v, data.field); }
@@ -488,16 +494,21 @@ struct Decoder {
       read(field.getValue(), it->second);
     }
   }
+  // A defined field occurs once, even with equal values. Unknown fields
+  // are skipped even when repeated (§5 rule 6). Hashed objects refuse them
+  // through `unknown`.
   void read(Value v, auto& record) {
     require(v.isObject());
     std::map<std::string_view, Value> remaining;
+    std::set<std::string_view> repeated;
     for (auto field: v.getObject()) {
       auto name = field.getName();
-      require(remaining.emplace(std::string_view(name.begin(), name.size()), field.getValue()).second);
+      std::string_view s(name.begin(), name.size());
+      if (!remaining.emplace(s, field.getValue()).second) repeated.insert(s);
     }
     auto take = [&](std::string_view name, auto& field) {
       auto it = remaining.find(name);
-      require(it != remaining.end());
+      require(it != remaining.end() && !repeated.contains(name));
       read(it->second, field);
       remaining.erase(it);
     };
@@ -718,8 +729,8 @@ Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint6
 
 Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision, uint64_t readLimit) {
   if (bytes.size() > readLimit) throw std::length_error("stored tenant manifest too large");
-  return parse(bytes, [&](Value root) {
-    Decoder decoder;
+  return parse(bytes, [&](Value root, const NumberTokens& tokens) {
+    Decoder decoder{tokens};
     Manifest result{};
     decoder.read(root, result);
     require(result.tenantId == tenantId && result.revision == revision);
@@ -828,11 +839,11 @@ void checkDirectorySizes(std::string_view bytes) {
 }
 
 PackageContents parseDirectory(std::string_view bytes, const AssetLimits& limits) {
-  return parse(bytes, [&](Value root) {
+  return parse(bytes, [&](Value root, const NumberTokens& tokens) {
     // The hash covers the original bytes. Equivalent JSON spelling is
     // allowed, but every field of a hashed object must be understood.
     require(root.isObject() && root.getObject().size() == 2);
-    Decoder().read(json::field(root, "format"), Format{});
+    Decoder{tokens}.read(json::field(root, "format"), Format{});
     auto data = json::field(root, "directory");
     checkJson(data, true);
     require(data.isObject());
@@ -892,9 +903,9 @@ CodeObject module(std::string tenantId, std::string bytes) {
 
 VersionDefinition readDefinition(const CodeObject& o) {
   checkHash(o, CodeKey::DEFINITION);
-  return parse(o.bytes, [&](Value root) {
+  return parse(o.bytes, [&](Value root, const NumberTokens& tokens) {
     VersionDefinition v;
-    Decoder decoder;
+    Decoder decoder{tokens};
     decoder.read(root, v);
     require(!decoder.unknown && tenantOf(v.workerId) == o.key.tenantId);
     normalize(v, o.key.tenantId, workerNameOf(v.workerId));
