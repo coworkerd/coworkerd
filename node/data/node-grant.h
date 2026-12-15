@@ -34,6 +34,9 @@ public:
     checks.live = [this, operation = std::move(checks.live)] {
       return live() && (!operation || operation());
     };
+    checks.fenced = [this, external = std::move(checks.fenced)](const TermRecord& claim) {
+      return stopped(claim) || !external || external(claim);
+    };
     checks.marker = [this] { return node->peers.check(local); };
     checks.active = [this]() -> kj::Promise<bool> {
       if (!co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId)) co_return false;
@@ -55,15 +58,19 @@ public:
       TermRecord proposal, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm = {},
       PartnerPolicy policy = {}) {
     KJ_REQUIRE(proposal.shard == shard && proposal.owner == local && live(), "unrelated term candidate");
+    // Only the partner-change path may advance an uninterrupted OPEN.
+    checks.live = [this, &proposal, check = std::move(checks.live)] {
+      return canAcquire(proposal) && (!check || check());
+    };
+    KJ_REQUIRE(canAcquire(proposal), "shard already held");
     auto store = terms(members.bind(shard, std::move(checks)));
     auto view = co_await members.read(shard);
     auto result = co_await takeOver(store, partners, proposal, std::move(view),
         std::move(markDue), uploadedSoleTerm, policy);
     if (result.status != Takeover::OPEN) co_return result;
     auto current = [&] { return !store.fenced(proposal); };
-    if (!co_await adopt({WRITE_GENERATION, proposal.number}, current))
+    if (!co_await adopt({WRITE_GENERATION, proposal.number}, current, [&] { rememberOpen(proposal); }))
       result.status = Takeover::SUPERSEDED;
-    else rememberOpen(proposal);
     co_return result;
   }
 
@@ -74,7 +81,7 @@ public:
 
   // Only for a verified OPEN. Recheck the same registration and local
   // authority synchronously at the pin and again before giving it out.
-  kj::Promise<bool> adopt(Term term, std::function<bool()> open) {
+  kj::Promise<bool> adopt(Term term, std::function<bool()> open, std::function<void()> install = {}) {
     KJ_REQUIRE(bool(open));
     auto allowed = [&] { return live() && open(); };
     auto result = co_await node->dispatch.adopt(shard, term, allowed);
@@ -84,6 +91,9 @@ public:
       release(term);
       co_return false;
     }
+    // No turn between the last eligibility check and publication to
+    // CONTROL. A cancelled waiter cannot leave a pin with the old holder.
+    if (install) install();
     co_return true;
   }
 
@@ -91,6 +101,9 @@ public:
   void release(Term term);
 
 private:
+  friend class NodePartners;
+  bool canAcquire(const TermRecord&) const;
+  bool stopped(const TermRecord&) const;
   void rememberOpen(const TermRecord& proposal);
   kj::Promise<void> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);
 

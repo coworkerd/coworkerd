@@ -17,8 +17,9 @@ public:
   };
 
   PartnerSwitch(LeavingIO& worker, PartnerRefresh<PartnerView> refresh,
-      std::function<bool()> released, uint64_t format)
-      : worker(worker), refresh(std::move(refresh)), released(std::move(released)), format(format) {}
+      std::function<bool()> released, uint64_t format, std::function<void()> onStop = {})
+      : worker(worker), refresh(std::move(refresh)), released(std::move(released)), format(format),
+        onStop(std::move(onStop)) {}
   KJ_DISALLOW_COPY_AND_MOVE(PartnerSwitch);
 
   // All acquisitions for this OPEN must see the same synchronous stop.
@@ -98,6 +99,7 @@ private:
   PartnerRefresh<PartnerView> refresh;
   std::function<bool()> released;
   uint64_t format;
+  std::function<void()> onStop;
   std::optional<PartnerFence> decision;
   bool stopped = false;
   bool busy = false;
@@ -153,6 +155,7 @@ private:
   }
   void ensureStopped(const TermRecord& old) {
     if (!stopped) {
+      if (onStop) onStop();
       worker.stopConfirming(old);
       stopped = true;
     }

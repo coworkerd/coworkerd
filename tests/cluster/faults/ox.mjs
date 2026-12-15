@@ -220,7 +220,8 @@ export async function oxFirstTerm(binary, keys, {
   const phases = ['offer', 'grant', 'live', 'confirmed'];
   let turn = 0;
   let proposal;
-  const mode = writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
+  const rotate = writerSockets?.switchPartners === true;
+  const mode = rotate ? 'data-port-switch' : writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
   if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
@@ -309,17 +310,28 @@ export async function oxFirstTerm(binary, keys, {
     expected.push({ kind: 'start', ...term },
       { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: 'b'.repeat(32) });
   }
+  if (rotate) {
+    const next = { ...term, term: '2' };
+    expected.push({ kind: 'term', ...next }, { kind: 'start', ...next },
+      { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '1', presence: 'd'.repeat(32) });
+  }
   if (imageDirectory) {
     const database = {
       namespaceId: term.namespaceId, objectId: '0000000000000003' + 'f'.repeat(48),
       number: 0, generation: 1, term: term.term, first: '1',
     };
+    if (rotate) {
+      expected.push({ kind: 'cut', ...database, objectId: '0000000000000003' + 'e'.repeat(48),
+        last: '1', previousCut: null });
+    }
     expected.push({ kind: 'cut', ...database, last: '1', previousCut: null },
       { kind: 'small-log', ...database, last: '2' });
   }
   assert.equal(authority.length, expected.length, 'unexpected data keys after first term attempt');
   for (const entry of expected) {
-    assert.deepEqual(authority.find(row => row.parsed?.kind === entry.kind)?.parsed, entry);
+    assert.deepEqual(authority.find(row =>
+      row.parsed?.kind === entry.kind && row.parsed.term === entry.term &&
+      row.parsed.objectId === entry.objectId)?.parsed, entry);
   }
   return records;
 }

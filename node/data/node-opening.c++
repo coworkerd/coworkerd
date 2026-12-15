@@ -1,5 +1,5 @@
 #include "node-opening.h"
-#include "node-grant.h"
+#include "node-partners.h"
 #include "../durable-log-port.h"
 
 namespace coworkerd::data {
@@ -22,6 +22,8 @@ struct OpenedShard {
   TermRecord winner;
   Term term;
   ShardOpenings cuts;
+  std::weak_ptr<NodePartners> partners;
+  bool draining = false;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
 
   OpenedShard(const TermRecord& winner, uint32_t shards)
@@ -46,12 +48,124 @@ void NodeControl::ended(uint64_t epoch) {
   if (peers.ended(epoch)) releaseOpenings();
 }
 
+bool NodeGrant::canAcquire(const TermRecord& proposal) const {
+  auto it = node->openings.find({shard.namespaceId, shard.number});
+  return it == node->openings.end() || (!it->second->draining && it->second->winner == proposal);
+}
+
+bool NodeGrant::stopped(const TermRecord& proposal) const {
+  auto it = node->openings.find({shard.namespaceId, shard.number});
+  if (it == node->openings.end()) return false;
+  const auto& held = *it->second;
+  return proposal.number < held.term.number ||
+      (proposal.number == held.term.number && (held.draining || proposal != held.winner));
+}
+
+std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
+    TermChecks checks, PartnerLinks& links, LeavingIO& worker,
+    std::function<void(const PartnerLinks::Refresh::Visit&)> streams) {
+  auto it = grant.node->openings.find({grant.shard.namespaceId, grant.shard.number});
+  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && checks.fenced && streams,
+      "incomplete partner binding");
+  auto held = it->second;
+  auto refresh = links.bind(grant.record.shards, std::move(streams));
+  KJ_REQUIRE(held->winner.owner == grant.local && held->winner == refresh.open &&
+      !held->draining && held->partners.expired(), "unrelated or duplicate partner binding");
+  auto result = std::shared_ptr<NodePartners>(new NodePartners(grant, held, members,
+      std::move(checks), links, worker, std::move(refresh)));
+  held->partners = result;
+  return result;
+}
+
+NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
+    BucketMembers& members, TermChecks checks, PartnerLinks& links, LeavingIO& worker,
+    PartnerLinks::Refresh refresh)
+    : grant(new NodeGrant(source.node, source.shard, source.local, source.objects,
+          source.eligible, source.record)),
+      held(std::move(open)), original(held->winner), members(members), checks(std::move(checks)),
+      links(links), transition(worker, std::move(refresh), [this] { return !active(); },
+          grant->node->peers.bucket().format, [this] {
+        KJ_REQUIRE(active(), "partner stop after release");
+        // Close new opens and in-flight writer grants before stopping
+        // confirmations. Keep the lease and answered cuts for publication.
+        held->draining = true;
+      }) {}
+
+bool NodePartners::active() const {
+  auto& owners = grant->node->openings;
+  auto it = owners.find({original.shard.namespaceId, original.shard.number});
+  return grant->live() && it != owners.end() && it->second == held && held->winner == original;
+}
+
+BucketTerms<ObjectStore, TermCodecs> NodePartners::store() {
+  auto bound = members.bind(original.shard, transition.bind(checks));
+  bound.live = [this, check = std::move(bound.live)] {
+    return active() && (!check || check());
+  };
+  return grant->terms(std::move(bound));
+}
+
+kj::Promise<void> NodePartners::refresh() {
+  KJ_REQUIRE(active() && !refreshing, "obsolete or overlapping membership read");
+  refreshing = true;
+  KJ_DEFER(refreshing = false);
+  auto complete = co_await members.read(original.shard);
+  KJ_REQUIRE(active(), "membership arrived after release");
+  grant->follow(links, std::move(complete));
+}
+
+PartnerGrowth NodePartners::growth() {
+  KJ_REQUIRE(active(), "obsolete partner view");
+  auto terms = store();
+  return transition.growth(terms);
+}
+
+std::optional<TermRecord> NodePartners::propose(std::string nonce, uint64_t now) {
+  KJ_REQUIRE(active(), "obsolete partner proposal");
+  if (!pending) pending = transition.propose(std::move(nonce), now);
+  if (!pending) return {};
+  return pending->next;
+}
+
+kj::Promise<Takeover> NodePartners::change() {
+  KJ_REQUIRE(active() && !changing && pending.has_value(), "missing or overlapping partner proposal");
+  changing = true;
+  KJ_DEFER(changing = false);
+  auto terms = store();
+  auto result = co_await transition.change(terms, *pending);
+  if (result.status != Takeover::OPEN) {
+    // INELIGIBLE precedes dispatch. A failed or cancelled create instead
+    // leaves the exact original bytes for read-back, even after a join.
+    if (result.status == Takeover::INELIGIBLE) pending.reset();
+    co_return result;
+  }
+  auto& next = pending->next;
+  Term term{WRITE_GENERATION, next.number};
+  auto authorized = [&] { return active() && held->draining && !terms.fenced(next); };
+  auto install = [&] {
+    // Same process and uninterrupted ownership. Invalidate old waiters
+    // without clearing their cut or deletion choices. Old writer checks
+    // still carry their original term.
+    auto prior = held->term;
+    held->cuts.partnersChanged(prior, term);
+    held->pending.clear();
+    held->winner = std::move(next);
+    held->term = term;
+    held->draining = false;
+    held->partners.reset();
+    grant->node->dispatch.release(original.shard, prior);
+    links.adopted(held->winner);
+  };
+  if (!authorized() || !co_await grant->adopt(term, authorized, install))
+    result.status = Takeover::SUPERSEDED;
+  co_return result;
+}
+
 void NodeGrant::rememberOpen(const TermRecord& proposal) {
   auto& held = node->openings[{shard.namespaceId, shard.number}];
   if (held) {
-    if (held->winner == proposal) return;
-    KJ_REQUIRE(held->term.number < proposal.number, "stale or competing OPEN");
-    held->cuts.release();
+    KJ_REQUIRE(!held->draining && held->winner == proposal, "stale or competing OPEN");
+    return;
   }
   held = std::make_shared<OpenedShard>(proposal, record.shards);
 }
@@ -70,7 +184,7 @@ kj::Promise<void> NodeGrant::openDatabase(NodeOpen request) {
   KJ_REQUIRE(live() && it != node->openings.end() && request.slot && request.prepare &&
       bool(request.db.number) == request.facet.has_value(), "missing OPEN or database binding");
   auto held = it->second;
-  KJ_REQUIRE(held->winner.owner == local && held->cuts.owns(request.db, request.term) &&
+  KJ_REQUIRE(!held->draining && held->winner.owner == local && held->cuts.owns(request.db, request.term) &&
       request.slot->openAndLeased(request.term), "foreign or expired opening");
   OpeningKey key{request.db.object.objectId, request.db.number};
   auto& pending = held->pending[key];
@@ -98,7 +212,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   const auto& db = request.db;
   auto term = request.term;
   auto alive = [&] {
-    return live() && held->cuts.owns(db, term) && request.slot->openAndLeased(term);
+    return live() && !held->draining && held->cuts.owns(db, term) && request.slot->openAndLeased(term);
   };
   auto termsStore = terms({.live = alive});
   std::optional<catalog::NamespaceOwner> owner;
@@ -153,7 +267,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
     auto control = weak.lock();
     auto open = grant.lock();
     auto active = slot.lock();
-    return *served && control && open && active && control->peers.ready(local) && eligible() &&
+    return *served && control && open && !open->draining && active && control->peers.ready(local) && eligible() &&
         open->cuts.owns(db, term) && active->openAndLeased(term) &&
         control->dispatch.alarm(selected, shard, term, db.object, selected.registration.tenantId);
   };

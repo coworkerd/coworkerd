@@ -8555,7 +8555,7 @@ struct DurableLogChannelTest {
 
 }  // namespace coworkerd
 
-namespace coworkerd::data { void nodePortTest(bool bucket, bool race, bool opening, bool writer); }
+namespace coworkerd::data { void nodePortTest(bool bucket, bool race, bool opening, bool writer, bool rotate); }
 namespace coworkerd { void runDurableTailTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
@@ -8641,9 +8641,12 @@ int main(int argc, char* argv[]) {
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
   else if (mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
-      mode == "data-port-open" || mode == "data-port-writer")
+      mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-switch") {
+    bool rotate = mode == "data-port-switch";
+    bool writer = mode == "data-port-writer" || rotate;
     coworkerd::data::nodePortTest(mode != "data-port", mode == "data-port-race",
-        mode == "data-port-open" || mode == "data-port-writer", mode == "data-port-writer");
+        mode == "data-port-open" || writer, writer, rotate);
+  }
   else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();
   else if (mode == "bounded-stop") coworkerd::DurableLogChannelTest::boundedStop();
   else if (mode == "object-news") coworkerd::DurableLogChannelTest::objectNews();

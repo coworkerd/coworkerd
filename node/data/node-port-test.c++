@@ -1,4 +1,4 @@
-#include "node-grant.h"
+#include "node-partners.h"
 #include "node-opening.h"
 #include "writer-admission.h"
 #include "writer-frames.h"
@@ -89,11 +89,12 @@ struct NoPredecessor final: TermPartners {
 struct Candidate final: AlarmSource {
   NodeGrant& grant;
   std::shared_ptr<NamespaceRevocations> registry;
+  Term candidate{WRITE_GENERATION, 1};
   Candidate(NodeGrant& grant, std::shared_ptr<NamespaceRevocations> registry)
       : grant(grant), registry(std::move(registry)) {}
   kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("opened a database before OPEN"); }
   bool stillOwner(const Shard& shard, Term term) const override {
-    return grant.live() && shard == scope && term == Term{WRITE_GENERATION, 1} &&
+    return grant.live() && shard == scope && term == candidate &&
         !registry->isRevoked(shard, term);
   }
   bool cutAnswered(const Object&, Term) const override { return false; }
@@ -206,13 +207,194 @@ void writeStep(std::string_view operation, uint64_t number, WriteAttempt attempt
   KJ_REQUIRE(answer == id, "unrelated write receipt");
 }
 
+// This isolated shard has one live stream. Stop it synchronously, leave
+// the actual upload pending and let the membership reader keep running.
+struct UploadHold {
+  kj::PromiseFulfillerPair<void> gate = kj::newPromiseAndFulfiller<void>();
+  kj::PromiseFulfillerPair<void> entered = kj::newPromiseAndFulfiller<void>();
+};
+
+struct SwitchDrain final: LeavingIO {
+  NodeGrant& grant;
+  const NodeImage& initial;
+  OwnerStream& stream;
+  UploadHold& hold;
+  unsigned stops = 0, uploads = 0;
+  SwitchDrain(NodeGrant& grant, const NodeImage& initial, OwnerStream& stream, UploadHold& hold)
+      : grant(grant), initial(initial), stream(stream), hold(hold) {}
+
+  bool leaseValid() const override { return grant.live(); }
+  std::optional<Member> selfMember() const override { return self; }
+  void stopConfirming(const TermRecord& old) override {
+    KJ_REQUIRE(old == initial.winner && !initial.writerCurrent() && !stops);
+    ++stops;
+    stream.owner().stopConfirming();
+  }
+  kj::Promise<void> uploadAll(TermRecord old) override {
+    KJ_REQUIRE(stops == 1 && old == initial.winner && !initial.writerCurrent());
+    if (++uploads == 1) {
+      hold.entered.fulfiller->fulfill();
+      co_await kj::mv(hold.gate.promise);
+    }
+    co_await stream.drain(2);
+    KJ_REQUIRE(stream.owner().drained());
+  }
+  kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }
+  kj::Promise<void> markRestart(Member, uint64_t) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> releaseIfHighest(Release) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<TermRecord>> latest(Shard) override { KJ_UNREACHABLE; }
+  kj::Promise<void> releasePrevious(Release) override { KJ_UNREACHABLE; }
+  kj::Promise<void> uploadPartnerRecords() override { KJ_UNREACHABLE; }
+  kj::Promise<void> retire(Member) override { KJ_UNREACHABLE; }
+};
+
+Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, NodeGrant& other,
+    const NodeImage& initial, OwnerStream& stream, const SizeHistory& history,
+    std::shared_ptr<NamespaceRevocations> registry) {
+  const auto& old = initial.winner;
+  const auto& db = history.current().database;
+  const auto format = initial.expected.format;
+  Term prior{WRITE_GENERATION, 1}, next{WRITE_GENERATION, 2};
+  // A second object lost its first cut answer. Both objects must keep
+  // their original cut through this switch, even after slot eviction.
+  const Database pending{{scope.namespaceId, "0000000000000003" + std::string(48, 'e')}, 0};
+  const File sent{File::CUT, 1, 1, prior};
+  unsigned attempts = 0;
+  auto retry = [&](Term grantTerm) {
+    auto slot = std::make_shared<ProbeSlot>();
+    slot->term = grantTerm;
+    auto prepare = [&](NodeImage image, std::span<const ListedObject> listing) -> kj::Promise<void> {
+      KJ_REQUIRE(image.holder == initial.holder && image.cut == sent && image.winner.number == next.number &&
+          !image.image->history.plan().through && listing.size() == 1);
+      co_return;
+    };
+    auto observe = [&](OpenEvent event) -> kj::Promise<void> {
+      if (event.operation == "cut-before") {
+        KJ_REQUIRE(event.name == key(FileKey{pending, sent}));
+        ++attempts;
+      }
+      if (event.operation == "cut-after" && attempts == 1) KJ_FAIL_REQUIRE("lost pending cut answer");
+      co_return;
+    };
+    return NodeOpen{pending, grantTerm, 4096, slot, {}, prepare, observe};
+  };
+  refused(other.openDatabase(retry(prior)), wait);
+  KJ_REQUIRE(attempts == 1 && initial.holder->pendingCut(pending, prior) == sent);
+  auto join = [&](std::string id) -> kj::Promise<void> {
+    auto record = memberRecordJson({id, "127.0.0.1:1235", "active", id, 1, 1, 1, 1, 0, 2});
+    KJ_REQUIRE((co_await objects.createOnce(memberRegistrationKey(id, 1), record)).created);
+    KJ_REQUIRE((co_await objects.createOnce(memberHeartbeatKey(id, 1), record)).created);
+  };
+  BucketMembers members(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
+      [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
+    return std::vector<BucketMembers::Restart>{};
+  });
+  auto live = [&] { return grant.live(); };
+  auto locators = makeLocatorStore(objects, live);
+  auto hints = makeHintStore(objects, state::formatOnlyBody(format), live, grant.registration().shards, registry);
+  Candidate source(grant, registry);
+  source.candidate = next;
+  TermChecks checks;
+  checks.fenced = [&](const TermRecord& record) { return !live() || record.instance != old.instance; };
+  unsigned dispatches = 0, created = 0, confirmed = 0;
+  checks.waitToDispatch = [&]() -> kj::Promise<void> {
+    if (++dispatches == 1) co_await join("later");
+  };
+  checks.afterCreate = [&](const TermRecord& winner) -> kj::Promise<void> {
+    KJ_REQUIRE(winner.nonce == std::string(32, 'd') && !created);
+    ++created;
+    KJ_FAIL_REQUIRE("lost second term reply");
+  };
+  checks.confirmLocator = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+    auto owner = [&](Shard shard, Term term) -> kj::Promise<std::optional<TermOwner>> {
+      auto response = co_await objects.get(key(EpochKey{shard, term.number, EpochKey::TERM}));
+      auto value = decodeTerm(response.bytes, format);
+      KJ_REQUIRE(response.status == 200 && value && termLocator(*value) == clue && term == next);
+      co_return TermOwner{value->owner.nodeId, value->owner.nodeEpoch};
+    };
+    KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, owner));
+    ++confirmed;
+    co_return clue;
+  };
+  UploadHold hold;
+  SwitchDrain worker(grant, initial, stream, hold);
+  MemberTable table;
+  table.grantedTtlSeconds = 60;
+  table.livenessGraceMs = 1000;
+  std::shared_ptr<NodePartners> binding;
+  PartnerGrowth growth{};
+  PartnerLinks links(old, table, [] { return 5; }, [&] {
+    if (binding && binding->active()) growth = binding->growth();
+  });
+  auto streams = [&](const PartnerLinks::Refresh::Visit& visit) { visit(history); };
+  binding = NodePartners::bind(grant, members, checks, links, worker, streams);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    NodePartners::bind(other, members, checks, links, worker, streams);
+  }) != kj::none);
+  auto terms = other.terms(checks);
+  binding->refresh().wait(wait);
+  KJ_REQUIRE(growth.state == PartnerGrowth::FULL && growth.localOnly && !terms.fenced(old));
+  join("peer").wait(wait);
+  binding->refresh().wait(wait);
+  KJ_REQUIRE(growth.state == PartnerGrowth::NO_INCREASE && growth.localOnly && initial.writerCurrent());
+  links.connection({self, {"peer", 1}, 1, true}, true);
+  KJ_REQUIRE(growth.state == PartnerGrowth::DRAINING && worker.stops == 1 &&
+      terms.fenced(old) && !initial.writerCurrent() && !stream.owner().drained());
+  auto first = binding->propose(std::string(32, 'c'), 2);
+  KJ_REQUIRE(first.has_value() && first->partners == std::vector<std::string>{"peer"} && first->confirmations == 1);
+  auto changing = binding->change().fork();
+  hold.entered.promise.exclusiveJoin(changing.addBranch().then([](Takeover) -> void {
+    KJ_FAIL_REQUIRE("changed partners without waiting for the owner");
+  })).wait(wait);
+  KJ_REQUIRE(!changing.addBranch().poll(wait) && worker.uploads == 1);
+  refused(binding->change(), wait);
+  refused(other.openDatabase(retry(prior)), wait);
+  KJ_REQUIRE(attempts == 1 && initial.holder->pendingCut(pending, prior) == sent);
+  NoPredecessor none;
+  refused(other.acquire(members, checks, none, *first, {}), wait);
+  binding->refresh().wait(wait);
+  KJ_REQUIRE(terms.latest(scope).wait(wait) == old && !terms.release(scope, 1).wait(wait));
+  hold.gate.fulfiller->fulfill();
+  KJ_REQUIRE(changing.addBranch().wait(wait).status == Takeover::INELIGIBLE &&
+      dispatches == 1 && !created && !confirmed && stream.owner().drained() &&
+      terms.latest(scope).wait(wait) == old);
+  binding->refresh().wait(wait);
+  auto second = binding->propose(std::string(32, 'd'), 3);
+  KJ_REQUIRE(second.has_value() && second->nonce != first->nonce && second->partners == first->partners);
+  refused(binding->change(), wait);
+  KJ_REQUIRE(created == 1 && !confirmed && terms.latest(scope).wait(wait) == second &&
+      !terms.start(scope, 2).wait(wait) && !initial.writerCurrent());
+  join("after").wait(wait);
+  binding->refresh().wait(wait);
+  KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
+  auto result = binding->change().wait(wait);
+  KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 2 &&
+      worker.stops == 1 && worker.uploads == 2 && created == 1 && confirmed == 1);
+  KJ_REQUIRE(!terms.release(scope, 1).wait(wait) && terms.start(scope, 2).wait(wait) == Start::OPEN &&
+      terms.latest(scope).wait(wait) == second && !terms.fenced(*second) && terms.fenced(old));
+  other.release(prior);
+  KJ_REQUIRE(initial.holder->pendingCut(pending, next) == sent);
+  auto request = retry(next);
+  auto slot = std::static_pointer_cast<ProbeSlot>(request.slot);
+  other.openDatabase(std::move(request)).wait(wait);
+  KJ_REQUIRE(attempts == 2 && slot->served && slot->answered == sent &&
+      initial.holder->answeredCut(pending) == sent && !initial.holder->pendingCut(pending, next));
+  refused(binding->refresh(), wait);
+  refused(binding->change(), wait);
+  KJ_REQUIRE(!initial.writerCurrent() && initial.holder->owns(db, next) &&
+      initial.holder->answeredCut(db) == initial.cut && !initial.holder->owns(db, prior));
+  return next;
+}
+
 // The kernel proposes real SQLite commits starting at the empty image.
 // Independent readers inspect the resulting log and replayed SQLite file.
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
-    catalog::NamespaceDispatch& dispatch, kj::LowLevelAsyncIoProvider* writer) {
+    catalog::NamespaceDispatch& dispatch, kj::LowLevelAsyncIoProvider* writer,
+    std::shared_ptr<NamespaceRevocations> rotate) {
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
   const Term term{WRITE_GENERATION, 1};
   const File cut{File::CUT, 1, 1, term};
+  Term serving = term;
   unsigned attempts = 0, preparations = 0, serves = 0;
   bool drop = true, revoke = false;
   auto observe = [&](OpenEvent event) -> kj::Promise<void> {
@@ -243,7 +425,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     auto& result = opening.image;
     auto& meta = result->recovered.database;
     auto file = result->reader();
-    KJ_REQUIRE(opening.cut == cut && result->history.database() == db &&
+    KJ_REQUIRE(opening.cut == cut && opening.winner.number == serving.number && result->history.database() == db &&
         result->history.plan().through == meta.through && result->history.checksum() == meta.checksum &&
         result->recovered.sidecar.checksums.size() == meta.pageCount &&
         file->stat().size == uint64_t(meta.pageCount) * meta.pageSize);
@@ -274,8 +456,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     co_return;
   };
   auto request = [&] {
-    slot->term = term;
-    return NodeOpen{db, term, 4096, slot, {}, prepare, observe};
+    slot->term = serving;
+    return NodeOpen{db, serving, 4096, slot, {}, prepare, observe};
   };
   refused(grant.openDatabase(request()), wait);
   KJ_REQUIRE(!drop && attempts == 1 && !slot->served && !preparations && slot->intent == cut && !slot->answered);
@@ -302,6 +484,9 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
         guard.history, guard.sizes, stream->owner(), kj::mv(admission), kj::mv(shipper),
         [] { return 1000; }).wait(wait);
     KJ_REQUIRE(final == 2 && delivery->number == final);
+    if (rotate) {
+      serving = growPartners(wait, objects, grant, *second, *initial, *stream, guard.history, rotate);
+    }
     auto expired = kj::newTwoWayPipe();
     auto duplicate = kj::newTwoWayPipe();
     expired.ends[1]->shutdownWrite();
@@ -340,7 +525,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     }
     KJ_REQUIRE(guard->writes.empty());
   }
-  stream->publish({db, {File::SMALL_LOG, 1, 2, term}}).wait(wait);
+  if (!rotate) stream->publish({db, {File::SMALL_LOG, 1, 2, term}}).wait(wait);
   KJ_REQUIRE(stream->owner().unuploaded(0, 1).empty());
   published = delivery->after;
   stream.reset();
@@ -348,19 +533,20 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   slot = std::make_shared<ProbeSlot>();
   KJ_REQUIRE(!initial->writerCurrent());
   second->openDatabase(request()).wait(wait);
-  KJ_REQUIRE(slot->served && slot->position->through == 2 && preparations == 2 && serves == 2 && attempts == 2);
+  KJ_REQUIRE(slot->served && slot->position->through == 2 && slot->position->term == term &&
+      slot->term == serving && preparations == 2 && serves == 2 && attempts == 2);
 
   revoke = true;
   slot = std::make_shared<ProbeSlot>();
   refused(grant.openDatabase(request()), wait);
   KJ_REQUIRE(preparations == 3 && serves == 3 && !slot->served && attempts == 2);
-  grant.release(term);
-  KJ_REQUIRE(!initial->holder->owns(db, term));
+  grant.release(serving);
+  KJ_REQUIRE(!initial->holder->owns(db, serving) && !initial->holder->answeredCut(db));
 }
 
 }  // namespace
 
-void nodePortTest(bool bucket, bool race, bool opening, bool writer) {
+void nodePortTest(bool bucket, bool race, bool opening, bool writer, bool rotate) {
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
@@ -476,7 +662,8 @@ void nodePortTest(bool bucket, bool race, bool opening, bool writer) {
     }
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
     if (opening) {
-      firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr);
+      firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
+          rotate ? registry : nullptr);
       KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId));
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
