@@ -2698,6 +2698,36 @@ void deadlineBehindHint(kj::WaitScope& wait) {
   }
 }
 
+void eitherSlotReturns(kj::WaitScope& wait) {
+  for (bool releaseFirst : {false, true}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.recoveryUploads = 2;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto b = otherTenant(1);
+    confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+    confirmed(Record{1}.send(log, 1).wait(wait), 1);
+    confirmed(Record{1, b, old, tenantB.number}.send(log, 2).wait(wait), 1, b);
+    io.create.hold = true;
+    auto first = log.tick(90000);
+    KJ_REQUIRE(!first.poll(wait) && io.attempts.size() == 1);
+    auto second = log.tick(90001);
+    KJ_REQUIRE(!second.poll(wait) && io.attempts.size() == 2);
+    {
+      auto lost = log.tick(90002);
+      KJ_REQUIRE(!lost.poll(wait));
+    }
+    io.create.waiting.at(releaseFirst ? 0 : 1)->fulfill();
+    wait.poll();
+    KJ_REQUIRE(io.attempts.size() == 3 && io.attempts.back().database == b);
+    io.create.release();
+    first.wait(wait);
+    second.wait(wait);
+    wait.poll();
+    KJ_REQUIRE(io.durable.empty());
+  }
+}
+
 void cleanupBehindDeadline(kj::WaitScope& wait) {
   Fake io;
   io.pageSizeLimit = 1;
@@ -4342,6 +4372,7 @@ int main() {
   missingSuffix(wait);
   observedCoverage(wait);
   deadlineBehindHint(wait);
+  eitherSlotReturns(wait);
   cleanupBehindDeadline(wait);
   closedBeforeTimer(wait);
   nextTargetDuringTrim(wait);

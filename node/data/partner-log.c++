@@ -233,7 +233,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   std::optional<kj::ForkedPromise<void>> scanning;
   Queue queue;
   uint64_t queuedUploads = 0, slotHandoffs = 0;
-  std::optional<kj::ForkedPromise<void>> checking;
+  using Checks = std::list<kj::ForkedPromise<void>>;
+  Checks checking;
   std::optional<uint64_t> pendingTime;
   bool pendingPressure = false;
   uint32_t cleanups = 0;
@@ -1152,16 +1153,26 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     co_await drain({}, now, io.diskFull());
   }
 
-  kj::Promise<void> checkReady() {
-    KJ_DEFER(checking.reset(); resumeChecks());
+  kj::Promise<void> checkReady(Checks::iterator it) {
+    KJ_DEFER(checking.erase(it); resumeChecks());
     auto now = *pendingTime;
     pendingTime.reset();
     co_await drain({}, now, std::exchange(pendingPressure, false), true);
   }
 
+  // A supplemental pass can hold one slot while the original scan
+  // frees another. Keep at most one extra pass per recovery slot.
+  bool canCheck() const {
+    return recoveryUploads.available && checking.size() < limits.recoveryUploads;
+  }
+
+  kj::Promise<void> startCheck() {
+    auto it = checking.emplace(checking.end(), nullptr);
+    return run(*it, [&] { return checkReady(it); });
+  }
+
   void resumeChecks() {
-    if (!stopping && pendingTime && !checking && recoveryUploads.available)
-      tasks.add(run(checking.emplace(nullptr), [&] { return checkReady(); }));
+    if (!stopping && pendingTime && canCheck()) tasks.add(startCheck());
   }
 
   bool draining(const Shard& shard, Term term) const {
@@ -1253,15 +1264,13 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     }
     // Never tie the next batch of fence retries to a departure upload.
     if (!stopping) {
-      if (!scanning && !checking) {
+      if (!scanning && checking.empty()) {
         jobs.add(run(scanning.emplace(nullptr), [&] { return scan(now); }));
       } else {
         pendingTime = std::max(now, pendingTime.value_or(0));
         pendingPressure |= io.diskFull();
-        if (!checking && recoveryUploads.available)
-          jobs.add(run(checking.emplace(nullptr), [&] { return checkReady(); }));
-        else
-          jobs.add((checking ? checking : scanning)->addBranch());
+        if (canCheck()) jobs.add(startCheck());
+        else jobs.add(checking.empty() ? scanning->addBranch() : checking.back().addBranch());
       }
     } else {
       if (!leaving) tasks.add(leavePermanently());
