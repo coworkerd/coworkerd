@@ -572,7 +572,7 @@ struct Node: Fixture {
     check(installed == std::vector<std::string>{"default"}, "eager tenant publication");
   }
   auto route(kj::WaitScope& wait) { return live.prepare("SITE.TEST.:443", "/asset?rev=1").wait(wait); }
-  auto report() { return deploymentSummary(live.deployment(), 8, 0, {1, "digest"}).value(); }
+  auto report() { return live.deploymentReport(0).value(); }
   void expectWatch(bool connected, uint64_t failures, std::string error = {}) {
     auto bytes = "{" + live.statusFields() + "}";
     capnp::MallocMessageBuilder message;
@@ -2444,6 +2444,64 @@ void consoleQuotas(kj::WaitScope& wait) {
   check(n.quotas == expected, "exact fit did not restore quota publication");
 }
 
+void deploymentReport(kj::WaitScope& wait) {
+  Node n(wait, {2, 8, 100, 100, 2500, 10});
+  auto inspect = [&](uint64_t count, const std::string& revisions) {
+    const auto reads = n.store.reads;
+    const auto lists = n.store.directories.size();
+    auto report = n.report();
+    check(report.local && report.local->workers == count &&
+        report.local->digest == deploymentSha256(revisions) &&
+        n.store.reads == reads && n.store.directories.size() == lists, "wrong local revision coverage");
+    return report;
+  };
+  const auto initial = inspect(0, "default:1\n");
+  n.add("paused", "two", package("a", n.contents), true);
+  n.tenant.workers.at("paused").active.reset();
+  n.store.publish(n.tenant);
+  auto paused = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = n.hint;
+  n.store.gate = &paused.promise;
+  auto first = n.live.tenants().byId("a");
+  check(!first.poll(wait) && !n.store.gate, "first load did not wait");
+  auto waiting = inspect(0, "default:1\n");
+  check(waiting.loadedTenants == 2 && waiting.pending == std::vector<std::string>{"a"} &&
+      !waiting.took({n.feed.a, 1}, "a") && waiting.took({n.feed.a, 1}, "cold"),
+      "first read incorrectly acknowledged or blocked another tenant");
+  auto empty = ProgressSummary{}.json().size();
+  auto cut = n.live.deploymentReport(NODE_SUMMARY_MAX_BYTES - empty);
+  check(cut && cut->json().size() <= empty && !cut->local && cut->pendingCut && cut->writersCut &&
+      !cut->took({n.feed.a, 1}, "cold") && !n.live.deploymentReport(NODE_SUMMARY_MAX_BYTES - empty + 1) &&
+      !n.live.deploymentReport(NODE_SUMMARY_MAX_BYTES), "summary exceeded the envelope");
+  paused.fulfiller->fulfill();
+  auto held = std::get<Tenant>(first.wait(wait));
+  auto installed = inspect(2, "a:1\ndefault:1\n");
+  check(installed.through == initial.through && installed.pending.empty() &&
+      installed.loadedTenants == 2, "load changed writer positions");
+  const auto exact = NODE_SUMMARY_MAX_BYTES - installed.json().size();
+  check(n.live.deploymentReport(exact).value().json() == installed.json() &&
+      !n.live.deploymentReport(exact + 1).value().local, "statistics failed to yield at the byte limit");
+  n.tenant.revision = 2;
+  n.tenant.computation[0] = 2;
+  n.store.publish(n.tenant);
+  n.source.now = 10;
+  n.live.recheckDue().wait(wait);
+  auto refreshed = inspect(2, "a:2\ndefault:1\n");
+  check(refreshed.through == initial.through && held->manifest.revision == 1,
+      "refresh changed writer positions or mutated the old request");
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"cold", 99}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  auto cold = inspect(2, "a:2\ndefault:1\n");
+  check(cold.took({n.feed.b, 2}, "cold") && !cold.took({n.feed.a, 2}, "cold") &&
+      !n.store.reads.contains(key(TenantIdKey{"cold", false})), "cold change crossed writers or loaded");
+  n.store.publish(active("b"));
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
+      inspect(0, "b:1\ndefault:1\n").through == cold.through, "evicted revision still counted");
+  n.live.invalidBucket();
+  check(!n.live.deploymentReport(0), "stopped catalog still acknowledged changes");
+}
+
 void deploymentStatus(kj::WaitScope& wait) {
   Node n(wait);
   Gateway gateway(n);
@@ -3785,6 +3843,7 @@ int main(int argc, char** argv) {
   peerSources(wait);
   policySources(wait);
   consoleQuotas(wait);
+  deploymentReport(wait);
   deploymentStatus(wait);
   generationDemand();
   trialPlacement(wait);

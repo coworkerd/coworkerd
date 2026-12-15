@@ -140,6 +140,27 @@ public:
     };
   }
   const DeploymentProgress& deployment() const { return progress; }
+
+  // Snapshot on CONTROL. In-flight first loads count as pending in
+  // progress, but contribute no Workers or revisions until publication.
+  // The digest identifies the installed manifest revisions, in id order.
+  // Neither this digest nor the local plan version acknowledges a writer.
+  std::optional<ProgressSummary> deploymentReport(size_t bytesUsed) const {
+    if (!running() || bytesUsed >= NODE_SUMMARY_MAX_BYTES) return std::nullopt;
+    uint64_t workers = 0;
+    std::string revisions;
+    for (const auto& id: catalog.loadedIds()) {
+      auto ticket = runtime.current(id);
+      if (!ticket) continue;
+      const auto& manifest = ticket->revision->view()->manifest;
+      workers += manifest.workers.size();
+      revisions += id + ":" + std::to_string(manifest.revision) + "\n";
+    }
+    // Pending rows already have a byte bound. Give them priority over
+    // writer positions and optional statistics within the same budget.
+    return deploymentSummary(progress, SIZE_MAX, bytesUsed, {workers, deploymentSha256(revisions)});
+  }
+
   const Availability& health() const { return availability; }
   bool watchConnected() const { return running() && watchLastError.empty(); }
   // On CONTROL without loading or touching any tenant. The deployment
