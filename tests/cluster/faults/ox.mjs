@@ -241,7 +241,7 @@ async function remoteTakeover(binary, cwd, settings, signal) {
     const candidate = launch('data-port-remote', settings);
     const cluster = await candidate.line();
     assert.match(cluster, /^[0-9a-f]{32}$/);
-    for (const attempt of ['registration', 'disconnect', 'admission', 'lost', 'retry']) {
+    for (const attempt of ['seed', 'registration', 'disconnect', 'admission', 'lost', 'retry']) {
       const holder = launch('data-port-holder', settings + cluster + '\n' + attempt + '\n');
       const port = await holder.line();
       assert.match(port, /^[0-9]{1,5}$/);
@@ -317,7 +317,10 @@ export async function oxTakeover(binary, keys, { port, bucket, accessKey, secret
   // grammar. A second, legacy log anywhere in the bucket fails the check.
   const setup = new Set(['cluster/bucket', 'namespaces/' + namespaceId, 'nodes/owner/durable-usage',
     'members/owner/00000000000000000001', 'members/owner/epochs/00000000000000000001']);
-  if (remote) setup.add('nodes/peer/durable-usage');
+  if (remote) {
+    setup.add('nodes/prior/durable-usage');
+    setup.add('nodes/peer/durable-usage');
+  }
   const records = rows.filter(row => !setup.has(row.key));
   const shard = { namespaceId, shard: 3 };
   const old = { generation: 1, term: '1' };

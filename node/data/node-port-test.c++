@@ -923,6 +923,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
+void sendTakeoverHistory(kj::WaitScope&, DurableLogPort&);
+void checkTakeoverHistory(PartnerFiles&);
 void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
     uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&, DurableLogPort* remote, const std::string& cluster, bool withdrew = false);
 
@@ -1031,15 +1033,42 @@ void receiverAdmission(DurableLogPort& port, DurableShards& shards, const state:
   }
 }
 
-void connectHolder(DurableLogPort& port) {
+void connectHolder(DurableLogPort& port, bool prior = false) {
   std::string endpoint;
   std::getline(std::cin, endpoint);
   KJ_REQUIRE(!endpoint.empty() && endpoint.find_first_not_of("0123456789") == std::string::npos);
   MemberTable peers;
   peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
+  if (prior) peers.members["prior"] = {"prior", "c", "1", 1, "active", 0, 0, 1, "left", 0, 2};
   peers.members["peer"] = {"peer", "127.0.0.1:" + endpoint, "6", 2, "active", 0, 0, 1, "two", 0, 2};
   port.setMembers(peers);
   selectFixtureGeneration(port);
+}
+
+// The prior owner has its own registration, port and data directory.
+// Send the two committed frames through the same delivery path as O5.
+void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const state::Bucket& bucket,
+    ObjectStore& objects, catalog::NamespaceDispatch& dispatch, Catalog& catalog, OpenScratch& scratch,
+    const coworkerd::MembershipView& membership, const std::filesystem::path& root) {
+  auto& timer = io.provider->getTimer();
+  auto& wait = io.waitScope;
+  auto lease = std::make_shared<NodeLease>(60000, 5000);
+  lease->begin(1);
+  KJ_REQUIRE(lease->settled(lease->sent(1, false, 0, 0), true));
+  DurableShards shards({"prior"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
+  std::filesystem::create_directories(root);
+  AlarmSchedule alarms({"prior", root, {}}, config, io.provider->getNetwork(), timer, membership, {});
+  PeerAuth auth({"peer.json", 30000}, "prior", timer);
+  xs::SetupStore<ObjectStore> markers(objects);
+  state::MemberFeatures member{"prior", bucket.clusterId, {}};
+  DurableLogPort port({"prior", "left", root, {}}, config, timer, membership, lease, {}, {&auth});
+  bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
+    KJ_REQUIRE(!(co_await xs::check(markers, state::Access::READ, member)));
+  }, dispatch, catalog, {*io.lowLevelProvider, scratch}, admittedPeer(bucket, {"peer", "two", 6})});
+  port.start(1).wait(wait);
+  connectHolder(port, true);
+  sendTakeoverHistory(wait, port);
+  KJ_REQUIRE(port.stop(0).wait(wait));
 }
 
 // The holder and candidate run in separate processes. Only the holder
@@ -1155,6 +1184,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
     auto dir = files->getCurrent().openSubdir(kj::Path({"holder", "partner-records"}), kj::WriteMode::MODIFY);
     PartnerFiles journal(*dir);
     KJ_REQUIRE(!journal.fenced(scope, {WRITE_GENERATION, 1}), "withdrawn sender fenced the old term");
+    if (phase != "seed") checkTakeoverHistory(journal);
   }
   Holder* active = nullptr;
   xs::SetupStore<ObjectStore> markers(objects);
@@ -1178,9 +1208,13 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   MemberTable peers;
   peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
   peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
-  if (phase == "retry") {
-    // Use the node's ordinary purpose router and signed CONNECT service on
-    // restart. No test receiver, direct CONTROL call or preselected sender.
+  if (phase == "seed" || phase == "retry") {
+    if (phase == "seed") {
+      lookup = admittedPeer(bucket, {"prior", "left", 1});
+      peers.members["prior"] = {"prior", "c", "1", 1, "active", 0, 0, 1, "left", 0, 2};
+    }
+    // Exercise live append and the final takeover through the node's
+    // forwarding listener, purpose router and signed CONNECT service.
     withDataListener(io, [&](DurableLogPort::PeerSessions sessions, std::shared_ptr<PeerPurposeRouter> router,
         uint16_t endpoint) {
       unsigned admissions = 0;
@@ -1268,7 +1302,7 @@ void nodePortTest(std::string_view mode) {
     std::string round;
     std::getline(std::cin, round);
     KJ_REQUIRE(expected.clusterId.size() == 32 &&
-        (round == "registration" || round == "disconnect" || round == "admission" ||
+        (round == "seed" || round == "registration" || round == "disconnect" || round == "admission" ||
           round == "lost" || round == "retry"));
     runHolder(io, objects, config, expected, namespaces, catalog, registry, dispatch, round);
     return;
@@ -1348,6 +1382,9 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
     takeoverJournal(wait, holderRoot, objects, expected.format, true, true);
     std::cout << expected.clusterId << std::endl;
+    seedPeer(io, config, expected, objects, dispatch, catalog, scratch, membership,
+        std::filesystem::path(root) / "prior");
+    std::cout << "retry" << std::endl;
   }
   PeerAuth auth(remote ? PeerAuthConfig{"peer.json", 30000} : PeerAuthConfig{}, "owner", timer);
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},

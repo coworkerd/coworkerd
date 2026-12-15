@@ -295,6 +295,8 @@ void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStor
       ltx::codec().write({3, 0, 4096, 1, 1, 1, 0, 9}, entry.preChecksum,
           [&](const ltx::Page& emit) { emit(1, before); }, [&](std::string_view part) { bytes.append(part); });
       KJ_REQUIRE(objects.createOnce(name, std::move(bytes)).wait(wait).created);
+      // The remote case must obtain this record from its prior owner.
+      if (remote) continue;
       // The prefix proves coverage but the journal has no prior page size.
       disk.append(entry, true, 11);
       KJ_REQUIRE(!disk.lookup({entry.database, shard.number, previous, 2})->uploadedPageSize);
@@ -309,6 +311,47 @@ void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStor
       entry.preChecksum = entry.postChecksum;
       reject([&] { disk.append(entry, false, 13); });
     }
+  }
+}
+
+void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior) {
+  auto target = prior.dataPeer("peer").value();
+  auto source = old;
+  source.partners = {"peer"};
+  auto append = [&](Commit record, bool prefix) {
+    auto owner = source;
+    owner.number = record.term.number;
+    return prior.transfer(std::make_shared<const OwnerTransfer>(OwnerTransfer{
+        owner, target, OwnerTransfer::Append{std::make_shared<const Commit>(std::move(record)), prefix}}));
+  };
+  for (auto& entry: inputs()) {
+    auto wrong = entry;
+    ++wrong.term.number;
+    reject([&] { append(wrong, true).wait(wait); });
+    auto gap = append(entry, false).wait(wait);
+    KJ_REQUIRE(gap.kind == TransferReply::RESUME && !gap.through && gap.current());
+    // Two sends on the same pooled connection must not share a sink.
+    auto both = kj::joinPromises(kj::arr(append(entry, true), append(entry, true))).wait(wait);
+    for (const auto& reply: both) {
+      KJ_REQUIRE(reply.kind == TransferReply::CONFIRMED && reply.through == entry.number && reply.current());
+    }
+    KJ_REQUIRE(!both[0].connection.owner_before(both[1].connection) &&
+        !both[1].connection.owner_before(both[0].connection));
+    auto covered = PartnerPosition{entry.database, shard.number, previous, 1};
+    auto notice = prior.transfer(std::make_shared<const OwnerTransfer>(
+        OwnerTransfer{source, target, covered})).wait(wait);
+    KJ_REQUIRE(notice.current() && notice.kind == TransferReply::NONE);
+  }
+}
+
+void checkTakeoverHistory(PartnerFiles& disk) {
+  for (auto& entry: inputs()) {
+    auto row = disk.lookup({entry.database, shard.number, previous, 2});
+    KJ_REQUIRE(row.has_value() && row->durable.through == 2 && row->firstRetained == 2 && row->lastRetained == 2 &&
+        row->uploadedThrough == 1 && row->notifiedThrough == 1 && !row->uploadedPageSize);
+    auto saved = disk.read(row->durable);
+    KJ_REQUIRE(saved.payload.frames == entry.payload.frames && saved.preChecksum == entry.preChecksum &&
+        saved.postChecksum == entry.postChecksum);
   }
 }
 

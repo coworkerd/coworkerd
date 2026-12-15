@@ -20,6 +20,16 @@ struct IncomingPage {
   uint32_t limit;
 };
 
+struct IncomingWrite {
+  SessionStart start;
+  PeerIdentity sender;
+  std::string instance;
+  PeerRegistrations::Pair registrations;
+  std::weak_ptr<const uint8_t> socket;
+  PartnerPosition position;
+  bool notice;
+};
+
 // Construct on CONTROL for one authenticated peer connection. Resolve
 // each shard through dispatch. Keep admission tied to both original
 // member registrations, even if a replacement has identical fields.
@@ -29,6 +39,8 @@ public:
       std::shared_ptr<NamespaceRevocations>, DataConnection);
 
   static kj::Promise<PartnerPage> relay(DurableLogPort&, IncomingPage);
+  static bool admitted(DurableLogPort&, const IncomingWrite&);
+  static kj::Promise<PartnerAuthority> authorizeWrite(DurableLogPort&, IncomingWrite);
 
 protected:
   kj::Promise<PartnerPage> readPage(FinishRequest, std::string cursor, uint32_t limit) override;

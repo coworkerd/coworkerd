@@ -357,6 +357,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   v1::rpc::PeerServer::Client inbound(std::shared_ptr<const data::PeerRegistrations::View>,
       std::weak_ptr<const uint8_t>, std::function<void()>);
   std::unique_ptr<data::LocalPartner> localPartner;
+  data::LocalPartner& partner();
   kj::Promise<void> checkPartner(data::PartnerAuthority);
   uint64_t requestedEpoch = 0;
   bool dataBound = false;

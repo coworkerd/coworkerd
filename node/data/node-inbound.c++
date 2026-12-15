@@ -1,9 +1,13 @@
 #include "node-inbound.h"
 #include "node-sessions.h"
+#include "local-partner.h"
+#include "support.h"
 #include "../durable-log-port.h"
 
 namespace coworkerd {
 
+template <> inline constexpr bool crossesLoops<data::IncomingWrite> = plainStruct<data::IncomingWrite>;
+template <> inline constexpr bool crossesLoops<data::PartnerAuthority> = plainStruct<data::PartnerAuthority>;
 template <> inline constexpr bool crossesLoops<data::IncomingPage> = plainStruct<data::IncomingPage>;
 template <> inline constexpr bool crossesLoops<data::PeerIdentity> = plainStruct<data::PeerIdentity>;
 template <> inline constexpr bool crossesLoops<data::PartnerPage> = plainStruct<data::PartnerPage>;
@@ -38,13 +42,46 @@ private:
   }
 
   class Receiver final: public FinishReceiver {
+    Inbound& route;
   public:
     Receiver(Inbound& route, DataConnection source)
-        : FinishReceiver(std::move(source)), route(route) {}
+        : FinishReceiver(std::move(source)), route(route),
+          appends(AppendReceiver::bind(route.side.partner().journal(), {
+            binding.expected, binding.remote,
+            [this](rpc::Sender::Reader owner) { return accepts(owner); },
+            [this](const PartnerPosition&) { return current(); },
+            [] { return uint64_t(monotonicTimeMs()); }, binding.generations,
+            [this](PartnerPosition pos, std::optional<uint64_t> bytes) {
+              return admit(this->route.side, {this->route.start, binding.remote, binding.instance,
+                  this->route.pair, this->route.socket, std::move(pos), !bytes}, bytes.value_or(0));
+            },
+            [this](PartnerPosition pos) {
+              auto& side = this->route.side;
+              IncomingWrite input{this->route.start, binding.remote, binding.instance,
+                  this->route.pair, this->route.socket, std::move(pos), false};
+              return side.end.ask<bool>(side.shared.toControl,
+                  [](DurableLogPort& port, IncomingWrite input) {
+                return NodeFinishReceiver::admitted(port, input);
+              }, std::move(input));
+            }
+          })) {}
     const PeerIdentity& sender() const { return binding.remote; }
+    AppendReceiver appends;
 
   private:
-    Inbound& route;
+    struct Pending {
+      kj::Own<void> charge, scope;
+    };
+    // Only a position crosses the mailbox. The wire frames stay on LOG.
+    // The socket can close while CONTROL is reading the namespace.
+    static kj::Promise<kj::Own<void>> admit(Side& side, IncomingWrite write, uint64_t bytes) {
+      auto charge = side.peers->holdDataCall(write.sender.registration.memberId, bytes);
+      auto auth = co_await side.end.ask<PartnerAuthority>(side.shared.toControl,
+          [](DurableLogPort& port, IncomingWrite input) {
+        return NodeFinishReceiver::authorizeWrite(port, std::move(input));
+      }, std::move(write));
+      co_return kj::Own<void>(kj::heap<Pending>(kj::mv(charge), side.partner().hold(auth)));
+    }
 
     kj::Promise<PartnerPage> readPage(FinishRequest request, std::string cursor, uint32_t limit) override {
       auto& side = route.side;
@@ -102,9 +139,18 @@ private:
     receiver = std::make_unique<Receiver>(*this, std::move(source));
   }
 
+  kj::Promise<void> openDataLog(OpenDataLogContext context) override {
+    auto name = context.getParams().getOwner().getNodeId();
+    co_await identify(std::string(name.begin(), name.size()));
+    // AppendReceiver allocates a separate PartnerAttempt for every
+    // open, including overlapping sends at the very same position.
+    context.getResults().setSink(receiver->appends.open(context.getParams().getOwner()));
+  }
+
   kj::Promise<void> finishTerm(FinishTermContext context) override {
     auto name = context.getParams().getSender().getNodeId();
     co_await identify(std::string(name.begin(), name.size()));
+    auto charge = side.peers->holdDataCall(selected, context.getParams().getRequest().getCursor().size());
     co_await receiver->finishTerm(kj::mv(context));
   }
 };

@@ -92,6 +92,10 @@ public:
   // handshakes (PEER_PENDING_HANDSHAKES_MAX) than this; past it a CONNECT is closed, and the peer dials again.
   static constexpr size_t WAITING_SESSIONS = 32;
 
+  // Charge a frame or a pending control check to the existing peer
+  // budgets before retaining any request past a turn.
+  kj::Own<void> holdDataCall(const std::string& id, uint64_t bytes);
+
   // ---- State ----
   // By peer: its session (the one this node opened), and how often a tail page failed on it.
   std::string json() const;

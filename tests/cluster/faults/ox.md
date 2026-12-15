@@ -41,16 +41,24 @@ locators. The process and bucket stay live.
 ## Takeover from another process
 
 Pass `remote: true` to `oxTakeover` on a separate new bucket. This runs
-one candidate and starts a fresh holder process for each attempt. The
-candidate seeds the holder's journal before starting the first holder.
-Only the holder opens it during takeover. Each process has its own
-CONTROL and LOG loops. The fixture supplies fixed admitted registrations,
+a prior owner and a candidate in separate port lifetimes. A second
+process runs the holder and restarts for each attempt. Each side has its
+own CONTROL and LOG loops. The fixture supplies admitted registrations,
 test generation 2 and a temporary peer key. It uses signed loopback
-CONNECT and the existing DataPeer protocol. It leaves daemon startup and
-the advertised generation unchanged.
+CONNECT and the existing DataPeer protocol. Daemon startup and the
+advertised generation are unchanged.
 
-Each holder first rejects a request for a successor absent from the
-bucket. On the real proposal, the first three holders respectively
+After the first file for each root reaches the bucket, the prior owner
+sends the second commit through the forwarding listener and durable log
+router. A made-up term must fail. A gap without prefix evidence must
+request a resend from zero. Two overlapping sends with prefix evidence
+use distinct sinks on one connection. Both must acknowledge position 2.
+The owner then notifies coverage of position 1. After restart the holder
+must still have exactly the second commit for each root, including the
+original frames and both checksums. It has no saved predecessor page size.
+
+Each takeover attempt first requests a successor absent from the bucket.
+On the real proposal, the first three holders respectively
 replace the original registration, drop the connection lifetime and
 withdraw admission while LOG waits for its final check on CONTROL.
 None may fence the old term, publish its hints or vote. Each next
@@ -64,7 +72,8 @@ under the old term. Both must fail. The original proposal retries over
 a new session through the forwarding listener and the node's durable
 log router. LOG accepts a signed connection and binds the sender to
 the original registration pair. CONTROL checks the candidate against
-the bucket for each page. The candidate records both hints before the locator and OPEN, and
+the bucket for each page. The candidate records both hints before the
+locator and OPEN, and
 passes the same first-open, SQL, integrity and complete bucket listing
 checks as the local case.
 

@@ -462,6 +462,12 @@ kj::Promise<void> DurableLogPeers::serveHandoff(PeerHandoffSocket handoff) {
   co_await httpServer.listenHttpCleanDrain(*stream, kj::mv(factory), kj::mv(handoff.suspended));
 }
 
+kj::Own<void> DurableLogPeers::holdDataCall(const std::string& id, uint64_t bytes) {
+  auto node = nodeLoad(id);
+  KJ_REQUIRE(hasRoom(*node) && bytes <= MAX_BYTES_PER_NODE - node->bytes, "full partner receive queue");
+  return kj::heap<Charge>(bytes, fromPeers, std::move(node));
+}
+
 std::shared_ptr<DurableLogPeers::Load> DurableLogPeers::nodeLoad(const std::string& nodeId) {
   std::erase_if(nodeLoads, [](const auto& entry) { return entry.second.expired(); });
   auto& known = nodeLoads[nodeId];

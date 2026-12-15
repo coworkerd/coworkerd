@@ -96,24 +96,30 @@ kj::Promise<void> LocalPartner::answer(LocalFinish job, kj::Own<kj::PromiseFulfi
   }
 }
 
-kj::Promise<PartnerPage> LocalPartner::accept(LocalFinish job) {
-  auto& auth = job.authority;
+kj::Own<void> LocalPartner::hold(const PartnerAuthority& auth) {
+  KJ_REQUIRE(current(auth), "expired partner scope");
   if (!active.empty()) {
     const auto& bound = active.begin()->second.authority;
     KJ_REQUIRE(bound.start.current() && bound.start.local == auth.start.local &&
         bound.start.expected == auth.start.expected && bound.revocations == auth.revocations,
         "old partner registration still draining");
   }
-  auto [it, inserted] = active.try_emplace(job.shard.namespaceId);
+  auto [it, inserted] = active.try_emplace(auth.registration.namespaceId);
   auto& scope = it->second;
+  auto release = kj::defer([this, it] { if (--it->second.users == 0) active.erase(it); });
   ++scope.users;
-  KJ_DEFER(if (--scope.users == 0) active.erase(it));
   if (inserted) {
     scope.authority = auth;
     scope.hints = makeHintStore(marks.objects, state::formatOnlyBody(auth.start.expected.format),
         [this, auth] { return current(auth); }, auth.registration.shards, auth.revocations);
   }
   KJ_REQUIRE(scope.authority.registration == auth.registration, "changed partner namespace");
+  return kj::heap(kj::mv(release));
+}
+
+kj::Promise<PartnerPage> LocalPartner::accept(LocalFinish job) {
+  auto& auth = job.authority;
+  auto scope = hold(auth);
   auto page = co_await partner.finish(job.shard, job.previous, job.successor, std::move(job.cursor), job.limit);
   KJ_REQUIRE(current(auth), "expired partner finish");
   co_return page;

@@ -52,6 +52,8 @@ public:
   LocalPartner(DurableLog&, kj::TaskSet& commands, Check);
   KJ_DISALLOW_COPY_AND_MOVE(LocalPartner);
   kj::Promise<PartnerPage> finish(LocalFinish);
+  PartnerLog& journal() { return partner; }
+  kj::Own<void> hold(const PartnerAuthority&);
 
 private:
   using Publication = PartnerPublication<ObjectStore>;

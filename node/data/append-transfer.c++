@@ -195,12 +195,29 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
       co_return;
     }
     started = true;
+    kj::Own<void> hold;
+    if (connection->hooks.prepare) {
+      auto ready = connection->hooks.prepare(position, length);
+      connection.reset();
+      hold = co_await ready;
+      connection = current(position);
+      KJ_REQUIRE(connection != nullptr, "withdrawn partner input");
+    }
     auto pending = input->append(part, connection->hooks.nowMs());
     connection.reset();  // Do not keep a lost session alive across the flush.
     context.releaseParams();
     auto answer = co_await pending;
+    bool admitted = true;
+    if (answer.status == PartnerReply::FLUSHED || answer.status == PartnerReply::OUT_OF_ORDER) {
+      auto source = current(position);
+      if (source && source->hooks.admitted) {
+        auto check = source->hooks.admitted(position);
+        source.reset();
+        admitted = co_await check;
+      }
+    }
     auto result = context.getResults().initResult();
-    if (!current(position)) {
+    if (!admitted || !current(position)) {
       result.setRefused("expired partner session");
     } else if (answer.status == PartnerReply::PENDING) {
       more = offset < total && length < total - offset;
@@ -226,7 +243,19 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
     auto position = readPosition(context.getParams().getThrough());
     auto connection = current(position);
     KJ_REQUIRE(connection != nullptr, "expired upload notice");
-    return connection->backend.uploaded(std::move(position), connection->hooks.nowMs());
+    context.releaseParams();
+    kj::Own<void> hold;
+    if (connection->hooks.prepare) {
+      auto ready = connection->hooks.prepare(position, std::nullopt);
+      connection.reset();
+      hold = co_await ready;
+      connection = current(position);
+      KJ_REQUIRE(connection != nullptr, "withdrawn upload notice");
+    }
+    auto pending = connection->backend.uploaded(position, connection->hooks.nowMs());
+    connection.reset();
+    co_await pending;
+    KJ_REQUIRE(current(position) != nullptr, "expired upload reply");
   }
 };
 

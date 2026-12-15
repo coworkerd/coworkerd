@@ -78,6 +78,54 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   co_return page;
 }
 
+bool NodeFinishReceiver::admitted(DurableLogPort& port, const IncomingWrite& input) {
+  auto& node = port.dataControl;
+  return node && node->revocations && node->peers.owns(input.start) && node->peers.ready(input.start.local) &&
+      input.registrations.current() && !input.socket.expired() &&
+      port.dataPeer(input.sender.registration.memberId) == input.sender &&
+      !node->revocations->isNamespaceDeleted(input.position.database.object.namespaceId);
+}
+
+kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort& port, IncomingWrite input) {
+  auto node = port.dataControl;
+  const auto& pos = input.position;
+  const auto& id = input.sender.registration.memberId;
+  const auto& local = input.start.local;
+  Shard shard{pos.database.object.namespaceId, pos.shard};
+  auto current = [&] { return admitted(port, input); };
+  KJ_REQUIRE(current() && pos.term.generation == WRITE_GENERATION && pos.term.number && pos.through,
+      "inactive partner delivery");
+  auto grant = co_await node->shards.dataGrant(shard);
+  KJ_REQUIRE(current() && grant->node == node && shardOf(pos.database.object.objectId,
+      grant->registration().shards) == shard.number, "misplaced partner delivery");
+  TermChecks checks;
+  checks.live = current;
+  checks.retired = [&](std::string name) -> kj::Promise<bool> {
+    co_return (co_await readRetirement(grant->objects, std::move(name), input.start.expected.format)).has_value();
+  };
+  auto store = grant->terms(std::move(checks));
+  co_await store.checkMarker();
+  auto term = co_await store.latest(shard);
+  // A delayed coverage notice names its own immutable term. It cannot
+  // cover the new owner's stream. Only the current OPEN may append.
+  if (input.notice && term && term->number > pos.term.number) {
+    term = co_await store.previous(shard, pos.term.number + 1);
+  }
+  KJ_REQUIRE(term.has_value() && term->shard == shard && term->number == pos.term.number &&
+      term->owner.nodeId == id && term->owner.nodeEpoch == input.sender.epoch &&
+      term->instance == input.instance && std::ranges::find(term->partners, local.nodeId) != term->partners.end(),
+      "unrelated partner term");
+  KJ_REQUIRE((co_await store.start(shard, pos.term.number)) == Start::OPEN &&
+      !(co_await store.declaredLost(id)) && !(co_await store.declaredLost(local.nodeId)) &&
+      (co_await store.active(shard)), "unavailable partner term");
+  if (!input.notice) {
+    KJ_REQUIRE(!(co_await store.release(shard, pos.term.number)) && (co_await store.latest(shard)) == term,
+        "superseded partner term");
+  }
+  KJ_REQUIRE(current() && grant->live(), "expired partner delivery");
+  co_return PartnerAuthority{input.start, grant->registration(), node->revocations};
+}
+
 void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& alarms, DataHooks hooks) {
   KJ_REQUIRE(!port.started && !port.dataControl && shards.dataControl.expired(),
       "data inputs must be installed once before startup");
@@ -201,6 +249,14 @@ kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority a
   }, std::move(auth));
 }
 
+data::LocalPartner& DurableLogPort::LogSide::partner() {
+  if (!localPartner) {
+    localPartner = std::make_unique<data::LocalPartner>(log, commands,
+        [this](data::PartnerAuthority auth) { return checkPartner(std::move(auth)); });
+  }
+  return *localPartner;
+}
+
 kj::Promise<data::PartnerPage> DurableLogPort::finishLocal(data::LocalFinish job) {
   auto& start = job.authority.start;
   KJ_REQUIRE(bool(dataControl) && dataControl->peers.owns(start) && dataControl->peers.ready(start.local),
@@ -211,11 +267,7 @@ kj::Promise<data::PartnerPage> DurableLogPort::finishLocal(data::LocalFinish job
     auto& start = job.authority.start;
     KJ_REQUIRE(side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
         side.log.holdsDataEpoch(start.local.nodeEpoch), "inactive partner log");
-    if (!side.localPartner) {
-      side.localPartner = std::make_unique<data::LocalPartner>(side.log, side.commands,
-          [&side](data::PartnerAuthority auth) { return side.checkPartner(std::move(auth)); });
-    }
-    return side.localPartner->finish(std::move(job));
+    return side.partner().finish(std::move(job));
   }, job);
   KJ_REQUIRE(start.current() && dataControl->peers.ready(start.local) &&
       !job.authority.revocations->isNamespaceDeleted(job.shard.namespaceId), "obsolete local partner reply");

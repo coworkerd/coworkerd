@@ -97,6 +97,12 @@ public:
     std::function<bool(const PartnerPosition&)> current;
     std::function<uint64_t()> nowMs;
     AppendGenerations generations;
+    // The node reserves the pending bytes before asking CONTROL about
+    // this term. A notice has no frame payload. Keep the returned scope
+    // on LOG until the operation has finished or the caller goes away.
+    std::function<kj::Promise<kj::Own<void>>(PartnerPosition, std::optional<uint64_t>)> prepare = {};
+    // A completed flush is durable even if its sender lost admission.
+    std::function<kj::Promise<bool>(PartnerPosition)> admitted = {};
   };
 
   // The partner log outlives its receivers. Only standalone tests supply

@@ -388,6 +388,8 @@ struct Partner {
 
   PeerIdentity ownerSession{{"owner", expected.clusterId, {}}, 15};
   unsigned accepted = 0;
+  decltype(AppendReceiver::Hooks::prepare) prepare;
+  decltype(AppendReceiver::Hooks::admitted) admitted;
   AppendReceiver receiver(AppendGenerations generations = compatible) {
     return AppendReceiver::bind<Attempt>(*this, {
       expected, ownerSession,
@@ -396,7 +398,7 @@ struct Partner {
         ++checks;
         return live && p.database == db && p.shard == shard.number && p.term == term && p.through == 2;
       },
-      [] { return 27; }, generations
+      [] { return 27; }, generations, prepare, admitted
     });
   }
 
@@ -590,6 +592,76 @@ void coverage(kj::WaitScope& wait) {
   expect(log.calls == 4, "forwarded an unrelated position");
 }
 
+void admissionWait(kj::WaitScope& wait) {
+  for (bool notice: {true, false}) {
+    for (bool disconnect: {true, false}) {
+      Partner log;
+      unsigned asked = 0, dropped = 0;
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      log.prepare = [&](PartnerPosition pos, std::optional<uint64_t> bytes) {
+        ++asked;
+        KJ_REQUIRE(pos.database == db && pos.term == term && pos.shard == shard.number && pos.through == 2);
+        KJ_REQUIRE((notice ? !bytes : bytes == 1));
+        return gate.promise.then([&]() -> kj::Own<void> {
+          return kj::heap(kj::defer([&] { ++dropped; }));
+        });
+      };
+      auto receiver = log.receiver();
+      auto sink = open(receiver);
+      auto deliver = [&]() -> kj::Promise<void> {
+        if (!notice) return piece(sink, "1", 0).ignoreResult();
+        auto call = sink.uploadedRequest();
+        setPosition(call.initThrough(), db.number);
+        return call.send().ignoreResult();
+      };
+      auto pending = deliver();
+      expect(!pending.poll(wait) && asked == 1 && !log.calls && !log.notices, "delivery outran admission");
+      if (disconnect) receiver.disconnect();
+      else log.live = false;
+      gate.fulfiller->fulfill();
+      reject(kj::mv(pending), wait);
+      expect(!log.calls && !log.notices && dropped == 1, "stale approval reached the journal");
+    }
+  }
+
+  Partner log;
+  log.hold = true;
+  unsigned dropped = 0;
+  log.prepare = [&](PartnerPosition, std::optional<uint64_t>) -> kj::Promise<kj::Own<void>> {
+    return kj::Own<void>(kj::heap(kj::defer([&] { ++dropped; })));
+  };
+  auto receiver = log.receiver();
+  auto sink = open(receiver);
+  auto ack = piece(sink, "1", 0);
+  expect(!ack.poll(wait) && log.calls == 1 && !dropped, "lost admission during flush");
+  log.gate.fulfiller->fulfill();
+  expect(ack.wait(wait) == rpc::AppendResult::CONFIRMED && dropped == 1, "leaked admission after flush");
+}
+
+void withdrawnReply(kj::WaitScope& wait) {
+  for (bool removed: {true, false}) {
+    Partner log;
+    log.hold = true;
+    auto gate = kj::newPromiseAndFulfiller<bool>();
+    unsigned checks = 0;
+    log.admitted = [&](PartnerPosition pos) {
+      ++checks;
+      KJ_REQUIRE(pos.database == db && pos.term == term && pos.through == 2);
+      return kj::mv(gate.promise);
+    };
+    auto receiver = log.receiver();
+    auto sink = open(receiver);
+    auto pending = piece(sink, "1", 0);
+    expect(!pending.poll(wait) && log.diskBytes && !checks, "admission sampled before the flush");
+    log.gate.fulfiller->fulfill();
+    expect(!pending.poll(wait) && checks == 1 && !log.diskBytes, "answered before the final admission check");
+    if (!removed) receiver.disconnect();
+    gate.fulfiller->fulfill(!removed);
+    expect(pending.wait(wait) == rpc::AppendResult::REFUSED && log.records.size() == 1,
+        "acknowledged a withdrawn registration or changed the durable record");
+  }
+}
+
 void sessionIdentity(kj::WaitScope& wait) {
   Partner log;
   auto receiver = log.receiver();
@@ -687,6 +759,8 @@ int main() {
   cancelQueuedReply(wait);
   interleave(wait);
   coverage(wait);
+  admissionWait(wait);
+  withdrawnReply(wait);
   sessionIdentity(wait);
   partnerReplies(wait);
   delayed(wait);
