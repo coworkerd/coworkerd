@@ -236,6 +236,32 @@ public:
     co_return std::get<Refusal>(std::move(unavailable));
   }
 
+  // The prospective source has the base revision and computation but
+  // different contents. Only that base and its verified provider can
+  // authorize a private cap while the quarantine slot rotates.
+  bool trialCurrent(const PendingPlacement& placement) const {
+    const auto& pair = placement.request().views();
+    auto matches = [&](const Tenant& selected) {
+      const auto& base = selected->manifest;
+      auto ticket = runtime.current(base.tenantId);
+      if (!ticket || !progress.trialReady(base.tenantId, base.revision)) return false;
+      const auto& installed = ticket->revision->view()->manifest;
+      return installed.revision == base.revision && installed.computation == base.computation;
+    };
+    return running() && matches(pair.source) &&
+        (!pair.outbound || *pair.outbound == pair.source || matches(*pair.outbound));
+  }
+
+  // Another wait after trial preparation needs another section 5 read.
+  // A writer can stop after committing without delivering a change.
+  kj::Promise<bool> verifyTrial(const PendingPlacement& placement) {
+    if (!trialCurrent(placement)) co_return false;
+    const auto& base = placement.request().views().source->manifest;
+    auto fresh = co_await source.read(base.tenantId);
+    co_return fresh && fresh->tenantId == base.tenantId && fresh->status == "active" &&
+        fresh->revision == base.revision && fresh->computation == base.computation && trialCurrent(placement);
+  }
+
   // An activation can include several new Workers. Use the entire edit
   // for binding resolution, including the prospective limits. It never
   // enters the resident index, progress records or dependency graph.

@@ -1,6 +1,7 @@
 #include "control-native-execution.h"
 #include "process-culprit.h"
 #include "process-pool.h"
+#include "catalog/generation-demand.h"
 #include "native-resource-plan.h"
 #include "request-lease.h"
 #include "native-execution-transport.h"
@@ -1438,6 +1439,7 @@ public:
     // draining or closing. Only `current` is ever selected.
     std::shared_ptr<ProcessGeneration> current, incoming;
     std::vector<std::shared_ptr<ProcessGeneration>> retiring;
+    std::optional<catalog::GenerationDemand> demand;
   };
   struct RotationRequest {
     size_t slot;
@@ -1766,6 +1768,10 @@ public:
     // buffer half, which also holds the isolate's 2 GiB ArrayBuffer pool: never uncapped there.
     if (config.sandboxWasmCapMiB && (cap == 0 || cap > config.sandboxWasmCapMiB)) cap = config.sandboxWasmCapMiB;
     return cap;
+  }
+  uint32_t spawnCap(const Slot& slot) const {
+    const auto published = wasmMemoryCapMiB();
+    return slot.demand ? slot.demand->spawnCap(mono(), published) : published;
   }
   // Where the durable processes keep their objects (workerd's localDisk storage): <stack>/do.
   std::string durableDirectory() const { return directory + "/do"; }
@@ -2325,7 +2331,7 @@ public:
       static const char* digits = "0123456789abcdef";
       for (auto byte : random) { p->egressToken.push_back(digits[byte >> 4]); p->egressToken.push_back(digits[byte & 15]); }
     }
-    p->wasmMemoryCapMiB = wasmMemoryCapMiB();
+    p->wasmMemoryCapMiB = spawnCap(s);
     posix_spawn_file_actions_t actions;
     KJ_REQUIRE(posix_spawn_file_actions_init(&actions) == 0);
     auto cleanupActions = kj::defer([&] { posix_spawn_file_actions_destroy(&actions); });
@@ -3166,9 +3172,11 @@ public:
       if (p->pid > 0) reap(s, p);
     });
   }
+  uint32_t boundedMemory(uint32_t memoryMiB) const {
+    return config.sandboxWasmCapMiB ? std::min(memoryMiB, config.sandboxWasmCapMiB) : memoryMiB;
+  }
   bool covers(const ProcessGeneration& p, uint32_t memoryMiB) const {
-    if (config.sandboxWasmCapMiB) memoryMiB = std::min(memoryMiB, config.sandboxWasmCapMiB);
-    return !p.wasmMemoryCapMiB || p.wasmMemoryCapMiB >= memoryMiB;
+    return !p.wasmMemoryCapMiB || p.wasmMemoryCapMiB >= boundedMemory(memoryMiB);
   }
   bool readyForDispatch(const ProcessGeneration& p, uint32_t memoryMiB = 0) const {
     return covers(p, memoryMiB) && p.pid > 0 && p.state == "ready" && p.runtime &&
@@ -3400,6 +3408,22 @@ public:
     for (auto id : r.requestIds) track(id, "aborted", r.id);
     rotation.reset();
   }
+  // A different slot may have taken over since the waiter's last
+  // check. A durable object can use only its home slot.
+  bool needsMemoryRotation(const Slot& slot, double now) const {
+    if (!slot.demand || !slot.current) return false;
+    auto cap = slot.current->wasmMemoryCapMiB;
+    if (!cap) return false;
+    if (!slot.durable) {
+      for (const auto& other: slots) {
+        if (other.durable || other.quarantine != slot.quarantine || !other.current ||
+            !readyForDispatch(*other.current)) continue;
+        if (!other.current->wasmMemoryCapMiB) return false;
+        cap = std::max(cap, other.current->wasmMemoryCapMiB);
+      }
+    }
+    return slot.demand->needed(now, cap, wasmMemoryCapMiB());
+  }
   // The first queued rotation whose slot has a ready current generation; one at a time.
   void startNext(double now) {
     if (rotationQueue.empty()) return;
@@ -3410,7 +3434,8 @@ public:
       if (!expired && (s.incoming || !s.current || s.current->pid == 0 || s.current->state != "ready")) continue;
       auto request = std::move(*it);
       rotationQueue.erase(it);
-      if (expired || (request.reason == "binary" && !binaryMismatch(request.slot))) {
+      if (expired || (request.reason == "binary" && !binaryMismatch(request.slot)) ||
+          (request.reason == "worker-memory" && !needsMemoryRotation(s, now))) {
         for (auto id : request.ids) track(id, "skipped");
         ++rotationCounts["skipped"];
         std::cout << "[process-rotation] {\"event\":\"skipped\",\"processId\":\"" << s.id
@@ -3785,11 +3810,60 @@ std::shared_ptr<NativeExecutionByteBudget> ProcessPool::invocationMemoryBudget()
 bool ProcessPool::covers(const ProcessCall& call, uint32_t memoryMiB) const {
   return impl->covers(*call.process, memoryMiB);
 }
-bool ProcessPool::available(const std::string& worker) {
+bool ProcessPool::available(const std::string& worker, uint32_t memoryMiB) {
   impl->refresh();
   const auto quarantine = quarantined(worker);
-  for (const auto& s : impl->slots) if (!s.durable && s.quarantine == quarantine && s.current && impl->readyForDispatch(*s.current)) return true;
+  for (const auto& s : impl->slots)
+    if (!s.durable && s.quarantine == quarantine && s.current && impl->readyForDispatch(*s.current, memoryMiB))
+      return true;
   return false;
+}
+kj::Promise<bool> ProcessPool::waitForMemory(std::string worker, uint32_t memoryMiB,
+    double deadline, std::string durableKey, TrialCap trial) {
+  using catalog::GenerationDemand;
+  using catalog::Placement;
+  const bool durable = !durableKey.empty();
+  const auto home = durable ? impl->durableSlotFor(durableKey) : std::string();
+  const auto& config = impl->config;
+  const auto required = impl->boundedMemory(memoryMiB);
+  GenerationDemand::Trial proposal;
+  if (trial) proposal = [&] { return trial(config.memoryLimitMiB, config.sandboxWasmCapMiB); };
+  std::optional<GenerationDemand::Wait> wait;
+  Impl::Slot* target = nullptr;
+  for (;;) {
+    const auto now = mono();
+    if (!(now < deadline) || impl->shuttingDown || impl->closingAll ||
+        (durable && impl->durableClosed)) co_return false;
+    impl->refresh();
+    const bool quarantine = trial ? config.quarantineProcesses > 0 : quarantined(worker);
+    Impl::Slot* first = nullptr;
+    for (auto& s: impl->slots) {
+      if (s.durable != durable || (durable ? s.id != home : s.quarantine != quarantine)) continue;
+      if (!s.current || !impl->readyForDispatch(*s.current)) continue;
+      if (impl->covers(*s.current, required)) co_return true;
+      // Share one rotation across rising demands, regardless of Worker
+      // affinity. The eventual dispatch still uses the rendezvous order.
+      if (!first) first = &s;
+    }
+    if (!first && !target) co_return false;
+    if (first) {
+      if (first != target) {
+        target = first;
+        if (!target->demand) target->demand.emplace(config.rotationRetryMs);
+        wait.emplace(*target->demand, deadline, required, proposal);
+      }
+      const size_t index = target - impl->slots.data();
+      const auto action = wait->check(now, target->current->wasmMemoryCapMiB,
+          impl->wasmMemoryCapMiB(), now < impl->automaticRetryAt || impl->queuedOrActive(index));
+      if (action == Placement::REFUSE) co_return false;
+      if (action == Placement::REQUEST_ROTATION) impl->enqueueAutomatic(index, "worker-memory");
+    }
+    // Share the supervisor cadence. A durable slot may have no current
+    // generation while it drains. Keep the admission and original deadline.
+    const auto delay = std::min(10.0, deadline - mono());
+    if (!(delay > 0)) co_return false;
+    co_await impl->provider.getTimer().afterDelay(int64_t(std::ceil(delay * 1000)) * kj::MICROSECONDS);
+  }
 }
 uint32_t ProcessPool::durableProcesses() const { return impl->config.durableProcesses; }
 std::string ProcessPool::durableProcessFor(const std::string& objectKey) const { return impl->durableSlotFor(objectKey); }
@@ -3798,10 +3872,11 @@ bool ProcessPool::durableCloseRecoveryPending(const std::string& objectKey) cons
   return rotation && rotation->old && rotation->old->storageCloseUnconfirmed && rotation->old->pid > 0 &&
       rotation->old->id == impl->durableSlotFor(objectKey);
 }
-bool ProcessPool::durableAvailable(const std::string& objectKey) {
+bool ProcessPool::durableAvailable(const std::string& objectKey, uint32_t memoryMiB) {
   impl->refresh();
   const auto id = impl->durableSlotFor(objectKey);
-  for (const auto& s : impl->slots) if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current)) return true;
+  for (const auto& s : impl->slots)
+    if (s.durable && s.id == id && s.current && impl->readyForDispatch(*s.current, memoryMiB)) return true;
   return false;
 }
 std::shared_ptr<ProcessCall> ProcessPool::admitDurableAttempt(std::shared_ptr<ProcessGeneration> process) {

@@ -2320,6 +2320,19 @@ public:
       return admission(worker, root, deadline, false, forwardedRoot, durable, true, preferIdle);
     };
     auto failure = check();
+    // Only the post-preparation checks have a selected source. Retain
+    // that slot and its admission credits while the pool changes over.
+    if (!failure && slot && slot->workerSource) {
+      const auto needed = requiredMemory(slot->workerSource.get());
+      if (needed && !(durable ? runtime.durableAvailable(durable->key(), needed) : runtime.available(worker, needed))) {
+        auto ready = co_await runtime.waitForMemory(worker, needed, deadline, durable ? durable->key() : "");
+        if (!ready || monotonicTimeMs() >= deadline) {
+          failure = processRefusal({!durable && runtime.quarantined(worker)}, root);
+        } else {
+          failure = check();
+        }
+      }
+    }
     if (!failure) {
       if (slot) co_return Admission{std::nullopt, std::move(slot)};
       auto reserved = reserve(root, worker);
@@ -4424,6 +4437,24 @@ public:
   // A trial's process: the tenant's quarantine shard, never an ordinary process.
   std::shared_ptr<coworkerd::ProcessCall> trialProcess(const std::string& worker, const WorkerSource* source) {
     return runtime.selectTrial(worker, requiredMemory(source));
+  }
+  kj::Promise<bool> waitForTrial(const WorkerSource& source, const coworkerd::catalog::PendingPlacement& placement,
+      double deadline) {
+    auto next = [&](uint32_t node, uint32_t sandbox) -> std::optional<uint32_t> {
+      if (!tenantCatalog->trialCurrent(placement)) return {};
+      return placement.nextCap(tenantCatalog->installedRuntime(), node, sandbox);
+    };
+    if (!co_await runtime.waitForMemory(source.bound().pin.workerId, requiredMemory(&source),
+            deadline, {}, next)) co_return false;
+    const auto remaining = deadline - monotonicTimeMs();
+    if (!(remaining > 0)) co_return false;
+    try {
+      co_return co_await timer.timeoutAfter(int64_t(remaining * 1000) * kj::MICROSECONDS,
+          tenantCatalog->verifyTrial(placement));
+    } catch (const kj::Exception&) {
+      // The caller receives an availability failure without storage details.
+    } catch (const std::exception&) {}
+    co_return false;
   }
   bool quarantined(const std::string& worker) const { return runtime.quarantined(worker); }
   bool trialsQuarantined() const { return serverConfig.processPool.quarantineProcesses > 0; }
@@ -11897,7 +11928,18 @@ private:
       codeMs = monotonicTimeMs() - codeStarted;
       // A trial carries the version's secrets as a call does: they must fit in this node's secret dictionary.
       const auto secretsRefused = unavailable.empty() ? server.admitSecrets(*version, false, source.get()) : std::nullopt;
-      auto process = unavailable.empty() && !secretsRefused ? server.trialProcess(version->workerId, source.get()) : nullptr;
+      std::shared_ptr<coworkerd::ProcessCall> process;
+      if (unavailable.empty() && !secretsRefused && (!placement || catalog->trialCurrent(*placement))) {
+        process = server.trialProcess(version->workerId, source.get());
+        if (!process && placement) {
+          auto startedWait = monotonicTimeMs();
+          if (co_await server.waitForTrial(*source, *placement, deadline) &&
+              monotonicTimeMs() < deadline && catalog->trialCurrent(*placement)) {
+            process = server.trialProcess(version->workerId, source.get());
+          }
+          waitMs += monotonicTimeMs() - startedWait;
+        }
+      }
       if (!unavailable.empty()) {
         verdict = {"UNAVAILABLE", "", monotonicTimeMs() >= deadline ? "timed out before loading: fetching the code" : unavailable};
       } else if (secretsRefused) {

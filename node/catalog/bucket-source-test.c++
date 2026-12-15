@@ -1,5 +1,6 @@
 #include "bucket-accounting.h"
 #include "bucket-source.h"
+#include "generation-demand.h"
 #include "http-ingress.h"
 #include "live-catalog.h"
 #include "state/tenant-ids.h"
@@ -2403,6 +2404,139 @@ void bindingSources(kj::WaitScope& wait) {
   }
 }
 
+void generationDemand() {
+  // Cold traffic after startup can raise the maximum on every request.
+  // Even an immediate successful switch must respect the slot interval.
+  GenerationDemand slot(5000);
+  uint32_t running = 64;
+  std::vector<unsigned> requests;
+  for (unsigned i = 0; i < 1200; ++i) {
+    const double now = i * 10;
+    const auto required = 128 + i;
+    GenerationDemand::Wait held(slot, now + 35, required);
+    auto action = held.check(now, running, required, false);
+    if (action == Placement::REQUEST_ROTATION) {
+      requests.push_back(i);
+      check(slot.needed(now, running, required), "lost live generation request");
+      running = slot.spawnCap(now, required);
+    } else {
+      check(action == Placement::WAIT, "undersized generation became eligible");
+    }
+    GenerationDemand::Wait small(slot, now + 1, 64);
+    check(small.check(now, running, required, true) == Placement::COVERED &&
+        held.check(now + 35, running, required, false) == Placement::REFUSE,
+        "queued rotation delayed a fit or extended a deadline");
+  }
+  check(requests == std::vector<unsigned>{0, 500, 1000} && !slot.needed(12000, 64, 2048),
+      "unbounded rotation or canceled request retained");
+
+  GenerationDemand slot2(5000);
+  {
+    GenerationDemand::Wait stale(slot2, 30, 768);
+    check(stale.check(1, 64, 512, false) == Placement::WAIT && !slot2.needed(1, 64, 512) &&
+        slot2.spawnCap(1, 512) == 512, "retired limit raised a cap");
+    check(stale.check(2, 64, 768, true) == Placement::WAIT &&
+        stale.check(3, 64, 768, false) == Placement::REQUEST_ROTATION,
+        "in-flight rotation charged a new interval");
+    check(!slot2.needed(3, 768, 768) && !slot2.needed(3, 0, 768) &&
+        !slot2.needed(30, 64, 768) && slot2.needed(29, 64, 0),
+        "missed an expiry or uncapped generation");
+  }
+  check(!slot2.needed(4, 64, 768), "canceled placement left a start");
+  uint32_t published = 128;
+  bool current = true;
+  auto trial = [&]() -> std::optional<uint32_t> {
+    if (!current) return {};
+    return std::max(256u, published);
+  };
+  GenerationDemand quarantine(5000);
+  GenerationDemand::Wait first(quarantine, 60, 256, trial);
+  check(first.check(5, 128, published, false) == Placement::REQUEST_ROTATION &&
+      quarantine.needed(5, 128, published) && !quarantine.needed(5, 256, published) &&
+      quarantine.spawnCap(5, published) == 256 && slot2.spawnCap(5, published) == 128,
+      "private demand did not stay with its slot");
+  {
+    GenerationDemand::Wait second(quarantine, 40, 512, [] { return 512u; });
+    check(quarantine.spawnCap(39, published) == 512 && quarantine.spawnCap(40, published) == 256 &&
+        !quarantine.needed(40, 256, published), "expired trial kept a sibling's cap high");
+  }
+  check(quarantine.spawnCap(12, published) == 256, "canceled proposal affected spawn");
+  published = 640;
+  check(quarantine.spawnCap(13, published) == 640, "spawn used the original maximum");
+  published = 128;
+  current = false;
+  check(first.check(14, 128, published, false) == Placement::REFUSE &&
+      quarantine.spawnCap(14, published) == 128 && !quarantine.needed(14, 128, published),
+      "stale trial still authorized a generation");
+}
+
+void trialPlacement(kj::WaitScope& wait) {
+  Node n(wait);
+  auto code = n.add("site", "one", package("a", n.contents), true);
+  n.tenant.outbound = TenantOutbound{"b/guard", "check"};
+  n.store.publish(n.tenant);
+  Fixture b("b");
+  b.add("guard", "first", package("b", b.contents));
+  n.store.data.merge(b.store.data);
+  n.store.publish(b.tenant);
+  auto edit = n.tenant;
+  edit.workers.at("site").active->limits.memoryMiB = 256;
+  Gateway gateway(n);
+  GatewayIngress& ingress = gateway.ingress;
+  auto start = [&] {
+    auto result = ingress.trial(versionPin(readDefinition(code)), edit).wait(wait);
+    return std::move(std::get<ReceivedWorker>(result).placement);
+  };
+  auto trial = start();
+  check(trial && ingress.trialCurrent(*trial) && ingress.verifyTrial(*trial).wait(wait),
+      "valid proposal failed the placement check");
+
+  auto silent = n.tenant;
+  silent.revision = 2;
+  n.store.publish(silent);
+  check(ingress.trialCurrent(*trial) && !ingress.verifyTrial(*trial).wait(wait),
+      "missed an unannounced revision during rotation");
+  n.store.data.erase(key(ManifestKey{"a", 2}));
+  // Vary one field in the fake head to check the other fences separately.
+  silent = n.tenant;
+  silent.status = "deleting";
+  n.store.publish(silent);
+  check(!ingress.verifyTrial(*trial).wait(wait), "ignored deletion during rotation");
+  silent = n.tenant;
+  silent.computation[0] = 2;
+  n.store.publish(silent);
+  check(!ingress.verifyTrial(*trial).wait(wait), "ignored changed computation during rotation");
+  n.store.publish(n.tenant);
+  auto pause = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = key(TenantIdKey{"a", false});
+  n.store.gate = &pause.promise;
+  auto checking = ingress.verifyTrial(*trial);
+  check(!checking.poll(wait) && !n.store.gate, "trial used the resident head after waiting");
+  b.tenant.revision = 2;
+  n.store.publish(b.tenant);
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"b", 2}};
+  n.live.poll(8, false, false).wait(wait);
+  n.live.drain().wait(wait);
+  pause.fulfiller->fulfill();
+  check(!checking.wait(wait) && !ingress.trialCurrent(*trial),
+      "late head read ignored a replacement policy");
+  trial = start();
+  auto reload = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = n.hint;
+  n.store.gate = &reload.promise;
+  n.live.poll(8, false, true).wait(wait);
+  auto pending = n.live.drain();
+  check(!pending.poll(wait) && !n.store.gate && !ingress.trialCurrent(*trial),
+      "pending refresh allowed a new generation");
+  reload.fulfiller->fulfill();
+  pending.wait(wait);
+  check(ingress.trialCurrent(*trial), "rechecking the same revision lost the placement");
+  n.bucket.stop();
+  auto reads = n.store.reads;
+  check(!ingress.trialCurrent(*trial) && !ingress.verifyTrial(*trial).wait(wait) && n.store.reads == reads,
+      "stopped node authorized a trial");
+}
+
 void poolLimits(kj::WaitScope& wait) {
   Node n(wait, {2, 8, 100, 32, 2500, 10});
   n.tenant.defaultLimits = {13, 192, 23, 41};
@@ -2930,6 +3064,8 @@ void policySources(kj::WaitScope& wait) {
     const ResidentSecrets& currentSecrets() const override { KJ_UNREACHABLE; }
     uint64_t manifestReadBudget() const override { KJ_UNREACHABLE; }
     kj::Promise<Received> trial(VersionPin, Manifest) override { KJ_UNREACHABLE; }
+    bool trialCurrent(const PendingPlacement&) const override { KJ_UNREACHABLE; }
+    kj::Promise<bool> verifyTrial(const PendingPlacement&) override { KJ_UNREACHABLE; }
     kj::Promise<Received> receive(std::string, SharedVersionPins) override { KJ_UNREACHABLE; }
     kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
         kj::HttpService::Response&, double) override { KJ_UNREACHABLE; }
@@ -3542,6 +3678,8 @@ int main(int argc, char** argv) {
   workerSources(wait);
   peerSources(wait);
   policySources(wait);
+  generationDemand();
+  trialPlacement(wait);
   poolLimits(wait);
   residentSecrets(wait);
   trialRecords(wait);

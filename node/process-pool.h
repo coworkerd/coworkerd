@@ -117,7 +117,7 @@ public:
   // The pool keeps the admission of a durable request until its open has a receipt. An admission ends with calls into
   // the node's server and its log, so whoever destroys those before the pool drops what is left first.
   void dropPendingAdmissions();
-  bool available(const std::string& worker);
+  bool available(const std::string& worker, uint32_t memoryMiB = 0);
   bool quarantined(const std::string& worker) const;
   // Ready to take work: every ordinary process (a quarantine shard's state does not decide it).
   bool ready() const;
@@ -150,6 +150,12 @@ public:
   // no minimum. Only consider a generation with a covering fixed Wasm
   // cap, applying the same sandbox ceiling as at spawn.
   bool covers(const ProcessCall& call, uint32_t memoryMiB) const;
+  // Only after normal admission. A trial keeps its private proposal alive
+  // and supplies a fresh next cap (or nullopt on invalidation) until return
+  // or cancellation. Always select again after waiting.
+  using TrialCap = std::function<std::optional<uint32_t>(uint32_t nodeMiB, uint32_t sandboxMiB)>;
+  kj::Promise<bool> waitForMemory(std::string worker, uint32_t memoryMiB, double deadline,
+      std::string durableKey = {}, TrialCap trial = {});
   std::shared_ptr<ProcessCall> select(const std::string& worker, uint32_t memoryMiB = 0);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
   std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
@@ -163,7 +169,7 @@ public:
   uint32_t durableProcesses() const;
   std::string durableProcessFor(const std::string& objectKey) const;
   bool durableCloseRecoveryPending(const std::string& objectKey) const;
-  bool durableAvailable(const std::string& objectKey);
+  bool durableAvailable(const std::string& objectKey, uint32_t memoryMiB = 0);
   std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey, uint32_t memoryMiB = 0);
   std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired, uint32_t memoryMiB = 0);
   // Whether the generation that was selected for this call is still the one that takes calls.

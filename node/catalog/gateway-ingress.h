@@ -92,6 +92,8 @@ public:
 
   virtual uint64_t manifestReadBudget() const = 0;
   virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) = 0;
+  virtual bool trialCurrent(const PendingPlacement& placement) const = 0;
+  virtual kj::Promise<bool> verifyTrial(const PendingPlacement& placement) = 0;
   virtual kj::Promise<Received> receive(
       std::string worker, SharedVersionPins pins) = 0;
 

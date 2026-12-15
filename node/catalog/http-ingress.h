@@ -29,6 +29,9 @@ public:
     return live.trial(std::move(pin), std::move(edit), limits, open);
   }
 
+  bool trialCurrent(const PendingPlacement& placement) const override { return live.trialCurrent(placement); }
+  kj::Promise<bool> verifyTrial(const PendingPlacement& placement) override { return live.verifyTrial(placement); }
+
   kj::Promise<Received> receive(
       std::string worker, SharedVersionPins pins) override {
     return live.receive(std::move(worker), std::move(pins), limits, open);
