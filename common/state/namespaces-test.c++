@@ -726,13 +726,24 @@ void lateArrivals(kj::WaitScope& wait) {
   auto pending = delayed(true);
   auto completing = delayed(false);
   check(!pending.poll(wait) && !completing.poll(wait), "early upload delivery");
+  auto write = logKey(id, 3);
   b.hook = [&](auto event) {
     if (event == "list uploads") b.uploads.emplace(name, "finishing");
+    if (event == "list objects") {
+      // The sole page is already sampled. Deliver a small PUT before
+      // the sweeper can retire the registration.
+      check(b.objects.empty() && b.records.contains(registrationKey) && b.records.contains(markKey),
+          "missed the final listing before retirement");
+      b.objects.insert(write);
+    }
   };
   b.now = retireAt;
   sweepNamespace(store, deletion, retireAt, keep).wait(wait);
   b.hook = nullptr;
   check(b.records.empty() && b.uploads.contains({name, "finishing"}), "lost pending completion");
+  check(b.objects.contains(write) && !recurring(store, wait, id, write, retireAt, retireAt + 50) &&
+      recurring(store, wait, id, write, retireAt, retireAt + 51) && b.objects.empty(),
+      "late PUT missed recurring cleanup after retirement");
   completion.fulfiller->fulfill();
   completing.wait(wait);
   for (bool uploadOnly: {false, true}) {
