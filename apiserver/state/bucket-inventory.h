@@ -56,7 +56,8 @@ public:
   // exact reread or retention check fails. The caller supplies member IDs
   // for the response only. Membership does not restrict the bucket walk.
   kj::Promise<ApiAnswer> usageAnswer(InventoryAccess access, std::optional<std::string> tenant,
-      uint64_t from, uint64_t to, std::set<std::string> members, uint32_t limit = 1000) {
+      uint64_t from, uint64_t to, std::set<std::string> members, uint32_t limit = 1000,
+      UsageView view = UsageView::RANGE) {
     if (to <= from || to - from > 366ull * 24 * 3600 * 1000)
       co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid usage range");
     KJ_REQUIRE(!answer && !hours, "inventory pass already started");
@@ -82,7 +83,7 @@ public:
         }
         token = std::move(page.next);
       } while (!token.empty());
-      co_return result.finish();
+      co_return result.finish(view);
     } catch (const kj::Exception& e) {
       if (isStorageFailure(e))
         co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot read usage history");

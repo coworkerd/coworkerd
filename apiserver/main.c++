@@ -10,6 +10,7 @@
 #include "object-store.h"
 #include "object-state.h"
 #include "sql-http-cancellation.h"
+#include "state/usage-response.h"
 #include "support.h"
 #include "shutdown-signals.h"
 
@@ -1213,19 +1214,15 @@ private:
     // The last day's usage from the nodes' objects; null while the store cannot be read.
     coworkerd::ApiAnswer day;
     day.status = 503;
-    try { day = co_await coworkerd::usage(storage, usageCache, tenant, now > 86400000 ? now - 86400000 : 0, now + 1); }
-    catch (const kj::Exception&) {}
-    std::string total = "null";
-    if (day.status == 200) {
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<capnp::JsonValue>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(day.body.data(), day.body.size()), json);
-      total = capnp::JsonCodec().encodeRaw(coworkerd::json::field(json, "total")).cStr();
-    }
+    try {
+      day = co_await coworkerd::control::readUsage(storage, usageCache, tenant,
+          now > 86400000 ? now - 86400000 : 0, now + 1, coworkerd::control::UsageView::TOTAL);
+    } catch (const kj::Exception&) {}
     auto record = administrator ? coworkerd::tenantRecordJson(*read.tenant) : coworkerd::tenantRecordPublicJson(*read.tenant);
     if (read.tenant->deletion == "null") { record.pop_back(); record += ",\"deletion\":null}"; }
     co_return co_await sendJson(response, 200, "{\"tenant\":" + record + ",\"counts\":{\"workers\":" + std::to_string(counts.versions.size()) +
-        ",\"versions\":" + std::to_string(versions) + ",\"secrets\":" + std::to_string(counts.secretTotal) + "},\"usageLast24h\":" + total + "}");
+        ",\"versions\":" + std::to_string(versions) + ",\"secrets\":" + std::to_string(counts.secretTotal) + "}" +
+        coworkerd::control::tenantUsageField(std::move(day)) + "}");
   }
 
   // One Worker's lines from every member, merged by time (then node, then sequence).

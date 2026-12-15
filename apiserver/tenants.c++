@@ -651,6 +651,11 @@ kj::Promise<ApiAnswer> revokeCredential(ManifestStore& state, std::string tenant
 
 kj::Promise<ApiAnswer> usage(ObjectStore& storage, UsageCache& cache, std::optional<std::string> tenant, uint64_t from,
     uint64_t to) {
+  return control::readUsage(storage, cache, std::move(tenant), from, to, control::UsageView::RANGE);
+}
+
+kj::Promise<ApiAnswer> control::readUsage(ObjectStore& storage, UsageCache& cache, std::optional<std::string> tenant,
+    uint64_t from, uint64_t to, UsageView view) {
   if (to <= from) co_return invalid("to must be after from");
   if (to - from > 366ull * 24 * 3600 * 1000) co_return invalid("at most a year at a time");
   const auto firstHour = usageHour(from), lastHour = usageHour(to - 1);
@@ -700,7 +705,7 @@ kj::Promise<ApiAnswer> usage(ObjectStore& storage, UsageCache& cache, std::optio
     if (stored.nodeId != object.node || nodeUsageKey(stored.nodeId, stored.hour) != object.key) continue;
     answer.add(stored);
   }
-  co_return answer.finish();
+  co_return answer.finish(view);
 }
 
 kj::Promise<UsageCleanup> cleanUsage(ObjectStore& storage, uint32_t retentionHours, uint64_t nowUnixMs) {
@@ -770,7 +775,11 @@ void UsageResponse::bound(const std::string& node, const std::string& firstRetai
   greatestBound = std::max(greatestBound, firstRetained);
 }
 
-ApiAnswer UsageResponse::finish() const {
+std::string tenantUsageField(ApiAnswer day) {
+  return ",\"usageLast24h\":" + (day.status == 200 ? std::move(day.body) : "null");
+}
+
+ApiAnswer UsageResponse::finish(UsageView view) const {
   using json::quote;
   auto fields = [](const Sum& sum, bool incomplete) {
     std::string out;
@@ -779,19 +788,24 @@ ApiAnswer UsageResponse::finish() const {
     return out + "\"complete\":" + (incomplete ? "false" : "true") +
         ",\"nodes\":" + std::to_string(sum.nodes.size()) + ",\"nodeRows\":" + std::to_string(sum.rows);
   };
-  std::string out = "{" + (tenant ? "\"tenant\":" + quote(*tenant) + "," : std::string()) +
-      "\"from\":" + std::to_string(from) + ",\"to\":" + std::to_string(to) +
-      ",\"by\":\"hour\",\"nodes\":[";
-  size_t n = 0;
-  for (const auto& id: nodes) out += (n++ ? "," : "") + quote(id);
-  out += "],\"rows\":[";
+  std::string out;
+  if (view == UsageView::RANGE) {
+    out = "{" + (tenant ? "\"tenant\":" + quote(*tenant) + "," : std::string()) +
+        "\"from\":" + std::to_string(from) + ",\"to\":" + std::to_string(to) +
+        ",\"by\":\"hour\",\"nodes\":[";
+    size_t n = 0;
+    for (const auto& id: nodes) out += (n++ ? "," : "") + quote(id);
+    out += "],\"rows\":[";
+  }
   Sum total;
-  n = 0;
+  size_t n = 0;
   for (const auto& [key, sum]: hours) {
     const bool incomplete = sum.incomplete || key.first < greatestBound;
-    out += std::string(n++ ? "," : "") + "{\"hour\":" + quote(key.first) + ",\"startUnixMs\":" +
-        std::to_string(usageHourStartMs(key.first)) + (tenant ? std::string() : ",\"tenant\":" + quote(key.second)) +
-        "," + fields(sum, incomplete) + "}";
+    if (view == UsageView::RANGE) {
+      out += std::string(n++ ? "," : "") + "{\"hour\":" + quote(key.first) + ",\"startUnixMs\":" +
+          std::to_string(usageHourStartMs(key.first)) + (tenant ? std::string() : ",\"tenant\":" + quote(key.second)) +
+          "," + fields(sum, incomplete) + "}";
+    }
     // Decision 125. A missing count affects completeness, never the sum.
     total.incomplete |= incomplete;
     if (!sum.rows) continue;
@@ -799,7 +813,9 @@ ApiAnswer UsageResponse::finish() const {
     total.rows += sum.rows;
     total.nodes.insert(sum.nodes.begin(), sum.nodes.end());
   }
-  return ApiAnswer::ok(out + "],\"total\":{" + fields(total, total.incomplete) + "}}");
+  auto encoded = "{" + fields(total, total.incomplete) + "}";
+  if (view == UsageView::TOTAL) return ApiAnswer::ok(std::move(encoded));
+  return ApiAnswer::ok(out + "],\"total\":" + encoded + "}");
 }
 
 }  // namespace coworkerd::control

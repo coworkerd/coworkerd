@@ -7,6 +7,14 @@
 
 namespace coworkerd::control {
 
+enum class UsageView { RANGE, TOTAL };
+
+kj::Promise<ApiAnswer> readUsage(ObjectStore& storage, UsageCache& cache, std::optional<std::string> tenant,
+    uint64_t from, uint64_t to, UsageView view);
+
+// Embed the exact JSON value from the TOTAL view. JsonValue numbers are doubles.
+std::string tenantUsageField(ApiAnswer day);
+
 // One result per HTTP request. Only reconciled, retained counts reach
 // add(). A retained contribution without evidence supplies just a mark.
 class UsageResponse {
@@ -18,7 +26,7 @@ public:
   void bound(const std::string& node, const std::string& firstRetained);
   bool includes(const std::string& hour) const { return first <= hour && hour <= last; }
   bool checked(const std::string& node) const { return observed.contains(node); }
-  ApiAnswer finish() const;
+  ApiAnswer finish(UsageView view = UsageView::RANGE) const;
 
 private:
   struct Sum {

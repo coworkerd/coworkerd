@@ -506,6 +506,53 @@ void usage(kj::WaitScope& wait) {
       "an unavailable hour reached the summing visitor");
 }
 
+void exactUsage(kj::WaitScope& wait) {
+  const std::string hour = "2026-01-01T05", next = "2026-01-01T06";
+  const auto from = usageHourStartMs(hour), to = from + 86400000;
+  Store s;
+  s.expected = "x";
+  s.unproven = "x";
+  RawUsage::Row a{{"a", hour, "x"}, 1, {1ull << 53, 1ull << 53, UINT64_MAX - 1}};
+  RawUsage::Row b{{"b", hour, "x"}, 1, {1, 3, 1}};
+  NodeUsageHour missing{"b", next, 1, {{"x", {7}}}};
+  s.hours = {{"", {{}, {a}, "more"}}, {"more", {{missing}, {b}, {}}}};
+  auto read = [&](UsageView view) {
+    s.visits.clear();
+    s.nodeTokens.clear();
+    Pass pass(s);
+    return pass.source.usageAnswer(TenantScope{"x"}, "x", from, to, {}, 2, view).wait(wait);
+  };
+  auto compare = [&] {
+    auto range = read(UsageView::RANGE);
+    auto day = read(UsageView::TOTAL);
+    const std::string key = "\"total\":";
+    const auto pos = range.body.rfind(key);
+    check(range.status == 200 && day.status == 200 && pos != std::string::npos &&
+        range.body.substr(pos) == key + day.body + "}", "tenant and range totals differ");
+    auto detail = tenantUsageField(day);
+    check(detail == ",\"usageLast24h\":" + day.body, "tenant detail changed total bytes");
+    return detail;
+  };
+  auto detail = compare();
+  check(detail.find("\"requests\":9007199254740993,") != std::string::npos &&
+      detail.find("\"logLines\":9007199254740995,") != std::string::npos &&
+      detail.find("\"egressBytes\":18446744073709551615,") != std::string::npos &&
+      detail.find("\"complete\":false") != std::string::npos, "inexact or unmarked subtotal");
+  s.hours["more"].next = "lost";
+  check(tenantUsageField(read(UsageView::TOTAL)) == ",\"usageLast24h\":null", "published a partial scan");
+  s.hours["more"].next.clear();
+  s.hours[""].rows.clear();
+  s.hours["more"].rows.clear();
+  detail = compare();
+  check(detail.find("\"unavailable\":true") != std::string::npos && detail.find("\"requests\"") == std::string::npos,
+      "unproven usage became zero in tenant detail");
+  s.hours["more"].legacy.clear();
+  s.hours[""].rows.push_back({a.id, 2, {}});
+  detail = compare();
+  check(detail.find("\"requests\":0,") != std::string::npos &&
+      detail.find("\"complete\":true") != std::string::npos, "lost a proven zero in tenant detail");
+}
+
 void rangeResponse(kj::WaitScope& wait) {
   const std::string hour = "2026-01-01T05", next = "2026-01-01T06";
   const auto from = usageHourStartMs(hour), middle = usageHourStartMs(next), to = middle + 3600000;
@@ -1033,6 +1080,7 @@ int main() {
   kj::WaitScope wait(loop);
   pages(wait);
   usage(wait);
+  exactUsage(wait);
   rangeResponse(wait);
   retention(wait);
   usageBudget(wait);
