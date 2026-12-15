@@ -1,0 +1,281 @@
+#include "restore-source.h"
+#include "ltx.h"
+
+#include <kj/debug.h>
+
+#include <atomic>
+#include <chrono>
+#include <fcntl.h>
+#include <filesystem>
+#include <map>
+#include <random>
+#include <semaphore>
+#include <thread>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::data;
+const auto ns = std::string(64, 'a');
+const Database db{{ns, state::databaseRootId(ns)}, 0};
+constexpr uint32_t WIDTH = 4096, PAGES = 70;
+
+struct Store {
+  struct Object {
+    std::string bytes;
+    unsigned heads = 0, reads = 0, changes = 0, revision = 1;
+    std::string etag() const { return "v" + std::to_string(revision); }
+  };
+  std::map<std::string, Object> objects;
+  std::string image;
+  uint64_t post = 0;
+  unsigned scans = 0;
+  bool missing = false, forbidden = false, weak = false, shortRead = false, cancelled = false;
+  bool changeHead = false, driftReplay = false;
+  std::function<void()> afterRange = [] {};
+
+  Store() {
+    image.resize(WIDTH * PAGES);
+    std::mt19937 gen(4);
+    for (auto& b : image) b = char(gen());
+    add(1, PAGES);
+  }
+
+  void add(uint64_t through, uint32_t count, bool corrupt = false) {
+    image.resize(WIDTH * count);
+    if (count) image.front() ^= 1;
+    auto pages = [&](const ltx::Page& visit) {
+      for (uint32_t n = 1; n <= count; ++n) visit(n, std::string_view(image).substr((n - 1) * WIDTH, WIDTH));
+    };
+    auto sum = ltx::databaseChecksum(WIDTH, ltx::buildSidecar(WIDTH, count, pages).checksums);
+    auto format = ltx::codec().outputFormat();
+    auto& item = objects[key(FileKey{db, {File::SMALL_LOG, through, through, {1, 2}}})];
+    ltx::codec().write({format.version, format.flags, WIDTH, count, through, through, post,
+          int64_t(through * 100)}, sum ^ corrupt, [&](const ltx::Page& visit) {
+      if (through == 1) pages(visit);
+      else if (count) visit(1, std::string_view(image).substr(0, WIDTH));
+    }, [&](auto bytes) { item.bytes.append(bytes); });
+    post = sum ^ corrupt;
+  }
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string cursor) {
+    KJ_REQUIRE(prefix == databasePrefix(db) && limit == 1000);
+    ObjectListingPage p;
+    p.dateUnixMs = 500;
+    if (cursor.empty()) {
+      ++scans;
+      for (int i = 0; i < 1000; ++i)
+        p.objects.push_back({prefix + "!other" + std::to_string(1000 + i), 5, "other"});
+      p.nextToken = "next";
+    } else {
+      KJ_REQUIRE(cursor == "next");
+      for (auto& [name, item] : objects) p.objects.push_back({name, 300, item.etag(), item.bytes.size()});
+    }
+    return p;
+  }
+  kj::Promise<std::optional<ListedObject>> headObject(std::string name) {
+    auto& o = objects.at(name);
+    ++o.heads;
+    if (missing) co_return std::nullopt;
+    if (std::exchange(changeHead, false)) ++o.revision;
+    co_return ListedObject{name, 300, weak ? "bad" : "\"" + o.etag() + "\"", o.bytes.size()};
+  }
+  kj::Promise<ObjectResponse> getRange(std::string name, uint64_t at, uint64_t n, std::string tag) {
+    auto& o = objects.at(name);
+    KJ_REQUIRE(tag == "\"" + o.etag() + "\"" && n && n <= 256 * 1024 && at + n <= o.bytes.size());
+    ++o.reads;
+    co_await kj::evalLater([] {});
+    afterRange();
+    if (forbidden) co_return ObjectResponse{403, {}};
+    if (o.changes && (!driftReplay || o.heads == (name == objects.begin()->first ? 2u : 3u)) && at + n == o.bytes.size()) {
+      --o.changes;
+      ++o.revision;
+      co_return ObjectResponse{412, {}};
+    }
+    co_return ObjectResponse{206, o.bytes.substr(at, n - shortRead), 500, 300, tag};
+  }
+  kj::Promise<RestoreSelection> lookup(const kj::Directory& dir,
+      std::variant<int64_t, Bookmark> point = int64_t{300}) {
+    return lookupRestore(RestoreBucket::from(*this), dir, db, point, 1000, [this] { return !cancelled; });
+  }
+};
+
+struct Sink final: RestorePages {
+  RestoreImage image{};
+  std::string bytes;
+  kj::Promise<void> begin(const RestoreImage& value) override {
+    KJ_REQUIRE(!image.pageSize && value.pageSize == WIDTH);
+    image = value;
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> page(uint32_t n, std::string_view page) override {
+    co_await kj::evalLater([] {});
+    KJ_REQUIRE(page.size() == WIDTH && n == bytes.size() / WIDTH + 1 && n <= image.pageCount);
+    bytes += page;
+  }
+};
+
+template <class T>
+void refused(kj::Promise<T> promise, kj::WaitScope& wait) {
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { promise.wait(wait); }) != kj::none);
+}
+
+void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std::string& expected) {
+  using namespace std::chrono_literals;
+  auto caller = std::this_thread::get_id();
+  auto point = selected->request.resolved;
+  auto entered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  auto second = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::binary_semaphore releaseFirst(0), releaseSecond(0), checked(0);
+  std::atomic<bool> cancelled = false;
+  ScheduleRestore schedule;
+  RestoreWindow read;
+  {
+    RestoreWorkers workers(2, [&](Database source, RestoreAddress address, std::function<bool()> current) {
+      KJ_REQUIRE(caller != std::this_thread::get_id() && source == db && current());
+      if (address == RestoreAddress(int64_t{10})) {
+        entered.fulfiller->fulfill();
+        KJ_REQUIRE(releaseFirst.try_acquire_for(5s));
+        cancelled = !current();
+        checked.release();
+      } else if (address == RestoreAddress(int64_t{20})) {
+        second.fulfiller->fulfill();
+        KJ_REQUIRE(releaseSecond.try_acquire_for(5s));
+      } else {
+        KJ_REQUIRE(address == RestoreAddress(point), "unexpected restore address");
+      }
+      return selected;
+    });
+    schedule = workers.schedule();
+    read = workers.window();
+    {
+      auto pending = schedule(db, int64_t{10});
+      entered.promise.wait(wait);
+      refused(schedule(db, int64_t{30}), wait);
+      refused(read({}, 1), wait);
+      refused(read(selected, 0), wait);
+      Sink sink;
+      KJ_REQUIRE(readRestoreSource(schedule, read, point, sink).wait(wait) &&
+          sink.bytes == expected && !pending.poll(wait));
+    }
+    // Cancellation does not hand out the first worker's slot before
+    // its last I/O settles. Both kinds of work share the same bound.
+    auto other = schedule(db, int64_t{20});
+    second.promise.wait(wait);
+    auto check = [&](auto job) {
+      auto error = kj::runCatchingExceptions([&] { job.wait(wait); });
+      KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED);
+    };
+    check(schedule(db, point));
+    check(read(selected, 1));
+    releaseFirst.release();
+    // Observe loss of the caller independently of pool shutdown.
+    bool observed = checked.try_acquire_for(5s);
+    releaseSecond.release();
+    KJ_REQUIRE(observed && cancelled.load());
+    KJ_REQUIRE(other.wait(wait) == selected);
+  }
+  refused(schedule(db, point), wait);
+  refused(read(selected, 1), wait);
+}
+
+void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
+  Store store;
+  store.add(2, PAGES - 1);
+  auto saved = store.image;
+  auto checksum = store.post;
+  store.add(3, 0);
+  store.driftReplay = true;
+  // Only the first two files are selected. Change both in separate
+  // attempts and keep the third, later endpoint intact.
+  store.objects.begin()->second.changes = 1;
+  std::next(store.objects.begin())->second.changes = 1;
+  auto selected = store.lookup(dir, int64_t{200}).wait(wait);
+  KJ_REQUIRE(bool(selected) && store.scans == 6 && selected->image.through == 2 &&
+      selected->image.checksum == checksum && selected->image.pageCount == PAGES - 1, store.scans);
+  auto point = selected->request.resolved;
+  auto run = [&](Database source, RestoreAddress requested) {
+    KJ_REQUIRE(source == db);
+    return store.lookup(dir, requested);
+  };
+  auto request = bucketRestoreSelector(run)(db, int64_t{200}).wait(wait);
+  KJ_REQUIRE(request.has_value() && request->resolved == point &&
+      request->requested == RestoreAddress(int64_t{200}));
+  auto stale = [selected](Database, RestoreAddress) -> kj::Promise<RestoreSelection> { return selected; };
+  refused(bucketRestoreSelector(stale)(db, int64_t{199}), wait);
+
+  auto other = point;
+  other.imageSha256[0] = other.imageSha256[0] == '0' ? '1' : '0';
+  KJ_REQUIRE(!store.lookup(dir, other).wait(wait));
+  selected = store.lookup(dir, point).wait(wait);
+  workerJobs(wait, selected, saved);
+  unsigned reads = 0;
+  auto read = [&](RestoreSelection s, uint32_t first) -> kj::Promise<std::string> {
+    ++reads;
+    co_await kj::evalLater([] {});
+    co_return s->read(first);
+  };
+  Sink sink;
+  KJ_REQUIRE(!streamRestore(selected, other, sink, read).wait(wait) && !sink.image.pageSize && !reads);
+  KJ_REQUIRE(streamRestore(selected, point, sink, read).wait(wait) && sink.bytes == saved &&
+      reads == 2 && sink.image == selected->image);
+  Sink copy;
+  refused(readRestoreSource(stale, read, point, copy), wait);
+  KJ_REQUIRE(!readRestoreSource(run, read, other, copy).wait(wait) && !copy.image.pageSize);
+  KJ_REQUIRE(readRestoreSource(run, read, point, copy).wait(wait) && copy.bytes == saved && reads == 4);
+  Sink shortWindow;
+  refused(streamRestore(selected, point, shortWindow,
+      [](RestoreSelection s, uint32_t n) -> kj::Promise<std::string> {
+    auto bytes = s->read(n);
+    bytes.pop_back();
+    return bytes;
+  }), wait);
+  KJ_REQUIRE(shortWindow.bytes.empty());
+
+  auto cleared = store.lookup(dir).wait(wait);
+  Sink empty;
+  KJ_REQUIRE(bool(cleared) && cleared->image.pageCount == 0 && cleared->image.through == 3 &&
+      cleared->image.checksum == (uint64_t{1} << 63));
+  KJ_REQUIRE(streamRestore(cleared, cleared->request.resolved, empty, read).wait(wait) &&
+      empty.image == cleared->image && empty.bytes.empty() && reads == 4);
+}
+
+void failClosed(kj::WaitScope& wait, const kj::Directory& dir) {
+  for (auto field : {&Store::missing, &Store::weak, &Store::forbidden, &Store::shortRead}) {
+    Store s;
+    s.*field = true;
+    refused(s.lookup(dir), wait);
+    KJ_REQUIRE(s.scans == 2 && s.objects.begin()->second.heads == 1);
+  }
+  Store changed;
+  changed.changeHead = true;
+  KJ_REQUIRE(bool(changed.lookup(dir).wait(wait)) && changed.scans == 4);
+  Store drift;
+  drift.objects.begin()->second.changes = 2;
+  refused(drift.lookup(dir), wait);
+  KJ_REQUIRE(drift.scans == 4);
+  Store interrupted;
+  interrupted.afterRange = [&] { interrupted.cancelled = true; };
+  refused(interrupted.lookup(dir), wait);
+  KJ_REQUIRE(interrupted.objects.begin()->second.reads == 1);
+  Store bad;
+  bad.add(2, PAGES - 1, true);
+  bad.add(3, 0);  // A valid final checksum cannot hide a corrupt intermediate image.
+  refused(bad.lookup(dir), wait);
+  // File 3 was inspected but must not be replayed. Its predecessor
+  // check would otherwise hide a missing per-file checksum check.
+  KJ_REQUIRE(bad.objects.rbegin()->second.heads == 1 &&
+      std::next(bad.objects.begin())->second.heads == 2);
+  Store renamed;
+  renamed.objects.emplace(key(FileKey{db, {File::SMALL_LOG, 2, 2, {1, 2}}}),
+      renamed.objects.begin()->second);
+  refused(renamed.lookup(dir), wait);
+}
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  auto dir = kj::newDiskDirectory(KJ_SYSCALL_FD(open(std::filesystem::temp_directory_path().c_str(),
+      O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
+  selectHistory(wait, *dir);
+  failClosed(wait, *dir);
+}
