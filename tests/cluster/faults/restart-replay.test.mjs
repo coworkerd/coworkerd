@@ -60,6 +60,11 @@ test('a valid CRC cannot excuse a false index or invalid page headers', () => {
   for (const [offset, byte] of [[0, 0], [7, 1], [137, 1], [15, 1]]) {
     assert.throws(() => readLtx(damaged(offset, byte)), assert.AssertionError);
   }
+  // The first and last commit are independent uint64 fields. Keep
+  // the page count intact while changing only one bound at a time.
+  for (const [offset, byte] of [[23, 0], [23, 2], [31, 0]]) {
+    assert.throws(() => readLtx(damaged(offset, byte)), assert.AssertionError);
+  }
   for (const [offset, byte] of [[174, 2], [175, 101], [176, 35], [179, 2], [181, 1]]) {
     assert.throws(() => readLtx(damaged(offset, byte)), /page index/);
   }
@@ -70,6 +75,15 @@ test('only a counting snapshot excludes an older log past its end', () => {
   assert.deepEqual(replay([late, base]), replay([base]));
   assert.deepEqual(replay([late, { ...base, kind: 'small-log' }]).pages, [c]);
   assert.deepEqual(replay([late, base], { term: 8n, start: 1n }), replay([]));
+});
+
+test('retained logs through the snapshot endpoint do not restart replay', () => {
+  const retained = { ...base, kind: 'small-log' };
+  for (const term of [6n, 7n]) {
+    const files = [{ ...retained, term }, shrink, base];
+    assert.deepEqual(replay(files), replay([base, shrink]));
+    assert.deepEqual(replay(files.reverse(), cut), replay([base, shrink]));
+  }
 });
 
 test('shrink discards pages, and the cut excludes the late upload but allows the new write', () => {

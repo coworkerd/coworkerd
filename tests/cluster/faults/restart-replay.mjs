@@ -120,7 +120,10 @@ export function readLtx(bytes) {
 export function selectedFiles(files, cut) {
   const visible = files.filter(file => !cut || file.term >= cut.term || file.last < cut.start);
   const snapshot = visible.find(file => file.kind === 'snapshot');
-  return visible.filter(file => !snapshot || file.term >= snapshot.term || file.last <= snapshot.last)
+  // Start at the snapshot even if older files are still retained.
+  // Beyond it only the same term or a newer one can extend this chain.
+  return visible.filter(file => !snapshot || file === snapshot ||
+    (file.last > snapshot.last && file.term >= snapshot.term))
     .sort((a, b) => a.first < b.first ? -1 : a.first > b.first ? 1 : 0);
 }
 
