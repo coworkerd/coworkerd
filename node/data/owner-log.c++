@@ -144,6 +144,8 @@ class UploadBudget final : public NodeUploadBudget {
     // An inspected survivor can still be proven never published. Disk
     // inspection ends the interruption without changing that evidence.
     bool neverExposed = false, interrupted = false, recovered = false;
+    // A store answer proved this record published while its bytes were
+    // still on loan. Release them when that loan ends.
     bool deferredCoverage = false;
     FlushCheck check = nullptr;
   };
@@ -192,10 +194,18 @@ class UploadBudget final : public NodeUploadBudget {
         --it->second.reservations;
         if (it->second.unused()) node.accounts.erase(it);
       } else if (auto it = node.accounts.find(id); it != node.accounts.end()) {
-        auto pos = it->second.charges.find(number);
-        if (pos != it->second.charges.end()) {
+        auto& account = it->second;
+        auto pos = account.charges.find(number);
+        if (pos == account.charges.end()) return;
+        if (!pos->second.deferredCoverage) {
           pos->second.neverExposed = true;
           pos->second.interrupted = !landed;
+        } else if (!account.fencePending) {
+          // Published, and teardown ends the log's loan. A deletion fence
+          // that still waits on borrows settles the charge itself.
+          node.used -= pos->second.bytes;
+          account.charges.erase(pos);
+          if (account.unused()) node.accounts.erase(it);
         }
       }
     }
@@ -253,6 +263,20 @@ public:
     // Preserve evidence of prior confirmations across the recovery waits.
     if (!account.deleted() && !account.charges.empty() && through <= account.charges.rbegin()->first) {
       account.confirmed = std::max(account.confirmed, through);
+    }
+  }
+
+  void published(const FileKey& key) override {
+    auto& f = key.file;
+    if (!dataRange(f)) return;
+    std::lock_guard lock(mutex);
+    auto it = accounts.find(stream(key.database, f.term));
+    if (it == accounts.end() || it->second.deletion == Deletion::SETTLED) return;
+    auto& charges = it->second.charges;
+    for (auto pos = charges.lower_bound(f.start); pos != charges.end() && pos->first <= f.end; ++pos) {
+      // The answer contradicts any evidence that the record never left.
+      pos->second.deferredCoverage = true;
+      pos->second.neverExposed = pos->second.interrupted = false;
     }
   }
 
@@ -638,11 +662,13 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   };
 
   struct Entry {
+    // Destroyed after the frames, so a hold that returns capacity on
+    // teardown does so only once they are gone.
+    std::unique_ptr<NodeUploadHold> writing;
     std::shared_ptr<const Commit> commit;
     kj::Own<kj::PromiseFulfiller<Confirmation>> reply;
     Ledger::Handle charge;
     uint64_t deadline;
-    std::unique_ptr<NodeUploadHold> writing;
     bool landed = false;
 
     void protect() {
@@ -808,10 +834,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   void settle(uint64_t from) {
     auto through = std::min(covered, flushed);
     from = std::min(from, bucket + 1);
-    // The node settles exact positions, even those it still charges below
-    // the bucket. A log range names them.
+    if (through > bucket) drop(through);
+    // Return capacity only now that no send borrows the frames and the
+    // tail has dropped them. The node settles exact positions, even those
+    // it still charges below the bucket. A log range names them.
     if (from <= through) node.covered({db, {File::SMALL_LOG, from, through, term}});
-    if (through <= bucket) return;
+  }
+
+  void drop(uint64_t through) {
     // The store answered in the live epoch. Expiry between individual
     // client replies cannot undo that coverage or confirm another request.
     advance(through);
@@ -1002,7 +1032,7 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   auto reply = kj::newPromiseAndFulfiller<Confirmation>();
   auto& cache = s.cache.checksums;
   if (delta.count > cache.capacity()) cache.reserve(std::max<size_t>(delta.count, cache.capacity() * 2));
-  s.tail.push_back({commit, kj::mv(reply.fulfiller), hold->charge, deadlineMs, nullptr});
+  s.tail.push_back({nullptr, commit, kj::mv(reply.fulfiller), hold->charge, deadlineMs});
   try {
     s.tail.back().writing = hold->consume(n, actual);
   } catch (...) {
@@ -1043,6 +1073,7 @@ void OwnerLog::uploaded(const FileKey& key) {
   // lease proves no prefix. The end can pass a flush still in progress.
   if (key.database != s.db || f.term != s.term || !dataRange(f) ||
       f.end <= s.covered || f.end > s.last() || f.start > s.covered + 1 || !s.leased()) return;
+  s.node.published(key);
   s.covered = f.end;
   s.settle(f.start);
 }

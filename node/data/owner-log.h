@@ -205,6 +205,12 @@ public:
   // stream closed through the decision. Retry a failed or cancelled fence.
   virtual void confirmed(const Database&, Term, uint64_t through) = 0;
   virtual void covered(const FileKey&) = 0;
+  // A store answer proves its positions published at once, even past the
+  // owner's flushed prefix. Their bytes stay charged while the log keeps
+  // the frames. covered() returns them once the log has retired the sends
+  // and dropped the frames. A hold that ends on teardown returns them too,
+  // unless a deletion fence still waits on borrows.
+  virtual void published(const FileKey&) = 0;
   // Reattach each still-outstanding record once before reopening admission.
   // Duplicate recovery of an existing charge must match without rebilling.
   // After process restart, use NEVER_EXPOSED only with durable evidence
@@ -337,8 +343,9 @@ public:
   // still leased confirms only the file's actual contiguous range. Reject
   // gaps, future positions and late answers from expired epochs. Settle
   // each charge once and notify partners only through this bucket prefix.
-  // A snapshot can end past the flushed prefix. Remember its end and
-  // settle each later flush through it, with its node charge, as it lands.
+  // A snapshot can end past the flushed prefix. Record that proof with
+  // the node at once, remember its end and settle each later flush through
+  // it, with its node charge, as it lands.
   // Before a small log, merged log or snapshot first covers a commit
   // setting an alarm, the uploader makes its hint durable in the bucket
   // (§11). This includes a snapshot covering a still unlogged commit.
