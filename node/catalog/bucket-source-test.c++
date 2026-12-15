@@ -4,7 +4,10 @@
 
 #include <capnp/message.h>
 #include <kj/async-io.h>
+#include <unistd.h>
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -48,6 +51,11 @@ struct Store {
     if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, data.at(name)};
   }
+  kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
+    check(name == key(Marker::BUCKET), "unexpected node fixture write");
+    bool inserted = data.emplace(name, std::move(bytes)).second;
+    co_return CreateResult{inserted, inserted ? 200u : 412u};
+  }
   kj::Promise<std::optional<ListedObject>> headObject(std::string name) {
     if (!data.contains(name)) co_return std::nullopt;
     co_return ListedObject{name, 0, "validator", data.at(name).size()};
@@ -57,7 +65,7 @@ struct Store {
     co_return ObjectResponse{206, data.at(name)};
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
-      std::string delimiter, std::string after) {
+      std::string delimiter = {}, std::string after = {}) {
     if (claims) {
       check(prefix == hostnamePrefix("site.test") && limit == 1000 && delimiter.empty(), "wrong hostname page");
       co_return claims(token, after);
@@ -442,9 +450,14 @@ struct Feed final: ChangeStore, DeploymentInvalidation {
   const std::string a = std::string(16, 'a'), b = std::string(16, 'b');
   std::map<std::string, Change> records;
   bool gapA = false, outage = false, stalled = false;
-  unsigned gaps = 0;
+  unsigned gaps = 0, headReads = 0;
+  std::function<void()> onHeads;
   std::vector<std::string> released;
-  kj::Promise<Cursor> heads() override { co_return Cursor{{a, 1}, {b, 1}}; }
+  kj::Promise<Cursor> heads() override {
+    ++headReads;
+    if (onHeads) onHeads();
+    co_return Cursor{{a, 1}, {b, 1}};
+  }
   kj::Promise<Cursor> firstKept() override { return heads(); }
   kj::Promise<Hint> lookup(ChangeKey k) override {
     check(k.sequence > 1, "replayed startup history");
@@ -464,14 +477,44 @@ struct Feed final: ChangeStore, DeploymentInvalidation {
   void release(const std::string& id) noexcept override { released.push_back(id); }
 };
 
+struct Stack {
+  std::filesystem::path directory;
+  Bucket proposal = newBucket(integration::FORMAT);
+  MemberFeatures local{"node", proposal.clusterId, {}};
+
+  Stack(Store& store, kj::WaitScope& wait) {
+    struct Exclusive final: integration::SetupExclusion<Store> {
+      explicit Exclusive(Store& store): store(store) {}
+      bool heldFor(const Store& other) const override { return &store == &other; }
+      Store& store;
+    } exclusive(store);
+    integration::SetupStore setup(store, exclusive);
+    MemberFeatures tool{"setup", proposal.clusterId, {}, MemberFeatures::TOOL};
+    check(!integration::setup(setup, tool).wait(wait), "failed to set up node fixture");
+    auto name = (std::filesystem::temp_directory_path() / "catalog-stack-XXXXXX").string();
+    check(::mkdtemp(name.data()) != nullptr, "failed to create fresh test directory");
+    directory = name;
+  }
+  ~Stack() {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(Stack);
+};
+
 struct Node: Fixture {
   Feed feed;
+  Stack stack;
+  integration::SetupStore<Store> markers{store};
+  integration::NodeBucket bucket{markers, stack.proposal, stack.local, stack.directory};
   data::NamespaceRevocations revoked;
   std::vector<std::string> installed;
   LiveCatalog<Store> live;
   const std::string host = "site.test", hint = key(HostnameKey{host, {}});
   explicit Node(kj::WaitScope& wait, CatalogLimits limits = {4, 8, 100, 100, 2500, 10})
-      : live(source, limits, "entry.test", feed, startAtHeads(feed).wait(wait), revoked, feed,
+      : stack(store, wait),
+        live(bucket, source, limits, "entry.test", feed, LiveCatalog<Store>::checkedHeads(bucket, feed).wait(wait),
+            revoked, feed,
             [this](auto work) {
     for (auto& item: work) installed.push_back(item->revision->view()->manifest.tenantId);
   }) {
@@ -488,6 +531,168 @@ struct Node: Fixture {
   auto route(kj::WaitScope& wait) { return live.prepare("SITE.TEST.:443", "/asset?rev=1").wait(wait); }
   auto report() { return deploymentSummary(live.deployment(), 8, 0, {1, "digest"}).value(); }
 };
+
+template <typename F>
+void refusedBucket(F run) {
+  try { run(); }
+  catch (const kj::Exception&) { return; }
+  throw std::runtime_error("accepted an unchecked node bucket");
+}
+
+void nodeIdentity(kj::WaitScope& wait) {
+  Store objects;
+  Stack stack(objects, wait);
+  const auto pin = stack.directory / "cluster-id";
+  auto saved = [&] {
+    std::ifstream in(pin, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+  Feed changes;
+  integration::SetupStore reader(objects);
+  for (unsigned mismatch = 0; mismatch < 4; ++mismatch) {
+    auto proposed = stack.proposal;
+    auto local = stack.local;
+    if (mismatch == 0) ++proposed.format;
+    if (mismatch == 1) local.clusterId = newBucket(proposed.format).clusterId;
+    if (mismatch == 2) local.role = MemberFeatures::TOOL;
+    if (mismatch == 3) local.memberId.clear();
+    refusedBucket([&] { integration::NodeBucket invalid(reader, proposed, local, stack.directory); });
+  }
+
+  integration::NodeBucket node(reader, stack.proposal, stack.local, stack.directory);
+  refusedBucket([&] { node.checked(); });
+  auto start = [&] { LiveCatalog<Store>::checkedHeads(node, changes).wait(wait); };
+  const auto marker = key(Marker::BUCKET);
+  objects.errors[marker] = {503, {}};
+  refusedBucket(start);
+  check(!node.stopped() && !changes.headReads && !std::filesystem::exists(pin),
+      "an unavailable startup read pinned the directory or stopped retries");
+  objects.errors.clear();
+  auto feature = key(FeatureKey{"future"});
+  objects.data[feature] = encodeFeature({"future", Feature::MUST_UNDERSTAND, integration::FORMAT});
+  refusedBucket(start);
+  check(node.stopped() && !changes.headReads && !std::filesystem::exists(pin),
+      "pinned before completing the feature check");
+  objects.data.erase(feature);
+  auto before = objects.reads;
+  refusedBucket(start);
+  check(objects.reads == before, "stopped node touched storage");
+
+  auto boot = [&](Store& store, const Stack& expected) {
+    integration::SetupStore fresh(store);
+    integration::NodeBucket next(fresh, expected.proposal, expected.local, stack.directory);
+    LiveCatalog<Store>::checkedHeads(next, changes).wait(wait);
+    check(next.checked() == expected.proposal, "startup changed the proposal");
+  };
+  boot(objects, stack);
+  boot(objects, stack);
+  check(saved() == stack.proposal.clusterId && changes.headReads == 2, "did not retain the directory binding");
+  Store other;
+  Stack second(other, wait);
+  refusedBucket([&] { boot(other, second); });
+  check(saved() == stack.proposal.clusterId && changes.headReads == 2, "replaced another cluster's binding");
+  for (auto bytes: {std::string(), stack.proposal.clusterId.substr(0, 31), stack.proposal.clusterId + "0"}) {
+    std::ofstream(pin, std::ios::binary) << bytes;
+    refusedBucket([&] { boot(objects, stack); });
+    check(saved() == bytes && changes.headReads == 2, "adopted a corrupt cluster binding");
+  }
+  std::filesystem::remove(pin);
+  auto outside = second.directory / "external";
+  std::ofstream(outside, std::ios::binary) << stack.proposal.clusterId;
+  std::filesystem::create_symlink(outside, pin);
+  refusedBucket([&] { boot(objects, stack); });
+}
+
+void stoppedStartup(kj::WaitScope& wait) {
+  for (auto step: {0, 1, 2, 3, 4}) {
+    Store store;
+    Stack stack(store, wait);
+    integration::SetupStore reader(store);
+    integration::NodeBucket bucket(reader, stack.proposal, stack.local, stack.directory);
+    Source source(store);
+    Feed feed;
+    data::NamespaceRevocations revoked;
+    store.publish(active("default"));
+    if (step == 0) feed.onHeads = [&] { bucket.stop(); };
+    auto start = [&] {
+      auto heads = LiveCatalog<Store>::checkedHeads(bucket, feed).wait(wait);
+      check(step != 0, "returned change heads after a stop");
+      if (step == 1) bucket.stop();
+      LiveCatalog<Store> live(bucket, source, defaultCatalogLimits(100), "entry.test", feed,
+          std::move(heads), revoked, feed, [&](auto) {
+        // Stop after default was installed, just before start() resumes.
+        if (step == 4) bucket.stop();
+      });
+      check(step != 1, "constructed a catalog after a stop");
+      if (step == 2) live.invalidBucket();
+      if (step == 3) store.beforeGet = [&](const std::string&) { live.invalidBucket(); };
+      live.start().wait(wait);
+    };
+    refusedBucket(start);
+    check(bucket.stopped() && store.reads.contains(key(TenantIdKey{"default", false})) == (step >= 3),
+        "unexpected system tenant read across a stop");
+  }
+}
+
+void markerChecks(kj::WaitScope& wait) {
+  const auto marker = key(Marker::BUCKET);
+  const auto feature = key(FeatureKey{"future"});
+  Node n(wait);
+  auto held = std::get<RuntimeRequest>(n.route(wait));
+  auto& live = n.live;
+  auto& store = n.store;
+  auto term = [&] { live.checkMarker().wait(wait); };
+  auto periodic = [&] { live.recheckDue().wait(wait); };
+  auto before = store.reads[marker];
+  term();
+  periodic();
+  check(store.reads[marker] == before + 4, "term or periodic check reused marker evidence");
+  store.errors[marker] = {503, {}};
+  refusedBucket(term);
+  check(!n.bucket.stopped() && std::holds_alternative<RuntimeRequest>(n.route(wait)),
+      "transport failure stopped warm reads");
+  store.errors.clear();
+  store.data[feature] = encodeFeature({"future", Feature::MAY_IGNORE, integration::FORMAT});
+  term();
+  store.data[feature] = encodeFeature({"future", Feature::MUST_UNDERSTAND, integration::FORMAT});
+  refusedBucket(periodic);
+  store.data.erase(feature);
+  refusedBucket(term);
+  check(live.health().status() == AvailabilityStatus::STOPPED &&
+      std::get<Refusal>(n.route(wait)).status == 503 && held.worker() == "site", "lost the marker fence");
+
+  for (unsigned fault = 0; fault < 5; ++fault) {
+    Node bad(wait);
+    auto& data = bad.store.data;
+    if (fault == 0) data.erase(marker);
+    if (fault == 1) data[marker] = "{";
+    if (fault == 2) data[key(Marker::LEGACY_ROOT)] = "legacy";
+    if (fault == 3) data[key(Marker::LEGACY_CLUSTER)] = "legacy";
+    if (fault == 4) data[feature] = "{}";
+    refusedBucket([&] { bad.live.checkMarker().wait(wait); });
+    check(bad.live.health().status() == AvailabilityStatus::STOPPED, "invalid marker did not stop admission");
+  }
+
+  // Hold the last legacy GET, after both reads of the accepted identity.
+  Node race(wait);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto last = key(Marker::LEGACY_ROOT);
+  unsigned reads = 0;
+  race.store.beforeGet = [&](const std::string& name) {
+    if (name == last && ++reads == 2) {
+      race.store.delay = name;
+      race.store.gate = &gate.promise;
+    }
+  };
+  auto old = race.bucket.checkMarker();
+  check(!old.poll(wait) && !race.store.gate, "marker race did not suspend");
+  race.store.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+  refusedBucket([&] { race.live.checkMarker().wait(wait); });
+  gate.fulfiller->fulfill();
+  refusedBucket([&] { old.wait(wait); });
+  refusedBucket([&] { race.bucket.checked(); });
+  check(race.live.health().status() == AvailabilityStatus::STOPPED, "late check revived the catalog");
+}
 
 void delayedRefresh(kj::WaitScope& wait) {
   Node n(wait);
@@ -572,6 +777,7 @@ void liveAdmission(kj::WaitScope& wait) {
       live.health().status() == AvailabilityStatus::HEALTHY && !live.consumers().current("a") &&
       !live.deployment().hostname(n.host, 2500), "eviction left stale status or retained route");
   live.invalidBucket();
+  check(n.bucket.stopped(), "catalog stop left the node bucket usable");
   before = n.store.reads;
   check(live.health().status() == AvailabilityStatus::STOPPED &&
       std::get<Refusal>(n.route(wait)).code == "STORAGE_UNAVAILABLE" && before == n.store.reads &&
@@ -943,6 +1149,7 @@ void restartBurst(int argc, char** argv) {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
   Store store;
+  Stack stack(store, wait);
   std::map<std::string, uint16_t> ports;
   std::vector<std::string> ids;
   for (int i = 2; i < argc; i += 3) {
@@ -964,12 +1171,16 @@ void restartBurst(int argc, char** argv) {
     Source source(store);
     Feed feed;
     data::NamespaceRevocations revoked;
-    LiveCatalog<Store> live(source, limits, "entry.test", feed, startAtHeads(feed).wait(wait),
-        revoked, feed, [](auto) {});
     store.reads.clear();
     store.directories.clear();
+    integration::SetupStore reader(store);
+    integration::NodeBucket bucket(reader, stack.proposal, stack.local, stack.directory);
+    auto heads = LiveCatalog<Store>::checkedHeads(bucket, feed).wait(wait);
+    LiveCatalog<Store> live(bucket, source, limits, "entry.test", feed, std::move(heads),
+        revoked, feed, [](auto) {});
     live.start().wait(wait);
-    check(store.directories == std::vector<std::string>(2, manifestsPrefix("default")), "eager restart");
+    check(store.directories == std::vector<std::string>{featuresPrefix(), manifestsPrefix("default"),
+        manifestsPrefix("default")}, "eager or unchecked restart");
     RestartGateway gateway(*io.provider, live, ports);
     auto gate = kj::newPromiseAndFulfiller<void>();
     store.delay = key(TenantIdKey{ids[1], false});
@@ -1175,6 +1386,9 @@ int main(int argc, char** argv) {
   claimedRoute(wait);
   namespaceReads(wait);
   namespacePins(wait);
+  nodeIdentity(wait);
+  stoppedStartup(wait);
+  markerChecks(wait);
   delayedRefresh(wait);
   liveAdmission(wait);
   requiredPolicy(wait);

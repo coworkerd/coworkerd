@@ -1046,6 +1046,18 @@ reaches this bound when a future extension nests 127 containers inside one of th
 Every setup draws exactly 16 bytes. The format number changes only by a format decision, so traffic cannot
 exhaust it.
 
+The node's data directory has a local file with one field.
+
+| File | Field | Value |
+| --- | --- | --- |
+| `cluster-id` | Cluster id | The 32 lowercase hexadecimal bytes of `clusterId`, without quotes or a newline |
+
+On first join, verify the marker and features before creating the file exclusively.
+At every start, check any existing file against the verified cluster id and flush
+the file and its directory before reading change heads or serving requests.
+A truncated file, extra bytes or another id stops startup. Never overwrite the
+binding. The separate membership registration check still applies.
+
 Setup needs a fresh bucket reserved for setup writers. Before checking for an empty prefix, exclude other
 writers (including old programs) and drain any writes already sent. Keep them excluded until outstanding
 setup requests are settled, even if the caller disconnects. Competing initializers may race for the single

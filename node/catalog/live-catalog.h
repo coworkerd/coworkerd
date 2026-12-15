@@ -4,6 +4,7 @@
 #include "bucket-source.h"
 #include "deployment-handoff.h"
 #include "runtime-consumers.h"
+#include "state/node-bucket.h"
 #include "../invocation-rejection.h"
 
 #include <kj/debug.h>
@@ -18,7 +19,7 @@ inline CatalogLimits defaultCatalogLimits(uint64_t recheckMs, uint64_t maxTenant
   return {maxTenants, 512, windowMs, maxTenants, windowMs, recheckMs};
 }
 
-// One per node on the control loop. Supply the same startAtHeads result
+// One per node on the control loop. Supply the same checkedHeads result
 // to the catalog and the single change reader before loading default.
 // The caller owns the timer, writer discovery cadence and shutdown.
 template <typename Objects>
@@ -28,10 +29,19 @@ public:
   // Queue runtime work without waiting or reentering the catalog.
   using Updates = std::function<void(std::vector<RuntimeTicket>)>;
 
-  LiveCatalog(BucketSource<Objects>& source, CatalogLimits limits, std::string defaultHost,
+  static kj::Promise<state::Cursor> checkedHeads(state::integration::NodeBucket& bucket,
+      state::ChangeStore& changes) {
+    co_await bucket.checkMarker();
+    auto heads = co_await state::startAtHeads(changes);
+    bucket.checked();
+    co_return heads;
+  }
+
+  LiveCatalog(state::integration::NodeBucket& bucket, BucketSource<Objects>& source,
+      CatalogLimits limits, std::string defaultHost,
       state::ChangeStore& changes, state::Cursor heads, data::NamespaceRevocations& revoked,
       DeploymentInvalidation& cache, Updates updates)
-      : source(source), limits(limits), defaultHost(std::move(defaultHost)), cache(cache),
+      : bucket(bucket), source(source), limits(limits), defaultHost(std::move(defaultHost)), cache(cache),
         updates(std::move(updates)), progress(heads),
         catalog(source, limits, this->defaultHost, source.contentGraph(), this),
         binding(source, catalog, revoked), dependencies(catalog),
@@ -39,13 +49,16 @@ public:
             [this] { return catalog.missRetryAfterMs(); }),
         reader(changes, std::move(heads), [this](state::Changes part) { return deliver(std::move(part)); }) {
     KJ_REQUIRE(bool(this->updates), "missing runtime update queue");
+    bucket.checked();
   }
   KJ_DISALLOW_COPY_AND_MOVE(LiveCatalog);
 
   kj::Promise<void> start() {
     KJ_REQUIRE(!starting, "catalog already started");
+    bucket.checked();
     starting = true;
     co_await catalog.start(reader.applied());
+    bucket.checked();
     ready = true;
   }
 
@@ -54,7 +67,23 @@ public:
   RuntimeConsumers& consumers() { return runtime; }
   const DeploymentProgress& deployment() const { return progress; }
   const Availability& health() const { return availability; }
-  void invalidBucket() { availability.pollFinished(PollOutcome::INVALID_BUCKET); }
+  void invalidBucket() {
+    bucket.stop();
+    availability.pollFinished(PollOutcome::INVALID_BUCKET);
+  }
+
+  // Also bind this to the data plane's per-attempt marker callback.
+  // A late success cannot undo a stop observed by another check.
+  kj::Promise<void> checkMarker() {
+    KJ_REQUIRE(running(), "catalog stopped");
+    try {
+      co_await bucket.checkMarker();
+    } catch (...) {
+      if (bucket.stopped()) invalidBucket();
+      throw;
+    }
+    KJ_REQUIRE(running(), "catalog stopped");
+  }
 
   // The caller defers a tick that overlaps a poll. A successful tick
   // says nothing about either an outstanding or a failed resident load.
@@ -73,8 +102,8 @@ public:
   }
 
   kj::Promise<void> recheckDue() {
-    KJ_REQUIRE(running(), "catalog stopped");
-    return catalog.recheckDue();
+    co_await checkMarker();
+    co_await catalog.recheckDue();
   }
 
   // Use at the accepting loop before selecting an asset or dispatching
@@ -111,6 +140,7 @@ public:
   }
 
 private:
+  state::integration::NodeBucket& bucket;
   BucketSource<Objects>& source;
   CatalogLimits limits;
   std::string defaultHost;
@@ -128,7 +158,7 @@ private:
   bool starting = false, ready = false, polling = false;
   kj::TaskSet tasks{*this};
 
-  bool running() const { return ready && availability.status() != AvailabilityStatus::STOPPED; }
+  bool running() const { return ready && !bucket.stopped() && availability.status() != AvailabilityStatus::STOPPED; }
 
   kj::Promise<void> deliver(state::Changes part) {
     KJ_REQUIRE(running(), "catalog stopped during poll");
