@@ -12,7 +12,9 @@ struct TenantCreation {
   void initialize(state::Manifest&) const;
 };
 TenantCreation tenantCreation(json::Json::Reader);
-void applyManifestQuotas(state::ManifestQuotas&, json::Json::Reader);
+// Pass the original quotas object from the request. Decoding into a
+// JsonValue first would lose the spelling of numbers near a limit.
+void applyManifestQuotas(state::ManifestQuotas&, std::string_view quotaJson);
 std::string tenantApiJson(const state::Manifest&, const InventoryAccess&);
 
 // Pass decoded query values. Only the empty output cursor ends a scan.

@@ -119,6 +119,10 @@ Read `tenant.id` from the response. The optional note can repeat and never selec
 For v1 compatibility, a supplied `name` means the id. Supplying both with different values is
 invalid. Existing name fields in tenant replies carry the id.
 
+Supply each quota once as a positive integer. Quotas can reach 18,446,744,073,709,551,615
+unless a field has a lower limit. Use a JSON reader that preserves unsigned 64-bit integers.
+A fractional or out-of-range value rejects the entire change.
+
 Retry with the same supplied id. A live reservation with no manifest resumes at revision 1.
 Only the writer that creates that revision wins. An existing manifest means “already exists”.
 Deleted ids stay unavailable. **Retrying the second example without an id can create another

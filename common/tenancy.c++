@@ -15,14 +15,16 @@ using namespace json;
 namespace {
 bool lowerAlnum(unsigned char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); }
 
-// A JSON integer field: absent or null gives `fallback`; otherwise a non-negative integer below 2^53.
-uint64_t number(Json::Reader object, const char* name, uint64_t fallback = 0) {
-  auto value = field(object, name);
-  if (value.isNull()) return fallback;
+uint64_t nonnegativeInteger(Json::Reader value, const char* name) {
   KJ_REQUIRE(value.isNumber() && std::isfinite(value.getNumber()) && value.getNumber() >= 0 &&
       value.getNumber() < 9007199254740992.0 && std::floor(value.getNumber()) == value.getNumber(),
       "expected a non-negative integer", name);
   return static_cast<uint64_t>(value.getNumber());
+}
+// A JSON integer field: absent or null gives `fallback`; otherwise a non-negative integer below 2^53.
+uint64_t number(Json::Reader object, const char* name, uint64_t fallback = 0) {
+  auto value = field(object, name);
+  return value.isNull() ? fallback : nonnegativeInteger(value, name);
 }
 double decimal(Json::Reader object, const char* name) {
   auto value = field(object, name);
@@ -143,28 +145,29 @@ static std::string quotasJson(const TenantQuotas& quotas, std::optional<uint64_t
   return out + '}';
 }
 std::string tenantQuotasJson(const TenantQuotas& quotas) { return quotasJson(quotas, std::nullopt); }
-void applyTenantQuotas(TenantQuotas& quotas, Json::Reader object, uint64_t* secretBytes) {
-  KJ_REQUIRE(object.isObject(), "quotas is an object");
-  for (auto entry : object.getObject()) {
-    const std::string name = entry.getName().cStr();
-    if (secretBytes && name == "secretBytes") {
-      auto value = number(object, "secretBytes");
-      KJ_REQUIRE(value > 0, "secretBytes must be a positive integer");
-      *secretBytes = value;
-      continue;
-    }
-    auto found = std::find_if(std::begin(QUOTA_FIELDS), std::end(QUOTA_FIELDS), [&](const auto& f) { return name == f.name; });
-    KJ_REQUIRE(found != std::end(QUOTA_FIELDS), "unknown quota", name.c_str());
-    const auto value = number(object, name.c_str());
-    KJ_REQUIRE(value > 0, "a quota is a positive integer", name.c_str());
-    if (name == "logLinesPerSecond" || name == "maxWorkerCpuMs" || name == "maxWorkerMemoryMiB") {
-      KJ_REQUIRE(value <= 4294967295ull, "quota too large", name.c_str());
-    }
-    if (name == "logBufferBytes") {
-      KJ_REQUIRE(value >= 4096, "logBufferBytes is at least 4096", name.c_str());
-    }
-    quotas.*(found->field) = value;
+void setTenantQuota(TenantQuotas& quotas, const std::string& name, uint64_t value) {
+  auto found = std::find_if(std::begin(QUOTA_FIELDS), std::end(QUOTA_FIELDS), [&](const auto& f) { return name == f.name; });
+  KJ_REQUIRE(found != std::end(QUOTA_FIELDS), "unknown quota", name.c_str());
+  KJ_REQUIRE(value > 0, "a quota is a positive integer", name.c_str());
+  if (name == "logLinesPerSecond" || name == "maxWorkerCpuMs" || name == "maxWorkerMemoryMiB") {
+    KJ_REQUIRE(value <= 4294967295ull, "quota too large", name.c_str());
   }
+  if (name == "logBufferBytes") {
+    KJ_REQUIRE(value >= 4096, "logBufferBytes is at least 4096", name.c_str());
+  }
+  quotas.*(found->field) = value;
+}
+
+void applyTenantQuotas(TenantQuotas& quotas, Json::Reader object) {
+  KJ_REQUIRE(object.isObject(), "quotas is an object");
+  auto candidate = quotas;
+  std::set<std::string> seen;
+  for (auto entry : object.getObject()) {
+    const std::string name(entry.getName().begin(), entry.getName().size());
+    KJ_REQUIRE(seen.insert(name).second, "duplicate quota", name.c_str());
+    setTenantQuota(candidate, name, nonnegativeInteger(entry.getValue(), name.c_str()));
+  }
+  quotas = candidate;
 }
 
 bool hostnameValid(const std::string& host) {

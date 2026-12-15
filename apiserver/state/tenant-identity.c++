@@ -1,8 +1,10 @@
 #include "tenant-identity.h"
 
+#include <capnp/message.h>
 #include <kj/debug.h>
 
 #include <charconv>
+#include <set>
 
 namespace coworkerd::control {
 namespace {
@@ -48,9 +50,70 @@ void TenantCreation::initialize(state::Manifest& m) const {
   m.note = note;
 }
 
-void applyManifestQuotas(state::ManifestQuotas& quotas, json::Json::Reader body) {
+namespace {
+// The JSON decoder has checked the grammar. Move the decimal point in
+// decimal digits so 30.0 and 3e1 still work, but 29.999999999999999 fails.
+uint64_t exactQuota(std::string_view token, kj::StringPtr name) {
+  auto e = token.find_first_of("eE");
+  auto significand = token.substr(0, e);
+  auto dot = significand.find('.');
+  auto whole = significand.substr(0, dot);
+  auto fraction = dot == token.npos ? std::string_view{} : significand.substr(dot + 1);
+  KJ_REQUIRE(!whole.empty() && whole.front() != '-' && (whole.size() == 1 || whole.front() != '0') &&
+      (dot == token.npos || !fraction.empty()), "invalid quota", name);
+  int64_t exponent = 0;
+  if (e != token.npos) {
+    auto power = token.substr(e + 1);
+    if (power.starts_with('+')) power.remove_prefix(1);
+    auto end = power.data() + power.size();
+    auto [p, ec] = std::from_chars(power.data(), end, exponent);
+    KJ_REQUIRE(ec == std::errc{} && p == end, "invalid quota exponent", name);
+  }
+  std::string digits(whole);
+  digits += fraction;
+  auto first = digits.find_first_not_of('0');
+  auto last = digits.find_last_not_of('0');
+  KJ_REQUIRE(first != digits.npos, "quota must be positive", name);
+  // At most 20 significant and trailing digits fit an unsigned 64-bit value.
+  auto point = static_cast<int64_t>(whole.size());
+  KJ_REQUIRE(exponent > static_cast<int64_t>(last) - point &&
+      exponent <= static_cast<int64_t>(first) + 20 - point, "expected a positive integer quota", name);
+  digits.resize(point + exponent, '0');
+  uint64_t result;
+  auto end = digits.data() + digits.size();
+  auto [p, ec] = std::from_chars(digits.data() + first, end, result);
+  KJ_REQUIRE(ec == std::errc{} && p == end, "quota out of range", name);
+  return result;
+}
+}  // namespace
+
+void applyManifestQuotas(state::ManifestQuotas& quotas, std::string_view quotaJson) {
+  capnp::MallocMessageBuilder message;
+  auto object = message.initRoot<json::Json>();
+  capnp::JsonCodec().decodeRaw(kj::arrayPtr(quotaJson.data(), quotaJson.size()), object);
+  KJ_REQUIRE(object.isObject(), "quotas is an object");
   auto candidate = quotas;
-  applyTenantQuotas(candidate, body, &candidate.secretBytes);
+  std::set<std::string> seen;
+  for (auto entry: object.asReader().getObject()) {
+    auto key = entry.getName();
+    std::string name(key.begin(), key.size());
+    KJ_REQUIRE(seen.insert(name).second, "duplicate quota", key);
+    KJ_REQUIRE(entry.getValue().isNumber(), "expected a positive integer quota", key);
+    // Quotas is a flat object of numbers. No accepted key contains a colon,
+    // so each separator starts the next value, in decoder order.
+    auto colon = quotaJson.find(':');
+    KJ_REQUIRE(colon != quotaJson.npos && name.find(':') == name.npos, "invalid quota", key);
+    quotaJson.remove_prefix(colon + 1);
+    auto start = quotaJson.find_first_not_of(" \t\r\n");
+    KJ_REQUIRE(start != quotaJson.npos, "missing quota", key);
+    quotaJson.remove_prefix(start);
+    auto end = quotaJson.find_first_of(" \t\r\n,}");
+    KJ_REQUIRE(end != quotaJson.npos, "incomplete quota", key);
+    auto value = exactQuota(quotaJson.substr(0, end), key);
+    quotaJson.remove_prefix(end);
+    if (name == "secretBytes") candidate.secretBytes = value;
+    else setTenantQuota(candidate, name, value);
+  }
   quotas = candidate;
 }
 
