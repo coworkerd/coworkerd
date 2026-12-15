@@ -383,6 +383,9 @@ void notFoundCodes(kj::WaitScope& wait) {
     auto error = kj::runCatchingExceptions(operation);
     return error != kj::none && isStorageFailure(KJ_REQUIRE_NONNULL(error));
   };
+  // The last body has NoSuchKey outside <Code>. Only the parsed code counts.
+  const std::array<std::string, 3> inconclusive{"<Error><Code>NoSuchBucket</Code></Error>", "",
+      "<Error><Message>NoSuchKey</Message></Error>"};
   check(!verify(store, a, SCOPE, 2).wait(wait), "accepted a revoked key");
   for (bool revoked : {false, true}) {
     state::CredentialKey key{TENANT, a.keyId, revoked};
@@ -392,11 +395,21 @@ void notFoundCodes(kj::WaitScope& wait) {
     objects.notFound = name(a, revoked);
     objects.notFoundBody = "<Error><Code>NoSuchKey</Code></Error>";
     check(!found(), "NoSuchKey must read as absent");
-    for (auto body : {"<Error><Code>NoSuchBucket</Code></Error>", ""}) {
+    for (auto& body : inconclusive) {
       objects.notFoundBody = body;
       check(failed(verifyA), "verification passed an inconclusive 404");
       check(failed([&] { found(); }), "an inconclusive 404 read as absent");
     }
+  }
+  // The tenant stays active. A listing reads the key, then its mark: a failed
+  // mark read must fail the page rather than list the revoked key as live.
+  objects.notFound = name(a, true);
+  for (auto& body : inconclusive) {
+    objects.notFoundBody = body;
+    std::optional<CredentialPage> page;
+    ListingProgress progress;
+    check(failed([&] { page = listCredentials(store, TENANT, 2, {}, progress).wait(wait); }) && !page,
+        "listed a revoked key as live over an inconclusive 404");
   }
 }
 
