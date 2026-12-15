@@ -60,6 +60,18 @@ void codec() {
   fails([&] { decodeUsageRecord(row, "{\"extra\":\"\n\"," + body.substr(1)); });
   fails([&] { decodeUsageRecord(proof, evidence + '\0'); });
   fails([&] { decodeUsageRecord(row, R"({"extra":[1],)" + edit("format", "1.00000000000000001").substr(1)); });
+  // Read the version first even when the time tokens precede it.
+  auto reordered = [&](std::string cpu, std::string isolate) {
+    return R"({"cpuMs":)" + cpu + R"(,"isolateMs":)" + isolate + "," +
+        evidence.substr(1, evidence.find(R"(,"cpuMs")") - 1) + "}";
+  };
+  auto zero = decodeUsageRecord(proof, reordered("-0.00e-400", "0"));
+  check(zero.cpuMs == 0 && zero.isolateMs == 0, "rejected exact negative zero");
+  fails([&] { decodeUsageRecord(proof, reordered("-1e-400", "0")); });
+  fails([&] { decodeUsageRecord(proof, reordered("0", "-1e-400")); });
+  for (auto name: {"cpuMs", "isolateMs"}) {
+    fails([&] { decodeUsageRecord(row, edit(name, "-1e-400")); });
+  }
   for (auto bad: {"2", "1.00000000000000001", "\"1\"", "1e1", "true"})
     fails([&] { decodeUsageRecord(row, edit("format", bad)); });
   for (auto name: {"format", "nodeId", "tenantId", "hour", "revision", "requests", "logLines", "egressBytes",

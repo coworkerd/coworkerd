@@ -41,9 +41,14 @@ uint64_t integer(json::Json::Reader value) {
   return count;
 }
 
-double milliseconds(json::Json::Reader value) {
+double milliseconds(json::Json::Reader value, const NumberTokens& tokens) {
   requireStorage(value.isNumber() && std::isfinite(value.getNumber()) && value.getNumber() >= 0,
       "invalid usage time");
+  // A negative nonzero value may underflow to zero in the decoder.
+  if (value.getNumber() == 0) {
+    auto token = tokens(value);
+    requireStorage(!token.starts_with('-') || exactInteger(token) == 0, "negative usage time");
+  }
   return value.getNumber();
 }
 
@@ -77,7 +82,7 @@ UsageCounts decode(const Id& id, std::string_view bytes) {
     requireStorage(index("revision", false) == fields.size(), "replacement cannot serve as proof");
   }
   return {integer(get("requests")), integer(get("logLines")), integer(get("egressBytes")),
-      milliseconds(get("cpuMs")), milliseconds(get("isolateMs"))};
+      milliseconds(get("cpuMs"), *tokens), milliseconds(get("isolateMs"), *tokens)};
 }
 }  // namespace
 
