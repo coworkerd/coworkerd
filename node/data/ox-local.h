@@ -27,7 +27,9 @@ struct ProbeSlot final: LocalDatabase {
   std::optional<File> answeredCut() const override { return answered; }
   std::optional<LocalCheckpoint> checkpointed;
   std::optional<LocalCheckpoint> recorded() override { return checkpointed; }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
+  std::function<kj::Promise<std::optional<PinnedImage>>(LocalPosition)> reopen = {};
+  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition point) override {
+    if (reopen) return reopen(point);
     return std::optional<PinnedImage>{};
   }
   void reset() override { KJ_FAIL_REQUIRE("worker stages the private image"); }

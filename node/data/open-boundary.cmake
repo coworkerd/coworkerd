@@ -1,10 +1,10 @@
 target_sources(coworkerd-node PRIVATE node/data/open-boundary.c++ node/data/open-image.c++
-  node/data/replay-job.c++ node/data/node-opening.c++ node/data/writer-admission.c++ node/data/writer-frames.c++)
+  node/data/replay-job.c++ node/data/cached-position.c++ node/data/node-opening.c++ node/data/writer-admission.c++ node/data/writer-frames.c++)
 target_sources(coworkerd-durable-channel-test PRIVATE node/data/lazy-open.c++
   node/data/open-boundary.c++ node/data/open-image.c++
   node/data/node-opening.c++ node/data/facet-registry.c++ node/data/writer-admission.c++ node/data/writer-frames.c++
   node/data/owner-log.c++ node/data/commit-guard.c++ node/data/uploader.c++ node/data/append-transfer.c++
-  node/data/replay-job.c++ node/data/recovered-position.c++ node/data/read-rules.c++
+  node/data/replay-job.c++ node/data/cached-position.c++ node/data/recovered-position.c++ node/data/read-rules.c++
   node/data/bucket-history.c++ node/data/upload-pruning.c++)
 target_link_libraries(coworkerd-durable-channel-test PRIVATE coworkerd-ltx)
 
@@ -22,7 +22,7 @@ target_link_libraries(coworkerd-data-ox-open PRIVATE coworkerd-data-bucket-histo
 add_dependencies(check coworkerd-data-ox-open)
 
 add_executable(coworkerd-data-opening-image-test EXCLUDE_FROM_ALL
-  node/data/opening-image-test.c++ node/data/lazy-open.c++ node/data/replay-job.c++
+  node/data/opening-image-test.c++ node/data/lazy-open.c++ node/data/replay-job.c++ node/data/cached-position.c++
   node/data/open-image.c++ node/data/open-boundary.c++
   node/data/recovered-position.c++ node/data/upload-pruning.c++
   "${GENERATED_DIR}/peer-messages.capnp.h")

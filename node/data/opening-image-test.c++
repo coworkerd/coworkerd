@@ -9,12 +9,13 @@
 #include <map>
 #include <random>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
-constexpr Term term{WRITE_GENERATION, 8};
+constexpr Term term{WRITE_GENERATION, 8}, old{WRITE_GENERATION, 7};
 const File cut{File::CUT, 1, 1, term};
 
 struct Source {
@@ -34,11 +35,15 @@ struct Inputs final: kj::HttpService {
   bool changeBeforeHead = false, forbidden = false, wrongSize = false, weak = false;
   bool quote = false, denyHead = false;
 
-  Inputs() {
+  bool returning;
+  std::string firstImage;
+  uint64_t firstSum = 0;
+
+  explicit Inputs(bool returning): returning(returning) {
     auto format = ltx::codec().outputFormat();
     std::mt19937 generator(9);
     for (uint64_t i: {1, 2}) {
-      auto& file = files[key(FileKey{db, {File::SMALL_LOG, i, i, term}})];
+      auto& file = files[key(FileKey{db, {File::SMALL_LOG, i, i, returning ? old : term}})];
       // Larger than the page stream and several conditional ranges.
       constexpr uint32_t size = 4096, count = 100;
       expected.resize(size * count);
@@ -52,6 +57,10 @@ struct Inputs final: kj::HttpService {
       ltx::codec().write({format.version, format.flags, size, count, i, i, post, 1000},
           next, pages, [&](auto bytes) { file.bytes += bytes; });
       post = next;
+      if (i == 1 && returning) {
+        firstImage = expected;
+        firstSum = post;
+      }
     }
   }
 
@@ -60,7 +69,12 @@ struct Inputs final: kj::HttpService {
     ++scans;
     ObjectListingPage page;
     page.dateUnixMs = 5000;
-    page.objects.push_back({key(FileKey{db, cut}), 1, "cut", 10});
+    if (returning) {
+      page.objects.push_back({key(FileKey{db, {File::CUT, 1, 1, old}}), 1, "old", 10});
+      page.objects.push_back({key(FileKey{db, {File::CUT, 3, 3, term, old}}), 1, "cut", 10});
+    } else {
+      page.objects.push_back({key(FileKey{db, cut}), 1, "cut", 10});
+    }
     for (auto& [name, file]: files)
       page.objects.push_back({name, 1000, quote ? "\"" + file.tag() + "\"" : file.tag(),
           file.bytes.size() + wrongSize});
@@ -130,7 +144,10 @@ struct Test {
   std::optional<kj::PromiseFulfillerPair<void>> pause;
   std::weak_ptr<const Database> pending;
 
-  explicit Test(kj::AsyncIoContext& io): io(io),
+  std::filesystem::path directory = std::filesystem::temp_directory_path();
+  unsigned batches = 0;
+  std::optional<LocalPosition> reused;
+  explicit Test(kj::AsyncIoContext& io, bool returning = false): io(io), source(returning),
       listener(io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen()),
       server(io.provider->getTimer(), source.table, source),
       serve(server.listenHttp(*listener).eagerlyEvaluate(nullptr)) {
@@ -138,11 +155,20 @@ struct Test {
     config.bucket = config.accessKey = config.secretKey = "unit";
     config.max503Retries = 0;
     slot.term = term;
+    if (returning) epoch = std::make_shared<const Member>(Member{"a", 2});
   }
 
   kj::Promise<std::shared_ptr<const ReplayReply>> submit(std::shared_ptr<const ReplayJob> job) {
-    if (job->input) {
+    if (job->position) {
+      KJ_REQUIRE(source.returning);
+    } else if (job->seed) {
+      KJ_REQUIRE(job->seed->bytes.size() <= 256u * 1024);
+      ++batches;
+    } else if (job->input) {
       ++files;
+      if (job->input->file.start == 1) {
+        KJ_REQUIRE(!job->staging, "fallback kept private prefix");
+      }
       if (job->input->measure) {
         KJ_REQUIRE(!job->staging);
       }
@@ -155,9 +181,9 @@ struct Test {
       }
     }
     auto pair = kj::newPromiseAndCrossThreadFulfiller<std::shared_ptr<const ReplayReply>>();
-    workers.push_back(kj::heap<kj::Thread>([job, config = config, done = kj::mv(pair.fulfiller)]() mutable {
+    workers.push_back(kj::heap<kj::Thread>([job, config = config, directory = directory, done = kj::mv(pair.fulfiller)]() mutable {
       try {
-        done->fulfill(replayDatabase(*job, std::move(config), std::filesystem::temp_directory_path(),
+        done->fulfill(replayDatabase(*job, std::move(config), directory,
             [] { return true; }));
       } catch (...) {
         done->reject(kj::getCaughtExceptionAsKj());
@@ -199,19 +225,23 @@ struct Test {
       KJ_REQUIRE(measured.cut == cut && measured.pageCount == 100 && measured.pageSize == 4096);
       co_return measured.position;
     }
-    auto pos = co_await openDatabase(store, image, db, term, Handoff::SAME_PROCESS,
+    if (source.returning) co_await image.restore({bucket, {"a", 1}, old});
+    auto pos = co_await openDatabase(store, image, db, term,
+        source.returning ? Handoff::PROCESS_RESTART : Handoff::SAME_PROCESS,
         bucketReadRules(), ltx::codec(), [&](auto logs, const auto& plan) {
       KJ_REQUIRE(logs.size() == 2 && logs[0].pageDateUnixMs == 5000 && logs[1].pageDateUnixMs == 5000);
       image.install(logs, plan);
       ++installs;
     });
     auto result = image.result(pos);
+    reused = result->reused;
     KJ_REQUIRE(image.window()->size() == 2 && image.window()->front().key == source.files.begin()->first &&
         image.window()->back().key == source.files.rbegin()->first && image.window()->front().pageDateUnixMs == 5000);
     auto bytes = result->reader()->readAllBytes();
     KJ_REQUIRE(bytes.size() == source.expected.size() &&
         std::string_view(bytes.asChars().begin(), bytes.size()) == source.expected);
     KJ_REQUIRE(result->history.checksum() == source.post && result->history.plan().through == 2);
+    if (source.returning) co_await image.persist(bucket);
     image.publish();
     slot.serve();
     co_return pos;
@@ -222,6 +252,75 @@ struct Test {
     KJ_REQUIRE(error != kj::none && !installs && !slot.served && !slot.recorded());
   }
 };
+void testReturn(kj::AsyncIoContext& io, std::string_view check) {
+  auto name = (std::filesystem::temp_directory_path() / "opening-image-XXXXXX").string();
+  KJ_REQUIRE(mkdtemp(name.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(name, ignored); });
+  Test t(io, true);
+  t.directory = name;
+  auto stack = kj::newDiskDirectory(KJ_SYSCALL_FD(open(name.c_str(), O_DIRECTORY | O_RDONLY)));
+  auto& inputs = t.source;
+  bool suffix = check == "suffix" || check == "changed";
+  uint64_t through = suffix ? 1 : 2;
+  auto& bytes = suffix ? inputs.firstImage : inputs.expected;
+  auto sum = suffix ? inputs.firstSum : inputs.post;
+  FileKey target{db, {File::SMALL_LOG, through, through, old}};
+  auto& stored = inputs.files.at(key(target));
+  LocalCheckpoint receipt{{old, through, sum},
+      VerifiedEndpoint{target, stored.tag(), stored.bytes.size(), sum, 4096, 100}};
+  auto boot = CachedPosition::boot();
+  KJ_REQUIRE(!boot.empty());
+  CachedPosition save{t.bucket, {"a", 1}, old, receipt};
+  if (check == "cluster") save.bucket.clusterId[0] = 'b';
+  if (check == "epoch") save.owner.nodeEpoch++;
+  if (check == "boot") boot[0] ^= 1;
+  if (check == "term") save.serving.number++;
+  if (check == "etag") ++stored.revision;
+  if (check == "changed") inputs.files.rbegin()->second.changes = 1;
+  save.run(*stack, db, boot, [] {});
+  if (check == "corrupt") {
+    auto names = stack->listNames();
+    KJ_REQUIRE(names.size() == 1);
+    auto file = stack->openFile(kj::Path::parse(names[0]), kj::WriteMode::MODIFY);
+    file->zero(file->stat().size - 1, 1);
+  }
+  if (check == "replaced") {
+    ++save.owner.nodeEpoch;
+    auto error = kj::runCatchingExceptions([&] {
+      unsigned calls = 0;
+      save.run(*stack, db, boot, [&] { KJ_REQUIRE(++calls == 1); });
+    });
+    KJ_REQUIRE(error != kj::none);
+  }
+  unsigned opens = 0;
+  t.slot.reopen = [&](LocalPosition candidate) -> kj::Promise<std::optional<PinnedImage>> {
+    KJ_REQUIRE(++opens == 1 && candidate == receipt.position);
+    if (check == "denied") co_return std::nullopt;
+    co_return PinnedImage{4096, 100, [&](uint32_t first, uint32_t count, ltx::Page receive) -> kj::Promise<void> {
+      co_await kj::yield();
+      for (uint32_t i = first; i < first + count; ++i) {
+        if (i == 100 && check == "short") co_return;
+        auto page = bytes.substr(size_t(i - 1) * 4096, 4096);
+        if (i == 2 && check == "mismatch") page[0] ^= 1;
+        receive(i, page);
+      }
+    }};
+  };
+  auto result = t.open(false).wait(io.waitScope);
+  bool invalid = check == "cluster" || check == "boot" || check == "epoch" || check == "term" ||
+      check == "etag" || check == "corrupt";
+  bool replay = invalid || check == "short" || check == "mismatch" || check == "denied";
+  KJ_REQUIRE(t.slot.served && opens == !invalid && t.batches == (invalid || check == "denied" ? 0 : 2));
+  if (replay || check == "changed") {
+    KJ_REQUIRE(!t.reused);
+  } else {
+    KJ_REQUIRE(t.reused == receipt.position);
+  }
+  KJ_REQUIRE(t.files == (check == "changed" ? 3 : replay ? 2 : suffix ? 1 : 0));
+  KJ_REQUIRE(t.slot.answered == (File{File::CUT, 3, 3, term, old}) && result.through == 2);
+  auto next = CachedPosition{t.bucket, *t.epoch, term}.run(*stack, db, CachedPosition::boot(), [] {});
+  KJ_REQUIRE(next.has_value() && next->position == result && next->endpoint->key.file.end == 2);
+}
 }  // namespace
 
 int main() {
@@ -273,6 +372,10 @@ int main() {
     t.pause.reset();
     KJ_REQUIRE(t.pending.expired() && t.holder.answeredCut(db) == cut && !t.slot.recorded());
     KJ_REQUIRE(t.open(false).wait(wait).through == 2 && t.installs == 1 && t.slot.served);
+  }
+  for (auto check: {"complete", "suffix", "short", "mismatch", "denied", "etag", "changed",
+                    "cluster", "epoch", "boot", "term", "corrupt", "replaced"}) {
+    testReturn(io, check);
   }
   for (auto field: {&Inputs::weak, &Inputs::wrongSize, &Inputs::denyHead}) {
     Test t(io);

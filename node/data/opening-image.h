@@ -41,14 +41,71 @@ public:
     holder.answered({job.db, cut}, job.term);
   }
 
-  // A bucket rebuild never borrows a previously installed local image.
-  std::optional<LocalCheckpoint> recorded() override { return {}; }
-  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition) override {
-    return std::optional<PinnedImage>{};
+  // Only a protected return may ask for the old owner's receipt.
+  // O8 still requires an exact match in the selected listing before
+  // asking the slot to clip its WAL under an exclusive kernel open.
+  kj::Promise<void> restore(CachedPosition previous) {
+    KJ_REQUIRE(!measuring && !previous.save && !pending && !job.staging && !candidate);
+    auto request = job;
+    request.position = std::move(previous);
+    auto reply = co_await run(std::make_shared<const ReplayJob>(std::move(request)));
+    live();
+    candidate = reply->candidate;
+  }
+  kj::Promise<void> persist(const state::Bucket& bucket) {
+    live();
+    KJ_REQUIRE(prepared && saved);
+    if (!saved->endpoint) co_return;
+    auto request = job;
+    request.staging.reset();
+    request.position = CachedPosition{bucket, job.owner, job.term, *saved};
+    co_await run(std::make_shared<const ReplayJob>(std::move(request)));
+    live();
+  }
+  std::optional<LocalCheckpoint> recorded() override {
+    live();
+    return candidate;
+  }
+  kj::Promise<std::optional<PinnedImage>> truncateAndVerify(LocalPosition position) override {
+    live();
+    KJ_REQUIRE(candidate.has_value() && candidate->position == position && candidate->endpoint &&
+        !measuring && !job.staging && !pending && !synced);
+    auto pin = co_await local.truncateAndVerify(position);
+    live();
+    if (!pin || !pin->pages || pin->pageSize != candidate->endpoint->pageSize ||
+        pin->pageCount != candidate->endpoint->pageCount) co_return std::nullopt;
+    endpoint = candidate->endpoint;
+    job.point = position;
+    job.pageSize = pin->pageSize;
+    job.pageCount = pin->pageCount;
+    // Stage exactly the bytes that O8 hashes. The prefix also needs a
+    // complete private image when there are no newer logs to replay.
+    auto pages = [this, read = std::move(pin->pages)](
+        uint32_t first, uint32_t count, ltx::Page visit) -> kj::Promise<void> {
+      live();
+      KJ_REQUIRE(first && first <= job.pageCount && count && count <= job.pageCount - first + 1);
+      const auto width = job.pageSize;
+      const auto lock = 0x40000000u / width + 1;
+      ReplayJob::Seed batch{first, std::string(size_t(count) * width, 0)};
+      co_await read(first, count, [&](uint32_t n, std::string_view bytes) {
+        visit(n, bytes);
+        if (n >= first && n - first < count && n != lock && bytes.size() == width)
+          bytes.copy(batch.bytes.data() + size_t(n - first) * width, width);
+      });
+      live();
+      auto request = job;
+      request.seed = std::move(batch);
+      auto reply = co_await run(std::make_shared<const ReplayJob>(std::move(request)));
+      live();
+      KJ_REQUIRE(bool(reply->staging) && (!job.staging || job.staging == reply->staging));
+      job.staging = reply->staging;
+    };
+    co_return PinnedImage{job.pageSize, job.pageCount, std::move(pages)};
   }
   void reset() override {
     live();
     KJ_REQUIRE(!measuring && !synced && !prepared);
+    candidate.reset();
     job.staging.reset();
     job.point = {};
     job.pageSize = emptyPageSize;
@@ -130,7 +187,8 @@ public:
     VerifiedHistory history(job.db, plan, job.point.checksum, std::move(boundary));
     auto recovered = recoverPosition(job.point, job.pageSize, job.pageCount, ltx::checksums());
     image = std::make_shared<const ReplayResult>(std::move(history),
-        RecoveredImage{recovered, std::move(sidecar)}, synced->staging);
+        RecoveredImage{recovered, std::move(sidecar)}, synced->staging,
+        candidate ? std::optional(candidate->position) : std::nullopt);
     logsForOwner = std::make_shared<const std::vector<ListedObject>>(logs.begin(), logs.end());
   }
   void serve() override {
@@ -171,7 +229,7 @@ private:
   size_t pages = 0;
   std::optional<VerifiedEndpoint> endpoint;
   std::shared_ptr<const ReplayReply> synced;
-  std::optional<LocalCheckpoint> saved;
+  std::optional<LocalCheckpoint> saved, candidate;
   ltx::Sidecar sidecar{};
   std::shared_ptr<const ReplayResult> image;
   std::shared_ptr<const std::vector<ListedObject>> logsForOwner;

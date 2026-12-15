@@ -165,6 +165,7 @@ struct OpenedShard {
   ShardOpenings cuts;
   std::weak_ptr<NodePartners> partners;
   bool draining = false;
+  std::optional<uint64_t> returningFrom;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
@@ -373,6 +374,7 @@ kj::Promise<Takeover> NodePartners::change() {
     held->cuts.partnersChanged(prior, term);
     held->pending.clear();
     held->owners.clear();
+    held->returningFrom.reset();
     held->winner = std::move(next);
     held->term = term;
     held->draining = false;
@@ -385,13 +387,14 @@ kj::Promise<Takeover> NodePartners::change() {
   co_return result;
 }
 
-void NodeGrant::rememberOpen(const TermRecord& proposal) {
+void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom) {
   auto& held = node->openings[{shard.namespaceId, shard.number}];
   if (held) {
     KJ_REQUIRE(!held->draining && held->winner == proposal, "stale or competing OPEN");
     return;
   }
   held = std::make_shared<OpenedShard>(proposal, record.shards);
+  held->returningFrom = returningFrom;
 }
 
 void NodeGrant::release(Term term) {
@@ -566,7 +569,15 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     KJ_REQUIRE(admitted() && held->cuts.answeredCut(db) == measured.cut, "lost cold measurement");
     co_return measured;
   }
-  auto position = co_await data::openDatabase(store, privateImage, db, term, Handoff::SAME_PROCESS,
+  auto handoff = Handoff::SAME_PROCESS;
+  if (held->returningFrom && !held->cuts.answeredCut(db) && !needsLocalSize(db)) {
+    auto& prior = held->winner.previousOwner;
+    KJ_REQUIRE(prior.has_value() && prior->nodeId == local.nodeId && prior->nodeEpoch < local.nodeEpoch &&
+        *held->returningFrom == held->winner.previousTerm);
+    co_await privateImage.restore({node->peers.bucket(), *prior, {WRITE_GENERATION, *held->returningFrom}});
+    handoff = Handoff::PROCESS_RESTART;
+  }
+  auto position = co_await data::openDatabase(store, privateImage, db, term, handoff,
       bucketReadRules(), ltx::codec(), [&](auto logs, const ReadPlan& plan) {
     privateImage.install(logs, plan);
   });
@@ -687,6 +698,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     OwnerBase base{*cut, staged};
     co_await files(std::move(base));
     KJ_REQUIRE(admitted(), "owner expired while preparing the journal");
+    co_await privateImage.persist(node->peers.bucket());
   }
   co_await boundary.serve(store, staged->history, admitted, [&] { privateImage.publish(); });
   KJ_REQUIRE(admitted(), "lost authority while serving");

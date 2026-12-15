@@ -1044,6 +1044,27 @@ publishing under section 6.3.
 
 **Local database cache**
 
+A node may save the following private receipt beside its cache after verifying
+and syncing a selected image. For its local filename, replace each slash in
+the database prefix with a hyphen and append `position`. Write a temporary file,
+sync it, replace the old receipt atomically and sync the directory.
+
+| Fields in order | Representation |
+| --- | --- |
+| Magic and boot session | `COWPOS01`, then the current boot UUID |
+| Bucket and owner | Format, cluster id, node id and registration epoch |
+| Serving database | Full database prefix, serving generation and term number |
+| Verified endpoint | Relative file name from section 2, exact LIST validator, file length, database checksum, page size and page count |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
+
+Each field before the digest is a separate LF-terminated line. Integers are
+unsigned decimal. The digest has no trailing LF. A receipt is usually a few
+hundred bytes. Above 64 KiB, or without a stable boot id, skip the optimization.
+A mismatch discards the hint. The returning owner must still match the endpoint
+to the new selected chain and verify the exclusive kernel reopen against the
+separately recorded WAL position. Only a recovered image already at the final
+endpoint can continue with that WAL cursor.
+
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
 
 Before reusing a position or a cached image, apply any durable exclusion from section 4.1.

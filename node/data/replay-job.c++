@@ -104,6 +104,18 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
   auto live = [&] { KJ_REQUIRE(job.current() && held(), "cancelled database recovery"); };
   live();
   auto reply = std::make_shared<ReplayReply>();
+  if (job.position) {
+    KJ_REQUIRE(!job.input && !job.seed && !job.prior && !job.staging);
+    auto& request = *job.position;
+    KJ_REQUIRE(request.owner.nodeId == job.owner.nodeId &&
+        (request.save ? request.owner == job.owner && request.serving == job.term :
+            request.owner.nodeEpoch < job.owner.nodeEpoch && request.serving < job.term),
+        "different checkpoint owner");
+    auto stack = kj::newDiskDirectory(KJ_SYSCALL_FD(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
+    reply->candidate = request.run(*stack, job.db, CachedPosition::boot(), live);
+    live();
+    return reply;
+  }
   if (job.prior) {
     KJ_REQUIRE(!job.input && !job.staging && job.term.generation == WRITE_GENERATION && job.term.number);
     auto io = kj::setupAsyncIo();
@@ -144,6 +156,18 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     auto file = stage(job.staging, directory);
     reply->staging = job.staging ? job.staging :
         std::make_shared<const kj::OwnFd>(KJ_SYSCALL_FD(fcntl(KJ_ASSERT_NONNULL(file->getFd()), F_DUPFD_CLOEXEC, 0)));
+    if (job.seed) {
+      auto& batch = *job.seed;
+      auto width = job.pageSize;
+      KJ_REQUIRE(!job.input && !job.prior && batch.first && batch.first <= job.pageCount &&
+          width >= 512 && width <= 65536 && std::has_single_bit(width) && !batch.bytes.empty() &&
+          batch.bytes.size() % width == 0 && batch.bytes.size() / width <= job.pageCount - batch.first + 1);
+      auto offset = uint64_t(batch.first - 1) * width;
+      KJ_REQUIRE(file->stat().size == offset, "noncontiguous recovered pages");
+      file->write(offset, kj::arrayPtr(batch.bytes.data(), batch.bytes.size()).asBytes());
+      live();
+      return reply;
+    }
     if (!job.input) {
       file->sync();
       const auto& p = job.point;

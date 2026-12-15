@@ -1,6 +1,7 @@
 #pragma once
 
 #include "open-boundary.h"
+#include "cached-position.h"
 #include "recovered-position.h"
 #include "terms.h"
 
@@ -35,6 +36,14 @@ struct ReplayJob {
   // A returning holder verifies the existing chain without making
   // any cut or preparing an image for service.
   bool prior = false;
+  std::optional<CachedPosition> position = {};
+  // One bounded batch of verified, recovered pages. The kernel's
+  // SQLite file is never the destination of a replay.
+  struct Seed {
+    uint32_t first;
+    std::string bytes;
+  };
+  std::optional<Seed> seed = {};
   bool current() const { return !epoch.expired() && !attempt.expired(); }
 };
 
@@ -48,16 +57,21 @@ struct ReplayReply {
   std::optional<ltx::Metadata> metadata;
   std::optional<ltx::Sidecar> verified;
   std::shared_ptr<const PriorHistory> prior;
+  std::optional<LocalCheckpoint> candidate = {};
 };
 
 // Only the completed image can reach the owner. No SQLite connection,
 // pathname or event loop object crosses through the job or its result.
 class ReplayResult {
 public:
-  ReplayResult(VerifiedHistory history, RecoveredImage recovered, ReplayFd fd)
-      : history(std::move(history)), recovered(std::move(recovered)), file(std::move(fd)) {}
+  ReplayResult(VerifiedHistory history, RecoveredImage recovered, ReplayFd fd,
+      std::optional<LocalPosition> reused = {})
+      : history(std::move(history)), recovered(std::move(recovered)), reused(reused), file(std::move(fd)) {}
   VerifiedHistory history;
   RecoveredImage recovered;
+  // A reused prefix may have needed newer bucket logs. Only equality
+  // with the final position allows continuation of this physical WAL.
+  std::optional<LocalPosition> reused;
   kj::Own<kj::ReadableFile> reader() const;
 
 private:

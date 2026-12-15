@@ -116,7 +116,7 @@ private:
         std::move(markDue), uploadedSoleTerm, policy);
     if (result.status != Takeover::OPEN) co_return result;
     auto current = [&] { return !store.fenced(proposal); };
-    if (!co_await adopt({WRITE_GENERATION, proposal.number}, current, [&] { rememberOpen(proposal); }))
+    if (!co_await adopt({WRITE_GENERATION, proposal.number}, current, [&] { rememberOpen(proposal, uploadedSoleTerm); }))
       result.status = Takeover::SUPERSEDED;
     co_return result;
   }
@@ -162,7 +162,7 @@ private:
       std::function<void()> displaced = {}) const;
   bool canAcquire(const TermRecord&) const;
   bool stopped(const TermRecord&) const;
-  void rememberOpen(const TermRecord& proposal);
+  void rememberOpen(const TermRecord& proposal, std::optional<uint64_t> returningFrom);
   kj::Promise<OpenedDatabase> joinOpening(NodeOpen request);
   kj::Promise<OpenedDatabase> recover(std::shared_ptr<OpenedShard> held, NodeOpen request);
 
