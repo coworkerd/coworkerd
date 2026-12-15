@@ -13,7 +13,7 @@ const b = Buffer.alloc(512, 'B');
 const c = Buffer.alloc(512, 'C');
 const sample = new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url);
 const data = readFileSync(sample);
-const base = { snapshot: true, key: 'base', term: 7n, etag: 'v1', bytes: data.length, ...readLtx(data) };
+const base = { kind: 'snapshot', key: 'base', term: 7n, etag: 'v1', bytes: data.length, ...readLtx(data) };
 const endpoint = { key: 'base', etag: 'v1', bytes: 206, checksum: base.after, pageSize: 512, pageCount: 2 };
 const suffix = { key: 'suffix', etag: 'v2', bytes: 180, first: 2n, last: 2n, term: 7n, size: 512, count: 1,
   changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
@@ -222,6 +222,8 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   assert.throws(() => check(replace('first-open', { trigger: 'alarm' })), /alarm/);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, step: { ...e.step, attempt: 2 } }))), /attempt/);
   assert.throws(() => check(replace('read', { openAttempt: 2 })), /wrong read attempt/);
+  assert.throws(() => check(change(events, 'read', e => ({ ...e, sequence: 1 }))), /first-open must precede read/);
+  assert.throws(() => check(replace('read', { key: 'foreign' })), /unexpected file/);
   for (const op of ['read', 'listing']) {
     assert.throws(() => checkCold(replace(op, { parent: 'cold' }), 'cold'), /cold database touched/);
   }
@@ -320,6 +322,9 @@ test('an exact image still needs successful exclusive reopen on the same open', 
       assert.throws(() => check(change(events, op, e => ({ ...e, sequence }))), /must precede/);
     }
   }
+  const verified = events.find(e => e.step.operation === 'reopen-verified');
+  const early = change(events, 'shipper-prepared', e => ({ ...e, sequence: verified.sequence - 0.5 }));
+  assert.throws(() => check(early), /reopen-verified must precede shipper-prepared/);
   assert.throws(() => check(replace('serve', { openId: 99n })), /prepared open/);
   for (const field of ['recordedTerm', 'through', 'checksum', 'pageSize', 'frames']) {
     assert.throws(() => check(replace('position-read', { [field]: 0 })), /recorded position/);
@@ -563,7 +568,8 @@ test('a term 7 snapshot excludes a late term 6 alarm suffix before choosing the 
   assert.throws(() => checkOpen(advanced, owner, alarm), /saved position/);
   const expected = change(await trace('process'), 'first-open',
     e => ({ ...e, detail: { ...e.detail, trigger: 'alarm' } }));
-  checkOpen(expected, owner, { ...match, trigger: 'alarm', files, published: { ...match.published, files } });
+  const listed = change(expected, 'listing', e => ({ ...e, detail: { ...e.detail, count: 2 } }));
+  checkOpen(listed, owner, { ...match, trigger: 'alarm', files, published: { ...match.published, files } });
 });
 
 test('fallback still needs the actual recorded position or evidence consistent with absence', async () => {
@@ -692,14 +698,23 @@ test('a repeated gap fails while an empty directory starts at one', async () => 
     assert.throws(() => checkEmpty(change(events, 'position-saved', e =>
       ({ ...e, detail: { ...e.detail, ...bad } }))), /saved position/);
   }
-  function twoPages(second) {
+  function twoPages(second, token = 'more') {
     return change(events, 'listing', e => e.detail.parent !== 'empty' ? e : [
-      { ...e, detail: { ...e.detail, next: 'more' } },
+      { ...e, detail: { ...e.detail, next: token } },
       { ...e, step: { ...e.step, position: 'empty/list/2' }, sequence: e.sequence + 0.5,
-        detail: { ...e.detail, cursor: 'more', ...second } },
+        detail: { ...e.detail, cursor: token, ...second } },
     ]);
   }
   checkEmpty(twoPages({}));
+  assert.throws(() => checkEmpty(twoPages({}, 1)), /listing continuation/);
+  // A second scan after the cut sees the marker. It cannot establish
+  // emptiness, and must not invalidate the completed initial walk.
+  const answered = events.find(e => e.step.position === 'empty' && e.step.operation === 'cut-answer');
+  const initial = events.find(e => e.detail?.parent === 'empty');
+  const after = { ...initial, sequence: answered.sequence + 0.5,
+    step: { ...initial.step, position: 'empty/list/after' },
+    detail: { ...initial.detail, scan: 2, count: 1 } };
+  checkEmpty([...events, after]);
   for (const bad of [{ ok: false, error: 'timeout' }, { count: 1 }, { cursor: 'wrong' }, { next: 'more' }]) {
     assert.throws(() => checkEmpty(twoPages(bad)), /listing/);
   }

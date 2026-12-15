@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { checksum, replay, selectedFiles } from './restart-replay.mjs';
 
+// Constructed traces use attempt one, safe integer offsets and cursors,
+// and fixed object versions. They impose no limits on serving code.
 // Select actual observations, never controller actions such as arming or
 // releasing a hold. Use the whole restart interval, including early opens.
 function observations(events, position) {

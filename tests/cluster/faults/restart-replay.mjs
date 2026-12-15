@@ -119,7 +119,7 @@ export function readLtx(bytes) {
 // lines, even when a late predecessor has perfectly valid checksums.
 export function selectedFiles(files, cut) {
   const visible = files.filter(file => !cut || file.term >= cut.term || file.last < cut.start);
-  const snapshot = visible.find(file => file.snapshot);
+  const snapshot = visible.find(file => file.kind === 'snapshot');
   return visible.filter(file => !snapshot || file.term >= snapshot.term || file.last <= snapshot.last)
     .sort((a, b) => a.first < b.first ? -1 : a.first > b.first ? 1 : 0);
 }

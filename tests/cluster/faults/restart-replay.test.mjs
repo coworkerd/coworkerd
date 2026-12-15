@@ -10,7 +10,7 @@ const log = readFileSync(new URL('log.ltx', samples));
 const a = Buffer.alloc(512, 'A');
 const b = Buffer.alloc(512, 'B');
 const c = Buffer.alloc(512, 'C');
-const base = { snapshot: true, term: 7n, ...readLtx(snapshot) };
+const base = { kind: 'snapshot', term: 7n, ...readLtx(snapshot) };
 const shrink = { term: 7n, first: 2n, last: 2n, size: 512, count: 1,
   before: base.after, after: checksum([c]), changes: new Map([[1, c]]) };
 const tail = { term: 7n, first: 3n, last: 3n, size: 512, count: 2,
@@ -43,6 +43,9 @@ test('a valid CRC cannot excuse a false index or invalid page headers', () => {
   function damaged(offset, byte) {
     const bytes = Buffer.from(snapshot);
     bytes[offset] = byte;
+    // Keep the index consistent with a duplicate page number so that
+    // the index comparison cannot mask a missing page order check.
+    if (offset === 137) bytes[177] = byte;
     const mask = (1n << 64n) - 1n;
     let crc = mask;
     for (const value of Buffer.concat([bytes.subarray(0, 110), a, bytes.subarray(134, 144), b,
@@ -65,7 +68,7 @@ test('a valid CRC cannot excuse a false index or invalid page headers', () => {
 test('only a counting snapshot excludes an older log past its end', () => {
   const late = { ...shrink, term: 6n };
   assert.deepEqual(replay([late, base]), replay([base]));
-  assert.deepEqual(replay([late, { ...base, snapshot: false }]).pages, [c]);
+  assert.deepEqual(replay([late, { ...base, kind: 'small-log' }]).pages, [c]);
   assert.deepEqual(replay([late, base], { term: 8n, start: 1n }), replay([]));
 });
 
