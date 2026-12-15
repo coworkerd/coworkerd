@@ -4,7 +4,7 @@ target_sources(coworkerd-node PRIVATE node/data/open-boundary.c++ node/data/open
 add_executable(coworkerd-data-ox-open EXCLUDE_FROM_ALL node/data/ox-open-probe.c++
   node/data/open-boundary.c++ node/data/open-image.c++ node/data/upload-pruning.c++
   node/data/owner-log.c++ node/data/commit-guard.c++ node/data/recovered-position.c++
-  node/data/data-peer.c++ node/data/append-transfer.c++ node/data/partner-log.c++
+  node/peer-auth.c++ node/data/data-peer.c++ node/data/append-transfer.c++ node/data/partner-log.c++
   "${GENERATED_DIR}/peer-messages.capnp.c++"
   node/data/uploader.c++ node/data/terms.c++ "${GENERATED_DIR}/peer-messages.capnp.h")
 target_link_libraries(coworkerd-data-ox-open PRIVATE coworkerd-data-bucket-history-tests coworkerd-ltx)

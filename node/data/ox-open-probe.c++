@@ -270,22 +270,16 @@ void run() {
     };
     hooks.latest = latest;
     UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
-    kj::Own<kj::AsyncIoStream> socket;
-    std::optional<CoarseTwoPartyClient> client;
+    std::optional<probe::Link> link;
     std::optional<AppendSender> sender;
     std::optional<kj::Promise<void>> notification;
     OwnerStream stream(image, *record, {}, holder, objects, expected, delivery, *budget,
         defaultPendingLimits(1000), policy, std::move(hooks), std::move(recovered), directory.objects);
     if (paired) {
-      socket = io.lowLevelProvider->wrapSocketFd(partner->takeSocket());
-      client.emplace(*socket);
+      link.emplace(io, partner->takeSocket(), expected, *record);
       sender.emplace(*record, expected, AppendSender::Hooks{
-        [&](std::string id) -> kj::Promise<AppendSender::Peer> {
-          KJ_REQUIRE(id == probe::partner.nodeId);
-          return AppendSender::Peer{{{id, expected.clusterId, {}}, probe::partner.nodeEpoch},
-              client->bootstrap().castAs<rpc::DataPeer>(), {2, 2}};
-        },
-        [&](const TermRecord& owner, const Member& target) {
+        [&](std::string id) { return link->connect(std::move(id)); },
+        [&](const TermRecord& owner, const data::Member& target) {
           return owner == *record && target == probe::partner && delivery.openAndLeased(owner);
         },
         [&](std::string id, rpc::Position::Reader pos) { stream.owner().confirm(std::move(id), pos); },

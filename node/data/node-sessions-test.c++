@@ -1,0 +1,164 @@
+#include "node-sessions.h"
+
+#include <capnp/message.h>
+
+namespace coworkerd::data {
+namespace {
+
+const state::Bucket bucket{9, std::string(32, 'c')};
+const Member local{"owner", 23}, other{"peer", 41};
+const PeerIdentity remote{{other.nodeId, bucket.clusterId, {}}, other.nodeEpoch};
+
+template <typename T>
+void reject(kj::Promise<T> promise, kj::WaitScope& wait) {
+  try {
+    promise.wait(wait);
+  } catch (const kj::Exception&) {
+    return;
+  }
+  KJ_FAIL_REQUIRE("accepted a stale or unrelated data connection");
+}
+
+struct Notices {
+  std::vector<uint64_t> received;
+  std::function<void()> beforeReply;
+};
+
+struct Service final: rpc::DataPeer::Server {
+  explicit Service(Notices& notices): notices(notices) {}
+  Notices& notices;
+  kj::Promise<void> partnerStopping(PartnerStoppingContext context) override {
+    auto sender = context.getParams().getPartner();
+    KJ_REQUIRE(sender.getNodeId() == "owner" && sender.getNodeEpoch() == local.nodeEpoch &&
+        sender.getDestinationEpoch() == other.nodeEpoch && sender.getInstance() == "left" &&
+        sender.getClusterId() == bucket.clusterId.c_str());
+    auto stop = context.getParams().getNotice();
+    notices.received.push_back(stop.isLeaving() ? 0 : stop.getRestarting());
+    if (notices.beforeReply) notices.beforeReply();
+    return kj::READY_NOW;
+  }
+};
+
+struct Fixture {
+  MemberTable table;
+  Notices notices;
+  kj::TwoWayPipe pipe = kj::newTwoWayPipe();
+  CoarseTwoPartyServer server{kj::heap<Service>(notices)};
+  kj::Promise<void> serving = server.accept(*pipe.ends[0]).eagerlyEvaluate(nullptr);
+  kj::Maybe<kj::Rc<PeerSession>> session;
+  std::function<void()> dialing;
+  bool retained = true, wrongIdentity = false;
+  unsigned calls = 0;
+  std::unique_ptr<NodeSessions> peers;
+  coworkerd::Member& target() { return table.members.at(other.nodeId); }
+  coworkerd::Member& self() { return table.members.at(local.nodeId); }
+
+  explicit Fixture(uint32_t generation = 2) {
+    table.members[local.nodeId] = {"owner", "a", "23", 1, "active", 0, 0, 1, "left", 0, generation};
+    table.members[other.nodeId] = {"peer", "b", "41", 2, "active", 0, 0, 1, "right", 0, generation};
+    peers = std::make_unique<NodeSessions>(bucket, local, "left", NodeSessions::Hooks{
+      [this]() -> const MemberTable& { return table; },
+      [this](std::string id, std::string address, std::string identity) -> kj::Promise<kj::Rc<PeerSession>> {
+        ++calls;
+        KJ_REQUIRE(id == "peer" && address == "b" && identity == "b#41#right");
+        KJ_IF_SOME(found, session) return found.addRef();
+        auto rpcSystem = kj::heap<CoarseTwoPartyClient>(*pipe.ends[1]);
+        auto peer = rpcSystem->bootstrap().castAs<v1::rpc::PeerServer>();
+        if (dialing) dialing();
+        if (wrongIdentity) identity += "changed";
+        session = kj::rc<PeerSession>(1, 2, 1.0, std::move(identity), nullptr,
+            kj::Own<kj::NetworkAddress>(), kj::Own<kj::HttpClient>(),
+            kj::mv(pipe.ends[1]), kj::mv(rpcSystem), kj::mv(peer));
+        return KJ_ASSERT_NONNULL(session).addRef();
+      },
+      [this](const std::string& id, const PeerSession& peer) {
+        return retained && id == "peer" && &*KJ_ASSERT_NONNULL(session) == &peer;
+      }}, generation);
+  }
+};
+
+void registration(kj::WaitScope& wait) {
+  Fixture f;
+  auto wrong = remote;
+  wrong.registration.clusterId[1] = 'b';
+  reject(f.peers->connect(wrong), wait);
+  wrong = remote;
+  wrong.registration.role = state::MemberFeatures::TOOL;
+  reject(f.peers->connect(wrong), wait);
+  wrong = remote;
+  ++wrong.epoch;
+  reject(f.peers->connect(wrong), wait);
+  reject(f.peers->connect({{local.nodeId, bucket.clusterId, {}}, local.nodeEpoch}), wait);
+  f.target().interNodeGeneration = 3;
+  reject(f.peers->connect(remote), wait);
+  f.target().interNodeGeneration = 2;
+  f.target().durableProcesses = 0;
+  reject(f.peers->connect(remote), wait);
+  f.target().durableProcesses = 1;
+  f.self().epoch = "24";
+  reject(f.peers->connect(remote), wait);
+  KJ_REQUIRE(f.calls == 0);
+  Fixture old(1);
+  reject(old.peers->connect(remote), wait);
+  KJ_REQUIRE(old.calls == 0);
+}
+
+void sessionLifetime(kj::WaitScope& wait) {
+  for (auto action: {"address", "instance", "generation", "epoch", "owner", "removed", "replaced",
+                     "disconnected", "closed"}) {
+    Fixture f;
+    auto expire = [&] {
+      auto kind = std::string_view(action);
+      if (kind == "address") f.target().address = "changed";
+      if (kind == "instance") f.target().instance = "new";
+      if (kind == "generation") ++f.target().interNodeGeneration;
+      if (kind == "epoch") f.target().epoch = "42";
+      if (kind == "owner") f.self().instance = "new";
+      if (kind == "removed") f.table.members.erase(other.nodeId);
+      if (kind == "replaced") f.retained = false;
+      if (kind == "disconnected") KJ_ASSERT_NONNULL(f.session)->markDisconnected();
+      if (kind == "closed") f.peers.reset();
+    };
+    auto session = f.peers->connect(remote).wait(wait);
+    KJ_REQUIRE(session.current());
+    expire();
+    KJ_REQUIRE(!session.current(), action);
+  }
+  Fixture wrong;
+  wrong.wrongIdentity = true;
+  reject(wrong.peers->connect(remote), wait);
+  Fixture stale;
+  stale.dialing = [&] { stale.target().instance = "other"; };
+  reject(stale.peers->connect(remote), wait);
+  KJ_REQUIRE(stale.calls == 1);
+}
+
+void notify(kj::WaitScope& wait) {
+  Fixture f;
+  capnp::MallocMessageBuilder message;
+  auto notice = message.initRoot<rpc::Stopping>();
+  notice.setRestarting(0);
+  reject(f.peers->notify(other, remote, notice), wait);
+  notice.setRestarting(71);
+  reject(f.peers->notify({"another", 41}, remote, notice), wait);
+  reject(f.peers->notify({"peer", 40}, remote, notice), wait);
+  KJ_REQUIRE(f.calls == 0);
+  auto sent = f.peers->notify(other, remote, notice);
+  notice.setLeaving();
+  sent.wait(wait);
+  f.peers->notify(other, remote, notice).wait(wait);
+  f.notices.beforeReply = [&] { f.retained = false; };
+  reject(f.peers->notify(other, remote, notice), wait);
+  KJ_REQUIRE(f.notices.received == std::vector<uint64_t>({71, 0, 0}));
+}
+
+}  // namespace
+}  // namespace coworkerd::data
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  coworkerd::data::registration(wait);
+  coworkerd::data::sessionLifetime(wait);
+  coworkerd::data::notify(wait);
+}

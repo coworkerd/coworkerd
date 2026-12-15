@@ -66,8 +66,9 @@ struct State {
   Fault fault = Fault::NONE;
   AppendGenerations generations = compatible;
   bool live = true, hold = false, replied = false;
+  unsigned incarnation = 1, checks = 0, replaceAt = 0;
   unsigned opens = 0, confirms = 0, resumes = 0, notices = 0;
-  std::function<void()> beforeDelivery, onReply;
+  std::function<void()> beforeDelivery, onReply, beforeOpen, opened;
   std::vector<unsigned> order;
   std::vector<std::string> received;
   std::vector<std::vector<bool>> flags;
@@ -150,6 +151,7 @@ public:
     KJ_REQUIRE(sender.getNodeId() == "owner" && sender.getNodeEpoch() == 15 && sender.getInstance() == "instance" &&
         sender.getDestinationEpoch() == 28 && sender.getClusterId() == expected.clusterId.c_str());
     auto id = state.opens++;
+    if (state.opened) state.opened();
     state.received.emplace_back();
     state.flags.emplace_back();
     context.getResults().setSink(kj::heap<Sink>(state, id));
@@ -170,9 +172,13 @@ struct Case {
       if (state.fault == Fault::OTHER_CLUSTER) registered.clusterId[0] = 'b';
       if (state.fault == Fault::TOOL) registered.role = state::MemberFeatures::TOOL;
       PeerIdentity identity{registered, state.fault == Fault::WRONG_EPOCH ? 0u : 28u};
-      return AppendSender::Peer{identity, peer, state.generations};
+      auto original = state.incarnation;
+      if (state.beforeOpen) state.beforeOpen();
+      return AppendSender::Peer{identity, peer, state.generations,
+          [this, original] { return state.incarnation == original; }};
     },
     [this](const TermRecord& record, const Member& partner) {
+      if (++state.checks == state.replaceAt) ++state.incarnation;
       if (state.replied && state.beforeDelivery) std::exchange(state.beforeDelivery, {})();
       return state.live && record.number == owner.number && partner.nodeEpoch == 28;
     },
@@ -229,6 +235,56 @@ void uploadNotices(kj::WaitScope& wait) {
   test.state.fault = Fault::OPEN_EXPIRED;
   reject(test.transport.uploaded("peer", db, term, 2), wait);
   expect(test.state.opens == 4 && test.state.notices == 2, "sent notice after lease loss");
+}
+
+void replaced(kj::WaitScope& wait) {
+  auto commit = record(false);
+  for (bool before: {false, true}) {
+    Case test;
+    auto& s = test.state;
+    (before ? s.beforeOpen : s.opened) = [&] { ++s.incarnation; };
+    reject(test.transport.uploaded("peer", db, term, 2), wait);
+    expect(s.opens == (before ? 0u : 1u) && !s.notices &&
+        s.checks == (before ? 1u : 2u), "handed a stale sink to the caller");
+  }
+  for (bool upload: {false, true}) {
+    Case test;
+    test.state.replaceAt = 3;  // After the sink arrives, before its first use.
+    if (upload) reject(test.transport.uploaded("peer", db, term, 2), wait);
+    else reject(test.transport.send("peer", commit, false), wait);
+    expect(test.state.opens == 1 && !test.state.notices && test.state.order.empty(),
+        "dispatched a call to a replaced session");
+  }
+  {
+    Case test;
+    test.state.fault = Fault::REFUSE;
+    test.state.replaceAt = 4;
+    reject(test.transport.send("peer", commit, false), wait);
+    expect(test.state.replied, "missed stale refusal");
+  }
+  for (auto fault: {Fault::NONE, Fault::RESUME}) {
+    for (bool queued: {false, true}) {
+      Case test;
+      auto& s = test.state;
+      s.fault = fault;
+      s.hold = true;
+      auto old = test.transport.send("peer", commit, true);
+      expect(!old.poll(wait), "missing pending reply");
+      kj::Promise<void> replacement{nullptr};
+      if (queued) {
+        s.beforeDelivery = [&] {
+          replacement = kj::evalLater([&] { ++s.incarnation; }).eagerlyEvaluate(nullptr);
+        };
+      } else {
+        ++s.incarnation;
+      }
+      s.gate.fulfiller->fulfill();
+      reject(kj::mv(old), wait);
+      expect(s.live && !s.confirms && !s.resumes, "delivered a previous connection's reply");
+      test.transport.send("peer", commit, false).wait(wait);
+      expect(s.confirms + s.resumes == 1, "discarded the replacement's reply");
+    }
+  }
 }
 
 void cancelFromReply(kj::WaitScope& wait) {
@@ -625,6 +681,7 @@ int main() {
   dropSink(wait);
   overlap(wait);
   uploadNotices(wait);
+  replaced(wait);
   cancelFromReply(wait);
   replies(wait);
   cancelQueuedReply(wait);

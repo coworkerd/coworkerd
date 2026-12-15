@@ -82,7 +82,10 @@ reservation uses the longer-lived owner ledger in `data-owner-publication`.
 Pass `write: 'paired'` with the same files and holds. Seed an OPEN term
 for `owner` at epoch 1 with one partner `second` and one required vote.
 The fixture supplies the partner identity at epoch 2 and a compatible
-generation on a private socket. It runs the partner log in another process.
+generation. The owner uses the node session adapter and the durable-log
+HTTP CONNECT dialer on a private socket pair. The partner process checks
+the requested purpose and protocol before starting Cap’n Proto. The
+fixture uses no signing keys or network listener.
 The partner accepts one guarded root commit with a verified prior prefix.
 The fixture uses the 64 MiB record ceiling. A two-frame write on 4 KiB
 pages sends 8,240 bytes including both frame headers.

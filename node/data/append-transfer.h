@@ -22,19 +22,24 @@ struct AppendGenerations {
   }
 };
 
+// Retain the concrete authenticated transport, not just the member id.
+// Even a reconnect at the same epoch must not inherit its pending calls.
+struct DataSession {
+  PeerIdentity identity;
+  rpc::DataPeer::Client client;
+  AppendGenerations generations;
+  std::function<bool()> current;
+};
+
 // docs/durable-data-format.md §§4.1, 4.3, 8. One sender per open term.
 // The connection can be shared. Each OwnerIO::send gets a fresh sink,
 // including retries at the same position on a still-live connection.
 class AppendSender final: private kj::TaskSet::ErrorHandler {
 public:
-  struct Peer {
-    PeerIdentity identity;
-    rpc::DataPeer::Client client;
-    AppendGenerations generations;
-  };
+  using Peer = DataSession;
   struct Hooks {
     std::function<kj::Promise<Peer>(std::string)> connect;
-    // Original owner lease, term and unchanged authenticated session.
+    // Original owner lease, term and destination epoch.
     std::function<bool(const TermRecord&, const Member&)> current;
     // Called from an independent task. OwnerLog::resume can cancel
     // the send which returned this reply.
@@ -54,6 +59,7 @@ private:
   struct Channel {
     Member member;
     rpc::DataLogSink::Client sink;
+    std::function<bool()> current;
   };
   kj::Promise<Channel> open(const std::string& partner);
   TermRecord owner;

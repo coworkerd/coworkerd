@@ -3,6 +3,7 @@
 // Only linked into the disposable-bucket worker. One peer process, one
 // guarded root commit. The node has no fixture protocol or test listener.
 #include "data-peer.h"
+#include "node-sessions.h"
 
 #include <kj/filesystem.h>
 #include <sys/socket.h>
@@ -94,6 +95,105 @@ private:
   }
 };
 
+// Only the address is substituted. The dialer still negotiates the
+// durable-log CONNECT over the private socket inherited by the child.
+class LocalNetwork final: public kj::Network {
+public:
+  explicit LocalNetwork(kj::Own<kj::AsyncIoStream> stream): stream(kj::mv(stream)) {}
+  kj::Promise<kj::Own<kj::NetworkAddress>> parseAddress(kj::StringPtr text, unsigned) override {
+    KJ_REQUIRE(text == "second");
+    return kj::Own<kj::NetworkAddress>(kj::heap<Address>(*this));
+  }
+  kj::Own<kj::NetworkAddress> getSockaddr(const void*, unsigned) override { KJ_UNREACHABLE; }
+  kj::Own<kj::Network> restrictPeers(kj::ArrayPtr<const kj::StringPtr>,
+      kj::ArrayPtr<const kj::StringPtr>) override { KJ_UNREACHABLE; }
+
+private:
+  kj::Own<kj::AsyncIoStream> stream;
+  struct Address final: kj::NetworkAddress {
+    explicit Address(LocalNetwork& network): network(network) {}
+    LocalNetwork& network;
+    kj::Promise<kj::Own<kj::AsyncIoStream>> connect() override {
+      KJ_REQUIRE(network.stream.get() != nullptr, "unexpected redial");
+      return kj::mv(network.stream);
+    }
+    kj::Own<kj::ConnectionReceiver> listen() override { KJ_UNREACHABLE; }
+    kj::Own<kj::NetworkAddress> clone() override { return kj::heap<Address>(network); }
+    kj::String toString() override { return kj::str("second"); }
+  };
+};
+
+class Link {
+public:
+  Link(kj::AsyncIoContext& io, kj::AutoCloseFd socket, const state::Bucket& expected, const TermRecord& open)
+      : network(io.lowLevelProvider->wrapSocketFd(kj::mv(socket))), timer(io.provider->getTimer()),
+        auth({}, open.owner.nodeId, timer), signer(auth, headers), clock(timer),
+        remote{{partner.nodeId, expected.clusterId, {}}, partner.nodeEpoch},
+        sessions(expected, open.owner, open.instance, {
+          [this]() -> const MemberTable& { return table; },
+          [this](auto id, auto address, auto identity) {
+            return dial(std::move(id), std::move(address), std::move(identity));
+          },
+          [this](const std::string& id, const PeerSession& peer) {
+            KJ_IF_SOME(saved, session) return id == partner.nodeId && &*saved == &peer;
+            return false;
+          }
+        }, 2) {
+    table.members[open.owner.nodeId] = {open.owner.nodeId, "first", std::to_string(open.owner.nodeEpoch),
+        1, "active", 0, 0, 1, open.instance, 0, 2};
+    table.members[partner.nodeId] = {partner.nodeId, "second", std::to_string(partner.nodeEpoch),
+        1, "active", 0, 0, 1, "other", 0, 2};
+  }
+
+  kj::Promise<DataSession> connect(std::string id) {
+    KJ_REQUIRE(id == partner.nodeId);
+    return sessions.connect(remote);
+  }
+
+private:
+  LocalNetwork network;
+  kj::Timer& timer;
+  kj::HttpHeaderTable headers;
+  PeerAuth auth;
+  DirectPeerAuthClient signer;
+  PeerLivenessClock clock;
+  RpcMessageCounts messages;
+  MemberTable table;
+  PeerIdentity remote;
+  kj::Maybe<kj::Rc<PeerSession>> session;
+  NodeSessions sessions;
+
+  kj::Promise<kj::Rc<PeerSession>> dial(std::string id, std::string address, std::string identity) {
+    KJ_IF_SOME(saved, session) co_return saved.addRef();
+    auto result = co_await dialPeerSession(network, timer, headers, signer, {}, PEER_PURPOSE_DURABLE_LOG,
+        0, messages, std::move(id), std::move(address), std::move(identity), 1);
+    result->watchDisconnect(clock, [] {});
+    session = result.addRef();
+    co_return kj::mv(result);
+  }
+};
+
+struct Service final: kj::HttpService {
+  Service(const kj::HttpHeaderTable& headers, RpcMessageCounts& messages, PartnerLog& log,
+      DataConnection binding)
+      : headers(headers), messages(messages), log(log), binding(std::move(binding)) {}
+  const kj::HttpHeaderTable& headers;
+  RpcMessageCounts& messages;
+  PartnerLog& log;
+  DataConnection binding;
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response&) override { KJ_UNREACHABLE; }
+  kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& request,
+      kj::AsyncIoStream& stream, ConnectResponse& response, kj::HttpConnectSettings) override {
+    KJ_REQUIRE(host == "coworkerd-peer" && peerHeader(request, "x-coworkerd-peer-protocol") == "2" &&
+        peerHeader(request, "x-coworkerd-peer-purpose") == PEER_PURPOSE_DURABLE_LOG);
+    kj::HttpHeaders accepted(headers);
+    accepted.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+    response.accept(200, "OK", accepted);
+    return serveDataPeer(stream, messages, log, std::move(binding));
+  }
+};
+
 // Fork before creating an event loop. The child has no event pipe or
 // storage client. Its registration is fixed by the isolated fixture.
 inline void receive(int fd, const state::Bucket& bucket, const Database& db,
@@ -107,8 +207,11 @@ inline void receive(int fd, const state::Bucket& bucket, const Database& db,
   DataConnection binding{bucket, partner, {{"owner", bucket.clusterId, {}}, 1}, instance, {2, 2}, 1,
     [] { return true; }, [&](const PartnerPosition& pos) {
       return pos.database == db && pos.term == term && !pos.shard;
-    }, [] { return 1; }, [](FinishRequest) -> kj::Promise<bool> { return false; }, {}, {}};
-  serveDataPeer(*stream, messages, log, std::move(binding)).wait(io.waitScope);
+    }, [] { return 1; }, [](FinishRequest) -> kj::Promise<bool> { return false; }, {}, [] {}};
+  kj::HttpHeaderTable headers;
+  Service service(headers, messages, log, std::move(binding));
+  kj::HttpServer server(io.provider->getTimer(), headers, service);
+  server.listenHttp(kj::mv(stream)).wait(io.waitScope);
   KJ_REQUIRE(disk.complete() && messages.received && messages.sent);
 }
 

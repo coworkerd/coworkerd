@@ -1,0 +1,111 @@
+#pragma once
+
+#include "append-transfer.h"
+#include "../membership.h"
+#include "../peer-session-pool.h"
+
+namespace coworkerd::data {
+
+// The log loop owns this binding for one registration. Outbound data calls
+// use the same signed CONNECT, socket budget and liveness watch as the
+// durable-log router. Do not derive the remote registration from an RPC.
+class NodeSessions {
+public:
+  struct Hooks {
+    std::function<const MemberTable&()> table;
+    std::function<kj::Promise<kj::Rc<PeerSession>>(std::string, std::string, std::string)> dial;
+    std::function<bool(const std::string&, const PeerSession&)> retained;
+  };
+
+  NodeSessions(state::Bucket expected, Member local, std::string instance, Hooks hooks,
+      uint32_t generation = INTER_NODE_GENERATION)
+      : binding(std::make_shared<Binding>(Binding{std::move(expected), std::move(local),
+            std::move(instance), std::move(hooks), generation})) {}
+  KJ_DISALLOW_COPY_AND_MOVE(NodeSessions);
+
+  kj::Promise<DataSession> connect(PeerIdentity target) const {
+    return open(binding, std::move(target));
+  }
+
+  // LeavingIO supplies a borrowed wire reader. Copy its value before
+  // crossing the first wait and address only the owner's original epoch.
+  kj::Promise<void> notify(Member owner, PeerIdentity target, rpc::Stopping::Reader notice) const {
+    KJ_REQUIRE(owner.nodeId == target.registration.memberId && owner.nodeEpoch == target.epoch);
+    std::optional<uint64_t> deadline;
+    if (!notice.isLeaving()) {
+      KJ_REQUIRE(notice.isRestarting() && notice.getRestarting());
+      deadline = notice.getRestarting();
+    }
+    auto sender = binding->local;
+    auto instance = binding->instance;
+    auto cluster = binding->expected.clusterId;
+    auto peer = co_await connect(std::move(target));
+    KJ_REQUIRE(peer.current(), "expired stop destination");
+    auto call = peer.client.partnerStoppingRequest();
+    auto from = call.initPartner();
+    from.setNodeId(sender.nodeId.c_str());
+    from.setNodeEpoch(sender.nodeEpoch);
+    from.setInstance(instance.c_str());
+    from.setDestinationEpoch(owner.nodeEpoch);
+    from.setClusterId(cluster.c_str());
+    if (deadline) call.initNotice().setRestarting(*deadline);
+    else call.initNotice().setLeaving();
+    co_await call.send().ignoreResult();
+    KJ_REQUIRE(peer.current(), "stale stop response");
+  }
+
+private:
+  struct Binding {
+    state::Bucket expected;
+    Member local;
+    std::string instance;
+    Hooks hooks;
+    uint32_t generation;
+
+    const coworkerd::Member* lookup(const Member& member) const {
+      auto& table = hooks.table().members;
+      auto it = table.find(member.nodeId);
+      if (it == table.end()) return nullptr;
+      auto& entry = it->second;
+      if (!member.nodeEpoch || entry.id != member.nodeId || entry.epoch != std::to_string(member.nodeEpoch) ||
+          !entry.durableProcesses || entry.instance.empty() || entry.address.empty() ||
+          entry.interNodeGeneration != generation) return nullptr;
+      return &entry;
+    }
+
+    const coworkerd::Member* destination(const Member& remote) const {
+      auto self = lookup(local);
+      if (!self || self->instance != instance || remote.nodeId == local.nodeId) return nullptr;
+      return lookup(remote);
+    }
+  };
+  std::shared_ptr<Binding> binding;
+
+  static kj::Promise<DataSession> open(std::weak_ptr<Binding> origin, PeerIdentity target) {
+    auto b = origin.lock();
+    Member remote{target.registration.memberId, target.epoch};
+    KJ_REQUIRE(bool(b) && target.matches(b->expected, remote.nodeId), "invalid peer registration");
+    auto member = b->destination(remote);
+    KJ_REQUIRE(member, "no compatible durable member");
+    AppendGenerations generations{b->generation, member->interNodeGeneration};
+    KJ_REQUIRE(generations.compatible(), "incompatible data protocol");
+    auto address = member->address;
+    auto instance = member->instance;
+    auto identity = address + "#" + member->epoch + "#" + instance;
+    auto dial = b->hooks.dial(remote.nodeId, address, identity);
+    b.reset();
+    auto session = std::make_shared<kj::Rc<PeerSession>>(co_await dial);
+    auto current = [origin, session, remote, address, instance, identity] {
+      auto active = origin.lock();
+      if (!active || (*session)->isDisconnected() || (*session)->identity() != identity) return false;
+      auto now = active->destination(remote);
+      return now && now->address == address && now->instance == instance &&
+          active->hooks.retained(remote.nodeId, **session);
+    };
+    KJ_REQUIRE(current(), "superseded peer connection");
+    co_return DataSession{std::move(target), (*session)->client().castAs<rpc::DataPeer>(),
+        generations, std::move(current)};
+  }
+};
+
+}  // namespace coworkerd::data

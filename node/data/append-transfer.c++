@@ -51,7 +51,7 @@ kj::Promise<AppendSender::Channel> AppendSender::open(const std::string& partner
   KJ_REQUIRE(peer.generations.compatible(), "incompatible data log peer");
   KJ_REQUIRE(peer.identity.matches(expected, partner), "wrong append session");
   Member member{partner, peer.identity.epoch};
-  KJ_REQUIRE(hooks.current(owner, member), "expired append session");
+  KJ_REQUIRE(hooks.current(owner, member) && peer.current && peer.current(), "expired append session");
   auto call = peer.client.openDataLogRequest();
   auto sender = call.initOwner();
   sender.setNodeId(owner.owner.nodeId.c_str());
@@ -60,15 +60,15 @@ kj::Promise<AppendSender::Channel> AppendSender::open(const std::string& partner
   sender.setDestinationEpoch(member.nodeEpoch);
   sender.setClusterId(expected.clusterId.c_str());
   auto opened = co_await call.send();
-  KJ_REQUIRE(hooks.current(owner, member), "expired data channel");
-  co_return Channel{std::move(member), opened.getSink()};
+  KJ_REQUIRE(hooks.current(owner, member) && peer.current(), "expired data channel");
+  co_return Channel{std::move(member), opened.getSink(), std::move(peer.current)};
 }
 
 kj::Promise<void> AppendSender::uploaded(std::string partner, Database db, Term term, uint64_t through) {
   KJ_REQUIRE(through && db.object.namespaceId == owner.shard.namespaceId &&
       term.generation == WRITE_GENERATION && term.number == owner.number, "unrelated bucket notice");
   auto channel = co_await open(partner);
-  KJ_REQUIRE(hooks.current(owner, channel.member), "expired upload notice");
+  KJ_REQUIRE(hooks.current(owner, channel.member) && channel.current(), "expired upload notice");
   auto call = channel.sink.uploadedRequest();
   writePosition(call.initThrough(), db, owner.shard.number, term, through);
   co_await call.send().ignoreResult();
@@ -85,7 +85,7 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
   auto frames = kj::arrayPtr(payload.frames.data(), payload.frames.size()).asBytes();
   size_t offset = 0;
   while (offset < frames.size()) {
-    KJ_REQUIRE(hooks.current(owner, member), "expired append session");
+    KJ_REQUIRE(hooks.current(owner, member) && channel.current(), "expired append session");
     // The wire limit applies to pieces. The owner already admitted the
     // entire record, including metadata, before SQLite committed.
     auto length = std::min<size_t>(4u << 20, frames.size() - offset);
@@ -102,7 +102,7 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
     part.setFrames(frames.slice(offset, offset + length));
     offset += length;
     auto response = co_await request.send();
-    KJ_REQUIRE(hooks.current(owner, member), "expired append response");
+    KJ_REQUIRE(hooks.current(owner, member) && channel.current(), "expired append response");
     auto result = response.getResult();
     if (result.isPending()) continue;
     if (result.isRefused()) co_return;
@@ -123,10 +123,10 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
     // running. Keep the response and callback off its cancellation path.
     auto delivered = kj::newPromiseAndFulfiller<void>();
     deliveries.add(kj::evalLater([this, member = std::move(member), partner = std::move(partner),
-        response = kj::mv(response), done = kj::mv(delivered.fulfiller)]() mutable {
+        current = std::move(channel.current), response = kj::mv(response), done = kj::mv(delivered.fulfiller)]() mutable {
       if (!done->isWaiting()) return;
       if (done->rejectIfThrows([&] {
-        KJ_REQUIRE(hooks.current(owner, member), "stale append reply");
+        KJ_REQUIRE(hooks.current(owner, member) && current(), "stale append reply");
         auto result = response.getResult();
         if (result.isResumeFrom()) hooks.resume(std::move(partner), result.getResumeFrom());
         else hooks.confirm(std::move(partner), result.getConfirmed());

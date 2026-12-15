@@ -750,7 +750,7 @@ void ownerProcess(int owner, int candidate) {
   unsigned confirmed = 0;
   AppendSender sender(f.old, f.bucket, {
     [&](std::string) -> kj::Promise<AppendSender::Peer> {
-      return AppendSender::Peer{f.identity(self), append, {2, 2}};
+      return AppendSender::Peer{f.identity(self), append, {2, 2}, [] { return true; }};
     },
     [&](const TermRecord& open, const Member& peer) { return open == f.old && peer == self; },
     [&](std::string id, rpc::Position::Reader ack) {

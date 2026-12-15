@@ -11,14 +11,7 @@
 
 namespace coworkerd::data {
 
-struct FinishPeer {
-  PeerIdentity identity;
-  rpc::DataPeer::Client client;
-  AppendGenerations generations;
-  // Keep the authenticated connection alive and check its original
-  // membership epoch and instance, including after a delayed page.
-  std::function<bool()> current;
-};
+using FinishPeer = DataSession;
 
 // docs/durable-data-format.md §§6.3, 11. One attempt to take a shard.
 // TermPartners walks the last OPEN term's recorded partners, awaits the

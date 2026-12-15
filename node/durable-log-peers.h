@@ -22,6 +22,8 @@
 namespace coworkerd {
 
 class MemoryContainers;
+namespace state { struct Bucket; }
+namespace data { class NodeSessions; }
 
 // How a node answers a peer's CONNECT to its log, as the control loop judged it (PeerAuth::verify).
 struct PeerConnectVerdict {
@@ -58,6 +60,9 @@ public:
   DurableLogPeers(Config config, DurableLog& log, Control& control, kj::AsyncIoContext& io);
   ~DurableLogPeers() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(DurableLogPeers);
+
+  // One binding per registered epoch, destroyed before this transport.
+  data::NodeSessions dataSessions(state::Bucket expected, uint64_t epoch);
 
   // ---- As an owner, and as a node that takes a shard over (DurableLog::Hooks) ----
   // A stream to a member's current epoch. It keeps its session, also when a newer one replaces it for later streams.
