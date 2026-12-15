@@ -53,11 +53,11 @@ const refusedAs = (answer, kind) => typeof answer === 'string' && REFUSALS[kind]
   refusal === answer || (refusal.endsWith(' *') && answer.startsWith(refusal.slice(0, -1))));
 
 // Every check line of the output, by name, and the contract line; a name reported twice keeps its first line, and the
-// second is a failure.
+// second is a failure. So does a second contract line (`contracts` counts them).
 export function readFormatChecks(output) {
   const checks = {};
   const repeated = [];
-  let contract = null;
+  let contract = null, contracts = 0;
   for (const line of output.split('\n')) {
     const start = line.indexOf('{"');
     if (start === -1) continue;
@@ -71,10 +71,10 @@ export function readFormatChecks(output) {
       if (Object.hasOwn(checks, value.check)) repeated.push(value.check);
       else checks[value.check] = value;
     } else if (value?.contract) {
-      contract = value.contract;
+      if (contracts++ === 0) contract = value.contract;
     }
   }
-  return { checks, repeated, contract, dataFormat: contract?.dataFormat ?? null };
+  return { checks, repeated, contract, contracts, dataFormat: contract?.dataFormat ?? null };
 }
 
 const sameFile = (a, b) => a != null && b != null && a.sha256 === b.sha256 && a.etag === b.etag &&
@@ -222,8 +222,9 @@ function judgeListingAfterCreate(c) {
   for (const [index, r] of repeats.entries()) {
     const where = `repeat ${r.repeat}`;
     if (r.repeat !== index) reasons.push(`${where} reported as round ${index}`);
-    if (r.error) { reasons.push(`${where}: error: ${r.error.error}`); continue; }
+    // The creates count whatever happened after them.
     if (r.createFailures !== 0 || r.created !== keys) reasons.push(`${where}: ${r.createFailures} creates failed`);
+    if (r.error) { reasons.push(`${where}: error: ${r.error.error}`); continue; }
     if (r.listed !== keys || r.missing !== 0) reasons.push(`${where}: ${r.missing} created keys missing from the listing`);
     if (r.unexpected !== 0 || r.duplicates !== 0) reasons.push(`${where}: unexpected or repeated keys`);
     if (r.byteOrder !== true) reasons.push(`${where}: not in byte order`);
@@ -266,7 +267,8 @@ const refusedNames = create => ['objectRefused', 'uploadRefused']
   .join(' ');
 
 // A refused create (decision 126): only of a spelling the builders never produce, with a listed answer, the same answer
-// to the identical request, and the same operation on a/x and x served just before and just after.
+// to the identical request, the same operation on a/x and x served just before and just after, and for an object both
+// neighbours still reading their own bytes after the refused requests.
 function refusalReasons(create) {
   const reasons = [];
   for (const [kind, refused] of [['object', create?.objectRefused ?? {}], ['upload', create?.uploadRefused ?? {}]]) {
@@ -277,6 +279,7 @@ function refusalReasons(create) {
       else if (why.repeat !== why.answer) reasons.push(`${where} was refused once, then answered ${why.repeat}`);
       if (why?.controlBefore !== 'ok' || why?.controlAfter !== 'ok')
         reasons.push(`${where}: the same operation on a/x and x around it answered ${why?.controlBefore}, ${why?.controlAfter}`);
+      if (kind === 'object' && why?.neighbours !== 'ok') reasons.push(`${where}: refused, but changed ${why?.neighbours}`);
     }
   }
   return reasons;
@@ -284,13 +287,13 @@ function refusalReasons(create) {
 
 function judgeLiteralKeys(c) {
   const reasons = [];
-  if (c.collision !== null) return [`the fresh namespace id collided: ${c.collision}`];
-  if (c.error) return [`error: ${c.error.error}`];
   if (!equalLists(c.names, LITERAL_NAMES)) return ['a different set of names'];
   const spellings = Object.fromEntries(LITERAL_NAMES.map(name => [name, builderSpelling(name)]));
   if (JSON.stringify(c.builderSpellings) !== JSON.stringify(spellings)) reasons.push('the builder spellings differ');
   const objectRefused = c.create?.objectRefused ?? {}, uploadRefused = c.create?.uploadRefused ?? {};
+  // Refusals met before a failure are judged on their own.
   reasons.push(...refusalReasons(c.create));
+  if (c.error) return [...reasons, `error: ${c.error.error}`];
   const objectNames = LITERAL_NAMES.filter(name => !Object.hasOwn(objectRefused, name));
   const uploadNames = LITERAL_NAMES.filter(name => !Object.hasOwn(uploadRefused, name));
   for (const reason of literalHolds(c.created, objectNames, uploadNames, null)) reasons.push(`created: ${reason}`);
@@ -304,9 +307,9 @@ function judgeLiteralKeys(c) {
     }
     if (entries.length !== 1) { reasons.push(`${name}: ${entries.length} target entries`); continue; }
     const [entry] = entries;
+    for (const reason of refusalReasons(entry.create)) reasons.push(`${name} rebuilt: ${reason}`);
     if (entry.error) { reasons.push(`${name}: error: ${entry.error.error}`); continue; }
     if (refusedNames(entry.create) !== refusedNames(c.create)) reasons.push(`${name}: the fixture was rebuilt with other refusals`);
-    for (const reason of refusalReasons(entry.create)) reasons.push(`${name} rebuilt: ${reason}`);
     for (const reason of literalHolds(entry.before, objectNames, uploadNames, null)) reasons.push(`${name} before: ${reason}`);
     if (object && entry.remove !== 'ok') reasons.push(`${name}: removal answered ${entry.remove}`);
     if (upload && entry.abort !== 'aborted') reasons.push(`${name}: abort answered ${entry.abort}`);
@@ -370,7 +373,7 @@ export function judgeFormatChecks({ checks, repeated, dataFormat }, expected = F
     let reasons;
     if (!facts) reasons = ['not reported'];
     else {
-      reasons = [...judges[name](facts), ...(facts.collision ? [] : cleanupReasons(facts))];
+      reasons = [...judges[name](facts), ...cleanupReasons(facts)];
       if (repeated.includes(name)) reasons.push('reported twice');
       if (facts.ok !== (reasons.length === 0)) reasons.push(`the probe reported ok: ${facts.ok}`);
       if (!dataFormat) reasons.push('no contract line');
@@ -401,12 +404,21 @@ export function formatFailures(backend, { results }) {
   return failures;
 }
 
-// The command's own account: a contract line with a result for every expected check and none other, its failed list
-// and verdict matching those results, no other stage failed, and the exit status 0 exactly when the contract held.
-export function contractFailures({ contract }, exit, expected = FORMAT_CHECKS) {
+// The command's own account (node/storage-probe.c++): exactly one contract line, complete, with every stage's facts.
+// Its failed stages and verdict follow from those facts and from a result for every expected check and none other; no
+// stage but dataFormat failed; the concurrent create-if-absent round had exactly one winner in every round; and the exit
+// status is 0 exactly when the contract held.
+export function contractFailures({ contract, contracts }, exit, expected = FORMAT_CHECKS) {
   if (!contract) return [`no contract line (exit status ${exit})`];
-  const format = contract.dataFormat;
-  if (!format || typeof format !== 'object') return ['the contract has no dataFormat'];
+  if (contracts !== 1) return [`${contracts} contract lines`];
+  const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const missing = ['createIfAbsent', 'listing', 'clock', 'readIdentityLists', 'clusterFormat', 'policy', 'concurrency',
+    'dataFormat'].filter(field => !record(contract[field]));
+  if (typeof contract.conditionalPutAtomic !== 'boolean') missing.push('conditionalPutAtomic');
+  if (!Array.isArray(contract.failedStages)) missing.push('failedStages');
+  if (typeof contract.ok !== 'boolean') missing.push('ok');
+  if (missing.length) return [`the contract has no ${missing.join(', ')}`];
+  const { createIfAbsent, listing, clock, concurrency, dataFormat: format } = contract;
   const reasons = [];
   const named = Object.keys(format).filter(key => key !== 'failed' && key !== 'ok');
   if (!equalLists(sorted(named), sorted(expected))) reasons.push(`the contract names ${JSON.stringify(named)}`);
@@ -414,7 +426,19 @@ export function contractFailures({ contract }, exit, expected = FORMAT_CHECKS) {
   for (const name of expected) if (typeof format[name] !== 'boolean') reasons.push(`the contract has no result for ${name}`);
   if (!(Array.isArray(format.failed) && equalLists(sorted(format.failed), sorted(failed)))) reasons.push(`the contract lists ${JSON.stringify(format.failed)} as failed`);
   if (format.ok !== (failed.length === 0)) reasons.push('the contract\'s dataFormat verdict differs from its results');
-  const stages = failed.length ? ['dataFormat'] : [];
+  const rounds = concurrency.rounds;
+  if (!(contract.conditionalPutAtomic === true && concurrency.conditionalPutAtomic === true && Number.isSafeInteger(rounds) &&
+      rounds > 0 && concurrency.roundsWithExactlyOneCreated === rounds))
+    reasons.push(`the concurrent create-if-absent round was not atomic (${concurrency.roundsWithExactlyOneCreated} of ${rounds} rounds with one winner)`);
+  const held = {
+    createIfAbsent: createIfAbsent.ok === true && createIfAbsent.secondFoundTheKey === true && createIfAbsent.firstBytesKept === true,
+    listing: listing.dateHeader === true && listing.lastModified === true,
+    clock: clock.ok === true,
+    concurrency: Array.isArray(concurrency.errors) && concurrency.errors.length === 0,
+    dataFormat: failed.length === 0,
+  };
+  const stages = Object.keys(held).filter(stage => !held[stage]);
+  for (const stage of stages) if (stage !== 'dataFormat') reasons.push(`the contract's ${stage} stage failed`);
   if (!equalLists(contract.failedStages, stages)) reasons.push(`the contract's failed stages are ${JSON.stringify(contract.failedStages)}`);
   if (contract.ok !== (stages.length === 0)) reasons.push('the contract\'s verdict differs from its stages');
   const status = stages.length === 0 ? 0 : 1;

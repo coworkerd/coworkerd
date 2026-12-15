@@ -137,7 +137,6 @@ private:
   Scope scope = Scope::BULK;
   enum Mode { START, OBJECTS, MULTIPART, CLOSED };
   Mode mode = START;
-  std::string lastKey;
   std::set<std::array<unsigned char, 32>> seen;
   void remember(std::string_view value);
 };
@@ -275,9 +274,9 @@ public:
   kj::Promise<ObjectResponse> request(kj::HttpMethod method, std::string key,
       std::string bytes = {}, bool sign = true);
   // Storage acceptance (`coworkerd check storage`) only: one signed request with query parameters (a bucket's
-  // sub-resource or a multipart upload's) and, with contentMd5, the body's Content-MD5. With a data directory as `key`
-  // (do/<namespace>/), `listedKey` below it is sent the way removeListed() and abortMultipart() send a listed name, so
-  // that names outside the key alphabet can be created and read back.
+  // sub-resource or a multipart upload's) and, with contentMd5, the body's Content-MD5. With a data directory
+  // (do/<namespace>/) or a directory below check/ as `key`, `listedKey` below it is sent the way removeListed() and
+  // abortMultipart() send a listed name, so that names outside the key alphabet can be created and read back.
   kj::Promise<ObjectResponse> probe(kj::HttpMethod method, std::string key,
       std::vector<std::pair<std::string, std::string>> query = {}, std::string bytes = {}, std::string listedKey = {},
       bool contentMd5 = false);

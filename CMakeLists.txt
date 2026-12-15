@@ -627,7 +627,7 @@ add_test(NAME example-outbound-allowlist COMMAND "${COWORKERD_TEST_NODE}" --test
 set_tests_properties(example-outbound-allowlist PROPERTIES TIMEOUT 10)
 
 foreach(case clean non-atomic http disconnect partial-http read-back recovered retried-winner retried-conflict
-    committed-503 committed-503-read-back 503-read-back init init-retried)
+    committed-503 committed-503-read-back 503-read-back init init-retried literal-cleanup)
   add_test(NAME node-storage-check-${case} COMMAND "${COWORKERD_TEST_NODE}"
     "${CMAKE_CURRENT_SOURCE_DIR}/node/storage-probe.test.mjs" "$<TARGET_FILE:coworkerd>" "${case}"
     "$<TARGET_FILE:coworkerd-apiserver>")

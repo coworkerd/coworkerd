@@ -490,11 +490,8 @@ void ListingProgress::advance(std::string_view nextKeyMarker, std::string_view n
   requireStorage((prior == START || prior == MULTIPART) && nextKeyMarker.empty() == nextUploadIdMarker.empty(),
       "invalid multipart listing progress");
   if (nextKeyMarker.empty()) return;
-  requireStorage(nextKeyMarker >= lastKey, "multipart listing key moved backwards");
-  // IDs within one key follow initiation time. Their byte order is immaterial.
-  if (nextKeyMarker != lastKey) {
-    lastKey = nextKeyMarker;
-  }
+  // The pair is an opaque cursor (durable-data-format.md section 12): only a pair seen before stops the scan, whatever
+  // order the pairs come in.
   auto marker = std::to_string(nextKeyMarker.size()) + ":" + std::string(nextKeyMarker);
   marker += nextUploadIdMarker;
   remember(marker);
@@ -1214,9 +1211,9 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
       if (name == "NextUploadIdMarker" && !text.empty()) takeField(page.nextUploadId, text);
       if (name != "Upload") return;
       item.initiatedUnixMs = isoTimeUnixMs(initiated);
-      requireStorage(page.uploads.size() < maxUploads && item.key.starts_with(prefix) && item.key >= keyMarker &&
-          !item.uploadId.empty() && item.initiatedUnixMs &&
-          (item.key != keyMarker || item.uploadId != uploadIdMarker), "invalid multipart entry");
+      // The marker pair sent is opaque too: an entry is judged by the page alone, never by its place after the pair.
+      requireStorage(page.uploads.size() < maxUploads && item.key.starts_with(prefix) && !item.uploadId.empty() &&
+          item.initiatedUnixMs, "invalid multipart entry");
       if (!page.uploads.empty()) {
         const auto& last = page.uploads.back();
         // Keys in byte order. The ids of one key come in the store's own order (RustFS 1.0.7 sorts them by id, not
@@ -1233,11 +1230,10 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
   requireStorage(truncated == "true" || truncated == "false", "incomplete multipart listing");
   if (truncated == "true") {
     // The returned pair is an opaque cursor (decision 41): a complete pair within the prefix, other than the one sent,
-    // passed back as it came. It may end an empty page and need not name the page's last upload; the caller's guard
-    // refuses a pair seen before, and nothing acts on the upload a pair names.
+    // passed back as it came. It may end an empty page, need not name the page's last upload and may sort before the
+    // pair sent; the caller's guard refuses a pair seen before, and nothing acts on the upload a pair names.
     requireStorage(page.nextKey.starts_with(prefix) && !page.nextUploadId.empty() &&
-        page.nextKey >= keyMarker && (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker),
-        "invalid multipart continuation");
+        (page.nextKey != keyMarker || page.nextUploadId != uploadIdMarker), "invalid multipart continuation");
   } else {
     page.nextKey.clear();
     page.nextUploadId.clear();
@@ -1252,8 +1248,10 @@ kj::Promise<ObjectResponse> ObjectStore::probe(kj::HttpMethod method, std::strin
   call.contentMd5 = contentMd5;
   if (!listedKey.empty()) {
     KJ_REQUIRE(call.key.ends_with('/') && stateKey(call.key, true) && listedKey.starts_with(call.key) &&
-        listedKey.size() > call.key.size(), "expected a listed key in a data directory");
-    listedNamespace(call.key);
+        listedKey.size() > call.key.size(), "expected a listed key in a data or check directory");
+    // The check also sends literal names in a directory of its own below check/, which no sweep of unregistered data
+    // directories reaches.
+    if (!call.key.starts_with("check/")) listedNamespace(call.key);
     call.encodedSuffix = listedSuffix(std::string_view(listedKey).substr(call.key.size()));
     call.key.pop_back();
   }

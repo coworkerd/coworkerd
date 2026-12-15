@@ -41,7 +41,7 @@ function clean() {
     afterAbsent: suffix('459-x/y-'), ok: true });
   // RustFS 1.0.7's answers: dot segments and empty segments refused, the same again, with a/x served around each;
   // percent text kept.
-  const refusal = answer => ({ answer, repeat: answer, controlBefore: 'ok', controlAfter: 'ok' });
+  const refusal = answer => ({ answer, repeat: answer, controlBefore: 'ok', controlAfter: 'ok', neighbours: 'ok' });
   const refused = { 'a/../x': refusal('403 SignatureDoesNotMatch'), 'a/./x': refusal('403 SignatureDoesNotMatch'),
     'a//x': refusal('400 InvalidArgument') };
   const accepted = LITERAL_NAMES.filter(name => !Object.hasOwn(refused, name)).sort();
@@ -67,25 +67,41 @@ function clean() {
     literalKeys: { check: 'literalKeys', names: LITERAL_NAMES,
       builderSpellings: { 'a/./x': false, 'a/../x': false, 'a//x': false, 'a/%2E/x': false, 'a/%2E%2E/x': false,
         'a/x': true, x: true },
-      collision: null, create: { objectRefused: refused, uploadRefused: clone(refused) }, created: inventory(null, null),
+      create: { objectRefused: refused, uploadRefused: clone(refused) }, created: inventory(null, null),
       targets: accepted.map(target => ({ target, create: { objectRefused: clone(refused), uploadRefused: clone(refused) },
         before: inventory(null, null), remove: 'ok', abort: 'aborted', after: inventory(target, target), ok: true })),
       cleanup: cleanup(), ok: true },
     multipartCreateIfAbsent: { check: 'multipartCreateIfAbsent', variants: [multipart('distinct'), multipart('equal')],
       cleanup: cleanup(), ok: true },
-    storeFacts: { check: 'storeFacts', lifecycleRule: { result: 'accepted', putStatus: 200, code: '', readBack: true },
+    storeFacts: { check: 'storeFacts',
+      lifecycleRule: { result: 'accepted', putStatus: 200, code: '', readBack: true, rulesRemoved: true },
       multipartEtag: { etag: '"e-2"', stableAcrossReads: true } },
   };
 }
 
-// The command's output: the check lines, then the contract line as node/storage-probe.c++ writes it.
-function output(checks, dataFormat) {
-  const lines = Object.values(checks).map(check => JSON.stringify(check));
-  const results = dataFormat ?? Object.fromEntries(FORMAT_CHECKS.map(name => [name, checks[name]?.ok]));
+// The contract line as node/storage-probe.c++ writes it (RustFS 1.0.7's facts), with the given format results.
+function contract(results) {
   const failed = FORMAT_CHECKS.filter(name => results[name] !== true);
   const stages = failed.length ? ['dataFormat'] : [];
-  lines.push(JSON.stringify({ contract: { dataFormat: { failed, ...results, ok: failed.length === 0 },
-    failedStages: stages, ok: stages.length === 0 } }));
+  return { contract: {
+    createIfAbsent: { firstStatus: 200, secondStatus: 412, secondFoundTheKey: true, firstBytesKept: true, ok: true },
+    listing: { objects: 1, dateHeader: true, lastModified: true },
+    clock: { skewMs: 446, minSkewMs: -56, maxSkewMs: 947, toleranceMs: 2000, ok: true },
+    readIdentityLists: { prefix: 'members/', objects: 0, ok: true },
+    clusterFormat: { key: 'cluster/format/1', present: false, status: 404 },
+    policy: { checked: false, reason: 'COWORKERD_READ_NODE_ID names no node' },
+    conditionalPutAtomic: true,
+    concurrency: { conditionalPutAtomic: true, writers: 8, rounds: 20, roundsWithExactlyOneCreated: 20,
+      roundsWithMoreThanOne: 0, roundsWithNone: 0, createdPerRound: Array(20).fill(1), statuses: { 200: 20, 412: 140 },
+      errors: [], retriedCreates: 0, retryAttempts: 0, retriedStatuses: {}, confirmedAfter503: 0, elapsedMs: 5241 },
+    dataFormat: { failed, ...results, ok: failed.length === 0 }, failedStages: stages, ok: stages.length === 0,
+  } };
+}
+
+// The command's output: the check lines, then the contract line.
+function output(checks, dataFormat) {
+  const lines = Object.values(checks).map(check => JSON.stringify(check));
+  lines.push(JSON.stringify(contract(dataFormat ?? Object.fromEntries(FORMAT_CHECKS.map(name => [name, checks[name]?.ok])))));
   return lines.join('\n') + '\n';
 }
 
@@ -200,6 +216,23 @@ test('upload listing: only the first continuation from a gone upload may be refu
   }, /complete run: the continuation failed with 503/);
 });
 
+test('upload listing: the rejection flag must agree with the failure', () => {
+  // An allowed rejection (decision 127) not recorded as one, and nothing else wrong.
+  const allowed = { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' };
+  assert.deepEqual(verdict('uploadListing', c => {
+    Object.assign(c.runs[0], { pages: [], failure: allowed, repeat: clone(allowed), continuationRejected: false });
+  }).reasons, ['complete run: the rejection was not recorded as such']);
+  // A 503 recorded as a rejection: both the failure and the flag are reported.
+  const busy = { status: 503, code: 'ServiceUnavailable', error: 'failed' };
+  assert.deepEqual(verdict('uploadListing', c => {
+    Object.assign(c.runs[0], { pages: [], failure: busy, repeat: clone(busy), continuationRejected: true });
+  }).reasons, ['complete run: the continuation failed with 503 ServiceUnavailable after 0 pages ' +
+    '(again: 503 ServiceUnavailable), not an allowed refusal', 'complete run: the rejection was not recorded as such']);
+  // A run without any failure, flagged as a rejection.
+  assert.deepEqual(verdict('uploadListing', c => { c.runs[2].continuationRejected = true; }).reasons,
+    ['keep run: the rejection was not recorded as such']);
+});
+
 test('upload listing: a recorded rejection and a failed fresh scan are both reported', () => {
   const result = verdict('uploadListing', c => {
     const failure = { status: 400, code: 'InvalidArgument', error: 'multipart listing failed: HTTP 400 InvalidArgument' };
@@ -214,6 +247,23 @@ test('listing after create: a missing key, a wrong order or a wrong suffix fails
   violates('listingAfterCreate', c => { c.repeats[3].byteOrder = false; }, /not in byte order/);
   violates('listingAfterCreate', c => { c.repeats[0].afterAbsent.exact = false; }, /after the absent name 459-x\/y-/);
   violates('listingAfterCreate', c => { c.repeats.pop(); }, /19 repeats/);
+});
+
+test('listing after create: a failed create counts even when the listing then fails', () => {
+  // SeaweedFS 4.48's known failure, after one create failed.
+  const checks = clean();
+  for (const r of checks.listingAfterCreate.repeats) {
+    for (const field of ['sha256', 'listed', 'pages', 'missing', 'unexpected', 'duplicates', 'byteOrder', 'afterExisting',
+      'afterAbsent']) delete r[field];
+    r.error = { status: 0, code: '', error: 'invalid or unordered object page entry' };
+    r.ok = false;
+  }
+  checks.listingAfterCreate.ok = false;
+  const failures = () => formatFailures('seaweedfs', judgeFormatChecks(readFormatChecks(output(checks))))
+    .filter(failure => failure.startsWith('listingAfterCreate'));
+  assert.deepEqual(failures(), []);
+  Object.assign(checks.listingAfterCreate.repeats[5], { created: 1599, createFailures: 1 });
+  assert.deepEqual(failures(), ['listingAfterCreate fails otherwise than known on seaweedfs: repeat 5: 1 creates failed']);
 });
 
 test('listing after create: boundaries, counts, names and rounds are derived, not taken from the probe', () => {
@@ -280,10 +330,42 @@ test('literal keys: throttling is no refusal of a name, and the fixture must be 
       repeat: '400 InvalidRequest', controlBefore: 'ok', controlAfter: 'ok' } };
     for (const inventory of [entry.before, entry.after]) delete inventory.uploads['a/%2E/x'];
   }, /a\/x: the fixture was rebuilt with other refusals/);
+});
+
+test('literal keys: refusals met before a failure are judged on their own', () => {
+  // SeaweedFS 4.48's known failure: the dot segments refused as decision 126 allows, then a//x answered for a/x.
+  const seaweed = c => {
+    const refusal = { answer: '400 InvalidRequest', repeat: '400 InvalidRequest', controlBefore: 'ok', controlAfter: 'ok',
+      neighbours: 'ok' };
+    c.create = { objectRefused: { 'a/../x': clone(refusal), 'a/./x': clone(refusal) },
+      uploadRefused: { 'a/../x': clone(refusal), 'a/./x': clone(refusal) } };
+    c.error = { status: 0, code: '', error: 'the initiation of a//x was answered for another name or without an id' };
+    delete c.created;
+    delete c.targets;
+  };
+  const known = checks => formatFailures('seaweedfs', judgeFormatChecks(readFormatChecks(output(checks))))
+    .filter(failure => failure.startsWith('literalKeys'));
+  const checks = clean();
+  seaweed(checks.literalKeys);
+  checks.literalKeys.ok = false;
+  assert.deepEqual(known(checks), []);
+  // A throttled name before that failure is a failure of its own.
+  checks.literalKeys.create.objectRefused['a/./x'] = { answer: '429 SlowDown', repeat: '429 SlowDown',
+    controlBefore: 'ok', controlAfter: 'ok', neighbours: 'ok' };
+  assert.deepEqual(known(checks), ['literalKeys fails otherwise than known on seaweedfs: ' +
+    'the object a/./x failed with 429 SlowDown, not a refusal of the name']);
+  // So is one met while the fixture was rebuilt for a target.
   violates('literalKeys', c => {
-    Object.assign(c, { collision: 'registration', create: undefined, created: undefined, targets: undefined,
-      cleanup: undefined });
-  }, /the fresh namespace id collided: registration/);
+    const entry = c.targets.find(target => target.target === 'x');
+    entry.create.uploadRefused['a//x'].controlAfter = 'a/x: 503 ServiceUnavailable';
+    entry.error = { status: 0, code: '', error: 'timed out' };
+  }, /x rebuilt: the upload a\/\/x: the same operation on a\/x and x around it answered ok, a\/x: 503 ServiceUnavailable/);
+});
+
+test('decision 126: a refused create must leave both neighbours as they were', () => {
+  // A refused PUT of a//x that wrote to a/x anyway; the control after it rewrites a/x.
+  violates('literalKeys', c => { c.create.objectRefused['a//x'].neighbours = 'a/x: other bytes'; },
+    /the object a\/\/x: refused, but changed a\/x: other bytes/);
 });
 
 test('decision 126: a refusal counts only for a spelling the builders never produce, repeated, between served controls', () => {
@@ -461,6 +543,26 @@ test('the contract line and the exit status must agree with the checks', () => {
   failedOne.contract.dataFormat.failed = [];
   assert.match(contractFailures(read(JSON.stringify(failedOne)), 1).join(), /lists \[\] as failed/);
   assert.match(contractFailures(read(output(clean())), 0, ['literalKeys']).join(), /the contract names/);
+  // Exactly one contract line, complete.
+  assert.deepEqual(contractFailures(read(output(clean()) + lines.at(-1)), 0), ['2 contract lines']);
+  const failing = JSON.parse(lines.at(-1));
+  failing.contract.concurrency.errors = [{ round: 0, writer: 0, phase: 'create', status: 503 }];
+  Object.assign(failing.contract, { failedStages: ['concurrency'], ok: false });
+  assert.deepEqual(contractFailures(read([...lines, JSON.stringify(failing)].join('\n')), 0), ['2 contract lines']);
+  const bare = JSON.parse(lines.at(-1));
+  for (const field of ['createIfAbsent', 'listing', 'clock', 'readIdentityLists', 'clusterFormat', 'policy',
+    'conditionalPutAtomic', 'concurrency']) delete bare.contract[field];
+  assert.deepEqual(contractFailures(read(JSON.stringify(bare)), 0), ['the contract has no createIfAbsent, listing, clock, ' +
+    'readIdentityLists, clusterFormat, policy, concurrency, conditionalPutAtomic']);
+  // Another stage that failed fails the run even when the contract reports it faithfully.
+  assert.deepEqual(contractFailures(read(JSON.stringify(failing)), 1), ['the contract\'s concurrency stage failed']);
+  // More than one winner in a round, which the command reports without failing a stage.
+  const split = JSON.parse(lines.at(-1));
+  Object.assign(split.contract, { conditionalPutAtomic: false });
+  Object.assign(split.contract.concurrency, { conditionalPutAtomic: false, roundsWithExactlyOneCreated: 19,
+    roundsWithMoreThanOne: 1 });
+  assert.deepEqual(contractFailures(read(JSON.stringify(split)), 0),
+    ['the concurrent create-if-absent round was not atomic (19 of 20 rounds with one winner)']);
   // Without a contract line every check fails as well.
   assert.match(judgeFormatChecks(read(lines.slice(0, -1).join('\n'))).results.largeCreate.reasons.join(), /no contract line/);
 });
