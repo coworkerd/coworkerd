@@ -1,0 +1,7 @@
+add_executable(coworkerd-data-owner-publication-test EXCLUDE_FROM_ALL
+  node/data/owner-publication-test.c++ node/data/owner-log.c++ node/data/commit-guard.c++
+  "${GENERATED_DIR}/peer-messages.capnp.h")
+target_link_libraries(coworkerd-data-owner-publication-test PRIVATE
+  coworkerd-data-bucket-history-tests coworkerd-ltx)
+add_test(NAME data-owner-publication COMMAND coworkerd-data-owner-publication-test)
+add_dependencies(check coworkerd-data-owner-publication-test)

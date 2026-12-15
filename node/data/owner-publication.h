@@ -1,0 +1,171 @@
+#pragma once
+
+#include "bucket-history.h"
+#include "bucket-open.h"
+#include "facet-registry.h"
+
+namespace coworkerd::data {
+
+// A registration check returns no binding during a retry. The immutable
+// parent and name, exact number and original lease all have to match.
+struct LiveFacet {
+  Database database;
+  Term term;
+  FacetName name;
+};
+
+// Keep the verified position metadata separately from the evictable WAL.
+// The index belongs to one verified history (including inherited positions)
+// under the opening term, not to the original producer of each file.
+struct PublicationPoint {
+  PageBoundary image;
+  uint64_t checksum;
+};
+
+struct PublicationHooks {
+  std::function<std::optional<LiveFacet>()> registration;
+  std::function<PublicationPoint(uint64_t)> point;
+  std::function<kj::Promise<void>(AlarmHint)> hint;
+  std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
+  std::function<kj::Promise<bool>(Term)> latest;
+  std::function<bool(const MultipartCandidate&)> abandoned;
+};
+
+// One source per open owner log. The holder, log and local I/O outlive
+// the source. Stop publication on lease loss even during a listing.
+class OwnerPublication final: public UploadSource {
+public:
+  OwnerPublication(Database db, TermRecord record, std::optional<FacetName> name,
+      const RecoveredDatabase& recovered, ShardOpenings& holder, OwnerLog& log, OwnerIO& io,
+      PublicationHooks hooks)
+      : db(std::move(db)), term{WRITE_GENERATION, record.number}, record(std::move(record)),
+        name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
+        through(recovered.through) {
+    KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
+  }
+
+  // Pass the complete verified plan, including its cut chain, before
+  // publishing or starting maintenance. A reopen may have no local tail.
+  template <class Writer>
+  void firstOpen(Writer& writer, std::span<const ListedObject> logs, const ReadPlan& plan) {
+    auto cut = holder.answeredCut(db);
+    KJ_REQUIRE(!opened && leaseValid(term) && cut && through == plan.through, "unverified opening");
+    // Under continuous ownership the remembered cut can have been
+    // pruned. An older head is never a substitute for a new answer.
+    if (cut->term == term || (!plan.cutChain.empty() && plan.cutChain.front().term >= cut->term)) {
+      KJ_REQUIRE(!plan.cutChain.empty() && plan.cutChain.front() == *cut, "wrong opening cut");
+    }
+    writer.firstOpen(logs, plan);
+    opened = true;
+  }
+
+  // PublicationSwitch runs this only after stopping admission and
+  // settling old callbacks. last includes every successful late flush.
+  // Leave splitting to the old uploader under the old request bound.
+  template <class Writer>
+  kj::Promise<void> drain(Writer& writer, uint64_t last) {
+    KJ_REQUIRE(prefixInBucket(db, term, through) && last >= through);
+    if (last > through)
+      co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
+    KJ_REQUIRE(through == last && log.drained(), "incomplete owner drain");
+  }
+
+  uint64_t monotonicMs() const override { return io.monotonicMs(); }
+  bool cutAnswered(const Database& scope, Term epoch) const override {
+    return opened && scope == db && leaseValid(term) && holder.cutAnswered(db, epoch);
+  }
+  bool prefixInBucket(const Database& scope, Term epoch, uint64_t position) const override {
+    return epoch == term && cutAnswered(scope, epoch) && position <= through && registered();
+  }
+  kj::Promise<void> ensureHint(AlarmHint hint) override {
+    KJ_REQUIRE(!db.number && leaseValid(term));
+    return hooks.hint(std::move(hint));
+  }
+  void commits(const FileKey& file, const std::function<void(const Commit&)>& visit) override {
+    auto& f = file.file;
+    KJ_REQUIRE(f.kind == File::SMALL_LOG && f.start > through && f.end >= f.start &&
+        prefixInBucket(file.database, f.term, f.start - 1), "unreleased owner range");
+    for (auto cursor = f.start - 1; cursor < f.end;) {
+      // Bound the borrow to a single released record, even for large merges.
+      auto batch = log.unuploaded(cursor, 1);
+      KJ_REQUIRE(!batch.empty(), "owner flush or registration pending");
+      auto& item = batch.front();
+      KJ_REQUIRE(item.database == db && item.term == term && item.number == cursor + 1);
+      visit(item);
+      cursor = item.number;
+    }
+  }
+  // A cache miss uses the store's pinned ranges. No entry outlives its
+  // charge and a missing local log never supplies evidence of coverage.
+  std::optional<std::string> localLog(const FileKey&) override { return {}; }
+  void cacheLog(const FileKey&, std::string) override {}
+  void evictLog(const FileKey&) override {}
+  uint64_t chainChecksum(const Database& scope, uint64_t position) override {
+    if (!position) {
+      KJ_REQUIRE(scope == db && leaseValid(term));
+      return 0;
+    }
+    return point(scope, position).checksum;
+  }
+  uint32_t chainPageSize(const Database& scope, uint64_t position) override {
+    return point(scope, position).image.pageSize;
+  }
+  void snapshot(const Database& scope,
+      const std::function<void(const ltx::Header&, const ltx::Pages&)>& visit) override {
+    KJ_REQUIRE(prefixInBucket(scope, term, through), "snapshot before registration");
+    hooks.snapshot(visit);
+  }
+  bool leaseValid(Term epoch) const override {
+    return epoch == term && holder.owns(db, epoch) && io.openAndLeased(record);
+  }
+  kj::Promise<bool> latest(Term epoch) override {
+    if (!leaseValid(epoch)) co_return false;
+    bool current = co_await hooks.latest(epoch);
+    co_return current && leaseValid(epoch);
+  }
+  // The uploader calls this for a successful create or for an exact
+  // contiguous file discovered after a lost reply. Both retire the same
+  // owner entries. A replacement of an already published range is a no-op.
+  void published(const FileKey& file) override {
+    (void)key(file);
+    auto& f = file.file;
+    KJ_REQUIRE(f.kind != File::CUT && prefixInBucket(file.database, f.term, f.start - 1),
+        "unrelated or discontinuous publication");
+    if (f.end <= through) return;
+    auto last = log.unuploaded(f.end - 1, 1);
+    KJ_REQUIRE(!last.empty() && last.front().database == db && last.front().term == term &&
+        last.front().number == f.end, "coverage outside released prefix");
+    log.uploaded(file);
+    KJ_REQUIRE(leaseValid(term), "lost lease during publication");
+    through = f.end;
+  }
+  bool abandoned(const MultipartCandidate& candidate) const override {
+    return candidate.key.database == db && leaseValid(term) && hooks.abandoned(candidate);
+  }
+
+private:
+  Database db;
+  Term term;
+  TermRecord record;
+  std::optional<FacetName> name;
+  ShardOpenings& holder;
+  OwnerLog& log;
+  OwnerIO& io;
+  PublicationHooks hooks;
+  uint64_t through;
+  bool opened = false;
+
+  bool registered() const {
+    if (!name) return true;
+    auto proof = hooks.registration();
+    return proof && proof->database == db && proof->term == term && proof->name == *name;
+  }
+  PublicationPoint point(const Database& scope, uint64_t position) const {
+    KJ_REQUIRE(scope == db && leaseValid(term) && position);
+    auto value = hooks.point(position);
+    (void)value.image.sizeAt(db, term, position);
+    return value;
+  }
+};
+
+}  // namespace coworkerd::data

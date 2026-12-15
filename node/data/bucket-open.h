@@ -15,8 +15,6 @@
 
 namespace coworkerd::data {
 
-// docs/durable-data-format.md §§2, 3, 6.5. Bind one lazy open to its
-// database and original term. The store and local database outlive it.
 // One instance per shard on the holder's event loop. Both foreground
 // and cold opens borrow it. Losing the lease or releasing the shard
 // invalidates outstanding adapters even before another owner appears.
@@ -52,6 +50,7 @@ public:
   // the exact create or its listed key. Never infer an answer from the
   // oldest remaining cut or a replacement snapshot.
   void answered(const FileKey& key) {
+    (void)data::key(key);
     const auto& db = key.database;
     const auto& cut = key.file;
     KJ_REQUIRE(cut.kind == File::CUT && owns(db, cut.term), "unrelated cut reply");
@@ -59,11 +58,15 @@ public:
     KJ_REQUIRE(!slot.deletion && (!slot.cut || *slot.cut == cut), "contradictory cut reply");
     slot.cut = cut;
   }
-  bool cutAnswered(const Database& db, Term requested) const {
-    if (!owns(db, current)) return false;
+  std::optional<File> answeredCut(const Database& db) const {
+    if (!owns(db, current)) return {};
     auto it = slots.find({db.object.objectId, db.number});
-    return it != slots.end() && it->second.cut && !it->second.deletion &&
-        (requested == current || requested == it->second.cut->term);
+    if (it == slots.end() || it->second.deletion) return {};
+    return it->second.cut;
+  }
+  bool cutAnswered(const Database& db, Term requested) const {
+    auto cut = answeredCut(db);
+    return cut && (requested == current || requested == cut->term);
   }
 
 private:
@@ -78,6 +81,8 @@ private:
   std::map<std::pair<std::string, uint32_t>, Slot> slots;
 };
 
+// docs/durable-data-format.md §§2, 3, 6.5. Bind one lazy open to its
+// database and original term. The store and local database outlive it.
 // The cut's name carries the whole decision. Its body is the same verified
 // state::formatOnlyBody used for the other immutable markers.
 template <typename Objects, typename Progress = ListingProgress>
