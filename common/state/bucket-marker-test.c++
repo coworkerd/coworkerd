@@ -228,6 +228,7 @@ struct Admission final: MemberAdmission {
   Store& store;
   MemberFeatures member;
   bool delayed = false;
+  int publications = 0;
 
   Admission(Store& store, MemberFeatures member): store(store), member(kj::mv(member)) {
     if (store.isolated && !store.pending && !store.admission && !store.publishing) store.admission = this;
@@ -239,6 +240,7 @@ struct Admission final: MemberAdmission {
     return &store == &target && store.admission == this && store.marker == expected && member == local;
   }
   kj::Promise<void> publish(Bucket expected, MemberFeatures local) override {
+    ++publications;
     KJ_REQUIRE(heldFor(store, expected, local), "lost exclusion");
     store.publishing = local;
     store.admission = nullptr;
@@ -979,14 +981,14 @@ void timing(kj::WaitScope& wait) {
 // A queued request only names a prospective owner. Dispatch checks the
 // published member, activated epoch and current bucket before insertion.
 kj::Promise<Error> delayedTerm(Store& s, Directory& d, MemberFeatures owner,
-    NodeRegistration epoch, kj::Promise<void> dispatch) {
+    NodeRegistration epoch, kj::Promise<void> dispatch, Bucket expected = a) {
   co_await kj::mv(dispatch);
   auto eligible = [&] {
     return owner.role == MemberFeatures::NODE && owner.memberId == epoch.nodeId &&
         d.active == epoch && d.current(epoch) && std::ranges::find(s.members, owner) != s.members.end();
   };
   if (!eligible()) co_return BucketError::MEMBER_NOT_READY;
-  if (auto error = co_await checkBucket(s, a.format, a, Access::READ, owner)) co_return error;
+  if (auto error = co_await checkBucket(s, expected.format, expected, Access::READ, owner)) co_return error;
   if (!eligible()) co_return BucketError::MEMBER_NOT_READY;
   if (!s.terms.emplace(1, epoch).second) co_return BucketError::CHANGED;
   co_return std::nullopt;
@@ -998,6 +1000,69 @@ bool joinOwner(Store& s, Directory& d, MemberFeatures owner, NodeRegistration ep
   if (admitMember(s, attempt, a, owner).wait(wait)) return false;
   d.latest = epoch;
   return registrationActive(d, epoch).wait(wait);
+}
+
+// Section 11: a marker with format zero round-trips, but no check admits it,
+// even for a member that supplies zero as its own format. The refusal comes at
+// the marker read, before the feature listing, the cluster pin, a published
+// member or a term.
+void zeroFormat(kj::WaitScope& wait) {
+  const Bucket zero{0, a.clusterId};
+  check(encodeBucket(zero) == R"({"format":0,"clusterId":")" + a.clusterId + "\"}" &&
+      decodeBucket(encodeBucket(zero)) == zero, "zero marker did not round-trip");
+  for (uint64_t supported: {uint64_t(0), a.format}) {
+    Store s;
+    s.marker = zero;
+    check(checkBucket(s, supported, std::nullopt, Access::READ, {"node", "", {}}).wait(wait) == BucketError::FORMAT &&
+        checkBucket(s, supported, zero, Access::REWRITE, reader).wait(wait) == BucketError::FORMAT &&
+        checkHashedObject(s, Bucket{supported, a.clusterId}, reader, {}).wait(wait) == BucketError::FORMAT,
+        "zero format admitted");
+    // The reader would replace the writer's entry under the same id.
+    Admission attempt(s, reader);
+    check(admitMember(s, attempt, zero, reader).wait(wait) == BucketError::FORMAT && attempt.publications == 0 &&
+        !s.publishing && s.members == ready && !s.listings && !s.pin,
+        "zero format reached the registry, pin or membership");
+    // An eligible owner's term attempt is refused before insertion.
+    Directory d;
+    NodeRegistration epoch{writer.memberId, "owner", 7};
+    d.bound = epoch.nodeId;
+    d.flushed = {epoch};
+    d.latest = d.active = epoch;
+    check(delayedTerm(s, d, writer, epoch, kj::READY_NOW, Bucket{supported, a.clusterId}).wait(wait) ==
+        BucketError::FORMAT && s.terms.empty() && !s.listings, "zero format reached a term");
+    // The same attempt on a supported marker inserts the term.
+    s.marker = a;
+    check(!delayedTerm(s, d, writer, epoch, kj::READY_NOW).wait(wait) && s.terms.contains(1),
+        "the term attempt was not eligible");
+  }
+  // Setup refuses a zero proposal before it sends the create, on an empty
+  // bucket or beside a competitor. An existing zero marker is never replaced.
+  // First the competitor's create is still in flight: the zero attempt sends
+  // nothing, the held create lands with its reply lost, and the positive
+  // setup converges on its own marker with one create in all.
+  Store racing;
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  racing.holdCreate = [&] { return kj::mv(gate.promise); };
+  auto positive = initialize(racing, a);
+  check(!positive.poll(wait) && racing.creates == 1 && !racing.marker, "positive setup was not held at its create");
+  racing.holdCreate = nullptr;
+  check(initialize(racing, zero).wait(wait) == BucketError::FORMAT && racing.creates == 1 && !racing.marker,
+      "a zero proposal sent a create beside a held positive create");
+  racing.loseReply = true;
+  gate.fulfiller->fulfill();
+  check(!positive.wait(wait) && racing.creates == 1 && racing.marker == a,
+      "the held positive setup did not keep its marker");
+  Store empty;
+  check(initialize(empty, zero).wait(wait) == BucketError::FORMAT && !empty.creates && !empty.marker,
+      "a zero proposal sent its create");
+  Store competing;
+  competing.marker = a;
+  check(initialize(competing, zero).wait(wait) == BucketError::FORMAT && !competing.creates &&
+      competing.marker == a, "a zero proposal reached a competing marker");
+  Store stranded;
+  stranded.marker = zero;
+  check(initialize(stranded, a).wait(wait) == BucketError::NONEMPTY && !stranded.creates &&
+      stranded.marker == zero, "setup replaced a zero marker");
 }
 
 void termRaces(kj::WaitScope& wait) {
@@ -1098,6 +1163,7 @@ int main() {
   codecs();
   setup(wait);
   cancelledSetup(wait);
+  zeroFormat(wait);
   identity(wait);
   directory(wait);
   directoryRaces(wait);

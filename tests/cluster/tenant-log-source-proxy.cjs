@@ -4,6 +4,12 @@ const { createConnection, createServer } = require('node:net');
 const [socketPath, workerId] = process.argv.slice(2);
 const sourcePath = socketPath + '.node';
 renameSync(socketPath, sourcePath);
+// Held posts of the cancel mode are forwarded when the test sends SIGUSR2.
+const released = new Set();
+process.on('SIGUSR2', () => {
+  for (const release of released) release();
+  released.clear();
+});
 
 const server = createServer(client => {
   let buffer = Buffer.alloc(0);
@@ -49,16 +55,18 @@ const server = createServer(client => {
     }
     invocationId = post.invocationId;
     report('held');
-    // The drain and cancellation requests remain unanswered until workerd closes its socket.
-    if (!marker.startsWith('delivery:delayed:')) return;
-    setTimeout(() => {
+    // A stalled post stays unanswered until workerd closes its socket.
+    if (marker.startsWith('delivery:stalled:')) return;
+    const release = () => {
       if (client.destroyed || client.readableEnded) {
         report('closed-before-forwarding');
       } else {
         report('forwarded');
         forward();
       }
-    }, 300);
+    };
+    if (marker.startsWith('delivery:delayed:')) setTimeout(release, 300);
+    else released.add(release);
   });
   client.on('error', error => console.error(error));
   client.on('close', () => {

@@ -93,7 +93,8 @@ struct Connection {
 std::vector<std::string> choosePartners(std::span<const Member> bucketMembersInShardOrder,
     std::string_view owner, std::span<const Connection>, uint32_t count);
 
-// First member after the lost owner in shard order. A protected restart
+// First member after the lost owner in shard order, wrapping once to the
+// owner itself when no other member is present. A protected restart
 // still counts as present. A retired node is never a member.
 std::optional<Member> successor(std::span<const std::string> shardOrder,
     std::string_view lostOwner, std::span<const Member> bucketMembers);
@@ -157,7 +158,8 @@ struct PartnerPage {
 // Supply the successor's term for its pre-OPEN hints, not the records' term.
 using DatabaseSink = std::function<kj::Promise<void>(Shard, Term successor, std::vector<Database>)>;
 struct Takeover {
-  enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE };
+  // UNCHANGED and DRAINING come only from changePartners(); see there.
+  enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE, UNCHANGED, DRAINING };
   Status status;
   uint64_t candidate, lastOpen;
   uint32_t required, received;
@@ -304,14 +306,23 @@ PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open
 // live lease at each store mutation. A restart mark keeps the holder
 // listed but grants no authority. A returning holder needs the original
 // id and directory, a new live lease and epoch, no retirement and an
-// unreleased highest term of its own. Only the returning owner supplies
-// uploadedSoleTerm after recoverSoleHolder returned REOPEN (§6.4)
+// unreleased highest term of its own. As the only member it also takes
+// back its own released highest term, without asking partners (§6.2).
+// Only the returning owner supplies uploadedSoleTerm after
+// recoverSoleHolder returned REOPEN (§6.4)
 // with the same publication and settlement proof as uploadAll (§6.1).
 kj::Promise<Takeover> takeOver(TermStore&, TermPartners&, TermRecord next,
     std::vector<Member> bucketMembers, DatabaseSink markDue,
     std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy policy = {});
 // Stop confirmations, finish uploads, create precisely old+1, then OPEN.
 // No release is written. Losing either create means the owner steps back.
+// After its reads the plan may no longer ask for this proposal, for
+// example because bucket coverage settled the pending writes. Nothing
+// was written and the old term is still the owner's open, unreleased
+// latest term. Plan again, then:
+// - UNCHANGED: no drain of the old term has begun. Keep serving under it.
+// - DRAINING: an earlier attempt of this owner fenced the old term. It
+//   stays fenced (§6.2), so writes wait until a replacement opens.
 kj::Promise<Takeover> changePartners(TermStore&, OwnerDrain&, TermRecord old, TermRecord next,
     PartnerView view);
 

@@ -1,5 +1,6 @@
 #include "terms.h"
 #include "json.h"
+#include "state/number-tokens.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -48,7 +49,7 @@ void validate(const TermRecord& term) {
 }
 
 std::string header(uint64_t format) {
-  require(format > 0 && format <= MAX_EXACT);
+  require(format > 0);
   return "{\"format\":" + std::to_string(format);
 }
 
@@ -143,7 +144,8 @@ std::optional<T> decode(std::string_view bytes, uint64_t format, std::initialize
     auto obj = value.asReader();
     checkObject(obj);
     checkIntegers(bytes, obj, fields);
-    require(format && number(obj, "format", MAX_EXACT) == format);
+    // The format matches the marker's token exactly, even above 2^53.
+    require(format && state::exactInteger(state::NumberTokens(bytes, obj)(json::field(obj, "format"))) == format);
     return parse(obj);
   } catch (const kj::Exception&) {
     return std::nullopt;
@@ -265,12 +267,13 @@ std::optional<Member> successor(std::span<const std::string> order, std::string_
     std::span<const Member> members) {
   auto at = std::ranges::find(order, lost);
   if (at == order.end()) return {};
+  // The walk wraps once and ends at the owner itself (§6.2).
   auto it = at;
   for (;;) {
     if (++it == order.end()) it = order.begin();
-    if (it == at) return {};
     auto member = std::ranges::find(members, *it, &Member::nodeId);
     if (member != members.end()) return *member;
+    if (it == at) return {};
   }
 }
 
@@ -330,8 +333,9 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
           std::ranges::find(fence->vacated, id) != fence->vacated.end();
       decisiveStop |= !alreadyRemoved && link->notice != Connection::Notice::DISPENSABLE;
       ++excluded;
-    } else if (link == links.end() ? dropped : !up(*link) && link->unchangedMs > lossMs) {
-      // A membership drop may have removed the connection timer itself.
+    } else if (dropped || (!up(*link) && link->unchangedMs > lossMs)) {
+      // A membership drop excludes the partner whatever its connection
+      // reports: an expired lease can leave the connection up.
       ++excluded;
     }
   }
@@ -619,7 +623,13 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
     }
     if (latest) {
       if (next.owner.nodeId == latest->owner.nodeId) {
-        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch || (co_await released(store, *latest))) co_return result;
+        // The release is read before the member count, so a failed read
+        // stops a protected return before any term exists (§6.4). A
+        // released owner back at a higher epoch is its own successor
+        // only when no other member comes before it (§6.2). eligible()
+        // has checked that the owner is a member and ids are distinct.
+        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch) co_return result;
+        if ((co_await released(store, *latest)) && members.size() > 1) co_return result;
       } else if (present(members, latest->owner.nodeId) && !(co_await released(store, *latest))) {
         co_return result;
       }
@@ -678,15 +688,22 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     view = std::move(current);
     auto fence = owner.partnerFence(old);
     if (!fence && store.fenced(old)) co_return result;
+    // The old term is still this owner's open, unreleased latest term.
+    // A plan that no longer asks for this proposal loses nothing, but a
+    // drain already begun keeps the old term fenced (§6.2).
+    auto unchanged = [&] {
+      result.status = fence ? Takeover::DRAINING : Takeover::UNCHANGED;
+      return result;
+    };
     auto expected = planPartners(old, view, fence);
     if (expected.change == PartnerChange::KEEP) {
       // A deliberate change of the confirmation policy alone also needs
       // a new term. Never copy a stale list across a membership change.
-      if (!view.policy.confirmations || *view.policy.confirmations == old.confirmations) co_return result;
+      if (!view.policy.confirmations || *view.policy.confirmations == old.confirmations) co_return unchanged();
       expected = planPartners(old, view, PartnerFence{});
-      if (expected.partners != old.partners) co_return result;
+      if (expected.partners != old.partners) co_return unchanged();
     }
-    if (expected.partners != next.partners || expected.confirmations != next.confirmations) co_return result;
+    if (expected.partners != next.partners || expected.confirmations != next.confirmations) co_return unchanged();
     if (!fence) fencePartners(store, owner, old, expected);
     KJ_REQUIRE(store.fenced(old), "old term must remain fenced");
     co_await owner.uploadAll(old);

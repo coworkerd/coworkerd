@@ -69,6 +69,8 @@ struct TenantQuotas {
 std::string tenantQuotasJson(const TenantQuotas& quotas);
 // Sets the fields an object names; an unknown name or a value that is not a positive integer throws with the name.
 void applyTenantQuotas(TenantQuotas& quotas, json::Json::Reader object);
+// Share field names and field-specific checks with the exact manifest quota reader.
+void setTenantQuota(TenantQuotas& quotas, const std::string& name, uint64_t value);
 
 // Administrator-owned policy attachment. Parameters are an owned JSON object,
 // independent of the decoder's message and of every invocation's environment.
@@ -108,6 +110,8 @@ std::string workerLimitsRefusal(const TenantRecord& tenant, const WorkerLimits& 
 std::string tenantRecordJson(const TenantRecord& tenant);
 // Tenant-credential response only: shows attachment presence, not its configuration.
 std::string tenantRecordPublicJson(const TenantRecord& tenant);
+std::string tenantApiRecordJson(const TenantRecord&, bool publicView,
+    const std::optional<std::string>& note, uint64_t secretBytes);
 // Lenient: fields a later version adds are ignored; a record without a valid name throws.
 // Exception: unknown fields inside outbound or egress refuse the record. A later version must not
 // write new fields there until every node can read them.
