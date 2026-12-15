@@ -235,6 +235,7 @@ struct SwitchDrain final: LeavingIO {
     if (++uploads == 1) {
       hold.entered.fulfiller->fulfill();
       co_await kj::mv(hold.gate.promise);
+      KJ_FAIL_REQUIRE("interrupted terminal upload");
     }
     co_await stream.drain(2);
     KJ_REQUIRE(stream.owner().drained());
@@ -321,24 +322,33 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   MemberTable table;
   table.grantedTtlSeconds = 60;
   table.livenessGraceMs = 1000;
-  std::shared_ptr<NodePartners> binding;
-  PartnerGrowth growth{};
+  unsigned reconsidered = 0;
   PartnerLinks links(old, table, [] { return 5; }, [&] {
-    if (binding && binding->active()) growth = binding->growth();
+    // No asynchronous wake-up may race the synchronous decision.
+    if (++reconsidered == 3) {
+      KJ_REQUIRE(worker.stops == 1 && !initial.writerCurrent());
+    }
   });
   auto streams = [&](const PartnerLinks::Refresh::Visit& visit) { visit(history); };
-  binding = NodePartners::bind(grant, members, checks, links, worker, streams);
+  auto binding = NodePartners::bind(grant, members, checks, links, worker, streams);
   KJ_REQUIRE(kj::runCatchingExceptions([&] {
     NodePartners::bind(other, members, checks, links, worker, streams);
   }) != kj::none);
   auto terms = other.terms(checks);
   binding->refresh().wait(wait);
-  KJ_REQUIRE(growth.state == PartnerGrowth::FULL && growth.localOnly && !terms.fenced(old));
+  KJ_REQUIRE(!binding->reportFor(db) && !terms.fenced(old));
   join("peer").wait(wait);
   binding->refresh().wait(wait);
-  KJ_REQUIRE(growth.state == PartnerGrowth::NO_INCREASE && growth.localOnly && initial.writerCurrent());
+  auto shortfall = binding->reportFor(db);
+  KJ_REQUIRE(shortfall.has_value() && shortfall->openTerm == 1 && shortfall->recorded == 0 &&
+      shortfall->defaultPartners == 1 && shortfall->localFlushAlone &&
+      shortfall->blocker == PartnerBlocker::ELIGIBILITY && initial.writerCurrent());
+  KJ_REQUIRE(binding->reportFor(pending).has_value() &&
+      !binding->reportFor({{std::string(64, 'f'), db.object.objectId}, 0}));
   links.connection({self, {"peer", 1}, 1, true}, true);
-  KJ_REQUIRE(growth.state == PartnerGrowth::DRAINING && worker.stops == 1 &&
+  shortfall = binding->reportFor(db);
+  KJ_REQUIRE(shortfall.has_value() && !shortfall->localFlushAlone &&
+      shortfall->blocker == PartnerBlocker::UPLOADING && worker.stops == 1 &&
       terms.fenced(old) && !initial.writerCurrent() && !stream.owner().drained());
   auto first = binding->propose(std::string(32, 'c'), 2);
   KJ_REQUIRE(first.has_value() && first->partners == std::vector<std::string>{"peer"} && first->confirmations == 1);
@@ -355,23 +365,34 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   binding->refresh().wait(wait);
   KJ_REQUIRE(terms.latest(scope).wait(wait) == old && !terms.release(scope, 1).wait(wait));
   hold.gate.fulfiller->fulfill();
-  KJ_REQUIRE(changing.addBranch().wait(wait).status == Takeover::INELIGIBLE &&
+  refused(changing.addBranch(), wait);
+  shortfall = binding->reportFor(db);
+  KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::UPLOAD_FAILED &&
+      !shortfall->localFlushAlone && !stream.owner().drained() && !dispatches && !created);
+  KJ_REQUIRE(binding->propose(std::string(32, 'f'), 3) == first);
+  KJ_REQUIRE(binding->change().wait(wait).status == Takeover::INELIGIBLE &&
       dispatches == 1 && !created && !confirmed && stream.owner().drained() &&
       terms.latest(scope).wait(wait) == old);
   binding->refresh().wait(wait);
+  shortfall = binding->reportFor(db);
+  KJ_REQUIRE(shortfall.has_value() && shortfall->defaultPartners == 2 &&
+      shortfall->blocker == PartnerBlocker::MEMBERSHIP && !shortfall->localFlushAlone);
   auto second = binding->propose(std::string(32, 'd'), 3);
   KJ_REQUIRE(second.has_value() && second->nonce != first->nonce && second->partners == first->partners);
   refused(binding->change(), wait);
   KJ_REQUIRE(created == 1 && !confirmed && terms.latest(scope).wait(wait) == second &&
       !terms.start(scope, 2).wait(wait) && !initial.writerCurrent());
+  shortfall = binding->reportFor(db);
+  KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::OPENING);
   join("after").wait(wait);
   binding->refresh().wait(wait);
   KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
   auto result = binding->change().wait(wait);
   KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 2 &&
-      worker.stops == 1 && worker.uploads == 2 && created == 1 && confirmed == 1);
+      worker.stops == 1 && worker.uploads == 3 && created == 1 && confirmed == 1);
   KJ_REQUIRE(!terms.release(scope, 1).wait(wait) && terms.start(scope, 2).wait(wait) == Start::OPEN &&
       terms.latest(scope).wait(wait) == second && !terms.fenced(*second) && terms.fenced(old));
+  KJ_REQUIRE(!binding->reportFor(db));
   other.release(prior);
   KJ_REQUIRE(initial.holder->pendingCut(pending, next) == sent);
   auto request = retry(next);

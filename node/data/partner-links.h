@@ -102,9 +102,18 @@ public:
     changed();
   }
 
+  // Install before scheduling asynchronous work for the next OPEN.
+  // Adoption can inherit a newer membership than the one it proposed.
+  using Coverage = std::function<void(std::span<const Member>)>;
+  void monitor(Coverage observer) {
+    coverage = std::move(observer);
+    if (!view.members.empty()) coverage(view.members);
+  }
+
   // Called also when the monotonic timer fires or the pending set changes.
   void changed() {
     sample();
+    if (coverage && !view.members.empty()) coverage(view.members);
     reconsider();
   }
 
@@ -117,6 +126,7 @@ private:
   ControlPeers::Watch watch;
   std::function<uint64_t()> now;
   std::function<void()> reconsider;
+  Coverage coverage;
   PartnerTracker tracker;
   PartnerView view;
   std::map<std::string, Peer> peers;

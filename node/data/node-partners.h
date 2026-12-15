@@ -15,10 +15,10 @@ public:
       PartnerLinks&, LeavingIO&, std::function<void(const PartnerLinks::Refresh::Visit&)> streams);
   KJ_DISALLOW_COPY_AND_MOVE(NodePartners);
 
-  // Feed complete bucket views into the same connection tracker. Call
-  // growth synchronously from the tracker's reconsideration callback.
+  // The same tracker reports every membership and connection decision
+  // synchronously, before scheduling the asynchronous partner change.
   kj::Promise<void> refresh();
-  PartnerGrowth growth();
+  std::optional<PartnerShortfall> reportFor(const Database&) const;
   std::optional<TermRecord> propose(std::string nonce, uint64_t now);
   kj::Promise<Takeover> change();
   bool active() const;
@@ -35,6 +35,7 @@ private:
   TermChecks checks;
   PartnerLinks& links;
   PartnerSwitch transition;
+  PartnerCoverage coverage;
   std::optional<PartnerSwitch::Proposal> pending;
   bool refreshing = false, changing = false;
 };

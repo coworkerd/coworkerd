@@ -334,3 +334,27 @@ batch. Compare the kernel's `confirmed 2` checksum with the `BigInt` passed
 to `confirmed` after independent bucket replay. Check the two flushed
 payload files and `opened.sqlite` as above. This fixture supplies prebound
 descriptors. Daemon process launch and dispatch require separate coverage.
+
+### Change partners after the second commit
+
+For the same isolated writer, set `writerSockets.switchPartners` to
+`true`. Keep the writer's two acknowledgements in `single` mode or one
+in `batch` mode. The worker leaves the two confirmed commits pending
+publication. A second object on the shard loses its first cut reply.
+
+The case supplies membership records in the disposable bucket and one
+connection event for a new partner. Before that event, the reported
+shortfall allows confirmation by local flush. The event stops the old
+owner synchronously. While the upload is held the membership reader
+continues to run. The first upload attempt fails. The next publishes the
+old owner's log. A join at dispatch blocks the stale proposal. The new
+proposal loses the term create reply and recovers it after another join.
+Check that only the accepted nonce has a locator and that both terms have
+an OPEN start. There must be no release marker.
+
+List the bucket independently. Both cuts must still name term 1. Each
+object has one cut, and only the object ending in `f` has a small log.
+The second object retries its exact pending name after eviction. Reopen
+the written object under term 2 and compare its checksum and SQL as above.
+The recorded image still ends in term 1. The test does not send writes
+to the new partner.

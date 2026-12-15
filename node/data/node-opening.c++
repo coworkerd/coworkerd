@@ -74,6 +74,10 @@ std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers
   auto result = std::shared_ptr<NodePartners>(new NodePartners(grant, held, members,
       std::move(checks), links, worker, std::move(refresh)));
   held->partners = result;
+  result->coverage.adopted(held->winner);
+  links.monitor([weak = std::weak_ptr(result)](std::span<const Member> view) {
+    if (auto current = weak.lock(); current && current->active()) current->coverage.membership(view);
+  });
   return result;
 }
 
@@ -89,7 +93,16 @@ NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
         // Close new opens and in-flight writer grants before stopping
         // confirmations. Keep the lease and answered cuts for publication.
         held->draining = true;
-      }) {}
+      }, [this](PartnerBlocker reason) { coverage.progress(original.number, reason); }),
+      coverage(original.shard, grant->record.shards, original.owner,
+          [this](const TermRecord& old) { return !active() || store().fenced(old); },
+          [this](const TermRecord&) {
+            auto terms = store();
+            auto growth = transition.growth(terms);
+            if (growth.state == PartnerGrowth::DRAINING) return PartnerBlocker::UPLOADING;
+            if (growth.state == PartnerGrowth::INVALID_POLICY) return PartnerBlocker::POLICY;
+            return PartnerBlocker::ELIGIBILITY;
+          }) {}
 
 bool NodePartners::active() const {
   auto& owners = grant->node->openings;
@@ -114,10 +127,9 @@ kj::Promise<void> NodePartners::refresh() {
   grant->follow(links, std::move(complete));
 }
 
-PartnerGrowth NodePartners::growth() {
-  KJ_REQUIRE(active(), "obsolete partner view");
-  auto terms = store();
-  return transition.growth(terms);
+std::optional<PartnerShortfall> NodePartners::reportFor(const Database& db) const {
+  if (!active()) return {};
+  return coverage.reportFor(db);
 }
 
 std::optional<TermRecord> NodePartners::propose(std::string nonce, uint64_t now) {
@@ -136,7 +148,10 @@ kj::Promise<Takeover> NodePartners::change() {
   if (result.status != Takeover::OPEN) {
     // INELIGIBLE precedes dispatch. A failed or cancelled create instead
     // leaves the exact original bytes for read-back, even after a join.
-    if (result.status == Takeover::INELIGIBLE) pending.reset();
+    if (result.status == Takeover::INELIGIBLE) {
+      pending.reset();
+      coverage.progress(original.number, PartnerBlocker::MEMBERSHIP);
+    }
     co_return result;
   }
   auto& next = pending->next;

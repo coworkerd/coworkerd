@@ -17,9 +17,10 @@ public:
   };
 
   PartnerSwitch(LeavingIO& worker, PartnerRefresh<PartnerView> refresh,
-      std::function<bool()> released, uint64_t format, std::function<void()> onStop = {})
+      std::function<bool()> released, uint64_t format, std::function<void()> onStop = {},
+      std::function<void(PartnerBlocker)> progress = {})
       : worker(worker), refresh(std::move(refresh)), released(std::move(released)), format(format),
-        onStop(std::move(onStop)) {}
+        onStop(std::move(onStop)), progress(std::move(progress)) {}
   KJ_DISALLOW_COPY_AND_MOVE(PartnerSwitch);
 
   // All acquisitions for this OPEN must see the same synchronous stop.
@@ -100,6 +101,7 @@ private:
   std::function<bool()> released;
   uint64_t format;
   std::function<void()> onStop;
+  std::function<void(PartnerBlocker)> progress;
   std::optional<PartnerFence> decision;
   bool stopped = false;
   bool busy = false;
@@ -178,8 +180,15 @@ private:
   kj::Promise<void> uploadAll(TermRecord old) override {
     KJ_REQUIRE(old == refresh.open && decision && authorized(), "unfenced partner drain");
     ensureStopped(old);
-    co_await worker.uploadAll(std::move(old));
+    if (progress) progress(PartnerBlocker::UPLOADING);
+    try {
+      co_await worker.uploadAll(std::move(old));
+    } catch (...) {
+      if (progress && authorized()) progress(PartnerBlocker::UPLOAD_FAILED);
+      throw;
+    }
     KJ_REQUIRE(authorized(), "owner lost during drain");
+    if (progress) progress(PartnerBlocker::OPENING);
   }
 
   // Keep departure operations with the same worker. Only the switch
