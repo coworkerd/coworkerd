@@ -210,8 +210,10 @@ probe starts (a sample in progress ends, leaving the names it had). A size with 
 measured. Every reason found is reported; a refused write reports the complete units, the objects written in
 incomplete ones, and whether the store's file system was full (no room for one more unit: the runner's limit) or
 below the reserve. A name listed again after its deletion that the fill wrote with a request that got no reply
-is reported apart, as an uncertain write and not as a store failure: such a request can still arrive. The fill
-runs in chunks of `--chunk` units (the first one of at most 1,000, to learn the pace and the bytes per unit)
+is reported apart, as an uncertain write and not as a store failure: such a request can still arrive. After more
+than 5,000 fill writes without a reply the series stops before measuring the size, since such a name can then no
+longer be told from a store error. The fill runs in chunks of `--chunk` units (the first one of at most 1,000,
+to learn the pace and the bytes per unit)
 with `--concurrency` requests in flight. A run claims the `--out` directory by linking a complete `report.json`
 into it, and a second run given a directory that holds a report stops; `report.md` and `report.json` are
 replaced whole after every chunk, so a reader never finds them partly written and a stopped run keeps what it

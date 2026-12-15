@@ -104,7 +104,7 @@ const listed = (items, most = 5) => items.slice(0, most).join('; ') +
   (items.length > most ? `; and ${items.length - most} more` : '');
 
 // The fill writes without a reply that the report keeps, as [unit, index of the name in the unit]; the probe takes
-// them as an argument.
+// them as an argument. One more stops the series before it measures the size.
 const unansweredKept = 5000;
 
 // Fills to each size in chunks, measures it, and stops at the first size where the store refused a request,
@@ -116,6 +116,8 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
   const { series, layout } = report;
   const unit = settings.unit;
   const timeUp = `the time budget of ${deadlineText} minutes ran out`;
+  const tooManyUnanswered = `more than ${number(unansweredKept)} fill writes got no reply, so a name listed again ` +
+    'after its deletion can no longer be told from a store error';
   report.unanswered ??= [];
   let filled = 0, first;
   for (const target of sizes) {
@@ -142,7 +144,7 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
       step.chunks++;
       for (const write of result.unanswered) {
         if (report.unanswered.length < unansweredKept) report.unanswered.push(write);
-        else report.unansweredOverflow = true;
+        else add(tooManyUnanswered);
       }
       log(`${unit}s ${result.from}..${result.to}: ${result.objects} objects in ${result.seconds.toFixed(1)} s, ` +
         `${result.retries} retried${result.failure ? `, refused: ${result.failure.error}` : ''}`);
@@ -167,10 +169,11 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
       filled = result.to;
       await save();
     }
-    // A size reached at or after the deadline is not measured: the probe's requests would start after it.
+    // A size reached at or after the deadline is not measured: the probe's requests would start after it. Nor is
+    // one after more fill writes without a reply than the report keeps.
     const expired = deadline && clock() >= deadline;
     if (expired) add(timeUp);
-    if (!step.written || expired) {
+    if (!step.written || expired || reasons.includes(tooManyUnanswered)) {
       if (reasons.length) report.stop = { size: filled, reasons };
       await save();
       return;
@@ -179,7 +182,7 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
     step.objects = settings.objects(filled);
     step.usage = await usage();
     const measured = await client('probe', { series, layout, size: filled, samples, pages,
-      unanswered: report.unansweredOverflow || report.unanswered, stopAt: deadline || undefined });
+      unanswered: report.unanswered, stopAt: deadline || undefined });
     Object.assign(step, { times: measured.times, wrong: measured.wrong, uncertain: measured.uncertain,
       refused: measured.refused, cleanup: measured.cleanup });
     if (measured.timeUp) add(timeUp);

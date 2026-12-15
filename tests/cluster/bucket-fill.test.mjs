@@ -565,8 +565,6 @@ test('a name that a fill write without a reply brings back after a deletion is u
   let result = await scenario(fill => fill.unanswered);
   assert.deepEqual([result.wrong, result.uncertain], [[], ['database 0 lists 1 of its names again after its ' +
     'deletion, each written by a fill request that got no reply']]);
-  result = await scenario(() => true);
-  assert.deepEqual([result.wrong, result.uncertain.length], [[], 1]);
   result = await scenario(() => []);
   assert.deepEqual([result.wrong, result.uncertain], [['database 0 still lists 1 names after its deletion'], []]);
   // The write without a reply is of another name than the one the store kept: that name is wrong.
@@ -695,6 +693,29 @@ test('a size whose fill ends after the deadline is not measured, and its probe s
   ({ report } = await series({ store, deadline: 61, clock: () => now }).run());
   assert.deepEqual([report.steps.length, report.steps[0].times.create.n], [1, 1]);
   assert.deepEqual(report.stop, { size: 10, reasons: ['the time budget of 5 minutes ran out'] });
+});
+
+test('the series stops before measuring a size once more fill writes got no reply than it keeps', async () => {
+  // The first request of each of the first `count` writes gets no reply; its retry is answered.
+  const losing = count => {
+    const lost = new Set();
+    return series({ sizes: [1000], chunk: 1000, store: memoryStore({ hook: ({ method, key }, pass) => {
+      if (method !== 'PUT' || lost.size >= count || lost.has(key)) return pass();
+      lost.add(key);
+      throw new Refused(`PUT ${key}: no reply in 60 s`, { answered: false });
+    } }) });
+  };
+  // All 5,000 are kept by name, and the size is measured.
+  let { run, store } = losing(5000);
+  let { report } = await run();
+  assert.deepEqual([report.unanswered.length, report.steps.length, report.stop], [5000, 1, undefined]);
+  // One more: no probe request starts, and the stop names the reason.
+  ({ run, store } = losing(5001));
+  ({ report } = await run());
+  assert.deepEqual(report.stop, { size: 1000, reasons: ['more than 5,000 fill writes got no reply, so a name listed ' +
+    'again after its deletion can no longer be told from a store error'] });
+  assert.deepEqual([report.unanswered.length, report.steps.length,
+    store.requests.filter(request => request.method !== 'PUT').length], [5000, 0, 0]);
 });
 
 test('a refusal in the first chunk is saved before the store is measured, and a full disk is named', async () => {

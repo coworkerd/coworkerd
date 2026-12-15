@@ -323,8 +323,8 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
   // The timed requests are sent one at a time, after the fill, so each sample is the latency of one operation.
   // Each sample leaves the store with the names it had. A unit whose names are not the ones the series wrote is
   // left alone and ends the probe. Answers that do not match what was written are collected in `wrong`; a name
-  // that a fill write without a reply can explain (`unanswered`: those writes as the fill reports them, or true
-  // for any name) in `uncertain`. After a refusal, `cleanup` says whether the change in progress could be undone.
+  // that a fill write without a reply can explain (`unanswered`: those writes as the fill reports them) in
+  // `uncertain`. After a refusal, `cleanup` says whether the change in progress could be undone.
   // No sample and no page of the flat prefix starts at or after `stopAt`; a sample in progress ends, so that the
   // store keeps the names it had, and `timeUp` says the probe was cut short.
   async function probe({ series, layout, size, samples, pages, unanswered = [], stopAt = Infinity }) {
@@ -334,7 +334,7 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
     const steps = series === 'databases' ? ['create', 'list', 'delete', 'objectsPage'] : ['get', 'delete', 'page'];
     const times = Object.fromEntries(steps.map(name => [name, []]));
     const wrong = [], uncertain = [];
-    const lateNames = new Set(unanswered === true ? [] : unanswered.map(([unit, index]) => keysOf(unit)[index]));
+    const lateNames = new Set(unanswered.map(([unit, index]) => keysOf(unit)[index]));
     const note = result => result.wrong && wrong.push(result.wrong);
     const done = extra => ({ times: summaries(times), wrong, uncertain, ...extra });
     // The names to write or delete again if a refusal interrupts the change in progress, and those of its requests
@@ -379,7 +379,7 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
       const left = await listAll(prefix);
       note(left);
       // A fill write that got no reply can still arrive after the deletion; its name is then back by right.
-      const late = left.keys.filter(key => expected.includes(key) && (unanswered === true || lateNames.has(key)));
+      const late = left.keys.filter(key => expected.includes(key) && lateNames.has(key));
       if (late.length) {
         uncertain.push(`${label} lists ${late.length} of its names again after its deletion, each written by a fill ` +
           'request that got no reply');
