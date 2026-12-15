@@ -1576,6 +1576,9 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   }
 
   requireArg(takeover.candidate > 0, "takeover notification requires a positive candidate term");
+  // A partner change that is no longer needed wrote nothing. The old term
+  // stays open and keeps serving (terms.h, changePartners).
+  if (takeover.status == Takeover::UNCHANGED) return waitingFor(shard);
   if (takeover.status == Takeover::WAITING || previous.number > 0) {
     validatePreviousTerm(previous);
   } else {

@@ -656,7 +656,8 @@ void testWaitingAndFormatting() {
   const Shard shard{NS1, 42};
   const auto prev3 = makeTerm(shard, 7, "node-a", 1, {"node-b", "node-c"}, 1);  // P=2, C=1 -> req=2
 
-  for (auto st : {Takeover::OPEN, Takeover::SUPERSEDED, Takeover::INELIGIBLE, Takeover::NAMESPACE_GONE}) {
+  for (auto st : {Takeover::OPEN, Takeover::SUPERSEDED, Takeover::INELIGIBLE, Takeover::NAMESPACE_GONE,
+           Takeover::UNCHANGED}) {
     Takeover t{st, 8, 7, 2, 2, {}};
     check(!waiting(prev3, t).has_value(), "non-WAITING status must return nullopt");
   }
@@ -2120,6 +2121,11 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     check(tracker.checkRequest(s7).action == ShardRequestAction::SERVE &&
         tracker.checkRequest(s7).writesAllowed,
         "unnumbered and delayed lower-term replacements must not close opened term 7");
+    // A partner change that is no longer needed keeps term 7 serving.
+    const auto term7 = makeTerm(s7, 7, "node-1", 1, {"node-2", "node-3"}, 1);
+    check(!tracker.observeTakeover(term7, Takeover{Takeover::UNCHANGED, 8, 7, 0, 0, {}}) &&
+        tracker.checkRequest(s7).action == ShardRequestAction::SERVE && tracker.checkRequest(s7).writesAllowed,
+        "an unneeded partner change closed opened term 7");
 
     const Shard sRep{NS1, 9};
     const auto prev8 = makeTerm(sRep, 8, "node-1", 1, {"node-2", "node-3"}, 1);

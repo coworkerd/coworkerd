@@ -794,11 +794,17 @@ public:
     }
   }
 
-  std::optional<PartnerFence> partnerFence(const TermRecord&) const override {
-    return std::nullopt;
+  std::map<std::tuple<std::string, uint32_t, uint64_t>, PartnerFence> fences;
+
+  std::optional<PartnerFence> partnerFence(const TermRecord& t) const override {
+    auto it = fences.find({t.shard.namespaceId, t.shard.number, t.number});
+    if (it == fences.end()) return std::nullopt;
+    return it->second;
   }
 
-  void beginPartnerDrain(const TermRecord& t, PartnerFence) override {
+  void beginPartnerDrain(const TermRecord& t, PartnerFence fence) override {
+    KJ_REQUIRE(fences.emplace(std::tuple{t.shard.namespaceId, t.shard.number, t.number}, std::move(fence)).second,
+        "replaced an existing partner fence");
     stopConfirming(t);
   }
 
@@ -2584,6 +2590,30 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, maxOld, wrapNext,
         makeGuards(bucket, leaseAlive, localRel)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
     KJ_REQUIRE(drain.stopCalls == 0 && drain.uploadCalls == 0);
+  }
+
+  // A switch that stops confirming and then fails leaves the decision
+  // behind: a later partner change on this term resumes the drain instead
+  // of finding a stopped term without a fence.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto t5 = makeTerm(SHARD_1, 5, NODE_A, {"node-b", "node-c"}, 1, "nonce-5");
+    const auto t6 = makeTerm(SHARD_1, 6, NODE_A, {"node-c"}, 1, "nonce-6", 5);
+    bucket.seedTerm(t5, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false;
+    auto refuse = [](const TermRecord&) { return false; };
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6,
+        makeGuards(bucket, leaseAlive, localRel, refuse)).wait(wait).status == PartnerSwitchResult::SUPERSEDED);
+    KJ_REQUIRE(drain.partnerFence(t5) == PartnerFence{{"node-b"}} && !drain.canConfirmWrite(t5) &&
+        store.createTermCalls == 0, "stopped the old term without recording the partner fence");
+    // The retry keeps the recorded decision and opens the next term.
+    const auto res = switchPartnersWithoutRelease(store, drain, t5, t6,
+        makeGuards(bucket, leaseAlive, localRel)).wait(wait);
+    KJ_REQUIRE(res.status == PartnerSwitchResult::OPEN && drain.stopCalls == 1 &&
+        drain.partnerFence(t5) == PartnerFence{{"node-b"}}, "retry replaced the partner fence");
   }
 }
 

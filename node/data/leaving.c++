@@ -968,8 +968,17 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   }
   if (!stillAuthorized()) co_return out;
 
-  // 1. Stop confirming writes under the old term.
-  drain.stopConfirming(oldTerm);
+  // 1. Stop confirming writes under the old term and record the old slots
+  //    this proposal vacates, as changePartners() does. A later attempt on
+  //    the same term then resumes the drain instead of reading the stop as
+  //    a lost term.
+  if (!drain.partnerFence(oldTerm)) {
+    PartnerFence fence;
+    for (const auto& id : oldTerm.partners) {
+      if (std::ranges::find(nextTerm.partners, id) == nextTerm.partners.end()) fence.vacated.push_back(id);
+    }
+    drain.beginPartnerDrain(oldTerm, std::move(fence));
+  }
 
   // 2. Upload everything held of the old term before creating the next term.
   co_await drain.uploadAll(oldTerm);

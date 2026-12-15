@@ -826,6 +826,11 @@ void plans() {
   auto covered = fresh;
   covered.writesPending = false;  // the bucket covered the outstanding writes before this decision
   check(planPartners(lost, covered).change == PartnerChange::KEEP, "changed after bucket coverage");
+  // A partner whose lease expired can keep its connection to the owner.
+  // The membership drop alone excludes it.
+  auto dropped = planPartners(proposal(A, {"b"}), {{A}, {{"b", true, false, 0}}, true, 100});
+  check(dropped.change == PartnerChange::REPLACE && dropped.partners.empty() && dropped.confirmations == 0,
+      "dropped partner with a live connection kept the term");
   auto withNew = planPartners(lost, fresh);
   check(withNew.change == PartnerChange::REPLACE && withNew.partners == Strings{"e"} &&
       withNew.confirmations == 1, "reachable first arrival excluded");
@@ -850,9 +855,13 @@ void plans() {
       check(plan.partners == expected, "readmission included an unstable peer");
     }
   }
+  // Decision 110: the membership drop excludes the partner before its
+  // own silence interval has passed.
   view.members = {A};
   view.links = {{"d", false, false, 100}};
-  check(planPartners(old, view).change == PartnerChange::KEEP, "membership drop reset the silence rule");
+  auto silent = planPartners(old, view);
+  check(silent.change == PartnerChange::REPLACE && silent.partners.empty(),
+      "membership drop waited for the silence rule");
   view.members = {A, B, C, D};
   for (bool pending : {false, true}) {
     for (bool notice : {false, true}) {
@@ -913,7 +922,7 @@ void mixedNotices(kj::WaitScope& wait) {
   Client owner(bucket);
   auto next = proposal(A, {"d"}, &old);
   next.nonce[0] = 'e';
-  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::UNCHANGED &&
       !owner.stopped, "prior notice drained the old term at equality");
   view.links.back().unchangedMs++;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
@@ -1175,7 +1184,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
         "old pending count overrode growth fence");
 
     firstGate.fulfiller->fulfill();
-    check(stale.wait(wait).status == Takeover::SUPERSEDED && !first.stopped && !first.drained &&
+    check(stale.wait(wait).status == Takeover::UNCHANGED && !first.stopped && !first.drained &&
         !bucket.terms.contains(2) && first.partnerFence(old) == PartnerFence{},
         "older attempt invented vacancies");
     secondGate.fulfiller->fulfill();
@@ -1192,7 +1201,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
     check(checkPartnerGrowth(owner, owner, old, covered).increase.has_value(), "growth did not fence");
     bucket.currentView = covered;
     bucket.currentView->links.back().reachable = false;
-    check(changePartners(owner, owner, old, full, covered).wait(wait).status == Takeover::SUPERSEDED &&
+    check(changePartners(owner, owner, old, full, covered).wait(wait).status == Takeover::UNCHANGED &&
         !owner.drained && bucket.terms.size() == 1, "resumed with stale eligibility");
   }
   {
@@ -1226,7 +1235,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
   Client second(bucket);
   check(error != kj::none && second.partnerFence(old) == PartnerFence{{"b", "c"}},
       "lost replacement slots during failed upload");
-  check(changePartners(second, second, old, full, covered).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(second, second, old, full, covered).wait(wait).status == Takeover::UNCHANGED &&
       !second.drained && !bucket.terms.contains(2), "resumed with the wrong fence");
   check(changePartners(second, second, old, one, covered).wait(wait).status == Takeover::OPEN &&
       !second.stopped && bucket.terms.at(2) == one, "replacement did not survive coverage");
@@ -1263,7 +1272,7 @@ void noticeAcrossGrowth(kj::WaitScope& wait) {
   Client retry(bucket);
   auto shrink = proposal(A, {"d"}, &full);
   shrink.nonce[0] = '0';
-  check(changePartners(retry, retry, full, shrink, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(retry, retry, full, shrink, view).wait(wait).status == Takeover::UNCHANGED &&
       !retry.fenced(full) && !bucket.terms.contains(3), "brief loss after adoption drained an idle term");
   view.writesPending = true;
   view.links[1].unchangedMs = 100;
@@ -1473,8 +1482,9 @@ void coverageBeforeFence(kj::WaitScope& wait) {
         check(change.wait(wait).status == Takeover::OPEN && owner.fenced(old) && bucket.terms.at(2) == next,
             "coverage consumed a necessary stop");
       } else {
-        check(change.wait(wait).status == Takeover::SUPERSEDED && !owner.fenced(old) && !owner.stopped &&
-            !owner.drained && bucket.terms.size() == 1, "coverage arrived before the fence");
+        check(change.wait(wait).status == Takeover::UNCHANGED && !owner.fenced(old) && !owner.stopped &&
+            !owner.drained && bucket.terms.size() == 1 && bucket.starts.at(1) == Start::OPEN &&
+            bucket.releases.empty(), "coverage arrived before the fence");
       }
     }
   }
@@ -2163,7 +2173,7 @@ void returningIncumbent(kj::WaitScope& wait) {
     check(plan.change == PartnerChange::RESUME && plan.partners == expected.partners &&
         plan.confirmations == expected.confirmations, "old id bypassed individual return timer");
     if (!stable) {
-      check(changePartners(resumed, resumed, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+      check(changePartners(resumed, resumed, old, pair, view).wait(wait).status == Takeover::UNCHANGED &&
           !bucket.terms.contains(2) && resumed.fenced(old), "early incumbent rejoined");
     }
     check(changePartners(resumed, resumed, old, expected, view).wait(wait).status == Takeover::OPEN &&
@@ -2227,7 +2237,7 @@ void disconnectedReturn(kj::WaitScope& wait) {
   view.links.front().reachable = false;
   bucket.currentView = view;
   check(planPartners(old, view, retry.partnerFence(old)).partners.empty(), "silent return regained a slot");
-  check(changePartners(retry, retry, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(retry, retry, old, pair, view).wait(wait).status == Takeover::UNCHANGED &&
       !bucket.terms.contains(2) && retry.fenced(old), "admitted a disconnected return");
   check(changePartners(retry, retry, old, solo, view).wait(wait).status == Takeover::OPEN &&
       bucket.terms.at(2) == solo, "replacement stalled after second disconnect");
@@ -2290,7 +2300,7 @@ void continuousSlots(kj::WaitScope& wait) {
   Bucket bucket;
   bucket.seed(old);
   Client owner(bucket);
-  check(changePartners(owner, owner, old, shrink, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, shrink, view).wait(wait).status == Takeover::UNCHANGED &&
       !owner.stopped && !bucket.terms.contains(2), "idle flap shrank a healthy term");
   // An actual departure, unlike a link flap, can leave a vacancy even
   // in an unrelated drain. Preserve that fact while the id is silent.
@@ -2348,7 +2358,7 @@ void retainedCount(kj::WaitScope& wait) {
   check(planPartners(old, view, PartnerFence{}).confirmations == 5, "valid retained override rejected");
   view.policy = {};
   next.confirmations = 2;
-  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::UNCHANGED &&
       !bucket.terms.contains(2), "recorded two confirmations for five partners");
   next.confirmations = 3;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
@@ -2445,7 +2455,7 @@ void drainIdentity(kj::WaitScope& wait) {
     auto same = proposal(A, old.partners, &old);
     same.nonce[0] = 'e';
     PartnerView keep{{A, B, C}, {}, false, 100};
-    check(changePartners(client, client, old, same, keep).wait(wait).status == Takeover::SUPERSEDED &&
+    check(changePartners(client, client, old, same, keep).wait(wait).status == Takeover::UNCHANGED &&
         !client.stopped, "made a term despite KEEP");
     keep.policy.confirmations = 2;
     same.confirmations = 2;
