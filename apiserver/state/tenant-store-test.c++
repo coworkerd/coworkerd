@@ -1196,6 +1196,7 @@ void receiptTransitions(kj::WaitScope& wait) {
     auto& db = r.manifest.databases.at("target");
     db.status = "active";
     db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+    db.restoredAtUnixMs = 100;
     return r;
   };
   // Neither activation nor a later edit may drop or replace the proof.
@@ -1212,8 +1213,14 @@ void receiptTransitions(kj::WaitScope& wait) {
     if (!activated) c.commit("a", activate).wait(wait);
   }
   auto next = c.commit("a", append("note")).wait(wait);
-  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent,
-      "lost the receipt on an unrelated edit");
+  check(next.revision == 3 && next.databases.at("target").restoreReceipt == intent &&
+      next.databases.at("target").restoredAtUnixMs == 100u, "lost the receipt on an unrelated edit");
+  // Nor may a later edit move the restore time recorded with it (decision 136).
+  fails(c.commit("a", [](const Manifest& base) {
+    auto r = append("note")(base);
+    r.manifest.databases.at("target").restoredAtUnixMs = 99;
+    return r;
+  }), wait);
   // The first draw is already the seeded destination. A registration
   // collision must not mask acceptance of a fabricated receipt.
   b.ids = 1;
@@ -1234,6 +1241,7 @@ void receiptTransitions(kj::WaitScope& wait) {
     auto& db = r.manifest.databases.at("target");
     db.status = "deleting";
     db.restoreReceipt.reset();
+    db.restoredAtUnixMs.reset();
     return r;
   }).wait(wait);
   check(deleted.revision == 4 && !deleted.databases.at("target").restoreReceipt,

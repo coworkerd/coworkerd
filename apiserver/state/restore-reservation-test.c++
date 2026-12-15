@@ -154,6 +154,7 @@ struct Bucket final: TenantStorage {
       auto& db = m.databases.at(name);
       check(db.status == "restoring" && db.id == id, "activated a different binding");
       db.restoreReceipt = std::exchange(db.restore, std::nullopt);
+      db.restoredAtUnixMs = 1000;
       db.status = "active";
     });
   }
@@ -173,6 +174,7 @@ struct Bucket final: TenantStorage {
       db.status = "deleting";
       db.restore.reset();
       db.restoreReceipt.reset();
+      db.restoredAtUnixMs.reset();
     });
   }
   void purge(const std::string& name) {
@@ -1006,6 +1008,57 @@ void exchangePages(kj::WaitScope& wait) {
 }
 }  // namespace images
 
+// Decision 136 with the order of review item 14 on the restore copy: the
+// source was itself restored through 3 at 100, a later owner committed 4
+// with its clock at 90, and a snapshot through 4 carries 90. Asked for 95
+// or 99 it has no point, before and after its first file is pruned, and
+// no selection runs. At 100, and for a bookmark, it has.
+void restoreTime(kj::WaitScope& wait) {
+  for (bool pruned: {false, true}) {
+    Bucket b;
+    b.edit([](Manifest& m) {
+      auto& db = m.databases.at("original");
+      auto earlier = std::string(64, 'd');
+      RestorePosition p{databaseRootId(earlier), 0, 3, uint64_t{1} << 63, std::string(64, 'b')};
+      db.restoreReceipt = RestoreIntent{"Restore-00000009", earlier, int64_t{20}, p};
+      db.restoredAtUnixMs = 100;
+    });
+    const data::Bookmark snapshot{source, 4, (uint64_t{1} << 63) | 4, std::string(64, 'c')};
+    std::vector<std::pair<data::Bookmark, int64_t>> files{{first, 100}, {snapshot, 90}};
+    if (pruned) files.erase(files.begin());
+    // Timestamp selection over the listed files, as in restore.c++.
+    SelectRestore select = [&](data::Database db, RestorePoint requested)
+        -> kj::Promise<std::optional<data::RestoreRequest>> {
+      ++b.selections;
+      std::optional<data::Bookmark> found;
+      if (auto exact = std::get_if<data::Bookmark>(&requested)) found = *exact;
+      for (const auto& [file, at]: files) {
+        auto time = std::get_if<int64_t>(&requested);
+        if (time && at <= *time && (!found || file.through > found->through)) found = file;
+      }
+      if (!found) co_return std::nullopt;
+      co_return data::RestoreRequest{db.object.namespaceId, requested, *found};
+    };
+    Client c{b};
+    for (int64_t asked: {int64_t{95}, int64_t{99}}) {
+      auto op = request;
+      op.requested = asked;
+      refuses(c.reservations.reserve(op, select), wait, "a time before the restore found a point");
+    }
+    check(b.selections == 0 && !b.latest().databases.contains("copy"), "selected or reserved before the restore");
+    auto op = request;
+    op.requested = int64_t{100};
+    check(c.reservations.reserve(op, select).wait(wait).reservation.resolved == snapshot,
+        "at the restore time the latest eligible point");
+    auto exact = request;
+    exact.name = "exact";
+    exact.operationId = "Restore-00000002";
+    exact.requested = snapshot;
+    check(c.reservations.reserve(exact, select).wait(wait).reservation.resolved == snapshot,
+        "a bookmark is not a time request");
+  }
+}
+
 void restart(kj::WaitScope& wait) {
   Bucket b;
   b.loseReply = true;
@@ -1045,6 +1098,7 @@ int main() {
     exactWinner(wait);
     namesAndExpiry(wait);
     restart(wait);
+    restoreTime(wait);
     receipts(wait);
     rebase(wait);
     competingWriter(wait);

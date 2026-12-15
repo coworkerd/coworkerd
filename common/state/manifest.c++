@@ -222,6 +222,7 @@ void fields(F& f, Record<F, DatabaseEntry>& db) {
   fields(f, static_cast<Record<F, ManifestNamespace>&>(db));
   f("restore", db.restore);
   f("restoreReceipt", db.restoreReceipt);
+  f("restoredAtUnixMs", db.restoredAtUnixMs);
 }
 
 template <typename F>
@@ -530,6 +531,7 @@ void checkNamespace(const ManifestNamespace& entry, uint64_t revision) {
 void checkRestore(const DatabaseEntry& db, std::set<std::string_view>& operations) {
   require((db.status == "restoring") == db.restore.has_value());
   require(!db.restoreReceipt || db.status == "active");
+  require(db.restoredAtUnixMs.has_value() == db.restoreReceipt.has_value() && db.restoredAtUnixMs != 0u);
   if (!db.restore && !db.restoreReceipt) return;
   const auto& r = db.restore ? *db.restore : *db.restoreReceipt;
   require(validRestoreOperationId(r.operationId) && operations.insert(r.operationId).second);
