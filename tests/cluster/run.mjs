@@ -152,6 +152,7 @@ function defaultSuites() {
     ...cases,
   };
   const placementCases = {
+    // Each placement scenario sets its own combination of node count, CPU load and pinned routes.
     'ingress-placement': { test: ingressPlacementEnabled },
     'ingress-placement-saturation': { test: ingressPlacementSaturation, cpuPermilleOnThird: 949 },
     'ingress-placement-all-busy': { test: ingressPlacementAllBusy, cpuPermilleOnThird: 950, fourNodes: true },
@@ -161,15 +162,18 @@ function defaultSuites() {
     },
   };
   return [
+    // The generation check stops and restarts a member under short membership timeouts.
     { selected: [['membership-generation', membershipGeneration]], options: {
       membership: { ttlSeconds: 8, heartbeatIntervalMs: 1000, livenessGraceMs: 2500,
         listIntervalMs: 200, startupTimeoutMs: 3000, createSettleMs: 0 },
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       nodeComposeResources: { cpus: 2 },
     } },
+    // The session loss test kills the process serving the in-flight calls.
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
     // Keep the owner kill last. Seven units keep the seven shards balanced after removing the SQL project.
     { selected: Object.entries(regularCases), weight: 7 },
+    // Admission needs a two-socket limit on the first node and a fixed descriptor budget.
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
     // Placement needs fresh close counters. Log delivery replaces the source socket, so it must run last.
     {
@@ -183,6 +187,7 @@ function defaultSuites() {
         }),
       },
     },
+    // The close test kills the local Worker process while a socket is open.
     { selected: [['websocket-local-close', localWebSocketClose]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -190,6 +195,7 @@ function defaultSuites() {
       }),
       nodeEnvironment: () => ({ COWORKERD_TIMING: '1' }),
     } },
+    // Forwarding rotates the execution process and stops the recovery relay.
     { selected: [['websocket-forwarded-placement', forwardedWebSocket]], options: {
       delayRecoveryPeers: true,
       configureNode: node => ({
@@ -207,11 +213,13 @@ function defaultSuites() {
       nodeComposeResources: { mem_limit: '4g', memswap_limit: '4g' },
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
+    // Measure session reuse from the registration log of a single forwarding loop.
     { selected: [['native-session-working-set', nativeSessionWorkingSet]], weight: 4, options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: false, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1', COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     } },
+    // The relay variants each create the local-http-relay tenant and start their own origin.
     { selected: [['local-http-relay', localHttpRelay]], options: {
       singleNode: true, configureNode: configureLocalHttpRelay,
     } },
@@ -223,6 +231,7 @@ function defaultSuites() {
         processPool: { count: 1, ordinaryCopyLingerMs: 60_000 }, durableObjects: { processes: 1, peers: 0 } }),
       nodeEnvironment: () => affinityEnvironment(2),
     } },
+    // The response limit check requires a two-CPU quota while the Object is streaming.
     {
       selected: [['accepting-started-limit-outcome', startedLimitOutcome]], options: {
         singleNode: true, holdPeerAcks: false,
@@ -232,6 +241,7 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(2),
       },
     },
+    // The lease tree needs local subcalls to a single Object process with two accepting loops.
     {
       selected: [['accepting-binding-tree-lease', acceptingBindingTreeLease]], options: {
         singleNode: true, holdPeerAcks: false,
@@ -240,6 +250,7 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(2),
       },
     },
+    // Both protocols create the accepting-binding tenant.
     ...[false, true].map(rpc => ({
       selected: [[`accepting-binding-${rpc ? 'rpc' : 'http'}`, cluster => acceptingBinding(cluster, rpc)]],
       options: {
@@ -249,6 +260,7 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(2),
       },
     })),
+    // Each loop count is fixed at startup and each run creates the accepting-native tenant.
     ...[1, 2, 4].map(loops => ({
       selected: [[`accepting-native-http-${loops}`, cluster => acceptingNativeHttp(cluster, loops)]],
       options: {
@@ -257,6 +269,7 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(loops),
       },
     })),
+    // The placement variants also create accepting-native, with ingress placement enabled at startup.
     ...[1, 2, 4].map(loops => ({
       selected: [[`accepting-placement-http-${loops}`, cluster => acceptingNativeHttp(cluster, loops)]],
       options: {
@@ -265,10 +278,12 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(loops),
       },
     })),
+    // Candidate selection counts peer grants from zero on a home with two forwarding loops.
     { selected: [['accepting-placement-candidates', cluster => ingressPlacementEnabled(cluster, { acceptingLoops: 2 })]], options: {
       configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    // Only the Object variant needs the drain gate mounted on the nodes.
     ...['object', 'service'].map(kind => ({
       selected: [[`remote-caller-lease-${kind}-2`, cluster => remoteCallerLease(cluster, kind, 2)]],
       options: {
@@ -280,6 +295,7 @@ function defaultSuites() {
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       },
     })),
+    // The forwarded call checks for zero peer fallbacks and records background writes in an Object.
     {
       selected: [['forwarded-child-wait-until-2', forwardedChildWaitUntil]],
       options: {
@@ -287,19 +303,23 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(2),
       },
     },
+    // The two-loop placement check pins the third node just below the busy threshold.
     { selected: [['accepting-placement-saturation', ingressPlacementSaturation]], options: {
       configureNode: () => ({ ingressPlacement: true, peerTimeoutMs: 1200, placement: { homeProbability: 1 } }),
       nodeEnvironment: node => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2',
         COWORKERD_NODE_CPU_PERMILLE_FOR_TEST: node === 'node-1' || node === 'node-2' ? 950 : 949 }),
     } },
+    // The two-loop partition test pauses the execution node.
     { selected: [['accepting-peer-partition', peerPartitionRequestLease]], options: {
       configureNode: requestLeaseNode,
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    // Holding peer acknowledgements affects every node in the project.
     { selected: [['accepting-durable-peer-ack', durableGatedCases['durable-peer-ack'].test]], options: {
       holdPeerAcks: true,
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    // The asset probe stalls the control loop on a two-CPU node with local subcalls.
     { selected: [['accepting-assets', acceptingAssets]], options: {
       singleNode: true, platformFixture: () => [], nodeComposeResources: { cpus: 2 },
       configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },
@@ -307,6 +327,7 @@ function defaultSuites() {
       nodeEnvironment: () => ({ ...affinityEnvironment(2),
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
+    // Each control stall creates the control-stall tenant with a different loop count.
     ...[1, 2, 4].map(loops => ({
       selected: [[`accepting-control-stall-${loops}`, cluster => acceptingControlStall(cluster, loops)]],
       options: {
@@ -317,6 +338,7 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
+    // The upgrade stalls local binding dispatch with ingress placement disabled.
     { selected: [['accepting-binding-upgrade-control-stall', cluster => acceptingControlStall(cluster, 2, true)]], options: {
       singleNode: true, platformFixture: () => [],
       configureNode: () => ({ ingressPlacement: false, loadCheck: false, quarantineProcesses: 0,
@@ -325,6 +347,7 @@ function defaultSuites() {
       nodeEnvironment: () => ({ ...affinityEnvironment(2),
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
+    // All four routes create the websocket-control-stall tenant.
     ...[
       ['websocket-accepting-control-stall', false],
       ['websocket-accepting-placed-control-stall', true],
@@ -341,6 +364,7 @@ function defaultSuites() {
           COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     })),
+    // Each peer scenario creates websocket-placed-fallback, even when the same peer stalls.
     ...[
       ['websocket-placed-peer-fallback'],
       ['websocket-accepting-peer-control-stall', 'ingress'],
@@ -361,12 +385,14 @@ function defaultSuites() {
         }),
       },
     })),
+    // The CPU limit probe needs two CPUs without load checks or quarantine processes.
     { selected: [['websocket-accepting-cpu-limit', websocketAcceptingCpuLimit]], options: {
       singleNode: true, platformFixture: () => [], nodeComposeResources: { cpus: 2 },
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
         processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    // Pin the service to the only Object node and mount the control gate on every node.
     { selected: [['remote-object-control-stall', remoteObjectControlStall]], options: {
       platformFixture: () => [],
       nodeComposeResources: { cpus: 2 },
@@ -376,31 +402,37 @@ function defaultSuites() {
       nodeEnvironment: () => ({ ...affinityEnvironment(2),
         COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
     } },
+    // The exit probe kills the accepting process before and after response headers.
     { selected: [['accepting-placement-exit', acceptingNativeExit]], options: {
       singleNode: true,
       configureNode: () => ({ ingressPlacement: true, loadCheck: false, quarantineProcesses: 0,
         processPool: { count: 1 }, durableObjects: { processes: 0 } }),
       nodeEnvironment: () => affinityEnvironment(2),
     } },
+    // The placement drain waits for the only node to exit.
     { selected: [['accepting-placement-drain', forwardingLoopHttpDrain]], options: {
       singleNode: true,
       configureNode: () => ({ ...configureLocalHttpRelay(), quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => affinityEnvironment(1),
     } },
+    // This relay uses the local-http-relay tenant with ingress placement disabled.
     { selected: [['accepting-native-http-lifecycle', cluster => localHttpRelay(cluster, { acceptingNative: true })]], options: {
       singleNode: true, configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false }),
       nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    // The native HTTP drain shuts down the only node.
     { selected: [['accepting-native-http-drain', forwardingLoopHttpDrain]], options: {
       singleNode: true,
       configureNode: () => ({ ...configureLocalHttpRelay(), ingressPlacement: false, quarantineProcesses: 0, drainTimeoutMs: 15000 }),
       nodeEnvironment: () => affinityEnvironment(1),
     } },
+    // The two-loop relay creates local-http-relay with ingress placement enabled.
     { selected: [['forwarding-loop-http', cluster => localHttpRelay(cluster, { acceptingNative: true })]],
       options: {
         singleNode: true, configureNode: configureLocalHttpRelay,
         nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
       } },
+    // Cases that hold peer acknowledgements need a fresh project because the gate affects every node.
     ...Object.entries(durableGatedCases).map(([name, { test, nodes, membership, confirmTimeoutMs, versionDrainTimeoutMs,
       controlDurableLifecycle, delayRecoveryPeers, budgetLifetime, platformFixture, databaseAlarmFixture,
       publishPeerPorts, configureNode, nodeEnvironment, nodeComposeResources, singleNode, holdPeerAcks = true }]) => {
@@ -428,26 +460,32 @@ function defaultSuites() {
         }) : undefined,
       },
     })),
+    // Both egress probes create egress-quotas with different tracing settings.
     { selected: [['egress-limits', egressLimits]], options: { configureNode: configureEgressLimits } },
     {selected: [['held-socket-bindings', heldSocketBindings], ['held-socket-close', heldSocketClose],
       ['held-socket-drain-normal', cluster => heldSocketDrain(cluster, false)],
       ['held-socket-drain-lost', cluster => heldSocketDrain(cluster, true)]], options: {
       singleNode: true, configureNode: () => ({processPool: {count: 1}}),
     }},
+    // The policy example needs the same five-second egress timeout on all three nodes.
     { selected: [['outbound-worker-example', outboundWorkerExample]], options: outboundExampleOptions },
     {selected: [
       ['outbound-worker', outboundWorker],
       ['outbound-worker-lifetime', outboundWorkerLifetime],
       ['outbound-worker-held-socket', outboundWorkerHeldSocket],
     ], weight: 4, options: outboundWorkerOptions},
+    // The actor needs its own egress concurrency budget on a single node.
     {selected: [['outbound-worker-actor', outboundWorkerActor]], options: {
       singleNode: true, configureNode: () => ({processPool: {count: 1},
         egress: {defaultPolicy: 'deny', timeoutMs: 5000, concurrency: 8}}),
     }},
+    // The background lifetime probe uses its own streaming origin and lease timeout.
     {selected: [['durable-background-lifetime', durableBackgroundLifetime]], options: durableBackgroundOptions},
+    // Only the shared resource probe traces native sessions for egress-quotas.
     { selected: [['egress-shared-resources', cluster => egressLimits(cluster, true)]],
       options: { configureNode: configureEgressLimits,
         nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    // Each abandonment probe creates preparation-abandonment with its own startup fault settings.
     { selected: [['preparation-abandonment', preparationAbandonment]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_PREPARATION: preparationAbandonmentWorker }),
@@ -468,32 +506,39 @@ function defaultSuites() {
       nodeEnvironment: () => ({ COWORKERD_TEST_ABANDON_RELEASED_PREPARATION: preparationAbandonmentWorker,
         COWORKERD_FORWARDING_LOOPS_FOR_TEST: '2' }),
     } },
+    // Address discovery needs published peer ports and an empty cluster address list at startup.
     { selected: [['control-plane-addresses', controlPlaneAddresses]], options: {
       publishPeerPorts: true,
       membership: { ttlSeconds: 15, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 1000 },
       configureNode: configureControlPlaneAddresses,
     } },
+    // The summary test restricts the control plane to trial loads through a proxy.
     { selected: [['node-state-summary', nodeStateSummary]], options: {
       trialOnlyProxy: true,
       membership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 2500, listIntervalMs: 1000 },
       apiserverMembership: { ttlSeconds: 4, heartbeatIntervalMs: 1000, livenessGraceMs: 2500 },
       configureNode: configureNodeStateSummary,
     } },
+    // The generation hook targets one Worker and observes its replacement process.
     { selected: [['dispatch-generation', dispatchGeneration]], options: {
       singleNode: true, platformFixture: () => [],
       nodeEnvironment: () => ({ COWORKERD_TEST_DISPATCH_GENERATION: dispatchGenerationWorker }),
     } },
+    // The neighbor latency check needs a four-CPU node without other workloads.
     { selected: [['stateless-cpu-neighbor', statelessCpuNeighbor]], options: {
       singleNode: true, nodeComposeResources: { cpus: 4 },
     } },
+    // A half-CPU quota keeps the billing probe below the copy growth threshold.
     { selected: [['stateless-cpu-billing', statelessCpuBilling]], options: {
       singleNode: true, nodeComposeResources: { cpus: billingCpuQuota },
       nodeEnvironment: () => ({ COWORKERD_CPU_BILLING_WORKER_FOR_TEST: billingWorker }),
     } },
+    // The waiting calls share a test origin and a process limited to one in-flight call.
     { selected: [['stateless-waits', statelessWaits]], options: {
       singleNode: true, budgetLifetime: statelessOrigin,
       configureNode: () => ({ processPool: { inFlightLimit: 1 } }),
     } },
+    // Tenant isolation needs a dedicated four-CPU node with a 2 GiB memory limit.
     { selected: [['stateless-tenant-waiting-isolation', statelessTenantWaitingIsolation]], options: {
       singleNode: true, nodeComposeResources: { cpus: 4, mem_limit: '2g', memswap_limit: '2g' },
       configureNode: () => ({
@@ -501,25 +546,31 @@ function defaultSuites() {
         durableObjects: { processes: 0, peers: 0 },
       }),
     } },
+    // The warm owner check starts with no ordinary copy owners.
     { selected: [['stateless-warm-owner', statelessWarmOwner]], options: {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0 }),
     } },
+    // The receipt check pauses the home node.
     { selected: [['stateless-frozen-peer-receipt', statelessFrozenPeerReceipt]],
       options: frozenPeerReceiptOptions },
+    // Inject daemon samples on a node with no Object processes.
     { selected: [['stateless-daemon-admission', statelessDaemonAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 0 } }),
     } },
+    // CPU growth needs a four-CPU node with a short copy linger period and a 4 GiB limit.
     { selected: [['stateless-cpu-growth', statelessCpuGrowth]], options: {
       singleNode: true, nodeComposeResources: {cpus: 4, mem_limit: '4g', memswap_limit: '4g'},
       configureNode: () => ({ingressPlacement: true, processPool: {count: 1, ordinaryCopyLingerMs: 1500},
         quarantineProcesses: 0, durableObjects: {processes: 0, peers: 0}}),
     } },
+    // Observe copy growth with a short linger period and no quarantine processes.
     { selected: [['stateless-copy-growth', statelessCopyGrowth]], options: {
       singleNode: true,
       configureNode: () => ({ quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 1500 } }),
     } },
+    // Eviction needs short, distinct timeouts for idle placement, copies and Workers.
     { selected: [['stateless-copy-eviction', statelessCopyEviction]], options: {
       singleNode: true,
       configureNode: () => ({ idleEvictMs: 2500, placement: { idleMs: 500 }, quarantineProcesses: 0, processPool: { ordinaryCopyLingerMs: 100 } }),
@@ -549,9 +600,12 @@ function defaultSuites() {
         budgetLifetime: { tenant: 'live-request-timers', leaseMs: 30_000 },
       },
     })),
+    // Alarm tracing needs a one-second wall limit on every node.
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
+    // The history reader follows a member across a restart with its original volume.
     { selected: [['worker-history', workerHistory]], options: { nodeComposeResources: { cpus: 2 } } },
+    // The forwarding loop drain waits for the only node to exit.
     { selected: [['forwarding-loop-http-drain', forwardingLoopHttpDrain]], options: {
       singleNode: true,
       // Exercise the one ordinary generation serving the request at drain.
@@ -611,10 +665,12 @@ function defaultSuites() {
         }),
       },
     })),
+    // Test default home selection with ingress placement enabled and one Object process per node.
     { selected: [['websocket-parked-default-placement', parkedWebSocketDefaultPlacement]], options: {
       configureNode: () => ({ ingressPlacement: true, processPool: { count: 1 },
         durableObjects: { processes: 1, peers: 0 } }),
     } },
+    // The local lifecycle probe counts traced socket events on a single node.
     { selected: [['websocket-parked-lifecycle', cluster => checkNativeDurableEvents(cluster, 'socket', 4,
       parkedWebSocketLifecycle)]], options: {
       singleNode: true,
@@ -628,6 +684,7 @@ function defaultSuites() {
           process.env.COWORKERD_TEST_SOCKET_HANDOFF_LATE === '1') && { COWORKERD_TIMING: '1' }),
       }),
     } },
+    // The forwarded handoff traces timing on the execution node alone.
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_PEER === '1' ? [{
       selected: [['websocket-parked-forwarded-handoff', forwardedParkedWebSocketHandoff]],
       options: {
@@ -641,6 +698,7 @@ function defaultSuites() {
         nodeEnvironment: node => node === 'node-2' ? { COWORKERD_TIMING: '1' } : {},
       },
     }] : []),
+    // The one-peer proof needs lifecycle controls on the first two nodes with ingress placement off.
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
       selected: [['websocket-parked-home-peer-proof', parkedWebSocketHomePeerProof]],
       options: {
@@ -652,6 +710,7 @@ function defaultSuites() {
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1', COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     }] : []),
+    // The two-peer proof needs lifecycle controls on the second and third nodes.
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
       selected: [['websocket-parked-two-peer-handoff', cluster => parkedWebSocketHomePeerProof(cluster, true)]],
       options: {
@@ -664,6 +723,7 @@ function defaultSuites() {
         nodeEnvironment: () => ({ COWORKERD_TIMING: '1', COWORKERD_TEST_CONTROL_GATE: '/tmp/control-gate' }),
       },
     }] : []),
+    // This control disables socket handoff on the second node at startup.
     ...(process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER === '1' ? [{
       selected: [['websocket-parked-peer-without-handoff', cluster => parkedWebSocketHomePeerProof(cluster, false, false)]],
       options: {
@@ -674,6 +734,7 @@ function defaultSuites() {
         nodeEnvironment: node => node === 'node-2' ? { COWORKERD_TEST_DISABLE_PEER_SOCKET_HANDOFF: '1' } : {},
       },
     }] : []),
+    // The drain with default quarantine also waits for the only node to exit.
     {
       selected: [['http-drain-default-quarantine-on', forwardingLoopHttpDrain]],
       options: {
@@ -682,6 +743,7 @@ function defaultSuites() {
         nodeEnvironment: () => affinityEnvironment(1),
       },
     },
+    // The hop limit check pins a route on each of four nodes and limits their descriptors.
     { selected: [['ingress-placement-hop-limit', ingressPlacementHopLimit]], options: {
       fourNodes: true,
       budgetLifetime: placementHoldBudget,
@@ -704,6 +766,7 @@ function defaultSuites() {
         quarantineProcesses: 0, durableObjects: { processes: 0 },
       }),
     } },
+    // The execution admission probe injects daemon samples only on the remote execution node.
     { selected: [['websocket-admission-execution', forwardedWebSocketAdmission]], options: {
       platformFixture: () => [], daemonSampleFixture: 'node-2',
       configureNode: node => ({
@@ -711,10 +774,12 @@ function defaultSuites() {
         ...(node === 'node-1' && { ingressPlacement: true, placement: { homeProbability: 1 } }),
       }),
     } },
+    // The home admission probe injects samples on a single node running an Object process.
     { selected: [['websocket-admission-home', durableWebSocketAdmission]], options: {
       singleNode: true, platformFixture: () => [], daemonSampleFixture: true,
       configureNode: () => ({ processPool: { count: 1 }, durableObjects: { processes: 1, peers: 0 } }),
     } },
+    // Each resource needs a different descriptor limit and only the memory case injects daemon samples.
     ...['memory', 'descriptors'].map(resource => ({
       selected: [[`websocket-admission-${resource}`, cluster => webSocketResourceAdmission(cluster, resource)]],
       options: {

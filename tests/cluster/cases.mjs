@@ -6615,16 +6615,21 @@ export const webSocketCases = { 'websocket-admission': webSocketAdmission };
 export const webSocketAdmissionAccounting = cluster => webSocketAdmission(cluster, { handshakesOnly: true });
 
 export const durableGatedCases = {
+  // Both variants create budget-lifetime, but only the first changes its D1 limit.
   'invocation-budget-lifetime': { test: cluster => invocationBudgetLifetime(cluster, true), budgetLifetime },
   'invocation-budget-threaded-background': {
     test: cluster => invocationBudgetLifetime(cluster, false), budgetLifetime, nodes: ['node-1', 'node-2', 'node-3'],
   },
+  // The acknowledgement test stalls writes through the shared peer gate.
   'durable-peer-ack': { test: durablePeerAck },
+  // The slow holder needs a recovery relay between the nodes.
   'durable-slow-holder': {
     test: durableSlowHolder, delayRecoveryPeers: true,
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
   },
+  // Recovery rotates a child, cuts its durable channel and kills the successor node.
   'durable-threaded-rotation-recovery': { test: durableRotationRecovery, nodes: ['node-1', 'node-2', 'node-3'] },
+  // The alarm probe needs the database alarm fixture and rotates the owner process.
   'durable-threaded-database-alarm': {
     test: threadedDatabaseAlarm, nodes: ['node-1', 'node-2', 'node-3'],
     databaseAlarmFixture: true, holdPeerAcks: false,
@@ -6636,17 +6641,20 @@ export const durableGatedCases = {
     configureNode: node => node === 'node-3' ? { durableObjects: { processes: 0 } } : {},
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
   },
+  // Admission fills a three-home pool while peer acknowledgements are on hold.
   'durable-threaded-database-admission': {
     test: threadedDatabaseAdmission, nodes: ['node-1'],
     controlDurableLifecycle: true, confirmTimeoutMs: 15000,
     configureNode: () => ({ durableObjects: { confirmTimeoutMs: 15000, maxHomes: 3 } }),
   },
+  // The drain probe controls the only database owner through its lifecycle gate.
   'durable-threaded-database-owner-drain': {
     test: durableDatabaseOwnerDrain, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
     holdPeerAcks: false,
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
   },
+  // Reopening needs a trace of idle retirement and loop identity on a two-CPU node.
   'durable-threaded-idle-shared-reopen': {
     test: durableIdleSharedReopen, nodes: ['node-1'], singleNode: true, controlDurableLifecycle: true,
     holdPeerAcks: false,
@@ -6654,6 +6662,7 @@ export const durableGatedCases = {
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1', COWORKERD_FORWARDING_HEADER_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, processes: 1 } }),
   },
+  // All three home reuse cases create the same tenants and expect zero prior home retirements.
   'durable-threaded-home-reuse': {
     test: durableHomeReuse, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
@@ -6674,11 +6683,13 @@ export const durableGatedCases = {
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 2 } }),
   },
+  // The credit check holds HTTP response release on the only Object node.
   'durable-threaded-response-credit': {
     test: durableResponseCredit, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
     configureNode: () => ({ durableObjects: { peers: 0 } }),
   },
+  // The SQL refusal check needs a single home already occupied by an Object.
   'durable-threaded-process-selection-refusal': {
     test: durableProcessSelectionRefusal, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     controlDurableLifecycle: true,
@@ -6686,19 +6697,23 @@ export const durableGatedCases = {
       durableObjects: { peers: 0, maxHomes: 1 },
     }),
   },
+  // First calls compete for four homes on a single node without peers.
   'durable-threaded-rolling-first-calls': {
     test: durableRollingFirstCalls, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     configureNode: () => ({ durableObjects: { peers: 0, maxHomes: 4 } }),
   },
+  // Mixed admission needs a fresh four-home pool for each repetition.
   'durable-threaded-database-admission-mixed': {
     test: threadedDatabaseAdmissionMixed, nodes: ['node-1'],
     singleNode: true, holdPeerAcks: false,
     configureNode: () => ({ durableObjects: { maxHomes: 4 } }),
   },
+  // Accounting installs a platform binding for the sql-accounting tenant.
   'durable-threaded-database-accounting': {
     test: threadedDatabaseAccounting, nodes: ['node-1'], holdPeerAcks: false,
     platformFixture: () => [{ worker: 'sql-accounting/object', bindingClass: 'Echo', className: 'PlatformEcho' }],
   },
+  // Limit the Object owner to one resident and the database owner to an 8 KiB mailbox.
   'durable-threaded-admission-refusal': {
     test: durableAdmissionRefusal, nodes: ['node-1', 'node-2'],
     controlDurableLifecycle: true, confirmTimeoutMs: 25000,
@@ -6707,25 +6722,30 @@ export const durableGatedCases = {
     }) : ({}),
     nodeEnvironment: node => node === 'node-2' ? { COWORKERD_DO_TEST_MAILBOX_BYTES: String(refusalTestMailboxBytes) } : {},
   },
+  // The reservation probe controls the database owner while checking mailbox release.
   'durable-threaded-copy-reservation-refusal': {
     test: durableCopyReservationRefusal, nodes: ['node-1'],
     controlDurableLifecycle: true, holdPeerAcks: false,
   },
+  // The deadline test traces native SQL calls with the peer gate installed.
   'threaded-sql-deadline': {
     test: threadedSqlDeadline, nodes: ['node-1'],
     nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }),
   },
+  // The cold registration probe needs a single accepting loop and published peer ports.
   'threaded-sql-cold-registration': {
     test: threadedSqlColdRegistration, nodes: ['node-1'], holdPeerAcks: false, publishPeerPorts: true,
     configureNode: node => ({ durableObjects: { processes: node === 'node-1' ? 1 : 0, peers: 0 } }),
     nodeComposeResources: { cpus: 2 },
     nodeEnvironment: () => ({ COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' }),
   },
+  // The cancellation test traces shared SQL sessions with the sandbox disabled.
   'threaded-shared-sql-cancel': {
     test: threadedSharedSqlCancel, nodes: ['node-1'], holdPeerAcks: false,
     nodeEnvironment: () => ({COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1'}),
     configureNode: () => ({sandbox: {mode: 'off', syscalls: {mode: 'off'}}}),
   },
+  // The mailbox test needs the owner's default limits without a peer acknowledgement gate.
   'threaded-sql-default-mailbox': {
     test: threadedSqlDefaultMailbox, nodes: ['node-1'], holdPeerAcks: false,
   },
@@ -6738,6 +6758,7 @@ export const durableGatedCases = {
         checkpointBytes: 8 * 1024 * 1024 },
     }) : ({}),
   },
+  // The SQL memory limit applies only to the owner with a small checkpoint threshold.
   'threaded-sql-memory-limit': {
     test: threadedSqlMemoryLimit, nodes: ['node-1'], holdPeerAcks: false,
     configureNode: node => node === 'node-1' ? ({
@@ -6745,6 +6766,7 @@ export const durableGatedCases = {
     }) : ({}),
     nodeEnvironment: node => node === 'node-1' ? { COWORKERD_DO_TEST_SQL_MEMORY_BYTES: '1048576' } : {},
   },
+  // The spill test sets separate database and process budgets on the owner.
   'threaded-sql-spill-limit': {
     test: threadedSqlSpillLimit, nodes: ['node-1'], holdPeerAcks: false,
     configureNode: node => node === 'node-1' ? ({
@@ -6753,12 +6775,14 @@ export const durableGatedCases = {
         checkpointBytes: 32 * 1024 * 1024 },
     }) : ({}),
   },
+  // The Object SQLite heap check requires its own memory limit on the single owner.
   'durable-threaded-object-sqlite-heap': {
     test: threadedObjectSqlHeap, nodes: ['node-1'],
     singleNode: true, controlDurableLifecycle: true, holdPeerAcks: false,
     configureNode: () => ({ durableObjects: { processes: 1, peers: 0 } }),
     nodeEnvironment: () => ({ COWORKERD_DO_TEST_OBJECT_SQL_MEMORY_BYTES: '1048576' }),
   },
+  // The Object probe needs a dedicated process memory budget without lifecycle controls.
   'durable-threaded-object-sqlite-process-memory': {
     test: threadedObjectSqlProcessMemory, nodes: ['node-1'], singleNode: true, holdPeerAcks: false,
     configureNode: () => ({
@@ -6766,6 +6790,7 @@ export const durableGatedCases = {
       durableObjects: { processes: 1, peers: 0 },
     }),
   },
+  // The SQL probe also needs lifecycle controls on the memory-limited process.
   'threaded-sql-process-memory': {
     test: threadedSqlProcessMemory, nodes: ['node-1'],
     singleNode: true, controlDurableLifecycle: true, holdPeerAcks: false,
@@ -6774,11 +6799,13 @@ export const durableGatedCases = {
       durableObjects: { processes: 1, peers: 0 },
     }),
   },
+  // CLI parity creates the same sql-test tenant as the regular project.
   'threaded-sql-cli-parity': {
     test: threadedSqlCliParity, nodes: ['node-1', 'node-2', 'node-3'],
     holdPeerAcks: false,
     configureNode: () => ({ durableObjects: { segmentIntervalMs: 1000 } }),
   },
+  // Takeover kills the owner with writes still in flight.
   'durable-threaded-takeover': { test: durableTakeover, nodes: ['node-1', 'node-2', 'node-3'] },
   'durable-platform-definition': {
     test: threadedPlatformDefinition, nodes: ['node-1', 'node-2', 'node-3'], controlDurableLifecycle: true,
@@ -6789,6 +6816,7 @@ export const durableGatedCases = {
       { worker, bindingClass: 'Echo', className: 'PlatformEcho' },
     ]),
   },
+  // Both fence tests hold peer acknowledgements and pause the owner to force a takeover.
   'durable-threaded-fence': {
     test: durableThreadedFence, nodes: ['node-1', 'node-2', 'node-3'],
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
@@ -6799,20 +6827,25 @@ export const durableGatedCases = {
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
     confirmTimeoutMs: 25000,
   },
+  // Migration needs a dedicated version drain timeout on all three nodes.
   'durable-threaded-migration': {
     test: threadedClassMigration, nodes: ['node-1', 'node-2', 'node-3'], versionDrainTimeoutMs: 10000,
   },
+  // The hibernation test pauses a node under short membership timeouts.
   'durable-threaded-hibernation': {
     test: threadedSocketHibernation, nodes: ['node-1', 'node-2', 'node-3'],
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
   },
+  // The frame check reduces the entire node's socket frame budget to eight bytes.
   'durable-threaded-socket-frame-budget': {
     test: threadedSocketFrameBudget, nodes: ['node-1'], singleNode: true, holdPeerAcks: false, controlDurableLifecycle: true,
     configureNode: () => ({ durableObjects: { peers: 0, socketFrameBytesPerNode: 8 } }),
   },
+  // Socket retirement controls the lifecycle of all three potential owners.
   'durable-threaded-retirement': {
     test: threadedSocketRetirement, nodes: ['node-1', 'node-2', 'node-3'], controlDurableLifecycle: true,
   },
+  // An upload holds the ordinary process in drain while the owner queues another rotation.
   'durable-threaded-unconfirmed-close': {
     test: durableUnconfirmedClose, nodes: ['node-1'], controlDurableLifecycle: true, confirmTimeoutMs: 10000,
   },
