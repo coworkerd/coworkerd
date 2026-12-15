@@ -99,9 +99,12 @@ All twelve cases below run in the default suite:
   `websocket-parked-busy-home-peer-client`, and `websocket-parked-busy-home-peer-object` close from
   either end during deferral; `websocket-parked-busy-two-peers-lost-leg` loses the forwarded ingress.
 
-Forwarded and two-peers share a project in that order. Their tenants differ and their handoff
-counters live on node-2 and node-3 respectively. Each case checks that socket and frame charges
-return to zero and removes its gate files. Local and home-peer variants reuse their route's
+Forwarded and two-peers share a project in that order. They use different tenants and read
+handoff counters on node-2 and node-3 respectively. Both use node-2 as the home. Each checks
+that all five gate files are absent before starting and after cleanup. After a normal close,
+each requires a 204 response from the home's `/release` and checks that socket and frame
+charges return to zero. If forwarded fails, the runner records the failure, closes that project
+and runs two-peers once in a fresh project. Local and home-peer variants reuse their route's
 tenant and require fresh counters. Lost-leg also stops the ingress node.
 
 The project's lifecycle scratch directory is mounted writable for these cases and permits writes

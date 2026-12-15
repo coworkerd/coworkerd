@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
-import { main } from './run.mjs';
+import { Cluster } from './cluster.mjs';
+import { main, runSuite } from './run.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
 
 const prefix = 'websocket-maximum-message-';
@@ -21,8 +22,8 @@ beforeEach(t => { t.mock.method(console, 'log', () => {}); });
 async function projects(...args) {
   const starts = [];
   await main(['kernel', ...(args.length ? args : ['--shard', '1/1'])],
-    async (selected, kernel, signal, options) => {
-      starts.push({ selected, options, names: selected.map(([name]) => name) });
+    async (selected, kernel, signal, options, freshAfterFailure) => {
+      starts.push({ selected, options, freshAfterFailure, names: selected.map(([name]) => name) });
       return 0;
     });
   return starts;
@@ -71,44 +72,129 @@ test('only forwarded and two-peers share a busy handoff project', async () => {
   }
 });
 
-test('the seven CI shards take the next project in order of load, then shard number', async () => {
+test('busy callbacks pass the expected route, delay, park flag and ending', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'handoff-options-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const calls = [];
+  const stop = new Error('stop before network traffic');
+  const fixture = {
+    exercise(cluster, route, { holdMs = 0, park = false, ending }) {
+      calls.push([route, holdMs, park, ending]);
+      throw stop;
+    },
+  };
+  for (const { selected } of await projects()) {
+    for (const [name, run] of selected) {
+      if (!name.startsWith('websocket-parked-busy-')) continue;
+      await assert.rejects(run({ nodes, durableLifecycleGate: dir }, fixture), error => error === stop);
+    }
+  }
+  assert.deepEqual(calls, [
+    ['local', 0, false, undefined], ['forwarded', 0, false, undefined],
+    ['two-peers', 0, false, undefined], ['home-peer', 0, false, undefined],
+    ['local', 35000, false, undefined], ['home-peer', 35000, false, undefined],
+    ['local', 0, true, undefined], ['local', 0, false, 'client'], ['local', 0, false, 'object'],
+    ['home-peer', 0, false, 'client'], ['home-peer', 0, false, 'object'], ['two-peers', 0, false, 'lost-leg'],
+  ]);
+});
+
+test('two-peers shares a clean project and runs once in a fresh one after a forwarded leak', async t => {
+  const first = 'websocket-parked-busy-forwarded';
+  const { selected, options, freshAfterFailure } = (await projects()).find(p => p.names.includes(first));
+  const starts = [], calls = [], failures = [], releases = [];
+  let leak = false;
+  t.mock.method(console, 'error', () => {});
+  t.mock.method(Cluster.prototype, 'start', async function () {
+    assert.ok(starts.every(path => !existsSync(path)), 'previous project closed before next start');
+    starts.push(this.directory);
+    mkdirSync(this.durableLifecycleGate);
+    this.reserved = 0;
+  });
+  t.mock.method(Cluster.prototype, 'reportMemory', async () => {});
+  t.mock.method(Cluster.prototype, 'diagnostics', async (name, error) => failures.push([name, error.code]));
+  t.mock.method(Cluster.prototype, 'state', async function (node) {
+    return { webSockets: { inUse: 0, execution: { open: 0 },
+      homeFrames: { reservedBytes: node === 'node-2' ? this.reserved : 0 } } };
+  });
+  t.mock.method(globalThis, 'fetch', async url => {
+    releases.push(url.pathname);
+    return new Response(null, { status: 204 });
+  });
+  const fixture = {
+    exercise(cluster, route) {
+      calls.push([route, cluster.directory]);
+      writeFileSync(join(cluster.durableLifecycleGate, 'socket-handoff-write-held'), '1');
+      if (route === 'forwarded' && leak) cluster.reserved = 1;
+      return new URL('ws://fixture.test/' + route + '/');
+    },
+    async check(description, check) { await check(); },
+  };
+  const cases = selected.map(([name, run]) => [name, cluster => run(cluster, fixture)]);
+  const run = () => runSuite(cases, 'kernel', new AbortController().signal, options, freshAfterFailure);
+  assert.equal(await run(), 0);
+  assert.equal(starts.length, 1);
+  assert.deepEqual(calls.splice(0), [['forwarded', starts[0]], ['two-peers', starts[0]]]);
+  assert.deepEqual(releases.splice(0), ['/forwarded/release', '/two-peers/release']);
+  leak = true;
+  assert.equal(await run(), 1);
+  assert.deepEqual(failures, [[first, 'ERR_ASSERTION']]);
+  assert.equal(starts.length, 3);
+  assert.deepEqual(calls, [['forwarded', starts[1]], ['two-peers', starts[2]]]);
+  assert.deepEqual(releases, ['/forwarded/release', '/two-peers/release']);
+  assert.ok(starts.every(path => !existsSync(path)));
+});
+
+test('busy handoffs reject an unreleased hold and stale gates before the next upgrade', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'handoff-gates-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cluster = { nodes, durableLifecycleGate: dir, signal: new AbortController().signal };
+  const { selected } = (await projects()).find(p => p.names.includes('websocket-parked-busy-forwarded'));
+  const [[, first], [, second]] = selected;
+  let upgrades = 0;
+  const fixture = { exercise() { ++upgrades; return new URL('ws://fixture.test/busy/'); } };
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 409 }));
+  await assert.rejects(first(cluster, fixture), /release the home/);
+  for (const name of ['hold-socket-handoff-ack', 'hold-socket-handoff-write', 'socket-handoff-write-held',
+    'signal-socket-handoff-write', 'hold-socket-handoff-client-write']) {
+    const path = join(dir, name);
+    writeFileSync(path, '1');
+    await assert.rejects(second(cluster, fixture), /stale busy handoff gates/);
+    rmSync(path);
+  }
+  assert.equal(upgrades, 1);
+});
+
+test('every shard count partitions whole projects by load in registration order', async () => {
   const weights = new Map([
     ['ingress-placement-default', 6], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9],
   ]);
-  const loads = Array(7).fill(0);
-  const assigned = new Map();
-  for (let i = 0; i < loads.length; ++i) {
-    for (const { names } of await projects('--shard', (i + 1) + '/7')) assigned.set(names[0], i);
-  }
-  for (const { names: [first] } of await projects()) {
-    const actual = assigned.get(first);
-    assert.equal(actual, loads.indexOf(Math.min(...loads)), first);
-    loads[actual] += weights.get(first) ?? 1;
-  }
-});
-
-test('every shard count partitions whole projects in registration order', async () => {
   const all = (await projects()).map(p => p.names);
   const order = new Map(all.map((names, i) => [names[0], i]));
   const names = all.flat();
   assert.equal(new Set(names).size, names.length);
   for (const name of names) assert.deepEqual((await projects(name)).map(p => p.names), [[name]]);
   for (let count = 1; count <= all.length; ++count) {
-    const seen = new Set();
+    const assigned = new Map();
     for (let index = 1; index <= count; ++index) {
       const shard = await projects('--shard', index + '/' + count);
       assert.ok(shard.length);
       let previous = -1;
       for (const project of shard) {
         const position = order.get(project.names[0]);
-        assert.ok(position > previous && !seen.has(position));
+        assert.ok(position > previous && !assigned.has(position));
         assert.deepEqual(project.names, all[position]);
-        seen.add(position);
+        assigned.set(position, index);
         previous = position;
       }
     }
-    assert.equal(seen.size, all.length);
+    assert.equal(assigned.size, all.length);
+    const loads = Array(count).fill(0);
+    for (const [position, [first]] of all.entries()) {
+      const expected = loads.indexOf(Math.min(...loads));
+      assert.equal(assigned.get(position), expected + 1, first + ' across ' + count + ' shards');
+      loads[expected] += weights.get(first) ?? 1;
+    }
   }
 });
 
