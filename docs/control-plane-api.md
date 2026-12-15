@@ -198,6 +198,10 @@ An exact fit succeeds. If only the deletion revision would exceed the limit, the
 `deleting manifest bytes: attempted 8388609, limit 8388608`. A refusal leaves the
 previous revision readable. The permanent system tenant needs no deletion reservation.
 
+After the write limit falls, the first deletion mark can still use the
+[manifest read budget](bucket-format.md#41-tenant-manifests-and-content). A mark larger than that budget
+returns `413 MANIFEST_TOO_LARGE` with its size and the read budget. The record stays intact.
+
 **Worker limits.** A Worker's CPU milliseconds per request and memory MiB per isolate are properties of the Worker,
 within the tenant's `maxWorkerCpuMs` and `maxWorkerMemoryMiB`. Set them alone with
 `PATCH .../workers/{w}` and `{"limits":{"cpuMs":2000,"memoryMiB":256}}`, or together with an activation:

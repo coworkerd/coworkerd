@@ -32,6 +32,10 @@ std::optional<TenantRefusal> tenantRefusal(const kj::Exception&);
 std::string encodeTenantWrite(const state::Manifest&, state::ManifestLimits);
 // Also check during staging, before registration or a custom storage encoder.
 void checkDeletionSize(const state::Manifest&, state::ManifestLimits);
+// Only a store with the actual predecessor can authorize the first
+// deletion mark against the read budget. Standalone encoders stay strict.
+state::ManifestLimits tenantWriteLimits(const state::Manifest& base, const state::Manifest& next,
+    state::ManifestLimits limits, uint64_t readBudget);
 void reportTenantLimit(state::ManifestError, const state::Manifest&, state::ManifestLimits);
 
 }  // namespace coworkerd::control

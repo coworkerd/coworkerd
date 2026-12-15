@@ -186,6 +186,7 @@ struct Storage final: TenantStorage {
   }
   // Object metadata lets the fake check the budget before decoding.
   uint64_t readLimit = 8 * 1024 * 1024;
+  uint64_t manifestReadBudget() const override { return readLimit; }
   std::map<std::string, uint64_t> lengths;
   void checkBudget(const ManifestKey& object) const {
     auto it = lengths.find(key(object));
@@ -317,7 +318,8 @@ struct Storage final: TenantStorage {
   std::vector<std::string> creates;
   kj::Promise<CreatedRevision> createRevision(ManifestKey k, std::string bytes) override {
     creates.push_back(bytes);
-    auto m = useManifestCodec ? decodeManifest(bytes, k.tenantId, k.revision.value()) : encoded.at(bytes);
+    auto m = useManifestCodec ? decodeManifest(bytes, k.tenantId, k.revision.value(), readLimit)
+                              : encoded.at(bytes);
     check(k.tenantId == m.tenantId && k.revision == m.revision, "wrong revision key");
     io.deliverLate = [&b = io.bucket, m] { b.history[m.tenantId].emplace(m.revision, m); };
     co_await io.visit(key(ManifestKey{m.tenantId, m.revision}), true);
@@ -477,8 +479,8 @@ struct Client {
     KJ_REQUIRE(std::holds_alternative<Manifest>(result), "late revision");
     co_return std::get<Manifest>(std::move(result));
   }
-  explicit Client(BucketFacts& bucket, std::string writer = writerId)
-      : io{bucket}, store(storage, namespaces, claims, changes, {writer, 1}, {8192, 2, 3}, graph) {}
+  explicit Client(BucketFacts& bucket, std::string writer = writerId, uint64_t writeLimit = 8192)
+      : io{bucket}, store(storage, namespaces, claims, changes, {writer, 1}, {writeLimit, 2, 3}, graph) {}
 };
 
 void reads(kj::WaitScope& wait) {
@@ -1891,6 +1893,89 @@ void budgets(kj::WaitScope& wait) {
   check(c.commit("a", larger).wait(wait).revision == previous.revision + 2, "removal did not credit bytes");
 }
 
+void loweredDeletionBudget(kj::WaitScope& wait) {
+  auto base = initial("a", 9);
+  base.updatedAtUnixMs = 1;
+  base.deletion = R"({"steps":[]})";
+  base.workers["w"].secrets["VALUE"] = sealed("abc");
+  base.note = "";
+  base.note->assign(8189 - encodeManifest(base, {}).size(), 'x');
+  check(encodeTenantWrite(base, {8192}).size() == 8189, "previous write did not reserve the mark");
+  auto mark = [](const Manifest& m) {
+    Revision edit{m};
+    markTenantDeleting(edit.manifest);
+    return edit;
+  };
+  BucketFacts b;
+  b.seed(base);
+  Client c(b, writerId, 4096);
+  c.storage.useManifestCodec = true;
+  c.storage.readLimit = 8192;
+  checkRefusal(fails(c.commit("a", [](const Manifest& m) { return Revision{m}; }), wait),
+      413, "manifest bytes: attempted 8190, limit 4096");
+  // A timestamp change is allowed by the transition rules, but is not
+  // the exact first mark reserved on the original write.
+  checkRefusal(fails(c.commit("a", [&](const Manifest& m) {
+    auto r = mark(m);
+    ++r.manifest.updatedAtUnixMs;
+    return r;
+  }), wait), 413, "manifest bytes: attempted 8192, limit 4096");
+  check(c.storage.creates.empty() && c.store.read("a").wait(wait) == base, "ordinary limit bypass");
+
+  auto result = c.commit("a", mark).wait(wait);
+  auto expected = mark(base).manifest;
+  ++expected.revision;
+  expected.writer = result.writer;
+  expected.computation = result.computation;
+  check(result == expected && c.storage.creates.size() == 1 && c.storage.creates[0].size() == 8192 &&
+      b.hints.at("a") == 10 && b.changes.size() == 1, "mark compacted or not published");
+  Client restarted(b, secondId, 4096);
+  restarted.storage.useManifestCodec = true;
+  restarted.storage.readLimit = 8192;
+  check(decodeManifest(c.storage.creates[0], "a", 10, 8192) == expected &&
+      restarted.store.read("a").wait(wait) == expected, "unreadable deletion mark after restart");
+  checkRefusal(fails(restarted.commit("a", mark), wait), 413, "manifest bytes: attempted 8192, limit 4096");
+  check(restarted.storage.creates.empty(), "later edit used first mark budget");
+
+  // The higher allowance belongs to one proposal, not to the writer.
+  auto other = base;
+  other.tenantId = "b";
+  b.seed(other);
+  checkRefusal(fails(c.commit("b", [](const Manifest& m) { return Revision{m}; }), wait),
+      413, "manifest bytes: attempted 8190, limit 4096");
+  check(c.storage.creates.size() == 1 && c.store.read("b").wait(wait) == other, "leaked read allowance");
+
+  // Lose the first PUT to a new active revision. Recompute the exact
+  // mark from the winner, including its note and the wider revision.
+  BucketFacts race;
+  auto earlier = base;
+  earlier.revision = 8;
+  earlier.note->front() = 'y';
+  race.seed(earlier);
+  Client retry(race, writerId, 4096);
+  retry.storage.useManifestCodec = true;
+  retry.storage.readLimit = 8192;
+  retry.io.before = [&](const Step& step) {
+    if (step.write && step.name == key(ManifestKey{"a", 9})) race.seed(base);
+  };
+  auto won = retry.commit("a", mark).wait(wait);
+  check(won.revision == 10 && won.note == base.note && won.status == "deleting" &&
+      retry.storage.creates.size() == 2 && retry.storage.creates[0].size() == 8191 &&
+      retry.storage.creates[1].size() == 8192, "lost deletion budget on conflict");
+
+  // A nonconforming historical writer filled the entire read budget.
+  BucketFacts bad;
+  base.note->append("xxx");
+  bad.seed(base);
+  Client limited(bad, writerId, 4096);
+  limited.storage.useManifestCodec = true;
+  limited.storage.readLimit = 8192;
+  checkRefusal(fails(limited.commit("a", mark), wait), 413,
+      "deleting manifest bytes (read budget): attempted 8195, limit 8192");
+  check(limited.storage.creates.empty() && limited.store.read("a").wait(wait) == base,
+      "mark above the read budget displaced a readable revision");
+}
+
 void versionAndRouteLimits(kj::WaitScope& wait) {
   BucketFacts b;
   b.seed(initial("a"));
@@ -3214,6 +3299,7 @@ int main() {
   registrationFactsAfterCommit(wait);
   retiredRegistration(wait);
   budgets(wait);
+  loweredDeletionBudget(wait);
   versionAndRouteLimits(wait);
   encodedRetry(wait, false);
   encodedRetry(wait, true);

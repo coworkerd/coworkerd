@@ -194,22 +194,45 @@ void reportTenantLimit(state::ManifestError error, const state::Manifest& m, sta
   if (bytes > m.quotas.secretBytes) refuse(QUOTA, "secretBytes", bytes, m.quotas.secretBytes);
 }
 
+namespace {
+state::Manifest firstDeletion(const state::Manifest& m) {
+  KJ_REQUIRE(m.revision != UINT64_MAX, "no revision left for tenant deletion");
+  auto next = m;
+  state::markTenantDeleting(next);
+  ++next.revision;
+  return next;
+}
+}  // namespace
+
 void checkDeletionSize(const state::Manifest& m, state::ManifestLimits limits) {
   if (m.tenantId == DEFAULT_TENANT) {
     KJ_REQUIRE(m.status == "active", "cannot delete the system tenant");
     return;
   }
   if (m.status == "deleting") return;
-  KJ_REQUIRE(m.revision != UINT64_MAX, "no revision left for tenant deletion");
-  // Use the registry's actual first edit. Writer and computation have
-  // fixed widths, but releasing hostnames can more than offset the growth.
-  auto next = m;
-  state::markTenantDeleting(next);
-  ++next.revision;
-  auto required = state::encodedManifestSize(next);
+  // Writer and computation have fixed widths. Releasing hostnames
+  // can more than offset the growth in status and revision.
+  auto required = state::encodedManifestSize(firstDeletion(m));
   if (required > limits.encodedBytes) {
     refuse(MANIFEST_SIZE, "deleting manifest bytes", required, limits.encodedBytes);
   }
+}
+
+state::ManifestLimits tenantWriteLimits(const state::Manifest& base, const state::Manifest& next,
+    state::ManifestLimits limits, uint64_t readBudget) {
+  if (base.status != "active" || next.status != "deleting" || base.tenantId == DEFAULT_TENANT) return limits;
+  // Compare the complete edit, including the retained note and progress.
+  // The store assigns a fresh writer and computation to every proposal.
+  auto expected = firstDeletion(base);
+  expected.writer = next.writer;
+  expected.computation = next.computation;
+  if (next != expected) return limits;
+  auto required = state::encodedManifestSize(next);
+  if (required > readBudget) {
+    refuse(MANIFEST_SIZE, "deleting manifest bytes (read budget)", required, readBudget);
+  }
+  limits.encodedBytes = readBudget;
+  return limits;
 }
 
 std::string encodeTenantWrite(const state::Manifest& m, state::ManifestLimits limits) {

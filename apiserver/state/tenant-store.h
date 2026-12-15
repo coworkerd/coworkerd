@@ -98,6 +98,9 @@ public:
   static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
 
   virtual ~TenantStorage() = default;
+  // The same per-object bound used by read(). The first deletion mark
+  // must still be readable after restart, even if the write limit fell.
+  virtual uint64_t manifestReadBudget() const = 0;
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
   virtual kj::Promise<void> checkWriter() = 0;

@@ -113,6 +113,7 @@ struct Names final: NamespaceStore {
 // Only the encoded revisions survive a client restart. Every read decodes
 // the actual bytes. No shadow map of proposals can supply a missing digest.
 struct Bucket final: TenantStorage {
+  uint64_t manifestReadBudget() const override { return ManifestLimits{}.encodedBytes; }
   Names names;
   std::map<uint64_t, std::string> revisions;
   bool removed = false, loseReply = false, offline = false;

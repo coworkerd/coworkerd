@@ -218,6 +218,18 @@ even after the write limit falls. Both budgets default to 8 MiB.
 Deletion must remain possible without operator intervention even for
 an existing manifest at the limit or after a limit reduction.
 
+Publish the first `deleting` successor described above when it fits the
+read budget, even if a lowered write limit would refuse it. Preserve the
+note and all other retained fields. Ordinary edits still use the current
+write limit. Keep every reader's budget at least as large as each write
+limit under which retained revisions were written. The reservation on
+each ordinary write then guarantees room for its deletion mark.
+
+If a mark would exceed the read budget, return `413 MANIFEST_TOO_LARGE`
+with its encoded size and the read budget. Keep the previous revision
+usable. A revision written under the rules above cannot cause this
+refusal with a correctly configured read budget.
+
 ## 5. Reading
 
 1. A tenant's state is the manifest with the largest revision in the tenant's manifest directory. `current` is a

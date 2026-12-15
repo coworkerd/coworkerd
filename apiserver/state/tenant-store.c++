@@ -732,12 +732,14 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
     auto mode = retry ? Preparation::RETRY : Preparation::FRESH;
     for (;;) {
       auto start = s.storage.monotonicMs();
-      auto added = co_await stage(s.storage, s.graph, base, proposal, s.limits);
+      auto attemptLimits = tenantWriteLimits(
+          base, proposal.manifest, s.limits, s.storage.manifestReadBudget());
+      auto added = co_await stage(s.storage, s.graph, base, proposal, attemptLimits);
       co_await registerNew(s.storage, s.namespaces, base, proposal, mode);
       if (!retry) {
         pending.addedContent = std::move(added);
         pending.addedRegistrations = proposal.registrations;
-        pending.bytes = s.storage.encode(proposal.manifest, s.limits);
+        pending.bytes = s.storage.encode(proposal.manifest, attemptLimits);
       }
       deleted = co_await s.storage.deleted(id);
       KJ_REQUIRE(!deleted, "tenant deleted during preparation");
