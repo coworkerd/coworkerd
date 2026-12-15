@@ -23,6 +23,10 @@ on:
         description: Comma-separated sizes in place of the series' own, for a short check of the workflow
         type: string
         default: ''
+      concurrency:
+        description: Fill requests in flight
+        type: string
+        default: '64'
 
 permissions:
   contents: read
@@ -49,12 +53,20 @@ jobs:
             docker image prune -af >/dev/null
             echo "## Removed ${removed[*]} and every Docker image"
           } >build/bucket-fill/runner.txt 2>&1
-          # The store's data goes on the file system with the most free space.
-          data=/home/runner/bucket-fill-data
+          # The store's data gets its own XFS file system, in a file on the runner's file system with the most free
+          # space. XFS allocates inodes as files are created, so the fixed inode table of the runner's ext4 does not
+          # stop the fill before its space does, and df measures the store alone.
+          base=/home/runner
           if mountpoint -q /mnt && test "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)"; then
-            data=/mnt/bucket-fill-data
+            base=/mnt
           fi
+          command -v mkfs.xfs >/dev/null ||
+            { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xfsprogs; } >/dev/null
+          sudo fallocate -l "$(( $(df --output=avail -B1 "$base" | tail -1) - 4 * 1024 ** 3 ))" "$base/bucket-fill.img"
+          sudo mkfs.xfs -q "$base/bucket-fill.img"
+          data=/bucket-fill-data
           sudo install -d "$data"
+          sudo mount -o loop "$base/bucket-fill.img" "$data"
           printf 'FILL_DATA=%s\n' "$data" >>"$GITHUB_ENV"
           {
             echo "## Runner image ${ImageVersion:-unknown}"
@@ -62,8 +74,8 @@ jobs:
             lscpu | grep -E '^(Model name|CPU\(s\)|Thread|Core)'
             free -m
             lsblk -d -o NAME,ROTA,SIZE,MODEL
-            echo "## Store data in $data"
-            df -T -h "$data"
+            echo "## Store data in $data, an XFS file in $base"
+            df -T -h "$base" "$data"
             df -i "$data"
             docker version --format 'Docker {{.Server.Version}}'
           } >>build/bucket-fill/runner.txt 2>&1
@@ -81,10 +93,11 @@ jobs:
           SERIES: ${{ inputs.series }}
           LAYOUT: ${{ inputs.layout }}
           SIZES: ${{ inputs.sizes }}
+          CONCURRENCY: ${{ inputs.concurrency }}
         run: |
           # The fill stops at 300 minutes so that the last size is measured and the report kept within the job.
           args=(--store "$STORE" --series "$SERIES" --layout "$LAYOUT" --out build/bucket-fill --data "$FILL_DATA"
-            --deadline-minutes 300)
+            --concurrency "$CONCURRENCY" --deadline-minutes 300)
           if test -n "$SIZES"; then args+=(--sizes "$SIZES"); fi
           node tests/cluster/bucket-fill.mjs "${args[@]}" 2>&1 | tee build/bucket-fill/fill.log
       - name: Summarise
