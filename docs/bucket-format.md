@@ -1249,10 +1249,20 @@ In ordinary use this affects hours at the retention boundary while cleanup
 has advanced further on some nodes than others. An older marker on a retired
 node leaves hours at or after its bound unaffected.
 
-For the range `total`, sum each delivered hourly count once. Mark the total
-incomplete if any returned hour is incomplete or unavailable. If every
-returned hour is unavailable, give no count. A proven zero is a count.
-Expired or absent hours add neither counts nor marks.
+For the `total` in a `usage` reply, sum each delivered hourly count once.
+In tenant details, `usageLast24h` is the `total` for that tenant over the
+last 24 hours. Given the same observations for that range, return the same
+counters and flags in both replies. Preserve integer counts exactly.
+
+| Hours returned after a successful read | Total |
+| --- | --- |
+| All complete, at least one returned | `complete: true` with counters |
+| At least one count and any incomplete or unavailable hour | `complete: false` with the proven subtotal |
+| At least one hour, all unavailable | `complete: false`, `unavailable: true`, no usage counters |
+| No hours | `complete: true`, no usage counters |
+
+A proven zero is a numeric count. Expired or absent hours add neither
+counts nor marks. A failed read supplies no total.
 
 For example, H returns 5 marked incomplete and H+1 is unavailable. In either
 page order the total is **5 marked incomplete**. A proven replacement of 8
