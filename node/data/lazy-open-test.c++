@@ -1228,7 +1228,9 @@ void successiveGaps(kj::WaitScope& wait) {
 
     // A different witness of the same missing first commit is still
     // a confirmed gap. The second walk must not silently start a third.
+    Walks witnesses;
     Fixture broken;
+    broken.rules = &witnesses;
     broken.put(three);
     broken.onList = [&](auto&) {
       if (broken.scans == 1) {
@@ -1238,6 +1240,9 @@ void successiveGaps(kj::WaitScope& wait) {
       expect(broken.scans <= 2, "retried a confirmed gap");
     };
     auto error = cold ? rejected(broken.measure(), wait) : rejected(broken.open(), wait);
+    // A sorted union of the walks would still give the same stop at zero.
+    expect(witnesses.inputs == std::vector<std::vector<File>>{{three}, {five}},
+        "retained a removed witness in the fresh planner");
     expect(!isStorageFailure(error) && error.getDescription().contains("broken database history") &&
         broken.scans == 2 && broken.creates.empty() && !broken.serves && !broken.resets,
         "gap comparison used the witness instead of the stop position");
