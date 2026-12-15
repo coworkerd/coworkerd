@@ -1581,9 +1581,16 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   if (takeover.status == Takeover::UNCHANGED) return waitingFor(shard);
   if (takeover.status == Takeover::DRAINING) {
     // The owner fenced the old term and will propose this candidate again.
-    // Close writes, but leave the number free for the replacement to open.
-    // A result delayed past that opening is stale.
+    // Close writes and clear through the old term, so a delayed OPEN of it
+    // cannot reopen them. Leave the candidate and newer waits for the
+    // replacement. A result delayed past that opening is stale.
     validatePreviousTerm(previous);
+    requireArg(takeover.candidate > previous.number, "draining candidate term must exceed the fenced term");
+    auto& cleared = clearedThrough[shard];
+    cleared = std::max(cleared, previous.number);
+    if (auto it = pending.find(shard); it != pending.end() && it->second.candidate <= previous.number) {
+      pending.erase(it);
+    }
     if (auto it = opened.find(shard); it != opened.end() && it->second < takeover.candidate) opened.erase(it);
     return waitingFor(shard);
   }

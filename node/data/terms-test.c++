@@ -1312,7 +1312,8 @@ void competingPartnerFences(kj::WaitScope& wait) {
   // A resumed change must refresh before upload even if it already
   // sees a fence. D is no longer eligible under the same membership.
   // The old term stays fenced, so a tracker serving it closes writes
-  // until the replacement opens.
+  // until the replacement opens. Two attempts obtained OPEN for term 1;
+  // the second result is delivered only after the drain.
   {
     Bucket bucket;
     bucket.seed(old);
@@ -1320,7 +1321,8 @@ void competingPartnerFences(kj::WaitScope& wait) {
     NoDeparture departures;
     ShardWaitTracker tracker(A.nodeId, departures);
     tracker.recoverAdmissionState().wait(wait);
-    tracker.observeFirstTerm(old.shard, {Takeover::OPEN, old.number, 0, 0, 0, {}});
+    const Takeover openedOld{Takeover::OPEN, old.number, 0, 0, 0, {}};
+    tracker.observeFirstTerm(old.shard, openedOld);
     check(tracker.checkRequest(old.shard).writesAllowed, "tracker did not serve the old term");
     check(checkPartnerGrowth(owner, owner, old, covered).increase.has_value(), "growth did not fence");
     bucket.currentView = covered;
@@ -1331,6 +1333,10 @@ void competingPartnerFences(kj::WaitScope& wait) {
     check(!tracker.observeTakeover(old, stale) && !tracker.checkRequest(old.shard).writesAllowed &&
         tracker.checkRequest(old.shard).action == ShardRequestAction::NOT_HELD,
         "fenced term kept serving writes");
+    tracker.observeFirstTerm(old.shard, openedOld);
+    check(!tracker.checkRequest(old.shard).writesAllowed &&
+        tracker.checkRequest(old.shard).action == ShardRequestAction::NOT_HELD,
+        "a delayed OPEN of the fenced term reopened writes");
     auto plan = planPartners(old, *bucket.currentView, owner.partnerFence(old));
     auto resumed = proposal(A, plan.partners, &old);
     resumed.confirmations = plan.confirmations;

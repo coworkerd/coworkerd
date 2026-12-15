@@ -237,10 +237,15 @@ struct PartnerSwitchGuards {
   // Read-only bucket check confirming `termNumber` holds an OPEN start record (§6.1).
   std::function<kj::Promise<bool>(Shard, uint64_t termNumber)> isTermOpen;
   // Revalidates `nextTerm.partners` and `nextTerm.confirmations` against fresh
-  // bucket membership, reachability and pending writes. Called right before
-  // a fresh fence, and again immediately before dispatching a new
-  // `createTerm(nextTerm)` after `uploadAll(oldTerm)` completes (§§4.1, 6.3, 6.4).
+  // bucket membership, reachability and pending writes. Called immediately
+  // before dispatching a new `createTerm(nextTerm)` after `uploadAll(oldTerm)`
+  // completes (§§4.1, 6.3, 6.4).
   std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
+  // Samples pending writes and partner eligibility without waiting and
+  // returns true only while the plan still asks for `nextTerm`. Called after
+  // the last wait, right before a fresh fence: coverage that settles the last
+  // waiting write during an earlier wait then skips the drain (§6.4).
+  std::function<bool(const TermRecord& nextTerm)> proposalNeeded;
   // Optional expected membership snapshot and synchronous partner recheck
   // forwarded to TermStore::createTerm() when guarded creates are used.
   std::vector<Member> expectedMembers = {};

@@ -950,7 +950,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
       nextTerm.nonce.empty() ||
       !validPartnerList(nextTerm.owner.nodeId, nextTerm.partners) ||
       !validNewTermConfirmations(nextTerm.partners.size(), nextTerm.confirmations) ||
-      !guards.isTermOpen || !guards.revalidateProposal ||
+      !guards.isTermOpen || !guards.revalidateProposal || !guards.proposalNeeded ||
       !stillAuthorized()) {
     co_return out;
   }
@@ -981,14 +981,11 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   // 1. Stop confirming writes under the old term and record the old slots
   //    this proposal vacates, as changePartners() does. A later attempt on
   //    the same term then resumes the drain instead of reading the stop as
-  //    a lost term. Before a fresh decision, check the proposal with no
-  //    other wait in between: coverage or a return during the reads above
-  //    can make it unnecessary (§6.4).
-  if (!retryingOwnNext && !drain.partnerFence(oldTerm)) {
-    if (!co_await guards.revalidateProposal(nextTerm)) co_return out;
-    if (!stillAuthorized()) co_return out;
-  }
+  //    a lost term. A fresh decision samples pending writes and eligibility
+  //    here, after the last wait and with none before the fence: coverage or
+  //    a return during the reads above can make it unnecessary (§6.4).
   if (!drain.partnerFence(oldTerm)) {
+    if (!retryingOwnNext && !guards.proposalNeeded(nextTerm)) co_return out;
     PartnerFence fence;
     for (const auto& id : oldTerm.partners) {
       if (std::ranges::find(nextTerm.partners, id) == nextTerm.partners.end()) fence.vacated.push_back(id);

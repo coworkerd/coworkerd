@@ -2063,10 +2063,11 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     // A delayed result of an older attempt keeps a newer wait and its answers.
     const Shard waiting{NS1, 11};
     auto tracker = makeRecoveredTracker("node-1", cleanDep, ws);
-    const auto term8 = makeTerm(waiting, 8, "node-1", 1, {"node-2", "node-3"}, 1);
+    const auto term7 = makeTerm(waiting, 7, "node-1", 1, {"node-2", "node-3"}, 1);
+    auto term8 = makeTerm(waiting, 8, "node-1", 1, {"node-2", "node-3"}, 1);
+    term8.previousOwner = term7.owner;
     (void)tracker.observeTakeover(term8, Takeover{Takeover::WAITING, 9, 8, 2, 0, {"node-2", "node-3"}});
     check(tracker.recordPartnerAnswer(waiting, 9, "node-2", true), "first answer for candidate 9");
-    const auto term7 = makeTerm(waiting, 7, "node-1", 1, {"node-2", "node-3"}, 1);
     for (auto status : {Takeover::UNCHANGED, Takeover::DRAINING}) {
       auto wait = tracker.observeTakeover(term7, Takeover{status, 8, 7, 0, 0, {}});
       check(wait && wait->candidate == 9 && wait->received == 1 &&
@@ -2084,10 +2085,31 @@ void testTrackerRulesAndLifecycle(kj::WaitScope& ws) {
     check(!tracker.observeTakeover(term1, Takeover{Takeover::DRAINING, 2, 1, 0, 0, {}}) &&
         tracker.checkRequest(draining).action == ShardRequestAction::NOT_HELD &&
         !tracker.checkRequest(draining).writesAllowed, "fenced term kept serving writes");
+    // A second attempt's OPEN of term 1, delayed past the drain.
+    tracker.observeFirstTerm(draining, Takeover{Takeover::OPEN, 1, 0, 0, 0, {}});
+    check(tracker.checkRequest(draining).action == ShardRequestAction::NOT_HELD &&
+        !tracker.checkRequest(draining).writesAllowed, "a delayed OPEN reopened the fenced term");
     check(!tracker.observeTakeover(term1, Takeover{Takeover::OPEN, 2, 1, 0, 0, {}}) &&
         tracker.checkRequest(draining).writesAllowed, "replacement at the same candidate did not open");
     check(!tracker.observeTakeover(term1, Takeover{Takeover::DRAINING, 2, 1, 0, 0, {}}) &&
         tracker.checkRequest(draining).action == ShardRequestAction::SERVE, "delayed DRAINING closed term 2");
+
+    // The wait for term 4 is still recorded when the drain of term 4
+    // arrives, because both OPEN results for it are delayed. The drain
+    // clears that wait, and the delayed OPEN cannot serve term 4.
+    const Shard missed{NS1, 13};
+    const auto term3 = makeTerm(missed, 3, "node-1", 1, {"node-2", "node-3"}, 1);
+    auto term4 = makeTerm(missed, 4, "node-1", 1, {"node-2", "node-3"}, 1);
+    term4.previousOwner = term3.owner;
+    check(tracker.observeTakeover(term3, Takeover{Takeover::WAITING, 4, 3, 2, 0, {"node-2", "node-3"}}) &&
+        tracker.checkRequest(missed).action == ShardRequestAction::WAIT_ERROR, "no wait for term 4");
+    check(!tracker.observeTakeover(term4, Takeover{Takeover::DRAINING, 5, 4, 0, 0, {}}) &&
+        tracker.checkRequest(missed).action == ShardRequestAction::NOT_HELD, "the drain kept the wait for term 4");
+    check(!tracker.observeTakeover(term3, Takeover{Takeover::OPEN, 4, 3, 0, 0, {}}) &&
+        tracker.checkRequest(missed).action == ShardRequestAction::NOT_HELD &&
+        !tracker.checkRequest(missed).writesAllowed, "a delayed OPEN served the drained term");
+    check(!tracker.observeTakeover(term4, Takeover{Takeover::OPEN, 5, 4, 0, 0, {}}) &&
+        tracker.checkRequest(missed).writesAllowed, "the replacement of term 4 did not open");
   }
 
   // Items 5, 16, 22
