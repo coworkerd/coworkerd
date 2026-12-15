@@ -1,4 +1,5 @@
 #include "node-partners.h"
+#include "node-finish.h"
 #include "node-opening.h"
 #include "partner-files.h"
 #include "writer-admission.h"
@@ -128,15 +129,19 @@ struct Receipts {
 
 // This entry point runs only on a new isolated bucket, with no other
 // writers. Use the real term adapter, latest-term reads and alarm locator.
-void firstTerm(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, uint64_t format,
-    std::shared_ptr<NamespaceRevocations> registry, Receipts* receipts) {
+BucketMembers registerOwner(kj::WaitScope& wait, ObjectStore& objects, uint64_t format) {
   auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "one", 1, 1, 1, 1, 0, 2});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 1), record).wait(wait).created);
   KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 1), record).wait(wait).created);
-  BucketMembers members(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
+  return BucketMembers(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
       [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
     return std::vector<BucketMembers::Restart>{};
   });
+}
+
+void firstTerm(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, NodeGrant& grant, uint64_t format,
+    std::shared_ptr<NamespaceRevocations> registry, Receipts* receipts) {
+  auto members = registerOwner(wait, objects, format);
   TermRecord next{scope, 1, self, "one", std::string(32, 'b'), "first", 1, {}, 0, {}, 0};
   NodeClaim claim{registry, [&](const TermRecord& record) { return record != next; }};
   if (receipts) {
@@ -160,8 +165,10 @@ void firstTerm(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, uint
     co_await kj::mv(locator.gate.promise);
   };
   auto terms = grant.terms(claim.checks());
-  NoPredecessor partners;
-  auto open = [&] { return grant.acquire(members, claim, partners, next, {}); };
+  NodeFinish finish{timer, 2 * kj::SECONDS,
+    [](Shard, Term, Term, std::string) -> kj::Promise<PartnerPage> { KJ_UNREACHABLE; },
+    [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }};
+  auto open = [&] { return grant.acquire(members, claim, finish, next); };
   if (receipts) {
     bool opened = false;
     auto failed = kj::runCatchingExceptions([&] { opened = open().wait(wait).status == Takeover::OPEN; });
@@ -904,6 +911,9 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
+void takeoverTest(kj::AsyncIoContext&, std::filesystem::path, ObjectStore&, NodeGrant&, BucketMembers&,
+    uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&);
+
 void nodePortTest(std::string_view mode) {
   bool bucket = mode != "data-port";
   bool race = mode == "data-port-race";
@@ -1037,8 +1047,35 @@ void nodePortTest(std::string_view mode) {
   refused(withdrawn.checkMarker(), wait);
   Term term{WRITE_GENERATION, 1};
   KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
+  if (!bucket) {
+    // Deliver one page request to LOG with a current epoch pair, but
+    // an unrelated candidate. Then withdraw the peer on CONTROL.
+    MemberTable peers;
+    peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
+    peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
+    port.setMembers(peers);
+    TermRecord proposal{scope, 2, self, "wrong", std::string(32, 'd'), "timeout", 2, Member{"prior", 1}, 1, {}, 0};
+    PeerIdentity destination{{"peer", expected.clusterId, {}}, 6};
+    auto ask = [&] {
+      return port.finishPage(std::make_shared<const FinishTransfer>(
+          FinishTransfer{proposal, destination, term, {}, {}}));
+    };
+    auto failure = kj::runCatchingExceptions([&] { ask().wait(wait); });
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(failure).getDescription().contains("unrelated takeover candidate"));
+    port.setMembers(membership);
+    proposal.instance = "one";
+    auto removed = kj::runCatchingExceptions([&] { ask().wait(wait); });
+    KJ_REQUIRE(KJ_ASSERT_NONNULL(removed).getDescription().contains("unregistered finish destination"));
+  }
+  if (mode == "data-port-finish") {
+    auto members = registerOwner(wait, objects, expected.format);
+    takeoverTest(io, std::filesystem::path(root) / "retained", objects, *grant, members, expected.format,
+        registry, catalog.pins);
+    KJ_REQUIRE(port.stop(0).wait(wait));
+    return;
+  }
   if (bucket) {
-    firstTerm(wait, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
+    firstTerm(wait, timer, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
     if (race) {
       if (!registry->isNamespaceDeleted(scope.namespaceId)) {
         KJ_REQUIRE(catalog.pins == 1);

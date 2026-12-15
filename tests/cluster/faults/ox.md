@@ -5,6 +5,28 @@ The isolated native worker exercises first open and a single-owner write.
 The running daemon still needs the service and partner hooks. Results from
 this worker alone cannot establish takeover or recovery after a host restart.
 
+## Takeover from the local partner journal
+
+On a fresh isolated loopback bucket, call
+`oxTakeover(binary, keys, { port, bucket, accessKey, secretKey, list, signal })`.
+Use `coworkerd-durable-channel-test` and `coworkerd-data-ox-keys`. Hold
+exclusive setup access and supply an independent complete listing of key
+names through `list()`. The helper creates its own temporary directory and
+uses Node's SQLite module to generate one WAL commit for each of two roots.
+
+The fixture seeds the previous OPEN and its cuts. It flushes the records
+on a file worker and requires a durable refusal, both uploads and a
+successor alarm hint per page. Losing the last page must leave the term
+without a start or a tenant pin. The same proposal retries after reopening
+the partner journal. Each first open follows the previous cut, replays the
+corresponding LTX and checks the image against the original frame. SQLite
+then checks integrity and reads 42 and 49 from the two recovered images.
+The caller receives the parsed data keys, including both locators.
+
+Only the partner journal and worker restart. The candidate and bucket
+remain live. The local finish callback runs on the test loop. Remote
+sessions are exercised separately by `data-node-sessions`.
+
 ## First open on a disposable bucket
 
 Build `coworkerd-data-ox-open`. Run [oxOpen](ox-open.mjs) from a fixture

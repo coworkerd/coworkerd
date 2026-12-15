@@ -187,6 +187,96 @@ export function oxRestart(barriers, { node, position, attempt, instance, term, o
   };
 }
 
+function checkBucketInputs(port, bucket, accessKey, secretKey, list) {
+  assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
+  assert.ok(/^ox-[a-z0-9-]+$/.test(bucket));
+  assert.ok(typeof list === 'function');
+  for (const field of [accessKey, secretKey]) {
+    assert.ok(typeof field === 'string' && field.length && !/[\r\n\0]/.test(field));
+  }
+}
+
+// Exercise a local partner that must finish an older OPEN before taking
+// over. Each input is a real one-page SQLite commit with a distinct view.
+export async function oxTakeover(binary, keys, { port, bucket, accessKey, secretKey, list, signal }) {
+  signal?.throwIfAborted();
+  checkBucketInputs(port, bucket, accessKey, secretKey, list);
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const cases = [['b', 42], ['d', 49]];
+  const cwd = await mkdtemp(resolve(tmpdir(), 'ox-takeover-'));
+  try {
+    for (const [id, value] of cases) {
+      const path = resolve(cwd, id + '.source');
+      const db = new DatabaseSync(path);
+      try {
+        db.exec('PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;');
+        db.exec('CREATE VIEW proof AS SELECT ' + value + ' AS value');
+        const frames = (await readFile(path + '-wal')).subarray(32);
+        assert.equal(frames.length, 4120);
+        assert.equal(frames.readUInt32BE(0), 1);
+        assert.equal(frames.readUInt32BE(4), 1);
+        await writeFile(resolve(cwd, id + '.frames'), frames);
+      } finally {
+        db.close();
+      }
+    }
+
+    const child = spawn(resolve(binary), ['data-port-finish'], {
+      cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', 'ignore', 'inherit'],
+    });
+    const [[code]] = await Promise.all([
+      once(child, 'close'),
+      pipeline([[port, bucket, accessKey, secretKey, ''].join('\n')], child.stdin),
+    ]);
+    assert.equal(code, 0, 'partner takeover failed');
+    for (const [id, value] of cases) {
+      const db = new DatabaseSync(resolve(cwd, id + '.sqlite'), { readOnly: true });
+      try {
+        assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+        assert.equal(db.prepare('SELECT value FROM proof').get().value, value);
+      } finally {
+        db.close();
+      }
+    }
+  } finally {
+    await rm(cwd, { recursive: true, force: true });
+  }
+
+  const rows = await oxKeys(keys, await list(), { signal });
+  const namespaceId = 'a'.repeat(64);
+  // Only the known setup and membership keys can be outside the data
+  // grammar. A second, legacy log anywhere in the bucket fails the check.
+  const setup = new Set(['cluster/bucket', 'namespaces/' + namespaceId, 'nodes/owner/durable-usage',
+    'members/owner/00000000000000000001', 'members/owner/epochs/00000000000000000001']);
+  const records = rows.filter(row => !setup.has(row.key));
+  const shard = { namespaceId, shard: 3 };
+  const old = { generation: 1, term: '1' };
+  const next = { generation: 1, term: '2' };
+  const expected = [];
+  for (const [term, nodeId, nonce] of [['1', 'prior', 'c'], ['2', 'owner', 'd']]) {
+    expected.push({ kind: 'term', ...shard, term }, { kind: 'start', ...shard, term },
+      { kind: 'locator', ...shard, term, nodeId, memberEpoch: '1', presence: nonce.repeat(32) });
+  }
+  for (const [id] of cases) {
+    const objectId = '0000000000000003' + id.repeat(48);
+    const db = { namespaceId, objectId, number: 0 };
+    expected.push(
+      { kind: 'cut', ...db, ...old, first: '1', last: '1', previousCut: null },
+      { kind: 'small-log', ...db, ...old, first: '1', last: '1' },
+      { kind: 'cut', ...db, ...next, first: '2', last: '2', previousCut: old },
+      { kind: 'hint', ...shard, objectId, ...old, commit: '1', dueUnixMs: '0' },
+      { kind: 'hint', ...shard, objectId, ...next, commit: '0', dueUnixMs: '0' });
+  }
+  assert.equal(records.length, expected.length, 'unexpected takeover key count');
+  for (const entry of expected) {
+    assert.deepEqual(records.find(({ parsed }) => parsed?.kind === entry.kind &&
+      parsed.term === entry.term && parsed.objectId === entry.objectId)?.parsed, entry);
+  }
+  return records;
+}
+
 // This owns the initial setup on a new, isolated loopback bucket. Keep
 // storage credentials on stdin. The caller holds setup exclusion, supplies
 // an independent listing after the process exits and disposes of the bucket.
@@ -195,12 +285,7 @@ export async function oxFirstTerm(binary, keys, {
 }) {
   const stop = race?.barriers.signal ?? signal;
   stop?.throwIfAborted();
-  assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
-  assert.ok(/^ox-[a-z0-9-]+$/.test(bucket));
-  assert.ok(typeof list === 'function');
-  for (const field of [accessKey, secretKey]) {
-    assert.ok(typeof field === 'string' && field.length && !/[\r\n\0]/.test(field));
-  }
+  checkBucketInputs(port, bucket, accessKey, secretKey, list);
   const term = { namespaceId: 'a'.repeat(64), shard: 3, term: '1' };
   const position = oxShardPosition({ ...term, generation: 1 });
   const operations = ['term-create-before', 'term-create-after'];

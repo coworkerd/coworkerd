@@ -1,4 +1,9 @@
 #include "partner-disk.h"
+#include "node-finish.h"
+#include "node-grant.h"
+#include "node-opening.h"
+#include "ox-local.h"
+#include "partner-publication.h"
 #include "../durable-log.h"
 
 #include <capnp/message.h>
@@ -20,7 +25,7 @@ Commit record(uint64_t n, uint32_t number = 0) {
       bit + n, {12, 4096, std::string(4120, char(n))}};
 }
 
-struct Disk final: PartnerDisk {
+struct Disk: PartnerDisk {
   using PartnerDisk::PartnerDisk;
   PartnerNamespace::Status status = PartnerNamespace::REGISTERED;
   PartnerNamespace namespaceState(std::string_view ns) const override {
@@ -169,6 +174,162 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
     reject([&] { disk->lookup(at(0)); });
     reject([&] { disk->settleFailedAppend(at(4)).wait(wait); });
   }
+}
+
+// Restart just the former partner between attempts. Its roster, uploads
+// and fence must survive losing the last answer. The candidate has no
+// successful partner vote until both successor hints reach the bucket.
+void takeoverTest(kj::AsyncIoContext& io, std::filesystem::path root, ObjectStore& objects, NodeGrant& grant,
+    BucketMembers& members, uint64_t format, std::shared_ptr<NamespaceRevocations> registry, unsigned& pins) {
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  const Member local{"owner", 1};
+  const TermRecord old{shard, 1, {"prior", 1}, "left", std::string(32, 'c'), "first", 1, {}, 0, {"owner"}, 1};
+  const TermRecord next{shard, 2, local, "one", std::string(32, 'd'), "timeout", 2, old.owner, 1, {}, 0};
+  const Term previous{WRITE_GENERATION, old.number}, successor{WRITE_GENERATION, next.number};
+  KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::TERM}),
+      encodeTerm(old, format)).wait(wait).created);
+  makeLocatorStore(objects, [] { return true; })->createLocator(termLocator(old)).wait(wait);
+  KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::START}),
+      encodeStart(Start::OPEN, format)).wait(wait).created);
+
+  NodeClaim claim{registry, [&](const TermRecord& value) { return value != next; }};
+  auto terms = grant.terms(claim.checks());
+  auto count = grant.registration().shards;
+  auto live = [&] { return grant.live() && !registry->isNamespaceDeleted(shard.namespaceId); };
+  auto hints = makeHintStore(objects, state::formatOnlyBody(format), live, count, registry);
+  PartnerFacetReads<ObjectStore> marks(objects);
+  constexpr uint64_t limit = 68u << 20;
+  using Writer = PartnerPublication<ObjectStore>;
+  Writer::Access access{[&] { return terms.checkMarker(); }, live,
+      [count] { return PartnerNamespace{PartnerNamespace::REGISTERED, count}; }};
+  std::map<std::string, std::unique_ptr<Writer>> writers;
+  auto fs = kj::newDiskFilesystem();
+  auto& directory = fs->getCurrent();
+  std::vector<Commit> records;
+  for (char fill: {'b', 'd'}) {
+    Database rootDb{{shard.namespaceId, "0000000000000003" + std::string(48, fill)}, 0};
+    writers.emplace(rootDb.object.objectId, std::make_unique<Writer>(marks, *hints,
+        rootDb, shard, previous, limit, access));
+    auto cut = key(FileKey{rootDb, {File::CUT, 1, 1, previous}});
+    KJ_REQUIRE(objects.createOnce(cut, state::formatOnlyBody(format)).wait(wait).created);
+    auto file = directory.openFile(kj::Path({kj::str(fill, ".frames")}));
+    auto bytes = file->readAllBytes();
+    KJ_REQUIRE(bytes.size() == 4120);
+    std::string frames(bytes.asChars().begin(), bytes.size());
+    auto page = ltx::pageChecksum(1, std::string_view(frames).substr(24));
+    auto sum = ltx::databaseChecksum(4096, {&page, 1});
+    records.push_back({rootDb, shard.number, previous, 1, 0, sum, {10, 4096, std::move(frames)}});
+  }
+  struct LocalUpload final: Disk {
+    std::map<std::string, std::unique_ptr<Writer>>& streams;
+    uint32_t count;
+    LocalUpload(PartnerQueue queue, decltype(streams) streams, uint32_t count)
+        : Disk(std::move(queue), ownerRecordBytes(4120)), streams(streams), count(count) {}
+    PartnerNamespace namespaceState(std::string_view id) const override {
+      KJ_REQUIRE(id == shard.namespaceId);
+      return {PartnerNamespace::REGISTERED, count};
+    }
+    kj::Promise<void> ensureHint(AlarmHint hint) override {
+      auto& writer = *streams.at(hint.objectId);
+      return writer.ensureHint(std::move(hint));
+    }
+    kj::Promise<void> createSmallLog(FileKey file, std::string bytes) override {
+      auto& writer = *streams.at(file.database.object.objectId);
+      return writer.createSmallLog(std::move(file), std::move(bytes));
+    }
+  };
+
+  auto checkHint = [&](size_t index, Term epoch, uint64_t commit, bool present) -> kj::Promise<void> {
+    auto id = records.at(index).database.object.objectId;
+    auto response = co_await objects.get(key(AlarmHint{shard, id, epoch, commit, 0}));
+    if (present) {
+      KJ_REQUIRE(response.status == 200 && response.bytes == state::formatOnlyBody(format));
+    } else {
+      KJ_REQUIRE(response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey");
+    }
+  };
+  unsigned locators = 0;
+  claim.beforeLocator = [&](const AlarmLocator& clue) -> kj::Promise<void> {
+    KJ_REQUIRE(clue == termLocator(next) && !pins && !(co_await terms.start(shard, next.number)));
+    for (size_t i = 0; i < records.size(); ++i) co_await checkHint(i, successor, 0, true);
+    ++locators;
+  };
+
+  std::filesystem::create_directories(root);
+  ObjectStoreConfig store;
+  store.backend = "directory";
+  store.directory = root / "objects";
+  store.endpoint = "unused";
+  for (unsigned retry = 0; retry < 2; ++retry) {
+    DurableLog worker({local.nodeId, next.instance, root, {}}, store, io.provider->getNetwork(),
+        timer, *io.lowLevelProvider, {}, {});
+    worker.setNodeEpoch(local.nodeEpoch).wait(wait);
+    worker.start().wait(wait);
+    worker.restoreJournals().wait(wait);
+    LocalUpload disk(worker.partnerQueue(), writers, count);
+    KJ_REQUIRE(disk.fenced(shard, previous) == bool(retry));
+    if (!retry) {
+      for (auto& entry: records) disk.appendAndFlush(entry, true, 11).wait(wait);
+    }
+    PartnerLog partner(local.nodeId, disk, 30000, limit, ltx::codec());
+    size_t page = 0;
+    NodeFinish finish{timer, 2 * kj::SECONDS,
+      [&](Shard scope, Term from, Term to, std::string cursor) -> kj::Promise<PartnerPage> {
+        KJ_REQUIRE(scope == shard && from == previous && to == successor && !pins &&
+            cursor.empty() == (page == 0));
+        if (page) co_await checkHint(0, successor, 0, true);
+        auto answer = co_await partner.finish(scope, from, to, std::move(cursor), 1);
+        KJ_REQUIRE(disk.fenced(scope, from) && answer.databases == std::vector{records.at(page).database});
+        if (++page == 2 && !retry) KJ_FAIL_REQUIRE("lost last partner page");
+        co_return answer;
+      },
+      [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }};
+    auto result = grant.acquire(members, claim, finish, next).wait(wait);
+    KJ_REQUIRE(page == 2 && result.required == 1 && result.received == retry &&
+        terms.latest(shard).wait(wait) == next && pins == retry && locators == retry);
+    auto start = terms.start(shard, next.number).wait(wait);
+    if (!retry) {
+      KJ_REQUIRE(result.status == Takeover::WAITING && !start);
+      checkHint(1, successor, 0, false).wait(wait);
+    } else {
+      KJ_REQUIRE(result.status == Takeover::OPEN && start == Start::OPEN);
+    }
+    for (size_t i = 0; i < records.size(); ++i) {
+      checkHint(i, previous, 1, true).wait(wait);
+      auto& entry = records[i];
+      auto row = disk.lookup({entry.database, shard.number, previous, 1});
+      KJ_REQUIRE(row.has_value() && row->uploadedThrough == 1 && !row->firstRetained);
+    }
+  }
+
+  // The first open of either database must replay its own partner log,
+  // then leave the next writer after that prefix and the original cut.
+  for (auto& entry: records) {
+    auto slot = std::make_shared<ProbeSlot>();
+    slot->term = successor;
+    const File required{File::CUT, 2, 2, successor, previous};
+    auto prepare = [&](NodeImage image, std::span<const ListedObject> listing) -> kj::Promise<void> {
+      auto& meta = image.image->recovered.database;
+      auto name = key(FileKey{entry.database, {File::SMALL_LOG, 1, 1, previous}});
+      KJ_REQUIRE(!slot->served && image.winner == next && image.cut == required &&
+          listing.size() == 1 && listing.front().key == name &&
+          meta.through == 1 && meta.pageSize == 4096 && meta.pageCount == 1 &&
+          meta.checksum == entry.postChecksum && image.image->history.checksum() == meta.checksum);
+      auto bytes = image.image->reader()->readAllBytes();
+      KJ_REQUIRE(bytes.asChars() == kj::arrayPtr(entry.payload.frames.data() + 24, 4096));
+      auto file = kj::str(entry.database.object.objectId.back(), ".sqlite");
+      auto copy = directory.openFile(kj::Path({file}), kj::WriteMode::CREATE);
+      copy->writeAll(bytes);
+      copy->sync();
+      co_return;
+    };
+    grant.openDatabase({entry.database, successor, 4096, slot, {}, prepare}).wait(wait);
+    LocalPosition replayed{previous, 1, entry.postChecksum};
+    KJ_REQUIRE(slot->served && slot->answered == required && slot->position == replayed);
+  }
+  grant.release(successor);
+  KJ_REQUIRE(!pins);
 }
 
 }  // namespace coworkerd::data
