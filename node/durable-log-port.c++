@@ -1,6 +1,7 @@
 #include "durable-log-port.h"
 
 #include "event-loop.h"
+#include "data/node-sessions.h"
 #include "event-loop-trace.h"
 #include "memory-observation.h"
 #include "support.h"
@@ -68,14 +69,20 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
   if (peers) peers->membersChanging(std::move(start.table.registrations));
   auto& toControl = *shared.toControl;
   log.setLease(std::move(start.lease), [&toControl](uint64_t epoch) {
-    toControl.send([](DurableLogPort& port, uint64_t epoch) { port.events.leaseEnded(epoch); }, epoch);
+    toControl.send([](DurableLogPort& port, uint64_t epoch) {
+      if (port.dataControl) port.dataControl->peers.ended(epoch);
+      port.events.leaseEnded(epoch);
+    }, epoch);
   });
   log.setOwnerFenceHook([&toControl](const std::string& namespaceId, uint32_t shard, uint64_t through) {
     toControl.send([](DurableLogPort& port, std::string namespaceId, uint32_t shard, uint64_t through) {
       port.events.shardLost(namespaceId, shard, through);
     }, namespaceId, shard, through);
   });
-  log.setNodeEpochHook([&toControl](uint64_t epoch) {
+  log.setNodeEpochHook([this, &toControl](uint64_t epoch) {
+    // When data is bound, publish a positive epoch only after its
+    // sessions have been installed on this loop.
+    if (dataBound && epoch) return;
     toControl.send([](DurableLogPort& port, uint64_t epoch) { port.events.epochWritten(epoch); }, epoch);
   });
   using Object = DurableLog::ObjectIdentity;
@@ -153,9 +160,43 @@ kj::Promise<void> LogSide::run() {
       .exclusiveJoin(end.closed());
 }
 
-kj::Promise<void> LogSide::start(uint64_t nodeEpoch) {
+void LogSide::bindSessions(data::SessionStart start) {
+  KJ_REQUIRE(start.current() && start.local.nodeEpoch == requestedEpoch);
+  if (peers) {
+    dataSessions = peers->dataSessions(start, [this](data::SessionEvent update) {
+      shared.toControl->send([](DurableLogPort& port, data::SessionEvent update) {
+        port.dataControl->peers.receive(std::move(update));
+      }, std::move(update));
+    });
+  }
+  shared.toControl->send([](DurableLogPort& port, data::SessionStart start) {
+    if (!start.current()) return;
+    port.dataControl->peers.written(start);
+    port.events.epochWritten(start.local.nodeEpoch);
+  }, std::move(start));
+}
+
+kj::Promise<void> LogSide::rotate(uint64_t epoch, bool checked) {
+  requestedEpoch = epoch;
+  dataSessions.reset();
+  if (checked && epoch) {
+    auto start = co_await end.ask<std::optional<data::SessionStart>>(shared.toControl,
+        [](DurableLogPort& port, uint64_t epoch) { return port.dataControl->peers.prepare(epoch); }, epoch);
+    if (!start || !start->current() || requestedEpoch != epoch) co_return;
+    co_await log.setNodeEpoch(epoch);
+    if (start->current() && requestedEpoch == epoch) bindSessions(std::move(*start));
+  } else {
+    co_await log.setNodeEpoch(epoch);
+  }
+}
+
+kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::SessionStart> data) {
+  dataBound = data.has_value();
+  requestedEpoch = nodeEpoch;
+  KJ_REQUIRE(!data || data->current(), "registration changed before log startup");
   co_await log.setNodeEpoch(nodeEpoch);
   co_await log.start();
+  if (data) bindSessions(std::move(*data));
   started.fulfiller->fulfill();
   if (peers) peers->serve(*shared.peerInbox);
 }
@@ -233,7 +274,8 @@ void DurableLogPort::runLog(Shared& shared, Start start) {
 
 DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Timer& timer,
     const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooksParam, PeerSessions peers)
-    : nodeId(settings.nodeId), config(settings.config), logEnabled(DurableLog::enabled(settings, store)), timer(timer),
+    : nodeId(settings.nodeId), config(settings.config), logEnabled(DurableLog::enabled(settings, store)),
+      dataLease(lease), timer(timer),
       hooks(std::move(hooksParam)), peerSessions(std::move(peers)), heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
       table(shared.toLog, [](LogSide& side, data::PeerTable&& next) {
         if (side.peers) side.peers->membersChanging(std::move(next.registrations));
@@ -250,6 +292,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
 }
 
 DurableLogPort::~DurableLogPort() noexcept(false) {
+  if (dataControl) dataControl->peers.rotate(0);
   // No session is handed to the log any more. One that waits for it ends here, on this thread, and one that is handed
   // on later ends on the thread that hands it on (PeerSocketInbox::push).
   if (router) router->clearOwner(PEER_PURPOSE_DURABLE_LOG);
@@ -342,7 +385,18 @@ void DurableLogPort::guardRoot(ObjectResponse accepted) {
 }
 
 kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch, std::shared_ptr<PeerPurposeRouter> peerRouter) {
-  co_await end.ask<void>(shared.toLog, [](LogSide& side, uint64_t nodeEpoch) { return side.start(nodeEpoch); }, nodeEpoch);
+  KJ_REQUIRE(!started, "log already started");
+  started = true;
+  std::optional<data::SessionStart> data;
+  if (dataControl) {
+    dataControl->peers.rotate(nodeEpoch);
+    data = co_await dataControl->peers.prepare(nodeEpoch);
+    KJ_REQUIRE(data.has_value(), "registration lost during data startup");
+  }
+  co_await end.ask<void>(shared.toLog, [](LogSide& side, uint64_t epoch, std::optional<data::SessionStart> start) {
+    return side.start(epoch, std::move(start));
+  }, nodeEpoch, data);
+  KJ_REQUIRE(!data || data->current(), "registration changed during log startup");
   if (peerRouter && peerSessions.auth) {
     router = std::move(peerRouter);
     router->setOwner(PEER_PURPOSE_DURABLE_LOG, shared.peerInbox);
@@ -352,16 +406,22 @@ kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch, std::shared_ptr<Peer
 kj::Promise<bool> DurableLogPort::stop(double sealUntilMs) {
   const auto limit = std::max(0.0, sealUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
   return end.ask<void>(shared.toLog, [](LogSide& side, double sealUntilMs) { return side.stop(sealUntilMs); }, sealUntilMs)
-      .then([]() { return true; })
+      .then([this]() {
+        if (dataControl) dataControl->peers.rotate(0);
+        return true;
+      })
       .exclusiveJoin(timer.afterDelay(uint64_t(limit) * kj::MILLISECONDS).then([]() { return false; }));
 }
 
 void DurableLogPort::setNodeEpoch(uint64_t epoch) {
-  shared.toLog->send([](LogSide& side, uint64_t epoch) {
-    side.commands.add(side.log.setNodeEpoch(epoch).catch_([&side](kj::Exception&& error) {
+  if (dataControl) {
+    if (!started || !dataControl->peers.rotate(epoch)) return;
+  }
+  shared.toLog->send([](LogSide& side, uint64_t epoch, bool checked) {
+    side.commands.add(side.rotate(epoch, checked).catch_([&side](kj::Exception&& error) {
       side.failed.fulfiller->reject(kj::mv(error));
     }));
-  }, epoch);
+  }, epoch, bool(dataControl));
 }
 
 void DurableLogPort::shardEpochLearned(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,

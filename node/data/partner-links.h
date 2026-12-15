@@ -2,7 +2,7 @@
 
 #include "leaving.h"
 #include "partner-coverage.h"
-#include "peer-events.h"
+#include "control-peers.h"
 #include "../membership.h"
 
 #include <capnp/message.h>
@@ -32,6 +32,13 @@ public:
       sample();
       return view;
     }, std::move(streams)};
+  }
+
+  // Subscribe once on adoption. The socket history can predate the
+  // shard, so replay current connections on every complete member view.
+  void follow(ControlPeers& control, std::vector<Member> members) {
+    if (!watch) watch = control.watch(open.owner, [this](PeerEvent event) { connection(event); });
+    membership(std::move(members), control.active(open.owner));
   }
 
   // Replay the node's current connections when adopting a shard or
@@ -107,6 +114,7 @@ private:
     bool up = false, first = false, stopped = false, vacated = false;
   };
   TermRecord open;
+  ControlPeers::Watch watch;
   std::function<uint64_t()> now;
   std::function<void()> reconsider;
   PartnerTracker tracker;

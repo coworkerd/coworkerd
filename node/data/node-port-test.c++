@@ -1,0 +1,242 @@
+#include "node-grant.h"
+#include "bucket-members.h"
+#include "../alarm-schedule.h"
+#include "../durable-log-port.h"
+#include "../durable-shards.h"
+#include "state/fresh-bucket.h"
+
+#include <cstdlib>
+#include <unistd.h>
+#include <iostream>
+#include <thread>
+
+namespace coworkerd::data {
+namespace {
+namespace xs = state::integration;
+const Shard scope{std::string(64, 'a'), 3};
+const Member self{"owner", 1};
+
+struct Reader final: state::NamespaceReader {
+  bool marked = false;
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+    KJ_REQUIRE(id == scope.namespaceId);
+    co_return state::NamespaceRegistration{id, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
+  }
+  kj::Promise<bool> deleted(std::string id) override {
+    KJ_REQUIRE(id == scope.namespaceId);
+    return marked;
+  }
+};
+
+struct Catalog final: catalog::TenantAccess {
+  unsigned pins = 0;
+  std::shared_ptr<catalog::LoadedTenant> loaded = std::make_shared<catalog::LoadedTenant>();
+  Catalog() {
+    auto& view = loaded->manifest;
+    view.status = "active";
+    view.tenantId = "blue";
+    view.revision = 1;
+    view.workers["work"].namespaces["Count"] = {scope.namespaceId, 1, "active", 1024};
+  }
+  kj::Promise<catalog::Lookup> byId(std::string id) override {
+    KJ_REQUIRE(id == "blue");
+    return catalog::Lookup{loaded};
+  }
+  bool isCurrent(const catalog::Tenant& tenant) const override { return tenant == loaded; }
+  void pin(const catalog::Tenant& tenant) override { KJ_REQUIRE(isCurrent(tenant)); ++pins; }
+  void unpin(std::string id) override { KJ_REQUIRE(id == "blue" && pins); --pins; }
+};
+
+struct Exclusive final: xs::SetupExclusion<ObjectStore> {
+  const ObjectStore* store = nullptr;
+  bool heldFor(const ObjectStore& objects) const override { return store == &objects; }
+};
+
+struct NoPredecessor final: TermPartners {
+  kj::Promise<void> finish(TermRecord, TermRecord, DatabaseSink, Answer) override {
+    KJ_FAIL_REQUIRE("first term tried to finish a predecessor");
+  }
+};
+
+struct Candidate final: AlarmSource {
+  NodeGrant& grant;
+  std::shared_ptr<NamespaceRevocations> registry;
+  Candidate(NodeGrant& grant, std::shared_ptr<NamespaceRevocations> registry)
+      : grant(grant), registry(std::move(registry)) {}
+  kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("opened a database before OPEN"); }
+  bool stillOwner(const Shard& shard, Term term) const override {
+    return grant.live() && shard == scope && term == Term{WRITE_GENERATION, 1} &&
+        !registry->isRevoked(shard, term);
+  }
+  bool cutAnswered(const Object&, Term) const override { return false; }
+  void noteAuthorityLost(const Shard& shard, Term term, bool deleted) override {
+    if (deleted) registry->revokeNamespaceDeleted(shard.namespaceId);
+    else registry->revokeTerm(shard, term);
+  }
+  std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return registry; }
+};
+
+// This entry point runs only on a new isolated bucket, with no other
+// writers. Use the real term adapter, latest-term reads and alarm locator.
+void firstTerm(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, uint64_t format,
+    std::shared_ptr<NamespaceRevocations> registry) {
+  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "one", 1, 1, 1, 1, 0, 2});
+  KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 1), record).wait(wait).created);
+  KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 1), record).wait(wait).created);
+  BucketMembers members(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
+      [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
+    return std::vector<BucketMembers::Restart>{};
+  });
+  auto live = [&] { return grant.live(); };
+  auto locators = makeLocatorStore(objects, live);
+  auto hints = makeHintStore(objects, state::formatOnlyBody(format), live, grant.registration().shards, registry);
+  Candidate source(grant, registry);
+  TermRecord next{scope, 1, self, "one", std::string(32, 'b'), "first", 1, {}, 0, {}, 0};
+  TermChecks checks;
+  checks.fenced = [&](auto& claim) { return claim != next || !live(); };
+  bool confirmed = false;
+  checks.confirmLocator = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+    KJ_REQUIRE(clue == termLocator(next));
+    auto owner = [&](Shard shard, Term term) -> kj::Promise<std::optional<TermOwner>> {
+      auto value = co_await objects.get(key(EpochKey{shard, term.number, EpochKey::TERM}));
+      KJ_REQUIRE(value.status == 200 && decodeTerm(value.bytes, format) == next);
+      co_return TermOwner{next.owner.nodeId, next.owner.nodeEpoch};
+    };
+    KJ_REQUIRE(co_await publishLocator(*locators, *hints, source, clue, owner));
+    confirmed = true;
+    co_return clue;
+  };
+  auto terms = grant.terms(checks);
+  NoPredecessor partners;
+  auto open = [&] {
+    return grant.acquire(members, checks, partners, next, {}).wait(wait).status == Takeover::OPEN;
+  };
+  KJ_REQUIRE(open() && confirmed && terms.latest(scope).wait(wait) == next);
+  KJ_REQUIRE(terms.start(scope, 1).wait(wait) == Start::OPEN && !terms.release(scope, 1).wait(wait));
+  confirmed = false;
+  KJ_REQUIRE(open() && !confirmed, "retry recreated a locator for an existing winner");
+}
+
+template <class T>
+void refused(kj::Promise<T> call, kj::WaitScope& wait) {
+  auto error = kj::runCatchingExceptions([&] { call.wait(wait); });
+  KJ_REQUIRE(error != kj::none, "admitted an obsolete registration");
+}
+
+}  // namespace
+
+void nodePortTest(bool bucket) {
+  auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  auto& network = io.provider->getNetwork();
+  auto& timer = io.provider->getTimer();
+  ObjectStoreConfig config;
+  if (bucket) {
+    auto line = [] {
+      std::string result;
+      std::getline(std::cin, result);
+      KJ_REQUIRE(!result.empty());
+      return result;
+    };
+    auto port = line();
+    KJ_REQUIRE(port.find_first_not_of("0123456789") == std::string::npos);
+    config.endpoint = "http://127.0.0.1:" + port;
+    config.bucket = line();
+    KJ_REQUIRE(config.bucket.starts_with("ox-"));
+    config.accessKey = line();
+    config.secretKey = line();
+  } else {
+    config.backend = "directory";
+    config.directory = std::filesystem::path(root) / "objects";
+    config.endpoint = "unused";
+  }
+  ObjectStore objects(config, network, timer);
+  auto expected = state::newBucket(xs::FORMAT);
+  state::MemberFeatures member{"owner", expected.clusterId, {}};
+  if (bucket) {
+    Exclusive exclusion;
+    exclusion.store = &objects;
+    xs::SetupStore<ObjectStore> setup(objects, exclusion);
+    KJ_REQUIRE(!xs::setup(setup, member).wait(wait));
+  }
+  xs::SetupStore<ObjectStore> reader(objects);
+  Reader namespaces;
+  Catalog catalog;
+  auto registry = std::make_shared<NamespaceRevocations>();
+  catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
+  auto lease = std::make_shared<NodeLease>(60000, 5000);
+  coworkerd::MembershipView membership;
+  membership.conditionalPutAtomic = "true";
+  auto registerNode = [&](uint64_t epoch) {
+    membership.epoch = std::to_string(epoch);
+    lease->begin(epoch);
+    KJ_REQUIRE(lease->settled(lease->sent(epoch, false, 0, 0), true));
+  };
+  registerNode(1);
+  DurableShards shards({"owner"}, config, network, timer, membership, [] { return false; });
+  AlarmSchedule alarms({"owner", root, {}}, config, network, timer, membership, {});
+  auto thread = std::this_thread::get_id();
+  unsigned reads = 0;
+  bool fail = true;
+  auto marker = [&]() -> kj::Promise<void> {
+    KJ_REQUIRE(thread == std::this_thread::get_id());
+    ++reads;
+    KJ_REQUIRE(!fail, "fixture marker failure");
+    if (bucket) { KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member))); }
+  };
+  DataHooks hooks{expected, marker, dispatch, catalog};
+  {
+    DurableLogPort blocked({"owner", "one", root, {}}, config, timer, membership, lease, {});
+    bindDataHooks(shards, blocked, alarms, hooks);
+    refused(blocked.start(1), wait);
+    KJ_REQUIRE(reads == 1 && !std::filesystem::exists(std::filesystem::path(root) / "do/log"));
+  }
+  fail = false;
+  PeerAuth auth({}, "owner", timer);
+  DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease, {}, {&auth});
+  bindDataHooks(shards, port, alarms, hooks);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { bindDataHooks(shards, port, alarms, hooks); }) != kj::none);
+  auto next = kj::newPromiseAndFulfiller<void>();
+  port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
+  refused(shards.dataGrant(scope), wait);
+  port.start(1).wait(wait);
+  KJ_REQUIRE(reads == 2);
+  refused(shards.dataGrant({scope.namespaceId, 1024}), wait);
+  auto grant = shards.dataGrant(scope).wait(wait);
+  KJ_REQUIRE(grant->registration().tenantId == "blue" && grant->registration().shards == 1024);
+  auto terms = grant->terms({});
+  terms.checkMarker().wait(wait);
+  fail = true;
+  refused(terms.checkMarker(), wait);
+  fail = false;
+  KJ_REQUIRE(reads == 4 && terms.active(scope).wait(wait));
+  TermChecks denied;
+  denied.live = [] { return false; };
+  auto withdrawn = grant->terms(std::move(denied));
+  refused(withdrawn.checkMarker(), wait);
+  Term term{WRITE_GENERATION, 1};
+  KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
+  if (bucket) {
+    firstTerm(wait, objects, *grant, expected.format, registry);
+    KJ_REQUIRE(reads == 6 && catalog.pins == 1);
+  }
+  KJ_REQUIRE(grant->adopt(term, [] { return true; }).wait(wait) && catalog.pins == 1);
+  grant->release(term);
+  KJ_REQUIRE(!catalog.pins);
+  registerNode(2);
+  port.setNodeEpoch(2);
+  KJ_REQUIRE(!grant->live());
+  refused(terms.checkMarker(), wait);
+  timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
+  auto fresh = shards.dataGrant(scope).wait(wait);
+  KJ_REQUIRE(fresh->live() && reads == (bucket ? 7u : 5u));
+  namespaces.marked = true;
+  KJ_REQUIRE(!fresh->terms({}).active(scope).wait(wait));
+  refused(shards.dataGrant(scope), wait);
+  KJ_REQUIRE(port.stop(0).wait(wait) && !fresh->live());
+}
+
+}  // namespace coworkerd::data

@@ -184,3 +184,36 @@ export function oxRestart(barriers, { node, position, attempt, instance, term, o
     },
   };
 }
+
+// This owns the initial setup on a new, isolated loopback bucket. Keep
+// storage credentials on stdin. The caller holds setup exclusion, supplies
+// an independent listing after the process exits and disposes of the bucket.
+export async function oxFirstTerm(binary, keys, { port, bucket, accessKey, secretKey, list, signal }) {
+  signal?.throwIfAborted();
+  assert.ok(Number.isInteger(port) && port > 0 && port <= 65535);
+  assert.ok(/^ox-[a-z0-9-]+$/.test(bucket));
+  assert.ok(typeof list === 'function');
+  for (const field of [accessKey, secretKey]) {
+    assert.ok(typeof field === 'string' && field.length && !/[\r\n\0]/.test(field));
+  }
+  const child = spawn(binary, ['data-port-bucket'], { signal, stdio: ['pipe', 'ignore', 'inherit'] });
+  const [[code]] = await Promise.all([
+    once(child, 'close'),
+    pipeline([port, bucket, accessKey, secretKey].map(field => field + '\n'), child.stdin),
+  ]);
+  assert.equal(code, 0, 'first term process failed');
+  const names = await list();
+  const rows = await oxKeys(keys, names, { signal });
+  const records = rows.filter(row => row.key.startsWith('do/') || row.key.startsWith('alarm-wake/'));
+  const term = { namespaceId: 'a'.repeat(64), shard: 3, term: '1' };
+  const expected = [
+    { kind: 'term', ...term },
+    { kind: 'start', ...term },
+    { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: 'b'.repeat(32) },
+  ];
+  assert.equal(records.length, expected.length, 'unexpected data keys after first OPEN');
+  for (const entry of expected) {
+    assert.deepEqual(records.find(row => row.parsed?.kind === entry.kind)?.parsed, entry);
+  }
+  return records;
+}

@@ -19,6 +19,7 @@ public:
     std::function<bool(const std::string&, const PeerSession&)> retained;
     std::function<PeerEvents&(const std::string&)> events;
     std::function<PeerRegistrations::Pair(const std::string&)> registrations;
+    std::function<bool()> currentEpoch;
   };
 
   NodeSessions(state::Bucket expected, Member local, std::string instance, Hooks hooks,
@@ -80,6 +81,7 @@ private:
     }
 
     const coworkerd::Member* destination(const Member& remote) const {
+      if (!hooks.currentEpoch()) return nullptr;
       auto self = lookup(local);
       if (!self || self->instance != instance || remote.nodeId == local.nodeId) return nullptr;
       return lookup(remote);

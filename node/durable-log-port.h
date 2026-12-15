@@ -1,6 +1,7 @@
 #pragma once
 
 #include "database-seed.h"
+#include "data/data-hooks.h"
 #include "durable-log.h"
 #include "durable-log-peers.h"
 #include "durable-tail-rpc.h"
@@ -20,6 +21,8 @@ namespace coworkerd {
 // What a struct of these holds is a value, or nobody changes it any more.
 template <> inline constexpr bool crossesLoops<ObjectResponse> = plainStruct<ObjectResponse>;
 template <> inline constexpr bool crossesLoops<MemberTable> = plainStruct<MemberTable>;
+template <> inline constexpr bool crossesLoops<data::SessionStart> = plainStruct<data::SessionStart>;
+template <> inline constexpr bool crossesLoops<data::SessionEvent> = plainStruct<data::SessionEvent>;
 template <> inline constexpr bool crossesLoops<data::PeerTable> = plainStruct<data::PeerTable>;
 template <> inline constexpr bool crossesLoops<ShardRoute> = plainStruct<ShardRoute>;
 template <> inline constexpr bool crossesLoops<DatabaseSeedInput> = plainStruct<DatabaseSeedInput>;
@@ -118,6 +121,7 @@ public:
   // The members changed (Membership::onMembers).
   void setMembers(const MemberTable& members) {
     table.set({members, registrations.update(members)});
+    if (dataControl) dataControl->peers.membersChanged();
   }
 
   // The node has applied another state of the catalog. What is asked after this is judged by it.
@@ -218,6 +222,7 @@ public:
   kj::Promise<std::string> memoryJson(size_t reportedAlarms, size_t scheduledAlarms);
 
 private:
+  friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   friend struct DurableLogChannelTest;
   using ObjectKey = std::tuple<std::string, std::string, uint64_t, uint64_t>;  // namespace, object, data and shard epoch
   // What both threads use.
@@ -271,6 +276,9 @@ private:
   const std::string nodeId;
   const DurableLogConfig config;
   const bool logEnabled;
+  const std::shared_ptr<NodeLease> dataLease;
+  std::shared_ptr<data::NodeControl> dataControl;
+  bool started = false;
   kj::Timer& timer;
   DurableLog::Hooks hooks;
   Events events;
@@ -313,7 +321,9 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> run();
 
   kj::Promise<void> countTurns();
-  kj::Promise<void> start(uint64_t nodeEpoch);
+  kj::Promise<void> start(uint64_t nodeEpoch, std::optional<data::SessionStart> data);
+  kj::Promise<void> rotate(uint64_t epoch, bool checked);
+  void bindSessions(data::SessionStart start);
   kj::Promise<void> stop(double sealUntilMs);
   kj::Promise<void> processEnded(const std::string& processId);
 
@@ -331,6 +341,9 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Own<DurableLogPeers> peers;  // none: the node has no PeerSessions
   DurableLog log;
   DatabaseSeed seeds;
+  std::unique_ptr<data::NodeSessions> dataSessions;
+  uint64_t requestedEpoch = 0;
+  bool dataBound = false;
   // What the commands started.
   kj::TaskSet commands;
   kj::PromiseFulfillerPair<void> started = kj::newPromiseAndFulfiller<void>();

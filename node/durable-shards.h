@@ -1,6 +1,7 @@
 #pragma once
 
 #include "membership.h"
+#include "data/data-hooks.h"
 #include "object-store.h"
 
 #include <kj/async-io.h>
@@ -92,6 +93,10 @@ public:
       const MembershipView& membership, std::function<bool()> draining);
   ~DurableShards() noexcept(false);
 
+  // Resolve on CONTROL before opening a term store. The grant and its
+  // pending operations belong to this shard service and end before it.
+  kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard);
+
   // Where a request to an object of shard `shard` goes, decided at the node where its caller runs. `retry`: the first
   // attempt went to `failedNode` and was refused, or could not be sent -- the shard is read from the store again (its
   // epochs listed) and its owner's liveness checked against the store. `designated`: the first attempt asked
@@ -163,6 +168,8 @@ public:
   std::string json() const;
 
 private:
+  friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
+  std::weak_ptr<data::NodeControl> dataControl;
   DurableRootGuard* rootGuard = nullptr;
   using Key = std::pair<std::string, uint32_t>;
   struct Held {

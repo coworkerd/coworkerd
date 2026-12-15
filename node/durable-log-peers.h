@@ -1,8 +1,7 @@
 #pragma once
 
 #include "durable-log.h"
-#include "data/peer-events.h"
-#include "data/peer-registration.h"
+#include "data/control-peers.h"
 #include "peer-liveness.h"
 #include "peer-purpose-router.h"
 #include "peer-session-pool.h"
@@ -24,7 +23,6 @@
 namespace coworkerd {
 
 class MemoryContainers;
-namespace state { struct Bucket; }
 namespace data { class NodeSessions; }
 
 // How a node answers a peer's CONNECT to its log, as the control loop judged it (PeerAuth::verify).
@@ -64,7 +62,8 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(DurableLogPeers);
 
   // One binding per registered epoch, destroyed before this transport.
-  data::NodeSessions dataSessions(state::Bucket expected, uint64_t epoch, data::PeerEvents::Observe);
+  std::unique_ptr<data::NodeSessions> dataSessions(data::SessionStart start,
+      std::function<void(data::SessionEvent)> observe);
 
   void membersChanging(data::PeerRegistrations::View next);
 

@@ -505,6 +505,98 @@ void linkNotices() {
       "treated a missing recorded partner as a newcomer");
 }
 
+void controlEvents(kj::WaitScope& wait) {
+  state::Bucket bucket{9, std::string(32, 'b')};
+  bool held = true;
+  unsigned reads = 0;
+  std::function<kj::Promise<void>()> check = [] { return kj::READY_NOW; };
+  ControlPeers control(self.nodeId, bucket, [&] { ++reads; return check(); },
+      [&](uint64_t epoch) { return held && epoch == self.nodeEpoch; });
+  control.rotate(self.nodeEpoch);
+  auto first = control.prepare(self.nodeEpoch).wait(wait).value();
+  expect(!control.ready(self) && first.expected == bucket, "active before log installation");
+  ControlPeers otherControl(self.nodeId, bucket, check, [](auto) { return true; });
+  otherControl.rotate(self.nodeEpoch);
+  control.written(*otherControl.prepare(self.nodeEpoch).wait(wait));
+  expect(!control.ready(self), "accepted another service's installation");
+  control.written(first);
+  expect(control.ready(self) && !control.rotate(self.nodeEpoch) && !control.rotate(1),
+      "duplicate registration reset the service");
+  control.check(self).wait(wait);
+  control.check(self).wait(wait);
+  expect(reads == 3, "reused a marker read");
+  auto marker = kj::newPromiseAndFulfiller<void>();
+  check = [&] { return kj::mv(marker.promise); };
+  auto checking = control.check(self);
+  expect(!checking.poll(wait), "skipped marker check");
+  held = false;
+  marker.fulfiller->fulfill();
+  rejected(kj::mv(checking), wait);
+  rejected(control.check(self), wait);
+  held = true;
+
+  MemberTable table{.grantedTtlSeconds = 1};
+  table.members["local"] = {"local", "a", "19", 1, "active", 0, 0, 1, "left", 0, 2};
+  table.members["peer"] = {"peer", "b", "26", 1, "active", 0, 0, 1, "right", 0, 2};
+  PeerRegistrations registrations;
+  auto pair = registrations.update(table).pair("local", "peer");
+  auto peer = original[1];
+  auto event = [&](uint64_t generation, bool up) {
+    control.receive({{self, peer, generation, up}, pair});
+  };
+  control.receive({{{"local", 18}, peer, 15, true}, pair});
+  event(0, true);
+  expect(control.active(self).empty(), "accepted obsolete socket");
+  event(1, true);
+  uint64_t now = 700;
+  TermRecord open{shard, 1, self, "one", std::string(32, 'd'), "first", 1, {}, 0, {"peer"}, 1};
+  unsigned decisions = 0;
+  PartnerLinks links(open, table, [&] { return now; }, [&] { ++decisions; });
+  links.follow(control, original);
+  auto current = [&] { return links.bind(4, {}).sample().links.at(0); };
+  expect(current().reachable && !current().newToShard, "missed connection before OPEN");
+  now += 1000;
+  links.follow(control, original);
+  expect(current().unchangedMs == 1000 && decisions == 2, "restarted connection timer");
+  event(2, true);
+  event(2, true);
+  event(1, false);
+  expect(current().reachable && !current().unchangedMs && decisions == 3 &&
+      control.active(self).size() == 1, "crossed connection generations");
+  event(2, false);
+  event(2, true);
+  expect(control.active(self).empty() && !current().reachable, "revived a dead socket");
+  event(3, true);
+  auto omitted = table;
+  omitted.members.erase("peer");
+  registrations.update(omitted);
+  auto replacement = registrations.update(table).pair("local", "peer");
+  expect(control.active(self).empty(), "replayed an expired socket");
+  control.membersChanged();
+  event(4, true);
+  expect(!current().reachable && decisions == 6, "late connect after withdrawal");
+  pair = replacement;
+  event(5, true);
+  expect(current().reachable && decisions == 7, "missed replacement registration");
+
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  check = [&] { return kj::mv(gate.promise); };
+  auto delayed = control.prepare(self.nodeEpoch);
+  expect(!delayed.poll(wait), "installed during a marker read");
+  control.rotate(20);
+  gate.fulfiller->fulfill();
+  expect(!delayed.wait(wait) && !first.current(), "old check activated new registration");
+  check = [] { return kj::READY_NOW; };
+  auto next = control.prepare(20).wait(wait).value();
+  control.written(next);
+  control.ended(self.nodeEpoch);
+  expect(next.current() && !control.ready(self), "late lease loss affected a replacement");
+  control.receive({{{"local", 20}, peer, 6, true}, pair});
+  expect(decisions == 7, "old subscription survived registration change");
+  control.ended(20);
+  expect(!next.current() && !control.rotate(20), "resurrected a closed registration");
+}
+
 void liveLinks(kj::WaitScope& wait) {
   MemberTable timing{.grantedTtlSeconds = 2, .livenessGraceMs = 7, .listIntervalMs = 800};
   auto peer = original[1];
@@ -1723,6 +1815,7 @@ int main() {
   liveDrain(wait);
   linkNotices();
   liveLinks(wait);
+  controlEvents(wait);
   membershipAtUpload(wait);
   joinAfterDispatch(wait);
   releases(wait);

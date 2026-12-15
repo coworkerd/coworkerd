@@ -47,7 +47,7 @@ struct Fixture {
   kj::Promise<void> serving = server.accept(*pipe.ends[0]).eagerlyEvaluate(nullptr);
   kj::Maybe<kj::Rc<PeerSession>> session;
   std::function<void()> dialing, onLoss;
-  bool retained = true, wrongIdentity = false;
+  bool retained = true, wrongIdentity = false, currentEpoch = true;
   unsigned calls = 0;
   PeerEvents events;
   PeerRegistrations registrations;
@@ -87,7 +87,7 @@ struct Fixture {
       [this](const auto& id) {
         KJ_REQUIRE(id == other.nodeId);
         return pair();
-      }}, [this](PeerEvent event) {
+      }, [this] { return currentEpoch; }}, [this](PeerEvent event) {
         if (!event.connected && onLoss) onLoss();
         changes.push_back(std::move(event));
       }, generation);
@@ -121,7 +121,7 @@ void registration(kj::WaitScope& wait) {
 }
 
 void sessionLifetime(kj::WaitScope& wait) {
-  for (auto action: {"address", "instance", "generation", "epoch", "owner", "removed", "replaced",
+  for (auto action: {"address", "instance", "generation", "epoch", "owner", "rotated", "removed", "replaced",
                      "disconnected", "closed"}) {
     Fixture f;
     auto expire = [&] {
@@ -131,6 +131,7 @@ void sessionLifetime(kj::WaitScope& wait) {
       if (kind == "generation") ++f.target().interNodeGeneration;
       if (kind == "epoch") f.target().epoch = "42";
       if (kind == "owner") f.self().instance = "new";
+      if (kind == "rotated") f.currentEpoch = false;
       if (kind == "removed") f.table.members.erase(other.nodeId);
       if (kind == "replaced") f.retained = false;
       if (kind == "disconnected") KJ_ASSERT_NONNULL(f.session)->markDisconnected();

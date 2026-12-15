@@ -222,3 +222,23 @@ can check a staged image through the linked-cut planner. Each case retains
 its independent oracle, stop schedule and assertions. Live runs require
 the wired node, fresh-bucket checks and the fixture transport. Reuse also
 requires the position-aware kernel reopen path.
+
+## First term through the node port
+
+Run `oxFirstTerm(channelBinary, keyBinary, options)` with
+`coworkerd-durable-channel-test` and `coworkerd-data-ox-keys`. Supply a fresh
+loopback S3 `port`, an empty `ox-` prefixed `bucket`, temporary `accessKey`
+and `secretKey`, an independent `list()` returning all names, and optionally
+an abort `signal`. Keep all other writers out. Destroy the bucket after the
+case, including on failure or cancellation.
+
+The process checks startup failure before local log creation. It installs
+the shared dispatch and marker check on the control loop, starts the log
+thread, and creates a one-member term through the shard service. A retry
+reads the winning OPEN. The test checks the locator, lease rotation, tenant
+pin and namespace deletion. The independent listing must contain exactly the
+term, start and matching locator under the data and alarm prefixes.
+
+This case uses a fixture registration and tenant view. It exercises the log
+port and the bucket separately from the paired first write. It does not
+measure a restart of the deployed service.

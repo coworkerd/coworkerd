@@ -1,49 +1,103 @@
 #pragma once
 
-#include "bucket-terms.h"
+#include "bucket-members.h"
+#include "partner-links.h"
+#include "data-hooks.h"
 #include "../catalog/namespace-owner.h"
 
 namespace coworkerd::data {
 
-// One binding for one shard on the control loop. The node owns a single
-// dispatch, including for pending grants, recovery and alarm revocations.
-// It outlives this binding and all checks that borrow it.
+// A single acquisition, including retries of its original proposal. Resolve
+// through the node's dispatch before choosing a tenant. The shared reader
+// observes deletion even during a conditional create or before the first pin.
 class NodeGrant {
 public:
-  NodeGrant(catalog::NamespaceDispatch& dispatch, Shard shard, std::string tenant)
-      : dispatch(dispatch), shard(std::move(shard)), tenant(std::move(tenant)) {}
+  static kj::Promise<std::unique_ptr<NodeGrant>> resolve(std::shared_ptr<NodeControl> node, Shard shard,
+      Member local, ObjectStore& objects, std::function<bool()> eligible) {
+    KJ_REQUIRE(bool(node) && node->peers.ready(local) && eligible(), "inactive shard registration");
+    auto result = co_await node->dispatch.resolve(shard.namespaceId);
+    auto owner = std::get_if<catalog::NamespaceOwner>(&result);
+    KJ_REQUIRE(owner && owner->owns(shard) && node->tenants.isCurrent(owner->tenant) &&
+        node->peers.ready(local) && eligible(), "no current tenant for this shard");
+    co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
+        std::move(local), objects, std::move(eligible), std::move(owner->registration)));
+  }
   KJ_DISALLOW_COPY_AND_MOVE(NodeGrant);
 
-  state::NamespaceReader& reader() const { return dispatch.checkedReader(); }
+  state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
+  const state::NamespaceRegistration& registration() const { return record; }
+  bool live() const { return node->peers.ready(local) && eligible(); }
 
-  TermChecks bind(TermChecks checks) const {
-    checks.active = [this] { return state::namespaceActive(reader(), shard.namespaceId, tenant); };
-    checks.grant = [this](TermChecks::Attempt attempt) {
-      return dispatch.createTerm(shard, tenant, std::move(attempt));
+  BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
+    checks.live = [this, operation = std::move(checks.live)] {
+      return live() && (!operation || operation());
     };
-    return checks;
+    checks.marker = [this] { return node->peers.check(local); };
+    checks.active = [this]() -> kj::Promise<bool> {
+      if (!co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId)) co_return false;
+      auto result = co_await node->dispatch.resolve(shard.namespaceId);
+      auto owner = std::get_if<catalog::NamespaceOwner>(&result);
+      co_return owner && owner->registration == record && owner->owns(shard) &&
+          node->tenants.isCurrent(owner->tenant) && live();
+    };
+    checks.grant = [this](TermChecks::Attempt attempt) {
+      return node->dispatch.createTerm(shard, record.tenantId, std::move(attempt));
+    };
+    return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
 
-  // Call only after establishing the winning OPEN. The owner supplies
-  // one synchronous check of lease, current term and absence of release.
-  kj::Promise<bool> adopt(Term term, std::function<bool()> eligible) {
-    KJ_REQUIRE(bool(eligible));
-    auto result = co_await dispatch.adopt(shard, term, eligible);
+  // The same proposal (including its original nonce) survives retries.
+  // The term module decides whether it may be created or only read back.
+  // Do not expose OPEN to the caller before the namespace pin succeeds.
+  kj::Promise<Takeover> acquire(BucketMembers& members, TermChecks checks, TermPartners& partners,
+      TermRecord proposal, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm = {},
+      PartnerPolicy policy = {}) {
+    KJ_REQUIRE(proposal.shard == shard && proposal.owner == local && live(), "unrelated term candidate");
+    auto store = terms(members.bind(shard, std::move(checks)));
+    auto view = co_await members.read(shard);
+    auto result = co_await takeOver(store, partners, proposal, std::move(view),
+        std::move(markDue), uploadedSoleTerm, policy);
+    if (result.status != Takeover::OPEN) co_return result;
+    auto current = [&] { return !store.fenced(proposal); };
+    if (!co_await adopt({WRITE_GENERATION, proposal.number}, current))
+      result.status = Takeover::SUPERSEDED;
+    co_return result;
+  }
+
+  void follow(PartnerLinks& links, std::vector<Member> complete) const {
+    KJ_REQUIRE(live());
+    links.follow(node->peers, std::move(complete));
+  }
+
+  // Only for a verified OPEN. Recheck the same registration and local
+  // authority synchronously at the pin and again before giving it out.
+  kj::Promise<bool> adopt(Term term, std::function<bool()> open) {
+    KJ_REQUIRE(bool(open));
+    auto allowed = [&] { return live() && open(); };
+    auto result = co_await node->dispatch.adopt(shard, term, allowed);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     if (!owner) co_return false;
-    if (owner->registration.tenantId != tenant || !eligible()) {
-      dispatch.release(shard, term);
+    if (owner->registration != record || !node->tenants.isCurrent(owner->tenant) || !allowed()) {
+      release(term);
       co_return false;
     }
     co_return true;
   }
 
-  void release(Term term) { dispatch.release(shard, term); }
+  void release(Term term) { node->dispatch.release(shard, term); }
 
 private:
-  catalog::NamespaceDispatch& dispatch;
+  NodeGrant(std::shared_ptr<NodeControl> node, Shard shard, Member local, ObjectStore& objects,
+      std::function<bool()> eligible, state::NamespaceRegistration record)
+      : node(std::move(node)), shard(std::move(shard)), local(std::move(local)), objects(objects),
+        eligible(std::move(eligible)), record(std::move(record)) {}
+
+  std::shared_ptr<NodeControl> node;
   Shard shard;
-  std::string tenant;
+  Member local;
+  ObjectStore& objects;
+  std::function<bool()> eligible;
+  state::NamespaceRegistration record;
 };
 
 }  // namespace coworkerd::data
