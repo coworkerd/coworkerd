@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tenant-inventory.h"
+#include "state/usage-history.h"
 #include "state/usage-retention.h"
 
 #include <algorithm>
@@ -93,8 +94,8 @@ public:
       if (std::none_of(hour.tenants.begin(), hour.tenants.end(), [](const auto& entry) {
         return entry.second.conflict && !entry.second.revision;
       })) continue;
-      auto exact = co_await storage.exactUsage(hour.key);
-      if (!exact || exact->nodeId != hour.key.nodeId || exact->hour != hour.key.hour) continue;
+      auto exact = co_await state::readLegacyHour(storage.usageObjects(), hour.key);
+      if (!exact) continue;
       for (auto& [tenant, best]: hour.tenants) {
         if (!best.conflict || best.revision) continue;
         auto found = exact->tenants.find(tenant);

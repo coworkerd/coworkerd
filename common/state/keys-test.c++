@@ -89,6 +89,11 @@ int main() {
   prefix(controlPlanePrefix(), "members/control-plane-");
   prefix(nodesPrefix(), "nodes/");
   prefix(nodePrefix(node), "nodes/node.2/");
+  for (const auto& id: {node, std::string("A_0-z"), std::string(255, 'a')})
+    check(parseNodePrefix(nodePrefix(id)) == id, "node prefix");
+  for (auto bad: {"nodes/", "nodes//", "members/a/", "nodes/../", "nodes/./", "nodes/n", "nodes/a/b/"})
+    check(!parseNodePrefix(bad), "bad node prefix");
+  check(!parseNodePrefix(nodesPrefix() + std::string(256, 'a') + "/"), "overlong node prefix");
   prefix(usagePrefix(node), "nodes/node.2/usage/");
   prefix(usageRetentionPrefix(node), "nodes/node.2/usage-retention/");
   prefix(tenantIdsPrefix(), "tenant-ids/");

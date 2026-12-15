@@ -55,6 +55,7 @@ struct Store {
   std::map<std::string, RawUsage> hours;
   std::optional<std::string> expected;
   std::optional<NodeUsageHour> exact;
+  kj::Promise<void>* pauseReread = nullptr;
   std::vector<HourlyUsageKey> rereads;
   std::string sealed, sealOnRead;
   std::function<void()> beforeNextPage, beforeBound;
@@ -101,10 +102,15 @@ struct Store {
     if (prefix == usageRetentionPrefix("departed") && !sealed.empty()) page.objects.push_back({prefix + sealed});
     co_return page;
   }
-  kj::Promise<std::optional<NodeUsageHour>> exactUsage(HourlyUsageKey key) {
-    if (key.hour == sealOnRead) sealed = sealOnRead;
-    rereads.push_back(std::move(key));
-    co_return exact;
+  kj::Promise<ObjectResponse> get(std::string name) {
+    auto parsed = parseKey(name);
+    check(parsed && std::holds_alternative<HourlyUsageKey>(*parsed), "expected exact hour key");
+    auto& id = std::get<HourlyUsageKey>(*parsed);
+    if (id.hour == sealOnRead) sealed = sealOnRead;
+    rereads.push_back(id);
+    if (pauseReread) co_await *pauseReread;
+    if (!exact) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    co_return ObjectResponse{200, nodeUsageHourJson(*exact)};
   }
   kj::Promise<std::optional<LegacyUsageProof>> legacyProof(HourlyUsageKey key, std::string id) {
     proofs.push_back(id);
@@ -301,6 +307,25 @@ void usage(kj::WaitScope& wait) {
   read();
   check(sums == Totals{{"x", 5}, {"y", 4}} && s.rereads.empty(), "identical legacy observations");
   s.hours["A"].legacy[0].tenants.at("x").logLines = 1;
+  {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    s.exact = old;
+    s.pauseReread = &gate.promise;
+    s.visits.clear();
+    s.bounds.clear();
+    s.proofs.clear();
+    delivered = 0;
+    Pass pass(s);
+    auto reading = pass.inventory.history(InventoryAdmin{}, {}, sink);
+    check(!reading.poll(wait) && s.visits.size() == 2 && s.rereads.size() == 1 &&
+        s.bounds.empty() && s.proofs.empty() && !delivered, "read retention before the tied GET finished");
+    s.sealed = next;
+    gate.fulfiller->fulfill();
+    reading.wait(wait);
+    check(!delivered && s.bounds == std::vector{usageRetentionPrefix(old.nodeId)}, "missed seal during tied GET");
+    s.pauseReread = nullptr;
+    s.sealed = h;
+  }
   for (bool reverse: {false, true}) {
     if (reverse) std::swap(s.hours[""].legacy, s.hours["A"].legacy);
     s.exact = old;

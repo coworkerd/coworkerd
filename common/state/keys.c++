@@ -187,6 +187,12 @@ std::string nodePrefix(const std::string& nodeId) {
   require(nodeIdName(nodeId));
   return nodesPrefix() + nodeId + '/';
 }
+std::optional<std::string> parseNodePrefix(View prefix) {
+  if (!consume(prefix, nodesPrefix()) || !strip(prefix, "/")) return std::nullopt;
+  std::string node(prefix);
+  if (!nodeIdName(node)) return std::nullopt;
+  return node;
+}
 std::string usagePrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage/"; }
 std::string usageRetentionPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-retention/"; }
 std::string tenantIdsPrefix() { return "tenant-ids/"; }

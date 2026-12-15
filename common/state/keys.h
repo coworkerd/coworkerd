@@ -117,6 +117,7 @@ std::string memberProbePrefix(const std::string& nodeId);
 std::string controlPlanePrefix();
 std::string nodesPrefix();
 std::string nodePrefix(const std::string& nodeId);
+std::optional<std::string> parseNodePrefix(std::string_view prefix);
 std::string usagePrefix(const std::string& nodeId);
 std::string usageRetentionPrefix(const std::string& nodeId);
 std::string tenantIdsPrefix();
