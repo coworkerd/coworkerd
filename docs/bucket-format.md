@@ -381,6 +381,9 @@ registers X and sends revision 9. The write stalls. The sweep first sees X, then
 even if X is old and empty. Revision 9 can still introduce X. If another writer wins 9 without X, the
 sweep can proceed to the checks below once it sees 9.
 
+On a page already admitted, a `deleting` revision counts as the later revision because it also settles
+the slot. A new ordinary page stops if its admission check sees `deleting` (section 7.2).
+
 For a deleted tenant, its permanent deletion mark substitutes for the later revision, even if no manifest remains.
 In both cases the sweep checks, in order, that the registration is older than the sweep age by the store's
 clock, that its data prefix is empty and that no retained revision refers to it. If too much time passes on
