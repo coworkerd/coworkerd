@@ -1,4 +1,4 @@
-#include "owner-publication.h"
+#include "owner-registration.h"
 #include "commit-publication.h"
 #include "owner-writes.h"
 #include "writer-admission.h"
@@ -39,7 +39,11 @@ struct Disk final: OwnerIO {
   bool openAndLeased(const TermRecord& r) const override { return live && r.number == record.number; }
   std::string oldPage(uint64_t, uint32_t) override { KJ_FAIL_REQUIRE("unverified recovery"); }
   uint64_t monotonicMs() const override { return 1; }
-  kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }
+  std::function<kj::Promise<void>()> retry;
+  kj::Promise<void> waitUntil(uint64_t deadline) override {
+    if (retry && deadline == 1001) return retry();
+    return kj::NEVER_DONE;
+  }
   kj::Promise<void> flush(const Commit& c) override {
     points.emplace(c.number, PublicationPoint{{db, term, c.number, 512, uint32_t(c.number)}, c.postChecksum});
     auto gate = kj::newPromiseAndFulfiller<void>();
@@ -90,7 +94,7 @@ struct Stream {
     source.firstOpen(writer, {}, plan);
     expect(writer.cuts == plan.cutChain, "lost opener cut validator");
   }
-  CommitFrames payload(uint32_t n) {
+  static CommitFrames payload(uint32_t n) {
     CommitFrames input{1000 + n, 512, std::string(24, 0)};
     input.frames[3] = input.frames[7] = char(n);
     std::mt19937 generator(n);
@@ -103,6 +107,126 @@ struct Stream {
     return owner.append(std::move(ticket), std::move(input), 1000);
   }
 };
+
+struct Entries {
+  uint64_t format = 37;
+  ObjectResponse entry{200, encodeFacet(binding, format)};
+  ObjectResponse mark{404, "<Error><Code>NoSuchKey</Code></Error>"};
+  std::optional<Term> request;
+  bool grouped = false, stalled = false;
+  unsigned pages = 0, reads = 0;
+
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor) {
+    expect(prefix == facetIntentPrefix(db), "listed an unrelated object");
+    ++pages;
+    ObjectListingPage page;
+    if (cursor.empty()) {
+      page.objects.push_back({prefix + "future-extension"});
+      page.nextToken = "p2";
+    } else {
+      expect(cursor == "p2", "wrong facet cursor");
+      if (request) page.objects.push_back({key(FacetIntentKey{db, *request})});
+      if (grouped) page.commonPrefixes.push_back(prefix + "partial/");
+      if (stalled) page.nextToken = cursor;
+    }
+    return page;
+  }
+  kj::Promise<ObjectResponse> get(std::string path) {
+    if (path == key(FacetKey{db, true})) return mark;
+    expect(path == key(FacetKey{db, false}), "read another facet");
+    ++reads;
+    return entry;
+  }
+};
+
+void verifyRegistration(kj::WaitScope& wait) {
+  constexpr Term prior{WRITE_GENERATION, 2};
+  for (std::string_view fault: {"parent", "name", "deleted", "late-mark", "pending", "newer", "wrong-format",
+      "unavailable", "no-bucket", "grouped", "stalled", "expired", "superseded", "excluded", "ok"}) {
+    Disk disk;
+    Entries objects;
+    ShardOpenings holder(shard, 4, prior);
+    holder.answered({db, {File::CUT, 1, 1, prior}}, prior);
+    holder.partnersChanged(prior, term);
+    if (fault == "parent") objects.entry.bytes = encodeFacet({0, binding.name}, objects.format);
+    if (fault == "name") objects.entry.bytes = encodeFacet({binding.parent, "other"}, objects.format);
+    if (fault == "deleted") objects.mark = {200, ""};
+    if (fault == "pending" || fault == "deleted") objects.request = prior;
+    if (fault == "newer") objects.request = Term{WRITE_GENERATION, 4};
+    if (fault == "excluded") objects.request = Term{WRITE_GENERATION, 1};
+    if (fault == "wrong-format") objects.entry.bytes = encodeFacet(binding, objects.format + 1);
+    if (fault == "unavailable") objects.entry = {503, {}};
+    if (fault == "no-bucket") objects.mark.bytes = "<Error><Code>NoSuchBucket</Code></Error>";
+    objects.stalled = fault == "stalled";
+    objects.grouped = fault == "grouped";
+    auto latest = [&](Term epoch) -> kj::Promise<bool> {
+      expect(epoch == term, "verified the cut term instead of the current term");
+      if (fault == "late-mark") objects.mark = {200, ""};
+      if (fault == "expired") disk.live = false;
+      return fault != "superseded";
+    };
+    RegisteredOwner owner(disk, objects, objects.format, holder, db, record, binding, latest);
+    disk.registration = LiveFacet{db, term, binding};
+    auto hooks = owner.bind(disk.hooks());
+    expect(!hooks.registration(), "accepted a cached registration");
+    reject([&] { owner.ensureFacet(db, prior).wait(wait); });
+    reject([&] { owner.ensureFacet({db.object, 8}, term).wait(wait); });
+    expect(!objects.pages, "read for a stale grant or sibling");
+    auto result = kj::runCatchingExceptions([&] { owner.ensureFacet(db, term).wait(wait); });
+    bool success = fault == "excluded" || fault == "ok";
+    bool permanent = fault == "parent" || fault == "name" || fault == "deleted" || fault == "late-mark";
+    expect((result == kj::none) == success && objects.pages == 2, "incorrect registration decision");
+    KJ_IF_SOME(error, result) {
+      expect(isFacetMismatch(error) == permanent, "wrong facet retry classification");
+    }
+    auto proof = hooks.registration();
+    expect(bool(proof) == success, "leaked registration");
+    if (proof) {
+      expect(proof->database == db && proof->term == term && proof->name == binding, "foreign registration");
+      holder.release();
+      expect(!hooks.registration(), "proof outlived the lease");
+    }
+  }
+}
+
+void retryRegistration(kj::WaitScope& wait) {
+  for (bool replaced: {false, true}) {
+    Disk disk;
+    Entries objects;
+    objects.entry.status = 503;
+    ShardOpenings holder(shard, 4, term);
+    holder.answered({db, cut}, term);
+    auto retry = kj::newPromiseAndFulfiller<void>();
+    disk.retry = [&] { return kj::mv(retry.promise); };
+    RegisteredOwner owner(disk, objects, objects.format, holder, db, record, binding, disk.hooks().latest);
+    auto proof = owner.bind(disk.hooks()).registration;
+    auto budget = makeNodeUploadBudget();
+    OwnerLog log(db, record, {0, 0, 512, 0}, {512, {}}, defaultPendingLimits(1000),
+        owner, ltx::checksums(), *budget);
+    auto payload = Stream::payload(1);
+    auto ticket = std::get<Ticket>(log.reserve(owner.recordBytes(payload)));
+    auto answer = log.append(std::move(ticket), std::move(payload), 3000);
+    disk.flushes.at(0)->fulfill();
+    expect(!answer.poll(wait) && !proof() && objects.reads == 1 && log.unuploaded(0, 1).empty(),
+        "store failure exposed a facet");
+    objects.entry.status = 200;
+    if (replaced) objects.entry.bytes = encodeFacet({binding.parent, "other"}, objects.format);
+    retry.fulfiller->fulfill();
+    if (replaced) {
+      reject([&] { answer.wait(wait); });
+      log.stopConfirming();
+      reject([&] { (void)log.unuploaded(0, 1); });
+      expect(!proof() && !log.drained(), "mismatch permitted publication");
+    } else {
+      expect(answer.wait(wait) == Confirmation::CONFIRMED && proof() && log.unuploaded(0, 1).size() == 1,
+          "registration retry failed to expose the exact stream");
+      log.uploaded(one);
+      log.stopConfirming();
+      expect(log.drained(), "debt remained after exact coverage");
+    }
+    expect(objects.reads == 2, "retry skipped or repeated a lookup");
+  }
+}
 
 enum class Outcome { COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
 
@@ -547,6 +671,8 @@ int main() {
   survivingCut();
   released(wait);
   listedSnapshot(wait);
+  verifyRegistration(wait);
+  retryRegistration(wait);
   pendingFlush(wait);
   kernelWrites(wait);
 }

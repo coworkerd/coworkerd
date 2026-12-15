@@ -1,6 +1,6 @@
 #pragma once
 
-#include "owner-publication.h"
+#include "owner-registration.h"
 #include "open-boundary.h"
 #include "recovered-position.h"
 
@@ -16,10 +16,11 @@ public:
       OwnerIO& io, NodeUploadBudget& budget, PendingLimits limits, UploadPolicy policy,
       PublicationHooks hooks, RecoveredImage recovered, std::span<const ListedObject> capture)
       : store(makeUploadStore(objects, state::formatOnlyBody(expected.format))),
+        registered(io, objects, expected.format, holder, image.database(), record, name, hooks.latest),
         log(image.database(), record, recovered.database, std::move(recovered.sidecar), limits,
-            io, ltx::checksums(), budget),
-        source(image.database(), record, std::move(name), recovered.database, holder, log, io,
-            std::move(hooks)),
+            registered, ltx::checksums(), budget),
+        source(image.database(), record, std::move(name), recovered.database, holder, log, registered,
+            registered.bind(std::move(hooks))),
         writer(image.database(), {WRITE_GENERATION, record.number}, policy, *store, source,
             ltx::codec(), bucketReadRules(), ltx::checksums()) {
     const auto& position = recovered.database;
@@ -61,6 +62,7 @@ public:
 
 private:
   std::unique_ptr<UploadStore> store;
+  RegisteredOwner<ObjectStore> registered;
   OwnerLog log;
   OwnerPublication source;
   Uploader writer;

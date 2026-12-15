@@ -66,6 +66,8 @@ public:
   // Leave splitting to the old uploader under the old request bound.
   template <class Writer>
   kj::Promise<void> drain(Writer& writer, uint64_t last) {
+    // An idle facet has no registration task and needs no publication.
+    if (last == through && log.drained() && cutAnswered(db, term)) co_return;
     KJ_REQUIRE(prefixInBucket(db, term, through) && last >= through);
     if (last > through)
       co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
