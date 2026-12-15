@@ -1158,6 +1158,48 @@ void freshPolicy(kj::WaitScope& wait) {
   check(takeOver(retry, replies, next, {B}, {}).wait(wait).status == Takeover::OPEN, "recovery after third answer");
 }
 
+// A sole partner B under an explicit confirmation count of one leaves
+// membership while its link stays up, once before and once after a write
+// starts waiting. One condition alone keeps the term. With both, no
+// partner remains to give the confirmation, so the change is refused
+// before the old term is fenced and no partnerless term is created.
+// Without the override the change goes ahead.
+void droppedSolePartnerOverride(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  for (bool dropFirst : {true, false}) {
+    PartnerView view{{A, B}, {{"b", true, false, 200}}, false, 100, {{}, 1}};
+    auto next = proposal(A, {}, &old);
+    next.nonce[0] = 'e';
+    Bucket bucket;
+    bucket.seed(old);
+    Client owner(bucket);
+    auto untouched = [&] {
+      return !owner.stopped && !owner.fenced(old) && !owner.drained &&
+          std::ranges::count(owner.trace, "term") == 0 && bucket.terms.size() == 1;
+    };
+    auto drop = [&] {
+      view.members = {A};
+      view.rememberStops(old);
+    };
+    auto writeWaits = [&] { view.writesPending = true; };
+    if (dropFirst) drop();
+    else writeWaits();
+    check(planPartners(old, view).change == PartnerChange::KEEP &&
+        changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::UNCHANGED && untouched(),
+        "one condition changed a sole partner's term");
+    if (dropFirst) writeWaits();
+    else drop();
+    auto planned = kj::runCatchingExceptions([&] { (void)planPartners(old, view); });
+    auto changed = kj::runCatchingExceptions([&] { changePartners(owner, owner, old, next, view).wait(wait); });
+    check(planned != kj::none && changed != kj::none && untouched(),
+        "a dropped sole partner fenced the term or created a partnerless term under the override");
+    view.policy.confirmations.reset();
+    check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == next && std::ranges::count(owner.trace, "stop") == 1,
+        "the default count did not permit the partnerless term");
+  }
+}
+
 void fewerEligiblePartners(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c", "d"});
   check(quorum(4, {}, 2).confirmations == 2 && quorum(1, {}, 0).confirmations == 0, "independent count");
@@ -2926,6 +2968,7 @@ int main() {
     necessaryStopRetry(wait);
     membership(wait);
     freshPolicy(wait);
+    droppedSolePartnerOverride(wait);
     fewerEligiblePartners(wait);
     recoveryProof(wait);
     competingPartnerFences(wait);
