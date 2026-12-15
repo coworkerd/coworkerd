@@ -5,6 +5,9 @@
 
 #include <array>
 #include <charconv>
+#include <chrono>
+#include <future>
+#include <thread>
 #include <format>
 #include <map>
 #include <stdexcept>
@@ -14,7 +17,7 @@
 // The production key codec is not linked into this test.
 namespace coworkerd::data {
 std::string databasePrefix(const Database& db) {
-  return db.object.namespaceId + "/" + db.object.objectId + "/" + std::to_string(db.number) + "/";
+  return db.object.namespaceId + "/" + db.object.objectId + "/" + std::format("{:08x}/", db.number);
 }
 
 std::string fileName(const File& f) {
@@ -74,11 +77,13 @@ kj::Exception rejected(kj::Promise<T> promise, kj::WaitScope& wait) {
 // Small fixture model: follow explicit links, then advance by covering
 // ranges. The production resolver, codec and kernel are not linked here.
 struct Planner final: ReadPlanner {
+  std::function<void(const std::vector<File>&)> observe;
   std::vector<File> files;
   void add(std::span<const std::string_view> names) override {
     for (auto name : names) if (auto file = parseFileName(name)) files.push_back(*file);
   }
   std::variant<ReadPlan, ReadFailure> finish() override {
+    if (observe) observe(files);
     ReadPlan plan{};
     std::ranges::sort(files, std::greater<>{}, &File::term);
     std::vector<File> logs;
@@ -174,6 +179,12 @@ struct Input {
 };
 
 struct Fixture: OpenStore, LocalDatabase {
+  OpenScratch* scratch = nullptr;
+  std::string tenant = "test";
+  ListingSpace listingSpace() const override {
+    static OpenScratch shared(4ull << 30, 2ull << 30);
+    return {scratch ? *scratch : shared, tenant};
+  }
   Database db = root;
   const ReadRules* rules = &fake;
   Term term = t3;
@@ -183,9 +194,8 @@ struct Fixture: OpenStore, LocalDatabase {
   explicit Fixture(Bucket* shared = nullptr): bucket(shared ? *shared : ownBucket) {}
   std::vector<Database> touched;
   std::string etag = "etag";
-  unsigned changes = 0, batches = 0;
+  unsigned batches = 0;
   bool wrongRange = false;
-  std::function<void(uint64_t)> range;
   std::function<kj::Promise<void>()> batch = [] { return kj::READY_NOW; };
   std::optional<File> pending, answer;
   std::vector<File> creates, reads;
@@ -247,13 +257,7 @@ struct Fixture: OpenStore, LocalDatabase {
     std::string data;
     for (auto& [n, c] : in.pages) {
       if (data.empty() || data.front() != c) data.assign(in.width, c);
-      if (range) range((n - 1) * in.width);
       page(n, data);
-      if (changes) {
-        --changes;
-        etag += "x";
-        co_return std::nullopt;
-      }
     }
     if (invalidFile) failStorage("failed pinned file read");
     if (afterRead) afterRead();
@@ -410,13 +414,17 @@ struct Generated final: Fixture {
   bool covered;
   std::string prefix = databasePrefix(db);
   File snapshot{File::SNAPSHOT, 1, logs, t2};
-  explicit Generated(uint64_t logs, bool covered): logs(logs), covered(covered) {
+  std::function<kj::Promise<void>()> nextPage;
+  explicit Generated(uint64_t logs, bool covered, char space = 'a'): logs(logs), covered(covered) {
+    db.object.namespaceId.front() = space;
+    prefix = databasePrefix(db);
     rules = &uniform;
     if (covered) put(snapshot, {512, 1, 0, fake.sum("s"), {{1, 's'}}});
   }
   kj::Promise<ObjectListingPage> list(Database scope, std::string token) override {
     expect(scope == db && token == (lists ? std::to_string(next) : ""), "unexpected rescan");
     ++lists;
+    if (lists == 6 && nextPage) co_await nextPage();
     if (lists % 64 == 0) expect(peakBytes() < budget, "unbounded listing capture");
     ObjectListingPage page;
     page.dateUnixMs = 100 + lists;
@@ -440,6 +448,67 @@ struct Generated final: Fixture {
     co_return page;
   }
 };
+
+void sharedScratch(kj::WaitScope& wait) {
+  // One 512 KiB block plus framing rounds up to nine allocation units.
+  constexpr uint64_t slot = 9 * 65536;
+  auto loop = std::this_thread::get_id();
+  auto entered = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::promise<void> release;
+  auto resume = release.get_future();
+  OpenScratch pool(2 * slot, slot, [&](std::string_view tenant) {
+    expect(std::this_thread::get_id() != loop, "spill ran on the holder");
+    if (tenant == "A") {
+      entered.fulfiller->fulfill();
+      expect(resume.wait_for(std::chrono::seconds(15)) == std::future_status::ready, "blocked holder");
+    }
+    return std::tmpfile();
+  });
+  Generated a(5000, true, 'a'), same(5000, true, 'b'), b(5000, true, 'c'), c(5000, true, 'd');
+  for (auto f : {&a, &same, &b, &c}) f->scratch = &pool;
+  a.tenant = same.tenant = "A";
+  b.tenant = "B";
+  c.tenant = "C";
+  auto slow = a.open().fork();
+  entered.promise.exclusiveJoin(slow.addBranch().then([](LocalPosition) {
+    KJ_FAIL_REQUIRE("spill not held");
+  })).wait(wait);
+  expect(pool.reserved() == slot && !slow.addBranch().poll(wait), "unreserved spill");
+  expect(rejected(same.open(), wait).getType() == kj::Exception::Type::OVERLOADED &&
+      !same.serves && pool.reserved() == slot, "other namespace bypassed tenant budget");
+
+  // Hold B after its first write, before the next page. A third tenant
+  // must see the node bound even though it has no outstanding work.
+  auto next = kj::newPromiseAndFulfiller<void>();
+  auto held = kj::newPromiseAndFulfiller<void>();
+  b.nextPage = [&] {
+    next.fulfiller->fulfill();
+    return kj::mv(held.promise);
+  };
+  auto second = b.open().fork();
+  next.promise.exclusiveJoin(second.addBranch().then([](LocalPosition) {
+    KJ_FAIL_REQUIRE("did not pause between pages");
+  })).wait(wait);
+  expect(pool.reserved() == 2 * slot &&
+      rejected(c.measure(), wait).getType() == kj::Exception::Type::OVERLOADED &&
+      !c.installs && c.reads.empty(), "exceeded shared scratch budget");
+  auto renewal = kj::evalLater([] { return true; });
+  held.fulfiller->fulfill();
+  expect(renewal.wait(wait) && second.addBranch().wait(wait).through == b.logs &&
+      b.serves && !a.serves && !slow.addBranch().poll(wait) && pool.reserved() == slot,
+      "spill stalled unrelated work");
+  slow = nullptr;
+  expect(!a.openingNow() && pool.reserved() == slot, "cancel released in-flight storage");
+  release.set_value();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (pool.reserved() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+  expect(!pool.reserved() && !a.serves, "cancelled capture leaked space");
+
+  Generated tooBig(10000, true);
+  tooBig.scratch = &pool;
+  expect(rejected(tooBig.open(), wait).getType() == kj::Exception::Type::OVERLOADED &&
+      !tooBig.installs && !tooBig.serves, "accepted an over-budget second block");
+}
 
 void capacityErrors(kj::WaitScope& wait) {
   for (bool measure : {false, true}) {
@@ -985,7 +1054,7 @@ void changedPages(kj::WaitScope& wait) {
             f.put(prefix, {512, 2, 0, fake.sum("ab"), {{1, 'a'}, {2, 'b'}}});
             f.position->position = {t2, 2, fake.sum("ab")};
             f.position->endpoint->key.file = prefix;
-            second = {File::SMALL_LOG, 2, 3, t2};
+            second = {File::MERGED_LOG, 2, 3, t2};
           }
           Input data{width, 2, overlap ? 999 : fake.sum("ab"), fake.sum("cb"), {{1, 'c'}}};
           auto expected = complete ? "cd" : "cb";
@@ -1090,8 +1159,18 @@ void listingRaces(kj::WaitScope& wait) {
 }
 
 void successiveGaps(kj::WaitScope& wait) {
+  struct Walks final: Fakes {
+    mutable std::vector<std::vector<File>> inputs;
+    std::unique_ptr<ReadPlanner> newPlanner() const override {
+      auto planner = std::make_unique<Planner>();
+      planner->observe = [this](const auto& files) { inputs.push_back(files); };
+      return planner;
+    }
+  };
   for (bool cold : {false, true}) {
+    Walks walks;
     Fixture f;
+    f.rules = &walks;
     const File two{File::SMALL_LOG, 1, 2, t1}, three{File::SMALL_LOG, 3, 3, t1};
     const File four{File::SMALL_LOG, 4, 4, t1}, five{File::SMALL_LOG, 5, 5, t1};
     const auto behindTwo = key(FileKey{root, two}) + ".ignored";
@@ -1110,6 +1189,9 @@ void successiveGaps(kj::WaitScope& wait) {
       }
     };
     auto result = cold ? f.measure().wait(wait).position : f.open().wait(wait);
+    File cut{File::CUT, 6, 6, t3};
+    expect(walks.inputs == std::vector<std::vector<File>>{{three}, {two, three, five},
+        {two, three, four, five}, {cut, two, three, four, five}}, "carried names between walks");
     expect(result == LocalPosition{t1, 5, fake.sum("e")} && f.scans == 4 &&
         f.creates == std::vector{File{File::CUT, 6, 6, t3}} &&
         f.reads == std::vector{two, three, four, five} && f.serves == !cold &&
@@ -1317,6 +1399,8 @@ void selection(kj::WaitScope& wait) {
     expect(tied.reads == std::vector{snapshot, latest} && tied.serves == !corrupt,
         "fell back to a wider merge");
   }
+  expect(databasePrefix({root.object, 2}) < databasePrefix({root.object, 10}),
+      "lexical database order diverged from numeric order");
   expect(fileName({File::SMALL_LOG, 1, 1, t2}) < fileName({File::SMALL_LOG, 1, 1, {1, 10}}),
       "lexical term order diverged from numeric order");
 
@@ -1334,30 +1418,99 @@ void selection(kj::WaitScope& wait) {
   expect(linked.serves == 1 && linked.creates.size() == 1, "lost cut without a covering snapshot");
 }
 
+// Two small logs each span two shorter aged merges. The fake encoding
+// has a 16-byte header, one 512-byte page and a trailer. A replacement
+// changes the bytes and validator while preserving the committed image.
+struct Ranges final: Fixture {
+  const File left{File::SMALL_LOG, 1, 2, t1}, right{File::SMALL_LOG, 3, 4, t1};
+  struct Range {
+    File file;
+    std::string tag;
+    uint64_t offset, length;
+    bool operator==(const Range&) const = default;
+  };
+  std::vector<Range> requests;
+  std::map<std::string, std::string> versions;
+  bool unstable;
+  explicit Ranges(bool unstable): unstable(unstable) {
+    for (auto f : {left, right}) {
+      put(f);
+      versions.emplace(key(FileKey{db, f}), "v");
+      for (auto n : {f.start, f.end}) put({File::MERGED_LOG, n, n, t1});
+    }
+  }
+
+  kj::Promise<ObjectListingPage> list(Database db, std::string token) override {
+    auto page = co_await Fixture::list(db, std::move(token));
+    for (auto& item : page.objects) {
+      if (auto i = versions.find(item.key); i != versions.end()) {
+        item.etag = i->second;
+        item.size = 536;
+      }
+    }
+    co_return page;
+  }
+  kj::Promise<std::optional<ltx::Metadata>> read(FileKey id, ListedObject item, const ltx::Codec&,
+      ltx::Page page) override {
+    auto& tag = versions.at(key(id));
+    const auto& f = id.file;
+    expect(item.key == key(id) && item.etag == tag && item.size == 536, "stale LIST evidence");
+    if (f == left) expect(image.empty(), "retained staging on restart");
+    reads.push_back(f);
+    auto bytes = [&] {
+      return std::string(16, char(tag.size())) + std::string(512, f == left ? 'a' : 'b') + "trailer!";
+    };
+    auto encoded = bytes();
+    struct Changed {};
+    ltx::ReadRange get = [&](uint64_t offset, uint64_t count) {
+      requests.push_back({f, item.etag, offset, count});
+      if (tag != item.etag) throw Changed{};
+      return encoded.substr(offset, count);
+    };
+    try {
+      auto header = get(0, 16);
+      auto data = get(header.size(), 512);
+      page(1, data);
+      if (tag == "v" || (unstable && f == right && tag == "vx")) {
+        tag += "x";
+        encoded = bytes();
+      }
+      expect(get(header.size() + data.size(), 8) == "trailer!", "bad trailer");
+      co_return ltx::Metadata{{1, 0, 512, 1, f.start, f.end, f == left ? 0 : fake.sum("a"), 0},
+          {}, {fake.sum(data.substr(0, 1)), 0}};
+    } catch (Changed&) {
+      co_return std::nullopt;
+    }
+  }
+};
+
 void changedValidator(kj::WaitScope& wait) {
   for (bool cold : {false, true}) {
-    for (unsigned changes : {1u, 2u}) {
-      Fixture f;
-      f.seed();
-      f.changes = changes;
-      std::vector<std::pair<std::string, uint64_t>> ranges;
-      f.range = [&](uint64_t offset) {
-        if (!offset && !cold) expect(f.image.empty(), "mixed bytes from two validators");
-        ranges.emplace_back(f.etag, offset);
-      };
-      if (changes == 2) {
+    for (bool unstable : {false, true}) {
+      Ranges f(unstable);
+      if (unstable) {
         if (cold) rejected(f.measure(), wait);
         else rejected(f.open(), wait);
-        expect(!f.installs && !f.serves && !f.position, "unstable listing installed");
+        expect(!f.installs && !f.serves && !f.position && f.image.empty() && !f.width,
+            "left staging after repeated validator change");
       } else if (cold) {
-        expect(f.measure().wait(wait).pageCount == 2 && !f.resets, "retried cold input on disk");
+        expect(f.measure().wait(wait).position.through == 4 && !f.resets, "retried cold input on disk");
       } else {
-        expect(f.open().wait(wait).through == 1 && f.image == "ab" && f.serves == 1 &&
-            f.position->endpoint->etag == "etagx", "wrong replacement version");
+        expect(f.open().wait(wait).through == 4 && f.image == "b" && f.serves == 1 &&
+            f.position->endpoint->etag == "vx", "wrong replacement version");
       }
-      expect(f.creates.size() == 1 && f.reads == std::vector{first, first} &&
-          ranges.at(0) == std::pair<std::string, uint64_t>{"etag", 0} &&
-          ranges.at(1) == std::pair<std::string, uint64_t>{"etagx", 0}, "did not restart at byte zero");
+      std::vector<Ranges::Range> expected;
+      auto read = [&](File file, std::string tag) {
+        expected.push_back({file, tag, 0, 16});
+        expected.push_back({file, tag, 16, 512});
+        expected.push_back({file, tag, 528, 8});
+      };
+      read(f.left, "v");
+      read(f.left, "vx");
+      read(f.right, "v");
+      read(f.left, "vx");
+      read(f.right, "vx");
+      expect(f.creates.size() == 1 && f.requests == expected, "did not restart each file at byte zero");
     }
   }
   Fixture bad;
@@ -1377,7 +1530,8 @@ void shortPages(kj::WaitScope& wait) {
   for (unsigned count : {100000u, 100001u}) {
     Fixture f;
     f.onList = [&](auto& page) {
-      page.objects.push_back({databasePrefix(root) + "unknown", 0, {}});
+      if (f.lists <= count)
+        page.objects.push_back({databasePrefix(root) + std::format("unknown-{:06}", f.lists), 0, {}});
       if (f.lists < count) page.nextToken = std::to_string(f.lists);
     };
     if (count == 100000) {
@@ -1390,30 +1544,51 @@ void shortPages(kj::WaitScope& wait) {
 }
 
 void handover(kj::WaitScope& wait) {
-  for (bool continuous : {false, true}) {
-    Fixture old, next(&old.bucket);
-    old.term = t2;
-    old.seed();
-    auto gate = kj::newPromiseAndFulfiller<void>();
-    auto stall = [&] { return kj::mv(gate.promise); };
-    if (continuous) {
-      old.reply = stall;
-      old.land = false;
-    } else old.flush = stall;
-    auto firstOpen = old.open();
-    expect(!firstOpen.poll(wait) && old.creates.size() == 1 && (continuous ? old.pending.has_value() :
-        old.checkpoints == 1 && old.answer.has_value()), "wrong delayed open boundary");
-    old.live = false;  // the original process and its waiter are still alive
-    if (continuous) next.pending = old.pending;
-    auto how = continuous ? Handoff::SAME_PROCESS : Handoff::TAKEOVER;
-    auto request = next.open(how), alarm = next.open(how);
-    expect(request.wait(wait) == alarm.wait(wait) && next.serves == 1 &&
-        next.creates.size() == 1 && next.creates.front().term == (continuous ? t2 : t3) &&
-        !next.lookups && next.image == "ab", "wrong holder or second name after grant change");
-    gate.fulfiller->fulfill();
-    rejected(kj::mv(firstOpen), wait);
-    expect(!old.installs && !old.serves && !old.position && next.serves == 1,
-        "old reply published over its successor");
+  Fixture old, next(&old.bucket);
+  old.term = t2;
+  old.seed();
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  old.flush = [&] { return kj::mv(gate.promise); };
+  auto firstOpen = old.open();
+  expect(!firstOpen.poll(wait) && old.checkpoints == 1 && old.answer, "wrong delayed open boundary");
+  old.live = false;  // the original process and its waiter are still alive
+  auto request = next.open(), alarm = next.open();
+  expect(request.wait(wait) == alarm.wait(wait) && next.serves == 1 &&
+      next.creates.size() == 1 && next.creates.front().term == t3 &&
+      !next.lookups && next.image == "ab", "wrong holder after transfer");
+  gate.fulfiller->fulfill();
+  rejected(kj::mv(firstOpen), wait);
+  expect(!old.installs && !old.serves && !old.position && next.serves == 1,
+      "old reply published over its successor");
+
+  for (bool cancel : {false, true}) {
+    Facets f;
+    f.term = f.acquired = t2;
+    f.land = false;
+    auto prior = kj::newPromiseAndFulfiller<void>();
+    auto current = kj::newPromiseAndFulfiller<void>();
+    f.reply = [&] { return kj::mv(prior.promise); };
+    auto original = f.open();
+    File intent{File::CUT, 1, 1, t2};
+    expect(!original.poll(wait) && f.pending == intent, "no outstanding first grant");
+    f.term = t3;
+    f.request(t1);
+    f.land = true;
+    f.reply = [&] { return kj::mv(current.promise); };
+    auto retry = f.open(Handoff::SAME_PROCESS);
+    expect(!retry.poll(wait) && f.creates == std::vector{intent, intent} && f.gates == 1,
+        "new alarm rejected or changed the outstanding cut");
+    if (cancel) original = nullptr;
+    else {
+      prior.fulfiller->fulfill();
+      rejected(kj::mv(original), wait);
+    }
+    expect(f.openingNow() && !f.answer && !f.serves, "old waiter cleared or answered the new join");
+    auto joined = f.open(Handoff::SAME_PROCESS);
+    expect(!joined.poll(wait) && !f.installs, "third caller escaped held reply");
+    current.fulfiller->fulfill();
+    expect(retry.wait(wait) == joined.wait(wait) && f.serves == 1 && f.answer == intent &&
+        f.requests.size() == 1 && f.marks.empty() && f.creates.size() == 2, "lost continuous holder");
   }
 }
 
@@ -1524,6 +1699,7 @@ int main(int argc, char** argv) {
   changedValidator(wait);
   shortPages(wait);
   handover(wait);
+  sharedScratch(wait);
   capacityErrors(wait);
   demand(wait);
   cutRetry(wait);

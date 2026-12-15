@@ -7,6 +7,7 @@
 
 #include <kj/async.h>
 
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -50,12 +51,35 @@ struct PinnedImage {
   std::function<kj::Promise<void>(uint32_t first, uint32_t count, ltx::Page)> pages;
 };
 
+// One pool per node. Configure its capacity from space reserved on the
+// scratch volume, and a per-tenant limit for all namespaces combined.
+// The factory returns a fresh anonymous file on a worker. Keep the pool
+// alive through cancellation and destroy it only at node shutdown.
+class OpenScratch {
+public:
+  using Create = std::function<std::FILE*(std::string_view tenant)>;
+  OpenScratch(uint64_t bytes, uint64_t perTenant, Create create = {});
+  ~OpenScratch();
+  uint64_t reserved() const;
+
+private:
+  friend class ListingCapture;
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+};
+
+struct ListingSpace {
+  OpenScratch& pool;
+  std::string tenantId;  // from the validated namespace registration
+};
+
 enum class FacetOpening;
 // One checked bucket and grant. The adapter checks the original grant again
 // at dispatch, including after queueing. LIST returns full keys in order.
 class OpenStore {
 public:
   virtual ~OpenStore() = default;
+  virtual ListingSpace listingSpace() const = 0;
   virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
   virtual kj::Promise<bool> facetDeleted(FacetKey) = 0;
   // #582 resolveFacetBeforeCut with this holder's facetOwnership slot.

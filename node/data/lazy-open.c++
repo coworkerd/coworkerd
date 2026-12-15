@@ -5,8 +5,14 @@
 
 #include <algorithm>
 #include <bit>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <list>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
 #include <utility>
 
 namespace coworkerd::data {
@@ -21,46 +27,201 @@ void capacity(bool ok, const char* why) {
   if (!ok) kj::throwFatalException(storageFailure(kj::Exception::Type::OVERLOADED, kj::str(why)));
 }
 
-// Keep one small block of a listing in memory. Larger captures spill to
-// anonymous temporary storage, closed even on cancellation. Never fetch
-// another listing for a repeat pass or substitute a later page clock.
-class Capture {
+}  // namespace
+
+// A worker owns all FILE operations, including creation and close.
+// Serialize each tenant's jobs. A second worker can service a different
+// tenant even during a slow spill. Only one block per capture is in flight.
+struct OpenScratch::Impl {
+  struct Stream {
+    std::string tenant;
+    std::FILE* file = nullptr;
+    uint64_t charge = 0;
+  };
+  enum Op { APPEND, FIRST, NEXT, CLOSE };
+  struct Job {
+    std::shared_ptr<Stream> stream;
+    Op op;
+    std::string block;
+    kj::Own<kj::CrossThreadPromiseFulfiller<std::string>> answer;
+  };
+  struct Account { uint64_t bytes = 0; bool busy = false; };
+  const uint64_t limit, perTenant;
+  Create create;
+  std::mutex mutex;
+  uint64_t used = 0;
+  std::map<std::string, Account> tenants;
+  std::list<Job> queue;
+  std::condition_variable ready;
+  bool stopping = false;
+  std::thread first, second;
+
+  Impl(uint64_t bytes, uint64_t tenant, Create create)
+      : limit(bytes), perTenant(tenant), create(std::move(create)) {
+    KJ_REQUIRE(tenant && tenant <= bytes / 2, "leave room for another tenant");
+    first = std::thread([this] { run(); });
+    try {
+      second = std::thread([this] { run(); });
+    } catch (...) {
+      stop();
+      throw;
+    }
+  }
+  ~Impl() { stop(); }
+
+  void stop() {
+    {
+      std::lock_guard lock(mutex);
+      stopping = true;
+    }
+    ready.notify_all();
+    first.join();
+    if (second.joinable()) second.join();
+  }
+
+  void enqueue(Job job) {
+    {
+      std::lock_guard lock(mutex);
+      auto& stream = *job.stream;
+      if (job.op == APPEND) {
+        // Charge before transferring the block to the worker. Round
+        // each write up to a 64 KiB allocation unit including framing.
+        constexpr uint64_t unit = 64 * 1024;
+        uint64_t size = job.block.size() + sizeof(size_t);
+        uint64_t charge = ((size + unit - 1) / unit) * unit;
+        capacity(charge <= limit - used && charge <= perTenant, "opening scratch exhausted");
+        auto& account = tenants[stream.tenant];
+        capacity(charge <= perTenant - account.bytes, "tenant opening scratch exhausted");
+        queue.push_back(std::move(job));
+        account.bytes += charge;
+        used += charge;
+        stream.charge += charge;
+      } else queue.push_back(std::move(job));
+    }
+    ready.notify_one();
+  }
+
+  kj::Promise<std::string> submit(std::shared_ptr<Stream> stream, Op op, std::string block = {}) {
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<std::string>();
+    enqueue({std::move(stream), op, std::move(block), kj::mv(pair.fulfiller)});
+    return kj::mv(pair.promise);
+  }
+
+  void io(Job& job) {
+    auto& stream = *job.stream;
+    auto& file = stream.file;
+    if (job.op == CLOSE) {
+      if (file) std::fclose(std::exchange(file, nullptr));
+    } else if (job.op == APPEND) {
+      if (!file) file = create ? create(stream.tenant) : std::tmpfile();
+      size_t size = job.block.size();
+      capacity(file && std::fwrite(&size, sizeof(size), 1, file) == 1 &&
+          std::fwrite(job.block.data(), 1, size, file) == size, "cannot spool database listing");
+      job.block.clear();
+    } else {
+      if (job.op == FIRST) capacity(::fseeko(file, 0, SEEK_SET) == 0, "cannot rewind database listing");
+      size_t size;
+      capacity(std::fread(&size, sizeof(size), 1, file) == 1 && size <= stream.charge,
+          "missing listing block");
+      job.block.resize(size);
+      capacity(std::fread(job.block.data(), 1, size, file) == size, "short listing block");
+    }
+  }
+
+  void run() {
+    std::unique_lock lock(mutex);
+    for (;;) {
+      auto it = std::ranges::find_if(queue, [&](const Job& job) {
+        return !tenants.at(job.stream->tenant).busy;
+      });
+      if (it == queue.end()) {
+        if (stopping && queue.empty()) return;
+        ready.wait(lock);
+        continue;
+      }
+      Job job = std::move(*it);
+      queue.erase(it);
+      auto& slot = tenants.at(job.stream->tenant);
+      slot.busy = true;
+      lock.unlock();
+      auto error = kj::runCatchingExceptions([&] { io(job); });
+      lock.lock();
+      slot.busy = false;
+      if (job.op == CLOSE) {
+        used -= job.stream->charge;
+        slot.bytes -= job.stream->charge;
+        if (!slot.bytes) tenants.erase(job.stream->tenant);
+      }
+      lock.unlock();
+      ready.notify_all();
+      if (job.answer) {
+        KJ_IF_SOME(e, error) {
+          job.answer->reject(kj::mv(e));
+        } else job.answer->fulfill(std::move(job.block));
+      }
+      lock.lock();
+    }
+  }
+};
+
+OpenScratch::OpenScratch(uint64_t bytes, uint64_t perTenant, Create create)
+    : impl(std::make_unique<Impl>(bytes, perTenant, std::move(create))) {}
+OpenScratch::~OpenScratch() = default;
+uint64_t OpenScratch::reserved() const {
+  std::lock_guard lock(impl->mutex);
+  return impl->used;
+}
+
+// Only the partial block and the selected window stay on the loop.
+// Cancellation enqueues close behind any outstanding I/O. No job
+// borrows a coroutine frame, store or holder.
+class ListingCapture {
+  using Pool = OpenScratch::Impl;
   struct Record {
     size_t name, tag;
     uint64_t size, modified, date;
   };
-  static constexpr size_t BLOCK = 512 * 1024;
+  Pool* pool = nullptr;
+  std::shared_ptr<Pool::Stream> stream;
   std::string block;
-  std::unique_ptr<std::FILE, decltype(&std::fclose)> file{nullptr, std::fclose};
   size_t blocks = 0;
 
 public:
-  void add(std::string_view name, const ListedObject& item) {
-    if (block.size() >= BLOCK) {
-      if (!file) file.reset(std::tmpfile());
-      size_t bytes = block.size();
-      capacity(file && std::fwrite(&bytes, sizeof(bytes), 1, file.get()) == 1 &&
-          std::fwrite(block.data(), 1, bytes, file.get()) == bytes, "cannot spool database listing");
-      ++blocks;
-      block.clear();
-    }
+  ~ListingCapture() {
+    if (stream && stream->charge) pool->enqueue({std::move(stream), Pool::CLOSE, {}, {}});
+  }
+
+  bool add(std::string_view name, const ListedObject& item) {
     Record r{name.size(), item.etag.size(), item.size, item.lastModifiedUnixMs, item.pageDateUnixMs};
     block.append(reinterpret_cast<const char*>(&r), sizeof(r));
     block.append(name);
     block.append(item.etag);
+    return block.size() >= 512 * 1024;
+  }
+
+  kj::Promise<void> spill(OpenStore& store) {
+    if (!stream) {
+      auto space = store.listingSpace();
+      KJ_REQUIRE(!space.tenantId.empty(), "missing opening tenant");
+      pool = space.pool.impl.get();
+      stream = std::make_shared<Pool::Stream>(Pool::Stream{std::move(space.tenantId)});
+    }
+    block = co_await pool->submit(stream, Pool::APPEND, std::move(block));
+    ++blocks;
+  }
+
+  kj::Promise<void> close() {
+    if (stream) co_await pool->submit(std::move(stream), Pool::CLOSE);
   }
 
   template <typename Live, typename Visit>
   kj::Promise<void> each(Live live, Visit visit) {
-    if (file) capacity(::fseeko(file.get(), 0, SEEK_SET) == 0, "cannot rewind database listing");
-    std::string scratch;
     for (size_t i = 0; i <= blocks; ++i) {
+      std::string scratch;
       std::string_view bytes = block;
       if (i < blocks) {
-        size_t size;
-        capacity(std::fread(&size, sizeof(size), 1, file.get()) == 1, "missing listing block");
-        scratch.resize(size);
-        capacity(std::fread(scratch.data(), 1, size, file.get()) == size, "short listing block");
+        scratch = co_await pool->submit(stream, i ? Pool::NEXT : Pool::FIRST);
+        live();
         bytes = scratch;
       }
       while (!bytes.empty()) {
@@ -72,13 +233,11 @@ public:
         visit(bytes.substr(0, r.name), bytes.substr(r.name, r.tag), r.size, r.modified, r.date);
         bytes.remove_prefix(r.name + r.tag);
       }
-      if (i < blocks) {
-        co_await kj::yield();
-        live();
-      }
     }
   }
 };
+
+namespace {
 
 struct Attempt {
   OpenStore& store;
@@ -114,7 +273,7 @@ struct Attempt {
     std::optional<uint64_t> previousGap;
     for (;;) {
       auto planner = rules.newPlanner();
-      Capture capture;
+      ListingCapture capture;
       std::string last;
       size_t sinceYield = 0;
       bool found = false;
@@ -140,7 +299,10 @@ struct Attempt {
           }
           planner->add({&name, 1});
           item.pageDateUnixMs = page.dateUnixMs;
-          capture.add(name, item);
+          if (capture.add(name, item)) {
+            co_await capture.spill(store);
+            live();
+          }
           if (++sinceYield == 4096) {
             co_await kj::yield();
             live();
@@ -149,7 +311,10 @@ struct Attempt {
         }
         cursor = std::move(page.nextToken);
       } while (!cursor.empty());
-      if (pending && !found) co_return Directory{};
+      if (pending && !found) {
+        co_await capture.close();
+        co_return Directory{};
+      }
       while (planner->repeat()) {
         co_await capture.each([this] { live(); }, [&](std::string_view name, auto...) {
           planner->add({&name, 1});
@@ -164,6 +329,7 @@ struct Attempt {
         // Nothing else survives the walk. Yield for the caller's deadline.
         if (failure->reason == ReadFailure::GAP && previousGap != failure->through) {
           previousGap = failure->through;
+          co_await capture.close();
           co_await kj::yield();
           continue;
         }
@@ -186,6 +352,8 @@ struct Attempt {
         live();
         requireStorage(objects.size() == wanted.size(), "incomplete planned inputs");
       }
+      co_await capture.close();
+      live();
       co_return Directory{std::move(plan), std::move(objects)};
     }
   }
@@ -257,13 +425,14 @@ struct Attempt {
     co_return directory;
   }
 
-  kj::Promise<std::optional<OpenedDatabase>> replay(bool retry) const;
+  kj::Promise<std::optional<OpenedDatabase>> replay(std::set<std::string>& changed) const;
   kj::Promise<OpenedDatabase> run() const;
 };
 
 // Replay keeps one checksum per page. Only a serving open writes page bytes.
 struct Image {
   const Attempt& a;
+  std::set<std::string>& changedFiles;
   uint32_t size = 0;
   std::vector<uint64_t> slots;
   uint64_t through = 0, checksum = 0;
@@ -363,7 +532,14 @@ struct Image {
     a.live();
     auto metadata = co_await a.store.read({a.db, file}, item, a.codec, page);
     a.live();
-    if (!metadata) co_return false;
+    if (!metadata) {
+      // Reject mixed versions even on the last permitted attempt.
+      // Give each selected key its own retry behind the same answer.
+      if (a.install) a.local.reset();
+      requireStorage(changedFiles.insert(item.key).second, "repeated file validator change");
+      capacity(changedFiles.size() <= MAX_PLANNING_RECORDS + 1, "too many changing inputs");
+      co_return false;
+    }
     const auto& h = metadata->header;
     KJ_REQUIRE(h.first && h.first - 1 <= through && through < h.last &&
         h.first == file.start && h.last == file.end && h.pageSize >= 512 &&
@@ -397,24 +573,21 @@ struct Image {
 };
 
 kj::Promise<OpenedDatabase> Attempt::run() const {
-  // A changed validator invalidates the whole capture and any staged
-  // bytes. Retry from byte zero under the same answered cut. A second
-  // change fails this attempt rather than spinning on an unstable store.
-  for (bool retry : {false, true}) {
-    auto opened = co_await replay(retry);
+  std::set<std::string> changed;
+  for (;;) {
+    auto opened = co_await replay(changed);
     if (opened) co_return *opened;
+    co_await kj::yield();
   }
-  failStorage("repeated validator change during open");
 }
 
-kj::Promise<std::optional<OpenedDatabase>> Attempt::replay(bool retry) const {
-  if (retry && install) local.reset();
+kj::Promise<std::optional<OpenedDatabase>> Attempt::replay(std::set<std::string>& changed) const {
   File cut{};
   auto directory = co_await select(cut);
   live();
   auto& plan = directory.plan;
-  Image image{*this, 0, {}};
-  if (install && !retry && !co_await image.recover(plan, directory.objects)) local.reset();
+  Image image{*this, changed, 0, {}};
+  if (install && changed.empty() && !co_await image.recover(plan, directory.objects)) local.reset();
   live();
   auto entry = [&](const File& file) -> const ListedObject& {
     auto name = key(FileKey{db, file});
@@ -497,8 +670,9 @@ struct Opening {
   bool serving;
   kj::ForkedPromise<OpenedDatabase> result{nullptr};
 
-  static kj::Promise<OpenedDatabase> start(Attempt a) {
-    KJ_DEFER(a.local.opening.reset());
+  static kj::Promise<OpenedDatabase> start(Attempt a, std::weak_ptr<Opening> mine) {
+    // A late reply or cancellation must not clear the next grant's join.
+    KJ_DEFER(if (mine.lock() == a.local.opening.lock()) a.local.opening.reset());
     co_await kj::evalLater([] {});
     co_return co_await a.run();
   }
@@ -506,18 +680,25 @@ struct Opening {
   static kj::Promise<OpenedDatabase> join(Attempt a) {
     auto& slot = a.local.opening;
     if (auto current = slot.lock()) {
-      KJ_REQUIRE(current->db == a.db && current->term == a.term, "different active open");
-      if (!a.install || current->serving) return current->result.addBranch().attach(kj::mv(current));
-      return current->result.addBranch().then([a = std::move(a)](OpenedDatabase) mutable {
-        return join(std::move(a));
-      }).attach(kj::mv(current));
+      KJ_REQUIRE(current->db == a.db, "different database in active slot");
+      if (current->term == a.term) {
+        if (!a.install || current->serving) return current->result.addBranch().attach(kj::mv(current));
+        return current->result.addBranch().then([a = std::move(a)](OpenedDatabase) mutable {
+          return join(std::move(a));
+        }).attach(kj::mv(current));
+      }
+      // The holder keeps its cut intent. A newer live grant starts a
+      // fresh join even while old callers are awaiting their replies.
+      KJ_REQUIRE(a.term > current->term && !a.local.openAndLeased(current->term),
+          "competing opening grants");
+      a.live();
     }
     auto shared = std::make_shared<Opening>();
     shared->db = a.db;
     shared->term = a.term;
     shared->serving = bool(a.install);
     slot = shared;
-    shared->result = start(std::move(a)).fork();
+    shared->result = start(std::move(a), shared).fork();
     return shared->result.addBranch().attach(kj::mv(shared));
   }
 };
