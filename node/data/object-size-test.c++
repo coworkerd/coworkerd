@@ -405,13 +405,14 @@ void intermediate(kj::WaitScope& wait) {
   f.answer = [] { return kj::READY_NOW; };
   f.sizes.prepare().wait(wait);
   expect(f.committed.at(0) == DatabaseCharge{2 * page, 3 * page} &&
+      f.sizes.siblingReserve(root) == 0 && f.sizes.siblingReserve(hot) == page &&
       !f.reserve(hot, 7 * page), "skipped a larger intermediate prefix");
   expect(history.confirmed(root, term, 3), "missed intermediate proof");
   f.sizes.sizeChanged(history);
   expect(!f.reserve(hot, 7 * page), "lost the confirmed intermediate size");
   expect(history.confirmed(root, term, 4), "missed final proof");
   f.sizes.sizeChanged(history);
-  expect(f.reserve(hot, 7 * page), "retained impossible prefixes");
+  expect(!f.sizes.siblingReserve(hot) && f.reserve(hot, 7 * page), "retained impossible prefixes");
 }
 
 void differentPageSizes() {

@@ -1,5 +1,6 @@
 #include "owner-publication.h"
 #include "commit-publication.h"
+#include "owner-writes.h"
 
 #include <random>
 #include <stdexcept>
@@ -84,15 +85,156 @@ struct Stream {
     source.firstOpen(writer, {}, plan);
     expect(writer.cuts == plan.cutChain, "lost opener cut validator");
   }
-  kj::Promise<Confirmation> append(uint32_t n) {
+  CommitFrames payload(uint32_t n) {
     CommitFrames input{1000 + n, 512, std::string(24, 0)};
     input.frames[3] = input.frames[7] = char(n);
     std::mt19937 generator(n);
     for (unsigned i = 0; i < 512; ++i) input.frames.push_back(char(generator() & 255));
+    return input;
+  }
+  kj::Promise<Confirmation> append(uint32_t n) {
+    auto input = payload(n);
     auto ticket = std::get<Ticket>(owner.reserve(disk.recordBytes(input)));
     return owner.append(std::move(ticket), std::move(input), 1000);
   }
 };
+
+enum class Outcome { COMMITTED, ROLLED_BACK, RECOVERY_REQUIRED };
+
+void kernelWrites(kj::WaitScope& wait) {
+  Stream s;
+  s.open();
+  Database root{db.object, 0};
+  SizeHistory sibling({root, term, 2, 1, 512, 1});
+  SizeHistory history({db, term, 1, 0, 512, 0});
+  GrowthAccount growth({.objectBytes = 512});
+  growth.bindNamespace(db.object.namespaceId, "tenant");
+  bool authorized = true;
+  ObjectSizeHooks hooks;
+  hooks.current = [&](auto&, auto, auto) { return authorized; };
+  hooks.facets = [](Object) -> kj::Promise<std::vector<Database>> { return std::vector{db}; };
+  hooks.local = [&](auto&) { return std::vector{sibling.current(), history.current()}; };
+  hooks.coldVersion = [&](auto& id) { return growth.coldVersion(id); };
+  hooks.install = [&](const auto& object, auto, auto, auto charges) {
+    growth.loadVerifiedObject(object, {{0, charges.at(0).currentBytes},
+        {db.number, charges.at(db.number).currentBytes}});
+  };
+  hooks.update = [&](const Database& id, DatabaseCharge c) {
+    return growth.databaseBytes(id) == c.currentBytes;
+  };
+  ObjectSize sizes(db.object, term, "tenant", std::move(hooks));
+  auto encoder = ltxBlockEncoder(ltx::codec().outputFormat(), DEFAULT_ENCODED_SMALL_LOG_LIMIT);
+  OwnerWrites writes(history, sizes, growth, s.owner, PublicationPolicy(encoder),
+      [](uint64_t frames) { return frames + 64; });
+  KernelWrite offer{db, {19, 1}, 512, 0, 1, 1, 1};
+  auto next = [&]() { ++offer.attempt.sequence; return writes.propose(offer); };
+  expect(writes.propose(offer) == Refusal::OBJECT_SIZE, "grew before complete verification");
+  sizes.prepare().wait(wait);
+  expect(next() == Refusal::OBJECT_SIZE, "ignored root");
+  auto shrink = growth.holdFinalBytes(root, 0);
+  std::get<std::unique_ptr<GrowthHold>>(shrink)->commit();
+  SizeHistory::Change drop(sibling, 512, 0);
+  drop.commit();
+  sizes.sizeChanged(sibling);
+  expect(growth.objectBytes(db.object) == 0 && sizes.siblingReserve(root) == 0 &&
+      sizes.siblingReserve(db) == 512 && next() == Refusal::OBJECT_SIZE,
+      "lent a still recoverable page to a sibling");
+  expect(sibling.confirmed(root, term, 2), "missing shrink proof");
+  sizes.sizeChanged(sibling);
+  {
+    // A failed WAL write plus failed cleanup holds growth and the same
+    // owner reservation across teardown, even without a reply to SQLite.
+    OwnerWrites interrupted(history, sizes, growth, s.owner, PublicationPolicy(encoder),
+        [](uint64_t bytes) { return bytes + 64; });
+    KernelWrite growthAttempt{db, {17, 1}, 512, 0, 1, 1, 1};
+    expect(!interrupted.propose(growthAttempt) &&
+        interrupted.settle(growthAttempt.attempt, Outcome::RECOVERY_REQUIRED),
+        "failed to retain interrupted growth");
+    expect(growth.reservedObjectBytes(db.object) == 512 && s.owner.pending().bytes == 600 &&
+        !interrupted.reconcile(growthAttempt.attempt, {}) &&
+        growth.reservedObjectBytes(db.object) == 512, "released uncertain growth");
+    expect(interrupted.reconcile(growthAttempt.attempt, false) &&
+        !growth.reservedObjectBytes(db.object) && !s.owner.pending().bytes,
+        "did not return absent growth");
+  }
+  expect(!next() && writes.live(offer.attempt) && growth.reservedObjectBytes(db.object) == 512,
+      "missing admission holds");
+  auto canceled = offer.attempt;
+  authorized = false;
+  expect(!writes.live(canceled), "kept a revoked grant");
+  authorized = true;
+  expect(writes.settle(canceled, Outcome::ROLLED_BACK) && writes.empty() &&
+      !growth.reservedObjectBytes(db.object) && !s.owner.pending().bytes,
+      "failed rollback");
+  expect(writes.propose(offer) == Refusal::TERM_INACTIVE, "reused a canceled attempt");
+  ++offer.previousPageCount;
+  expect(next() == Refusal::RECORD_SIZE, "wrong previous size");
+  --offer.previousPageCount;
+  auto foreign = offer;
+  ++foreign.database.number;
+  ++foreign.attempt.sequence;
+  expect(writes.propose(foreign) == Refusal::TERM_INACTIVE, "foreign database");
+  foreign.database = db;
+  ++foreign.attempt.open;
+  expect(writes.propose(foreign) == Refusal::TERM_INACTIVE, "foreign SQLite open");
+  OwnerWrites incompatible(history, sizes, growth, s.owner,
+      PublicationPolicy(ltxBlockEncoder(32)), [](uint64_t bytes) { return bytes + 64; });
+  expect(incompatible.propose(offer) == Refusal::RECORD_SIZE, "mismatched publication policy");
+  expect(!next() && !writes.settle(canceled, Outcome::ROLLED_BACK), "stale decision");
+  expect(!writes.live(canceled), "canceled check authorized a new attempt");
+  expect(next() == Refusal::TERM_INACTIVE, "replaced a pending reservation");
+  --offer.attempt.sequence;
+  auto accepted = offer.attempt;
+  expect(!writes.settle({20, accepted.sequence}, Outcome::COMMITTED) &&
+      writes.settle(accepted, Outcome::COMMITTED) && !writes.settle(accepted, Outcome::ROLLED_BACK),
+      "wrong attempt settled");
+  expect(history.current().through == 1 && growth.objectBytes(db.object) == 512 &&
+      growth.reservedObjectBytes(db.object) == 0, "missing local settlement");
+  auto data = s.payload(1);
+  reject([&] { writes.take(canceled, 1, 512, data.frames); });
+  reject([&] { writes.take(accepted, 2, 512, data.frames); });
+  reject([&] { writes.take(accepted, 1, 1024, data.frames); });
+  reject([&] { writes.take(accepted, 1, 512, data.frames.substr(1)); });
+  reject([&] { writes.take(accepted, 1, 512, s.payload(2).frames); });
+  auto ticket = writes.take(accepted, 1, 512, data.frames);
+  auto confirmation = s.owner.append(std::move(ticket), std::move(data), 1000);
+  expect(!confirmation.poll(wait) && writes.empty(), "premature confirmation");
+  s.disk.flushes.at(0)->fulfill();
+  expect(confirmation.wait(wait) == Confirmation::CONFIRMED && s.disk.points.contains(1),
+      "owner did not accept original ticket");
+  s.source.published(one);
+
+  sizes.deleting(Database{db.object, 44});
+  expect(sizes.current(db, term) && !sizes.prepared(db), "blocked unrelated flat writes");
+  for (bool survived: {false, true}) {
+    OwnerWrites uncertain(history, sizes, growth, s.owner, PublicationPolicy(encoder),
+        [](uint64_t bytes) { return bytes + 64; });
+    auto id = WriteAttempt{survived ? 22u : 21u, 1};
+    auto proposal = KernelWrite{db, id, 512, 1, 1, 2, 1};
+    expect(!uncertain.propose(proposal) && uncertain.live(id), "missing WAL reservation");
+    expect(uncertain.settle(id, Outcome::RECOVERY_REQUIRED) && uncertain.fenced() &&
+        !uncertain.settle(id, Outcome::ROLLED_BACK) && !uncertain.live(id), "reused uncertain WAL");
+    ++proposal.attempt.sequence;
+    expect(uncertain.propose(proposal) == Refusal::TERM_INACTIVE &&
+        !uncertain.reconcile(id, {}) && !uncertain.reconcile(canceled, false) &&
+        s.owner.pending().bytes == 600 && history.current().through == 1, "lost uncertain hold");
+    auto bytes = s.payload(1);
+    reject([&] { uncertain.take(id, 2, 512, bytes.frames); });
+    expect(uncertain.reconcile(id, survived) && !uncertain.reconcile(id, !survived) &&
+        uncertain.propose(proposal) == Refusal::TERM_INACTIVE, "kernel recovery was repeatable");
+    if (survived) {
+      auto recovered = uncertain.take(id, 2, 512, bytes.frames);
+      auto reply = s.owner.append(std::move(recovered), std::move(bytes), 1000);
+      s.disk.flushes.at(1)->fulfill();
+      expect(reply.wait(wait) == Confirmation::CONFIRMED, "lost surviving WAL write");
+      s.source.published(two);
+    }
+    expect(uncertain.empty() && !s.owner.pending().bytes &&
+        history.current().through == (survived ? 2 : 1), "wrong settled WAL position");
+  }
+  sizes.deleting(db);
+  expect(!sizes.current(db, term), "permitted a deleted database to keep writing");
+}
 
 void reopen() {
   Stream s(8, {File::CUT, 9, 9, term});
@@ -275,4 +417,5 @@ int main() {
   survivingCut();
   released(wait);
   pendingFlush(wait);
+  kernelWrites(wait);
 }

@@ -190,10 +190,25 @@ public:
     });
   }
 
+  // A deleting facet blocks growth on a stale inventory. It need not
+  // prevent a different database from committing without growing.
+  bool current(const Database& db, Term term) const {
+    return db.object == state->object && term == state->term &&
+        !state->deleting.contains(db.number) && state->authorized();
+  }
+
   // Consult only for positive growth. The guard handles over-quota
   // non-growing writes independently. No bucket access in this path.
   bool prepared(const Database& db) const {
     return db.object == state->object && state->installed.contains(db.number) && state->current();
+  }
+
+  // GrowthAccount already charges current sizes and reservations. Add
+  // only the excess that another database could recover on takeover.
+  // A database can reuse its own old high-water mark.
+  uint64_t siblingReserve(const Database& db) const {
+    KJ_REQUIRE(prepared(db), "unverified sibling sizes");
+    return state->excess - state->installed.at(db.number);
   }
 
   // Hold through available() and reserveCommit() in one synchronous
@@ -223,8 +238,18 @@ public:
     auto charge = size.charge();
     if (!charge || !state->current() || !state->installed.contains(size.database.number) ||
         !state->hooks.update || !state->hooks.update(size.database, *charge)) {
-      state->installed.clear();
+      invalidate();
+      return;
     }
+    auto& old = state->installed.at(size.database.number);
+    auto other = state->excess - old;
+    auto next = charge->recoverableBytes - charge->currentBytes;
+    if (next > UINT64_MAX - other) {
+      invalidate();
+      return;
+    }
+    state->excess = other + next;
+    old = next;
   }
 
   // Invalidate the complete result on eviction or reassignment to the
@@ -259,12 +284,15 @@ private:
     Term term;
     std::string tenant;
     ObjectSizeHooks hooks;
-    std::set<uint32_t> installed{}, deleting{};
+    std::map<uint32_t, uint64_t> installed{};
+    uint64_t excess = 0;
+    std::set<uint32_t> deleting{};
     bool busy = false, stale = false, closed = false;
 
-    bool current() const {
-      return !closed && !tenant.empty() && deleting.empty() && hooks.current(object, term, tenant);
+    bool authorized() const {
+      return !closed && !tenant.empty() && hooks.current(object, term, tenant);
     }
+    bool current() const { return deleting.empty() && authorized(); }
     void check() const { KJ_REQUIRE(current(), "object size authority unavailable"); }
     void checkScan() const {
       check();
@@ -313,8 +341,14 @@ private:
     }
     s->checkScan();
     KJ_REQUIRE(s->hooks.coldVersion(s->object.namespaceId) == version, "cold ledger changed during scan");
+    std::map<uint32_t, uint64_t> installed;
+    for (auto& [number, charge]: charges) {
+      total -= charge.currentBytes;
+      installed.emplace(number, charge.recoverableBytes - charge.currentBytes);
+    }
     s->hooks.install(s->object, s->tenant, version, std::move(charges));
-    s->installed.swap(numbers);
+    s->installed.swap(installed);
+    s->excess = total;
   }
 };
 

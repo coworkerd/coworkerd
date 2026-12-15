@@ -1,0 +1,178 @@
+#pragma once
+
+#include "commit-guard.h"
+#include "commit-publication.h"
+#include "object-size.h"
+
+namespace coworkerd::data {
+
+// The transport identifies the original open and owner stream before
+// dispatch. Copy the kernel proposal on the writer's loop. No SQLite
+// pointer or borrowed string crosses to the owner.
+struct WriteAttempt {
+  uint64_t open, sequence;
+  bool operator==(const WriteAttempt&) const = default;
+};
+struct KernelWrite {
+  Database database;
+  WriteAttempt attempt;
+  uint32_t pageSize, previousPageCount, finalPageCount, firstFrame, frameCount;
+
+  template <class Proposal>
+  static KernelWrite from(const Proposal& p) {
+    auto& db = p.database;
+    return {{{std::string(db.namespaceId.begin(), db.namespaceId.size()),
+        std::string(db.objectId.begin(), db.objectId.size())}, db.number},
+        {p.attempt.open, p.attempt.sequence}, p.pageSize, p.previousPageCount, p.finalPageCount,
+        p.firstFrame, p.frameCount};
+  }
+  uint64_t bytes() const { return uint64_t{frameCount} * (uint64_t{pageSize} + 24); }
+};
+
+// One ledger per SQLite open on the owner loop. The stream owns this
+// ledger across connection loss. Keep it, the account and the issuing
+// log until all reservations and local commits have been reconciled.
+// Size preparation runs before entering SQLite. No I/O in this class.
+class OwnerWrites {
+public:
+  using RecordSize = std::function<uint64_t(uint64_t frameBytes)>;
+
+  OwnerWrites(SizeHistory& history, ObjectSize& sizes, GrowthAccount& account,
+      PendingAdmission& owner, PublicationPolicy policy, RecordSize measure)
+      : history(history), sizes(sizes), account(account), owner(owner),
+        policy(std::move(policy)), measure(std::move(measure)) {}
+  KJ_DISALLOW_COPY_AND_MOVE(OwnerWrites);
+
+  std::optional<Refusal> propose(KernelWrite request) {
+    auto& base = history.current();
+    auto id = request.attempt;
+    if (retired || waiting() || request.database != base.database || !id.sequence ||
+        !sizes.current(base.database, base.term) ||
+        (last && (last->open != id.open || last->sequence >= id.sequence))) {
+      return Refusal::TERM_INACTIVE;
+    }
+    last = id;
+    if (request.pageSize != base.pageSize || request.previousPageCount != base.pageCount ||
+        !request.firstFrame || !request.frameCount ||
+        request.frameCount - 1 > UINT32_MAX - request.firstFrame) return Refusal::RECORD_SIZE;
+
+    const auto& db = base.database;
+    auto previous = uint64_t{base.pageSize} * base.pageCount;
+    if (account.databaseBytes(db) != previous) return Refusal::OBJECT_SIZE;
+    std::unique_ptr<VerificationPin> pin;
+    if (request.finalPageCount > base.pageCount) {
+      if (!sizes.prepared(db)) return Refusal::OBJECT_SIZE;
+      pin = sizes.pinGrowth(account, db);
+    }
+    auto frames = request.bytes();
+    ProposedCommit commit{previous, measure(frames), request.pageSize, request.finalPageCount};
+    auto budget = account.available(db);
+    if (commit.recordBytes < frames || !policy.prepare(budget, commit, frames))
+      return Refusal::RECORD_SIZE;
+    if (pin) {
+      auto extra = sizes.siblingReserve(db);
+      budget.objectBytesFree -= std::min(budget.objectBytesFree, extra);
+      if (auto refusal = beforeCommit(budget, commit)) return refusal;
+    }
+    auto held = reserveCommit(db, commit, account, owner);
+    if (auto refused = std::get_if<Refusal>(&held)) return *refused;
+    entries.emplace_back(history, std::move(request), commit.recordBytes,
+        std::get<ReservedCommit>(std::move(held)));
+    sizes.accountingChanged();
+    return {};
+  }
+
+  bool live(WriteAttempt id) const {
+    if (retired || !waiting() || entries.back().offer.attempt != id) return false;
+    auto& item = entries.back();
+    auto& base = history.current();
+    return sizes.current(base.database, base.term) &&
+        (item.offer.finalPageCount <= base.pageCount || sizes.prepared(base.database)) &&
+        item.hold.pending->covers(owner, item.recordBytes);
+  }
+
+  // Settle in the same turn as the kernel notification. A late fence
+  // cannot roll back a write SQLite has already published. All memory for
+  // growth, history and the owner ticket was reserved before checkLive.
+  template <class Outcome>
+  bool settle(WriteAttempt id, Outcome result) noexcept {
+    if (!waiting() || entries.back().offer.attempt != id) return false;
+    if (result == Outcome::RECOVERY_REQUIRED) {
+      entries.back().state = State::UNCERTAIN;
+      retired = true;
+    } else if (result == Outcome::COMMITTED || result == Outcome::ROLLED_BACK) {
+      finish(result == Outcome::COMMITTED);
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  // The caller first excludes the old writer and inspects the exact WAL
+  // attempt. Unknown evidence leaves both holds intact. This never makes
+  // a poisoned connection writable again.
+  bool reconcile(WriteAttempt id, std::optional<bool> published) noexcept {
+    if (!published || entries.empty() || entries.back().state != State::UNCERTAIN ||
+        entries.back().offer.attempt != id) return false;
+    finish(*published);
+    return true;
+  }
+
+  // Deliver whole commits to OwnerLog in local publication order, even
+  // when the shipper batched several commits into the same message.
+  Ticket take(WriteAttempt id, uint32_t firstFrame, uint32_t pageSize, std::string_view frames) {
+    KJ_REQUIRE(!entries.empty());
+    auto& item = entries.front();
+    KJ_REQUIRE(item.state == State::COMMITTED && item.offer.attempt == id &&
+        item.offer.firstFrame == firstFrame && item.offer.pageSize == pageSize &&
+        item.offer.bytes() == frames.size(), "wrong kernel delivery");
+    // The big-endian database size follows the last frame's page number.
+    auto mark = frames.size() - (item.offer.pageSize + 24) + 4;
+    uint32_t pages = 0;
+    for (auto i = mark; i < mark + 4; ++i) pages = pages * 256 + uint8_t(frames[i]);
+    KJ_REQUIRE(pages == item.offer.finalPageCount, "different WAL commit marker");
+    auto ticket = std::move(item.hold.pending);
+    entries.pop_front();
+    return ticket;
+  }
+  bool empty() const { return entries.empty(); }
+  bool fenced() const { return retired; }
+
+private:
+  enum class State { RESERVED, COMMITTED, UNCERTAIN };
+  struct Entry {
+    KernelWrite offer;
+    uint64_t recordBytes;
+    ReservedCommit hold;
+    SizeHistory::Change change;
+    State state = State::RESERVED;
+    Entry(SizeHistory& history, KernelWrite request, uint64_t bytes, ReservedCommit held)
+        : offer(std::move(request)), recordBytes(bytes), hold(std::move(held)),
+          change(history, offer.pageSize, offer.finalPageCount) {}
+  };
+  SizeHistory& history;
+  ObjectSize& sizes;
+  GrowthAccount& account;
+  PendingAdmission& owner;
+  PublicationPolicy policy;
+  RecordSize measure;
+  std::list<Entry> entries;
+  std::optional<WriteAttempt> last;
+  bool retired = false;
+
+  bool waiting() const { return !entries.empty() && entries.back().state == State::RESERVED; }
+  void finish(bool committed) noexcept {
+    if (committed) {
+      auto& item = entries.back();
+      item.hold.growth->commit();
+      item.change.commit();
+      item.state = State::COMMITTED;
+      sizes.sizeChanged(history);
+    } else {
+      entries.pop_back();
+      sizes.accountingChanged();
+    }
+  }
+};
+
+}  // namespace coworkerd::data
