@@ -1,0 +1,110 @@
+#pragma once
+
+#include "restore.h"
+#include "state/manifest.h"
+#include "state/namespaces.h"
+
+#include <kj/async.h>
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+// docs/durable-data-format.md §§3, 10 and docs/bucket-format.md §§4.1, 5, 6.1, 9.
+// Copy only the reserved bookmark into the reserved destination, verify the
+// complete target and activate it while the same reservation is live. A
+// restore never changes its source. Fakes lose any reply and restart.
+namespace coworkerd::data {
+
+// What a copy declares and verification compares. The ordered digest binds
+// the page size and count. through and checksum identify the copied commit.
+struct RestoreImage {
+  uint32_t pageSize = 0, pageCount = 0;
+  uint64_t through = 0, checksum = 0;
+  bool operator==(const RestoreImage&) const = default;
+};
+
+// Receives one image: begin, then pages in increasing order from 1 without
+// the SQLite lock page (§10). Page views live only for the call.
+class RestorePages {
+public:
+  virtual ~RestorePages() = default;
+  virtual kj::Promise<void> begin(const RestoreImage&) = 0;
+  virtual kj::Promise<void> page(uint32_t number, std::string_view bytes) = 0;
+};
+
+// The copy adapter: the source history and the destination database 0.
+class RestoreCopy {
+public:
+  virtual ~RestoreCopy() = default;
+
+  // Look up exactly this bookmark as §10 does, with two identical listings,
+  // retention, the chain and its checksums, then stream that image. Return
+  // false before begin when the history is unavailable. Never substitute
+  // another point. Throw on an uncertain read and when the sink throws.
+  virtual kj::Promise<bool> readSource(const Bookmark&, RestorePages&) = 0;
+
+  // Grants order the copy writers of one destination across nodes and
+  // restarts. A new grant refuses new writes under every earlier grant. It
+  // resolves only once their admitted writes have settled or been fenced so
+  // they can no longer affect the destination, including those of a stopped
+  // process. Cancelling a write does not release it. Serving the active
+  // database never depends on these grants.
+  using Grant = uint64_t;
+  virtual kj::Promise<Grant> fence(const Database&) = 0;
+
+  struct Progress {
+    std::optional<RestoreImage> image;  // declared by the staged page 1
+    uint32_t next = 1;  // first page number not staged, after the lock page
+    bool complete = false;  // finish succeeded for the declared image
+  };
+  // Settled state only. A write still in flight is not part of it.
+  virtual kj::Promise<Progress> progress(const Database&) = 0;
+  // Stream what the destination holds: its declared image, then the pages
+  // below past. Report the image as stored, not as declared by the caller.
+  virtual kj::Promise<void> readTarget(const Database&, uint32_t past, RestorePages&) = 0;
+
+  // Only the latest grant writes, and only while the destination namespace
+  // is registered without a deleted mark. False means refused. Throw when
+  // the outcome is uncertain. Page 1 starts a new staged image with this
+  // declaration. Every other page must be the next one of the declared
+  // image. Pages stay unserved until finish.
+  virtual kj::Promise<bool> stage(const Database&, Grant, const RestoreImage&, uint32_t number,
+      std::string_view bytes) = 0;
+  // Complete the staged image through the LTX upload path once every page
+  // is staged, under the same rules as stage. The database then holds
+  // exactly that image at that commit.
+  virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&) = 0;
+};
+
+// The activation adapter: the tenant writer and its reads.
+class RestoreActivation {
+public:
+  virtual ~RestoreActivation() = default;
+  // The live revision under §5: read the hinted revision, list after it to
+  // the end, read the largest and repeat. Check the permanent tenant mark.
+  // Throw unless the revision is proven current. Never answer from memory.
+  virtual kj::Promise<state::Manifest> live(std::string tenantId) = 0;
+  // One change computed against the latest revision (§6.1). Only while
+  // that name still has this id, status restoring and exactly this Restore
+  // object, move it unchanged into restoreReceipt, set restore to null and
+  // the status to active. Otherwise commit nothing. Throw when uncertain.
+  virtual kj::Promise<void> activate(std::string tenantId, std::string name, std::string targetId,
+      state::RestoreIntent) = 0;
+};
+
+// Reserve, then answer only from the live entry. A receipt matching the call,
+// destination and resolved position exactly completes a retry without copying.
+// Otherwise take a grant, then read the staged progress, recheck the
+// namespaces and the live reservation. Resume from the staged prefix and
+// finish only when that prefix and the rest of the reserved image match the
+// recorded digest. Read the complete target, recheck the destination and the
+// live reservation, then activate. Any failure returns success only for a
+// matching live receipt. Never reselect a point or write another binding.
+// Missing history fails and leaves the target unserved. Abandonment is the
+// namespace deletion flow.
+kj::Promise<Database> restore(RestoreIO&, RestoreCopy&, RestoreActivation&, state::NamespaceReader&,
+    RestoreCall);
+
+}  // namespace coworkerd::data
