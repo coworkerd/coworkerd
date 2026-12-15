@@ -393,6 +393,50 @@ void quotas() {
   check(counts.tenantEvictedLines == 40, "one count per retirement");
 }
 
+void lateConsole() {
+  Directory dir;
+  WorkerLogCounters counts;
+  WorkerLogSettings settings;
+  settings.tenantBufferBytes = 4096;
+  settings.totalBufferBytes = 16384;
+  settings.maxLineBytes = 4096;
+  TenantLogs history(counts, settings, dir.path());
+
+  // The tail channel already owns each post when a request is
+  // cancelled. Deliver it afterwards, into the same tenant window.
+  auto delayed = [&](std::string text) {
+    return [&, text = std::move(text)] {
+      history.add("p1", {"a/x", "old", "log", text}, 1000);
+    };
+  };
+  const std::string payload(2800, 'x');
+  Reply initial(history.query("!quota a 2 8192", 1000));
+  auto third = delayed("third" + payload);
+  add(history, "a/y", "first");
+  add(history, "a/x", "second" + payload);
+  Reply raised(history.query("!quota a 5 8192", 1000));
+  third();
+  auto fourth = delayed("fourth");
+  check(Reply(history.query("a/x - 0 10", 1000)).messages() ==
+      std::vector<std::string>{"second" + payload, "third" + payload}, "increase missed late line");
+  Reply reduced(history.query("!quota a 2 4096", 1000));
+  check(history.query("!quota a 7 16385", 1000).contains("invalid quota"), "oversized quota accepted");
+  fourth();
+  Reply retained(history.query("a/x - 0 10", 1000));
+  auto limits = json::field(retained.root, "limits");
+  check(json::field(limits, "linesPerSecond").getNumber() == 2 &&
+      json::field(limits, "tenantBufferBytes").getNumber() == 4096 &&
+      retained.messages() == std::vector<std::string>{"third" + payload} &&
+      retained.number("evictedLines") == 2, "decrease or oldest-first eviction lost");
+  add(history, "aa/x", "other");
+  Reply usage(history.query("!usage", 1000));
+  auto tenants = json::field(usage.root, "tenants");
+  auto a = json::field(tenants, "a");
+  check(json::field(a, "keptLines").getNumber() == 3 && json::field(a, "droppedLines").getNumber() == 1 &&
+      json::field(json::field(tenants, "aa"), "keptLines").getNumber() == 1,
+      "late quota changed usage attribution");
+}
+
 void rate() {
   Directory dir;
   WorkerLogCounters counts;
@@ -668,6 +712,7 @@ int main(int argc, char** argv) {
   pressure();
   exhausted();
   quotas();
+  lateConsole();
   rate();
   orders();
 }
