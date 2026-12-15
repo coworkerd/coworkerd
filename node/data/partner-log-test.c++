@@ -851,7 +851,8 @@ void brokenStreamOnFirstPage(kj::WaitScope& wait) {
   }
   io.missingDatabase = 0;
   fails(log.tick(90000), wait, "incomplete partner replay");
-  KJ_REQUIRE(io.recoveryPages == 2 && io.bucket.size() == 32 && io.durable.size() == 1);
+  // Two pages to check for closed terms and two to publish timer work.
+  KJ_REQUIRE(io.recoveryPages == 4 && io.bucket.size() == 32 && io.durable.size() == 1);
   KJ_REQUIRE(io.durable.begin()->second.database == db);
   io.missingDatabase.reset();
   log.tick(90001).wait(wait);
@@ -2827,12 +2828,22 @@ void dueDuringTrim(kj::WaitScope& wait) {
     trim.hold = true;
     auto first = log.tick(90000);
     KJ_REQUIRE(!first.poll(wait) && io.bucket.size() == 1 && trim.waiting.size() == 1);
+    // Rechecking the already published target has nothing to send.
+    auto same = log.tick(90000);
+    KJ_REQUIRE(same.poll(wait) && io.attempts.size() == 1);
+    same.wait(wait);
     confirmed(Record{2}.send(log, 90001).wait(wait), 2);
+    if (reply) {
+      // Once the first trim is durable the receipt clock starts at 90001.
+      log.tick(180000).wait(wait);
+      KJ_REQUIRE(io.attempts.size() == 1);
+    }
     auto due = log.tick(180001);
     wait.poll();
     KJ_REQUIRE(io.attempts.size() == 2 && io.attempts.back().file.start == 2);
     KJ_REQUIRE(trim.waiting.size() == 1 && io.durable.size() == (reply ? 1 : 2));
-    KJ_REQUIRE(!first.poll(wait) && io.streams[0].uploadedThrough == unsigned(reply));
+    KJ_REQUIRE(io.streams[0].uploadedThrough == unsigned(reply));
+    if (!reply) { KJ_REQUIRE(!first.poll(wait)); }
     trim.release();
     first.wait(wait);
     due.wait(wait);

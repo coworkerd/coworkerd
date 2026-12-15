@@ -94,8 +94,27 @@ struct Charge {
 // encoded bytes are staged until an earlier publisher releases one.
 struct UploadSlots {
   uint32_t available;
+  std::list<kj::Own<kj::PromiseFulfiller<void>>> scans;
+
   explicit UploadSlots(uint32_t count): available(count) {
     KJ_REQUIRE(count > 0, "partner upload concurrency must be positive");
+  }
+
+  // A scan between pages has no queue entry to receive a handoff.
+  kj::Promise<void> waitForSlot() {
+    auto pair = kj::newPromiseAndFulfiller<void>();
+    auto it = scans.insert(scans.end(), kj::mv(pair.fulfiller));
+    return pair.promise.attach(kj::defer([this, it] { scans.erase(it); }));
+  }
+
+  void wakeScan() {
+    if (!available) return;
+    for (auto& scan : scans) {
+      if (scan->isWaiting()) {
+        scan->fulfill();
+        return;
+      }
+    }
   }
 };
 
@@ -714,7 +733,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         break;
       }
     }
-    if (next == queue.end()) return;
+    if (next == queue.end()) return pool.wakeScan();
     --pool.available;
     ++slotHandoffs;
     streams.at(next->id).waiting.reset();
@@ -1040,13 +1059,19 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     std::string cursor;
     Window window;
     auto& pool = scope ? finishUploads : recoveryUploads;
-    // Once the scan encounters closed work, defer ordinary rows until
-    // all of that work has a place in the queue, even across pages.
+    // A timer-only page says nothing about durable refusals on later
+    // pages. Queue closed work first, then resume at the first deferred
+    // page. Keep only its cursor, never a list of skipped rows.
     std::optional<std::string> deferred;
-    bool closedSeen = false, timers = false;
+    bool prioritize = !scope && !stopping;
+    bool timers = false;
     do {
-      while (window.active && (window.active >= PAGE || !pool.available))
-        co_await window.progress();
+      // A publisher can return its slot while its visit is still
+      // persisting coverage. A full window still needs a visit to finish.
+      while (window.active && (window.active >= PAGE || !pool.available)) {
+        if (window.active >= PAGE) co_await window.progress();
+        else co_await window.progress().exclusiveJoin(pool.waitForSlot());
+      }
       auto limit = PAGE - window.active;
       auto page = io.recover(scope, cursor, limit);
       KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != cursor));
@@ -1054,18 +1079,22 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         auto& pos = entry.durable;
         return io.fenced({pos.database.object.namespaceId, pos.shard}, pos.term);
       };
-      if (!scope && !stopping && !closedSeen)
-        closedSeen = std::any_of(page.positions.begin(), page.positions.end(), fenced);
+      if (prioritize && cursor.empty() && page.next.empty() && !timers)
+        prioritize = std::any_of(page.positions.begin(), page.positions.end(), fenced);
       for (auto& entry : page.positions) {
         auto& pos = entry.durable;
-        if (closedSeen && fenced(entry) == timers) {
+        if (prioritize && fenced(entry) == timers) {
           if (!timers && !deferred) deferred = cursor;
           continue;
         }
         if (spareOnly) {
           auto it = streams.find({pos.database, pos.shard, pos.term});
-          if (it != streams.end() &&
-              (it->second.uploading || it->second.trimming || it->second.discarding)) continue;
+          if (it != streams.end()) {
+            auto& stream = it->second;
+            // A trim serializes reclamation, not publication of a new suffix.
+            if (stream.uploading || stream.discarding ||
+                (stream.trimming && pos.through <= stream.published.bucket)) continue;
+          }
         }
         if (scope) {
           KJ_REQUIRE(scope->first.namespaceId == pos.database.object.namespaceId &&
@@ -1080,6 +1109,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       cursor = std::move(*deferred);
       deferred.reset();
     } while (true);
+    // Pass on unused capacity if this cursor found no eligible work.
+    pool.wakeScan();
     if (!window.jobs.isEmpty()) co_await window.jobs.onEmpty();
     if (window.failure) kj::throwRecoverableException(kj::mv(*window.failure));
   }
