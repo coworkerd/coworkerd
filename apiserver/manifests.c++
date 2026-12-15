@@ -1,5 +1,6 @@
 #include "reasons.h"
 #include "manifests.h"
+#include "state/tenant-ids.h"
 #include "support.h"
 
 #include <capnp/compat/json.h>
@@ -335,7 +336,7 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
     } catch (kj::Exception& error) {
       // The manifest already exists. A failed hint or index cannot prove the
       // deployment was not applied, even when this request was an idempotent retry.
-      if (!reverted) markWriteOutcomeUnknown(error);
+      if (!reverted) state::markTenantRevisionUnknown(error, {name, result.manifest.revision});
       throw;
     }
   };
@@ -365,7 +366,13 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
     next.writer = newWriter(instance);
     next.writtenAtUnixMs = next.writer.writtenAtUnixMs;
     const auto started = std::chrono::steady_clock::now();
-    auto created = co_await store.create(revisionKey(prefix, next.revision), tenantManifestJson(next));
+    CreateResult created;
+    try {
+      created = co_await store.create(revisionKey(prefix, next.revision), tenantManifestJson(next));
+    } catch (kj::Exception& error) {
+      if (isWriteOutcomeUnknown(error)) state::markTenantRevisionUnknown(error, {name, next.revision});
+      throw;
+    }
     const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started).count());
     if (created.created) {

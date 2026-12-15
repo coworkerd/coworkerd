@@ -104,6 +104,13 @@ A published change has a `change` object with a 16-digit lowercase hexadecimal `
 decimal string `sequence`. Keep both strings intact. A tenant manifest revision identifies the tenant's
 state and cannot tell whether a node processed that change.
 
+A deployment that returns `503 DEPLOYMENT_OUTCOME_UNKNOWN` can have committed. When the manifest
+attempt is known, the response includes `tenantId` and `attemptedRevision`, a decimal string.
+For example, `{"code":"DEPLOYMENT_OUTCOME_UNKNOWN","tenantId":"shop","attemptedRevision":"42"}`
+identifies the revision the writer tried to create. Another writer may have won that revision.
+Read the tenant's current state before deciding what to do. The response supplies no `change`
+to wait for. Never replay an uncertain edit automatically.
+
 The tenant or an administrator can check a change with
 `GET /v1/tenants/{id}/deployment?writer={writer}&sequence={sequence}`.
 For example, a tenant might receive `{"confirmed":2,"unconfirmed":1,"complete":false}`.

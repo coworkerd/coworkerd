@@ -1389,6 +1389,10 @@ private:
     // writers that kept winning 409 CONFLICT.
     if (kind == "deployment-outcome-unknown") {
       status = 503; code = "DEPLOYMENT_OUTCOME_UNKNOWN";
+      for (const char* name: {"tenantId", "attemptedRevision"}) {
+        auto value = coworkerd::json::field(json, name);
+        if (value.isString()) extra += std::string(",\"") + name + "\":" + capnp::JsonCodec().encodeRaw(value).cStr();
+      }
     } else if (kind == "storage") {
       status = 503; code = "STORAGE_UNAVAILABLE";
     } else if (kind == "conflict") {

@@ -30,7 +30,28 @@ public:
     KJ_REQUIRE(!busy && !finished, "deployment already active or settled");
     busy = true;
     KJ_DEFER(busy = false);
-    auto result = co_await store.commit(id, [this](const auto& base) { return edit(base); }, attempt);
+    // A refusal before the next read does not settle a prior lost PUT.
+    // A proven loss can replace the proposal, even at the same number.
+    std::optional<state::ComputationId> pending;
+    if (attempt && !attempt->confirmed) pending = attempt->revision.manifest.computation;
+    CommitResult result;
+    try {
+      result = co_await store.commit(id, [this](const auto& base) { return edit(base); }, attempt);
+    } catch (kj::Exception& error) {
+      // A lost content write during staging has no manifest attempt.
+      // Once committed, publication can fail even with a definite refusal
+      // at the hint or change object. Never infer success from a position.
+      if (!attempt) throw;
+      if (attempt->correctionSettled || changes.locallyConfirmed(attempt->changeKey)) {
+        // A losing hostname or invalid mapping can already have a
+        // published correction, even after the original reply was lost.
+        finished = true;
+      } else if (isWriteOutcomeUnknown(error) || attempt->confirmed ||
+          pending == attempt->revision.manifest.computation) {
+        state::markTenantRevisionUnknown(error, {id, attempt->revision.manifest.revision});
+      }
+      throw;
+    }
     // Fence reentry before the reread. Losing that read cannot grant
     // permission to replay a revision with two successors.
     finished = true;
@@ -39,7 +60,7 @@ public:
         co_await store.read(late->key.tenantId);
         failConflict("late deployment revision");
       } catch (kj::Exception& error) {
-        markWriteOutcomeUnknown(error);
+        state::markTenantRevisionUnknown(error, late->key);
         throw;
       }
     }
@@ -60,10 +81,11 @@ public:
 
 private:
   template <typename> friend class BucketRegistry;
-  DeploymentWrite(TenantStore& store, std::string id, ConditionalEdit edit)
-      : store(store), id(std::move(id)), edit(std::move(edit)) {}
+  DeploymentWrite(TenantStore& store, state::ChangeStore& changes, std::string id, ConditionalEdit edit)
+      : store(store), changes(changes), id(std::move(id)), edit(std::move(edit)) {}
 
   TenantStore& store;
+  state::ChangeStore& changes;
   std::string id;
   ConditionalEdit edit;
   std::optional<Publication> attempt;

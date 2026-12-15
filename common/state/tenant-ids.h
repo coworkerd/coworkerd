@@ -43,6 +43,9 @@ struct TenantWriteAttempt {
   std::optional<uint64_t> revision;
 };
 std::optional<TenantWriteAttempt> tenantWriteAttempt(const kj::Exception&);
+// Preserve the original storage or conflict detail. The revision identifies
+// the proposal for a fresh read, never proof that it was published.
+void markTenantRevisionUnknown(kj::Exception&, ManifestKey attempted);
 
 struct DeletedTenantPage {
   std::vector<std::string> tenantIds;

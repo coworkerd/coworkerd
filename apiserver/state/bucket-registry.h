@@ -28,7 +28,7 @@ public:
     namespaces.requireResolved();
     KJ_REQUIRE(state::validTenantId(id) && (id != "default" || storage.local.role == state::MemberFeatures::TOOL),
         "invalid tenant for deployment");
-    return DeploymentWrite(namespaces.tenants, std::move(id), std::move(edit));
+    return DeploymentWrite(namespaces.tenants, namespaces.changes, std::move(id), std::move(edit));
   }
 
   // Scan the marks themselves. A previous sweep may have retired the

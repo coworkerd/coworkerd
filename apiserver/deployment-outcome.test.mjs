@@ -210,6 +210,10 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     if (kind !== 'confirmed') assert.equal(first.body.code,
       ['before', 'definition'].includes(kind) ? 'STORAGE_UNAVAILABLE' : 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(first));
     assert.equal(objects.has(`tenants/${tenant}/manifest/${'2'.padStart(20, '0')}`), !['before', 'definition', 'transient'].includes(kind));
+    const unknown = first.body.code === 'DEPLOYMENT_OUTCOME_UNKNOWN';
+    assert.equal(first.body.tenantId, unknown ? tenant : undefined, kind);
+    assert.equal(first.body.attemptedRevision, unknown ? '2' : undefined, kind);
+    assert.equal(first.body.change, undefined, 'a failed write supplied a wait position');
     if (kind === 'index-contention') assert.equal(fault.hits, 16, 'all index attempts lost after manifest commit');
     fault = undefined;
     const retry = await request(path, 'PUT', archive);
@@ -238,6 +242,8 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(rollback.status, 503, JSON.stringify(rollback));
   assert.equal(rollback.body.code, 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(rollback));
   assert.ok(fault.hits > 0);
+  assert.equal(rollback.body.tenantId, tenant);
+  assert.equal(rollback.body.attemptedRevision, '5');
   assert.equal(trials, 2, 'both activations reached the trial before the manifest write');
   assert.ok(objects.has(`tenants/${tenant}/manifest/${'5'.padStart(20, '0')}`));
   fault = undefined;
@@ -257,6 +263,8 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
   assert.equal(changedLimits.status, 503, JSON.stringify(changedLimits));
   assert.equal(changedLimits.body.code, 'DEPLOYMENT_OUTCOME_UNKNOWN', JSON.stringify(changedLimits));
   assert.ok(fault.hits > 0);
+  assert.equal(changedLimits.body.tenantId, tenant);
+  assert.equal(changedLimits.body.attemptedRevision, '6');
   assert.equal(trials, 3, 'changing limits on the active version must run a trial');
   const changedManifest = JSON.parse(objects.get(`tenants/${tenant}/manifest/${'6'.padStart(20, '0')}`));
   assert.deepEqual(changedManifest.workers.app.active.limits, limits);

@@ -6,6 +6,7 @@
 #include "object-store.h"
 #include "object-state.h"
 #include "state/activation-trial.h"
+#include "state/tenant-ids.h"
 #include "code-package.h"
 #include "support.h"
 
@@ -788,7 +789,10 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   } catch (kj::Exception& error) {
     // The manifest has committed; repairing a reused object cannot turn that
     // into a deployment that definitely left nothing applied.
-    if (isStorageFailure(error)) markDeploymentOutcomeUnknown(error);
+    if (isStorageFailure(error)) {
+      state::markTenantRevisionUnknown(error, {tenant, written.manifest.revision});
+      markDeploymentOutcomeUnknown(error);
+    }
     throw;
   }
   if (rewritten) report << ",\"rewrittenAfterCommit\":" << rewritten;
@@ -1060,11 +1064,18 @@ std::string controlFailure(const kj::Exception& error, const std::string& printe
   // Only a refused trial prints before it refuses: its record is the last line.
   if (auto line = record.rfind('\n'); line != std::string::npos) record = record.substr(line + 1);
   // The failure's kind decides its answer (main.c++), never its reason's words: the store's, another writer's, or else.
-  const char* kind = deployment && error.getDetail(DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL) != kj::none ? "deployment-outcome-unknown"
+  auto attempted = deployment ? state::tenantWriteAttempt(error) : std::nullopt;
+  const char* kind = deployment && (attempted || error.getDetail(DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL) != kj::none)
+      ? "deployment-outcome-unknown"
       : isStorageFailure(error) ? "storage" : isWriteConflict(error) ? "conflict"
       : error.getType() == kj::Exception::Type::DISCONNECTED ? "disconnected"
       : error.getType() == kj::Exception::Type::OVERLOADED ? "overloaded" : "failed";
-  return "{\"ok\":false,\"kind\":\"" + std::string(kind) + "\",\"reason\":" + quote(reason) +
+  std::string identity;
+  if (attempted) {
+    identity = ",\"tenantId\":" + quote(attempted->tenantId);
+    if (attempted->revision) identity += ",\"attemptedRevision\":" + quote(std::to_string(*attempted->revision));
+  }
+  return "{\"ok\":false,\"kind\":\"" + std::string(kind) + "\",\"reason\":" + quote(reason) + identity +
       ",\"record\":" + (record.starts_with("{") ? record : std::string("null")) + '}';
 }
 ToolOptions controlOptions(ControlContext& context) {

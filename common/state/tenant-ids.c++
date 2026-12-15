@@ -273,6 +273,15 @@ kj::Promise<void> purge(TenantRegistry& store, const std::string& id) {
 }
 }  // namespace
 
+void markTenantRevisionUnknown(kj::Exception& error, ManifestKey attempted) {
+  if (!validTenantId(attempted.tenantId) || !attempted.revision.value_or(0)) {
+    // Incomplete context must not turn uncertainty into a definite failure.
+    markWriteOutcomeUnknown(error);
+    return;
+  }
+  uncertainWrite(error, attempted);
+}
+
 std::optional<TenantWriteAttempt> tenantWriteAttempt(const kj::Exception& error) {
   KJ_IF_SOME(bytes, error.getDetail(TENANT_ATTEMPT_DETAIL)) {
     auto name = bytes.asChars();

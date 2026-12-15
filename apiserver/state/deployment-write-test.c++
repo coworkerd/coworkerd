@@ -11,6 +11,12 @@ using namespace coworkerd::state;
 std::string rev(uint64_t n) { return key(ManifestKey{"a", n}); }
 Revision update(const Manifest& base) { return Revision{base}; }
 
+void receipt(const kj::Exception& error, uint64_t revision = 2) {
+  auto attempt = tenantWriteAttempt(error);
+  check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == "a" && attempt->revision == revision,
+      "uncertain write lost the attempted revision");
+}
+
 void positions(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -21,11 +27,13 @@ void positions(kj::WaitScope& wait) {
     return update(base);
   });
   o.failHint = 2;
-  failed(wait, write.publish());
+  auto hintError = failed(wait, write.publish());
+  receipt(hintError);
+  check(isStorageFailure(hintError), "lost hint storage error");
   check(o.data.contains(rev(2)) && o.changes.empty(), "announced without hint");
   o.failHint = 0;
   o.loseRevision = true;
-  failed(wait, write.publish());
+  receipt(failed(wait, write.publish()));
   auto notice = key(ChangeKey{writer, 1});
   check(o.changes.size() == 1 && o.changes.at(notice).revisions.at("a") == 2,
       "wrong notice after interrupted hint");
@@ -95,7 +103,10 @@ void uncertain(kj::WaitScope& wait) {
     ++edits;
     return update(base);
   });
-  failed(wait, write.publish());
+  receipt(failed(wait, write.publish()));
+  o.writerAllowed = false;
+  receipt(failed(wait, write.publish()));
+  o.writerAllowed = true;
   check(o.changes.empty() && !bytes.empty(), "announced uncertain revision");
   o.afterCreate = {};
   o.data[rev(2)] = bytes;
@@ -134,13 +145,62 @@ void late(kj::WaitScope& wait) {
     }
     auto write = r.registry.beginDeployment("a", update);
     auto error = failed(wait, write.publish());
-    check(isWriteOutcomeUnknown(error) && reread && o.changes.empty() &&
+    receipt(error);
+    check(reread && o.changes.empty() &&
         (failRead ? isStorageFailure(error) : isWriteConflict(error) && o.count("head " + rev(4))),
         "did not reread late deployment as uncertain");
     o.beforeRead = {};
     auto reads = o.events.size();
     failed(wait, write.publish());
     check(o.events.size() == reads && !o.data.contains(rev(5)), "resumed a late edit");
+  }
+}
+
+void corrected(kj::WaitScope& wait) {
+  for (auto fault: {0, 1, 2}) {
+    bool hostname = fault != 0;
+    std::string delayed;
+    Rig r;
+    r.seed();
+    auto& o = r.o;
+    o.afterCreate = [&](const auto& name) {
+      if (name != rev(2)) return;
+      if (hostname) {
+        o.data[key(HostnameKey{"shop.test", 1})] = encodeClaim({"shop.test", "b", "winner", 1});
+        if (fault == 2) {
+          delayed = o.data.at(name);
+          o.data.erase(name);
+          auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("late manifest"));
+          markWriteOutcomeUnknown(error);
+          kj::throwFatalException(kj::mv(error));
+        }
+      } else {
+        auto added = o.revision(2).databases.at("added").id;
+        o.data.erase(key(NamespaceKey{added, false}));
+      }
+    };
+    auto write = r.registry.beginDeployment("a", [&](const Manifest& base) {
+      Revision edit{base};
+      if (hostname) {
+        edit.manifest.hostnames["shop.test"] = {"request", 0};
+        edit.claims.push_back({"shop.test", "a", "request", 0});
+      } else {
+        edit.manifest.databases["added"] = {{other, base.revision + 1, "active", 1024}, {}};
+        edit.registrations.push_back({other, "a", Record::DATABASE, 1024, 9});
+      }
+      return edit;
+    });
+    if (fault == 2) {
+      receipt(failed(wait, write.publish()));
+      o.data[rev(2)] = delayed;
+    }
+    auto error = failed(wait, write.publish());
+    check(!tenantWriteAttempt(error) && !isWriteOutcomeUnknown(error) && o.data.contains(rev(3)) &&
+        !o.revision(3).databases.contains("added") && o.revision(3).hostnames.empty(),
+        "settled correction misclassified as uncertain");
+    auto reads = o.events.size();
+    failed(wait, write.publish());
+    check(o.events.size() == reads, "resumed a settled correction");
   }
 }
 
@@ -153,8 +213,19 @@ void boundaries(kj::WaitScope& wait) {
   }
   auto write = r.registry.beginDeployment("a", update);
   r.o.writerAllowed = false;
-  failed(wait, write.publish());
+  auto refused = failed(wait, write.publish());
+  check(!tenantWriteAttempt(refused) && !isWriteOutcomeUnknown(refused), "refusal supplied a receipt");
   check(!r.o.data.contains(rev(2)) && r.o.changes.empty(), "published outside the writer fence");
+
+  auto large = storageFailure(kj::Exception::Type::FAILED, kj::str("unreadable"));
+  markTenantRevisionUnknown(large, {"a", UINT64_MAX});
+  receipt(large.clone(), UINT64_MAX);
+  for (auto invalid: {ManifestKey{"a", {}}, ManifestKey{"a", 0}, ManifestKey{"a/b", 1}}) {
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("unreadable"));
+    markTenantRevisionUnknown(error, invalid);
+    check(isStorageFailure(error) && isWriteOutcomeUnknown(error) && !tenantWriteAttempt(error),
+        "incomplete context fabricated a receipt or cleared uncertainty");
+  }
 
   Rig tool(MemberFeatures::TOOL);
   tool.seed("default");
@@ -172,6 +243,7 @@ int main() try {
   suspended(wait);
   uncertain(wait);
   late(wait);
+  corrected(wait);
   boundaries(wait);
   return 0;
 } catch (const kj::Exception& e) {
