@@ -1,3 +1,4 @@
+#include "node-grant.h"
 #include "bucket-terms.h"
 #include "append-transfer.h"
 
@@ -131,6 +132,8 @@ struct Store {
     return page;
   }
   std::function<kj::Promise<void>()> marker = [] { return kj::READY_NOW; };
+  std::function<kj::Promise<bool>(TermChecks::Attempt)> grant =
+      [](TermChecks::Attempt write) { return write(); };
   template <class Codec = Records>
   auto terms(Codec codec = {}, Member owner = self) {
     return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, {
@@ -146,7 +149,7 @@ struct Store {
       },
       [this](const TermRecord& term) { return term.instance != "instance" || (stopped && term.number == 9); },
       [this](AlarmLocator locator) { return confirm(std::move(locator)); },
-      [this] { return queued(); }
+      [this] { return queued(); }, grant
     });
   }
 };
@@ -863,6 +866,33 @@ void releases(kj::WaitScope& wait) {
   }
 }
 
+void watchedCreate(kj::WaitScope& wait) {
+  Store store;
+  auto delayed = kj::newPromiseAndFulfiller<void>();
+  store.grant = [&](TermChecks::Attempt send) -> kj::Promise<bool> {
+    co_await kj::mv(delayed.promise);
+    co_return co_await send();
+  };
+  auto queued = store.terms();
+  auto pending = queued.createTerm(proposal(), original, {});
+  expect(!pending.poll(wait) && !store.membershipReads && !store.writes, "dispatch outside grant");
+  ++store.current.back().nodeEpoch;
+  delayed.fulfiller->fulfill();
+  expect(pending.wait(wait) == Creation::STALE_MEMBERSHIP && !store.writes,
+      "used membership from before the namespace read");
+
+  store.current = original;
+  store.grant = [](TermChecks::Attempt send) -> kj::Promise<bool> {
+    KJ_REQUIRE(co_await send());
+    co_return false;  // deletion noticed during the post-create read
+  };
+  auto revoked = store.terms();
+  rejected(revoked.createTerm(proposal(), original, {}), wait);
+  rejected(revoked.createStart(shard, 9, Start::OPEN), wait);
+  expect(store.writes == 1 && !store.bucket.contains(name(9, EpochKey::START)),
+      "OPEN after revoked namespace");
+}
+
 void fenced(kj::WaitScope& wait) {
   Store store;
   auto terms = store.terms();
@@ -915,5 +945,6 @@ int main() {
   returningPartner(wait);
   joinAfterDispatch(wait);
   releases(wait);
+  watchedCreate(wait);
   fenced(wait);
 }

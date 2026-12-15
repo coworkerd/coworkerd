@@ -68,6 +68,10 @@ struct TermChecks {
   // When the adapter queues fresh creates, wait here. The store must
   // dispatch createOnce immediately after the final membership check.
   std::function<kj::Promise<void>()> waitToDispatch = nullptr;
+  // The shared NamespaceDispatch watches the entire conditional create,
+  // including its final member check, uncertain reply and namespace reread.
+  using Attempt = std::function<kj::Promise<bool>()>;
+  std::function<kj::Promise<bool>(Attempt)> grant;
 };
 
 // docs/durable-data-format.md §§6.1–6.5. Objects is the node's ObjectStore
@@ -126,17 +130,33 @@ public:
     EpochKey target{shard, proposal.number, EpochKey::TERM};
     std::string winner;
     if (expected) {
-      // Own the proposal's snapshot across queueing. The live view may
-      // have changed since TermStore::membershipCurrent returned.
-      if (!(co_await compareMembers({expected->begin(), expected->end()}, true))) {
-        co_return Creation::STALE_MEMBERSHIP;
+      // The dispatch can suspend during registration checks. Compare
+      // membership and partner eligibility inside its callback so both
+      // still describe the instant of dispatch.
+      std::vector<Member> snapshot(expected->begin(), expected->end());
+      Creation result = Creation::CONFLICT;
+      KJ_REQUIRE(bool(checks.grant), "missing namespace grant");
+      auto send = [&]() -> kj::Promise<bool> {
+        if (!(co_await compareMembers(std::move(snapshot), true))) {
+          result = Creation::STALE_MEMBERSHIP;
+          co_return false;
+        }
+        if (checkPartners && !checkPartners()) {
+          result = Creation::STALE_PARTNERS;
+          co_return false;
+        }
+        KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
+        winner = co_await create(target, bytes);
+        co_return winner == bytes;
+      };
+      // Keep the coroutine closure here even when a synchronous grant
+      // drops its std::function as soon as the attempt returns a promise.
+      bool granted = co_await checks.grant(std::ref(send));
+      if (!granted) {
+        KJ_REQUIRE(result != Creation::CONFLICT || (!winner.empty() && winner != bytes),
+            "namespace withdrawn during creation");
+        co_return result;
       }
-      // A returning peer can reconnect during either wait without
-      // changing its membership epoch. Use the term module's live plan
-      // here and never re-evaluate it after dispatch or on read-back.
-      if (checkPartners && !checkPartners()) co_return Creation::STALE_PARTNERS;
-      KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
-      winner = co_await create(target, bytes);
     } else {
       // An exact retry only probes the original key. Never recreate a
       // missing term after cleanup, even with an identical nonce.
