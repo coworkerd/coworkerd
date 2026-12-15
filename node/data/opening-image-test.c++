@@ -2,6 +2,7 @@
 #include "ox-local.h"
 
 #include <kj/compat/http.h>
+#include <kj/thread.h>
 
 #include <algorithm>
 #include <fcntl.h>
@@ -116,7 +117,9 @@ struct Test {
   kj::HttpServer server;
   kj::Promise<void> serve;
   ObjectStoreConfig config;
-  std::vector<std::jthread> workers;
+  // A KJ fulfiller has a potentially throwing destructor. libstdc++
+  // requires noexcept destruction for its std::thread state.
+  std::vector<kj::Own<kj::Thread>> workers;
   OpenScratch scratch{4u << 20, 2u << 20};
   ShardOpenings holder{{db.object.namespaceId, 0}, 1, term};
   ProbeSlot slot;
@@ -152,14 +155,14 @@ struct Test {
       }
     }
     auto pair = kj::newPromiseAndCrossThreadFulfiller<std::shared_ptr<const ReplayReply>>();
-    workers.emplace_back([job, config = config, done = kj::mv(pair.fulfiller)]() mutable {
+    workers.push_back(kj::heap<kj::Thread>([job, config = config, done = kj::mv(pair.fulfiller)]() mutable {
       try {
         done->fulfill(replayDatabase(*job, std::move(config), std::filesystem::temp_directory_path(),
             [] { return true; }));
       } catch (...) {
         done->reject(kj::getCaughtExceptionAsKj());
       }
-    });
+    }));
     auto result = co_await pair.promise;
     if (pause) {
       pending = job->attempt;
