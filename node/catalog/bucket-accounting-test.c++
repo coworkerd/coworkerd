@@ -184,6 +184,72 @@ void discovery(kj::WaitScope& wait) {
   check(!read() && store.bounds.empty(), "accepted an oversized combined page");
 }
 
+void storageReads(kj::WaitScope& wait) {
+  StorageUsageReader reader("x", "here");
+  const auto& view = reader.contributions();
+  const OwnerFact sample{"peer", false, OwnerSample{1, 1, 7}}, retired{"peer", true, {}};
+  auto publish = [&](OwnerFact owner) {
+    reader.refresh([&](std::string tenant, uint64_t ticket) -> kj::Promise<StorageFacts> {
+      co_return StorageFacts{tenant, ticket, true, {owner}};
+    }).wait(wait);
+  };
+  publish(sample);
+  check(view.atCommit(3).bytes == 10 && view.atCommit(3).complete, "lost first storage observation");
+  for (unsigned step = 0; step < 5; ++step) {
+    auto failed = reader.refresh([&](std::string tenant, uint64_t ticket) -> kj::Promise<StorageFacts> {
+      if (step == 0) failStorage("owner discovery failed");
+      StorageFacts bad{tenant, ticket, true, {{"other", false, OwnerSample{1, 2, 90}}}};
+      if (step == 1) bad.tenant = "y";
+      if (step == 2) ++bad.discovery;
+      if (step == 3) bad.owners.push_back({"bad/id", false, {}});
+      if (step == 4) bad.owners.front().retired = true;
+      co_return std::move(bad);
+    });
+    bool rejected = false;
+    try { failed.wait(wait); } catch (const kj::Exception&) { rejected = true; }
+    check(rejected && !view.atCommit(3).complete && view.atCommit(3).bytes == 10 &&
+        view.peerCount() == 1, "failed storage read updated the estimate or left it complete");
+    publish(sample);
+  }
+
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  uint64_t first = 0;
+  auto held = reader.refresh([&](std::string tenant, uint64_t ticket) -> kj::Promise<StorageFacts> {
+    first = ticket;
+    co_await gate.promise;
+    co_return StorageFacts{tenant, ticket, true, {sample}};
+  });
+  check(!held.poll(wait) && first, "read did not take a ticket before waiting");
+  // An otherwise valid reply carrying a different in-flight ticket must
+  // consume only the failing read's own ticket.
+  auto crossed = reader.refresh([&](std::string tenant, uint64_t) -> kj::Promise<StorageFacts> {
+    co_return StorageFacts{tenant, first, true, {sample}};
+  });
+  bool rejected = false;
+  try { crossed.wait(wait); } catch (const kj::Exception&) { rejected = true; }
+  check(rejected && !view.atCommit(3).complete, "consumed a sibling ticket");
+  {
+    auto abandoned = reader.refresh([](std::string, uint64_t) -> kj::Promise<StorageFacts> {
+      return kj::NEVER_DONE;
+    });
+    check(!abandoned.poll(wait), "expected a suspended read");
+    publish(retired);
+    gate.fulfiller->fulfill();
+    held.wait(wait);
+    check(view.peerCount() == 1 && view.atCommit(3).bytes == 3 && view.atCommit(3).complete,
+        "a late reply revived a retired contribution");
+  }
+  check(view.peerCount() == 0 && view.atCommit(3).complete,
+      "cancelled or failed ticket prevented reclamation or overrode a later read");
+  {
+    auto abandoned = reader.refresh([](std::string, uint64_t) -> kj::Promise<StorageFacts> {
+      return kj::NEVER_DONE;
+    });
+    check(!abandoned.poll(wait), "expected an outstanding final read");
+  }
+  check(!view.atCommit(3).complete, "cancellation left the latest observation complete");
+}
+
 void capacity(kj::WaitScope& wait) {
   Pages store;
   Source<Pages> source(store);
@@ -205,5 +271,6 @@ int main() {
   auto io = kj::setupAsyncIo();
   transport(io);
   discovery(io.waitScope);
+  storageReads(io.waitScope);
   capacity(io.waitScope);
 }

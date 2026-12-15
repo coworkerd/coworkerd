@@ -4,6 +4,8 @@
 #include "state/usage-retention.h"
 #include "tenant-accounting.h"
 
+#include <kj/debug.h>
+
 #include <utility>
 
 namespace coworkerd::catalog {
@@ -74,5 +76,38 @@ inline kj::Promise<bool> flushUsageBatch(TenantAccounting& ledger, size_t limit)
   }
   co_return ok;
 }
+
+// One per tenant on the control loop. Cancel reads before dropping this
+// view. The reader starts discovery on invocation and returns the same
+// tenant and ticket with the membership, retirement and publication facts.
+class StorageUsageReader {
+public:
+  StorageUsageReader(std::string tenant, std::string local)
+      : tenant(std::move(tenant)), view(this->tenant, std::move(local)) {}
+  KJ_DISALLOW_COPY_AND_MOVE(StorageUsageReader);
+
+  template <typename Read>
+  kj::Promise<void> refresh(Read read) {
+    StorageFacts failed{tenant, 0, false, {}};
+    bool delivered = false;
+    failed.discovery = view.startRead();
+    // Cancellation and malformed replies must also release the ticket.
+    // Never apply the peer list of a failed read.
+    KJ_DEFER(if (!delivered) view.refresh(failed));
+    auto facts = co_await read(tenant, failed.discovery);
+    requireStorage(facts.tenant == tenant && facts.discovery == failed.discovery,
+        "wrong storage usage read");
+    for (const auto& owner: facts.owners)
+      requireStorage(!owner.retired || !owner.sample, "retired node reported a sample");
+    view.refresh(facts);
+    delivered = true;
+  }
+
+  const StorageContributions& contributions() const { return view; }
+
+private:
+  const std::string tenant;
+  StorageContributions view;
+};
 
 }  // namespace coworkerd::catalog
