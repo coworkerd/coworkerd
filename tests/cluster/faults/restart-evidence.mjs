@@ -4,10 +4,10 @@ import { replay } from './restart-replay.mjs';
 // Select actual observations, never controller actions such as arming or
 // releasing a hold. Use the whole restart interval, including early opens.
 function observations(events, position) {
-  // OX assigns a distinct position to each range. Its parent binds
-  // even a metadata probe to the database and first-open attempt.
+  // OX gives each LIST page and range its own position. The parent
+  // binds even a metadata probe to the database and first-open attempt.
   return events.filter(e => ['observe', 'reach', 'client'].includes(e.action) &&
-    (e.step.position === position || (e.step.operation === 'read' && e.detail.parent === position)));
+    (e.step.position === position || (['listing', 'read'].includes(e.step.operation) && e.detail.parent === position)));
 }
 
 function one(events, operation) {

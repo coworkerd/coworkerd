@@ -73,6 +73,7 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     const database = prefix ? 'alarm' : 'root';
     const record = (operation, data) => barriers.observe(step(operation, database), { ...current, ...data });
     record('first-open', { trigger: prefix ? 'alarm' : 'request' });
+    barriers.observe(step('listing', database + '/list/1'), { ...current, parent: database, openAttempt: 1 });
     function range(key, begin, end) {
       barriers.observe(step('read', database + '/' + key + '/' + begin), {
         ...current, parent: database, openAttempt: 1, key, begin, end,
@@ -132,7 +133,9 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
   assert.throws(() => check(replace('first-open', { trigger: 'alarm' })), /alarm/);
   assert.throws(() => check(change(events, 'result', e => ({ ...e, step: { ...e.step, attempt: 2 } }))), /attempt/);
   assert.throws(() => check(replace('read', { openAttempt: 2 })), /wrong read attempt/);
-  assert.throws(() => checkCold(replace('read', { parent: 'cold' }), 'cold'), /cold database touched/);
+  for (const op of ['read', 'listing']) {
+    assert.throws(() => checkCold(replace(op, { parent: 'cold' }), 'cold'), /cold database touched/);
+  }
   assert.throws(() => check(replace('read', { end: 206 })), /downloaded cached/);
   assert.throws(() => check(replace('first-open', { instance: 'old' })), /wrong process/);
   assert.throws(() => check(replace('serve', { term: 7n })), /wrong term/);
