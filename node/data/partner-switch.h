@@ -37,6 +37,10 @@ public:
 
   void stopping() const { refresh.stopping(); }
 
+  // A rival can win before a planned drain even starts. Stop just the
+  // original streams, without publishing a release or adopting a plan.
+  void displaced() { ensureStopped(refresh.open); }
+
   PartnerGrowth growth(TermStore& store) {
     return checkPartnerGrowth(store, *this, refresh.open, sample());
   }

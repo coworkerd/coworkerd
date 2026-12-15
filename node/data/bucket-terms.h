@@ -88,6 +88,21 @@ public:
       : objects(objects), codecs(std::move(codecs)), shard(std::move(shard)),
         member(std::move(member)), checks(std::move(checks)) {}
 
+  // A partner change can return SUPERSEDED for a stale plan as well
+  // as a lost term. Report conclusive bucket evidence in the same turn
+  // that reads it. The two records live throughout this attempt.
+  struct Change {
+    const TermRecord& open;
+    const TermRecord& next;
+    bool& dispatched;
+    std::function<void()> lost;
+
+    void closed(uint64_t number) const {
+      if (number == open.number || number == next.number) lost();
+    }
+  };
+  void observeChange(Change observer) { change.emplace(std::move(observer)); }
+
   kj::Promise<bool> active(Shard scope) override {
     requireScope(scope);
     auto result = co_await checks.active();
@@ -104,8 +119,19 @@ public:
   kj::Promise<std::optional<TermRecord>> latest(Shard scope) override {
     requireScope(scope);
     auto highest = co_await highestNumber();
+    // After an uncertain dispatch an empty probe cannot authorize
+    // another conditional create. A late winner can still appear.
+    if (change) {
+      auto minimum = change->dispatched ? change->next.number : change->open.number;
+      KJ_REQUIRE(highest >= minimum, "missing current or unresolved partner term");
+    }
     if (!highest) co_return std::nullopt;
-    co_return co_await readTerm(highest);
+    auto latest = co_await readTerm(highest);
+    if (change) {
+      if (latest == change->next) change->dispatched = true;
+      else if (latest != change->open) change->lost();
+    }
+    co_return latest;
   }
 
   kj::Promise<std::optional<TermRecord>> previous(Shard scope, uint64_t before) override {
@@ -150,6 +176,7 @@ public:
         }
         KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
         winner = co_await create(target, bytes);
+        if (change && winner != bytes) change->lost();
         if (winner == bytes && checks.afterCreate) {
           co_await checks.afterCreate(proposal);
           checkLive();
@@ -172,7 +199,10 @@ public:
     // Later joins do not invalidate the dispatched winner. Compare the
     // complete original bytes, including the nonce and unknown fields.
     KJ_REQUIRE(!fenced(proposal), "term fenced during creation");
-    if (winner != bytes) co_return Creation::CONFLICT;
+    if (winner != bytes) {
+      if (change) change->lost();
+      co_return Creation::CONFLICT;
+    }
     matched = std::move(proposal);
     co_return Creation::MATCH;
   }
@@ -207,6 +237,7 @@ public:
     auto winner = co_await create({scope, number, EpochKey::START}, codecs.encodeStart(intent));
     auto result = codecs.decodeStart(winner);
     KJ_REQUIRE(result.has_value(), "invalid term start");
+    if (change && *result == Start::VOID) change->closed(number);
     co_return *result;
   }
 
@@ -218,6 +249,7 @@ public:
     requireStorage(response.status == 200, "cannot read term start");
     auto value = codecs.decodeStart(response.bytes);
     KJ_REQUIRE(value.has_value(), "invalid term start");
+    if (change && *value == Start::VOID) change->closed(number);
     co_return value;
   }
 
@@ -233,6 +265,7 @@ public:
     auto record = co_await readTerm(number);
     KJ_REQUIRE(record.owner.nodeId == release->owner.nodeId && record.owner.nodeEpoch == release->owner.nodeEpoch,
         "release belongs to another owner");
+    if (change) change->closed(number);
     co_return release;
   }
 
@@ -250,6 +283,7 @@ private:
   Member member;
   TermChecks checks;
   std::optional<TermRecord> matched;
+  std::optional<Change> change;
 
   kj::Promise<uint64_t> highestNumber() {
     Progress progress;
@@ -277,6 +311,7 @@ private:
   kj::Promise<void> checkCandidate(const TermRecord& claim) {
     KJ_REQUIRE(!fenced(claim), "fenced OPEN candidate");
     auto current = co_await highestNumber();
+    if (change && current > claim.number) change->lost();
     KJ_REQUIRE(current == claim.number, "superseded OPEN candidate");
     auto bytes = co_await read(key(EpochKey{shard, current, EpochKey::TERM}));
     KJ_REQUIRE(bytes == codecs.encodeTerm(claim), "different OPEN candidate");
@@ -322,10 +357,18 @@ private:
     auto name = key(target);
     checkLive();
     bool created = false;
+    bool proposal = change && target.kind == EpochKey::TERM;
+    if (proposal) {
+      KJ_REQUIRE(!change->dispatched, "partner term already sent");
+      change->dispatched = true;
+    }
     try {
       created = (co_await objects.createOnce(name, bytes)).created;
     } catch (const kj::Exception& error) {
-      if (!isWriteOutcomeUnknown(error)) throw;
+      if (!isWriteOutcomeUnknown(error)) {
+        if (proposal) change->dispatched = false;
+        throw;
+      }
     }
     checkLive();
     if (created) co_return std::move(bytes);

@@ -355,6 +355,101 @@ void guardedSwitches(kj::WaitScope& wait) {
   }
 }
 
+void displacedSwitch(kj::WaitScope& wait) {
+  for (std::string_view fault: {"earlier", "released", "foreign", "read-back", "void", "higher"}) {
+    Switching f;
+    auto request = f.proposal();
+    auto terms = f.terms();
+    unsigned losses = 0;
+    bool dispatched = false;
+    terms.observeChange({f.old, request.next, dispatched, [&] {
+      ++losses;
+      f.owner.displaced();
+    }});
+    if (fault == "earlier") {
+      auto rival = request.next;
+      rival.nonce = std::string(32, 'c');
+      f.store.listed = 2;
+      f.store.bucket[name(2)] = f.codec.encodeTerm(rival);
+    } else if (fault == "released" || fault == "foreign") {
+      auto member = self;
+      if (fault == "foreign") ++member.nodeEpoch;
+      f.store.bucket[name(1, EpochKey::RELEASED)] = encodeRelease({shard, 1, member}, f.codec.format);
+    } else if (fault == "read-back") {
+      f.store.listed = 2;
+      auto bytes = f.codec.encodeTerm(request.next) + " ";
+      expect(f.codec.decodeTerm(bytes) == request.next, "expected the same parsed term");
+      f.store.bucket[name(2)] = std::move(bytes);
+    } else if (fault == "void") {
+      f.store.onWrite = [&]() -> kj::Promise<void> {
+        f.store.listed = 2;
+        if (f.store.writes == 2) f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
+        co_return;
+      };
+    } else {
+      f.store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+        f.store.listed = 3;
+        co_return clue;
+      };
+    }
+    auto result = f.owner.change(terms, request);
+    if (fault == "foreign" || fault == "higher") {
+      rejected(kj::mv(result), wait);
+    } else {
+      expect(result.wait(wait).status == Takeover::SUPERSEDED, "served after displacement");
+    }
+    bool lost = fault != "foreign";
+    expect(losses == unsigned(lost) && f.worker.stops == unsigned(lost),
+        "did not fence once on conclusive evidence");
+    expect(f.store.writes == (fault == "void" ? 2u : fault == "higher" ? 1u : 0u),
+        "sent after observing displacement");
+  }
+}
+
+void uncertainSwitch(kj::WaitScope& wait) {
+  for (bool cancel: {false, true}) {
+    Switching f;
+    auto request = f.proposal();
+    bool dispatched = false;
+    auto bind = [&] {
+      auto terms = f.terms();
+      terms.observeChange({f.old, request.next, dispatched, [] {
+        throw std::runtime_error("mistook uncertainty for a competing term");
+      }});
+      return terms;
+    };
+    f.store.onWrite = [] { return kj::READY_NOW; };
+    f.store.mode = Store::FAILED;
+    auto first = bind();
+    rejected(f.owner.change(first, request), wait);
+    expect(!dispatched && f.worker.stops == 1, "definite failure prevented dispatch");
+    f.store.mode = Store::IN_FLIGHT;
+    if (cancel) {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      f.store.onWrite = [&] { return kj::mv(gate.promise); };
+      auto attempt = f.owner.change(first, request);
+      expect(!attempt.poll(wait), "cancel missed in-flight term");
+    } else {
+      rejected(f.owner.change(first, request), wait);
+    }
+    expect(dispatched && f.store.writes == 2, "forgot dispatched partner term");
+    f.store.mode = Store::NORMAL;
+    f.store.onWrite = [] { return kj::READY_NOW; };
+    auto retry = bind();
+    auto drains = f.worker.drains;
+    rejected(f.owner.change(retry, request), wait);
+    expect(f.store.writes == 2 && dispatched && f.worker.drains == drains,
+        "restarted a drain or recreated a term after an empty probe");
+    f.store.bucket[name(2)] = f.codec.encodeTerm(request.next);
+    f.store.listed = 2;
+    f.view.members.push_back({"joined", 55});
+    expect(f.owner.change(retry, request).wait(wait).status == Takeover::OPEN &&
+        f.store.writes == 3 && f.worker.stops == 1 &&
+        f.store.bucket.at(name(2, EpochKey::START)) == f.codec.encodeStart(Start::OPEN),
+        "failed to resume the original term after a late reply");
+  }
+}
+
 void retainedSwitch(kj::WaitScope& wait) {
   Switching f;
   auto terms = f.terms();
@@ -1835,6 +1930,8 @@ int main() {
   returningPartner(wait);
   bucketMembers();
   guardedSwitches(wait);
+  displacedSwitch(wait);
+  uncertainSwitch(wait);
   retainedSwitch(wait);
   liveDrain(wait);
   linkNotices();

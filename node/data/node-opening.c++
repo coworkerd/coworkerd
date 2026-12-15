@@ -144,11 +144,23 @@ kj::Promise<Takeover> NodePartners::change() {
   changing = true;
   KJ_DEFER(changing = false);
   auto terms = store();
+  auto stepBack = [this] {
+    // Delayed evidence for an old attempt cannot revoke its successor.
+    if (!active()) return;
+    transition.displaced();
+    if (active()) grant->release(held->term);
+  };
+  terms.observeChange({original, pending->next, dispatched, stepBack});
   auto result = co_await transition.change(terms, *pending);
   if (result.status != Takeover::OPEN) {
-    // INELIGIBLE precedes dispatch. A failed or cancelled create instead
-    // leaves the exact original bytes for read-back, even after a join.
-    if (result.status == Takeover::INELIGIBLE) {
+    if (result.status == Takeover::NAMESPACE_GONE) stepBack();
+    // A failed or cancelled create leaves the original bytes for
+    // read-back. A stale selection can be replaced while we still own
+    // the shard. Never undo an existing drain to do so.
+    if (!active()) {
+      pending.reset();
+    } else if (!dispatched && (result.status == Takeover::INELIGIBLE ||
+        (result.status == Takeover::SUPERSEDED && !terms.fenced(pending->next)))) {
       pending.reset();
       coverage.progress(original.number, PartnerBlocker::MEMBERSHIP);
     }
