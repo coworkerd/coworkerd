@@ -14,7 +14,9 @@ void setTerm(rpc::ShardTerm::Builder out, const Shard& shard, Term term) {
   out.setTerm(term.number);
 }
 
-kj::Promise<PartnerPage> remotePage(FinishPeer& peer, const std::string& clusterId,
+}  // namespace
+
+kj::Promise<PartnerPage> requestFinishPage(FinishPeer& peer, const std::string& clusterId,
     const TermRecord& successor, Term previous, const std::string& cursor) {
   auto call = peer.client.finishTermRequest();
   auto sender = call.initSender();
@@ -45,15 +47,15 @@ kj::Promise<PartnerPage> remotePage(FinishPeer& peer, const std::string& cluster
   co_return answer;
 }
 
-}  // namespace
-
 PartnerRound::PartnerRound(TermRecord successor, state::Bucket expected, uint32_t shardCount,
     kj::Timer& timer, kj::Duration peerTimeout, Hooks hooks)
     : PagedTermPartners([shardCount](const Object& object, const Shard& scope) {
         return object.namespaceId == scope.namespaceId && shardCount &&
             shardOf(object.objectId, shardCount) == scope.number;
       }), successor(std::move(successor)), expected(std::move(expected)), shardCount(shardCount),
-      timer(timer), peerTimeout(peerTimeout), hooks(std::move(hooks)) {}
+      timer(timer), peerTimeout(peerTimeout), hooks(std::move(hooks)) {
+  KJ_REQUIRE(bool(this->hooks.connect) != bool(this->hooks.forward), "ambiguous finish transport");
+}
 
 kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
     std::string id, Shard shard, Term previous, Term next, std::string cursor) {
@@ -69,11 +71,13 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
   KJ_DEFER(active.erase(id));
   auto saved = continuations.extract(id);
   std::optional<FinishPeer> peer;
+  ReadPage read;
   if (!cursor.empty()) {
     KJ_REQUIRE(!saved.empty() && saved.mapped().previous == previous &&
         saved.mapped().cursor == cursor, "unrelated partner continuation");
     peer = std::move(saved.mapped().peer);
-  } else if (id != successor.owner.nodeId) {
+    read = std::move(saved.mapped().read);
+  } else if (id != successor.owner.nodeId && !hooks.forward) {
     try {
       peer.emplace(co_await timer.timeoutAfter(peerTimeout, hooks.connect(id)));
     } catch (const kj::Exception&) {
@@ -91,7 +95,12 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
   try {
     if (peer) {
       page = co_await timer.timeoutAfter(peerTimeout,
-          remotePage(*peer, expected.clusterId, successor, previous, cursor));
+          requestFinishPage(*peer, expected.clusterId, successor, previous, cursor));
+    } else if (id != successor.owner.nodeId) {
+      if (cursor.empty()) read = hooks.forward(id);
+      KJ_REQUIRE(bool(read), "missing partner channel");
+      check();
+      page = co_await timer.timeoutAfter(peerTimeout, read(previous, cursor));
     } else {
       page = co_await hooks.local(shard, previous, next, cursor);
     }
@@ -109,7 +118,7 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
         shardOf(db.object.objectId, shardCount) == shard.number, "misplaced partner database");
   }
   if (!page.next.empty()) {
-    continuations.emplace(id, Continuation{page.next, previous, std::move(peer)});
+    continuations.emplace(id, Continuation{page.next, previous, std::move(peer), std::move(read)});
   }
   co_return std::move(page);
 }

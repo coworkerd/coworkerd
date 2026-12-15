@@ -37,6 +37,8 @@ template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStru
 template <> inline constexpr bool crossesLoops<data::OwnerInventory> = plainStruct<data::OwnerInventory>;
 
 template <> inline constexpr bool crossesLoops<data::OwnerTransfer> = plainStruct<data::OwnerTransfer>;
+template <> inline constexpr bool crossesLoops<data::FinishTransfer> = plainStruct<data::FinishTransfer>;
+template <> inline constexpr bool crossesLoops<data::FinishReply> = plainStruct<data::FinishReply>;
 template <> inline constexpr bool crossesLoops<data::TransferGate> = plainStruct<data::TransferGate>;
 template <> inline constexpr bool crossesLoops<data::TransferReply> = plainStruct<data::TransferReply>;
 
@@ -61,6 +63,25 @@ kj::Promise<data::TransferReply> DurableLogPort::transfer(std::shared_ptr<const 
     return side.dataSessions->transfer(std::move(input), std::move(gate), std::move(held));
   }, request, gate);
   KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && reply.current(), "expired delivery");
+  co_return reply;
+}
+
+kj::Promise<data::FinishReply> DurableLogPort::finishPage(std::shared_ptr<const data::FinishTransfer> request) {
+  KJ_REQUIRE(bool(dataControl) && request);
+  const auto& local = request->successor.owner;
+  auto attempt = std::make_shared<const uint8_t>(0);
+  data::TransferGate gate{dataControl->peers.ticket(local),
+      registrations.pair(local.nodeId, request->target.registration.memberId), attempt};
+  KJ_REQUIRE(gate.current(), "unregistered finish destination");
+  auto reply = co_await end.ask<data::FinishReply>(shared.toLog,
+      [](LogSide& side, std::shared_ptr<const data::FinishTransfer> input, data::TransferGate gate) {
+    KJ_REQUIRE(bool(side.dataSessions), "no log session binding");
+    auto held = [&side, epoch = input->successor.owner.nodeEpoch] {
+      return side.requestedEpoch == epoch && side.log.holdsDataEpoch(epoch);
+    };
+    return side.dataSessions->finish(std::move(input), std::move(gate), std::move(held));
+  }, request, gate);
+  KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && reply.link.current(), "expired finish page");
   co_return reply;
 }
 

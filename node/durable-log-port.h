@@ -153,6 +153,7 @@ public:
       std::shared_ptr<const data::ReplayJob>);
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
+  kj::Promise<data::FinishReply> finishPage(std::shared_ptr<const data::FinishTransfer>);
   kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
   struct LogSide;
   // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the

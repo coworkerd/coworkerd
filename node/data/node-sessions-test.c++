@@ -1,4 +1,5 @@
 #include "node-sessions.h"
+#include "node-finish.h"
 #include "owner-delivery.h"
 
 #include <capnp/message.h>
@@ -25,7 +26,12 @@ const Database db{{shard.namespaceId, std::string(64, 'b')}, 4};
 const Term term{1, 9};
 const TermRecord owner{shard, term.number, local, "left", std::string(32, 'd'), "test", 11, {}, 0, {"peer"}, 1};
 
+const std::string cursor("a\0b", 3);
+const Term previous{WRITE_GENERATION, 5};
 struct Notices {
+  unsigned incomingFinish = 0;
+  std::vector<std::string> pages;
+  bool stall = false;
   std::vector<std::vector<bool>> pieces;
   uint64_t uploaded = 0;
   enum Result { VOTE, GAP, DECLINE } result = VOTE;
@@ -77,6 +83,35 @@ struct Service final: rpc::DataPeer::Server {
     KJ_REQUIRE(from.getDestinationEpoch() == other.nodeEpoch && from.getClusterId() == bucket.clusterId.c_str());
     context.getResults().setSink(kj::heap<Sink>(notices, notices.pieces.size()));
     notices.pieces.emplace_back();
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> finishTerm(FinishTermContext context) override {
+    ++notices.incomingFinish;
+    auto params = context.getParams();
+    auto from = params.getSender();
+    KJ_REQUIRE(from.getNodeId() == "owner" && from.getNodeEpoch() == local.nodeEpoch &&
+        from.getDestinationEpoch() == other.nodeEpoch && from.getInstance() == "left" &&
+        from.getClusterId() == bucket.clusterId.c_str());
+    auto call = params.getRequest();
+    auto old = call.getPrevious(), next = call.getSuccessor();
+    for (auto scope: {old, next}) {
+      KJ_REQUIRE(scope.getNamespaceId() == shard.namespaceId.c_str() && scope.getShard() == shard.number &&
+          scope.getGeneration() == WRITE_GENERATION);
+    }
+    KJ_REQUIRE(old.getTerm() == previous.number && next.getTerm() == term.number);
+    auto raw = call.getCursor().asChars();
+    std::string incoming;
+    if (raw.size()) incoming.assign(raw.begin(), raw.size());
+    KJ_REQUIRE(incoming.empty() || incoming == cursor);
+    notices.pages.push_back(incoming);
+    if (notices.stall) return kj::NEVER_DONE;
+    if (notices.beforeReply) notices.beforeReply();
+    auto done = context.getResults().initResult().initFinished();
+    done.setPrevious(old);
+    auto entry = done.initDatabases(1)[0];
+    entry.setObjectId(db.object.objectId.c_str());
+    entry.setNumber(incoming.empty() ? 0 : db.number);
+    if (incoming.empty()) done.setNext(kj::arrayPtr(cursor.data(), cursor.size()).asBytes());
     return kj::READY_NOW;
   }
   kj::Promise<void> partnerStopping(PartnerStoppingContext context) override {
@@ -457,6 +492,124 @@ void relay(kj::WaitScope& wait) {
   refuse(db, term, 10);
 }
 
+struct Recovery: Delivery {
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  bool candidate = true;
+  unsigned resolves = 0, submissions = 0;
+  std::optional<PeerIdentity> identity = remote;
+  NodeFinish transport{timer, 2 * kj::SECONDS,
+    [](Shard, Term, Term, std::string) -> kj::Promise<PartnerPage> { KJ_UNREACHABLE; },
+    [this](const std::string& id) {
+      KJ_REQUIRE(id == other.nodeId);
+      ++resolves;
+      return identity;
+    }};
+
+  kj::Promise<FinishReply> submit(std::shared_ptr<const FinishTransfer> req) {
+    ++submissions;
+    return peers->finish(std::move(req), gate, [this] { return held; });
+  }
+  PartnerRound round() {
+    return {owner, bucket, 4, timer, transport.timeout, transport.bind(owner, bucket,
+      [&](const TermRecord& next) { return candidate && next == owner; },
+      [&](std::shared_ptr<const FinishTransfer> req) { return submit(std::move(req)); })};
+  }
+};
+
+void finish(kj::WaitScope& wait) {
+  for (unsigned change = 0; change < 5; ++change) {
+    Recovery f;
+    auto round = f.round();
+    auto old = owner;
+    old.number = previous.number;
+    old.owner = {"prior", 4};
+    old.instance = "left-cluster";
+    auto hint = kj::newPromiseAndFulfiller<void>();
+    std::vector<uint32_t> written;
+    std::vector<bool> answers;
+    auto pending = round.finish(old, owner, [&](Shard scope, Term next, std::vector<Database> page)
+        -> kj::Promise<void> {
+      KJ_REQUIRE(scope == shard && next == term && page.size() == 1 && page[0].object == db.object);
+      if (!page[0].number) co_await hint.promise;
+      written.push_back(page[0].number);
+    }, [&](const std::string& id, bool complete) {
+      KJ_REQUIRE(id == other.nodeId);
+      answers.push_back(complete);
+    });
+    KJ_REQUIRE(!pending.poll(wait) && f.notices.pages == std::vector<std::string>{""} &&
+        written.empty() && answers.empty());
+    if (change == 1) f.events.lost();
+    if (change == 2) {
+      auto missing = f.table;
+      missing.members.erase(other.nodeId);
+      f.registrations.update(missing);
+      f.delivered = f.registrations.update(f.table);
+      f.gate.registrations = f.pair();
+    }
+    if (change == 3) f.held = false;
+    if (change == 4) {
+      { auto cancelled = kj::mv(pending); }
+      hint.fulfiller->fulfill();
+      kj::evalLater([] {}).wait(wait);
+      KJ_REQUIRE(answers.empty() && written.empty() && f.notices.pages.size() == 1);
+      continue;
+    }
+    hint.fulfiller->fulfill();
+    pending.wait(wait);
+    KJ_REQUIRE(f.resolves == 1 && answers == std::vector<bool>{change == 0});
+    if (!change) {
+      KJ_REQUIRE(f.notices.pages == std::vector<std::string>({"", cursor}) &&
+          written == std::vector<uint32_t>({0, db.number}) && f.changes.size() == 1);
+    } else {
+      KJ_REQUIRE(f.notices.pages.size() == 1 && written == std::vector<uint32_t>{0});
+      if (change != 3) { KJ_REQUIRE(f.submissions == 1); }
+    }
+  }
+  for (unsigned change = 0; change < 9; ++change) {
+    Recovery f;
+    if (!change) f.identity.reset();
+    if (change == 1) f.identity->registration.memberId = "wrong";
+    if (change == 2) f.identity->registration.clusterId += "x";
+    if (change == 3) f.dialing = [&] { f.held = false; };
+    if (change == 4) f.dialing = [&] { f.attempt.reset(); };
+    if (change == 5) f.notices.beforeReply = [&] { f.held = false; };
+    if (change == 6) f.notices.beforeReply = [&] { f.attempt.reset(); };
+    if (change == 7) f.notices.beforeReply = [&] { f.events.lost(); };
+    if (change == 8) f.notices.stall = true;
+    auto round = f.round();
+    auto first = round.finishPage(other.nodeId, shard, previous, term, {});
+    if (change == 8) {
+      KJ_REQUIRE(!first.poll(wait));
+      f.timer.advanceTo(f.timer.now() + f.transport.timeout + kj::MILLISECONDS);
+    }
+    KJ_REQUIRE(!first.wait(wait) && f.notices.pages.size() == size_t(change >= 5));
+    if (change < 3) { KJ_REQUIRE(!f.submissions); }
+    reject(round.finishPage(other.nodeId, shard, previous, term, cursor), wait);
+  }
+
+  // Two valid sockets to the same node and epoch are not interchangeable.
+  Recovery one, two;
+  FinishTransfer job{owner, remote, previous, {}, {}};
+  auto call = [&](Recovery& f) { return f.submit(std::make_shared<const FinishTransfer>(job)); };
+  auto answer = call(one).wait(wait);
+  job.prior = answer.link;
+  job.cursor = answer.page.next;
+  reject(call(two), wait);
+  KJ_REQUIRE(two.notices.pages.empty() && answer.link.current());
+  job.cursor.clear();
+  reject(call(one), wait);
+  job.prior.reset();
+  job.previous.number = owner.number;
+  reject(call(one), wait);
+  job.previous = previous;
+  job.successor.owner.nodeEpoch++;
+  reject(call(one), wait);
+  job.successor = owner;
+  job.successor.instance = "other";
+  reject(call(one), wait);
+  KJ_REQUIRE(one.notices.incomingFinish == 1);
+}
+
 void notify(kj::WaitScope& wait) {
   Fixture f;
   capnp::MallocMessageBuilder message;
@@ -484,6 +637,7 @@ int main() {
   kj::WaitScope wait(loop);
   coworkerd::data::registration(wait);
   coworkerd::data::sessionLifetime(wait);
+  coworkerd::data::finish(wait);
   coworkerd::data::notify(wait);
   coworkerd::data::transfer(wait);
   coworkerd::data::relay(wait);

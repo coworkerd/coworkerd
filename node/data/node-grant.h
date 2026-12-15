@@ -8,6 +8,7 @@
 
 namespace coworkerd::data {
 
+struct NodeFinish;
 struct NodeOpen;
 struct OpenedDatabase;
 struct NodeImage;
@@ -70,6 +71,10 @@ public:
     };
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
   }
+
+  // Keep the paged partner round and the due-hint sink on CONTROL.
+  kj::Promise<Takeover> acquire(BucketMembers&, NodeClaim, NodeFinish, TermRecord,
+      std::optional<uint64_t> uploadedSoleTerm = {}, PartnerPolicy = {});
 
   // The same proposal (including its original nonce) survives retries.
   // The term module decides whether it may be created or only read back.

@@ -39,6 +39,9 @@ public:
   kj::Promise<TransferReply> transfer(std::shared_ptr<const OwnerTransfer>, TransferGate,
       std::function<bool()> held) const;
 
+  kj::Promise<FinishReply> finish(std::shared_ptr<const FinishTransfer>, TransferGate,
+      std::function<bool()> held) const;
+
   // LeavingIO supplies a borrowed wire reader. Copy its value before
   // crossing the first wait and address only the owner's original epoch.
   kj::Promise<void> notify(Member owner, PeerIdentity target, rpc::Stopping::Reader notice) const {

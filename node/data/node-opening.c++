@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "node-finish.h"
 #include "opening-image.h"
 #include "node-partners.h"
 #include "../durable-log-port.h"
@@ -77,6 +78,29 @@ TermChecks NodeClaim::checks() const {
   result.waitToDispatch = waitToDispatch;
   result.afterCreate = afterCreate;
   return result;
+}
+
+kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim, NodeFinish transport,
+    TermRecord proposal, std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy policy) {
+  auto current = [this, &proposal, fenced = claim.checks().fenced] {
+    return live() && canAcquire(proposal) && !stopped(proposal) && !fenced(proposal);
+  };
+  auto& bucket = node->peers.bucket();
+  auto hooks = transport.bind(proposal, bucket, [&](const TermRecord& candidate) {
+    return proposal == candidate && current();
+  }, [this](std::shared_ptr<const FinishTransfer> request) {
+    return node->port.finishPage(std::move(request));
+  });
+  PartnerRound round(proposal, bucket, record.shards, transport.timer, transport.timeout, std::move(hooks));
+  auto hints = makeHintStore(objects, state::formatOnlyBody(bucket.format), current,
+      record.shards, claim.revocations);
+  auto due = [&](Shard scope, Term successor, std::vector<Database> page) -> kj::Promise<void> {
+    KJ_REQUIRE(scope == shard && (successor == Term{WRITE_GENERATION, proposal.number}) && current(),
+        "obsolete partner hint page");
+    co_await markDue(*hints, std::move(scope), successor, std::move(page), record.shards, current);
+    KJ_REQUIRE(current(), "lost takeover while marking partner hints");
+  };
+  co_return co_await acquire(members, std::move(claim), round, proposal, std::move(due), uploadedSoleTerm, policy);
 }
 
 void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const TermRecord& proposal,

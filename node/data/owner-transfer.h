@@ -20,6 +20,27 @@ struct OwnerTransfer {
   std::variant<Append, PartnerPosition> message;
 };
 
+// Only LOG holds the live socket. CONTROL must present its original
+// weak token when asking for another page, even within one epoch.
+struct FinishLink {
+  std::weak_ptr<const PeerEvent> connection;
+  PeerRegistrations::Pair registrations;
+  bool current() const { return !connection.expired() && registrations.current(); }
+};
+
+struct FinishTransfer {
+  TermRecord successor;
+  PeerIdentity target;
+  Term previous;
+  std::string cursor;
+  std::optional<FinishLink> prior;
+};
+
+struct FinishReply {
+  PartnerPage page;
+  FinishLink link;
+};
+
 struct TransferGate {
   std::weak_ptr<const Member> epoch;
   PeerRegistrations::Pair registrations;
