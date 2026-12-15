@@ -2424,7 +2424,10 @@ void trialSources(kj::WaitScope& wait) {
   }
   proposed.workers.at("site").active->limits = {29, 256};
   auto pin = versionPin(readDefinition(site));
-  auto prepare = [&](Manifest m, VersionPin p) { return n.live.trial(p, std::move(m), {7, 64}, {}); };
+  Gateway gateway(n);
+  GatewayIngress& control = gateway.ingress;
+  check(control.manifestReadBudget() == ManifestLimits{}.encodedBytes, "trial lost manifest read limit");
+  auto prepare = [&](Manifest m, VersionPin p) { return control.trial(std::move(p), std::move(m)); };
   auto refused = [&](Manifest m, VersionPin p) {
     check(std::holds_alternative<Refusal>(prepare(std::move(m), p).wait(wait)), "invalid trial admitted");
   };
@@ -2678,6 +2681,8 @@ void policySources(kj::WaitScope& wait) {
       parent->startFixed(0 * kj::SECONDS);
       return PreparedBinding{std::move(child)};
     }
+    uint64_t manifestReadBudget() const override { KJ_UNREACHABLE; }
+    kj::Promise<Received> trial(VersionPin, Manifest) override { KJ_UNREACHABLE; }
     kj::Promise<Received> receive(std::string, SharedVersionPins) override { KJ_UNREACHABLE; }
     kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
         kj::HttpService::Response&, double) override { KJ_UNREACHABLE; }
@@ -3037,7 +3042,27 @@ void workerLoads(kj::WaitScope& wait) {
     check(read("check").body == expected, "lost live probe");
   }
   refuse([&] { read("check"); });
+  using Trial = WorkerLoads::Probe::Trial;
+  refuse([&] { WorkerLoads::Probe bad(loads, Trial{}, "", "process", 12, 20, source); });
+  refuse([&] { WorkerLoads::Probe bad(loads, Trial{}, "trial", "", 12, 20, source); });
+  refuse([&] { WorkerLoads::Probe bad(loads, Trial{}, "trial", "process", 12, 20, {}); });
+  {
+    WorkerLoads::Probe trial(loads, Trial{}, "trial", "process", 12, 20, source);
+    refuse([&] { WorkerLoads::Probe duplicate(loads, Trial{}, "trial", "process", 12, 20, source); });
+    refuse([&] { WorkerLoads::Probe duplicate(loads, "trial", "call", "process", 12, 20, source); });
+    refuse([&] { read("trial", "wrong"); });
+    refuse([&] { read("trial", "process", "11"); });
+    refuse([&] { read("trial", "process", "12", 20); });
+    auto wrong = pin;
+    wrong.contentHash = source->bound().pin.contentHash;
+    refuse([&] { loads.fetch("trial", wrong, "process", "12", 19); });
+    auto reply = read("trial");
+    check(leases.records().empty() && reply.invocationId == "trial" && reply.body == expected,
+        "trial published an execution or changed its callback");
+  }
+  refuse([&] { read("trial"); });
   auto first = publish(12);
+  refuse([&] { WorkerLoads::Probe collision(loads, Trial{}, "call", "process", 12, 23, source); });
   refuse([&] { WorkerLoads::Probe collision(loads, "call", "other", "process", 12, 23, source); });
   refuse([&] { read("check"); });
   auto reply = read("call");

@@ -68,6 +68,8 @@ public:
   }
 
   using Received = std::variant<ReceivedWorker, Refusal>;
+  virtual uint64_t manifestReadBudget() const = 0;
+  virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) = 0;
   virtual kj::Promise<Received> receive(
       std::string worker, SharedVersionPins pins) = 0;
 

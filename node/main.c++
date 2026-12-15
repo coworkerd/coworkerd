@@ -4413,10 +4413,16 @@ public:
     return serverConfig.serverId + "." + epoch() + "-trial-" + std::to_string(nextTrialSequence++);
   }
   OpenEvent openTrial(const VersionDefinition& version, const std::shared_ptr<coworkerd::ProcessCall>& process,
-      const std::string& invocationId, double deadline, const coworkerd::WorkerLimits* limits = nullptr) {
+      const std::string& invocationId, double deadline, const coworkerd::WorkerLimits* limits,
+      const std::shared_ptr<const WorkerSource>& source, std::optional<WorkerLoads::Probe>& probe) {
+    if (source) {
+      KJ_REQUIRE(workerLoads.has_value() && !limits && !probe, "invalid catalog trial");
+      probe.emplace(*workerLoads, WorkerLoads::Probe::Trial{}, invocationId, process->processId,
+          process->generation, deadline, source);
+    }
     auto descriptor = encodeDescriptor(version, invocationId, invocationId, 0, 0, 0, deadline,
         std::make_shared<const VersionPins>(), *process, serverConfig.serverId, "", true,
-        false, {}, false, nullptr, nullptr, {}, nullptr, limits);
+        false, {}, false, nullptr, nullptr, {}, nullptr, limits, source.get());
     process->workerId = version.workerId; process->versionId = version.versionId;
     process->invocationId = invocationId; process->treeId = invocationId;
     return runtime.open(process, descriptor, version.definitionHash);
@@ -11615,8 +11621,10 @@ struct TrialRequest {
   uint64_t revision = 0;
   uint32_t timeoutMs = 5000;
   bool routed = false;
-  // Worker and tenant inheritance is resolved by the control plane; zero uses the node default.
+  // File-backed trials carry explicit limits. Catalog trials derive them
+  // from the private edit and its selected binding closure.
   std::optional<coworkerd::WorkerLimits> limits;
+  std::optional<coworkerd::state::Manifest> edit;
 };
 
 class TrialService final {
@@ -11697,10 +11705,11 @@ private:
 
   kj::Promise<std::string> probe(const VersionDefinition& version,
       const std::shared_ptr<coworkerd::ProcessCall>& process, const std::string& invocationId,
-      double deadline, const coworkerd::WorkerLimits* limits) {
+      double deadline, const coworkerd::WorkerLimits* limits, std::shared_ptr<const WorkerSource> source) {
+    std::optional<WorkerLoads::Probe> load;
     auto opened = [&] {
       try {
-        return server.openTrial(version, process, invocationId, deadline, limits);
+        return server.openTrial(version, process, invocationId, deadline, limits, source, load);
       } catch (const ProcessUnavailable& error) {
         // Nothing was sent (the secret dictionary could not take the values): this node's condition, not the code's.
         auto failure = KJ_EXCEPTION(DISCONNECTED, "not sent", error.reason.c_str());
@@ -11736,62 +11745,90 @@ private:
     double waitMs = 0, codeMs = 0, probeMs = 0, loadMs = -1;
     std::vector<std::string> secrets, variables;
 
-    // The definition by its hash: this Server's index, else (with the
-    // content hash) the object store, where it is published before its
-    // key; else wait for this Server's view to apply the key. A version
-    // with secrets also waits for the view to reach the revision the tool
-    // read (the values it validated reach the runtime with the definition);
-    // a version without needs nothing else from the view. A revision this
-    // Server has not applied yet makes it read the desired state at once
-    // rather than at its next poll -- also when the definition is not found:
-    // a view behind the tool's may still name the label with another
-    // definition (a tenant deleted and created again since this Server's last
-    // poll), which refuses the fetch until the view forgets it, so the fetch
-    // is tried again after that read. Normally all of this takes
-    // milliseconds; a Server cut off from the object store gives up after
-    // VIEW_WAIT_MS, so that the tool soon tries another.
-    const double viewDeadline = std::min(deadline, started + VIEW_WAIT_MS);
     std::shared_ptr<const VersionDefinition> version;
+    std::shared_ptr<const WorkerSource> source;
+    std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
     std::string waiting;
-    bool fetched = false, refreshed = false;
-    while (true) {
-      version = server.definitionByHash(request.definitionHash);
-      if (!version && !request.contentHash.empty() && !fetched) {
-        fetched = true;
-        std::string reason;
-        version = co_await server.resolveVersion({request.workerId, request.versionId, request.contentHash,
-            request.definitionHash}, viewDeadline, reason);
+    auto* catalog = server.catalogIngress();
+    if (request.edit.has_value() != (catalog != nullptr) || (catalog && request.limits)) {
+      waiting = "the matching deployment";
+    } else if (catalog) {
+      waiting = "a verified tenant proposal";
+      VersionPin pin{request.workerId, request.versionId, request.contentHash, request.definitionHash};
+      auto computation = request.edit->computation;
+      try {
+        auto prepared = co_await timer.timeoutAfter(micros(deadline - monotonicTimeMs()) * kj::MICROSECONDS,
+            catalog->trial(pin, std::move(*request.edit)));
+        auto result = std::get_if<coworkerd::catalog::ReceivedWorker>(&prepared);
+        if (result && result->placement && result->source && result->source->bound().pin == pin &&
+            result->source->tenant()->manifest.revision == request.revision &&
+            result->source->tenant()->manifest.computation == computation && monotonicTimeMs() < deadline) {
+          placement = std::move(result->placement);
+          source = std::move(result->source);
+          version = std::shared_ptr<const VersionDefinition>(source, &source->version());
+          waiting.clear();
+        }
+      } catch (const kj::Exception&) {
+        // Storage diagnostics and the proposed manifest stay private.
+      } catch (const std::exception&) {}
+    } else {
+      // The definition by its hash: this Server's index, else (with the
+      // content hash) the object store, where it is published before its
+      // key; else wait for this Server's view to apply the key. A version
+      // with secrets also waits for the view to reach the revision the tool
+      // read (the values it validated reach the runtime with the definition);
+      // a version without needs nothing else from the view. A revision this
+      // Server has not applied yet makes it read the desired state at once
+      // rather than at its next poll -- also when the definition is not found:
+      // a view behind the tool's may still name the label with another
+      // definition (a tenant deleted and created again since this Server's last
+      // poll), which refuses the fetch until the view forgets it, so the fetch
+      // is tried again after that read. Normally all of this takes
+      // milliseconds; a Server cut off from the object store gives up after
+      // VIEW_WAIT_MS, so that the tool soon tries another.
+      const double viewDeadline = std::min(deadline, started + VIEW_WAIT_MS);
+      bool fetched = false, refreshed = false;
+      while (true) {
+        version = server.definitionByHash(request.definitionHash);
+        if (!version && !request.contentHash.empty() && !fetched) {
+          fetched = true;
+          std::string reason;
+          version = co_await server.resolveVersion({request.workerId, request.versionId, request.contentHash,
+              request.definitionHash}, viewDeadline, reason);
+        }
+        waiting = !version ? "the definition" :
+            !version->secrets.empty() && server.deploymentRevision() < request.revision
+                ? "deployment revision " + std::to_string(request.revision) + " (the version's secrets)" :
+            !server.missingSecrets(*version).empty() ? "the values of the version's secrets" : "";
+        if (waiting.empty() || monotonicTimeMs() >= viewDeadline) break;
+        if (!refreshed && (version || server.deploymentRevision() < request.revision)) {
+          refreshed = true;
+          if (!version) fetched = false;
+          co_await server.refreshDesiredState().exclusiveJoin(timer.afterDelay(
+              static_cast<int64_t>(std::max(0.0, viewDeadline - monotonicTimeMs()) * 1000) * kj::MICROSECONDS));
+          continue;
+        }
+        co_await timer.afterDelay(5 * kj::MILLISECONDS);
       }
-      waiting = !version ? "the definition" :
-          !version->secrets.empty() && server.deploymentRevision() < request.revision
-              ? "deployment revision " + std::to_string(request.revision) + " (the version's secrets)" :
-          !server.missingSecrets(*version).empty() ? "the values of the version's secrets" : "";
-      if (waiting.empty() || monotonicTimeMs() >= viewDeadline) break;
-      if (!refreshed && (version || server.deploymentRevision() < request.revision)) {
-        refreshed = true;
-        if (!version) fetched = false;
-        co_await server.refreshDesiredState().exclusiveJoin(timer.afterDelay(
-            static_cast<int64_t>(std::max(0.0, viewDeadline - monotonicTimeMs()) * 1000) * kj::MICROSECONDS));
-        continue;
-      }
-      co_await timer.afterDelay(5 * kj::MILLISECONDS);
     }
     waitMs = monotonicTimeMs() - started;
     // Not getting as far as loading is this Server's condition, not a
     // verdict on the code: UNAVAILABLE, and the tool tries another member.
     if (!waiting.empty()) {
-      verdict = {"UNAVAILABLE", "", "timed out before loading: this Server does not have " + waiting};
+      verdict = {"UNAVAILABLE", "", catalog ? "cannot verify the tenant proposal before loading" :
+          "timed out before loading: this Server does not have " + waiting};
     } else if (version->workerId != request.workerId || version->versionId != request.versionId) {
       verdict = {"UNAVAILABLE", "", "the definition hash names another Worker version"};
     } else if (!version->hasCode()) {
       verdict.message = "nothing to load: the version serves static assets only";
     } else {
-      std::tie(secrets, variables) = server.trialRedactions(*version);
+      std::tie(secrets, variables) = server.trialRedactions(*version, source.get());
       const auto codeStarted = monotonicTimeMs();
-      auto unavailable = co_await server.ensureCode(*version, deadline);
+      std::string unavailable;
+      if (!source) unavailable = co_await server.ensureCode(*version, deadline);
       codeMs = monotonicTimeMs() - codeStarted;
       // A trial carries the version's secrets as a call does: they must fit in this node's secret dictionary.
-      const auto secretsRefused = unavailable.empty() ? server.admitSecrets(*version) : std::nullopt;
+      const auto secretsRefused = unavailable.empty() ? server.admitSecrets(*version, false, source.get()) : std::nullopt;
       auto process = unavailable.empty() && !secretsRefused ? server.trialProcess(version->workerId) : nullptr;
       if (!unavailable.empty()) {
         verdict = {"UNAVAILABLE", "", monotonicTimeMs() >= deadline ? "timed out before loading: fetching the code" : unavailable};
@@ -11805,14 +11842,16 @@ private:
         generation = process->generation;
         dispatched = true;
         const auto probeStarted = monotonicTimeMs();
-        auto applied = request.limits.value_or(server.effectiveLimits(request.workerId));
+        auto applied = source ? source->bound().limits :
+            request.limits.value_or(server.effectiveLimits(request.workerId));
         if (!applied.cpuMs) applied.cpuMs = server.cpuLimitMs();
         if (!applied.memoryMiB) applied.memoryMiB = server.memoryLimitMiB();
         applied.cpuMs = std::min(applied.cpuMs, 300000u);
         std::string report, failure, notSent;
         bool timedOut = false;
         try {
-          report = co_await probe(*version, process, invocationId, deadline, request.limits ? &*request.limits : nullptr);
+          report = co_await probe(*version, process, invocationId, deadline,
+              request.limits ? &*request.limits : nullptr, source);
         } catch (const kj::Exception& error) {
           if (error.getDetail(TRIAL_NOT_SENT_DETAIL) != kj::none) notSent = "this node's secret dictionary cannot take the version's secret values now";
           else failure = error.getDescription().cStr();
@@ -11873,13 +11912,9 @@ private:
             entrypoint = out.str();
             std::string names;
             for (const auto& name : named) names += (names.empty() ? "" : ", ") + name;
-            if (kind == "class" || kind == "object" ||
-                (flag("nativeHttpValidated") &&
-                    flag("hasDefault") && flag("entrypointUsable"))) {
-              verdict.message = "the default export serves fetch (" + kind + ")";
-              // The isolate stays for the next call; the load check before it need not load again.
-              server.confirmLoaded(*process, server.loadRevision(*version), "");
-            }
+            const bool usableDefault = kind == "class" || kind == "object" ||
+                (flag("nativeHttpValidated") && flag("hasDefault") && flag("entrypointUsable"));
+            if (usableDefault) verdict.message = "the default export serves fetch (" + kind + ")";
             else if (flag("hasDefault")) verdict = {"ENTRYPOINT_MISSING", "", "the default export has no fetch handler"};
             else if (request.routed) verdict = {"ENTRYPOINT_MISSING", "", "there is no default export, and the Worker has routes"};
             else if (!named.empty()) verdict.message = "no default export; named entrypoints serve fetch: " + names;
@@ -11893,6 +11928,10 @@ private:
                     " " + (why.isString() ? why.getString().cStr() : "cannot be used")};
                 break;
               }
+            }
+            // A rejected class must not warm the check for the next call.
+            if (usableDefault && verdict.category.empty()) {
+              server.confirmLoaded(*process, server.loadRevision(*version, source.get()), "");
             }
           } else if (flag("capacityRejected")) {
             dispatched = false;
@@ -11920,8 +11959,9 @@ private:
         << ",\"entrypoint\":" << entrypoint << ",\"routed\":" << (request.routed ? "true" : "false")
         << ",\"timeoutMs\":" << request.timeoutMs << ",\"elapsedMs\":" << elapsedMs << ",\"waitMs\":" << waitMs
         << ",\"codeMs\":" << codeMs << ",\"probeMs\":" << probeMs << ",\"loadMs\":" << (loadMs < 0 ? std::string("null") : std::to_string(loadMs))
-        << ",\"requestedRevision\":\"" << request.revision << "\",\"viewRevision\":\"" << server.deploymentRevision()
-        << "\",\"startedAtUnixMs\":" << startedAtUnixMs << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << '}';
+        << ",\"requestedRevision\":\"" << request.revision << "\",\"viewRevision\":"
+        << (catalog && !source ? "null" : quoted(std::to_string(catalog ? request.revision : server.deploymentRevision())))
+        << ",\"startedAtUnixMs\":" << startedAtUnixMs << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << '}';
     auto answer = out.str();
     server.recordTrial(verdict.category, dispatched, coldLoad, answer);
     // The log line names the category and the message's length, never the message.

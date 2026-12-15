@@ -52,16 +52,29 @@ public:
         std::shared_ptr<const WorkerSource> source)
         : loads(loads), id(std::move(id)), forInvocation(std::move(forInvocation)),
           process(std::move(process)), generation(generation), deadline(deadline), source(std::move(source)) {
-      KJ_REQUIRE(this->source != nullptr && !this->id.empty() && !this->forInvocation.empty() &&
-          this->id != this->forInvocation && !this->process.empty(), "invalid Worker probe");
-      KJ_REQUIRE(!loads.leases.find(this->id) && loads.probes.emplace(this->id, this).second,
-          "duplicate Worker probe");
+      KJ_REQUIRE(this->id != this->forInvocation, "load check requires a distinct id");
+      install();
+    }
+
+    // A trial has no future invocation. Its own id carries attribution
+    // and lasts only until the quarantine request finishes or is canceled.
+    struct Trial {};
+    Probe(WorkerLoads& loads, Trial, std::string id, std::string process, uint64_t generation,
+        double deadline, std::shared_ptr<const WorkerSource> source)
+        : loads(loads), id(std::move(id)), forInvocation(this->id), process(std::move(process)),
+          generation(generation), deadline(deadline), source(std::move(source)) {
+      install();
     }
     ~Probe() { loads.probes.erase(id); }
     KJ_DISALLOW_COPY_AND_MOVE(Probe);
 
   private:
     friend class WorkerLoads;
+    void install() {
+      KJ_REQUIRE(source != nullptr && !id.empty() && !forInvocation.empty() && !process.empty(),
+          "invalid Worker probe");
+      KJ_REQUIRE(!loads.leases.find(id) && loads.probes.emplace(id, this).second, "duplicate Worker probe");
+    }
     WorkerLoads& loads;
     std::string id, forInvocation, process;
     uint64_t generation;

@@ -81,6 +81,8 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(LiveCatalog);
 
+  uint64_t manifestReadBudget() const { return source.manifestReadBudget(); }
+
   kj::Promise<void> start() {
     KJ_REQUIRE(!starting, "catalog already started");
     bucket.checked();

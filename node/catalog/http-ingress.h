@@ -21,6 +21,12 @@ public:
     return live.bindPolicy(std::move(child), limits, open);
   }
 
+  uint64_t manifestReadBudget() const override { return live.manifestReadBudget(); }
+
+  kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) override {
+    return live.trial(std::move(pin), std::move(edit), limits, open);
+  }
+
   kj::Promise<Received> receive(
       std::string worker, SharedVersionPins pins) override {
     return live.receive(std::move(worker), std::move(pins), limits, open);

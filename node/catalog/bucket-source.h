@@ -25,6 +25,7 @@ public:
         claims(objects), records(objects) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
+  uint64_t manifestReadBudget() const { return readBudget; }
   const state::ContentGraph& contentGraph() const { return graph; }
   class NamespaceBinding {
   public:
