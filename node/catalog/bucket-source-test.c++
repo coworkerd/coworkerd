@@ -2399,6 +2399,169 @@ void bindingSources(kj::WaitScope& wait) {
   }
 }
 
+void trialSources(kj::WaitScope& wait) {
+  Node n(wait, {3, 8, 100, 32, 2500, 10});
+  n.tenant.defaultLimits = {11, 128, 31, 53};
+  n.tenant.outbound = TenantOutbound{"b/guard", "allow"};
+  n.store.publish(n.tenant);
+  Fixture b("b");
+  b.add("guard", "current", package("b", b.contents));
+  n.store.data.merge(b.store.data);
+  n.store.publish(b.tenant);
+  auto old = std::get<Tenant>(n.live.tenants().byId("a").wait(wait));
+  auto ticket = n.live.consumers().current("a");
+  auto stored = n.store.reads;
+  Fixture trial("a", "export default { fetch() { return new Response('test'); } }");
+  auto dir = package("a", trial.contents);
+  auto site = trial.add("site", "new", dir, false, "main.js", "a/next");
+  auto child = trial.add("next", "second", dir);
+  n.store.data.merge(trial.store.data);
+  auto proposed = n.tenant;
+  for (auto& [name, source]: trial.tenant.workers) {
+    auto& w = proposed.workers[name];
+    w.active = source.active;
+    w.versions[w.active->versionId] = {source.active->definitionHash, 2};
+  }
+  proposed.workers.at("site").active->limits = {29, 256};
+  auto pin = versionPin(readDefinition(site));
+  auto prepare = [&](Manifest m, VersionPin p) { return n.live.trial(p, std::move(m), {7, 64}, {}); };
+  auto refused = [&](Manifest m, VersionPin p) {
+    check(std::holds_alternative<Refusal>(prepare(std::move(m), p).wait(wait)), "invalid trial admitted");
+  };
+  auto unchanged = [&] {
+    check(ticket == n.live.consumers().current("a") && n.live.tenants().isCurrent(old) &&
+        *old->manifest.workers.at("site").active == *n.tenant.workers.at("site").active &&
+        !old->manifest.workers.contains("next") && !ticket->revision->content(site.key) &&
+        !ticket->revision->version("site", "new") && n.live.consumers().maxNamedMemoryMiB() == 128,
+        "trial published an edit or changed placement");
+  };
+  auto provider = key(TenantIdKey{"b", false});
+  auto bad = proposed;
+  bad.computation[0] ^= 1;
+  refused(bad, pin);
+  bad = proposed;
+  ++bad.revision;
+  refused(bad, pin);
+  bad = proposed;
+  bad.status = "deleting";
+  refused(bad, pin);
+  bad = proposed;
+  bad.outbound.reset();
+  refused(bad, pin);
+  bad = proposed;
+  bad.workers.at("site").versions.at("new").uploadedRevision = 3;
+  refused(bad, pin);
+  auto wrong = pin;
+  wrong.workerId = "aa/site";
+  refused(proposed, wrong);
+  wrong = pin;
+  wrong.definitionHash = child.key.hash;
+  refused(proposed, wrong);
+  check(n.store.reads == stored, "followed content for an invalid proposal");
+  unchanged();
+
+  auto pause = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = provider;
+  n.store.gate = &pause.promise;
+  auto pending = prepare(proposed, pin);
+  check(!pending.poll(wait) && !n.store.gate && n.store.reads.at(key(site.key)) == 1 &&
+      n.store.reads.at(key(child.key)) == 1 && n.store.reads.at(key(dir.key)) == 1 &&
+      n.store.reads.at(key(trial.script.key)) == 1 && n.store.reads.at(key(n.script.key)) == stored.at(key(n.script.key)),
+      "trial did not share verified objects or wait for its provider");
+  unchanged();
+  auto lists = n.store.directories.size();
+  pause.fulfiller->fulfill();
+  auto admitted = std::get<ReceivedWorker>(pending.wait(wait));
+  check(n.store.directories.size() > lists && n.store.directories.back() == manifestsPrefix("a"),
+      "trial skipped final tenant listing");
+  auto& worker = *admitted.source;
+  auto follow = worker.binding(versionPin(readDefinition(child)), false);
+  check(admitted.placement && admitted.placement->requiredMiB(64, 512) == 256 &&
+      admitted.placement->nextCap(n.live.consumers(), 64, 512) == 256 &&
+      worker.tenant() != old && worker.tenant()->manifest.revision == 1 &&
+      worker.tenant()->manifest.computation == old->manifest.computation &&
+      worker.bound().pin == pin && worker.bound().limits == WorkerLimits{29, 256, 31, 53} &&
+      worker.attached() && worker.outbound()->definition("b/guard").versionId == "current" &&
+      follow && follow->source && follow->source->bound().limits == n.tenant.defaultLimits &&
+      loaderPayload(worker) == packageSource(packageJson(trial.contents), {{trial.script.key.hash, trial.script.bytes}}),
+      "trial lost private code, dependency or activation limits");
+  admitted.placement.reset();
+  unchanged();
+  wrong = pin;
+  wrong.contentHash = n.script.key.hash;
+  refused(proposed, wrong);
+  for (auto& object: {site, dir, trial.script}) {
+    auto name = key(object.key);
+    n.store.data.erase(name);
+    refused(proposed, pin);
+    n.store.data[name] = object.bytes;
+    n.store.data[name].back() ^= 1;
+    refused(proposed, pin);
+    n.store.put(object);
+  }
+  unchanged();
+
+  // No hint or change entry announces this deletion. It lands while the
+  // node is resolving the policy, after selection of the active base.
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  n.store.publish(active("c"));
+  n.live.tenants().pin(old);
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("c").wait(wait)) &&
+      !n.live.consumers().current("b"), "provider was not evicted");
+  n.live.tenants().unpin("a");
+  n.store.delay = provider;
+  n.store.gate = &gate.promise;
+  auto outcome = prepare(proposed, pin);
+  check(!outcome.poll(wait) && !n.store.gate, "trial reused an evicted provider");
+  auto gone = n.tenant;
+  gone.status = "deleting";
+  gone.computation[0] = 2;
+  gone.revision = 2;
+  n.store.publish(gone);
+  gate.fulfiller->fulfill();
+  auto error = std::get<Refusal>(outcome.wait(wait));
+  check(error.code == "STORAGE_UNAVAILABLE" && error.retryable, "stale trial returned a verdict");
+  unchanged();
+
+  // Refresh and trial waits are independent. A pending refresh keeps
+  // even a still-resident caller from proving the base is current.
+  Node refreshing(wait);
+  refreshing.store.put(site);
+  refreshing.store.put(child);
+  refreshing.store.put(dir);
+  refreshing.store.put(trial.script);
+  auto local = proposed;
+  local.outbound.reset();
+  local.defaultLimits = refreshing.tenant.defaultLimits;
+  refreshing.live.tenants().byId("a").wait(wait);
+  auto blocked = kj::newPromiseAndFulfiller<void>();
+  refreshing.store.delay = refreshing.hint;
+  refreshing.store.gate = &blocked.promise;
+  refreshing.feed.gapA = true;
+  refreshing.live.poll(8, false, false).wait(wait);
+  auto drain = refreshing.live.drain();
+  check(!drain.poll(wait) && !refreshing.store.gate && !refreshing.live.deployment().trialReady("a", 1),
+      "trial fixture missed refresh");
+  auto tryLocal = [&] { return refreshing.live.trial(pin, local, {7, 64}, {}); };
+  auto delayed = tryLocal();
+  check(delayed.poll(wait) && std::holds_alternative<Refusal>(delayed.wait(wait)) &&
+      !refreshing.store.reads.contains(key(site.key)), "pending refresh allowed a trial");
+  blocked.fulfiller->fulfill();
+  drain.wait(wait);
+  check(std::holds_alternative<ReceivedWorker>(tryLocal().wait(wait)), "verified refresh still blocked trial");
+
+  auto stall = kj::newPromiseAndFulfiller<void>();
+  refreshing.store.delay = key(dir.key);
+  refreshing.store.gate = &stall.promise;
+  auto last = tryLocal();
+  auto before = refreshing.store.reads.at(key(trial.script.key));
+  check(!last.poll(wait) && !refreshing.store.gate, "missing delayed trial content");
+  refreshing.bucket.stop();
+  stall.fulfiller->fulfill();
+  check(std::holds_alternative<Refusal>(last.wait(wait)) && refreshing.store.reads.at(key(trial.script.key)) == before,
+      "trial followed references after node stop");
+}
+
 void policySources(kj::WaitScope& wait) {
   Node n(wait);
   n.tenant.outbound = TenantOutbound{"b/policy", "authorize", R"({"mode":"check"})"};
@@ -3105,6 +3268,7 @@ int main(int argc, char** argv) {
   workerSources(wait);
   peerSources(wait);
   policySources(wait);
+  trialSources(wait);
   bindingSources(wait);
   workerLoads(wait);
   dispatchPlans();

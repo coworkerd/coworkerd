@@ -20,7 +20,8 @@ class BucketSource: public RoutedSource {
 public:
   BucketSource(std::string defaultHost, Objects& objects, uint64_t readBudget,
       const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock())
-      : RoutedSource(std::move(defaultHost)), objects(objects), clock(clock), reader(objects, readBudget),
+      : RoutedSource(std::move(defaultHost)), objects(objects), clock(clock), readBudget(readBudget),
+        reader(objects, readBudget),
         claims(objects), records(objects) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketSource);
 
@@ -140,6 +141,29 @@ public:
   }
 
   kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest& manifest) final {
+    return inventory(manifest, {}, {});
+  }
+
+  // A writer's edit still bears the base revision and computation. New
+  // versions and namespaces already name the revision that would commit.
+  // Check that prospective shape before following any uploaded references.
+  kj::Promise<Tenant> trialView(Revision base, state::Manifest edit, std::function<bool()> current) {
+    const auto& old = base->view()->manifest;
+    KJ_REQUIRE(edit.status == "active" && edit.tenantId == old.tenantId &&
+        edit.revision == old.revision && edit.computation == old.computation &&
+        edit.outbound == old.outbound && edit.revision != UINT64_MAX, "invalid trial base");
+    ++edit.revision;
+    KJ_REQUIRE(std::holds_alternative<std::string>(state::tryEncodeManifest(edit, {readBudget})),
+        "invalid trial edit");
+    auto objects = co_await inventory(edit, std::move(base), std::move(current));
+    --edit.revision;
+    co_return std::make_shared<const LoadedTenant>(LoadedTenant{std::move(edit), {},
+        std::make_shared<const std::vector<state::CodeObject>>(std::move(objects))});
+  }
+
+private:
+  kj::Promise<std::vector<state::CodeObject>> inventory(const state::Manifest& manifest,
+      Revision base, std::function<bool()> current) {
     // Group uses within this one snapshot only. Two tenants can use the
     // same bytes, and two versions can share a directory or a missing leaf.
     struct Use {
@@ -151,12 +175,30 @@ public:
     std::vector<state::CodeObject> result;
     const auto& id = manifest.tenantId;
 
+    // A trial can reuse verified bytes from this exact tenant. It has
+    // no publication step, so reject omissions and corruption here.
+    auto read = [&](const state::CodeKey& key) -> kj::Promise<bool> {
+      if (!base) return append(result, key);
+      KJ_REQUIRE(current(), "trial superseded");
+      if (auto object = base->content(key)) {
+        result.push_back(*object);
+        return true;
+      }
+      return append(result, key).then([&](bool found) {
+        KJ_REQUIRE(current() && found && state::verifyContent(result.back()), "invalid trial content");
+        return true;
+      });
+    };
+
     // Keep the exact bytes of a corrupt object for the catalog to reject
     // and withdraw affected views. Never follow references from it. Only
     // confirmed absence may omit an object from the returned inventory.
     for (auto& root: graph.references(manifest)) {
-      if (!(co_await append(result, root))) continue;
-      if (!matchesDefinition(manifest, result.back())) continue;
+      if (!(co_await read(root))) continue;
+      if (!matchesDefinition(manifest, result.back())) {
+        KJ_REQUIRE(!base, "wrong trial definition");
+        continue;
+      }
       auto version = state::readDefinition(result.back());
       auto& use = directories.try_emplace(version.contentHash, Use{version.assets, {}}).first->second;
       requireStorage(use.assets == version.assets, "inconsistent asset declarations");
@@ -169,7 +211,7 @@ public:
     };
     for (auto& [hash, use]: directories) {
       state::CodeKey name{id, state::CodeKey::PACKAGE, hash};
-      if (!(co_await append(result, name))) continue;
+      if (!(co_await read(name))) continue;
       if (!state::verifyContent(result.back())) continue;
       auto directory = state::readDirectory(result.back());
       requireStorage(use.assets == !directory.assets.empty(), "tenant asset directory mismatch");
@@ -183,7 +225,7 @@ public:
 
     for (const auto& [hash, size]: sizes) {
       state::CodeKey name{id, state::CodeKey::MODULE, hash};
-      if (!(co_await append(result, name))) continue;
+      if (!(co_await read(name))) continue;
       // A digest mismatch must reach the catalog even when the length
       // also changed. A valid digest cannot excuse a false declaration.
       if (result.back().bytes.size() != size && state::verifyContent(result.back()))
@@ -192,7 +234,6 @@ public:
     co_return result;
   }
 
-private:
   class Records final: public state::NamespaceReader {
   public:
     explicit Records(Objects& objects): objects(objects) {}
@@ -225,6 +266,7 @@ private:
 
   Objects& objects;
   const kj::MonotonicClock& clock;
+  const uint64_t readBudget;
   BucketReader<Objects> reader;
   state::BucketClaimDirectory<Objects> claims;
   Records records;

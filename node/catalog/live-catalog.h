@@ -218,6 +218,58 @@ public:
     co_return std::get<Refusal>(std::move(unavailable));
   }
 
+  // An activation can include several new Workers. Use the entire edit
+  // for binding resolution, including the prospective limits. It never
+  // enters the resident index, progress records or dependency graph.
+  kj::Promise<std::variant<ReceivedWorker, Refusal>> trial(VersionPin target,
+      state::Manifest edit, WorkerLimits limits, OpenSecret open) {
+    auto stale = [] { return Refusal{503, "STORAGE_UNAVAILABLE", "Cannot verify trial base", true, {}}; };
+    auto invalid = [] { return Refusal{503, "WORKER_INVALID", "Cannot prepare trial Worker", false, {}}; };
+    if (!running()) co_return stale();
+    auto id = tenantOf(target.workerId);
+    auto name = workerNameOf(target.workerId);
+    if (!workerFullName(target.workerId) || edit.tenantId != id) co_return invalid();
+    auto it = edit.workers.find(name);
+    if (it == edit.workers.end() || !it->second.active || it->second.active->versionId != target.versionId ||
+        it->second.active->definitionHash != target.definitionHash) co_return invalid();
+    try {
+      auto lookup = co_await catalog.byId(id);
+      auto selected = std::get_if<Tenant>(&lookup);
+      auto base = runtime.current(id);
+      // Rechecking unchanged bytes replaces the catalog view while the
+      // runtime keeps the index for the same revision and computation.
+      if (!selected || !base || runtime.retain(*selected) != base->revision) co_return stale();
+      const auto revision = edit.revision;
+      auto current = [&] {
+        return running() && catalog.isCurrent(*selected) && progress.trialReady(id, revision);
+      };
+      if (!current()) co_return stale();
+      auto view = co_await source.trialView(base->revision, std::move(edit), current);
+      if (!current()) co_return stale();
+
+      Dependencies trialDependencies(catalog);
+      Availability trialPolicy([&](Tenant caller) { return trialDependencies.resolve(std::move(caller)); },
+          [this] { return catalog.missRetryAfterMs(); });
+      RuntimeTrial candidate{base->revision, {view, name}};
+      auto prepared = co_await prepareRuntimeTrial<Refusal>(runtime, source, std::move(candidate),
+          [&](Lookup caller) { return trialPolicy.prepare(std::move(caller)); },
+          [&](const Tenant&) { return current(); });
+      if (!prepared || !current()) co_return stale();
+      if (auto error = std::get_if<Refusal>(&*prepared)) co_return std::move(*error);
+      auto& request = std::get<RuntimeRequest>(*prepared);
+      auto& provider = request.views().outbound;
+      if (provider && *provider != view && !catalog.isCurrent(*provider)) co_return stale();
+      auto placement = PendingPlacement::admit(catalog, request);
+      if (!placement) co_return stale();
+      auto execution = runtime.bind(request, limits, open);
+      if (execution.source.workers.at(target.workerId).pin != target) co_return invalid();
+      co_return ReceivedWorker{WorkerSource::take(std::move(execution), target), std::move(placement)};
+    } catch (const kj::Exception& error) {
+      if (isStorageFailure(error)) co_return stale();
+    } catch (const std::exception&) {}
+    co_return invalid();
+  }
+
   // An ordinary call from a policy Worker is the first use of the
   // provider as a caller. Resolve its own dependency now, using the
   // already selected revision and service bytes. Never follow this
