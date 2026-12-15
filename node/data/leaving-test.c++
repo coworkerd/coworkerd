@@ -862,6 +862,10 @@ public:
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldMarkers;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldCreateStarts;
   std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldReleasedReads;
+  // When set, the release read with this call number returns the reply
+  // the test fulfills through heldReleaseReplies.
+  std::optional<uint64_t> replyReleasedOnCallNumber;
+  std::deque<kj::Own<kj::PromiseFulfiller<std::optional<Release>>>> heldReleaseReplies;
   std::optional<uint64_t> failActiveOnCallNumber;
   std::function<void()> onAfterActive;
   std::function<void()> onAfterCreateTerm;
@@ -959,6 +963,12 @@ public:
 
   kj::Promise<std::optional<Release>> release(Shard s, uint64_t term) override {
     ++releasedCalls;
+    if (replyReleasedOnCallNumber && releasedCalls == *replyReleasedOnCallNumber) {
+      replyReleasedOnCallNumber.reset();
+      auto paf = kj::newPromiseAndFulfiller<std::optional<Release>>();
+      heldReleaseReplies.push_back(kj::mv(paf.fulfiller));
+      co_return co_await kj::mv(paf.promise);
+    }
     // Observe bucket state BEFORE delaying the reply (Item 5 & Item 6!).
     const bool wasReleased = bucket.isReleased(s, term);
     if (holdReleasedOnCallNumber && releasedCalls == *holdReleasedOnCallNumber) {
@@ -2660,8 +2670,11 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
   // The bucket confirms that write while the read is held, or after its
   // reply arrived and before the switch resumes. The pending write is
   // sampled after that wait, so B is neither recorded as vacated nor
-  // fenced (§6.4).
-  for (const bool coverageAfterReply : {false, true}) {
+  // fenced (§6.4). Coverage queued behind the reply comes after a sample
+  // and fence that have no wait between them and the reply, so B is
+  // fenced and the switch completes.
+  enum class Coverage { DURING_READ, AFTER_REPLY, BEHIND_SWITCH };
+  for (const auto coverage : {Coverage::DURING_READ, Coverage::AFTER_REPLY, Coverage::BEHIND_SWITCH}) {
     SharedBucket bucket;
     std::vector<std::string> timeline;
     const auto t5 = validTerm(makeTerm(SHARD_1, 5, NODE_A, {"node-b"}, 1, {}, 4), NODE_C);
@@ -2669,20 +2682,37 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     bucket.seedTerm(t5, Start::OPEN);
     SwitchDrainFake drain(timeline);
     SwitchTermStoreFake store(bucket, timeline);
-    store.holdReleasedOnCallNumber = 1;
+    store.replyReleasedOnCallNumber = 1;
     bool leaseAlive = true, localRel = false, writePending = true;
     int samples = 0;
     auto p = switchPartnersWithoutRelease(store, drain, t5, t6, makeGuards(bucket, leaseAlive, localRel,
         nullptr, [&](const TermRecord&) { ++samples; return writePending; }));
-    KJ_REQUIRE(!p.poll(wait) && store.heldReleasedReads.size() == 1 && samples == 0,
+    KJ_REQUIRE(!p.poll(wait) && store.heldReleaseReplies.size() == 1 && samples == 0,
         "first release read was not held");
-    if (!coverageAfterReply) writePending = false;
-    SwitchTermStoreFake::releaseAll(store.heldReleasedReads);
-    if (coverageAfterReply) writePending = false;
-    KJ_REQUIRE(p.wait(wait).status == PartnerSwitchResult::SUPERSEDED && samples == 1);
-    KJ_REQUIRE(!drain.partnerFence(t5) && drain.stopCalls == 0 && drain.uploadCalls == 0 &&
-        drain.canConfirmWrite(t5) && store.createTermCalls == 0, "coverage before the fence still fenced B",
-        coverageAfterReply);
+    auto reply = kj::mv(store.heldReleaseReplies.front());
+    store.heldReleaseReplies.pop_front();
+    if (coverage == Coverage::DURING_READ) writePending = false;
+    reply->fulfill(std::optional<Release>{});
+    if (coverage == Coverage::AFTER_REPLY) writePending = false;
+    // Queued after the reply: the switch resumes ahead of it, and a wait
+    // in the switch would let it run first.
+    bool fencedBeforeCoverage = false;
+    auto behind = (coverage == Coverage::BEHIND_SWITCH ? kj::evalLater([&] {
+      fencedBeforeCoverage = drain.partnerFence(t5).has_value();
+      writePending = false;
+    }) : kj::Promise<void>(kj::READY_NOW)).eagerlyEvaluate(nullptr);
+    const auto res = p.wait(wait);
+    behind.wait(wait);
+    KJ_REQUIRE(samples == 1, "pending writes were not sampled once", static_cast<int>(coverage));
+    if (coverage == Coverage::BEHIND_SWITCH) {
+      KJ_REQUIRE(res.status == PartnerSwitchResult::OPEN && fencedBeforeCoverage &&
+          drain.partnerFence(t5) == PartnerFence{{"node-b"}} && drain.stopCalls == 1 &&
+          store.createTermCalls == 1, "the check before the fence waited after the last read");
+    } else {
+      KJ_REQUIRE(res.status == PartnerSwitchResult::SUPERSEDED && !drain.partnerFence(t5) &&
+          drain.stopCalls == 0 && drain.uploadCalls == 0 && drain.canConfirmWrite(t5) &&
+          store.createTermCalls == 0, "coverage before the fence still fenced B", static_cast<int>(coverage));
+    }
   }
 
   // Departure IO without shared drain state refuses a switch before it
