@@ -166,6 +166,7 @@ struct Storage final: TenantStorage {
   Trace& io;
   size_t pageSize = 100;
   Storage(Bucket& b, Trace& io): b(b), io(io) {}
+  uint64_t manifestReadBudget() const override { return ManifestLimits{}.encodedBytes; }
   kj::Promise<void> checkWriter() override { co_await io.visit("writer check"); }
   ComputationId randomComputation() override { KJ_UNREACHABLE; }
   kj::Promise<bool> registered(std::string id) override {

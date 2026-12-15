@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <tuple>
 
 namespace {
 using namespace coworkerd;
@@ -403,6 +404,7 @@ void restoreRoots() {
       auto& db = m.databases["copy"];
       db = {{std::string(64, 'c'), 1, active ? "active" : "restoring", 1024}, {}};
       auto& intent = (active ? db.restoreReceipt : db.restore).emplace();
+      if (active) db.restoredAtUnixMs = 100;
       intent.operationId = "Restore-00000001";
       intent.sourceNamespaceId = std::string(64, 'd');
       RestorePosition root{databaseRootId(intent.sourceNamespaceId), 0, 7, uint64_t{1} << 63, std::string(64, 'b')};
@@ -459,9 +461,13 @@ void restoreReceipts() {
         db.status = status;
         db.restore = reservation ? std::optional(intent) : std::nullopt;
         db.restoreReceipt = receipt ? std::optional(intent) : std::nullopt;
+        db.restoredAtUnixMs = receipt ? std::optional<uint64_t>(100) : std::nullopt;
         auto bytes = replace(pending, R"("status":"restoring")", std::string(R"("status":")") + status + '"');
         if (!reservation) bytes = replace(bytes, object, "null");
-        if (receipt) bytes = replace(bytes, R"("restoreReceipt":null)", R"("restoreReceipt":)" + object);
+        if (receipt) {
+          bytes = replace(bytes, R"("restoreReceipt":null)", R"("restoreReceipt":)" + object);
+          bytes = replace(bytes, R"("restoredAtUnixMs":null)", R"("restoredAtUnixMs":"100")");
+        }
         const bool valid = (db.status == "restoring" && reservation && !receipt) ||
             (db.status == "active" && !reservation) || (db.status == "deleting" && !reservation && !receipt);
         if (!valid) {
@@ -476,7 +482,28 @@ void restoreReceipts() {
       }
     }
   }
+  // Decision 136: the restore time comes exactly with the receipt and is
+  // above zero.
+  db.status = "active";
+  db.restore.reset();
+  db.restoreReceipt = intent;
+  db.restoredAtUnixMs = 100;
+  const auto restored = encodeManifest(m, {});
+  check(decodeManifest(restored, "org", 1) == m, "restore time did not round trip");
+  const auto time = std::string(R"("restoredAtUnixMs":"100")");
+  for (auto [receipt, at, bytes]: {
+           std::tuple{true, std::optional<uint64_t>(), replace(restored, time, R"("restoredAtUnixMs":null)")},
+           std::tuple{true, std::optional<uint64_t>(0), replace(restored, time, R"("restoredAtUnixMs":"0")")},
+           std::tuple{false, std::optional<uint64_t>(100),
+               replace(restored, R"("restoreReceipt":)" + object, R"("restoreReceipt":null)")}}) {
+    db.restoreReceipt = receipt ? std::optional(intent) : std::nullopt;
+    db.restoredAtUnixMs = at;
+    refuses([&] { encodeManifest(m, {}); }, "wrote a restore time apart from its receipt");
+    refuses([&] { decodeManifest(bytes, "org", 1); }, "read a restore time apart from its receipt");
+  }
+  db.restoredAtUnixMs.reset();
   for (auto bytes: {replace(pending, R"(,"restoreReceipt":null)", ""),
+                    replace(pending, R"(,"restoredAtUnixMs":null)", ""),
                     replace(pending, R"("restore":)" + object + ',', ""),
                     replace(pending, R"("operationId":"Restore-00000001",)", ""),
                     replace(pending, R"("restore":)", R"("operationId":"Restore-00000001","restore":)")}) {
@@ -512,6 +539,7 @@ void restoreReceipts() {
     for (bool secondActive: {false, true}) {
       auto set = [&](DatabaseEntry& entry, char id, bool active) -> RestoreIntent& {
         entry = {{std::string(64, id), 1, active ? "active" : "restoring", 1024}, {}};
+        if (active) entry.restoredAtUnixMs = 100;
         return (active ? entry.restoreReceipt : entry.restore).emplace(intent);
       };
       set(db, 'c', firstActive);

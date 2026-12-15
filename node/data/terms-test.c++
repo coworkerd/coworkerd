@@ -1,5 +1,7 @@
 #include "terms.h"
 
+#include "shard-state.h"
+
 #include <kj/debug.h>
 
 #include <algorithm>
@@ -31,6 +33,16 @@ void invalid(F attempt) {
   }
   throw std::runtime_error("accepted an invalid term or quorum");
 }
+
+// A node with no departure in progress.
+struct NoDeparture final: VoluntaryDepartureStore {
+  kj::Promise<std::optional<VoluntaryDepartureState>> load(std::string) override {
+    return std::optional<VoluntaryDepartureState>{};
+  }
+  kj::Promise<VoluntaryDepartureState> update(std::string, std::function<void(VoluntaryDepartureState&)>) override {
+    throw std::logic_error("unexpected departure update");
+  }
+};
 
 TermRecord proposal(Member owner, Strings partners = {}, const TermRecord* old = nullptr) {
   auto count = quorum(partners.size() + 1, partners.size()).confirmations;
@@ -932,6 +944,42 @@ void plans() {
   auto covered = fresh;
   covered.writesPending = false;  // the bucket covered the outstanding writes before this decision
   check(planPartners(lost, covered).change == PartnerChange::KEEP, "changed after bucket coverage");
+  // A partner whose lease expired can keep its connection to the owner.
+  // The membership drop alone excludes it.
+  auto dropped = planPartners(proposal(A, {"b"}), {{A}, {{"b", true, false, 0}}, true, 100});
+  check(dropped.change == PartnerChange::REPLACE && dropped.partners.empty() && dropped.confirmations == 0,
+      "dropped partner with a live connection kept the term");
+  // A stop and another partner's membership drop, link still up, in both
+  // orders. While C is present B's stop is dispensable, and the drop then
+  // follows the silence rule. After the drop the same stop breaks quorum
+  // at once, even when idle (§6.4).
+  for (bool stopFirst : {true, false}) {
+    for (bool pending : {false, true}) {
+      auto three = proposal(A, {"b", "c", "d"});
+      PartnerView v{{A, B, C, D}, {{"b", true, false, 200}, {"c", true, false, 200}, {"d", true, false, 200}},
+          pending, 100};
+      auto stop = [&] {
+        v.links[0].announcedStop = true;
+        v.rememberStops(three);
+      };
+      auto drop = [&] {
+        v.members = {A, B, D};
+        v.rememberStops(three);
+      };
+      if (stopFirst) {
+        stop();
+        drop();
+      } else {
+        drop();
+        stop();
+      }
+      auto plan = planPartners(three, v);
+      bool replace = pending || !stopFirst;
+      check(three.confirmations == 2 && plan.change == (replace ? PartnerChange::REPLACE : PartnerChange::KEEP) &&
+          (!replace || (plan.partners == Strings{"d"} && plan.confirmations == 1)),
+          "order of a stop and a membership drop");
+    }
+  }
   auto withNew = planPartners(lost, fresh);
   check(withNew.change == PartnerChange::REPLACE && withNew.partners == Strings{"e"} &&
       withNew.confirmations == 1, "reachable first arrival excluded");
@@ -956,9 +1004,13 @@ void plans() {
       check(plan.partners == expected, "readmission included an unstable peer");
     }
   }
+  // Decision 110: the membership drop excludes the partner before its
+  // own silence interval has passed.
   view.members = {A};
   view.links = {{"d", false, false, 100}};
-  check(planPartners(old, view).change == PartnerChange::KEEP, "membership drop reset the silence rule");
+  auto silent = planPartners(old, view);
+  check(silent.change == PartnerChange::REPLACE && silent.partners.empty(),
+      "membership drop waited for the silence rule");
   view.members = {A, B, C, D};
   for (bool pending : {false, true}) {
     for (bool notice : {false, true}) {
@@ -1019,7 +1071,7 @@ void mixedNotices(kj::WaitScope& wait) {
   Client owner(bucket);
   auto next = proposal(A, {"d"}, &old);
   next.nonce[0] = 'e';
-  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::UNCHANGED &&
       !owner.stopped, "prior notice drained the old term at equality");
   view.links.back().unchangedMs++;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
@@ -1136,6 +1188,48 @@ void freshPolicy(kj::WaitScope& wait) {
       "recovery raised recorded confirmations");
   replies.ids.push_back("d");
   check(takeOver(retry, replies, next, {B}, {}).wait(wait).status == Takeover::OPEN, "recovery after third answer");
+}
+
+// A sole partner B under an explicit confirmation count of one leaves
+// membership while its link stays up, once before and once after a write
+// starts waiting. One condition alone keeps the term. With both, no
+// partner remains to give the confirmation, so the change is refused
+// before the old term is fenced and no partnerless term is created.
+// Without the override the change goes ahead.
+void droppedSolePartnerOverride(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  for (bool dropFirst : {true, false}) {
+    PartnerView view{{A, B}, {{"b", true, false, 200}}, false, 100, {{}, 1}};
+    auto next = proposal(A, {}, &old);
+    next.nonce[0] = 'e';
+    Bucket bucket;
+    bucket.seed(old);
+    Client owner(bucket);
+    auto untouched = [&] {
+      return !owner.stopped && !owner.fenced(old) && !owner.drained &&
+          std::ranges::count(owner.trace, "term") == 0 && bucket.terms.size() == 1;
+    };
+    auto drop = [&] {
+      view.members = {A};
+      view.rememberStops(old);
+    };
+    auto writeWaits = [&] { view.writesPending = true; };
+    if (dropFirst) drop();
+    else writeWaits();
+    check(planPartners(old, view).change == PartnerChange::KEEP &&
+        changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::UNCHANGED && untouched(),
+        "one condition changed a sole partner's term");
+    if (dropFirst) writeWaits();
+    else drop();
+    auto planned = kj::runCatchingExceptions([&] { (void)planPartners(old, view); });
+    auto changed = kj::runCatchingExceptions([&] { changePartners(owner, owner, old, next, view).wait(wait); });
+    check(planned != kj::none && changed != kj::none && untouched(),
+        "a dropped sole partner fenced the term or created a partnerless term under the override");
+    view.policy.confirmations.reset();
+    check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
+        bucket.terms.at(2) == next && std::ranges::count(owner.trace, "stop") == 1,
+        "the default count did not permit the partnerless term");
+  }
 }
 
 void fewerEligiblePartners(kj::WaitScope& wait) {
@@ -1281,7 +1375,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
         "old pending count overrode growth fence");
 
     firstGate.fulfiller->fulfill();
-    check(stale.wait(wait).status == Takeover::SUPERSEDED && !first.stopped && !first.drained &&
+    check(stale.wait(wait).status == Takeover::DRAINING && !first.stopped && !first.drained &&
         !bucket.terms.contains(2) && first.partnerFence(old) == PartnerFence{},
         "older attempt invented vacancies");
     secondGate.fulfiller->fulfill();
@@ -1291,15 +1385,44 @@ void competingPartnerFences(kj::WaitScope& wait) {
 
   // A resumed change must refresh before upload even if it already
   // sees a fence. D is no longer eligible under the same membership.
+  // The old term stays fenced, so a tracker serving it closes writes
+  // until the replacement opens. Two attempts obtained OPEN for term 1;
+  // the second result is delivered only after the drain.
   {
     Bucket bucket;
     bucket.seed(old);
     Client owner(bucket);
+    NoDeparture departures;
+    ShardWaitTracker tracker(A.nodeId, departures);
+    tracker.recoverAdmissionState().wait(wait);
+    const Takeover openedOld{Takeover::OPEN, old.number, 0, 0, 0, {}};
+    tracker.observeFirstTerm(old.shard, openedOld);
+    check(tracker.checkRequest(old.shard).writesAllowed, "tracker did not serve the old term");
     check(checkPartnerGrowth(owner, owner, old, covered).increase.has_value(), "growth did not fence");
     bucket.currentView = covered;
     bucket.currentView->links.back().reachable = false;
-    check(changePartners(owner, owner, old, full, covered).wait(wait).status == Takeover::SUPERSEDED &&
-        !owner.drained && bucket.terms.size() == 1, "resumed with stale eligibility");
+    auto stale = changePartners(owner, owner, old, full, covered).wait(wait);
+    check(stale.status == Takeover::DRAINING && !owner.drained && bucket.terms.size() == 1 && owner.fenced(old),
+        "resumed with stale eligibility");
+    check(!tracker.observeTakeover(old, stale) && !tracker.checkRequest(old.shard).writesAllowed &&
+        tracker.checkRequest(old.shard).action == ShardRequestAction::NOT_HELD,
+        "fenced term kept serving writes");
+    tracker.observeFirstTerm(old.shard, openedOld);
+    check(!tracker.checkRequest(old.shard).writesAllowed &&
+        tracker.checkRequest(old.shard).action == ShardRequestAction::NOT_HELD,
+        "a delayed OPEN of the fenced term reopened writes");
+    auto plan = planPartners(old, *bucket.currentView, owner.partnerFence(old));
+    auto resumed = proposal(A, plan.partners, &old);
+    resumed.confirmations = plan.confirmations;
+    resumed.nonce[0] = '9';
+    check(plan.change == PartnerChange::RESUME && resumed.partners == old.partners, "unexpected replacement plan");
+    auto opened = changePartners(owner, owner, old, resumed, *bucket.currentView).wait(wait);
+    check(opened.status == Takeover::OPEN && bucket.terms.at(2) == resumed, "replacement did not open");
+    check(!tracker.observeTakeover(old, opened) && tracker.checkRequest(old.shard).writesAllowed,
+        "replacement did not reopen writes");
+    // A delayed result of the stale attempt cannot close the replacement.
+    check(!tracker.observeTakeover(old, stale) && tracker.checkRequest(old.shard).writesAllowed,
+        "stale attempt closed the replacement");
   }
   {
     Bucket bucket;
@@ -1332,7 +1455,7 @@ void competingPartnerFences(kj::WaitScope& wait) {
   Client second(bucket);
   check(error != kj::none && second.partnerFence(old) == PartnerFence{{"b", "c"}},
       "lost replacement slots during failed upload");
-  check(changePartners(second, second, old, full, covered).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(second, second, old, full, covered).wait(wait).status == Takeover::DRAINING &&
       !second.drained && !bucket.terms.contains(2), "resumed with the wrong fence");
   check(changePartners(second, second, old, one, covered).wait(wait).status == Takeover::OPEN &&
       !second.stopped && bucket.terms.at(2) == one, "replacement did not survive coverage");
@@ -1369,7 +1492,7 @@ void noticeAcrossGrowth(kj::WaitScope& wait) {
   Client retry(bucket);
   auto shrink = proposal(A, {"d"}, &full);
   shrink.nonce[0] = '0';
-  check(changePartners(retry, retry, full, shrink, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(retry, retry, full, shrink, view).wait(wait).status == Takeover::UNCHANGED &&
       !retry.fenced(full) && !bucket.terms.contains(3), "brief loss after adoption drained an idle term");
   view.writesPending = true;
   view.links[1].unchangedMs = 100;
@@ -1579,8 +1702,9 @@ void coverageBeforeFence(kj::WaitScope& wait) {
         check(change.wait(wait).status == Takeover::OPEN && owner.fenced(old) && bucket.terms.at(2) == next,
             "coverage consumed a necessary stop");
       } else {
-        check(change.wait(wait).status == Takeover::SUPERSEDED && !owner.fenced(old) && !owner.stopped &&
-            !owner.drained && bucket.terms.size() == 1, "coverage arrived before the fence");
+        check(change.wait(wait).status == Takeover::UNCHANGED && !owner.fenced(old) && !owner.stopped &&
+            !owner.drained && bucket.terms.size() == 1 && bucket.starts.at(1) == Start::OPEN &&
+            bucket.releases.empty(), "coverage arrived before the fence");
       }
     }
   }
@@ -2323,7 +2447,7 @@ void returningIncumbent(kj::WaitScope& wait) {
     check(plan.change == PartnerChange::RESUME && plan.partners == expected.partners &&
         plan.confirmations == expected.confirmations, "old id bypassed individual return timer");
     if (!stable) {
-      check(changePartners(resumed, resumed, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+      check(changePartners(resumed, resumed, old, pair, view).wait(wait).status == Takeover::DRAINING &&
           !bucket.terms.contains(2) && resumed.fenced(old), "early incumbent rejoined");
     }
     check(changePartners(resumed, resumed, old, expected, view).wait(wait).status == Takeover::OPEN &&
@@ -2387,7 +2511,7 @@ void disconnectedReturn(kj::WaitScope& wait) {
   view.links.front().reachable = false;
   bucket.currentView = view;
   check(planPartners(old, view, retry.partnerFence(old)).partners.empty(), "silent return regained a slot");
-  check(changePartners(retry, retry, old, pair, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(retry, retry, old, pair, view).wait(wait).status == Takeover::DRAINING &&
       !bucket.terms.contains(2) && retry.fenced(old), "admitted a disconnected return");
   check(changePartners(retry, retry, old, solo, view).wait(wait).status == Takeover::OPEN &&
       bucket.terms.at(2) == solo, "replacement stalled after second disconnect");
@@ -2450,7 +2574,7 @@ void continuousSlots(kj::WaitScope& wait) {
   Bucket bucket;
   bucket.seed(old);
   Client owner(bucket);
-  check(changePartners(owner, owner, old, shrink, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, shrink, view).wait(wait).status == Takeover::UNCHANGED &&
       !owner.stopped && !bucket.terms.contains(2), "idle flap shrank a healthy term");
   // An actual departure, unlike a link flap, can leave a vacancy even
   // in an unrelated drain. Preserve that fact while the id is silent.
@@ -2508,7 +2632,7 @@ void retainedCount(kj::WaitScope& wait) {
   check(planPartners(old, view, PartnerFence{}).confirmations == 5, "valid retained override rejected");
   view.policy = {};
   next.confirmations = 2;
-  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::SUPERSEDED &&
+  check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::DRAINING &&
       !bucket.terms.contains(2), "recorded two confirmations for five partners");
   next.confirmations = 3;
   check(changePartners(owner, owner, old, next, view).wait(wait).status == Takeover::OPEN &&
@@ -2605,7 +2729,7 @@ void drainIdentity(kj::WaitScope& wait) {
     auto same = proposal(A, old.partners, &old);
     same.nonce[0] = 'e';
     PartnerView keep{{A, B, C}, {}, false, 100};
-    check(changePartners(client, client, old, same, keep).wait(wait).status == Takeover::SUPERSEDED &&
+    check(changePartners(client, client, old, same, keep).wait(wait).status == Takeover::UNCHANGED &&
         !client.stopped, "made a term despite KEEP");
     keep.policy.confirmations = 2;
     same.confirmations = 2;
@@ -2614,6 +2738,23 @@ void drainIdentity(kj::WaitScope& wait) {
     auto retry = changePartners(client, client, old, same, {{A}, {}, false, 0}).wait(wait);
     check(retry.status == Takeover::OPEN && std::ranges::count(client.trace, "upload") == 1,
         "partner retry repeated the drain or recomputed policy");
+  }
+  {
+    // A count change that would also change the list: B is dropped while
+    // idle and policy asks for one confirmation. Never copy the stale list.
+    auto both = proposal(A, {"b", "c"});
+    both.confirmations = 2;
+    auto one = proposal(A, {"c"}, &both);
+    one.nonce[0] = 'e';
+    Bucket bucket;
+    bucket.seed(both);
+    Client client(bucket);
+    PartnerView idle{{A, C}, {}, false, 100};
+    idle.policy.confirmations = 1;
+    check(one.confirmations == 1 && planPartners(both, idle).change == PartnerChange::KEEP, "expected KEEP");
+    check(changePartners(client, client, both, one, idle).wait(wait).status == Takeover::UNCHANGED &&
+        !client.stopped && !client.fenced(both) && !client.draining(both) && bucket.terms.size() == 1,
+        "count change copied a stale list");
   }
   for (bool changedOwner : {false, true}) {
     Bucket bucket;
@@ -2859,6 +3000,7 @@ int main() {
     necessaryStopRetry(wait);
     membership(wait);
     freshPolicy(wait);
+    droppedSolePartnerOverride(wait);
     fewerEligiblePartners(wait);
     recoveryProof(wait);
     competingPartnerFences(wait);
