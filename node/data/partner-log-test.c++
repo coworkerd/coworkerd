@@ -3086,6 +3086,40 @@ void suffixAfterSnapshot(kj::WaitScope& wait) {
   }
 }
 
+// Durable §§6.3, 10: B takes the slot after A publishes both files.
+// A can lose its namespace during either serialized trim. Departure must
+// still wait for A's reclamation, without discarding B's metadata.
+void deletionAfterHandoff(kj::WaitScope& wait) {
+  for (bool finalTrim : {true, false}) {
+    Fake io;
+    io.limit = 620;
+    PartnerLimits limits;
+    limits.recoveryUploads = 1;
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto b = otherTenant();
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    confirmed(Record{2}.send(log).wait(wait), 2);
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    io.trimReply.hold = true;
+    auto leaving = log.leavePermanently();
+    KJ_REQUIRE(!leaving.poll(wait) && io.attempts.size() == 3 && io.attempts.back().database == b);
+    KJ_REQUIRE(log.activity().slotHandoffs == 1 && io.trimReply.waiting.size() == 2);
+    io.trimReply.waiting[1]->fulfill();  // B's trim completes first.
+    if (finalTrim) io.trimReply.waiting[0]->fulfill();
+    KJ_REQUIRE(!leaving.poll(wait) && io.streams.front().uploadedThrough == (finalTrim ? 2 : 1));
+    io.status = PartnerNamespace::MARKED_DELETED;
+    io.discardGate.hold = true;
+    io.trimReply.release();
+    KJ_REQUIRE(!leaving.poll(wait) && io.discardRequests == 1);
+    io.discardGate.release();
+    leaving.wait(wait);
+    KJ_REQUIRE(io.discards == 1 && io.rows.size() == 1 && io.durable.empty());
+    auto kept = io.lookup({b, tenantB.number, old, 0});
+    KJ_REQUIRE(kept.has_value() && kept->uploadedThrough == 1);
+    KJ_REQUIRE(io.trims == (finalTrim ? 3 : 2) && io.attempts.size() == 3);
+  }
+}
+
 void publishBeforeTrim(kj::WaitScope& wait) {
   for (auto count : {2u, 40u}) {
     for (bool reply : {false, true}) {
@@ -4885,6 +4919,7 @@ int main() {
   slotHandoff(wait);
   suffixAfterSnapshot(wait);
   publishBeforeTrim(wait);
+  deletionAfterHandoff(wait);
   continuationAtCapacity(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
