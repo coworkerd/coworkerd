@@ -53,13 +53,18 @@ struct RestorePosition {
   bool operator==(const RestorePosition&) const = default;
 };
 struct RestoreIntent {
+  std::string operationId;
   std::string sourceNamespaceId;
   std::variant<int64_t, RestorePosition> requested;  // Unix milliseconds or bookmark
   RestorePosition resolved;
   bool operator==(const RestoreIntent&) const = default;
 };
+bool validRestoreOperationId(std::string_view id);
+// D1 uses database zero of this named object in each namespace (§9).
+std::string databaseRootId(std::string_view namespaceId);
 struct DatabaseEntry: ManifestNamespace {
   std::optional<RestoreIntent> restore;  // required exactly while restoring
+  std::optional<RestoreIntent> restoreReceipt;  // retained while the restored destination is active
   bool operator==(const DatabaseEntry&) const = default;
 };
 struct ManifestQuotas: TenantQuotas {
@@ -87,8 +92,8 @@ struct Manifest {
   std::string deletion;
   std::map<std::string, HostnamePair> hostnames;
   std::map<std::string, Worker> workers;
-  // A restoring entry reserves its registered random namespace before
-  // the first copy. Nodes serve it only after a later revision activates it.
+  // Activation moves the reservation to the receipt. Marking the entry
+  // deleting releases the operation id but keeps the name until purge.
   std::map<std::string, DatabaseEntry> databases;
   bool readOnly = false;  // the reader skipped at least one unknown field
   bool operator==(const Manifest&) const = default;

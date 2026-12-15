@@ -1109,7 +1109,8 @@ void registrations(kj::WaitScope& wait) {
   manifest.workers["worker"].namespaces["Counter"] = {cls, 1, "active", 1024};
   manifest.databases["data"] = {{db, 1, "active", 1}, std::nullopt};
   manifest.databases["copy"] = {{restoring, 1, "restoring", 1},
-      RestoreIntent{db, int64_t{1234}, {std::string(64, 'd'), 0, 8, 99}}};
+      RestoreIntent{"Restore-00000001", db, int64_t{1234},
+          {databaseRootId(db), 0, 8, 0x8000000000000063ull, std::string(64, 'e')}}};
   f.start();
   error(f.get("app"), LookupError::STORAGE_UNAVAILABLE);
   s.registrations[cls] = {cls, "other", NamespaceRegistration::CLASS, 1024, 1};
@@ -1862,6 +1863,223 @@ void winningClaimDuringRecheck(kj::WaitScope& wait) {
   }
 }
 
+// A finished miss does not let a new caller borrow the waiting request's
+// reservation. A later claim, however, must fence that request immediately.
+void firstClaimDuringFallback(kj::WaitScope& wait) {
+  enum Step { REFUSED, UNOWNED, VERIFYING, CANCELLED, WRONG_SLOT, WRONG_NUMBER, REPEATED_ADD };
+  for (auto step : {REFUSED, UNOWNED, VERIFYING, CANCELLED, WRONG_SLOT, WRONG_NUMBER, REPEATED_ADD}) {
+    Fixture f(wait, {4, 0, 0, step == REFUSED || step == REPEATED_ADD ? 1u : 2u, 2500, 200});
+    auto& s = f.store;
+    s.route("blue", "*", "/blue");
+    s.route("red", "site.test", "/");
+    f.start();
+    auto blue = s.delay("list:blue");
+    auto a = f.catalog.route("site.test", "/blue");
+    check(!a.poll(wait) && s.calls["claim:site.test"] == 1 && s.calls["list:blue"] == 1,
+        "first miss did not reach blue's listing");
+
+    if (step == REFUSED || step == UNOWNED) {
+      auto before = s.total;
+      auto b = f.catalog.route("site.test", "/blue");
+      if (step == REFUSED) {
+        check(b.poll(wait), "unadmitted caller joined a completed hostname miss");
+        error(b.wait(wait), LookupError::MISS_LIMIT);
+        check(s.total == before, "completed miss shared its reservation");
+      } else {
+        check(!b.poll(wait) && s.total == before + 1 && s.calls["claim:site.test"] == 2,
+            "independent claim read did not join blue");
+      }
+      blue->fulfill();
+      expect(a.wait(wait), "blue");
+      if (step == UNOWNED) expect(b.wait(wait), "blue");
+    } else {
+      s.put("red").hostnames["site.test"] =
+          {step == WRONG_NUMBER ? "other" : "new", step == WRONG_SLOT ? 2u : 1u};
+      s.claim("red", "site.test");
+      auto red = s.delay("read:red");
+      if (step == REPEATED_ADD) {
+        f.refresh(claimed("site.test", 1));
+        blue->fulfill();
+        check(!a.poll(wait) && s.calls["claim:site.test"] == 2 && s.calls["read:red"] == 1,
+            "first announcement did not recheck ownership");
+        f.refresh(claimed("site.test", 2));
+        check(a.poll(wait) && !red->isWaiting(), "repeated announcement kept the stale manifest read");
+        expect(a.wait(wait), "red");
+      } else {
+        std::optional<kj::Promise<Lookup>> b(f.catalog.route("site.test", "/blue"));
+        check(!b->poll(wait) && s.calls["claim:site.test"] == 2 && s.calls["read:red"] == 1,
+            "second request did not see the first claim");
+        if (step != VERIFYING) {
+          b.reset();
+          check(!red->isWaiting(), "cancelled observer retained the ownership read");
+        }
+        s.now = 1;
+        blue->fulfill();
+        if (b) {
+          check(!a.poll(wait), "returned blue before red's manifest was verified");
+          red->fulfill();
+          expect(b->wait(wait), "red");
+        }
+        auto selected = a.wait(wait);
+        if (step == WRONG_SLOT || step == WRONG_NUMBER) expect(selected, "blue");
+        else expect(selected, "red");
+      }
+      check(s.calls["claim:site.test"] == (step == VERIFYING ? 2u : 3u) &&
+          s.calls["read:red"] == (step == VERIFYING ? 1u : 2u), "wrong number of ownership checks");
+    }
+    check(s.calls["read:blue"] == 1 && s.calls["code:blue"] == 1, "loaded blue more than once");
+    auto before = s.total;
+    error(f.route("other.test", "/blue"), LookupError::MISS_LIMIT);
+    check(s.total == before, "started a cold read after exhausting the window");
+  }
+}
+
+void firstClaimById(kj::WaitScope& wait) {
+  enum Order { SUCCESS, DURING_FAILURE, AFTER_FAILURE, CACHED_ONLY };
+  for (auto order : {SUCCESS, DURING_FAILURE, AFTER_FAILURE, CACHED_ONLY}) {
+    Fixture f(wait);
+    auto& s = f.store;
+    s.route("blue", "*", "/blue");
+    s.route("red", "site.test", "/");
+    f.start();
+    auto blue = s.delay("list:blue");
+    auto a = f.catalog.route("site.test", "/blue");
+    check(!a.poll(wait) && s.calls["list:blue"] == 1, "blue did not stall after a cached miss");
+    if (order == CACHED_ONLY) {
+      blue->fulfill();
+      expect(a.wait(wait), "blue");
+    }
+
+    s.put("red").hostnames["site.test"] = {"new", 1};
+    s.claim("red", "site.test");
+    auto claim = s.delay("claim:site.test");
+    auto owner = f.catalog.byId("red");
+    check(!owner.poll(wait) && s.calls["claim:site.test"] == 2, "by-id claim did not stall");
+    auto confirmation = s.delay("read:red");
+    claim->fulfill();
+    check(!owner.poll(wait) && s.calls["read:red"] == 2, "by-id confirmation did not stall");
+    auto fail = [&] {
+      s.errors.insert("read:red");
+      confirmation->fulfill();
+      error(owner.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    };
+    if (order == CACHED_ONLY) {
+      // No pending decision remains to guard this negative cache entry.
+      fail();
+      error(f.route("site.test", "/blue"), LookupError::STORAGE_UNAVAILABLE);
+      check(s.calls["claim:site.test"] == 3, "stale miss outlived its last waiter");
+      continue;
+    }
+    if (order == AFTER_FAILURE) fail();
+
+    auto reread = s.delay("claim:site.test");
+    blue->fulfill();
+    check(!a.poll(wait) && s.calls["claim:site.test"] == 3, "pending fallback reused the stale miss");
+    auto fresh = f.catalog.route("site.test", "/blue");
+    check(!fresh.poll(wait) && s.calls["claim:site.test"] == 3, "fresh caller did not join the recheck");
+    reread->fulfill();
+    if (order != AFTER_FAILURE) {
+      check(!a.poll(wait) && !fresh.poll(wait), "dispatched before confirmation");
+      if (order == SUCCESS) {
+        confirmation->fulfill();
+        expect(owner.wait(wait), "red");
+        expect(a.wait(wait), "red");
+        expect(fresh.wait(wait), "red");
+        continue;
+      }
+      fail();
+    }
+    error(a.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    error(fresh.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+    error(f.route("site.test", "/blue"), LookupError::STORAGE_UNAVAILABLE);
+    check(s.calls["claim:site.test"] == 4, "failed confirmation revived the cached miss");
+    s.errors.clear();
+    expect(f.route("site.test", "/blue"), "red");
+  }
+}
+
+void firstClaimFollower(kj::WaitScope& wait) {
+  for (auto allowance : {1u, 2u, 3u}) {
+    Fixture f(wait, {4, 0, 0, allowance, 2500, 200});
+    auto& s = f.store;
+    s.route("blue", "*", "/blue");
+    s.route("green", "*", "/green");
+    s.route("red", "site.test", "/");
+    f.start();
+    auto first = s.delay("claim:site.test");
+    auto blue = s.delay("list:blue");
+    auto green = s.delay("list:green");
+    auto a = f.catalog.route("site.test", "/blue");
+    auto follower = f.catalog.route("site.test", "/green");
+    check(!a.poll(wait) && !follower.poll(wait) && s.calls["claim:site.test"] == 1, "claim was not shared");
+    first->fulfill();
+    check(!a.poll(wait) && s.calls["list:blue"] == 1, "first caller did not start blue");
+    if (allowance == 1) {
+      check(follower.poll(wait), "free join started a new path read without admission");
+      error(follower.wait(wait), LookupError::MISS_LIMIT);
+      check(!s.calls["list:green"] && !s.calls["read:green"], "free join paid for independent work");
+    } else {
+      check(!follower.poll(wait) && s.calls["list:green"] == 1, "admitted follower did not start green");
+    }
+    if (allowance == 3) {
+      // The follower paid for green. It now has its own reservation for
+      // the recheck, even though it joined the original hostname read.
+      s.put("red").hostnames["site.test"] = {"new", 1};
+      s.claim("red", "site.test");
+      auto gate = s.delay("read:red");
+      {
+        auto b = f.catalog.route("site.test", "/blue");
+        check(!b.poll(wait) && s.calls["read:red"] == 1, "last reservation did not reach red");
+      }
+      check(!gate->isWaiting(), "observer was not cancelled");
+    }
+    if (allowance > 1) {
+      green->fulfill();
+      expect(follower.wait(wait), allowance == 3 ? "red" : "green");
+    }
+    blue->fulfill();
+    expect(a.wait(wait), allowance == 3 ? "red" : "blue");
+    check(s.calls["claim:site.test"] == (allowance == 3 ? 3u : 1u), "repeated a shared read or valid hit");
+    auto before = s.total;
+    error(f.get("cold"), LookupError::MISS_LIMIT);
+    check(s.total == before, "free join lent a reservation to another read");
+  }
+}
+
+// A past claim whose pair is absent from the active manifest proves an
+// unowned host. Seeing that same immutable slot must not spend another read.
+void newerClaimDuringFallback(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& s = f.store;
+  s.route("blue", "*", "/blue");
+  s.route("red", "site.test", "/");
+  s.put("former");
+  s.claim("former", "site.test", "past");
+  s.put("loser").hostnames["site.test"] = {"lost", 1};
+  f.start();
+  error(f.route("site.test", "/"), LookupError::NOT_FOUND);
+  auto blue = s.delay("list:blue");
+  auto a = f.catalog.route("site.test", "/blue");
+  check(!a.poll(wait) && s.calls["claim:site.test"] == 1, "did not reuse the checked miss");
+  expect(f.get("loser"), "loser");
+  auto before = s.total;
+  error(f.route("site.test", "/"), LookupError::NOT_FOUND);
+  check(s.total == before, "same slot discarded a valid cached miss");
+
+  s.put("red").hostnames["site.test"] = {"new", 2};
+  s.claim("red", "site.test");
+  auto gate = s.delay("claim:site.test");
+  auto owner = f.catalog.byId("red");
+  check(!owner.poll(wait), "owner did not reach the later slot");
+  s.errors.insert("read:red");
+  gate->fulfill();
+  error(owner.wait(wait), LookupError::STORAGE_UNAVAILABLE);
+  s.errors.clear();
+  blue->fulfill();
+  expect(a.wait(wait), "red");
+  check(s.calls["claim:site.test"] == 4, "did not recheck the superseded slot exactly once");
+}
+
 void ownershipBeforeOtherClaims(kj::WaitScope& wait) {
   for (bool byId : {false, true}) {
     Fixture f(wait, {4, 0, 0, 100, 1000, 200});
@@ -2371,6 +2589,10 @@ int main() {
   queuedProof(wait);
   deletionWithMinimum(wait);
   winningClaimDuringRecheck(wait);
+  firstClaimDuringFallback(wait);
+  firstClaimById(wait);
+  firstClaimFollower(wait);
+  newerClaimDuringFallback(wait);
   ownershipBeforeOtherClaims(wait);
   joinedRevision(wait);
   releaseAfterProbe(wait);

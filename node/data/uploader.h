@@ -51,9 +51,15 @@ public:
   // log. No database file write or prune until the cut is answered (§6.5).
   // An answered earlier cut suffices only for this process with unbroken
   // ownership across partner changes. Restart and release both require a new cut.
+  // When queried about a prior term, return true only for the exact term
+  // of the cut this process remembers answering under that ownership.
   virtual bool cutAnswered(const Database&, Term) const = 0;
+  // For a numbered facet also require its exact registration to have
+  // been confirmed, including on reopen with an already durable prefix.
   virtual bool prefixInBucket(const Database&, Term, uint64_t through) const = 0;
   virtual kj::Promise<void> ensureHint(AlarmHint) = 0;
+  // Expose only a contiguous publishable prefix. A facet's records stay
+  // unavailable until its exact registration is confirmed.
   virtual void commits(const FileKey&, const std::function<void(const Commit&)>&) = 0;
   // Budget pressure evicts local logs before databases. Fetch misses from
   // the bucket. Cache eviction cannot invalidate the unmerged file list.
@@ -70,7 +76,8 @@ public:
   // of namespace deletion. A missing term fails latest just like replacement.
   virtual bool leaseValid(Term) const = 0;
   virtual kj::Promise<bool> latest(Term) = 0;
-  // Deliver exact coverage only on the store's answer under a live epoch.
+  // Deliver exact coverage only on the store's answer under a live epoch,
+  // including new contiguous files found by a completed snapshot listing.
   // A late completion cannot confirm commits for a replaced owner.
   virtual void published(const FileKey&) = 0;
   // Require positive evidence of expiry and inactivity for this exact id.
@@ -86,7 +93,7 @@ public:
   virtual ~UploadStore() = default;
   virtual kj::Promise<ObjectListingPage> list(Database, std::string continuation) = 0;
   virtual kj::Promise<std::optional<ListedObject>> probe(FileKey) = 0;  // HEAD for initial size and ETag
-  // For positive retention only, if no usable listing evidence was carried.
+  // Refresh missing or invalidated listing evidence even at zero retention.
   // Use listPage(key, 1) and require exact key equality. Keep that page's
   // store time and the listed modification time. Do not use HEAD for age.
   // A prefix collision or missing clock cannot authorize deletion. Fail I/O
@@ -125,9 +132,9 @@ public:
 // state::formatOnlyBody as the alarm adapter for immutable deletion marks.
 std::unique_ptr<UploadStore> makeUploadStore(ObjectStore&, std::string formatBody);
 
-// One instance per database and owner term. A 409 or unknown write outcome
-// requires a probe by name. If completion is uncertain and the key is absent,
-// await abort (success or NoSuchUpload), then probe again. Only absence
+// One instance per database and owner term. A 409, 412 or unknown write
+// outcome requires a probe by exact name. If the multipart target is
+// absent, await abort (success or NoSuchUpload), then probe again. Only absence
 // after that answer permits another attempt under the same name for the
 // same logical commits. A still later completion is harmless. Every range
 // uses the original ETag. Restart the whole read on If-Match failure.
@@ -141,27 +148,32 @@ public:
       const ReadRules&, const ltx::Checksums&);
   ~Uploader();
   // Reuse the opener's uncovered logs and plan. Serialize merge and snapshot.
-  // Include late partner files by listing again after snapshot publication.
+  // Include late partner files by listing again after a merge or snapshot.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
   // Use the monotonic clock, the last write and the maintained log window.
   // A second merge combines accumulated merged logs within log/1/.
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs);
   // Publish small logs in commit order, awaiting each create or proof of
-  // earlier coverage. Before each log await ensureHint for every alarm it
-  // sets (database zero only), with that commit's term, number and due time.
-  // A failed hint blocks publication of that log and its successors.
+  // earlier coverage. Before publishing a small log, merged log or snapshot,
+  // await ensureHint for each newly covered alarm-setting commit (database
+  // zero only), with its term, number and due time. Use the snapshot read
+  // transaction's actual endpoint, including any unlogged tail. A failed
+  // hint blocks publication. Replacing published history preserves active
+  // alarms without recreating hints retired under §11.
   kj::Promise<void> upload(FileKey, std::vector<File> inputs);
   // List candidates by page. Before each abort check that the upload is
   // abandoned and the lease still holds. Probe after NoSuchUpload.
+  // A rejected continuation fails the pass. Start from the beginning
+  // on the next scheduled call, without retrying inside this call.
   kj::Promise<void> expire();
   // Retention elapsed, replacement present, latest term freshly confirmed,
   // then delete. Never remove a higher-term or unrecognized file.
-  // For positive retention compare the covering file's modification time
-  // with the store time on its listing page. Parse each known key into
-  // ListedFile. Keep the replacement's own timestamps across pages in
-  // CoverageState, even when its page is gone. Defer without both. Off-chain
-  // cuts alone bypass retention once our cut is present (§§5, 6.5, 10).
+  // For every contributor compare its modification time with the store
+  // time on its own listing page. Keep both across pages in CoverageState,
+  // even at zero retention. Require coverage of the entire range. Off-chain
+  // cuts alone bypass retention. Check our cut against the same listing
+  // and discard the pass on a validator change (§§5, 6.5, 10).
   // Recheck lease before each deletion. Await before reusing carry.
   kj::Promise<void> prune(std::vector<ListedObject> page, CoverageState& carry);
 

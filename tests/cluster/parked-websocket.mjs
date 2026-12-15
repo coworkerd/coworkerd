@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { text } from 'node:stream/consumers';
@@ -976,15 +976,60 @@ export async function parkedWebSocketDefaultPlacement(cluster) {
   }
 }
 
-// Hold a real relay write across the first offer window, with both original
-// proofs matched. The relay itself releases the proof when its write is held;
-// the host observes a marker without racing a Docker log query against expiry.
-export async function parkedWebSocketBusyHandoff(cluster, route, { holdMs = 0, park = false, ending } = {}) {
-  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
+export async function parkedWebSocketBusyHandoff(cluster, route, options = {},
+    { exercise = exerciseBusyHandoff, check = eventually } = {}) {
   const ingress = cluster.nodes[0];
   const execution = route === 'forwarded' ? cluster.nodes[1]
     : route === 'two-peers' ? cluster.nodes[2] : ingress;
   const home = route === 'local' ? ingress : cluster.nodes[1];
+  const shared = !options.ending && (route === 'forwarded' || route === 'two-peers');
+  const gates = ['hold-socket-handoff-ack', 'hold-socket-handoff-write', 'socket-handoff-write-held',
+    'signal-socket-handoff-write', 'hold-socket-handoff-client-write'];
+  const paths = gates.map(name => join(cluster.durableLifecycleGate, name));
+  const checkGates = async () => {
+    assert.ok((await stat(cluster.durableLifecycleGate)).isDirectory());
+    for (const path of paths) {
+      try {
+        await lstat(path); // A dangling symlink is a stale gate too.
+      } catch (error) {
+        if (error.code === 'ENOENT') continue;
+        throw error;
+      }
+      assert.fail('stale busy handoff gates');
+    }
+  };
+  if (shared) await checkGates();
+  let url;
+  try {
+    url = await exercise(cluster, route, options, { ingress, execution, home }, paths);
+  } finally {
+    await Promise.all(paths.map(path => rm(path, { force: true })));
+  }
+  if (options.ending) return; // The terminal path checks charges on the surviving nodes.
+  try {
+    // Releasing the upgrade's waitUntil promise can hide a retained charge.
+    await check('all relay and frame charges are released', async () => {
+      for (const node of new Set([ingress, execution, home])) {
+        const state = await cluster.state(node);
+        assert.equal(state.webSockets.inUse, 0);
+        assert.equal(state.webSockets.execution.open, 0);
+        assert.equal(state.webSockets.homeFrames.reservedBytes, 0);
+      }
+    });
+  } finally {
+    if (shared) {
+      await setParkedHomeHold(url, false, connectionSignal(cluster));
+      await checkGates();
+    }
+  }
+}
+
+// Hold a real relay write across the first offer window, with both original
+// proofs matched. The relay itself releases the proof when its write is held;
+// the host observes a marker without racing a Docker log query against expiry.
+async function exerciseBusyHandoff(cluster, route, { holdMs = 0, park = false, ending },
+    { ingress, execution, home }, gates) {
+  const { WebSocket } = createRequire(new URL('../../cli/package.json', import.meta.url))('ws');
   const peer = execution !== home;
   const tenant = await cluster.tenant('busy-' + route);
   if (cluster.nodes.length > 1) await waitForDurableMembership(cluster);
@@ -1002,11 +1047,7 @@ export async function parkedWebSocketBusyHandoff(cluster, route, { holdMs = 0, p
     return { open: ordinary.openContexts, completed: ordinary.contextsCompleted };
   });
   url.protocol = 'ws:';
-  const ackGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-ack');
-  const writeGate = join(cluster.durableLifecycleGate, 'hold-socket-handoff-write');
-  const marker = join(cluster.durableLifecycleGate, 'socket-handoff-write-held');
-  const signal = join(cluster.durableLifecycleGate, 'signal-socket-handoff-write');
-  const clientWrite = join(cluster.durableLifecycleGate, 'hold-socket-handoff-client-write');
+  const [ackGate, writeGate, marker, signal, clientWrite] = gates;
   if (ending) await writeFile(clientWrite, '');
   await writeFile(signal, '');
   await writeFile(ackGate, '');
@@ -1150,17 +1191,9 @@ export async function parkedWebSocketBusyHandoff(cluster, route, { holdMs = 0, p
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), { record: { code: 1000, wasClean: true, events: 1 }, sockets: 0 });
     });
-    await eventually('all relay and frame charges are released', async () => {
-      for (const node of new Set([ingress, execution, home])) {
-        const state = await cluster.state(node);
-        assert.equal(state.webSockets.inUse, 0);
-        assert.equal(state.webSockets.execution.open, 0);
-        assert.equal(state.webSockets.homeFrames.reservedBytes, 0);
-      }
-    });
+    return url;
   } finally {
     socket.terminate();
     clearInterval(sending);
-    await Promise.all([ackGate, writeGate, marker, signal, clientWrite].map(path => rm(path, { force: true })));
   }
 }

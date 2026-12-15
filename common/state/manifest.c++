@@ -1,5 +1,6 @@
 #include "manifest.h"
 
+#include "deployment.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -99,8 +100,9 @@ bool hex(std::string_view s, size_t size) {
 // data, even when it has the same spelling as a future record field.
 constexpr unsigned OBJECT_FORMAT = 1;
 struct Format {};
+enum class JsonField { DELETION, OUTBOUND_PARAMS };
 template <typename T>
-struct JsonObject { T& bytes; bool nullable; };
+struct JsonObject { T& bytes; JsonField field; };
 
 // Encoders borrow records, decoders populate them in place.
 struct Encoder;
@@ -124,7 +126,7 @@ void fields(F& f, Record<F, Manifest>& m) {
   f("defaultLimits", m.defaultLimits);
   f("outbound", m.outbound);
   f("privateNetwork", m.privateNetwork);
-  JsonObject deletion{m.deletion, true};
+  JsonObject deletion{m.deletion, JsonField::DELETION};
   f("deletion", deletion);
   f("hostnames", m.hostnames);
   f("workers", m.workers);
@@ -161,7 +163,7 @@ template <typename F>
 void fields(F& f, Record<F, TenantOutbound>& o) {
   f("worker", o.worker);
   f("entrypoint", o.entrypoint);
-  JsonObject params{o.params, false};
+  JsonObject params{o.params, JsonField::OUTBOUND_PARAMS};
   f("params", params);
 }
 
@@ -219,10 +221,12 @@ template <typename F>
 void fields(F& f, Record<F, DatabaseEntry>& db) {
   fields(f, static_cast<Record<F, ManifestNamespace>&>(db));
   f("restore", db.restore);
+  f("restoreReceipt", db.restoreReceipt);
 }
 
 template <typename F>
 void fields(F& f, Record<F, RestoreIntent>& r) {
+  f("operationId", r.operationId);
   f("sourceNamespaceId", r.sourceNamespaceId);
   f("requested", r.requested);
   f("resolved", r.resolved);
@@ -310,9 +314,14 @@ void checkJson(Value v, bool package = false) {
   }
 }
 
-std::string objectJson(Value v, bool nullable) {
-  require(v.isObject() || (nullable && v.isNull()));
+std::string objectJson(Value v, JsonField field) {
+  require(v.isObject() || (field == JsonField::DELETION && v.isNull()));
   checkJson(v);
+  // Deletion progress is a manifest record even before it has a fixed
+  // field list. Outbound parameters belong to the application.
+  if (field == JsonField::DELETION && v.isObject()) {
+    for (auto member: v.getObject()) require(member.getName() != "operationId");
+  }
   return canonicalJson(v);
 }
 
@@ -371,11 +380,11 @@ struct Encoder {
   void write(int64_t n) { write(std::to_string(n)); }
   void write(bool value) { out += value ? "true" : "false"; }
   void write(JsonObject<const std::string> v) {
-    if (v.nullable && v.bytes.empty()) out += "null";
+    if (v.field == JsonField::DELETION && v.bytes.empty()) out += "null";
     else {
       // Deletion is one level below the root, outbound.params is two.
-      auto depth = TENANT_POLICY_JSON_DEPTH - (v.nullable ? 1 : 2);
-      out += parse(v.bytes, [&](Value value) { return objectJson(value, v.nullable); }, depth);
+      auto depth = TENANT_POLICY_JSON_DEPTH - (v.field == JsonField::DELETION ? 1 : 2);
+      out += parse(v.bytes, [&](Value value) { return objectJson(value, v.field); }, depth);
     }
   }
   void write(const ComputationId& id) {
@@ -449,7 +458,7 @@ struct Decoder {
     require(n == v.getNumber());
   }
   void read(Value v, uint64_t& n) { n = decimal<uint64_t>(v); }
-  void read(Value v, JsonObject<std::string> data) { data.bytes = objectJson(v, data.nullable); }
+  void read(Value v, JsonObject<std::string> data) { data.bytes = objectJson(v, data.field); }
   void read(Value v, ComputationId& id) {
     auto s = text(v);
     require(hex(s, 2 * id.size()));
@@ -492,6 +501,10 @@ struct Decoder {
       remaining.erase(it);
     };
     fields(take, record);
+    // Only Restore consumes this field. In other defined records it is
+    // reserved even for read-only readers. Map keys and application JSON
+    // are read by separate overloads above.
+    require(!remaining.contains("operationId"));
     unknown |= !remaining.empty();
   }
 };
@@ -514,13 +527,17 @@ void checkNamespace(const ManifestNamespace& entry, uint64_t revision) {
   require(entry.status == "active" || entry.status == "deleting" || entry.status == "restoring");
 }
 
-void checkRestore(const DatabaseEntry& db) {
+void checkRestore(const DatabaseEntry& db, std::set<std::string_view>& operations) {
   require((db.status == "restoring") == db.restore.has_value());
-  if (!db.restore) return;
-  const auto& r = *db.restore;
+  require(!db.restoreReceipt || db.status == "active");
+  if (!db.restore && !db.restoreReceipt) return;
+  const auto& r = db.restore ? *db.restore : *db.restoreReceipt;
+  require(validRestoreOperationId(r.operationId) && operations.insert(r.operationId).second);
   key(NamespaceKey{r.sourceNamespaceId, false});
-  require(r.sourceNamespaceId != db.id && hex(r.resolved.objectId, 64) && r.resolved.through > 0);
+  require(r.sourceNamespaceId != db.id && r.resolved.through > 0);
+  require(r.resolved.database == 0 && r.resolved.objectId == databaseRootId(r.sourceNamespaceId));
   require(hex(r.resolved.imageSha256, 64));
+  require((r.resolved.checksum >> 63) == 1);
   if (auto bookmark = std::get_if<RestorePosition>(&r.requested)) {
     require(*bookmark == r.resolved);
   }
@@ -559,10 +576,11 @@ void checkIdentity(const Manifest& m) {
   }
   checkVersions(m);
   std::set<std::string> namespaces;
+  std::set<std::string_view> operations;
   for (auto& [name, db]: m.databases) {
     require(!name.empty() && namespaces.insert(db.id).second);
     checkNamespace(db, m.revision);
-    checkRestore(db);
+    checkRestore(db, operations);
   }
   for (auto& [name, w]: m.workers) {
     for (const auto& [secret, value]: w.secrets) require(environmentName(secret));
@@ -609,6 +627,19 @@ std::optional<ManifestError> encode(const Manifest& m, ManifestLimits limits, st
   }
 }
 }  // namespace
+
+std::string databaseRootId(std::string_view namespaceId) {
+  require(hex(namespaceId, 64));
+  auto bytes = kj::decodeHex(kj::arrayPtr(namespaceId.data(), namespaceId.size()));
+  std::string raw(bytes.asChars().begin(), bytes.size());
+  return sha256Hex(raw + "name" + DATABASE_OBJECT_NAME);
+}
+
+bool validRestoreOperationId(std::string_view id) {
+  return id.size() >= 16 && id.size() <= 128 && std::ranges::all_of(id, [](char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+  });
+}
 
 uint64_t sealedBytes(const SealedSecret& s) {
   require(hex(s.keyFingerprint, 12));
