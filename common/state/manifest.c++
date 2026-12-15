@@ -350,7 +350,14 @@ struct Encoder {
   std::string out;
   uint64_t limit = UINT64_MAX;
 
-  void room(size_t n) const {
+  // For an oversized candidate, count the same escaped output in chunks.
+  // Preserve the last delimiter for the map and array comma checks below.
+  uint64_t* discarded = nullptr;
+  void room(size_t n) {
+    if (discarded && out.size() >= 4096) {
+      *discarded += out.size() - 1;
+      out.erase(0, out.size() - 1);
+    }
     if (out.size() > limit || n > limit - out.size()) throw OverBudget{};
   }
   void write(std::string_view s) {
@@ -680,13 +687,27 @@ std::optional<uint64_t> latestManifestRevision(std::string_view tenantId, std::s
   return latest;
 }
 
-std::string encodeManifest(const Manifest& m, ManifestLimits limits) {
+uint64_t encodedManifestSize(const Manifest& m) {
+  uint64_t discarded = 0;
+  Encoder encoder;
+  encoder.discarded = &discarded;
+  encoder.write(m);
+  return discarded + encoder.out.size();
+}
+
+std::variant<std::string, ManifestError> tryEncodeManifest(const Manifest& m, ManifestLimits limits) {
   std::string bytes;
-  if (auto error = encode(m, limits, bytes)) {
+  if (auto error = encode(m, limits, bytes)) return *error;
+  return bytes;
+}
+
+std::string encodeManifest(const Manifest& m, ManifestLimits limits) {
+  auto result = tryEncodeManifest(m, limits);
+  if (auto error = std::get_if<ManifestError>(&result)) {
     if (*error == ManifestError::TOO_LARGE) throw std::length_error("encoded tenant manifest too large");
     throw std::invalid_argument("tenant manifest cannot be published");
   }
-  return bytes;
+  return std::get<std::string>(std::move(result));
 }
 
 Manifest decodeManifest(std::string_view bytes, std::string_view tenantId, uint64_t revision) {
