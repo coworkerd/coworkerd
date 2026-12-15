@@ -96,7 +96,15 @@ test('a delayed release does not invalidate an earlier partner round', () => {
     answers: [...opening.answers, { node: 'b', databases: [] }] };
   checkOpening(late);
   assert.throws(() => checkOpening({ ...late, releasedAtCheck: true }), /unexpected partner round/);
-  assert.throws(() => checkOpening({ ...late, answers: opening.answers }), /uncovered/);
+  // A answered. B hasn't. A release seen by Y before OPEN suffices,
+  // even though Y had already asked both partners.
+  const partial = { ...late, answers: opening.answers, releaseSeenByOpen: true };
+  checkOpening(partial);
+  checkOpening({ ...partial, answers: [] });
+  assert.throws(() => checkOpening({ ...partial, asked: undefined }), /wrong finish term/);
+  assert.throws(() => checkOpening({ ...partial, releaseSeenByOpen: false }), /uncovered/);
+  assert.throws(() => checkOpening({ ...partial, history: [old] }), /release disappeared/);
+  assert.throws(() => checkOpening({ ...partial, bucket: new Set() }), /missing confirmed write/);
 });
 
 test('require the sole holder and reject partner calls on a released term', () => {

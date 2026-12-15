@@ -33,10 +33,13 @@ function dueNow(hints, candidate) {
 // Check the bucket at the OPEN boundary. An upload by an unrelated partner
 // can make all data visible even though the successor still lacks answers.
 export function checkOpening({ history, candidate, asked, answers, retired = [], confirmed, bucket, hints,
-  copies = new Map(), laterFlushes, published, releasedAtCheck, returningHolder }) {
+  copies = new Map(), laterFlushes, published, releasedAtCheck, releaseSeenByOpen, returningHolder }) {
   const old = lastOpen(history);
   const votes = new Set(retired);
-  const released = releasedAtCheck ?? old.released;
+  // A successor may observe the marker after asking but before OPEN.
+  // Its mere presence in the final bucket does not prove that later read.
+  const skipRound = releasedAtCheck ?? old.released;
+  const released = skipRound || releaseSeenByOpen;
   if (released) assert.ok(old.released, 'release disappeared');
   if (returningHolder) {
     assert.equal(old.partners.length, 0);
@@ -46,7 +49,7 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
     assert.equal(returningHolder.uploadedTerm, old.number);
     votes.add(old.owner);
   }
-  if (released || !old.partners.length) {
+  if (skipRound || !old.partners.length) {
     assert.equal(asked, undefined, 'unexpected partner round');
     assert.equal(answers.length, 0, 'unexpected partner answer');
   } else {
