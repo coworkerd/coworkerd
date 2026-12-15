@@ -98,8 +98,8 @@ public:
   static constexpr kj::Exception::DetailTypeId OVERSIZED_CANDIDATE_DETAIL = 0x636f776b2d63616eull;
 
   virtual ~TenantStorage() = default;
-  // The same per-object bound used by read(). The first deletion mark
-  // must still be readable after restart, even if the write limit fell.
+  // The same per-object bound used by read(). The tenant mark and
+  // subsequent purge releases must fit it even if the write limit fell.
   virtual uint64_t manifestReadBudget() const = 0;
   // Refuse incompatible rewrites and multiple writers without reliable
   // conditional creation. Fakes may change features between attempts.
@@ -218,7 +218,8 @@ public:
   // For NamespaceStore::removeFromManifest only after §9 step 4 has
   // purged data and aborted unfinished uploads. The caller owns that
   // proof. A deletion mark alone is insufficient. Release just this id
-  // while still deleting. Keep attempt for retries of this release only.
+  // while the entry or its tenant is deleting. Keep attempt for retries
+  // of this release only.
   kj::Promise<CommitResult> removeAfterPurge(state::NamespaceRegistration completed,
       std::optional<Publication>& attempt);
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);

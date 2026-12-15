@@ -462,7 +462,9 @@ Revision releasePurged(const Manifest& base, const Registration& completed) {
   auto remove = [&](const auto& mapping) {
     const auto& entry = mapping.second;
     if (entry.id != completed.namespaceId) return false;
-    KJ_REQUIRE(entry.status == "deleting" && entry.shards == completed.shards, "namespace not deleting");
+    // A tenant mark stops every contained namespace at §9 step 1.
+    KJ_REQUIRE((base.status == "deleting" || entry.status == "deleting") &&
+        entry.shards == completed.shards, "namespace not deleting");
     return true;
   };
   if (completed.kind == Registration::DATABASE) {
@@ -737,8 +739,13 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
     auto mode = retry ? Preparation::RETRY : Preparation::FRESH;
     for (;;) {
       auto start = s.storage.monotonicMs();
-      auto attemptLimits = tenantWriteLimits(
-          base, proposal.manifest, s.limits, s.storage.manifestReadBudget());
+      // During tenant deletion the purge owner can only remove the
+      // verified id. This shrinks the mark even at a revision digit
+      // boundary, without adding versions or routes.
+      auto readBudget = s.storage.manifestReadBudget();
+      auto attemptLimits = base.status == "deleting" && std::holds_alternative<Registration>(operation)
+          ? state::ManifestLimits{readBudget}
+          : tenantWriteLimits(base, proposal.manifest, s.limits, readBudget);
       auto added = co_await stage(s.storage, s.graph, base, proposal, attemptLimits);
       co_await registerNew(s.storage, s.namespaces, base, proposal, mode);
       if (!retry) {

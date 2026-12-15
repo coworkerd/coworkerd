@@ -335,7 +335,7 @@ struct Storage final: TenantStorage {
   }
 };
 
-struct Names final: NamespaceStore {
+struct Names: NamespaceStore {
   Trace& io;
   explicit Names(Trace& io): io(io) {}
   kj::Promise<std::optional<NamespaceRegistration>> registration(std::string id) override {
@@ -1340,6 +1340,18 @@ void tenantDeletion(kj::WaitScope& wait) {
   b.seed(m);
   Client c(b);
   c.commit("a", erase).wait(wait);
+  // The tenant mark covers step 1 only. Step 5 still needs evidence
+  // for the exact registration, even while the entry reads active.
+  std::optional<Publication> premature;
+  auto record = b.namespaces.at(nsId);
+  fails(c.store.removeAfterPurge(record, premature), wait);
+  auto other = b;
+  other.deletedNamespaces.insert(nsId);
+  Client mismatch(other);
+  ++record.createdUnixMs;
+  fails(mismatch.store.removeAfterPurge(record, premature), wait);
+  check(!premature && b.history.at("a").size() == 2 && other.history.at("a").size() == 2,
+      "tenant mark bypassed namespace evidence");
   auto marked = c.commit("a", [](auto& base) {
     Revision r{base};
     r.manifest.databases.at("old").status = "deleting";
@@ -1891,6 +1903,146 @@ void budgets(kj::WaitScope& wait) {
     return r;
   }).wait(wait);
   check(c.commit("a", larger).wait(wait).revision == previous.revision + 2, "removal did not credit bytes");
+}
+
+// Exercise both deletion drivers and the real conditional writer. There
+// is no room for another status change after marking the tenant.
+void purgeAtReadBudget(kj::WaitScope& wait) {
+  struct Purge final: Names {
+    TenantStore& store;
+    std::string steps;
+    bool interrupt;
+    Purge(Client& c, TenantStore& store, bool interrupt): Names(c.io), store(store), interrupt(interrupt) {}
+
+    kj::Promise<bool> permanentlyDeleted(std::string id) override { co_return io.bucket.deleted.contains(id); }
+    kj::Promise<void> markDeleting(NamespaceRegistration r) override {
+      std::optional<Publication> attempt;
+      auto result = co_await store.commit(r.tenantId, [r](const Manifest& m) -> std::optional<Revision> {
+        const ManifestNamespace& entry = r.kind == NamespaceRegistration::DATABASE
+            ? m.databases.at("name")
+            : m.workers.at("w").namespaces.at("name");
+        KJ_REQUIRE(entry.id == r.namespaceId && entry.shards == r.shards && entry.status == "active");
+        KJ_REQUIRE(m.status == "deleting");
+        return std::nullopt;  // The tenant already covered §9 step 1.
+      }, attempt);
+      KJ_REQUIRE(std::get<Manifest>(result).revision == 10);
+      steps += "check ";
+    }
+    kj::Promise<void> markDeletedOnce(NamespaceDeletion mark) override {
+      io.bucket.deletedNamespaces.insert(mark.namespaceId);
+      steps += "mark ";
+      co_return;
+    }
+    kj::Promise<void> announceDeletion(NamespaceRegistration) override { steps += "announce "; co_return; }
+    kj::Promise<void> stopServing(NamespaceRegistration) override { steps += "stop "; co_return; }
+    kj::Promise<void> abortUploads(std::string) override { steps += "abort "; co_return; }
+    kj::Promise<void> purgeData(std::string) override {
+      KJ_REQUIRE(!std::exchange(interrupt, false), "interrupted purge");
+      steps += "purge ";
+      co_return;
+    }
+    kj::Promise<void> removeFromManifest(NamespaceRegistration r) override {
+      std::optional<Publication> attempt;
+      auto result = co_await store.removeAfterPurge(r, attempt);
+      KJ_REQUIRE(std::get<Manifest>(result).revision == 11);
+      steps += "release ";
+    }
+  };
+
+  struct Registry final: TenantRegistry {
+    Purge& purge;
+    explicit Registry(Purge& purge): purge(purge) {}
+    kj::Promise<std::optional<TenantRegistration>> registration(std::string id) override {
+      co_return TenantRegistration{id, 1};
+    }
+    kj::Promise<std::optional<TenantDeletion>> deletion(std::string id) override {
+      if (!purge.io.bucket.deleted.contains(id)) co_return std::nullopt;
+      co_return TenantDeletion{id, 20};
+    }
+    kj::Promise<unsigned> successors(std::string id, uint64_t after) override {
+      co_return purge.io.bucket.history.at(id).rbegin()->first > after ? 1u : 0u;
+    }
+    kj::Promise<void> markDeleting(std::string id) override {
+      std::optional<Publication> attempt;
+      auto result = co_await purge.store.commit(id, [](const Manifest& base) -> std::optional<Revision> {
+        if (base.status == "deleting") return std::nullopt;
+        Revision edit{base};
+        markTenantDeleting(edit.manifest);
+        return edit;
+      }, attempt);
+      KJ_REQUIRE(std::get<Manifest>(result).status == "deleting");
+    }
+    kj::Promise<void> deleteNamespaces(std::string) override {
+      co_await deleteNamespace(purge, purge.io.bucket.namespaces.at(nsId), 20);
+    }
+    kj::Promise<void> removeCredentials(std::string) override { purge.steps += "credentials "; co_return; }
+    kj::Promise<void> markDeletedOnce(TenantDeletion mark) override {
+      purge.io.bucket.deleted.insert(mark.tenantId);
+      purge.steps += "permanent ";
+      co_return;
+    }
+    kj::Promise<void> removeDirectory(std::string) override { purge.steps += "directory"; co_return; }
+    kj::Promise<bool> registerOnce(TenantRegistration) override { KJ_UNREACHABLE; }
+    kj::Promise<bool> initialManifest(std::string, InitialState) override { KJ_UNREACHABLE; }
+    kj::Promise<std::optional<bool>> readInitialManifest(std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<void> publish(ManifestKey) override { KJ_UNREACHABLE; }
+    kj::Promise<DeletedTenantPage> listDeleted(std::string, uint32_t) override { KJ_UNREACHABLE; }
+    kj::Promise<TenantNamespacePage> listNamespaces(std::string, uint32_t) override { KJ_UNREACHABLE; }
+    kj::Promise<void> revisitNamespace(NamespaceRegistration) override { KJ_UNREACHABLE; }
+  };
+
+  for (bool database: {true, false}) {
+    for (bool lower: {false, true}) {
+      BucketFacts b;
+      auto base = initial("a", 9);
+      auto kind = database ? NamespaceRegistration::DATABASE : NamespaceRegistration::CLASS;
+      b.namespaces[nsId] = {nsId, "a", kind, 1024, 8};
+      if (database) {
+        base.databases["name"] = {{nsId, 1, "active", 1024}, {}};
+      } else {
+        base.workers["w"].namespaces["name"] = {nsId, 1, "active", 1024};
+        base.workers["w"].routes = {{"*", "/a"}, {"*", "/b"}};
+      }
+      base.note = "";
+      base.note->assign(8189 - encodeManifest(base, {}).size(), 'x');
+      check(encodeTenantWrite(base, {8192}).size() == 8189, "missing deletion reservation");
+      b.seed(base);
+      Client c(b);
+      c.storage.useManifestCodec = true;
+      c.storage.readLimit = 8192;
+      auto limits = lower ? ManifestLimits{4096, 1, 1} : ManifestLimits{8192};
+      TenantStore store(c.storage, c.namespaces, c.claims, c.changes, {writerId, 1}, limits, c.graph);
+      Purge purge(c, store, lower);
+      Registry registry(purge);
+      if (lower) {
+        fails(deleteTenant(registry, "a", 20), wait);
+        check(purge.steps == "check mark announce stop abort " && b.deleted.empty() &&
+            c.storage.creates.size() == 1, "interruption lost the mapping or credentials");
+        purge.steps.clear();
+      }
+      deleteTenant(registry, "a", 20).wait(wait);
+      check(c.storage.creates.size() == 2 && c.storage.creates.front().size() == 8192,
+          "purge required another manifest write");
+      auto extra = decodeManifest(c.storage.creates.front(), "a", 10, 8192);
+      ++extra.revision;
+      if (database) extra.databases.at("name").status = "deleting";
+      else extra.workers.at("w").namespaces.at("name").status = "deleting";
+      check(encodedManifestSize(extra) == 8194, "individual mapping mark unexpectedly fit");
+
+      auto released = decodeManifest(c.storage.creates.back(), "a", 11, 8192);
+      auto expected = base;
+      markTenantDeleting(expected);
+      expected.revision = 11;
+      expected.writer = released.writer;
+      expected.computation = released.computation;
+      if (database) expected.databases.clear();
+      else expected.workers.at("w").namespaces.clear();
+      std::string prefix = lower ? "" : "check mark ";
+      check(released == expected && b.deleted.contains("a") &&
+          purge.steps == prefix + "announce stop abort purge release credentials permanent directory",
+          "tenant deletion changed retained fields or skipped a purge step");
+    }
+  }
 }
 
 void loweredDeletionBudget(kj::WaitScope& wait) {
@@ -3373,6 +3525,7 @@ int main() {
   retiredRegistration(wait);
   budgets(wait);
   loweredDeletionBudget(wait);
+  purgeAtReadBudget(wait);
   versionAndRouteLimits(wait);
   encodedRetry(wait, false);
   encodedRetry(wait, true);
