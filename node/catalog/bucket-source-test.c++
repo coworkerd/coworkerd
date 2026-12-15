@@ -197,13 +197,15 @@ struct Fixture {
     store.put(asset);
   }
   CodeObject add(std::string worker, std::string label, const CodeObject& directory,
-      bool assets = false, std::string main = "main.js", std::string service = {}) {
+      bool assets = false, std::string main = "main.js", std::string service = {},
+      std::vector<std::string> secrets = {}) {
     VersionDefinition version;
     version.versionId = label;
     version.compatibilityDate = "2025-01-01";
     version.mainModule = std::move(main);
     version.contentHash = directory.key.hash;
     version.assets = assets;
+    version.secrets = std::move(secrets);
     if (!service.empty()) version.bindings.push_back({"NEXT", std::move(service), "run"});
     if (assets) version.assetsNotFoundHandling = "none";
     auto code = definition(tenant.tenantId, worker, version);
@@ -1355,7 +1357,8 @@ struct Gateway final: SelectedIngressOwner {
   unsigned calls = 0;
 
   explicit Gateway(Node& n): Gateway(n.live) {}
-  explicit Gateway(LiveCatalog<Store>& live): ingress(live, {7, 128}, {}, stats, timer, table) {}
+  explicit Gateway(LiveCatalog<Store>& live, OpenSecret open = {})
+      : ingress(live, {7, 128}, std::move(open), stats, timer, table) {}
   bool selectsIngressOnControl() const override { return true; }
   bool usesNativeIngressPreparation() const override { return true; }
   void observeForwardingRefusals(uint64_t) override {}
@@ -2400,6 +2403,116 @@ void bindingSources(kj::WaitScope& wait) {
   }
 }
 
+void residentSecrets(kj::WaitScope& wait) {
+  SealedSecret seal{"aaaaaaaaaaaa", {std::string(16, 'A'), std::string(24, 'A'), 19}};
+  SecretIdentity identity{"a", "site", "CONFIG"};
+  auto m = active("a");
+  m.workers["site"].secrets = {{"CONFIG", seal}, {"OTHER", seal}};
+  m.workers["backup"].secrets["CONFIG"] = seal;
+  ResidentSecrets secrets;
+  auto rotated = seal;
+  rotated.value.ciphertext[0] = 'B';
+  secrets.opened(m, {"aa", "site", "CONFIG"}, seal, "wrong tenant");
+  secrets.opened(m, {"a", "absent", "CONFIG"}, seal, "wrong worker");
+  secrets.opened(m, {"a", "site", "MISSING"}, seal, "wrong name");
+  secrets.opened(m, identity, rotated, "wrong ciphertext");
+  secrets.opened(m, identity, seal, "");
+  check(!secrets.revision() && secrets.current().empty(), "credited an unknown seal");
+  secrets.opened(m, identity, seal, "shared");
+  secrets.opened(m, identity, seal, "shared");
+  secrets.opened(m, {"a", "backup", "CONFIG"}, seal, "shared");
+  secrets.opened(m, {"a", "site", "OTHER"}, seal, "different");
+  auto other = m;
+  other.tenantId = "aa";
+  secrets.opened(other, {"aa", "site", "CONFIG"}, seal, "shared");
+  check(secrets.revision() == 3 && secrets.redactions() ==
+      std::vector<std::string>{"different", "shared", "shared"}, "lost a tenant or double counted a value");
+  bool refused = false;
+  try {
+    secrets.opened(m, identity, seal, "conflict");
+  } catch (const kj::Exception& e) {
+    std::string message = e.getDescription().cStr();
+    refused = message.find("conflict") == std::string::npos && message.find("shared") == std::string::npos;
+  }
+  check(refused, "inconsistent opening accepted or disclosed");
+  auto next = m;
+  ++next.revision;
+  next.workers.at("site").secrets.at("CONFIG") = rotated;
+  next.workers.at("site").secrets.at("OTHER").keyFingerprint[0] = 'b';
+  secrets.replaced(m, next);
+  check(secrets.revision() == 4 && secrets.current().at("a") == std::set<std::string>{"shared"},
+      "removed an unchanged alias or kept a changed key");
+  secrets.opened(next, identity, rotated, "replacement");
+  m = next;
+  next.workers.erase("backup");
+  secrets.replaced(m, next);
+  check(secrets.revision() == 6 && secrets.current().at("a") == std::set<std::string>{"replacement"},
+      "retained a removed Worker or lost its sibling");
+  secrets.forget("a");
+  secrets.forget("a");
+  check(secrets.revision() == 7 && secrets.current() == ResidentSecrets::Values{{"aa", {"shared"}}},
+      "retirement crossed tenant boundaries");
+
+  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  auto code = n.add("site", "one", package("a", n.contents), true, "main.js", {}, {"CONFIG"});
+  auto& site = n.tenant.workers.at("site");
+  site.secrets["CONFIG"] = seal;
+  n.store.publish(n.tenant);
+  auto pin = versionPin(readDefinition(code));
+  auto pins = std::make_shared<VersionPins>(VersionPins{{pin.workerId, pin}});
+  bool available = false;
+  auto open = [&](const SecretIdentity& id, const SealedSecret& object) -> std::optional<std::string> {
+    check(id.tenantId == "a" && id.worker == "site" && id.name == "CONFIG", "wrong opening");
+    if (!available) return {};
+    return object == seal ? "original" : "replacement";
+  };
+  Gateway gateway(n.live, open);
+  GatewayIngress& ingress = gateway.ingress;
+  const auto& current = ingress.currentSecrets();
+  check(gateway.send(wait, "/asset/to-worker").status == 503 && !current.revision(),
+      "failed opening became current");
+  available = true;
+  check(std::holds_alternative<ReceivedWorker>(ingress.trial(pin, n.tenant).wait(wait)) &&
+      current.current().empty(), "a private trial populated the installed view");
+  check(gateway.send(wait, "/asset/to-worker").status == 204 && current.revision() == 1 &&
+      current.current().at("a").contains("original"), "missing authenticated ingress value");
+  auto retained = gateway.worker->takeSource();
+  gateway.worker.reset();
+  auto refresh = [&] {
+    n.live.poll(8, false, true).wait(wait);
+    n.live.drain().wait(wait);
+  };
+  auto publish = [&] {
+    ++n.tenant.revision;
+    ++n.tenant.computation[0];
+    n.store.publish(n.tenant);
+    refresh();
+    auto ticket = n.live.consumers().current("a");
+    check(ticket && ticket->revision->view()->manifest.revision == n.tenant.revision,
+        "did not install replacement");
+  };
+  publish();
+  check(current.revision() == 1 && current.current().at("a").contains("original"),
+      "unrelated publication discarded redactions");
+  site.secrets.at("CONFIG") = rotated;
+  publish();
+  auto late = n.live.trackSecrets(open);
+  check(late(identity, seal) == "original" && current.current().empty() && current.revision() == 2 &&
+      retained->bound().secrets.at("CONFIG") == "original", "mixed live and admitted secrets");
+  check(std::holds_alternative<ReceivedWorker>(ingress.receive(pin.workerId, pins).wait(wait)) &&
+      current.current().at("a").contains("replacement"), "peer opening missed the dictionary");
+  n.store.publish(active("b"));
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
+      !n.live.consumers().current("a") && late(identity, rotated) == "replacement" &&
+      current.current().empty(), "late opening restored an evicted tenant");
+  check(gateway.send(wait, "/asset/to-worker").status == 204 &&
+      current.current().at("a").contains("replacement"), "reloaded tenant has no redactions");
+  n.store.data[key(n.asset.key)] = "corrupt";
+  refresh();
+  check(!n.live.consumers().current("a") && current.current().empty(),
+      "confirmed withdrawal retained current values");
+}
+
 void trialRecords(kj::WaitScope& wait) {
   Fixture f;
   auto pin = versionPin(readDefinition(f.add("site", "new", package("a", f.contents))));
@@ -2776,6 +2889,7 @@ void policySources(kj::WaitScope& wait) {
       parent->startFixed(0 * kj::SECONDS);
       return PreparedBinding{std::move(child)};
     }
+    const ResidentSecrets& currentSecrets() const override { KJ_UNREACHABLE; }
     uint64_t manifestReadBudget() const override { KJ_UNREACHABLE; }
     kj::Promise<Received> trial(VersionPin, Manifest) override { KJ_UNREACHABLE; }
     kj::Promise<Received> receive(std::string, SharedVersionPins) override { KJ_UNREACHABLE; }
@@ -2813,6 +2927,8 @@ void policySources(kj::WaitScope& wait) {
   }).wait(wait);
   auto ready = std::get<std::shared_ptr<const WorkerSource>>(value);
   check(opens == 1 && ready && ready->attached(), "provider secret was not opened exactly once");
+  check(chain.live.currentSecrets().current() == ResidentSecrets::Values{{"c", {"guard value"}}},
+      "provider secret charged to the caller or dropped");
   auto selected = ready->policyTarget(*ready->attached());
   check(ready && !ready->needsPolicy() && ready->attached() && ready->attached()->config == *b.tenant.outbound &&
       ready->tenant() == service->source->tenant() && &ready->version() == service->version.get() &&
@@ -3388,6 +3504,7 @@ int main(int argc, char** argv) {
   workerSources(wait);
   peerSources(wait);
   policySources(wait);
+  residentSecrets(wait);
   trialRecords(wait);
   trialSources(wait);
   bindingSources(wait);

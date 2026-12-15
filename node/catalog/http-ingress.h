@@ -21,6 +21,7 @@ public:
     return live.bindPolicy(std::move(child), limits, open);
   }
 
+  const ResidentSecrets& currentSecrets() const override { return live.currentSecrets(); }
   uint64_t manifestReadBudget() const override { return live.manifestReadBudget(); }
 
   kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) override {
@@ -85,7 +86,7 @@ private:
   std::optional<RuntimeExecution> bind(const RuntimeRequest& request) {
     // Never include a thrown secret or storage diagnostic in the response.
     try {
-      return live.consumers().bind(request, limits, open);
+      return live.consumers().bind(request, limits, live.trackSecrets(open));
     } catch (const kj::Exception&) {
       return {};
     } catch (const std::exception&) {

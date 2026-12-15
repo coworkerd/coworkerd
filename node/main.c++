@@ -1137,10 +1137,12 @@ public:
     // Every cleaning hides the values of the secrets this Server's deployment view holds.
     auto& redactions = secretRedactions();
     redactions.stamp = [this]() {
+      if (tenantCatalog) return std::pair<uint64_t, uint64_t>{tenantCatalog->currentSecrets().revision(), 0};
       const auto& state = this->desiredState.state();
       return std::pair<uint64_t, uint64_t>(state.revision(), state.generation());
     };
     redactions.values = [this]() {
+      if (tenantCatalog) return tenantCatalog->currentSecrets().redactions();
       std::vector<std::string> values;
       for (const auto& [worker, names] : this->desiredState.state().secrets())
         for (const auto& [name, secret] : names) if (!secret.value.empty()) values.push_back(secret.value);
@@ -1666,6 +1668,8 @@ public:
     return values;
   }
   void syncSecretDictionary() const {
+    // In catalog mode the dictionary observes the resident sets directly.
+    if (tenantCatalog) return;
     const auto& state = desiredState.state();
     const std::pair<uint64_t, uint64_t> view{state.revision(), state.generation()};
     if (view == secretDictionaryView) return;
@@ -4010,8 +4014,10 @@ public:
 
   void useCatalogSources(coworkerd::catalog::GatewayIngress& catalog) {
     KJ_REQUIRE(!workerLoads && leases.records().empty(), "late Worker catalog installation");
+    secretDictionary.useCatalog(catalog.currentSecrets().current());
     workerLoads.emplace(leases);
     tenantCatalog = &catalog;
+    secretRedactions().builtFor = {UINT64_MAX, UINT64_MAX};
   }
 
   kj::Promise<std::string> sourceJson(

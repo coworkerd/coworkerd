@@ -5,6 +5,7 @@
 #include "bucket-source.h"
 #include "deployment-handoff.h"
 #include "json.h"
+#include "resident-secrets.h"
 #include "runtime-consumers.h"
 #include "worker-source.h"
 #include "state/bucket-changes.h"
@@ -104,6 +105,21 @@ public:
   TenantAccess& tenants() { return catalog; }
   NamespaceDispatch& dispatch() { return binding.dispatch; }
   RuntimeConsumers& consumers() { return runtime; }
+  const ResidentSecrets& currentSecrets() const { return secrets; }
+
+  // Only a successful authenticated open can make a value current.
+  // Never promote a trial's private edit into the installed view.
+  OpenSecret trackSecrets(OpenSecret open, std::string trial = {}) {
+    return [this, open = std::move(open), trial = std::move(trial)](
+        const state::SecretIdentity& identity, const state::SealedSecret& sealed) {
+      auto value = open(identity, sealed);
+      if (value && identity.tenantId != trial) {
+        auto ticket = runtime.current(identity.tenantId);
+        if (ticket) secrets.opened(ticket->revision->view()->manifest, identity, sealed, *value);
+      }
+      return value;
+    };
+  }
   const DeploymentProgress& deployment() const { return progress; }
   const Availability& health() const { return availability; }
   bool watchConnected() const { return running() && watchLastError.empty(); }
@@ -267,7 +283,7 @@ public:
       if (provider && *provider != view && !catalog.isCurrent(*provider)) co_return stale();
       auto placement = PendingPlacement::admit(catalog, request);
       if (!placement) co_return stale();
-      auto execution = runtime.bind(request, limits, open);
+      auto execution = runtime.bind(request, limits, trackSecrets(std::move(open), id));
       if (execution.source.workers.at(target.workerId).pin != target) co_return invalid();
       co_return ReceivedWorker{WorkerSource::take(std::move(execution), target), std::move(placement)};
     } catch (const kj::Exception& error) {
@@ -292,7 +308,7 @@ public:
     try {
       auto target = runtime.retain(*pair.outbound);
       auto name = workerNameOf(pair.source->manifest.outbound->worker);
-      co_return child->withPolicy(bindRuntime(std::move(target), name, limits, open));
+      co_return child->withPolicy(bindRuntime(std::move(target), name, limits, trackSecrets(std::move(open))));
     } catch (const kj::Exception&) {
       // Do not expose diagnostics from opening a provider's secrets.
     } catch (const std::exception&) {}
@@ -330,7 +346,7 @@ public:
       if (!placement) co_return unavailable();
       auto read = co_await source.prefetch(index, worker, pins, available);
       if (!available()) co_return unavailable();
-      auto execution = runtime.bind(request, limits, open, read);
+      auto execution = runtime.bind(request, limits, trackSecrets(std::move(open)), read);
       co_return ReceivedWorker{WorkerSource::take(std::move(execution), pins->at(worker)), std::move(placement)};
     } catch (const kj::Exception&) {
       // Never return a storage diagnostic or a secret opening failure.
@@ -370,6 +386,7 @@ private:
   Dependencies dependencies;
   Availability availability;
   RuntimeConsumers runtime;
+  ResidentSecrets secrets;
   state::ChangeReader reader;
   AdmittedNodes nodes;
   std::map<std::string, RefreshTicket> assigned;
@@ -459,6 +476,7 @@ private:
 
   void withdrawn(const std::string& id) override {
     progress.withdraw(id);
+    secrets.forget(id);
     runtime.evict(id);
   }
 
@@ -466,6 +484,7 @@ private:
     assigned.erase(id);
     auto ticket = progress.lastResidentRead(id);
     progress.evict(id);
+    secrets.forget(id);
     if (!ticket) return;
     availability.refreshFinished(*ticket, RefreshOutcome::RETIRED);
     if (deleted) {
@@ -493,7 +512,9 @@ private:
   void installed(uint64_t serial, const Tenant& view) override {
     const auto& id = view->manifest.tenantId;
     auto callers = dependencies.dependents(id);
+    auto previous = runtime.current(id);
     auto work = runtime.publish(view, callers);
+    if (previous && !work.empty()) secrets.replaced(previous->revision->view()->manifest, view->manifest);
     availability.refreshFinished({id, serial}, RefreshOutcome::VERIFIED);
     if (!work.empty()) updates(std::move(work));
     if (!callers.empty()) {

@@ -3,6 +3,7 @@
 #include "../selected-ingress.h"
 #include "../request-lease.h"
 #include "availability.h"
+#include "resident-secrets.h"
 #include "worker-source.h"
 #include "support.h"
 
@@ -68,6 +69,7 @@ public:
   }
 
   using Received = std::variant<ReceivedWorker, Refusal>;
+  virtual const ResidentSecrets& currentSecrets() const = 0;
   virtual uint64_t manifestReadBudget() const = 0;
   virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) = 0;
   virtual kj::Promise<Received> receive(
