@@ -1,14 +1,23 @@
 #pragma once
 
 #include "../root-objects.h"
-#include "runtime-consumers.h"
+#include "package-assets.h"
 #include "code-package.h"
 #include "state/manifest.h"
 #include "tenancy.h"
 
 #include <kj/debug.h>
+#include <algorithm>
 
 namespace coworkerd::catalog {
+
+class WorkerSource;
+
+struct BoundTarget {
+  std::shared_ptr<const VersionDefinition> version;
+  std::shared_ptr<const WorkerSource> source;
+  std::shared_ptr<AssetReader> assets;
+};
 
 // A node pin hashes the whole stored package, including its format.
 // The v2 loader hashes the manifest inside the package. Translate only
@@ -46,6 +55,28 @@ public:
   // Keep the policy closure separate. It cannot supply a service pin
   // or a module for the calling Worker.
   const std::shared_ptr<const RuntimeClosure>& outbound() const { return policy; }
+
+  // Resolve only a direct edge, even though the lock table can contain
+  // the entire call tree. ASSETS always means this Worker's own package.
+  std::optional<BoundTarget> binding(const VersionPin& pin, bool assetsOnly) const {
+    if (assetsOnly) {
+      if (pin != bound().pin || !version().assetsBinding()) return {};
+    } else {
+      const auto& edges = version().bindings;
+      if (std::none_of(edges.begin(), edges.end(), [&](const auto& edge) {
+        return !edge.assets && edge.workerId == pin.workerId;
+      })) return {};
+    }
+    auto it = closure->workers.find(pin.workerId);
+    if (it == closure->workers.end() || it->second.pin != pin) return {};
+    const auto& target = closure->definition(pin.workerId);
+    if (versionPin(target) != pin || (!target.assets && (assetsOnly || !target.hasCode()))) return {};
+    BoundTarget result;
+    result.version = std::shared_ptr<const VersionDefinition>(closure, &target);
+    if (target.assets) result.assets = std::make_shared<PackageAssets>(closure, target);
+    if (!assetsOnly && target.hasCode()) result.source = std::make_shared<const WorkerSource>(closure, pin, policy);
+    return result;
+  }
 
   const BoundWorker& bound() const { return closure->workers.at(loader.workerId); }
 

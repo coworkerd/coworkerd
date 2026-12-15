@@ -1480,6 +1480,14 @@ public:
     co_return co_await desiredState.resolve(std::move(pin), deadline - monotonicTimeMs(), reason);
   }
 
+  // Called in the same CONTROL turn as livePins or allocateChild.
+  std::optional<coworkerd::catalog::BoundTarget> bindingTarget(
+      const std::string& parentId, const VersionPin& pin, bool assetsOnly) const {
+    auto* parent = leases.find(parentId);
+    if (!parent || !parent->workerSource || !parent->live(monotonicTimeMs())) return {};
+    return parent->workerSource->binding(pin, assetsOnly);
+  }
+
   bool pinMatches(const SharedVersionPins& pins, const VersionPin& value) const {
     auto found = pins->find(value.workerId);
     return found != pins->end() && found->second == value;
@@ -8773,7 +8781,8 @@ public:
       pathMark(timing, "admission-end");
       auto slot = std::move(admitted.slot);
       pathMark(timing, "code-start");
-      auto unavailable = co_await server.ensureCode(*version, expiresAtMonotonicMs);
+      auto unavailable = co_await server.prepareWorkerCode(*version, expiresAtMonotonicMs,
+          *slot, allocation.workerSource);
       pathMark(timing, "code-end");
       if (!unavailable.empty()) {
         server.rejectVersionUnavailable(unavailable);
@@ -8782,7 +8791,7 @@ public:
         co_return Dispatched{makeRejectionDispatcher(factory, headerTable, 409, "Conflict",
             "VERSION_UNAVAILABLE", unavailable, expiresAtMonotonicMs)};
       }
-      if (auto missing = server.secretRefusal(*version, false)) {
+      if (auto missing = server.secretRefusal(*version, false, false, allocation.workerSource.get())) {
         server.observeLocalRefusal(*missing, "localBinding");
         server.observeStaticAttempt(targetServerId, missing);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *missing, expiresAtMonotonicMs)};
@@ -8793,7 +8802,8 @@ public:
         server.observeStaticAttempt(targetServerId, current.refused);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *current.refused, expiresAtMonotonicMs)};
       }
-      auto check = co_await server.loadCheck(version, allocation.entrypoint, expiresAtMonotonicMs, false);
+      auto check = co_await server.loadCheck(version, allocation.entrypoint, expiresAtMonotonicMs, false,
+          {}, allocation.workerSource);
       if (check.refusal) {
         server.observeLocalRefusal(*check.refusal, "localBinding");
         server.observeStaticAttempt(targetServerId, check.refusal);
@@ -9017,8 +9027,9 @@ class AssetFirstHttpService final: public kj::HttpService {
 public:
   AssetFirstHttpService(coworkerd::AssetLayer& assets, BindingDispatch& dispatch, capnp::HttpOverCapnpFactory& factory,
       std::shared_ptr<const VersionDefinition> version, std::optional<ChildAllocation> allocation, std::string workerId,
-      double deadline)
-      : assets(assets), dispatch(dispatch), factory(factory), version(std::move(version)),
+      double deadline, std::shared_ptr<coworkerd::AssetReader> selected)
+      : reader(std::move(selected)), assets(assets.withReader(reader.get())),
+        dispatch(dispatch), factory(factory), version(std::move(version)),
         allocation(std::move(allocation)), workerId(std::move(workerId)), deadline(deadline) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -9044,7 +9055,8 @@ public:
   }
 
 private:
-  coworkerd::AssetLayer& assets;
+  std::shared_ptr<coworkerd::AssetReader> reader;
+  coworkerd::AssetLayer assets;
   BindingDispatch& dispatch;
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<const VersionDefinition> version;
@@ -10738,7 +10750,18 @@ public:
           co_return;
         }
         std::string unavailable;
-        auto version = co_await server.resolveVersion(pin, expiresAtMonotonicMs, unavailable);
+        std::shared_ptr<const VersionDefinition> version;
+        std::shared_ptr<coworkerd::AssetReader> reader;
+        if (server.catalogIngress()) {
+          if (auto target = server.bindingTarget(parentInvocationId, pin, true)) {
+            version = std::move(target->version);
+            reader = std::move(target->assets);
+          } else {
+            unavailable = "missing admitted ASSETS Binding";
+          }
+        } else {
+          version = co_await server.resolveVersion(pin, expiresAtMonotonicMs, unavailable);
+        }
         if (version != nullptr && !(version->assets && version->assetsBinding())) {
           version = nullptr;
           unavailable = coworkerd::reasons::detail(coworkerd::reasons::DEFINITION_INCONSISTENT, "the version has no ASSETS Binding");
@@ -10751,12 +10774,12 @@ public:
           co_return;
         }
         if (assetHandoff) {
-          assetHandoff->publish({std::move(version), expiresAtMonotonicMs, true});
+          assetHandoff->publish({std::move(version), expiresAtMonotonicMs, true, std::move(reader)});
           co_return;
         }
         context.initResults().setDispatcher(rpc::EventDispatcher::Client(kj::heap<AssetFirstDispatcher>(factory,
             kj::heap<AssetFirstHttpService>(assets, dispatcher, factory, std::move(version), std::nullopt, workerId,
-                expiresAtMonotonicMs))));
+                expiresAtMonotonicMs, std::move(reader)))));
         co_return;
       }
       if (auto refused = server.nodeDaemonMemoryRefusal(false)) {
@@ -10787,7 +10810,20 @@ public:
         co_return;
       }
       std::string unavailable;
-      auto version = co_await server.availableVersion(workerId, allocation.pins, unavailable, expiresAtMonotonicMs);
+      std::shared_ptr<const VersionDefinition> version;
+      std::shared_ptr<coworkerd::AssetReader> reader;
+      if (server.catalogIngress()) {
+        if (auto target = server.bindingTarget(parentInvocationId,
+                {workerId, versionId, contentHash, definitionHash}, false)) {
+          version = std::move(target->version);
+          allocation.workerSource = std::move(target->source);
+          reader = std::move(target->assets);
+        } else {
+          unavailable = "missing admitted Service Binding";
+        }
+      } else {
+        version = co_await server.availableVersion(workerId, allocation.pins, unavailable, expiresAtMonotonicMs);
+      }
       pathMark(timing, "resolve-definition");
       if (version == nullptr) {
         server.rejectVersionUnavailable(unavailable);
@@ -10800,7 +10836,7 @@ public:
       // straight to its Worker preparation. Only fetch needs asset routing.
       if (version->assets && (awaitReady || !localOpen) && (entrypoint.empty() || entrypoint == "default")) {
         if (assetHandoff) {
-          assetHandoff->publish({version, expiresAtMonotonicMs, false});
+          assetHandoff->publish({version, expiresAtMonotonicMs, false, std::move(reader)});
           auto open = [this, version = std::move(version), allocation = std::move(allocation),
               workerId = std::move(workerId), localOpen = std::move(localOpen), remoteOpen = std::move(remoteOpen),
               nativeOpened]() mutable
@@ -10830,7 +10866,7 @@ public:
         // (wrangler routes a Binding without a named entrypoint through it).
         context.initResults().setDispatcher(rpc::EventDispatcher::Client(kj::heap<AssetFirstDispatcher>(factory,
             kj::heap<AssetFirstHttpService>(assets, dispatcher, factory, std::move(version), std::move(allocation), workerId,
-                expiresAtMonotonicMs))));
+                expiresAtMonotonicMs, std::move(reader)))));
         co_return;
       }
       auto dispatched = co_await dispatcher.dispatch(std::move(version), std::move(allocation), workerId,

@@ -118,6 +118,12 @@ public:
 
   double deadline() const { return monotonicTimeMs() + ttlMs; }
 
+  // Binding selection can supply a per-request package. Keep the timer,
+  // header table and counters on this loop and leave its reader unchanged.
+  AssetLayer withReader(AssetReader* selected) const {
+    return AssetLayer(selected ? *selected : reader, stats, timer, ttlMs, headerTable);
+  }
+
   // False when the request belongs to the Worker.
   kj::Promise<bool> serve(const VersionDefinition& version, Source source, kj::HttpMethod method, const std::string& path,
       const kj::HttpHeaders& headers, kj::HttpService::Response& response, double deadline) {

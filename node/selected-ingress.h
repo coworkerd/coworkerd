@@ -120,10 +120,14 @@ private:
   std::shared_ptr<ManagedSocketWriteSlot> output;
 };
 
+class AssetReader;
+
 struct BindingAssetSelection {
   std::shared_ptr<const VersionDefinition> version;
   double deadline;
   bool assetsOnly;
+  // Optional immutable package reader. No loop-local state.
+  std::shared_ptr<AssetReader> reader;
 };
 
 class BindingAssetHandoff {

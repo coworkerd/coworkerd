@@ -10,11 +10,13 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 
 template class coworkerd::catalog::BucketSource<coworkerd::ObjectStore>;
 template class coworkerd::catalog::LiveCatalog<coworkerd::ObjectStore>;
@@ -2121,7 +2123,7 @@ void httpAdmission(kj::WaitScope& wait) {
   held.placement.reset();
   check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
       !n.live.consumers().current("a"), "completed placement pinned a resident slot");
-  IngressAssets reader(held);
+  PackageAssets reader(held.execution.source.revision, *held.selection.version);
   auto directory = selection.version->contentHash;
   check(!reader.readAssetIndex(n.script.key.hash, 0).wait(wait).index &&
       reader.readAssetIndex(directory, 0).wait(wait).index->bytes == 2 * n.asset.bytes.size() &&
@@ -2268,6 +2270,135 @@ void workerSources(kj::WaitScope& wait) {
   check(loaderPayload(forwarded) == payload, "forwarded request lost its private package");
 }
 
+// Consume the immutable selection on another loop. The ordinary reader
+// deliberately has no such package. A global fallback would return 503.
+void bindingAssets(BindingAssetHandoff& handoff, const std::string& expected) {
+  auto selected = handoff.take();
+  check(selected && selected->reader && !handoff.take(), "missing or reused asset selection");
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  struct Other final: AssetReader {
+    unsigned reads = 0;
+    kj::Promise<AssetIndexRead> readAssetIndex(std::string, double) override {
+      ++reads;
+      co_return AssetIndexRead{nullptr, "other package"};
+    }
+    kj::Promise<AssetRead> readAssetBytes(std::string, double) override { KJ_UNREACHABLE; }
+  } other;
+  struct Service final: kj::HttpService {
+    BindingAssetSelection& selection;
+    kj::HttpHeaderTable table;
+    kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+    AssetStats stats;
+    AssetLayer assets;
+    Service(AssetReader& reader, BindingAssetSelection& selection)
+        : selection(selection), assets(reader, stats, timer, 5000, table) {}
+    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+        kj::AsyncInputStream&, Response& response) override {
+      auto layer = assets.withReader(selection.reader.get());
+      auto kind = selection.assetsOnly ? AssetLayer::Source::ASSETS_BINDING : AssetLayer::Source::BINDING;
+      if (!co_await layer.serve(*selection.version, kind, method, requestPath(url), headers, response, selection.deadline))
+        response.send(204, "Worker", kj::HttpHeaders(table), uint64_t(0));
+    }
+  } service(other, *selected);
+  auto client = kj::newHttpClient(service);
+  auto get = [&](kj::StringPtr path, unsigned status) {
+    kj::HttpHeaders headers(service.table);
+    auto reply = client->request(kj::HttpMethod::GET, path, headers, uint64_t(0)).response.wait(wait);
+    auto bytes = reply.body->readAllBytes().wait(wait);
+    check(reply.statusCode == status &&
+        (status != 200 || std::string(bytes.asChars().begin(), bytes.size()) == expected),
+        "Binding used the wrong asset or fallback");
+  };
+  get("/asset", 200);
+  get("/missing", selected->assetsOnly || !selected->version->hasCode() ? 404 : 204);
+  auto kind = selected->assetsOnly ? AssetLayer::Source::ASSETS_BINDING : AssetLayer::Source::BINDING;
+  check(!other.reads && service.stats.counters(selected->version->workerId, kind).requests == 2,
+      "lost accepting loop counters");
+  selected->reader.reset();
+  get("/asset", 503);
+  check(other.reads == 1, "request replaced the file reader");
+}
+
+void bindingSources(kj::WaitScope& wait) {
+  Fixture f;
+  f.withAssets();
+  auto dir = package("a", f.contents);
+  auto files = f.contents;
+  files.modules.clear();
+  auto staticDir = package("a", files);
+  auto child = f.add("child", "one", dir, true, "main.js", "a/grandchild");
+  auto leaf = f.add("grandchild", "one", dir, true);
+  auto site = f.add("files", "one", staticDir, true, "");
+  VersionDefinition root;
+  root.versionId = "one";
+  root.mainModule = "main.js";
+  root.compatibilityDate = "2025-01-01";
+  root.contentHash = dir.key.hash;
+  root.assets = true;
+  root.assetsNotFoundHandling = "none";
+  root.bindings = {{"NEXT", "a/child", ""}, {"FILES", "a/files", ""}, {"STATIC", "", "", true}};
+  auto code = definition("a", "app", root);
+  auto& worker = f.tenant.workers["app"];
+  worker.versions["one"] = {code.key.hash, 1};
+  worker.active = ManifestPointer{"one", code.key.hash, {}};
+  auto content = std::make_shared<const std::vector<CodeObject>>(
+      std::vector{code, dir, f.script, f.asset, child, leaf, site, staticDir});
+  auto view = std::make_shared<const LoadedTenant>(LoadedTenant{f.tenant, {}, content});
+  auto revision = std::make_shared<const RuntimeRevision>(view);
+  auto closure = std::make_shared<const RuntimeClosure>(bindRuntime(revision, "app", {7, 128}, {}));
+  auto policy = std::make_shared<const RuntimeClosure>(bindRuntime(revision, "files", {9, 256}, {}));
+  auto app = versionPin(readDefinition(code));
+  auto target = versionPin(readDefinition(child));
+  auto next = versionPin(readDefinition(leaf));
+  WorkerSource source(closure, app, policy);
+  auto service = source.binding(target, false);
+  auto assets = source.binding(app, true);
+  auto only = source.binding(versionPin(readDefinition(site)), false);
+  check(service && service->source && service->assets && service->version.get() == &service->source->version() &&
+      service->source->outbound() == policy && service->source->binding(next, false) &&
+      assets && assets->assets && !assets->source && only && !only->source && only->assets,
+      "wrong binding view or unexpected execution");
+  check(!source.binding(next, false) && !source.binding(app, false) && !source.binding(target, true) &&
+      !service->source->binding(target, true), "undeclared binding or sibling pin");
+  auto altered = target;
+  altered.contentHash = source.loaderPin().contentHash;
+  check(!source.binding(altered, false) && !service->assets->readAssetIndex(altered.contentHash, 0).wait(wait).index &&
+      !service->assets->readAssetBytes(f.script.key.hash, 0).wait(wait).reason.empty(), "wrong asset authority");
+  auto damaged = [&](CodeObject value) {
+    auto copy = std::make_shared<RuntimeClosure>(*closure);
+    auto kind = value.key.kind;
+    copy->fetched.emplace(std::pair{kind, kind == CodeKey::PACKAGE ? dir.key.hash : f.asset.key.hash}, std::move(value));
+    PackageAssets reader(std::shared_ptr<const RuntimeClosure>(copy), source.version());
+    check(!reader.readAssetBytes(f.asset.key.hash, 0).wait(wait).reason.empty(), "served unverified asset");
+  };
+  auto corrupt = f.asset;
+  corrupt.bytes.front() ^= 1;
+  damaged(corrupt);
+  damaged(module("b", f.asset.bytes));
+  damaged(package("b", f.contents));
+  auto lengths = f.contents;
+  for (auto& asset: lengths.assets) ++asset.bytes;
+  auto wrong = package("a", lengths);
+  auto fake = source.version();
+  fake.contentHash = wrong.key.hash;
+  auto different = std::make_shared<RuntimeClosure>(*closure);
+  different->fetched.emplace(std::pair{CodeKey::PACKAGE, wrong.key.hash}, wrong);
+  PackageAssets reader(std::shared_ptr<const RuntimeClosure>(different), fake);
+  check(!reader.readAssetBytes(f.asset.key.hash, 0).wait(wait).reason.empty(), "ignored asset size");
+  for (auto* selected: {&*service, &*assets, &*only}) {
+    BindingAssetHandoff handoff;
+    handoff.publish({selected->version, monotonicTimeMs() + 5000, selected == &*assets, std::move(selected->assets)});
+    std::exception_ptr error;
+    std::thread owner([&] {
+      try { bindingAssets(handoff, f.asset.bytes); }
+      catch (...) { error = std::current_exception(); }
+    });
+    owner.join();
+    if (error) std::rethrow_exception(error);
+  }
+}
+
 void peerSources(kj::WaitScope& wait) {
   Node n(wait, {3, 8, 100, 32, 2500, 10});
   n.tenant.defaultLimits = {8, 128, 17, 20};
@@ -2331,6 +2462,11 @@ void peerSources(kj::WaitScope& wait) {
   check(std::holds_alternative<Tenant>(n.live.tenants().byId("c").wait(wait)) &&
       loaderPayload(*source) == packageSource(packageJson(sent.contents), {{sent.script.key.hash, sent.script.bytes}}),
       "lost peer source after placement");
+
+  auto bound = source->binding(locks->at("a/second"), false);
+  check(bound && bound->source && bound->source->outbound() == source->outbound() &&
+      bound->assets && bound->assets->readAssetBytes(sent.asset.key.hash, 0).wait(wait).bytes == sent.asset.bytes &&
+      bound->source->binding(locks->at("a/first"), false), "lost peer closure in a binding");
 
   auto bad = std::make_shared<VersionPins>(*locks);
   bad->erase("a/second");
@@ -2766,6 +2902,7 @@ int main(int argc, char** argv) {
   httpAdmission(wait);
   workerSources(wait);
   peerSources(wait);
+  bindingSources(wait);
   workerLoads(wait);
   dispatchPlans();
   outageStatus(wait);

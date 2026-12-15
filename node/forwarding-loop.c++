@@ -2221,7 +2221,8 @@ private:
       auto fallback = kj::mv(worker);
       KJ_DEFER(current->releaseRequest());
       const auto source = selection.assetsOnly ? AssetLayer::Source::ASSETS_BINDING : AssetLayer::Source::BINDING;
-      if (co_await assets.serve(*selection.version, source, method, requestPath(url), headers, response,
+      auto selected = assets.withReader(selection.reader.get());
+      if (co_await selected.serve(*selection.version, source, method, requestPath(url), headers, response,
           selection.deadline)) co_return;
       KJ_ASSERT(!selection.assetsOnly, "the ASSETS Binding never reaches a Worker");
       auto dispatched = co_await fallback.getHttpServiceRequest().send();

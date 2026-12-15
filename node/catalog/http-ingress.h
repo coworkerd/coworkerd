@@ -6,43 +6,6 @@
 
 namespace coworkerd::catalog {
 
-// Give the ordinary HTTP asset layer a reader restricted to one selected
-// package. A hash alone is never enough to cross the package boundary.
-class IngressAssets final: public AssetReader {
-public:
-  explicit IngressAssets(const AdmittedIngress& admission)
-      : revision(admission.execution.source.revision), package(admission.selection.version->contentHash) {}
-
-  kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double) override {
-    if (hash != package) co_return AssetIndexRead{nullptr, "unselected package"};
-    auto object = revision->content({tenant(), state::CodeKey::PACKAGE, package});
-    if (!object) co_return AssetIndexRead{nullptr, "missing selected package"};
-    auto contents = state::readDirectory(*object);
-    auto index = std::make_shared<AssetIndex>();
-    index->bytes = contents.assetBytes;
-    for (auto& asset: contents.assets) {
-      sizes.emplace(asset.sha256, asset.bytes);
-      index->byPath.emplace(asset.path, std::move(asset));
-    }
-    co_return AssetIndexRead{std::move(index), {}};
-  }
-
-  kj::Promise<AssetRead> readAssetBytes(std::string hash, double) override {
-    auto size = sizes.find(hash);
-    if (size == sizes.end()) co_return AssetRead{{}, "unlisted asset"};
-    auto object = revision->content({tenant(), state::CodeKey::MODULE, hash});
-    if (!object || object->bytes.size() != size->second || !state::verifyContent(*object))
-      co_return AssetRead{{}, "unavailable asset"};
-    co_return AssetRead{object->bytes, {}};
-  }
-
-private:
-  Revision revision;
-  std::string package;
-  std::map<std::string, uint64_t> sizes;
-  const std::string& tenant() const { return revision->view()->manifest.tenantId; }
-};
-
 // Call on the control loop after the management split and resource checks,
 // before any asset lookup or placement. An empty result has sent the reply.
 // On success hand the admission itself to placement, without selecting again.
@@ -87,7 +50,7 @@ public:
         {}, id, {}, version, std::move(pins)};
     AdmittedIngress admission{std::move(selected), std::move(request), std::move(*execution), {}};
     if (version->assets) {
-      IngressAssets reader(admission);
+      PackageAssets reader(admission.execution.source.revision, *version);
       AssetLayer layer(reader, stats, timer, 0, table);
       if (co_await layer.serve(*version, AssetLayer::Source::INGRESS, method, path, headers, response, deadline))
         co_return std::nullopt;
