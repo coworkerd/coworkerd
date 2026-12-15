@@ -439,7 +439,7 @@ For a fresh proposal the confirmation count can be raised from half of the partn
 
 ### 6.2 Who takes over
 
-Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
+Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. The walk wraps once and ends at the owner itself: a node that released the shard and is back, with a higher node epoch, as the only member takes its own released term, since a release needs no partner round (6.1). While another member is present, that member takes over. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
 
 When the same owner only fills vacancies (6.3), keep healthy partners and the silent
 partners the owner must retain. Choose additions in the shard order above and record
