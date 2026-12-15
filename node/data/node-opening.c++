@@ -471,8 +471,9 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   image.attachOwner = [access = std::shared_ptr<NodeGrant>(
       new NodeGrant(node, shard, local, objects, eligible, record)),
       capture = std::weak_ptr(job), files, attachment, current, served, slot = std::weak_ptr(request.slot),
-      staged, held, term, facet = request.facet](std::shared_ptr<OwnerIO> io, std::shared_ptr<NodeUploadBudget> budget,
-          PendingLimits limits, UploadPolicy policy, PublicationHooks hooks) {
+      staged, held, term, facet = request.facet, peer = std::move(request.peer)](
+          std::shared_ptr<OwnerIO> io, std::shared_ptr<NodeUploadBudget> budget, PendingLimits limits,
+          UploadPolicy policy, PublicationHooks hooks) {
     auto opening = capture.lock();
     auto local = slot.lock();
     KJ_REQUIRE(attachment->preparing && !attachment->attempted && !*served && opening && opening->current() &&
@@ -496,9 +497,31 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
     };
     auto storage = std::make_shared<OwnerStorage>(OwnerStorage{std::move(local), std::move(io),
         std::move(budget), nullptr});
+    std::shared_ptr<OwnerDelivery> outbound;
+    if (!held->winner.partners.empty()) {
+      outbound = std::make_shared<OwnerDelivery>(opening->db, held->winner, access->node->peers.bucket(),
+          OwnerDelivery::Hooks{peer, current,
+        [node = access->node](std::shared_ptr<const OwnerTransfer> request) {
+          return node->port.transfer(std::move(request));
+        },
+        [attachment](std::string name, TransferReply::Kind kind, rpc::Position::Reader pos) {
+          auto stream = attachment->stream.lock();
+          KJ_REQUIRE(bool(stream) && stream->accepting(), "retired owner stream");
+          if (kind == TransferReply::CONFIRMED) stream->owner().confirm(std::move(name), pos);
+          else if (kind == TransferReply::RESUME) stream->owner().resume(std::move(name), pos);
+        },
+        [disk = storage->disk] {
+          // Use the same retry cadence as OwnerLog's registration timer.
+          auto now = disk->monotonicMs();
+          KJ_REQUIRE(now < UINT64_MAX);
+          return disk->waitUntil(now + std::min<uint64_t>(1000, UINT64_MAX - now));
+        }
+      });
+    }
     storage->stream = std::make_unique<OwnerStream>(staged->history, held->winner, facet, held->cuts,
         access->objects, access->node->peers.bucket(), *storage->disk, *storage->budget, limits, policy,
-        std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized), files);
+        std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized), files,
+        std::move(outbound));
     auto result = std::shared_ptr<OwnerStream>(storage, storage->stream.get());
     attachment->budget = storage->budget;
     attachment->stream = result;

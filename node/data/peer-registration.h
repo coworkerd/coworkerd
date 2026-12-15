@@ -41,6 +41,12 @@ public:
     }
   };
 
+  Pair pair(const std::string& local, const std::string& remote) const {
+    auto a = registrations.find(local), b = registrations.find(remote);
+    if (a == registrations.end() || b == registrations.end()) return {};
+    return {a->second, b->second};
+  }
+
   View update(const MemberTable& table) {
     View next;
     for (auto& [id, entry]: table.members) {

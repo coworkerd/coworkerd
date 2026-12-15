@@ -7,9 +7,8 @@
 #include <utility>
 
 namespace coworkerd::data {
-namespace {
 
-void writePosition(rpc::Position::Builder out, const Database& database, uint32_t shard, Term term, uint64_t n) {
+void writeDataPosition(rpc::Position::Builder out, const Database& database, uint32_t shard, Term term, uint64_t n) {
   auto scope = out.initShard();
   scope.setNamespaceId(database.object.namespaceId.c_str());
   scope.setShard(shard);
@@ -20,6 +19,8 @@ void writePosition(rpc::Position::Builder out, const Database& database, uint32_
   db.setNumber(database.number);
   out.setCommit(n);
 }
+
+namespace {
 
 PartnerPosition readPosition(rpc::Position::Reader position) {
   auto scope = position.getShard();
@@ -70,7 +71,7 @@ kj::Promise<void> AppendSender::uploaded(std::string partner, Database db, Term 
   auto channel = co_await open(partner);
   KJ_REQUIRE(hooks.current(owner, channel.member) && channel.current(), "expired upload notice");
   auto call = channel.sink.uploadedRequest();
-  writePosition(call.initThrough(), db, owner.shard.number, term, through);
+  writeDataPosition(call.initThrough(), db, owner.shard.number, term, through);
   co_await call.send().ignoreResult();
 }
 
@@ -91,7 +92,7 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
     auto length = std::min<size_t>(4u << 20, frames.size() - offset);
     auto request = sink.appendRequest();
     auto part = request.initPart();
-    writePosition(part.initPosition(), commit.database, commit.shard, commit.term, commit.number);
+    writeDataPosition(part.initPosition(), commit.database, commit.shard, commit.term, commit.number);
     part.setUnixMs(payload.unixMs);
     part.setPreChecksum(commit.preChecksum);
     part.setPostChecksum(commit.postChecksum);
@@ -214,7 +215,7 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
       } else {
         KJ_REQUIRE(reply->through < position.through, "invalid partner resume");
       }
-      writePosition(confirmed ? result.initConfirmed() : result.initResumeFrom(),
+      writeDataPosition(confirmed ? result.initConfirmed() : result.initResumeFrom(),
           reply->database, reply->shard, reply->term, reply->through);
     } else {
       result.setRefused("partner refused append");

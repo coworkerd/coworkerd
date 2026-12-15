@@ -27,6 +27,17 @@ public:
   void requireAuthority(std::function<bool()> check) { authorized = std::move(check); }
   void persistWith(WriteOwnerFile persist) { files = std::move(persist); }
 
+  // The node installs the log port's transport before serving. A
+  // standalone owner can still supply a complete OwnerIO on one loop.
+  struct Outbound {
+    std::function<kj::Promise<void>(std::string, const Commit&, bool)> send;
+    std::function<void(std::string, const Database&, Term, uint64_t)> uploaded;
+  };
+  void routeTo(Outbound outbound) {
+    KJ_REQUIRE(!remote.send && outbound.send && outbound.uploaded);
+    remote = std::move(outbound);
+  }
+
   PublicationHooks bind(PublicationHooks hooks) {
     hooks.registration = [this]() -> std::optional<LiveFacet> {
       if (!verified || !current()) return {};
@@ -97,9 +108,11 @@ public:
     co_await disk.flush(commit);
   }
   kj::Promise<void> send(std::string peer, const Commit& commit, bool prefix) override {
+    if (remote.send) return remote.send(std::move(peer), commit, prefix);
     return disk.send(std::move(peer), commit, prefix);
   }
   void uploaded(std::string peer, const Database& scope, Term epoch, uint64_t through) override {
+    if (remote.uploaded) return remote.uploaded(std::move(peer), scope, epoch, through);
     disk.uploaded(std::move(peer), scope, epoch, through);
   }
   uint64_t monotonicMs() const override { return disk.monotonicMs(); }
@@ -119,6 +132,7 @@ private:
   std::function<kj::Promise<bool>(Term)> latest;
   std::function<bool()> authorized;
   WriteOwnerFile files;
+  Outbound remote;
   bool verified = false;
 
   bool current() const {

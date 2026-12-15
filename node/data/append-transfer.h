@@ -10,6 +10,9 @@
 
 namespace coworkerd::data {
 
+// Copy a complete immutable stream position to a wire builder.
+void writeDataPosition(rpc::Position::Builder, const Database&, uint32_t shard, Term, uint64_t through);
+
 // docs/cluster-state.md §3 and docs/durable-data-format.md §9.4.
 // Both values come from the authenticated membership view for this
 // connection, never from the append's shard generation or payload.

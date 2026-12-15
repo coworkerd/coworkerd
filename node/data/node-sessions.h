@@ -1,8 +1,7 @@
 #pragma once
 
 #include "append-transfer.h"
-#include "peer-events.h"
-#include "peer-registration.h"
+#include "owner-transfer.h"
 #include "../membership.h"
 #include "../peer-session-pool.h"
 
@@ -36,6 +35,9 @@ public:
   kj::Promise<DataSession> connect(PeerIdentity target) const {
     return open(binding, std::move(target));
   }
+
+  kj::Promise<TransferReply> transfer(std::shared_ptr<const OwnerTransfer>, TransferGate,
+      std::function<bool()> held) const;
 
   // LeavingIO supplies a borrowed wire reader. Copy its value before
   // crossing the first wait and address only the owner's original epoch.
@@ -93,7 +95,8 @@ private:
   };
   std::shared_ptr<Binding> binding;
 
-  static kj::Promise<DataSession> open(std::weak_ptr<Binding> origin, PeerIdentity target) {
+  static kj::Promise<DataSession> open(std::weak_ptr<Binding> origin, PeerIdentity target,
+      std::weak_ptr<const PeerEvent>* connection = nullptr) {
     auto b = origin.lock();
     Member remote{target.registration.memberId, target.epoch};
     KJ_REQUIRE(bool(b) && target.matches(b->expected, remote.nodeId), "invalid peer registration");
@@ -120,6 +123,7 @@ private:
     b = origin.lock();
     auto token = b->hooks.events(remote.nodeId).connected(b->observer,
         {b->local, remote, (*session)->getGeneration(), true});
+    if (connection) *connection = token;
     co_return DataSession{std::move(target), (*session)->client().castAs<rpc::DataPeer>(),
         generations, [token, current = std::move(current)] { return !token.expired() && current(); }};
   }

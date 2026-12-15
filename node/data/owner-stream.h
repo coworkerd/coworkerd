@@ -1,6 +1,7 @@
 #pragma once
 
 #include "owner-registration.h"
+#include "owner-delivery.h"
 #include "object-size.h"
 #include "open-boundary.h"
 #include "recovered-position.h"
@@ -18,7 +19,8 @@ public:
       ShardOpenings& holder, ObjectStore& objects, const state::Bucket& expected,
       OwnerIO& io, NodeUploadBudget& budget, PendingLimits limits, UploadPolicy policy,
       PublicationHooks hooks, RecoveredImage recovered, std::span<const ListedObject> capture,
-      std::function<bool()> authority = {}, WriteOwnerFile persist = {})
+      std::function<bool()> authority = {}, WriteOwnerFile persist = {},
+      std::shared_ptr<OwnerDelivery> outbound = {})
       : files(std::move(persist)), history(recoveredSize(image.database(), record, holder, recovered.database)),
         store(makeUploadStore(objects, state::formatOnlyBody(expected.format))),
         registered(io, objects, expected.format, holder, image.database(), record, name, hooks.latest),
@@ -50,6 +52,14 @@ public:
     source.firstOpen(writer, logs, image.plan());
     registered.requireAuthority(std::move(authority));
     registered.persistWith(files);
+    if (outbound) registered.routeTo({
+      [outbound](std::string name, const Commit& commit, bool prefix) {
+        return outbound->send(std::move(name), commit, prefix);
+      },
+      [outbound](std::string name, const Database& db, Term term, uint64_t through) {
+        outbound->uploaded(std::move(name), db, term, through);
+      }
+    });
   }
   KJ_DISALLOW_COPY_AND_MOVE(OwnerStream);
   OwnerLog& owner() { return log; }

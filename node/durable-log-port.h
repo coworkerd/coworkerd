@@ -2,6 +2,7 @@
 
 #include "database-seed.h"
 #include "data/data-hooks.h"
+#include "data/owner-transfer.h"
 #include "durable-log.h"
 #include "durable-log-peers.h"
 #include "durable-tail-rpc.h"
@@ -151,6 +152,7 @@ public:
   kj::Promise<std::shared_ptr<const data::ReplayResult>> stageDatabase(
       std::shared_ptr<const data::ReplayJob>);
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
+  kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
   kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
   struct LogSide;
   // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the

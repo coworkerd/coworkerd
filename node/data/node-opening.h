@@ -46,6 +46,9 @@ struct NodeOpen {
   std::optional<FacetName> facet;
   std::function<kj::Promise<void>(NodeImage, std::span<const ListedObject>)> prepare;
   OpenObserve observe = {};
+  // Must outlive this slot and resolve the current authenticated
+  // registration on each attempt for a term with partners.
+  OwnerDelivery::Resolve peer = {};
 };
 
 }  // namespace coworkerd::data

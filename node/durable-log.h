@@ -414,6 +414,7 @@ public:
   kj::Promise<std::shared_ptr<const data::ReplayResult>> stageDatabase(
       std::shared_ptr<const data::ReplayJob> job);
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> ownerInventory();
+  bool holdsDataEpoch(uint64_t epoch) const;
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   // Reads this machine's Durable Object directory: the files are reused when the machine did not restart unclean
   // (the boot id beside them, and the marker a clean exit writes), and otherwise thrown away. Then this node's own

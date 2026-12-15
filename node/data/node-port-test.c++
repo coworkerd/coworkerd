@@ -617,7 +617,10 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   };
   auto request = [&] {
     slot->term = serving;
-    return NodeOpen{db, serving, 4096, slot, {}, prepare, observe};
+    // Partner changes here exercise the holder and its inherited cut.
+    // This fixture has no authenticated remote at the new term.
+    return NodeOpen{db, serving, 4096, slot, {}, prepare, observe,
+        [](const std::string&) -> std::optional<PeerIdentity> { return {}; }};
   };
   refused(grant.openDatabase(request()), wait);
   KJ_REQUIRE(!drop && attempts == 1 && !slot->served && !preparations && slot->intent == cut && !slot->answered);

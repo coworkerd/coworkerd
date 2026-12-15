@@ -1,4 +1,5 @@
 #include "node-sessions.h"
+#include "owner-delivery.h"
 
 #include <capnp/message.h>
 
@@ -19,14 +20,65 @@ void reject(kj::Promise<T> promise, kj::WaitScope& wait) {
   KJ_FAIL_REQUIRE("accepted a stale or unrelated data connection");
 }
 
+const Shard shard{std::string(64, 'a'), 3};
+const Database db{{shard.namespaceId, std::string(64, 'b')}, 4};
+const Term term{1, 9};
+const TermRecord owner{shard, term.number, local, "left", std::string(32, 'd'), "test", 11, {}, 0, {"peer"}, 1};
+
 struct Notices {
+  std::vector<std::vector<bool>> pieces;
+  uint64_t uploaded = 0;
+  enum Result { VOTE, GAP, DECLINE } result = VOTE;
   std::vector<uint64_t> received;
   std::function<void()> beforeReply;
+};
+
+struct Sink final: rpc::DataLogSink::Server {
+  Sink(Notices& notices, size_t index): notices(notices), index(index) {}
+  Notices& notices;
+  size_t index;
+
+  kj::Promise<void> append(AppendContext context) override {
+    auto part = context.getParams().getPart();
+    auto pos = part.getPosition();
+    KJ_REQUIRE(pos.getDatabase().getNumber() == db.number && pos.getShard().getShard() == shard.number &&
+        pos.getCommit() == 6 && part.getPreChecksum() == 11 && part.getPostChecksum() == 12);
+    notices.pieces.at(index).push_back(part.getPrefixInBucket());
+    if (notices.beforeReply) notices.beforeReply();
+    auto result = context.getResults().initResult();
+    if (notices.result == Notices::DECLINE) {
+      result.setRefused("full");
+    } else if (notices.result == Notices::GAP) {
+      result.setResumeFrom(pos);
+      result.getResumeFrom().setCommit(4);
+    } else if (part.getOffset() + part.getFrames().size() != part.getTotalBytes()) {
+      result.setPending();
+    } else {
+      result.setConfirmed(pos);
+      result.getConfirmed().setCommit(7);
+    }
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> uploaded(UploadedContext context) override {
+    auto pos = context.getParams().getThrough();
+    KJ_REQUIRE(pos.getShard().getTerm() == term.number && pos.getShard().getShard() == shard.number &&
+        pos.getDatabase().getNumber() == db.number);
+    notices.uploaded = pos.getCommit();
+    if (notices.beforeReply) notices.beforeReply();
+    return kj::READY_NOW;
+  }
 };
 
 struct Service final: rpc::DataPeer::Server {
   explicit Service(Notices& notices): notices(notices) {}
   Notices& notices;
+  kj::Promise<void> openDataLog(OpenDataLogContext context) override {
+    auto from = context.getParams().getOwner();
+    KJ_REQUIRE(from.getDestinationEpoch() == other.nodeEpoch && from.getClusterId() == bucket.clusterId.c_str());
+    context.getResults().setSink(kj::heap<Sink>(notices, notices.pieces.size()));
+    notices.pieces.emplace_back();
+    return kj::READY_NOW;
+  }
   kj::Promise<void> partnerStopping(PartnerStoppingContext context) override {
     auto sender = context.getParams().getPartner();
     KJ_REQUIRE(sender.getNodeId() == "owner" && sender.getNodeEpoch() == local.nodeEpoch &&
@@ -210,6 +262,201 @@ void sessionLifetime(kj::WaitScope& wait) {
   KJ_REQUIRE(!connection.current() && closed.changes.size() == 1);
 }
 
+struct Delivery: Fixture {
+  std::shared_ptr<const Member> epoch = std::make_shared<const Member>(local);
+  std::shared_ptr<const uint8_t> attempt = std::make_shared<const uint8_t>(0);
+  bool held = true;
+  TransferGate gate{epoch, registrations.pair(local.nodeId, other.nodeId), attempt};
+  OwnerTransfer request{owner, remote, PartnerPosition{db, shard.number, term, 5}};
+
+  kj::Promise<TransferReply> send() {
+    return peers->transfer(std::make_shared<const OwnerTransfer>(request), gate, [this] { return held; });
+  }
+};
+
+void transfer(kj::WaitScope& wait) {
+  auto record = std::make_shared<const Commit>(Commit{db, shard.number, term, 6, 11, 12,
+      {123, 4096, std::string((4u << 20) + 1, 'x')}});
+  Delivery f;
+  auto notice = f.send().wait(wait);
+  KJ_REQUIRE(notice.current() && notice.kind == TransferReply::NONE && !notice.through && f.notices.uploaded == 5);
+  f.request.message = OwnerTransfer::Append{record, true};
+  auto ack = f.send().wait(wait);
+  KJ_REQUIRE(ack.current() && ack.kind == TransferReply::CONFIRMED && ack.through == 7);
+  f.request.message = OwnerTransfer::Append{record, false};
+  f.notices.result = Notices::GAP;
+  auto gap = f.send().wait(wait);
+  KJ_REQUIRE(gap.kind == TransferReply::RESUME && gap.through == 4);
+  f.notices.result = Notices::DECLINE;
+  auto refused = f.send().wait(wait);
+  KJ_REQUIRE(refused.kind == TransferReply::NONE && !refused.through);
+  KJ_REQUIRE(f.notices.pieces == std::vector<std::vector<bool>>({{}, {true, true}, {false}, {false}}));
+  KJ_REQUIRE(f.changes.size() == 1 && ack.current());
+  f.events.lost();
+  KJ_REQUIRE(!ack.current() && !gap.current() && !notice.current());
+
+  Delivery queued;
+  auto answer = queued.send().wait(wait);
+  auto update = queued.table;
+  update.members.erase(other.nodeId);
+  queued.registrations.update(update);
+  queued.delivered = queued.registrations.update(queued.table);
+  KJ_REQUIRE(!answer.current() && queued.pair().current() && !queued.gate.current());
+  reject(queued.send(), wait);
+  KJ_REQUIRE(queued.calls == 1);
+  for (std::string_view fault: {"attempt", "epoch", "lease", "owner", "instance", "shard", "missing"}) {
+    Delivery bad;
+    if (fault == "attempt") bad.attempt.reset();
+    if (fault == "epoch") bad.epoch.reset();
+    if (fault == "lease") bad.held = false;
+    if (fault == "owner") ++bad.request.owner.owner.nodeEpoch;
+    if (fault == "instance") bad.request.owner.instance = "superseded";
+    if (fault == "shard") ++std::get<PartnerPosition>(bad.request.message).shard;
+    if (fault == "missing") bad.request.message = OwnerTransfer::Append{nullptr, true};
+    reject(bad.send(), wait);
+    KJ_REQUIRE(!bad.calls, fault.data());
+  }
+  Delivery absent;
+  KJ_REQUIRE(!absent.registrations.pair("other", other.nodeId).current() &&
+      !absent.registrations.pair(local.nodeId, "other").current());
+  for (std::string_view fault: {"dial", "attempt", "epoch", "lease", "connection", "membership"}) {
+    Delivery pending;
+    pending.request.message = OwnerTransfer::Append{record, false};
+    if (fault == "dial") pending.dialing = [&] { pending.attempt.reset(); };
+    pending.notices.beforeReply = [&] {
+      if (fault == "attempt") pending.attempt.reset();
+      if (fault == "epoch") pending.epoch.reset();
+      if (fault == "lease") pending.held = false;
+      if (fault == "connection") pending.events.lost();
+      if (fault == "membership") pending.registrations.update({});
+    };
+    reject(pending.send(), wait);
+    auto& pieces = pending.notices.pieces;
+    KJ_REQUIRE(fault == "dial" ? pieces.empty() : pieces.size() == 1 && pieces.front().size() == 1);
+  }
+  for (std::string_view fault: {"attempt", "lease", "retained", "closed"}) {
+    Delivery pending;
+    pending.notices.beforeReply = [&] {
+      if (fault == "attempt") pending.attempt.reset();
+      if (fault == "lease") pending.held = false;
+      if (fault == "retained") pending.retained = false;
+      if (fault == "closed") pending.peers.reset();
+    };
+    reject(pending.send(), wait);
+    KJ_REQUIRE(pending.notices.uploaded == 5);
+  }
+}
+
+void relay(kj::WaitScope& wait) {
+  Delivery f;
+  auto commit = Commit{db, shard.number, term, 6, 11, 12, {123, 4096, std::string(4096 + 24, 'x')}};
+  bool accepting = true, serving = true;
+  std::optional<PeerIdentity> resolved = remote;
+  std::vector<std::pair<TransferReply::Kind, uint64_t>> answers;
+  std::vector<uint64_t> notices;
+  std::vector<std::weak_ptr<const Commit>> copies;
+  std::function<void()> afterAnswer, atReply;
+  bool fail = false;
+  auto retry = kj::newPromiseAndFulfiller<void>();
+  auto notified = kj::newPromiseAndFulfiller<void>();
+  OwnerDelivery delivery(db, owner, bucket, {
+    [&](const std::string& name) { KJ_REQUIRE(name == other.nodeId); return resolved; },
+    [&](bool admitting) { return serving && (!admitting || accepting); },
+    [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
+      if (auto append = std::get_if<OwnerTransfer::Append>(&job->message)) {
+        copies.push_back(append->record);
+      } else {
+        notices.push_back(std::get<PartnerPosition>(job->message).through);
+        if (fail) KJ_FAIL_REQUIRE("lost upload notice");
+      }
+      auto result = co_await f.peers->transfer(job, f.gate, [&] { return f.held; });
+      if (afterAnswer) afterAnswer();
+      if (f.notices.uploaded == 9 && notified.fulfiller->isWaiting()) notified.fulfiller->fulfill();
+      co_return result;
+    },
+    [&](std::string name, TransferReply::Kind kind, rpc::Position::Reader pos) {
+      auto scope = pos.getShard();
+      KJ_REQUIRE(name == other.nodeId && scope.getNamespaceId() == shard.namespaceId.c_str() &&
+          scope.getShard() == shard.number && scope.getGeneration() == term.generation &&
+          scope.getTerm() == term.number && pos.getDatabase().getNumber() == db.number &&
+          pos.getDatabase().getObjectId() == db.object.objectId.c_str());
+      answers.emplace_back(kind, pos.getCommit());
+      if (atReply) atReply();
+    },
+    [&] { return kj::mv(retry.promise); }
+  });
+  auto send = [&] { return delivery.send(other.nodeId, commit, true); };
+  resolved.reset();
+  reject(send(), wait);
+  resolved = remote;
+  resolved->registration.clusterId[0] = 'd';
+  reject(send(), wait);
+  resolved = remote;
+  auto wrong = commit;
+  ++wrong.database.number;
+  reject(delivery.send(other.nodeId, wrong, true), wait);
+  wrong = commit;
+  ++wrong.term.number;
+  reject(delivery.send(other.nodeId, wrong, true), wait);
+  wrong = commit;
+  ++wrong.shard;
+  reject(delivery.send(other.nodeId, wrong, true), wait);
+  KJ_REQUIRE(copies.empty());
+  auto first = send();
+  auto second = delivery.send(other.nodeId, commit, false);
+  KJ_REQUIRE(copies.size() == 2 && !copies[0].expired() && copies[0].lock() == copies[1].lock());
+  first.wait(wait);
+  second.wait(wait);
+  KJ_REQUIRE(copies.front().expired() && answers.size() == 2 &&
+      answers.front() == std::make_pair(TransferReply::CONFIRMED, uint64_t(7)) &&
+      f.notices.pieces == std::vector<std::vector<bool>>({{true}, {false}}));
+  f.notices.result = Notices::DECLINE;
+  send().wait(wait);
+  KJ_REQUIRE(answers.size() == 2);
+  f.notices.result = Notices::GAP;
+  // OwnerLog::resume can cancel the operation whose reply it is handling.
+  auto called = kj::newPromiseAndFulfiller<void>();
+  kj::Maybe<kj::Promise<void>> operation;
+  atReply = [&] {
+    operation = kj::none;
+    called.fulfiller->fulfill();
+  };
+  operation = send().eagerlyEvaluate(nullptr);
+  called.promise.wait(wait);
+  atReply = {};
+  KJ_REQUIRE(operation == kj::none && answers.size() == 3 &&
+      answers.back() == std::make_pair(TransferReply::RESUME, uint64_t(4)));
+  afterAnswer = [&] { f.events.lost(); };
+  reject(send(), wait);
+  afterAnswer = [&] { accepting = false; };
+  reject(send(), wait);
+  afterAnswer = {};
+  auto submitted = copies.size();
+  reject(send(), wait);
+  KJ_REQUIRE(answers.size() == 3 && copies.size() == submitted);
+  // Notices drain after admission closes. One failed call races two
+  // newer publications. The retry sends only the greatest proven prefix.
+  fail = true;
+  delivery.uploaded(other.nodeId, db, term, 7);
+  delivery.uploaded(other.nodeId, db, term, 9);
+  delivery.uploaded(other.nodeId, db, term, 8);
+  KJ_REQUIRE(notices == std::vector<uint64_t>{7});
+  fail = false;
+  retry.fulfiller->fulfill();
+  notified.promise.wait(wait);
+  KJ_REQUIRE(notices == std::vector<uint64_t>({7, 9}) && answers.size() == 3);
+  auto refuse = [&](Database scope, Term epoch, uint64_t through) {
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      delivery.uploaded(other.nodeId, scope, epoch, through);
+    }) != kj::none);
+  };
+  refuse(db, term, 0);
+  refuse({db.object, db.number + 1}, term, 10);
+  refuse(db, {term.generation, term.number + 1}, 10);
+  serving = false;
+  refuse(db, term, 10);
+}
+
 void notify(kj::WaitScope& wait) {
   Fixture f;
   capnp::MallocMessageBuilder message;
@@ -238,4 +485,6 @@ int main() {
   coworkerd::data::registration(wait);
   coworkerd::data::sessionLifetime(wait);
   coworkerd::data::notify(wait);
+  coworkerd::data::transfer(wait);
+  coworkerd::data::relay(wait);
 }
