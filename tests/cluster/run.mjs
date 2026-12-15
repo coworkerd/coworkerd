@@ -166,12 +166,18 @@ function defaultSuites() {
     // Keep the shared projects together, including the owner kill at the end of the regular group.
     { selected: Object.entries(regularCases), weight: 6 },
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
-    { selected: [['websocket-local-placement', webSocketLocalPlacement]], options: {
-      singleNode: true,
-      configureNode: () => ({
-        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
-      }),
-    } },
+    // Placement needs fresh close counters. Log delivery replaces the source socket, so it must run last.
+    {
+      selected: [['websocket-local-placement', webSocketLocalPlacement], ['tenant-log-delivery', tenantLogDelivery]],
+      freshAfterFailure: true,
+      weight: 2,
+      options: {
+        singleNode: true,
+        configureNode: () => ({
+          ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+        }),
+      },
+    },
     { selected: [['websocket-local-close', localWebSocketClose]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -541,12 +547,6 @@ function defaultSuites() {
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
     { selected: [['worker-history', workerHistory]], options: { nodeComposeResources: { cpus: 2 } } },
-    { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
-      singleNode: true,
-      configureNode: () => ({
-        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
-      }),
-    } },
     { selected: [['forwarding-loop-http-drain', forwardingLoopHttpDrain]], options: {
       singleNode: true,
       // Exercise the one ordinary generation serving the request at drain.
