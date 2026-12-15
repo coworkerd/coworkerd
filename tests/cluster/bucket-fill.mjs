@@ -2,7 +2,7 @@
 // the two layouts of a database's files, on the bundled SeaweedFS and on RustFS. See the README's "Bucket fill".
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { link, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { cpus, platform, release, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -103,7 +103,8 @@ export function planChunk({ filled, target, chunk, room = Infinity, secondsLeft 
 const listed = (items, most = 5) => items.slice(0, most).join('; ') +
   (items.length > most ? `; and ${items.length - most} more` : '');
 
-// The units whose fill writes got no reply that the report keeps by number; the probe takes them as an argument.
+// The fill writes without a reply that the report keeps, as [unit, index of the name in the unit]; the probe takes
+// them as an argument.
 const unansweredKept = 5000;
 
 // Fills to each size in chunks, measures it, and stops at the first size where the store refused a request,
@@ -139,8 +140,8 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
       step.retries += result.retries;
       step.firstRetry ??= result.firstRetry;
       step.chunks++;
-      for (const index of result.unanswered) {
-        if (report.unanswered.length < unansweredKept) report.unanswered.push(index);
+      for (const write of result.unanswered) {
+        if (report.unanswered.length < unansweredKept) report.unanswered.push(write);
         else report.unansweredOverflow = true;
       }
       log(`${unit}s ${result.from}..${result.to}: ${result.objects} objects in ${result.seconds.toFixed(1)} s, ` +
@@ -166,7 +167,10 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
       filled = result.to;
       await save();
     }
-    if (!step.written) {
+    // A size reached at or after the deadline is not measured: the probe's requests would start after it.
+    const expired = deadline && clock() >= deadline;
+    if (expired) add(timeUp);
+    if (!step.written || expired) {
       if (reasons.length) report.stop = { size: filled, reasons };
       await save();
       return;
@@ -175,9 +179,10 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
     step.objects = settings.objects(filled);
     step.usage = await usage();
     const measured = await client('probe', { series, layout, size: filled, samples, pages,
-      unanswered: report.unansweredOverflow || report.unanswered });
+      unanswered: report.unansweredOverflow || report.unanswered, stopAt: deadline || undefined });
     Object.assign(step, { times: measured.times, wrong: measured.wrong, uncertain: measured.uncertain,
       refused: measured.refused, cleanup: measured.cleanup });
+    if (measured.timeUp) add(timeUp);
     report.steps.push(step);
     first ??= step.times;
     if (measured.refused) {
@@ -249,23 +254,27 @@ export function renderReport(report) {
   return lines.join('\n') + '\n';
 }
 
-// The report files of one run in `out`. The run claims the directory by creating report.json, so a second run
-// given the same directory stops instead of writing over this one's files; each file is written beside under the
-// run's own name and then renamed, so a reader always finds a complete report.
-export async function reportWriter(out, run, report) {
+// The report files of one run in `out`. Each file is written beside under the run's own name and then put in
+// place whole, so a reader always finds a complete report. The first report.json is linked into place, which
+// fails when the directory holds one: the run claims the directory, and a second run given the same directory
+// stops instead of writing over this one's files. `write` is writeFile; the tests pass a slow one.
+export async function reportWriter(out, run, report, { write = writeFile } = {}) {
   await mkdir(out, { recursive: true });
   const json = () => JSON.stringify(report, null, 2) + '\n';
+  const part = file => join(out, `${file}.${run}.part`);
+  await write(part('report.json'), json());
   try {
-    await writeFile(join(out, 'report.json'), json(), { flag: 'wx' });
+    await link(part('report.json'), join(out, 'report.json'));
   } catch (error) {
     if (error.code !== 'EEXIST') throw error;
     throw new Error(`${out} already holds a report; give each run its own --out directory`);
+  } finally {
+    await unlink(part('report.json'));
   }
   return async () => {
     for (const [file, text] of [['report.json', json()], ['report.md', renderReport(report)]]) {
-      const part = join(out, `${file}.${run}.part`);
-      await writeFile(part, text);
-      await rename(part, join(out, file));
+      await write(part(file), text);
+      await rename(part(file), join(out, file));
     }
   };
 }

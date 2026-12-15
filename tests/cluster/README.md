@@ -194,8 +194,9 @@ when that is 0. Every sample leaves the store with the names it had: the extra d
 deleted unit is written again. A unit is deleted only after its listing shows exactly its names, and the extra
 database only goes into an empty prefix; other names are never overwritten or deleted (section 1 of
 `docs/durable-data-format.md`), and the series stops there. If a refusal interrupts such a change, the names are
-written or deleted again and the report says whether that worked. At each size the report also gives the fill
-rate, the store's memory, and the bytes and inodes its file system gained.
+written or deleted again and the report says whether that worked; a name whose own request in the change got no
+reply is reported as uncertain instead, since that request can still arrive. At each size the report also gives
+the fill rate, the store's memory, and the bytes and inodes its file system gained.
 
 A series stops when a step's median exceeds ten times its median at the first size; when the store refuses a
 request (a write refused with 429, 5xx or no reply is sent again up to five times first), and the report says
@@ -204,15 +205,17 @@ exactly its names before or after a timed step, a name in the prefix of the extr
 a name still listed after its deletion, other bytes read back, a repeated or missing continuation token, names
 out of byte order, or a complete listing of the flat prefix with another count); when the next chunk would take
 the store's file system below the run's reserve of 2 GiB and 200,000 inodes; or at `--deadline-minutes`, after
-which no write starts, also within a unit or as a retry. A size with incomplete units is not measured. Every
-reason found is reported; a refused write reports the complete units, the objects written in incomplete ones,
-and whether the store's file system was full (no room for one more unit: the runner's limit) or below the
-reserve. A name listed again after its deletion that the fill wrote with a request that got no reply is
-reported apart, as an uncertain write and not as a store failure: such a request can still arrive. The fill
+which no fill write starts, also within a unit or as a retry, no size is measured, and no sample or page of the
+probe starts (a sample in progress ends, leaving the names it had). A size with incomplete units is not
+measured. Every reason found is reported; a refused write reports the complete units, the objects written in
+incomplete ones, and whether the store's file system was full (no room for one more unit: the runner's limit) or
+below the reserve. A name listed again after its deletion that the fill wrote with a request that got no reply
+is reported apart, as an uncertain write and not as a store failure: such a request can still arrive. The fill
 runs in chunks of `--chunk` units (the first one of at most 1,000, to learn the pace and the bytes per unit)
-with `--concurrency` requests in flight. A run claims the `--out` directory by creating `report.json` there, and
-a second run given a directory that holds a report stops; `report.md` and `report.json` are replaced after every
-chunk, so a stopped run keeps what it measured. SeaweedFS runs with the bundled entrypoint and server flags of
+with `--concurrency` requests in flight. A run claims the `--out` directory by linking a complete `report.json`
+into it, and a second run given a directory that holds a report stops; `report.md` and `report.json` are
+replaced whole after every chunk, so a reader never finds them partly written and a stopped run keeps what it
+measured. SeaweedFS runs with the bundled entrypoint and server flags of
 `docker/docker-compose.yml` (without the gRPC certificates); RustFS runs as one server with one drive, with the
 image of the storage acceptance run. The store starts on an empty data directory and an empty bucket, and the
 run refuses anything else. The containers, network and volumes are removed at the end unless `--keep` is given;
