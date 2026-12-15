@@ -54,7 +54,10 @@ struct Disk final: OwnerIO {
   kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_FAIL_REQUIRE("no peers"); }
   void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_FAIL_REQUIRE("no peers"); }
   PublicationHooks hooks() {
-    return {[&] { return registration; }, [&](uint64_t n) { return points.at(n); },
+    return {[&] { return registration; }, [&](uint64_t n) {
+      KJ_REQUIRE(points.contains(n), "not admitted by the owner");
+      return points.at(n);
+    },
       {}, {}, [](Term) -> kj::Promise<bool> { return true; }, {}};
   }
 };
@@ -67,15 +70,16 @@ struct Writer {
 struct Stream {
   Disk disk;
   ShardOpenings holder;
-  std::unique_ptr<NodeUploadBudget> budget = makeNodeUploadBudget();
+  std::unique_ptr<NodeUploadBudget> budget;
   RecoveredDatabase recovered;
   OwnerLog owner{db, record, recovered, {512, {}}, defaultPendingLimits(1000),
       disk, ltx::checksums(), *budget};
   OwnerPublication source{db, record, binding, recovered, holder, owner, disk, disk.hooks()};
   Writer writer;
 
-  explicit Stream(uint64_t seed = 0, File answer = cut)
-      : holder(shard, 4, answer.term),
+  explicit Stream(uint64_t seed = 0, File answer = cut,
+      std::unique_ptr<NodeUploadBudget> limit = makeNodeUploadBudget())
+      : holder(shard, 4, answer.term), budget(std::move(limit)),
         recovered{seed, seed ? ltx::checksums().databaseChecksum(512, {}) : 0, 512, 0} {
     holder.answered({db, answer}, answer.term);
     if (answer.term != term) holder.partnersChanged(answer.term, term);
@@ -415,6 +419,38 @@ void released(kj::WaitScope& wait) {
   expect(s.owner.drained() && s.source.prefixInBucket(db, term, 2), "listing did not release owner debt");
 }
 
+void listedSnapshot(kj::WaitScope& wait) {
+  // Two records fit exactly. A sibling may borrow only the capacity
+  // whose frames have actually left the owner's tail.
+  constexpr uint64_t bytes = 24 + 512 + 64;
+  Stream s(0, cut, makeNodeUploadBudget(2 * bytes));
+  s.open();
+  const Database sibling{db.object, 0};
+  auto room = [&](uint64_t n) { return bool(s.budget->reserve(sibling, term, n)); };
+  auto first = s.append(1);
+  auto second = s.append(2);
+  s.disk.flushes.at(0)->fulfill();
+  expect(first.wait(wait) == Confirmation::CONFIRMED && !room(1), "wrong initial charge");
+  FileKey answer{db, {File::SNAPSHOT, 1, 2, term}};
+  reject([&] { s.source.published({db, {File::SNAPSHOT, 1, 3, term}}); });
+  ++s.disk.points.at(2).image.term.number;
+  reject([&] { s.source.published(answer); });
+  --s.disk.points.at(2).image.term.number;
+  s.disk.registration.reset();
+  reject([&] { s.source.published(answer); });
+  s.disk.registration = LiveFacet{db, term, binding};
+  expect(!room(1) && !s.source.prefixInBucket(db, term, 1), "accepted unproved snapshot");
+  s.source.published(answer);
+  s.source.published(answer);
+  expect(s.source.prefixInBucket(db, term, 2) && !second.poll(wait) &&
+      room(bytes) && !room(bytes + 1), "lost coverage or refunded the pending flush");
+  s.disk.flushes.at(1)->fulfill();
+  expect(second.wait(wait) == Confirmation::CONFIRMED && room(2 * bytes) &&
+      s.owner.unuploaded(0, 2).empty(), "snapshot did not settle the late flush");
+  s.owner.stopConfirming();
+  expect(s.owner.drained(), "snapshot left a live obligation");
+}
+
 struct Answers {
   std::vector<FileKey> sent;
   kj::PromiseFulfillerPair<void> first = kj::newPromiseAndFulfiller<void>();
@@ -510,6 +546,7 @@ int main() {
   reopen();
   survivingCut();
   released(wait);
+  listedSnapshot(wait);
   pendingFlush(wait);
   kernelWrites(wait);
 }

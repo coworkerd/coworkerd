@@ -24,6 +24,8 @@ struct PublicationPoint {
 
 struct PublicationHooks {
   std::function<std::optional<LiveFacet>()> registration;
+  // Include only inherited positions and commits accepted by this
+  // OwnerLog. Index the latter when flush starts, before the I/O waits.
   std::function<PublicationPoint(uint64_t)> point;
   std::function<kj::Promise<void>(AlarmHint)> hint;
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
@@ -132,9 +134,16 @@ public:
     KJ_REQUIRE(f.kind != File::CUT && prefixInBucket(file.database, f.term, f.start - 1),
         "unrelated or discontinuous publication");
     if (f.end <= through) return;
-    auto last = log.unuploaded(f.end - 1, 1);
-    KJ_REQUIRE(!last.empty() && last.front().database == db && last.front().term == term &&
-        last.front().number == f.end, "coverage outside released prefix");
+    if (f.kind == File::SNAPSHOT) {
+      // A snapshot answer (including a completed listing after a lost
+      // PUT) can precede local flush. Verify the admitted endpoint and
+      // let the log defer confirmation and the refund until that flush.
+      (void)point(db, f.end);
+    } else {
+      auto last = log.unuploaded(f.end - 1, 1);
+      KJ_REQUIRE(!last.empty() && last.front().database == db && last.front().term == term &&
+          last.front().number == f.end, "coverage outside released prefix");
+    }
     log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
     through = f.end;
@@ -161,7 +170,7 @@ private:
     return proof && proof->database == db && proof->term == term && proof->name == *name;
   }
   PublicationPoint point(const Database& scope, uint64_t position) const {
-    KJ_REQUIRE(scope == db && leaseValid(term) && position);
+    KJ_REQUIRE(scope == db && leaseValid(term) && position && hooks.point);
     auto value = hooks.point(position);
     (void)value.image.sizeAt(db, term, position);
     return value;
