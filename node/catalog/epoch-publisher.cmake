@@ -6,3 +6,9 @@ add_dependencies(check coworkerd-epoch-publisher-test)
 
 add_test(NAME node-membership-verified-epoch COMMAND coworkerd-membership-test verified-epoch)
 set_tests_properties(node-membership-verified-epoch PROPERTIES TIMEOUT 30)
+
+target_sources(coworkerd-node PRIVATE node/catalog/node-admission.c++)
+target_sources(coworkerd-membership-test PRIVATE
+  node/catalog/node-admission.c++ node/data/shard-state.c++ node/data/keys.c++)
+add_test(NAME node-membership-directory COMMAND coworkerd-membership-test directory)
+set_tests_properties(node-membership-directory PROPERTIES TIMEOUT 30)

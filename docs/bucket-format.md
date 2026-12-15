@@ -1189,6 +1189,31 @@ from a heartbeat, a recovery address or a message from a peer. Removing
 a member invalidates outstanding checks even if it returns with the same
 identity. A new registration is required to change capabilities.
 
+The node holds the local `cluster-id` file under an exclusive lock while
+running. Its sibling `node-registration` contains the following lines in
+order. Every line ends in LF. Replace the file atomically, flushing the
+replacement before renaming it and the directory afterwards, before
+sending a registration. A local lock alone cannot exclude other writers
+to the bucket or settle an earlier process's outstanding request.
+
+| Line | Value |
+| --- | --- |
+| Cluster | The 32 lowercase hexadecimal digits from `cluster-id` |
+| Node | The node id for this directory |
+| Previous registration, if present | Most recent verified epoch, one space and its process instance |
+| Proposed registration | Proposed epoch, one space and its process instance |
+
+Epochs are positive unsigned 64-bit decimal numbers without leading
+zeros, in increasing order. The node generates its local instances as
+32 lowercase hexadecimal digits. Ordinary re-registration needs both
+rows so that a crash before the new publication leaves proof of the
+previous winner. Retain that proof until a newer winner is verified.
+The newest registration check reads all pages under this node's
+`epochs/` prefix, keeping one page and the continuation history.
+With full 1,000-key pages the incremental listing guard would need
+over 131 million unpruned registrations to run out of continuations.
+An incomplete listing blocks registration.
+
 ## 12. What nodes write about themselves
 
 The node samples each tenant's count of accepted Worker console lines
