@@ -500,6 +500,10 @@ credential at a time. Require `contract.ok`, `conditionalPutAtomic` and `policy.
 count in `concurrency.statuses.error` to be zero or absent. A nonzero count is a failed check even
 when each key had one winner. `concurrency.errors` lists each failure with its HTTP status and S3 code
 when the store gave them.
+With `COWORKERD_CHECK_DATA_FORMAT=all` the same check also tests what the durable data format needs from the store
+([section 12](../durable-data-format.md#12-what-the-store-must-do)): one JSON line per check and its result in
+`contract.dataFormat`. These checks take minutes and write an object of 68 MiB, so `init` leaves them out. The deploy
+policy above grants the multipart listing and abort they need.
 After the check passes, initialize the bucket with the operations tool as described below.
 
 **The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):

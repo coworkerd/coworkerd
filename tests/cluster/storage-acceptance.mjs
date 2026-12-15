@@ -1,25 +1,31 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { cases, durableGatedCases, waitForDurableMembership } from './cases.mjs';
 import { assertStatus, Cluster, eventually, json, request } from './cluster.mjs';
 import { storageCorrectness, summarizeBenchmark } from './storage/benchmark.mjs';
+import { FORMAT_CHECKS, formatFailures, judgeFormatChecks, readFormatChecks } from './storage/format-probe.mjs';
 import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe, summarizeProbeLogs }
   from './storage/native-probe.mjs';
 import { nativeProbeEndpoint, productGateways, rustfsImage, seaweedImage, storeHosts, writeOverlay } from './storage/topology.mjs';
 
-const [packagePath, backend, outputPath, mode] = process.argv.slice(2);
-if (!packagePath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || (mode && mode !== '--measure')) {
-  throw new Error('usage: node tests/cluster/storage-acceptance.mjs PACKAGE rustfs|seaweedfs OUTPUT.json [--measure]');
+// BUILD holds the commit's binaries (coworkerd, coworkerd-apiserver, coworkerd-launcher) and the kernel it pins
+// (workerd, coworkerd-threaded, allowlist/), as the cluster tests take them.
+const [buildPath, backend, outputPath, mode] = process.argv.slice(2);
+if (!buildPath || !['seaweedfs', 'rustfs'].includes(backend) || !outputPath || (mode && mode !== '--measure')) {
+  throw new Error('usage: node tests/cluster/storage-acceptance.mjs BUILD rustfs|seaweedfs OUTPUT.json [--measure]');
 }
 
 const measure = mode === '--measure';
 if (measure && !(process.platform === 'linux' && process.env.GITHUB_ACTIONS === 'true')) {
   throw new Error('Run the paired measurement workflow on a dedicated hosted Linux runner.');
 }
-const productRoot = resolve(packagePath);
+const productRoot = fileURLToPath(new URL('../..', import.meta.url));
+const build = resolve(buildPath);
 const evidence = {
   backend, mode: measure ? 'hosted-measurement' : 'acceptance', source: null, image: null,
   storeImage: backend === 'rustfs' ? rustfsImage : seaweedImage,
@@ -29,13 +35,13 @@ const failures = [];
 const signal = new AbortController();
 for (const name of ['SIGINT', 'SIGTERM']) process.once(name, () => signal.abort());
 
-async function fixture(test, { holdPeerAcks = false, probeMode = 'relay', probeKey = 'packagedStorageCheck' } = {}) {
+async function fixture(test, { holdPeerAcks = false, probeMode = 'relay', probeKey = 'relayStorageCheck' } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-'));
   let cluster;
   try {
     const composeOverlay = await writeOverlay(directory, backend, measure, probeMode);
-    cluster = new Cluster(directory, null, signal.signal, {
-      productRoot, holdPeerAcks, composeOverlay, useComposeNodeConfig: true,
+    cluster = new Cluster(directory, build, signal.signal, {
+      productRoot, binariesDirectory: build, holdPeerAcks, composeOverlay, useComposeNodeConfig: true,
     });
     try {
       await cluster.start();
@@ -326,21 +332,60 @@ async function s3(cluster) {
   assert.deepEqual(storageCorrectness(evidence.s3).failures, [], 'direct storage checks failed');
 }
 
+// The checks of the 0.7 data format, by the node binary and its S3 client, with the deploy identity: all of them
+// through the first endpoint, the literal-key check through every other endpoint the product is configured with.
+const FORMAT_CHECK_SCRIPT = `
+set -euo pipefail
+credential() { local text; text=$(<"$1"); [[ $text =~ \\"$2\\":\\"([0-9a-f]+)\\" ]]; printf '%s' "\${BASH_REMATCH[1]}"; }
+secrets=/var/lib/coworkerd-secrets
+reader=$(ls "$secrets/nodes" | head -n 1)
+status=0
+AWS_ACCESS_KEY_ID=$(credential "$secrets/apiserver/deploy.json" accessKey) \\
+AWS_SECRET_ACCESS_KEY=$(credential "$secrets/apiserver/deploy.json" secretKey) \\
+COWORKERD_READ_ACCESS_KEY=$(credential "$secrets/nodes/$reader/server.json" accessKey) \\
+COWORKERD_READ_SECRET_KEY=$(credential "$secrets/nodes/$reader/server.json" secretKey) \\
+COWORKERD_READ_NODE_ID=$reader \\
+  coworkerd check storage "$1" coworkerd 2>/dev/null || status=$?
+printf '{"exit":%d}\\n' "$status"
+`;
+
+async function dataFormat(cluster) {
+  const endpoints = (backend === 'rustfs' ? storeHosts : ['storage']).map(host => `http://${host}:8333`);
+  evidence.dataFormat = {};
+  const failed = [];
+  for (const [index, endpoint] of endpoints.entries()) {
+    const expected = index === 0 ? FORMAT_CHECKS : ['literalKeys'];
+    const output = await cluster.compose(['run', '--rm', '--no-deps', '-T',
+      '-e', `COWORKERD_CHECK_DATA_FORMAT=${index === 0 ? 'all' : 'literalKeys'}`,
+      '--entrypoint', '/bin/bash', 'init', '-c', FORMAT_CHECK_SCRIPT, 'format-check', endpoint],
+    { timeout: 2700000, maxBuffer: 16 * 1024 * 1024 });
+    const read = readFormatChecks(output);
+    const judged = judgeFormatChecks(read, expected);
+    const exit = Number(output.match(/^\{"exit":(\d+)\}$/m)?.[1] ?? -1);
+    evidence.dataFormat[endpoint] = { exit, ...judged, facts: read.checks };
+    for (const [name, { ok }] of Object.entries(judged.results)) console.log(`${ok ? 'HOLDS' : 'FAILS'} ${backend} ${endpoint} ${name}`);
+    failed.push(...formatFailures(backend, judged).map(failure => `${endpoint} ${failure}`));
+  }
+  assert.deepEqual(failed, [], 'storage checks of the data format');
+}
+
 function s3SamplingValidity() {
   evidence.benchmark = summarizeBenchmark(evidence.s3);
   assert.deepEqual(evidence.benchmark.sampling.failures, [], 'the paired sampling schedule or record was invalid');
 }
 
 try {
-  process.env.COWORKERD_CLUSTER_RELEASE_IMAGE = process.env.COWORKERD_CLUSTER_RELEASE_IMAGE || 'coworkerd:0.6.3';
-  process.env.COWORKERD_CLUSTER_COWCTL = join(productRoot, 'bin', 'cowctl');
-  evidence.source = (await readFile(join(productRoot, 'VERSION'), 'utf8')).match(/^source ([0-9a-f]+)$/m)?.[1];
-  assert.ok(evidence.source);
+  // The commit under test, built by the caller: no release image, the checkout's command-line tool.
+  delete process.env.COWORKERD_CLUSTER_RELEASE_IMAGE;
+  delete process.env.COWORKERD_CLUSTER_COWCTL;
+  evidence.source = execFileSync('git', ['-C', productRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  assert.match(evidence.source, /^[0-9a-f]{40}$/);
   await fixture(async (cluster, probe) => {
     evidence.image = await cluster.command('docker', ['image', 'inspect', '--format', '{{.Id}}', cluster.image]);
     evidence.containers = await storeFacts(cluster);
-    await check('packaged-storage-contract', () => checkNativeProbe(probe));
-    await check('packaged-quickstart-and-graceful-takeover', () => quickstart(cluster));
+    await check('storage-contract', () => checkNativeProbe(probe));
+    if (!measure) await check('data-format-storage', () => dataFormat(cluster));
+    await check('quickstart-and-graceful-takeover', () => quickstart(cluster));
     await check('s3-consistency-and-identities', () => s3(cluster));
     if (measure && evidence.s3) await check('s3-sampling-validity', s3SamplingValidity);
     await check('sql-atomicity', () => cases['sql-atomicity'](cluster));

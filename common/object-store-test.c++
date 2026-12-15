@@ -1012,6 +1012,35 @@ void individualOperations() {
       "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
       "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
   KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  // An empty EncodingType names no encoding; any encoding would change the keys read.
+  for (auto encoding : {"<EncodingType></EncodingType>", "<EncodingType/>", "<EncodingType>url</EncodingType>"}) {
+    fake.reply = {200, std::string("<ListMultipartUploadsResult>") + encoding + "<Upload><Key>do/test/next</Key>"
+        "<UploadId>late</UploadId><Initiated>2026-03-01T12:35:00Z</Initiated></Upload>"
+        "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"};
+    if (std::string(encoding).contains("url")) KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, {}, {}, 1)));
+    else KJ_REQUIRE(within(io, store.listMultipartPage(prefix, {}, {}, 1)).uploads.size() == 1);
+  }
+  KJ_REQUIRE(fake.seen.back().target.contains("max-uploads=1"));
+  fake.reply = {200, "<ListMultipartUploadsResult><Upload><Key>do/test/a</Key><UploadId>1</UploadId>"
+      "<Initiated>2026-03-01T12:35:00Z</Initiated></Upload><Upload><Key>do/test/b</Key><UploadId>2</UploadId>"
+      "<Initiated>2026-03-01T12:35:00Z</Initiated></Upload><IsTruncated>false</IsTruncated>"
+      "</ListMultipartUploadsResult>"};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix, {}, {}, 1)));  // more uploads than the page asked for
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 2);
+  KJ_REQUIRE(!fake.seen.back().target.contains("max-uploads"));
+  // Keys in byte order; the ids of one key in the store's own order, never twice.
+  auto two = [](const char* first, const char* second, const char* firstId, const char* secondId) {
+    return std::string("<ListMultipartUploadsResult><Upload><Key>do/test/") + first + "</Key><UploadId>" + firstId +
+        "</UploadId><Initiated>2026-03-01T12:35:00.200Z</Initiated></Upload><Upload><Key>do/test/" + second +
+        "</Key><UploadId>" + secondId + "</UploadId><Initiated>2026-03-01T12:35:00.100Z</Initiated></Upload>"
+        "<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>";
+  };
+  fake.reply = {200, two("a", "a", "1", "2")};
+  KJ_REQUIRE(within(io, store.listMultipartPage(prefix)).uploads.size() == 2);
+  fake.reply = {200, two("a", "a", "1", "1")};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
+  fake.reply = {200, two("b", "a", "1", "2")};
+  KJ_REQUIRE(fails(io, store.listMultipartPage(prefix)));
 
   fake.reply = {200, "  <Error><Code>InternalError</Code></Error>"};
   unknown([&] { within(io, store.completeMultipart(name, id, {tag})); });

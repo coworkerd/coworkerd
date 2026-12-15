@@ -2,6 +2,7 @@
 #include "state/keys.h"
 
 #include <kj/debug.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 #include <sys/socket.h>
@@ -230,6 +231,8 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
       tag.remove_prefix(1);
       requireStorage(!path.empty() && tag == path.back(), "mismatched result element");
       path.pop_back();
+      // Keys are read as sent only: SeaweedFS 4.48 answers an empty EncodingType, which names no encoding.
+      requireStorage(tag != "EncodingType" || trimXml(text).empty(), "unexpected encoded names");
       if (path.empty()) {
         requireStorage(trimXml(text).empty(), "unexpected result text");
         done = true;
@@ -258,7 +261,6 @@ void readResult(std::string_view xml, std::string_view root, Visit visit) {
       if (name == "Upload" || name == "Contents" || name == "CommonPrefixes" || name == "IsTruncated" ||
           name == "NextContinuationToken" || name == "NextKeyMarker" || name == "NextUploadIdMarker")
         requireStorage(path.size() == 1, "nested listing entry");
-      requireStorage(name != "EncodingType", "unexpected encoded names");
       if (empty) visit(path.size(), path.back(), name, std::string_view{});
       else path.push_back(name);
     }
@@ -586,6 +588,7 @@ ObjectStore::ObjectStore(ObjectStoreConfig config, kj::Network& network, kj::Tim
   ifMatchHeader = builder.add("If-Match");
   etagHeader = builder.add("ETag");
   lastModifiedHeader = builder.add("Last-Modified");
+  contentMd5Header = builder.add("Content-MD5");
   table = builder.build();
   KJ_REQUIRE(settings.timeoutMs > 0 && settings.connectTimeoutMs > 0 && settings.readTimeoutMs > 0 && settings.createTimeoutMs > 0,
       "object store timeouts must be positive");
@@ -807,6 +810,16 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
   headers.setPtr(kj::HttpHeaderId::HOST, host.c_str());
   if (call.ifNoneMatch) headers.setPtr(ifNoneMatchHeader, "*");
   if (!call.ifNoneMatchTag.empty()) headers.setPtr(ifNoneMatchHeader, call.ifNoneMatchTag.c_str());
+  std::string md5;
+  if (call.contentMd5) {
+    unsigned char digest[16];
+    unsigned int size = 0;
+    KJ_REQUIRE(EVP_Digest(bytes.data(), bytes.size(), digest, &size, EVP_md5(), nullptr) == 1 && size == 16,
+        "Content-MD5 failed");
+    md5.resize(4 * ((sizeof(digest) + 2) / 3));
+    EVP_EncodeBlock(reinterpret_cast<unsigned char*>(md5.data()), digest, sizeof(digest));
+    headers.setPtr(contentMd5Header, md5.c_str());
+  }
   std::string range;
   if (!call.ifMatchTag.empty()) {
     range = "bytes=" + std::to_string(call.rangeStart) + "-" + std::to_string(call.rangeEnd);
@@ -1161,11 +1174,13 @@ kj::Promise<bool> ObjectStore::abortMultipart(std::string key, std::string uploa
 }
 
 kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
-    std::string prefix, std::string keyMarker, std::string uploadIdMarker) {
+    std::string prefix, std::string keyMarker, std::string uploadIdMarker, uint32_t maxUploads) {
   KJ_REQUIRE(settings.backend == "s3" && stateKey(prefix, true), "expected S3 state prefix");
   KJ_REQUIRE(keyMarker.empty() == uploadIdMarker.empty() && (keyMarker.empty() || keyMarker.starts_with(prefix)),
       "multipart listing requires both markers within the prefix");
+  KJ_REQUIRE(maxUploads >= 1 && maxUploads <= 1000, "a multipart page holds 1 to 1000 uploads");
   Call call{kj::HttpMethod::GET, "", "", true, {{"uploads", ""}, {"prefix", prefix}}};
+  if (maxUploads != 1000) call.query.emplace_back("max-uploads", std::to_string(maxUploads));
   if (!keyMarker.empty()) {
     call.query.emplace_back("key-marker", keyMarker);
     call.query.emplace_back("upload-id-marker", uploadIdMarker);
@@ -1195,13 +1210,14 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
       if (name == "NextUploadIdMarker" && !text.empty()) takeField(page.nextUploadId, text);
       if (name != "Upload") return;
       item.initiatedUnixMs = isoTimeUnixMs(initiated);
-      requireStorage(page.uploads.size() < 1000 && item.key.starts_with(prefix) && item.key >= keyMarker &&
+      requireStorage(page.uploads.size() < maxUploads && item.key.starts_with(prefix) && item.key >= keyMarker &&
           !item.uploadId.empty() && item.initiatedUnixMs &&
           (item.key != keyMarker || item.uploadId != uploadIdMarker), "invalid multipart entry");
       if (!page.uploads.empty()) {
         const auto& last = page.uploads.back();
-        requireStorage(last.key < item.key ||
-            (last.key == item.key && last.initiatedUnixMs <= item.initiatedUnixMs), "unordered multipart entry");
+        // Keys in byte order. The ids of one key come in the store's own order (RustFS 1.0.7 sorts them by id, not
+        // by initiation time); the marker pair continues in that order and is opaque.
+        requireStorage(last.key <= item.key, "unordered multipart entry");
         if (last.key != item.key) ids.clear();
       }
       requireStorage(ids.insert(item.uploadId).second, "duplicate multipart upload");
@@ -1221,6 +1237,21 @@ kj::Promise<MultipartPage> ObjectStore::listMultipartPage(
     page.nextUploadId.clear();
   }
   co_return page;
+}
+
+kj::Promise<ObjectResponse> ObjectStore::probe(kj::HttpMethod method, std::string key,
+    std::vector<std::pair<std::string, std::string>> query, std::string bytes, std::string listedKey, bool contentMd5) {
+  KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
+  Call call{method, std::move(key), std::move(bytes), true, std::move(query)};
+  call.contentMd5 = contentMd5;
+  if (!listedKey.empty()) {
+    KJ_REQUIRE(call.key.ends_with('/') && stateKey(call.key, true) && listedKey.starts_with(call.key) &&
+        listedKey.size() > call.key.size(), "expected a listed key in a data directory");
+    listedNamespace(call.key);
+    call.encodedSuffix = listedSuffix(std::string_view(listedKey).substr(call.key.size()));
+    call.key.pop_back();
+  }
+  co_return co_await send(std::move(call));
 }
 
 kj::Promise<ObjectResponse> ObjectStore::put(std::string key, std::string bytes, ObjectStoreLane lane) {

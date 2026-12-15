@@ -1,14 +1,17 @@
 #include "json.h"
 #include "object-store.h"
 #include "object-state.h"
+#include "storage-format-probe.h"
 #include "support.h"
 #include "tenant-manifest.h"
 
 #include <kj/debug.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
+#include <set>
 #include <unistd.h>
 
 namespace coworkerd {
@@ -33,6 +36,10 @@ namespace coworkerd {
 // and a read signed in the Authorization header no longer needs Write; it refuses the presigned read that also signs
 // x-amz-content-sha256 and x-amz-date, so the client presigns reads the standard way (host only, UNSIGNED-PAYLOAD), which
 // both versions take.
+// With COWORKERD_CHECK_DATA_FORMAT ("all", or check names separated by commas) it also checks what the 0.7 data format
+// relies on (docs/durable-data-format.md section 12; node/storage-format-probe.c++): a JSON line of facts per check and
+// a named result per check in the contract's `dataFormat`. They take minutes and write up to 68 MiB at once, so init's
+// check at every start leaves them out.
 int runStorageCheck(int argc, char** argv) {
   try {
     KJ_REQUIRE(argc == 3, "usage: coworkerd check storage ENDPOINT BUCKET");
@@ -41,6 +48,20 @@ int runStorageCheck(int argc, char** argv) {
     config.endpoint = argv[1];
     config.bucket = argv[2];
     coworkerd::ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
+    std::set<std::string> formatChecks;
+    if (const char* named = std::getenv("COWORKERD_CHECK_DATA_FORMAT"); named != nullptr && *named) {
+      const auto& known = coworkerd::dataFormatCheckNames();
+      std::string list = named;
+      if (list == "all") formatChecks.insert(known.begin(), known.end());
+      else for (size_t start = 0; start <= list.size();) {
+        const auto end = std::min(list.find(',', start), list.size());
+        const auto name = list.substr(start, end - start);
+        KJ_REQUIRE(std::find(known.begin(), known.end(), name) != known.end(),
+            "COWORKERD_CHECK_DATA_FORMAT names an unknown check", name.c_str());
+        formatChecks.insert(name);
+        start = end + 1;
+      }
+    }
     auto readerConfig = config;
     if (auto key = std::getenv("COWORKERD_READ_ACCESS_KEY")) readerConfig.accessKey = key;
     if (auto key = std::getenv("COWORKERD_READ_SECRET_KEY")) readerConfig.secretKey = key;
@@ -153,6 +174,12 @@ int runStorageCheck(int argc, char** argv) {
     const auto marker = reader.get(coworkerd::CLUSTER_FORMAT_KEY).wait(io.waitScope);
     // Put the concurrent round last so an outage during the round still leaves a contract report.
     const auto measurement = coworkerd::measureConditionalPut(store, prefix + "concurrent-", 8, 20).wait(io.waitScope);
+    std::string dataFormat = "null";
+    bool dataFormatOk = true;
+    if (!formatChecks.empty()) {
+      dataFormat = coworkerd::runDataFormatChecks(store, io.waitScope, prefix + "format/", formatChecks);
+      dataFormatOk = dataFormat.ends_with(",\"ok\":true}");
+    }
     const bool sequential = first.created && !second.created && kept.bytes == "first\n";
     const bool clockOk = clock.readable && !clock.exceeds;
     const bool listingOk = listing.dateUnixMs > 0 && lastModified;
@@ -168,6 +195,7 @@ int runStorageCheck(int argc, char** argv) {
     recordFailure(listingOk, "listing");
     recordFailure(clockOk, "clock");
     recordFailure(concurrencyOk, "concurrency");
+    recordFailure(dataFormatOk, "dataFormat");
     const bool ok = failedStages.empty();
     std::cout << "{\"contract\":{\"createIfAbsent\":{\"firstStatus\":" << first.status << ",\"secondStatus\":" << second.status
         << ",\"secondFoundTheKey\":" << (second.created ? "false" : "true") << ",\"firstBytesKept\":"
@@ -179,12 +207,13 @@ int runStorageCheck(int argc, char** argv) {
         << "},\"clusterFormat\":{\"key\":\"" << coworkerd::CLUSTER_FORMAT_KEY << "\",\"present\":"
         << (marker.status == 200 ? "true" : "false") << ",\"status\":" << marker.status
         << "},\"policy\":" << policy << ",\"conditionalPutAtomic\":" << (measurement.atomic() ? "true" : "false")
-        << ",\"concurrency\":" << measurement.json() << ",\"failedStages\":[" << failedStages
+        << ",\"concurrency\":" << measurement.json() << ",\"dataFormat\":" << dataFormat << ",\"failedStages\":[" << failedStages
         << "],\"ok\":" << (ok ? "true" : "false") << "}}" << std::endl;
     KJ_REQUIRE(sequential, "the second create-if-absent of a key did not find it existing");
     KJ_REQUIRE(listingOk, "the listing's answer lacks its Date header or LastModified");
     KJ_REQUIRE(clockOk, "this machine's clock differs from the object store's Date by more than the tolerance");
     KJ_REQUIRE(concurrencyOk, "the concurrent create-if-absent check failed");
+    KJ_REQUIRE(dataFormatOk, "a storage check of the data format failed");
     return 0;
   } catch (const kj::Exception& error) {
     std::cerr << error.getDescription().cStr() << std::endl;

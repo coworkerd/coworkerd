@@ -167,6 +167,7 @@ add_library(coworkerd-node OBJECT
   node/tenants.c++
   node/usage.c++
   node/storage-probe.c++
+  node/storage-format-probe.c++
   node/egress.c++
   node/peer-auth.c++
   node/blob-store.c++

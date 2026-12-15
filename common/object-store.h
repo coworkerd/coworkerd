@@ -238,8 +238,9 @@ public:
   kj::Promise<void> completeMultipart(std::string key, std::string uploadId, std::vector<std::string> etags);
   // false for NoSuchUpload (a competing completion may have won).
   kj::Promise<bool> abortMultipart(std::string key, std::string uploadId);
+  // At most maxUploads uploads per page (max-uploads, sent only below the store's default of 1000).
   kj::Promise<MultipartPage> listMultipartPage(std::string prefix,
-      std::string keyMarker = {}, std::string uploadIdMarker = {});
+      std::string keyMarker = {}, std::string uploadIdMarker = {}, uint32_t maxUploads = 1000);
 
   // An overwrite, on the lane's connections. Only a PUT whose code-object key is the SHA-256 of its bytes can be
   // resent after a 503.
@@ -273,6 +274,13 @@ public:
   // unsigned requests). Normal callers use the operations above.
   kj::Promise<ObjectResponse> request(kj::HttpMethod method, std::string key,
       std::string bytes = {}, bool sign = true);
+  // Storage acceptance (`coworkerd check storage`) only: one signed request with query parameters (a bucket's
+  // sub-resource or a multipart upload's) and, with contentMd5, the body's Content-MD5. With a data directory as `key`
+  // (do/<namespace>/), `listedKey` below it is sent the way removeListed() and abortMultipart() send a listed name, so
+  // that names outside the key alphabet can be created and read back.
+  kj::Promise<ObjectResponse> probe(kj::HttpMethod method, std::string key,
+      std::vector<std::pair<std::string, std::string>> query = {}, std::string bytes = {}, std::string listedKey = {},
+      bool contentMd5 = false);
   const ObjectStoreConfig& config() const { return settings; }
   const ObjectStoreStats& stats() const { return statistics; }
 
@@ -296,6 +304,7 @@ private:
     std::string ifMatchTag;
     uint64_t rangeStart = 0, rangeEnd = 0;
     std::string encodedSuffix;  // listed DELETE or abort
+    bool contentMd5 = false;
   };
   // A kept-alive connection: only its stream. Each request makes an HTTP client on it and destroys it after the whole
   // answer, so that no client reads the connection while it is idle (bytes the store sends unasked stay in the socket,
@@ -324,6 +333,7 @@ private:
   kj::HttpHeaderId ifMatchHeader;
   kj::HttpHeaderId etagHeader;
   kj::HttpHeaderId lastModifiedHeader;
+  kj::HttpHeaderId contentMd5Header;
   // After `table`: the kept clients read their answers' headers with it.
   Lane lanes[2];
   kj::TimePoint recoveryDeadline(bool create = false) const;
