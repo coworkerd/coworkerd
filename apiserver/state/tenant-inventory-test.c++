@@ -168,6 +168,7 @@ void filtered(kj::WaitScope& wait) {
   fails(inventory.history(admin, "bad/id", [](const NodeUsageHour&) {
     return kj::READY_NOW;
   }), wait);
+  fails(inventory.visit(a, "default", collect(rows)), wait);
   fails(inventory.visit(TenantScope{"default"}, "default", collect(rows)), wait);
   fails(inventory.maintain(a, InventoryJob::REPAIR), wait);
   fails(inventory.maintain(tool, InventoryJob::SWEEP), wait);
@@ -177,6 +178,12 @@ void filtered(kj::WaitScope& wait) {
   check(inventory.edit(tool, "default").wait(wait)->tenantId == "default", "file default");
   check(inventory.edit(a, "a").wait(wait)->revision == 1, "edit");
   check(s.trace == std::vector<std::string>{"read a", "read default", "read a"}, "unrelated read");
+  s.trace.clear();
+  rows.clear();
+  inventory.visit(admin, "default", collect(rows)).wait(wait);
+  check(rows == Rows{{"default", 1}} && s.trace == std::vector<std::string>{"read default"} &&
+      tenantApiJson(s.views.at("default"), admin).find(R"("id":"default")") != std::string::npos,
+      "administrator cannot follow the listed system id");
   s.trace.clear();
   auto pair = inventory.trial(a, "a").wait(wait);
   check(pair.tenant.tenantId == "a" && pair.provider && pair.provider->revision == 7 &&
@@ -411,12 +418,15 @@ void history(kj::WaitScope& wait) {
   NodeUsageHour other{"live", "2026-12-14T02", 11, {{"b", {4}}}};
   s.hours[""] = {{other}, "2"};
   s.hours["2"] = {{}, "3"};
+  both.tenants["default"].requests = 5;
   s.hours["3"] = {{both}, ""};
   std::vector<NodeUsageHour> seen;
   auto sink = [&](const NodeUsageHour& h) {
     seen.push_back(h);
     return kj::READY_NOW;
   };
+  fails(inventory.history(a, "default", sink), wait);
+  fails(inventory.history(TenantScope{"default"}, "default", sink), wait);
   fails(inventory.history(a, "b", sink), wait);
   fails(inventory.history(a, std::nullopt, sink), wait);
   fails(inventory.history(tool, "a", sink), wait);
@@ -425,6 +435,10 @@ void history(kj::WaitScope& wait) {
   check(s.trace == std::vector<std::string>{"usage a//1", "usage a/2/1", "usage a/3/1"} &&
       seen.size() == 1 && seen[0].nodeId == "departed" && seen[0].tenants.size() == 1 &&
       seen[0].tenants.at("a").requests == 3, "usage leaked or lost");
+  seen.clear();
+  inventory.history(admin, "default", sink).wait(wait);
+  check(seen.size() == 1 && seen[0].tenants.size() == 1 && seen[0].tenants.at("default").requests == 5,
+      "system hourly usage lost or mixed with other tenants");
   seen.clear();
   inventory.history(admin, std::nullopt, sink).wait(wait);
   check(seen.size() == 2 && seen[1].tenants.at("b").requests == 8, "missing historical rows");

@@ -28,8 +28,8 @@ const DEFAULTS = { controlPlane: "http://127.0.0.1:18090", ingress: "http://127.
 const WRANGLER_CONFIGS = ["wrangler.json", "wrangler.jsonc", "wrangler.toml"];
 // Worker and database names retain their own grammar.
 const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-function checkTenantId(id) {
-  if (typeof id !== "string" || !TENANT_ID.test(id) || id === "default")
+function checkTenantId(id, { allowSystem = false } = {}) {
+  if (typeof id !== "string" || !TENANT_ID.test(id) || (id === "default" && !allowSystem))
     throw usage("tenant id must be 1–63 lowercase letters, digits or interior hyphens (default is reserved)");
   return id;
 }
@@ -218,10 +218,10 @@ function workerOf(options, config) {
   if (!NAME.test(worker)) throw new Failure(`not a Worker name: ${worker} (lowercase letters, digits and '-', at most 63; set another with --worker)`);
   return worker;
 }
-function tenantOf(options, config) {
+function tenantOf(options, config, policy) {
   const tenant = options.tenant ?? config.tenant;
   if (!tenant) throw new Failure("no tenant: pass --tenant T, or name it in cowctl.json (cowctl init --tenant T)");
-  return checkTenantId(tenant);
+  return checkTenantId(tenant, policy);
 }
 const tenantPath = (tenant) => `/v1/tenants/${tenant}`;
 const workerPath = (tenant, worker) => `${tenantPath(tenant)}/workers/${worker}`;
@@ -1217,7 +1217,7 @@ async function tenant(args) {
     return;
   }
   if (positional.length !== 1) throw usage(`tenant ${operation} takes one tenant id`);
-  const id = checkTenantId(positional[0]);
+  const id = checkTenantId(positional[0], { allowSystem: operation === "get" });
   if (operation === "get") {
     const answer = (await tenantCall(config, "GET", tenantPath(id))).json;
     if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
@@ -1322,7 +1322,7 @@ async function usage_(args) {
   const config = loadConfig();
   const to = options.until ? sinceOf(options.until) : Date.now(), from = sinceOf(options.since ?? "24h");
   const query = `from=${Math.floor(from)}&to=${Math.ceil(to)}&by=hour`;
-  const all = options.all, tenant = all ? null : tenantOf(options, config);
+  const all = options.all, tenant = all ? null : tenantOf(options, config, { allowSystem: true });
   const answer = (await call(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   console.log(`${all ? "every tenant" : `tenant ${tenant}`}, ${new Date(answer.from).toISOString()} to ${new Date(answer.to).toISOString()} ` +

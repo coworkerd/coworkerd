@@ -78,6 +78,9 @@ cowctl tenant update east-2 --quota secrets=1000 --quota secretBytes=2097152
 Human output lists ids and follows pages by default. JSON or either page option requests
 one page. Copy the previous page's nonempty `cursor` into `$cursor` for the next call.
 An explicit human page prints `next cursor` when more entries may follow.
+With the admin credential, use `cowctl tenant get default` and `cowctl usage --tenant default`
+to inspect the system tenant and its hourly usage. Tenant credentials cannot read either.
+
 A `422 QUOTA_EXCEEDED` reason names the count or sealed-byte budget. For
 `413 MANIFEST_TOO_LARGE`, remove unused versions, routes or secrets to fit the encoded
 revision. See [quotas and limits](../control-plane-api.md#5-quotas-and-limits).

@@ -32,8 +32,8 @@ async function fixture(t, reply) {
   await writeFile(join(directory, 'cowctl.json'), JSON.stringify({
     controlPlane: `http://127.0.0.1:${server.address().port}`, tenant: 'customer',
   }));
-  const invoke = (args, delay = 0) => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [cli, 'tenant', ...args], {
+  const run = (args, delay = 0) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cli, ...args], {
       cwd: directory, signal: t.signal, env: { ...process.env, COWCTL_TOKEN: 'fixture-only-token' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -47,7 +47,8 @@ async function fixture(t, reply) {
     child.on('error', reject);
     child.on('close', code => resolve({ code, stdout, stderr }));
   });
-  return { directory, state, requests, bodies, invoke };
+  const invoke = (args, delay) => run(['tenant', ...args], delay);
+  return { directory, state, requests, bodies, invoke, run };
 }
 
 test('tenant create sends the complete attachment and explicit grant', { timeout: 10000 }, async t => {
@@ -119,6 +120,28 @@ test('tenant creation uses the assigned id even with a duplicate note', async t 
   assert.deepEqual(requests[1].body, { id, note: 'customer' });
   assert.equal((await invoke(['get', id])).code, 0);
   assert.equal(requests[2].path, '/v1/tenants/' + id);
+});
+
+test('system tenant detail and hourly usage reach the API but writes stay reserved', async t => {
+  const record = { tenant: { id: 'default', name: 'default' } };
+  const usage = { rows: [{ requests: 7 }] };
+  const { requests, invoke, run } = await fixture(t, path => path.includes('/usage?') ? usage : record);
+  const detail = await invoke(['get', 'default', '--json']);
+  assert.equal(detail.code, 0, detail.stderr);
+  assert.deepEqual(JSON.parse(detail.stdout), record);
+  const hours = await run(['usage', '--tenant', 'default', '--since', '1700000000000',
+    '--until', '1700003600000', '--json']);
+  assert.equal(hours.code, 0, hours.stderr);
+  assert.deepEqual(JSON.parse(hours.stdout), usage);
+  for (const args of [
+    ['tenant', 'create', 'default'], ['tenant', 'update', 'default', '--quota', 'workers=2'],
+    ['tenant', 'delete', 'default', '--yes'], ['credential', 'create', '--tenant', 'default'],
+    ['tenant', 'get', 'bad-'], ['usage', '--tenant', 'bad-'],
+  ]) assert.match((await run(args)).stderr, /tenant id/);
+  assert.deepEqual(requests.map(r => [r.method, r.path]), [
+    ['GET', '/v1/tenants/default'],
+    ['GET', '/v1/tenants/default/usage?from=1700000000000&to=1700003600000&by=hour'],
+  ]);
 });
 
 test('invalid tenant ids and page sizes never reach the API', async t => {

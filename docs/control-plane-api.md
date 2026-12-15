@@ -138,6 +138,11 @@ Pass that opaque value back as `GET /v1/tenants?limit=1&cursor=a%20%2B%2F`.
 The limit is 1 through 1,000 and defaults to 1,000. An empty page may still carry a cursor.
 Stop only at `"cursor":""`. A listing can span concurrent changes.
 
+The administrator can follow the listed system id `default` to its record
+(`GET /v1/tenants/default`) and its hourly usage (`GET /v1/tenants/default/usage`).
+Tenant credentials cannot read either. The ordinary API cannot create this tenant,
+edit its manifest, delete it or issue credentials for it.
+
 ## 3. Credentials and scopes
 
 - **The admin credential** is the platform's own: configured for the control plane (`control.adminCredential`, or `COWORKERD_ADMIN_CREDENTIAL`), 16 to 4096 visible ASCII characters without spaces; compose's `secrets` step generates one. It is not stored in the object store and has no expiry or revocation: changing it means configuring a new one and restarting the control plane. It can do everything and is never given to tenants.
