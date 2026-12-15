@@ -103,7 +103,8 @@ void policy() {
   check(choosePartners(members, "b", {}, 2) == Strings{"c", "d"}, "after the owner");
   Strings order{"e", "a", "c", "b", "d"};
   check(successor(order, "c", members) == B && successor(order, "d", members) == E &&
-      successor(order, "a", std::vector{D, E}) == D && !successor(order, "d", std::vector{D}), "successor");
+      successor(order, "a", std::vector{D, E}) == D && successor(order, "d", std::vector{D}) == D &&
+      !successor(order, "d", std::vector<Member>{}) && !successor(order, "f", members), "successor");
 
   auto term = proposal(A, {"b", "c", "d"});
   auto decide = [&](bool pending) { return partnerChange(term, members, links, pending, 100); };
@@ -409,6 +410,38 @@ void soleHolder(kj::WaitScope& wait) {
       "same id without upload proof");
   check(takeOver(client, replies, returning, {back, B}, {}, 1).wait(wait).status == Takeover::OPEN &&
       bucket.releases.empty(), "return after uploading own term");
+}
+
+// The walk after a released owner wraps once and ends at the owner. Back
+// as the only member it takes its own released term without a partner round.
+void releasedReturn(kj::WaitScope& wait) {
+  auto term = proposal(A);
+  while (term.number < 4) term = proposal(A, {}, &term);
+  Member back{"a", A.nodeEpoch + 1};
+  Strings order{"a", "b"};
+  check(successor(order, "a", std::vector{back}) == back && successor(order, "a", std::vector{back, B}) == B,
+      "successor after a release");
+  {
+    Bucket bucket;
+    bucket.seed(term);
+    bucket.releases.insert(4);
+    Client client(bucket);
+    Replies partners;
+    check(takeOver(client, partners, proposal(A, {}, &term), {A}, {}).wait(wait).status == Takeover::INELIGIBLE &&
+        !bucket.terms.contains(5), "released term taken back at the same epoch");
+    auto result = takeOver(client, partners, proposal(back, {}, &term), {back}, {}).wait(wait);
+    check(result.status == Takeover::OPEN && result.lastOpen == 4 && bucket.starts.at(5) == Start::OPEN &&
+        partners.asked.empty(), "sole member could not take back its released term");
+  }
+  Bucket bucket;
+  bucket.seed(term);
+  bucket.releases.insert(4);
+  Client client(bucket);
+  Replies partners;
+  check(takeOver(client, partners, proposal(back, {"b"}, &term), {back, B}, {}).wait(wait).status ==
+      Takeover::INELIGIBLE && !bucket.terms.contains(5), "released owner came before the successor");
+  check(takeOver(client, partners, proposal(B, {"a"}, &term), {back, B}, {}).wait(wait).status == Takeover::OPEN &&
+      partners.asked.empty(), "successor could not take a released term");
 }
 
 std::string objectId(char digit) {
@@ -2687,6 +2720,7 @@ int main() {
     acquisition(wait);
     walk(wait);
     soleHolder(wait);
+    releasedReturn(wait);
     restartedSoleHolder(wait);
     restartDuringReclamation(wait);
     paging(wait);
