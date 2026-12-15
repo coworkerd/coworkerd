@@ -620,11 +620,13 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
     }
     if (latest) {
       if (next.owner.nodeId == latest->owner.nodeId) {
-        // A released owner back at a higher epoch is its own successor
+        // The release is read before the member count, so a failed read
+        // stops a protected return before any term exists (§6.4). A
+        // released owner back at a higher epoch is its own successor
         // only when no other member comes before it (§6.2). eligible()
         // has checked that the owner is a member and ids are distinct.
-        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch ||
-            (members.size() > 1 && (co_await released(store, *latest)))) co_return result;
+        if (next.owner.nodeEpoch <= latest->owner.nodeEpoch) co_return result;
+        if ((co_await released(store, *latest)) && members.size() > 1) co_return result;
       } else if (present(members, latest->owner.nodeId) && !(co_await released(store, *latest))) {
         co_return result;
       }

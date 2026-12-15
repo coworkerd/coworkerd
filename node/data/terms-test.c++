@@ -433,6 +433,47 @@ void releasedReturn(kj::WaitScope& wait) {
     check(result.status == Takeover::OPEN && result.lastOpen == 4 && bucket.starts.at(5) == Start::OPEN &&
         partners.asked.empty(), "sole member could not take back its released term");
   }
+  // A failed release read stops a protected return before term 5 exists
+  // (§6.4): term 4 stays the highest, open and unreleased.
+  {
+    Bucket bucket;
+    bucket.seed(term);
+    Client client(bucket);
+    client.fail = "release?4";
+    Replies partners;
+    auto error = kj::runCatchingExceptions([&] {
+      takeOver(client, partners, proposal(back, {}, &term), {back}, {}).wait(wait);
+    });
+    check(error != kj::none && !bucket.terms.contains(5) && std::ranges::count(client.trace, "term") == 0,
+        "failed release read created a term");
+  }
+  // B is term 4's partner and away. The release needs no partner round
+  // (§6.1), so A alone opens term 5 without asking B.
+  {
+    auto partnered = term;
+    partnered.partners = {"b"};
+    partnered.confirmations = proposal(A, {"b"}).confirmations;
+    Bucket bucket;
+    bucket.seed(partnered);
+    bucket.releases.insert(4);
+    Client client(bucket);
+    Replies partners;
+    auto result = takeOver(client, partners, proposal(back, {}, &partnered), {back}, {}).wait(wait);
+    check(result.status == Takeover::OPEN && bucket.starts.at(5) == Start::OPEN && partners.asked.empty(),
+        "released term waited for its partner");
+  }
+  // An epoch below the released owner's is not a return.
+  {
+    auto later = term;
+    later.owner.nodeEpoch = back.nodeEpoch + 1;
+    Bucket bucket;
+    bucket.seed(later);
+    bucket.releases.insert(4);
+    Client client(bucket);
+    Replies partners;
+    check(takeOver(client, partners, proposal(back, {}, &later), {back}, {}).wait(wait).status ==
+        Takeover::INELIGIBLE && !bucket.terms.contains(5), "released term taken back at a lower epoch");
+  }
   Bucket bucket;
   bucket.seed(term);
   bucket.releases.insert(4);
@@ -1672,6 +1713,60 @@ void concurrentClaims(kj::WaitScope& wait) {
   }
 }
 
+// A decides its sole-member return on the membership it read (§6.2).
+// B joining before the create is dispatched rejects it. B joining after
+// leaves term 5 to A, also when A's reply is lost and A retries (§4.1).
+void releasedReturnMembership(kj::WaitScope& wait) {
+  auto term = proposal(A);
+  while (term.number < 4) term = proposal(A, {}, &term);
+  Member back{"a", A.nodeEpoch + 1};
+  auto solo = proposal(back, {}, &term);
+  Replies partners;
+  {
+    Bucket bucket;
+    bucket.seed(term);
+    bucket.releases.insert(4);
+    bucket.currentMembers = std::vector{back};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause client(bucket, gate, "queue");
+    client.requeue = true;
+    auto task = takeOver(client, partners, solo, {back}, {});
+    check(!task.poll(wait) && client.paused, "missing queued return");
+    bucket.currentMembers = std::vector{back, B};
+    gate.fulfiller->fulfill();
+    check(task.wait(wait).status == Takeover::INELIGIBLE && !bucket.terms.contains(5) &&
+        std::ranges::count(client.trace, "term") == 0, "queued return dispatched after B joined");
+  }
+  for (bool lost : {false, true}) {
+    Bucket bucket;
+    bucket.seed(term);
+    bucket.releases.insert(4);
+    bucket.currentMembers = std::vector{back};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause client(bucket, gate, "term");
+    client.loseReply = lost;
+    if (lost) client.fail = "readBack";
+    auto task = takeOver(client, partners, solo, {back}, {});
+    check(!task.poll(wait) && client.paused, "missing dispatched return");
+    bucket.currentMembers = std::vector{back, B};
+    gate.fulfiller->fulfill();
+    if (lost) {
+      check(kj::runCatchingExceptions([&] { task.wait(wait); }) != kj::none && bucket.terms.at(5) == solo &&
+          !bucket.starts.contains(5), "expected a lost create reply");
+      Client successor(bucket);
+      check(takeOver(successor, partners, proposal(B, {"a"}, &term), {back, B}, {}).wait(wait).status ==
+          Takeover::SUPERSEDED, "B competed with the dispatched return");
+      Client retry(bucket);
+      check(takeOver(retry, partners, solo, {back, B}, {}).wait(wait).status == Takeover::OPEN,
+          "retry after B joined did not open the return");
+    } else {
+      check(task.wait(wait).status == Takeover::OPEN, "dispatched return was not opened after B joined");
+    }
+    check(bucket.terms.at(5) == solo && bucket.terms.size() == 2 && bucket.starts.at(5) == Start::OPEN &&
+        partners.asked.empty(), "dispatched return was not kept");
+  }
+}
+
 void membershipAtDispatch(kj::WaitScope& wait) {
   Replies replies;
   auto solo = proposal(A);
@@ -2721,6 +2816,7 @@ int main() {
     walk(wait);
     soleHolder(wait);
     releasedReturn(wait);
+    releasedReturnMembership(wait);
     restartedSoleHolder(wait);
     restartDuringReclamation(wait);
     paging(wait);
