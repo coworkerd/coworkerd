@@ -50,6 +50,7 @@
 #include "deployment.h"
 #include "desired-state.h"
 #include "object-store.h"
+#include "state/keys.h"
 #include "process-pool.h"
 #include "async-log.h"
 #include "memory-watermark.h"
@@ -15477,7 +15478,9 @@ int runSelfCheck(const std::vector<std::string>& args) {
   try {
     coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
     // An object that does not exist: the store answers, and accepts this node's identity, without a write.
-    const bool found = storage.exists("bundles/" + std::string(64, '0')).wait(io.waitScope);
+    auto name = coworkerd::state::key(coworkerd::state::CodeKey{
+        coworkerd::DEFAULT_TENANT, coworkerd::state::CodeKey::MODULE, std::string(64, '0')});
+    const bool found = storage.exists(std::move(name)).wait(io.waitScope);
     report("storage", true, ",\"backend\":\"" + jsonEscape(store.backend) + "\",\"endpoint\":\"" + jsonEscape(store.endpoint) +
         "\",\"bucket\":\"" + jsonEscape(store.bucket) + "\",\"probeFound\":" + (found ? "true" : "false"));
   } catch (const kj::Exception& error) {

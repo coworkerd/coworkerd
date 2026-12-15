@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -13,6 +14,9 @@ import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarize
 const run = promisify(execFile);
 const [binary, scenario, apiserver] = process.argv.slice(2);
 const objects = new Map();
+const probeBytes = 'coworkerd-storage-signature-probe\n';
+const probeKey = 'tenants/default/modules/' + createHash('sha256').update(probeBytes).digest('hex');
+const contentRequests = [];
 const relayRecords = [];
 const dropped = new Map();
 const busyPuts = new Map();
@@ -36,6 +40,7 @@ const reply = (response, status, body = '') => response.writeHead(status, {
 const store = createServer(async (request, response) => {
   const { pathname, searchParams } = new URL(request.url, 'http://localhost');
   const key = pathname.slice('/coworkerd'.length).replace(/^\//, '');
+  if (key === probeKey) contentRequests.push(request.method);
   if (!request.headers.authorization && !searchParams.has('X-Amz-Signature')) {
     request.resume();
     return reply(response, 403, s3Error('AccessDenied'));
@@ -269,6 +274,8 @@ try {
     assert.doesNotMatch(result.stdout + result.stderr, new RegExp(privateText));
     assert.ok([...objects.keys()].every(key => !key.startsWith('check/')), 'all round keys were cleaned up');
   }
+  assert.equal(objects.get(probeKey), probeBytes);
+  assert.deepEqual(contentRequests.slice(0, 6), ['PUT', 'GET', 'HEAD', 'PUT', 'GET', 'HEAD']);
 } finally {
   store.close();
   store.closeAllConnections();
