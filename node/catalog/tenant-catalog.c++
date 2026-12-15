@@ -58,19 +58,23 @@ class Misses {
   struct Entry {
     Name name;
     uint64_t at;
+    uint64_t slot;  // highest claim checked for an unowned host, zero if none
   };
   std::list<Entry> fifo;
   std::map<Name, std::list<Entry>::iterator> entries;
   uint64_t since = 0, used = 0;
 
 public:
-  bool contains(const Name& name, uint64_t now, const CatalogLimits& limits) {
+  std::optional<uint64_t> find(const Name& name, uint64_t now, const CatalogLimits& limits) {
     while (!fifo.empty() && now - fifo.front().at >= limits.negativeTtlMs) erase(fifo.front().name);
-    return entries.contains(name);
+    auto it = entries.find(name);
+    if (it == entries.end()) return {};
+    return it->second->slot;
   }
 
-  void erase(const Name& name) {
+  void erase(const Name& name, std::optional<uint64_t> beforeSlot = {}) {
     if (auto found = entries.find(name); found != entries.end()) {
+      if (beforeSlot && found->second->slot >= *beforeSlot) return;
       fifo.erase(found->second);
       entries.erase(found);
     }
@@ -81,11 +85,11 @@ public:
     fifo.clear();
   }
 
-  void remember(const Name& name, uint64_t now, const CatalogLimits& limits) {
+  void remember(const Name& name, uint64_t slot, uint64_t now, const CatalogLimits& limits) {
     if (!limits.maxNegativeEntries || !limits.negativeTtlMs) return;
     erase(name);
     if (entries.size() == limits.maxNegativeEntries) erase(fifo.front().name);
-    entries.emplace(name, fifo.insert(fifo.end(), {name, now}));
+    entries.emplace(name, fifo.insert(fifo.end(), {name, now, slot}));
   }
 
   uint64_t remainingMs(uint64_t now, const CatalogLimits& limits) const {
@@ -272,6 +276,7 @@ struct TenantCatalog::State {
   // starting independent work after a shared miss needs its own reservation.
   struct Demand {
     bool admitted = false;
+    uint64_t checkedSlot = 0;
   };
 
   kj::Promise<Lookup> lookup(Name name, bool refresh = false, uint64_t minimum = 0,
@@ -289,7 +294,12 @@ struct TenantCatalog::State {
       } else if (auto it = owners.find(name.value); it != owners.end()) {
         co_return view(residents.at(it->second.tenantId));
       }
-      if (!claim && misses.contains(name, now, limits)) co_return LookupError::NOT_FOUND;
+      if (!claim) {
+        if (auto slot = misses.find(name, now, limits)) {
+          if (demand && name.kind == Name::HOST) demand->checkedSlot = *slot;
+          co_return LookupError::NOT_FOUND;
+        }
+      }
     }
 
     std::shared_ptr<Load> load;
@@ -325,12 +335,20 @@ struct TenantCatalog::State {
         if (it != pending.end() && it->second == load) finish(name);
       }
     });
-    co_return co_await load->result.addBranch();
+    auto result = co_await load->result.addBranch();
+    if (demand && name.kind == Name::HOST) demand->checkedSlot = load->minimumSlot;
+    co_return result;
   }
 
   // Claims are immutable. A later slot disproves an older proof as soon
   // as we see it, even if fetching the new owner's content later fails.
   void observeClaim(const Claim& claim, const Load& observer) {
+    // An earlier fallback may have no resident owner or cached miss. Keep
+    // the observation on the decision even if this reader subsequently
+    // fails or cancels. Seeing the same immutable slot again is not a change.
+    misses.erase({Name::HOST, claim.hostname}, claim.sequence);
+    if (auto it = deciding.find(claim.hostname); it != deciding.end())
+      it->second.latestSlot = std::max(it->second.latestSlot, claim.sequence);
     auto owner = owners.find(claim.hostname);
     if (owner != owners.end() && owner->second.sequence < claim.sequence) {
       owners.erase(owner);
@@ -446,6 +464,9 @@ struct TenantCatalog::State {
       } catch (const std::exception&) {
         result = LookupError::STORAGE_UNAVAILABLE;
       }
+      // An empty reply can race a first claim up to this last suspension.
+      // Never cache that reply as having checked the newly observed slot.
+      if (load.minimumSlot && !load.claim && failed(result, LookupError::NOT_FOUND)) load.retry = true;
     } while (load.retry);
 
     // No suspension between checking the fence and installing the result.
@@ -453,7 +474,7 @@ struct TenantCatalog::State {
     bool evicted = load.refreshOnly && !residents.contains(name.value);
     if (failed(result, LookupError::NOT_FOUND)) {
       if (name.kind == Name::ID) observeDeletion(name.value, load);
-      if (!evicted) misses.remember(name, source.monotonicMs(), limits);
+      if (!evicted) misses.remember(name, load.minimumSlot, source.monotonicMs(), limits);
     } else if (!evicted && name.kind == Name::ID && std::holds_alternative<Tenant>(result)) {
       misses.erase(name);
       result = publish(name.value, std::get<Tenant>(result), !load.refreshOnly);
@@ -650,11 +671,11 @@ struct TenantCatalog::State {
   kj::Promise<Lookup> readOwner(const std::string& host, Load& load) {
     if (auto it = owners.find(host); it != owners.end()) co_return view(residents.at(it->second.tenantId));
     auto claim = co_await source.latest(host);
-    if (load.minimumSlot && (!claim || claim->sequence < load.minimumSlot)) {
+    if (!claim) co_return LookupError::NOT_FOUND;
+    if (claim->sequence < load.minimumSlot) {
       load.invalidate(0);
       co_return LookupError::STORAGE_UNAVAILABLE;
     }
-    if (!claim) co_return LookupError::NOT_FOUND;
     if (claim->hostname != host || !claim->sequence || !validTenantId(claim->tenantId))
       co_return LookupError::STORAGE_UNAVAILABLE;
     load.claim = claim;
@@ -712,7 +733,10 @@ struct TenantCatalog::State {
   // ready. Keep this fence only for the duration of the decision, even
   // when negative caching is disabled or the miss is evicted.
   struct Decision {
+    // Announcements fence even an unchanged pair. Direct observations
+    // supersede only a miss that checked an earlier slot.
     uint64_t generation = 0;
+    uint64_t latestSlot = 0;
     size_t waiters = 0;
   };
   std::map<std::string, Decision> deciding;
@@ -740,9 +764,12 @@ struct TenantCatalog::State {
       auto owner = co_await lookup({Name::HOST, host}, false, 0, {}, &demand);
       if (auto tenant = std::get_if<Tenant>(&owner)) co_return select(host, path, {tenant, 1});
       if (!failed(owner, LookupError::NOT_FOUND)) co_return owner;
-      if (before != watch->second.generation) continue;
+      auto stale = [&] {
+        return before != watch->second.generation || demand.checkedSlot < watch->second.latestSlot;
+      };
+      if (stale()) continue;
       auto result = co_await fallback(host, path, demand);
-      if (before == watch->second.generation && !owners.contains(host)) co_return result;
+      if (!stale() && !owners.contains(host)) co_return result;
     }
   }
 
