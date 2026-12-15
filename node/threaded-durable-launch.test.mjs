@@ -1564,7 +1564,7 @@ fixtureRun: try {
       const warmDurableSessions = role === 'durable' && sharedExitRole
         ? await durableSessionCount(port, token, processInfo) : undefined;
       let subsequentInstance = first.instance;
-      let subsequentSession = completed[0].session;
+      let subsequent = completed[0];
       let reselected;
       const abort = new AbortController();
       let finished = false;
@@ -1582,8 +1582,9 @@ fixtureRun: try {
       pending.catch(() => {});
       try {
         let progressed;
-        for (let attempt = 1, until = performance.now() + 1500; performance.now() < until; ++attempt) {
-          progressed = await request(`beside-held-upload-${attempt}`);
+        let besideCalls = 0;
+        for (const until = performance.now() + 1500; performance.now() < until;) {
+          progressed = await request(`beside-held-upload-${++besideCalls}`);
           if (progressed.held > 0) break;
           await delay(10);
         }
@@ -1595,9 +1596,16 @@ fixtureRun: try {
         assert.ok(progressed.held > 0 && !finished,
           JSON.stringify({reason: 'the small call must finish during the suspended upload', progressed, finished, heldOutcome}));
         assert.equal(progressed.instance, first.instance);
-        assert.equal(receipts(role).at(-1).session, completed[0].session);
+        // The upload and the small calls reach the node in either order and may travel on
+        // different sessions: the guarantee is the owner and generation that prepare them.
+        const during = await observe(() => {
+          const seen = receipts(role).slice(start + completed.length);
+          return seen.length >= besideCalls + 1 && seen;
+        }, `${role} receipts during the held upload`);
+        assert.deepEqual(during.map(open => [open.owner, open.generation]),
+          Array(besideCalls + 1).fill([completed[0].owner, completed[0].generation]), sharedDiagnostics);
         if (role === 'ordinary' && sharedFence) {
-          const last = receipts(role).at(-1);
+          const {owner, generation} = completed[0];
           await writeFile(`${ordinaryGate}.shared-fence`, '');
           const replacement = await request('after-fenced');
           const entry = await ordinaryEntry('ordinary-after-fenced');
@@ -1608,18 +1616,19 @@ fixtureRun: try {
           const fenced = attempts[1];
           assert.deepEqual(attempts[0], {...fenced, phase: 'submitted'});
           assert.deepEqual(attempts[2], {...accepted, phase: 'submitted'});
-          assert.equal(fenced.generation, last.generation);
-          assert.equal(fenced.owner, last.owner);
-          assert.equal(fenced.session, last.session);
-          assert.equal(fenced.sequence, last.sequence + 1);
-          assert.equal(accepted.generation, last.generation);
-          assert.notEqual(accepted.owner, last.owner);
-          assert.notEqual(accepted.session, last.session);
+          assert.equal(fenced.generation, generation);
+          assert.equal(fenced.owner, owner);
+          // The refused call continues the sequence of whichever of the owner's sessions carried it.
+          const before = receipts(role).filter(open => open.owner === owner && open.session === fenced.session).at(-1);
+          assert.equal(fenced.sequence, (before?.sequence ?? 0) + 1);
+          assert.equal(accepted.generation, generation);
+          assert.notEqual(accepted.owner, owner);
+          assert.notEqual(accepted.session, fenced.session);
           assert.equal(accepted.sequence, 1);
           assert.equal(finished, false, 'reselection must leave the prior session’s other invocation alive');
           subsequentInstance = replacement.instance;
-          subsequentSession = accepted.session;
-          reselected = {generation: last.generation, fenced, accepted, handlerEntries: replacement.entries};
+          subsequent = accepted;
+          reselected = {generation, fenced, accepted, handlerEntries: replacement.entries};
         }
         if (durableDescriptors !== undefined) {
           const active = await readAdmission(socketPath);
@@ -1632,9 +1641,11 @@ fixtureRun: try {
         abort.abort();
       }
       await assert.rejects(pending, {name: 'AbortError'});
+      const settled = receipts(role).length;
       const after = await request('after-cancel');
       assert.equal(after.instance, subsequentInstance);
-      assert.equal(receipts(role).at(-1).session, subsequentSession);
+      const afterCancel = await observe(() => receipts(role)[settled], `${role} receipt after the cancelled upload`);
+      assert.deepEqual([afterCancel.owner, afterCancel.generation], [subsequent.owner, subsequent.generation]);
       let sharedTrees;
       if (role === 'durable') {
         const transports = () => {
