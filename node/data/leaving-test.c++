@@ -961,14 +961,20 @@ public:
     co_return it->second;
   }
 
+  // A held reply is the promise itself, so the caller's await resolves
+  // when the test fulfills it, with no step in between.
   kj::Promise<std::optional<Release>> release(Shard s, uint64_t term) override {
     ++releasedCalls;
     if (replyReleasedOnCallNumber && releasedCalls == *replyReleasedOnCallNumber) {
       replyReleasedOnCallNumber.reset();
       auto paf = kj::newPromiseAndFulfiller<std::optional<Release>>();
       heldReleaseReplies.push_back(kj::mv(paf.fulfiller));
-      co_return co_await kj::mv(paf.promise);
+      return kj::mv(paf.promise);
     }
+    return readRelease(s, term);
+  }
+
+  kj::Promise<std::optional<Release>> readRelease(Shard s, uint64_t term) {
     // Observe bucket state BEFORE delaying the reply (Item 5 & Item 6!).
     const bool wasReleased = bucket.isReleased(s, term);
     if (holdReleasedOnCallNumber && releasedCalls == *holdReleasedOnCallNumber) {
@@ -2667,8 +2673,9 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
 
   // Sole partner B silent past the interval with one pending write. The
   // first release read of the old term is the last wait before the fence.
-  // The bucket confirms that write while the read is held, or after its
-  // reply arrived and before the switch resumes. The pending write is
+  // The bucket confirms that write while the read is held, or after the
+  // reply the switch awaits has resolved with the write still pending and
+  // before the switch resumes. The pending write is
   // sampled after that wait, so B is neither recorded as vacated nor
   // fenced (§6.4). Coverage queued behind the reply comes after a sample
   // and fence that have no wait between them and the reply, so B is
