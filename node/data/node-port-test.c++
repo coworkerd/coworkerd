@@ -105,12 +105,14 @@ struct Candidate final: AlarmSource {
 // The isolated process has a dedicated receipt stream. Its caller owns
 // the case and attempt, and releases only this exact operation.
 struct Receipts {
+  const state::Bucket& expected;
   unsigned sequence = 0;
   void wait(std::string_view operation) {
     auto id = std::to_string(++sequence);
     auto& ns = scope.namespaceId;
     std::cout << "ox-term " << "{\"operation\":\"" << operation << "\",\"receiptId\":\"" << id
         << "\",\"detail\":{\"namespaceId\":\"" << ns << "\",\"shard\":3,\"generation\":1,\"term\":\"1\""
+        << ",\"clusterId\":\"" << expected.clusterId << "\""
         << ",\"registration\":\"" << state::key(state::NamespaceKey{ns, false})
         << "\",\"mark\":\"" << state::key(state::NamespaceKey{ns, true})
         << "\",\"key\":\"" << key(EpochKey{scope, 1, EpochKey::TERM})
@@ -370,7 +372,7 @@ void nodePortTest(bool bucket, bool race, bool opening) {
   }
   xs::SetupStore<ObjectStore> reader(objects);
   Reader namespaces;
-  Receipts receipts;
+  Receipts receipts{expected};
   if (bucket) {
     auto name = state::key(state::NamespaceKey{scope.namespaceId, false});
     KJ_REQUIRE(objects.createOnce(name, state::encodeRegistration(namespaces.record)).wait(wait).created);

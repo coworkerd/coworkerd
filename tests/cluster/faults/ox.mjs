@@ -226,6 +226,7 @@ export async function oxFirstTerm(binary, keys, {
   try {
     child.stdin.write([port, bucket, accessKey, secretKey].join('\n') + '\n');
     let sequence = 0;
+    let clusterId;
     for await (const line of lines) {
       if (line.startsWith('ox-write ')) {
         assert.ok(imageDirectory && turn < 8);
@@ -258,6 +259,9 @@ export async function oxFirstTerm(binary, keys, {
       assert.equal(receiptId, String(++sequence), 'out-of-order term receipt');
       assert.equal(oxShardPosition(detail), position, 'foreign term');
       assert.equal(detail.nonce, 'b'.repeat(32), 'foreign proposal');
+      assert.match(detail.clusterId, /^[0-9a-f]{32}$/);
+      clusterId ??= detail.clusterId;
+      assert.equal(detail.clusterId, clusterId, 'changed bucket identity');
       const step = race.barriers.step(race.node, operation, position, race.attempt);
       const reply = await channel.receive({ step, receiptId, detail });
       assert.ok(reply && !child.stdin.destroyed, 'closed term channel');

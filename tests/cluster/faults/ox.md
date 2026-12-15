@@ -261,6 +261,11 @@ and the shared namespace dispatch. Each receipt carries the exact
 - With `adopted: true`, wait for `namespace-pinned` instead. Confirm deletion
   and release. This case retains the already published OPEN and locator.
 
+Each race receipt includes `detail.clusterId` from the initializer's original
+proposal. Pass that value to the independent writer on the first receipt.
+Check the bucket marker against it before deletion. Never initialize the
+writer's expected identity from storage.
+
 Both races require `namespace-relinquished` after the shared registry
 revokes the namespace, the tenant pin count is zero and a new grant fails.
 In the first race there was never a pin. This observation covers namespace
