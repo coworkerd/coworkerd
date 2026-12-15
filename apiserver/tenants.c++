@@ -4,6 +4,7 @@
 // sums, and once a day removes past their retention (a node removes its own; these are the ones of the nodes that left).
 #include "control.h"
 #include "object-state.h"
+#include "state/tenant-identity.h"
 #include "state/usage-response.h"
 #include "support.h"
 
@@ -46,6 +47,9 @@ bool constantEquals(const std::string& a, const std::string& b) {
 }
 
 ApiAnswer invalid(std::string reason) { return ApiAnswer::error(400, "INVALID_REQUEST", std::move(reason)); }
+ApiAnswer systemTenantReadOnly() {
+  return ApiAnswer::error(403, "FORBIDDEN", "only the internal tool can change the system tenant");
+}
 ApiAnswer notFound(const std::string& tenant) {
   return ApiAnswer::error(404, "TENANT_NOT_FOUND", "there is no tenant " + tenant);
 }
@@ -110,8 +114,8 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
       auto value = entry.getValue();
       if ((name == "outbound" || name == "egress") && !policyFields.insert(name).second)
         return invalid("duplicate field " + name);
-      if (name == "name") {
-        if (!creating) return invalid("a tenant's name cannot change");
+      if (name == "name" || name == "id") {
+        if (!creating) return invalid("a tenant's id cannot change");
         continue;
       }
       if (name == "hostnames") {
@@ -136,7 +140,7 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
       } else if (name == "egress") {
         applyTenantEgress(tenant, value);
       } else {
-        return invalid("unknown field " + name + " (name, hostnames, quotas, defaultLimits, outbound, egress)");
+        return invalid("unknown field " + name + " (id, name, hostnames, quotas, defaultLimits, outbound, egress)");
       }
     }
   } catch (const kj::Exception& error) {
@@ -214,8 +218,9 @@ Authenticated authenticate(const ManifestStore& state, const std::string& adminC
   if (record.expiresAtUnixMs && nowMs() >= record.expiresAtUnixMs) return refuse("expired");
   // A credential acts only on a tenant the index names (a deletion removes its credentials; one that outlived it never
   // acts on a tenant created again under the name).
-  if (!state.index().tenants.contains(record.scope.substr(7))) return refuse("wrong");
-  return Authenticated{Caller{false, record.scope.substr(7), record.keyId}, {}, "tenant"};
+  const auto tenant = record.scope.substr(7);
+  if (tenant == DEFAULT_TENANT || !state.index().tenants.contains(tenant)) return refuse("wrong");
+  return Authenticated{Caller{false, tenant, record.keyId}, {}, "tenant"};
 }
 
 ReadTenant readTenant(const ManifestStore& state, const std::string& tenant) {
@@ -232,11 +237,14 @@ kj::Promise<ApiAnswer> createTenant(ManifestStore& state, std::string text) {
   std::optional<ApiAnswer> refused;
   auto body = parseBody(text);
   if (!body->problem.empty()) co_return invalid(body->problem);
-  auto name = field(body->json, "name");
-  if (!name.isString() || !tenantName(name.getString().cStr()))
-    co_return invalid("name: a tenant is [a-z0-9][a-z0-9-]{0,62} (\"routes\" and \"generation\" are reserved)");
   TenantRecord tenant;
-  tenant.name = name.getString().cStr();
+  try {
+    auto request = control::tenantCreation(body->json);
+    if (!request.id || !tenantName(*request.id)) co_return invalid("invalid tenant id");
+    tenant.name = std::move(*request.id);
+  } catch (const kj::Exception&) {
+    co_return invalid("invalid tenant id or conflicting name");
+  }
   bool hostnamesChanged = false;
   if (auto problem = applyTenantFields(tenant, body->json, true, hostnamesChanged)) co_return *problem;
   try {
@@ -276,6 +284,7 @@ ApiAnswer listTenants(const ManifestStore& state) {
 }
 
 kj::Promise<ApiAnswer> updateTenant(ManifestStore& state, std::string tenantName, std::string text) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   auto body = parseBody(text);
   if (!body->problem.empty()) co_return invalid(body->problem);
@@ -324,6 +333,7 @@ kj::Promise<ApiAnswer> updateTenant(ManifestStore& state, std::string tenantName
 }
 
 kj::Promise<ApiAnswer> deleteTenant(ControlContext& context, std::string name) {
+  if (name == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   auto& state = context.state;
   // Each step's record joins the tenant's `deletion` (visible in GET /v1/tenants/{t} while it runs).
@@ -412,6 +422,7 @@ kj::Promise<ApiAnswer> deleteTenant(ControlContext& context, std::string name) {
 }
 
 kj::Promise<ApiAnswer> createCredential(ManifestStore& state, std::string tenantName, std::string text) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   auto body = parseBody(text, true);
   if (!body->problem.empty()) co_return invalid(body->problem);
@@ -479,6 +490,7 @@ std::string namespaceRecordJson(const std::string& name, const ManifestNamespace
 // POST /v1/tenants/{t}/databases/{d}: a namespace of one shard whose class is the platform's SQL Worker. Creating one
 // that is already there answers it (the same request twice is one database), one that is being deleted is refused.
 kj::Promise<ApiAnswer> createDatabase(ManifestStore& state, std::string tenantName, std::string name) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   ManifestNamespace made;
   ManifestStore::Written written;
@@ -544,6 +556,7 @@ ApiAnswer readDatabaseRecord(const ManifestStore& state, std::string tenantName,
 // DELETE /v1/tenants/{t}/databases/{d}: marked deleting, as a version's deleted_classes marks a class -- no Binding
 // to it, no new request, and its objects' data stays until a later release's cleanup.
 kj::Promise<ApiAnswer> deleteDatabase(ManifestStore& state, std::string tenantName, std::string name) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   ManifestNamespace marked;
   ManifestStore::Written written;
@@ -586,6 +599,7 @@ ApiAnswer listNamespaceRecords(const ManifestStore& state, std::string tenantNam
 
 kj::Promise<ApiAnswer> deleteNamespaceRecord(ManifestStore& state, std::string tenantName, std::string worker,
     std::string className) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   ManifestNamespace marked;
   uint64_t revision = 0;

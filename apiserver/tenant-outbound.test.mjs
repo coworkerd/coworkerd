@@ -17,6 +17,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-tenant-outbound-'));
   const objects = new Map();
   const reads = [];
+  const writes = [];
   let trials = 0;
   let child, closed, logs = '';
   const reply = (response, status, body = '') => response.writeHead(status, {
@@ -40,6 +41,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
           `<Contents><Key>${key}</Key><Size>${value.length}</Size><LastModified>${new Date().toISOString()}</LastModified></Contents>`).join('');
       return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${entries}</ListBucketResult>`);
     }
+    if (request.method === 'PUT' || request.method === 'DELETE') writes.push(key);
     if (request.method === 'PUT') {
       if (request.headers['if-none-match'] === '*' && objects.has(key)) return reply(response, 412);
       objects.set(key, body);
@@ -103,6 +105,14 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const platformManifest = JSON.parse(objects.get(platformKey));
   platformManifest.record = {name: 'platform', status: 'active'};
   objects.set(platformKey, Buffer.from(JSON.stringify(platformManifest)));
+  // The tool owns the system tenant. Its real revision must be readable
+  // through the API without a second write to install a tenant record.
+  await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers: [workers[1]],
+    routes: [{ host: '*', pathPrefix: '/system-fixture', workerId: 'helper' }],
+  }));
+  await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
+    '--tenant', 'default', '--manifest', manifest, '--no-trial'],
+    { env, timeout: 5000, killSignal: 'SIGKILL' });
   objects.set(`members/fixture/${'1'.padStart(20, '0')}`, Buffer.from(JSON.stringify({
     nodeId: 'fixture', epoch: '1', instance: 'fixture-instance', state: 'active',
     address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(),
@@ -140,6 +150,38 @@ test('outbound tenant records persist, validate and expose only authorized confi
     return { status: response.status, body: await response.json() };
   };
   const ok = answer => { assert.equal(answer.status, 200, JSON.stringify(answer)); return answer.body; };
+  const system = ok(await request('tenants')).tenants.find(t => t.name === 'default');
+  assert.equal(system?.status, 'active');
+  const before = ok(await request('tenants/default'));
+  assert.equal(before.tenant.name, system.name);
+  assert.equal(before.counts.workers, 1);
+  assert.equal(ok(await request('tenants/default/workers/helper')).activeVersion, 'v1');
+  const usage = ok(await request('tenants/default/usage?by=hour'));
+  assert.equal(usage.tenant, system.name);
+  assert.equal(usage.by, 'hour');
+  writes.length = 0;
+  for (const fields of [{ name: 'default' }, { id: 'default' }, { id: 'default', name: 'other' },
+    { id: 'other', name: 'default' }, { id: 'east', name: 'west' }]) {
+    const refused = await request('tenants', 'POST', fields);
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.code, 'INVALID_REQUEST');
+  }
+  for (const [path, method, body] of [
+    ['', 'PATCH', { quotas: { workers: 10 } }], ['', 'DELETE'], ['/credentials', 'POST', {}],
+    ['/workers/helper', 'DELETE'], ['/workers/helper/versions/v2', 'PUT', {}],
+    ['/databases/blocked', 'POST'], ['/databases/blocked/time-travel/restore', 'POST', {}],
+  ]) {
+    const refused = await request('tenants/default' + path, method, body);
+    assert.equal(refused.status, 403, method + ' ' + path);
+    assert.equal(refused.body.code, 'FORBIDDEN');
+  }
+  assert.deepEqual(writes, []);
+  const query = await request('tenants/default/databases/blocked/query', 'POST', { sql: 'SELECT 1' });
+  assert.equal(query.status, 404, 'a database query does not edit the manifest');
+  assert.deepEqual(ok(await request('tenants/default')).tenant, before.tenant);
+  const alias = ok(await request('tenants', 'POST', { id: 'east', name: 'east' })).tenant;
+  assert.equal(alias.name, 'east');
+  assert.equal((await request('tenants/east', 'PATCH', { id: 'west' })).status, 400);
   const policy = { worker: 'platform/policy', entrypoint: 'Policy', params: { privateConfiguration: ['api.example'] } };
   const targetEntry = [...objects].find(([key, bytes]) =>
     key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
@@ -175,6 +217,11 @@ test('outbound tenant records persist, validate and expose only authorized confi
   assert.equal(createConflict.body.code, 'CONFLICT');
   assert.equal((await request('tenants/collision')).status, 404);
   const token = ok(await request('tenants/customer/credentials', 'POST', {})).credential;
+  for (const path of ['tenants/default', 'tenants/default/usage?by=hour']) {
+    const refused = await request(path, 'GET', undefined, token);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.body.code, 'FORBIDDEN');
+  }
   const own = ok(await request('tenants/customer', 'GET', undefined, token)).tenant;
   assert.deepEqual(own.outbound, { attached: true });
   assert.deepEqual(own.egress, { privateNetwork: true });
@@ -214,7 +261,11 @@ test('outbound tenant records persist, validate and expose only authorized confi
   child.kill('SIGTERM');
   const kill = setTimeout(() => child.kill('SIGKILL'), 1000);
   try { await closed; } finally { clearTimeout(kill); }
+  await execute(binary, ['tool', 'remove', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
+    '--tenant', 'default', '--worker', 'helper'], { env, timeout: 5000, killSignal: 'SIGKILL' });
   port = await start();
+  assert.equal(ok(await request('tenants/default/workers/helper')).activeVersion, null);
+  assert.deepEqual(ok(await request('tenants/default')).tenant, before.tenant);
   const beforeMissing = policyReads();
   const changedWithoutPolicy = ok(await request('tenants/customer', 'PATCH', {quotas: {workers: 21}})).tenant;
   assert.equal(changedWithoutPolicy.quotas.workers, 21);

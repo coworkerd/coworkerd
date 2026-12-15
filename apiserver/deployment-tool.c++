@@ -67,10 +67,18 @@ void markDeploymentOutcomeUnknown(kj::Exception& error) {
   kj::throwFatalException(kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::str(reason.c_str())));
 }
 
-// The control plane writes below a tenant only while its record says active; the operations tool also below a tenant
-// without a record (its default tenant has none), never below one being deleted. The record is in the manifest the
-// write changes: a deletion that marked it first makes the write's revision meet the deletion's, read it and refuse.
-void requireWritable(const std::string& tenant, const TenantManifest& manifest, bool controlPlane) {
+// Run on the preview and on each proposed revision. Only the tool may
+// publish the system tenant. Its first write also makes the record visible
+// to administrators, without an ordinary tenant creation request.
+void prepareWrite(const std::string& tenant, TenantManifest& manifest, bool controlPlane) {
+  if (tenant == DEFAULT_TENANT) {
+    if (controlPlane) refuse("only the internal tool can change the system tenant");
+    if (!manifest.record) {
+      auto& record = manifest.record.emplace();
+      record.name = tenant;
+      record.createdAtUnixMs = record.updatedAtUnixMs = nowUnixMs();
+    }
+  }
   if (!manifest.record) {
     if (controlPlane) refuse("there is no tenant " + tenant);
     return;
@@ -667,7 +675,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   const auto readStarted = std::chrono::steady_clock::now();
   if (!state.tenant(tenant)) co_await state.reloadTenant(tenant);
   auto current = currentOf(state, tenant);
-  requireWritable(tenant, current, options.controlPlane);
+  prepareWrite(tenant, current, options.controlPlane);
   co_await state.fetchDefinitions(namedDefinitions(current));
   const auto readRevision = state.index().revision;
   auto before = state.stateOf(tenant, &current);
@@ -699,7 +707,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   ManifestStore::Written written;
   try {
     written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      requireWritable(tenant, next, options.controlPlane);
+      prepareWrite(tenant, next, options.controlPlane);
       co_await state.fetchDefinitions(namedDefinitions(next));
       const TenantManifest base = next;
       auto attemptInput = co_await input(base, state.stateOf(tenant, &base));
@@ -812,7 +820,7 @@ kj::Promise<void> secretPut(ManifestStore& state, std::string worker, std::strin
   uint64_t setAtUnixMs = 0;
   const auto readRevision = state.index().revision;
   auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    requireWritable(tenant, next, controlPlane);
+    prepareWrite(tenant, next, controlPlane);
     auto& entry = next.workers[workerName];
     existed = entry.secrets.contains(name);
     setAtUnixMs = nowUnixMs();
@@ -839,7 +847,7 @@ kj::Promise<void> secretDelete(ManifestStore& state, std::string worker, std::st
   const auto tenant = tenantOf(worker), workerName = workerNameOf(worker);
   const auto readRevision = state.index().revision;
   auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    requireWritable(tenant, next, controlPlane);
+    prepareWrite(tenant, next, controlPlane);
     auto entry = next.workers.find(workerName);
     if (entry == next.workers.end() || !entry->second.secrets.contains(name))
       refuse("secret " + name + " of Worker " + worker + " is not set");
@@ -1148,7 +1156,7 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
         // failed. A same-version retry must finish that publication too.
         try {
           co_await context.state.writeTenant(tenantOf(workerId), [&](TenantManifest& next) -> kj::Promise<void> {
-            requireWritable(tenantOf(workerId), next, true);
+            prepareWrite(tenantOf(workerId), next, true);
             co_return;
           }, true);
         } catch (kj::Exception& error) {
@@ -1195,7 +1203,7 @@ kj::Promise<std::string> controlLimits(ControlContext& context, std::string work
     std::string versionId;
     WorkerLimits previous;
     auto written = co_await context.state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      requireWritable(tenant, next, true);
+      prepareWrite(tenant, next, true);
       auto entry = next.workers.find(workerNameOf(workerId));
       if (entry == next.workers.end() || !entry->second.active)
         refuse("Worker " + workerId + " is not deployed (its limits travel with its active version)");
@@ -1416,7 +1424,7 @@ kj::Promise<std::string> controlDeleteVersion(ControlContext& context, std::stri
     const auto tenant = tenantOf(workerId);
     ObjectCleanup cleanup;
     auto written = co_await context.state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      requireWritable(tenant, next, true);
+      prepareWrite(tenant, next, true);
       auto entry = next.workers.find(workerNameOf(workerId));
       if (entry == next.workers.end() || !entry->second.versions.contains(versionId))
         refuse("version " + versionId + " of Worker " + workerId + " was never uploaded");
@@ -1501,6 +1509,7 @@ kj::Promise<std::string> controlDeleteTenantObjects(ControlContext& context, std
   std::ostringstream out;
   try {
     if (!tenantName(tenant)) refuse("invalid tenant");
+    if (tenant == DEFAULT_TENANT) refuse("cannot delete the system tenant");
     auto gone = co_await definitionsOf(context.state, [&](const std::string& name) { return name == tenant; });
     auto remaining = co_await definitionsOf(context.state, [&](const std::string& name) { return name != tenant; });
     auto cleanup = co_await cleanupObjects(context.storage, gone.versions, remaining.versions, remaining.complete,

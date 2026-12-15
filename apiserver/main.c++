@@ -506,6 +506,12 @@ private:
     if (!is(kj::HttpMethod::GET) && record.status != "active")
       co_return co_await fail(response, 409, "CONFLICT", "tenant " + tenant + " is being deleted");
     const auto& area = segments[3];
+    // Worker and database edits can stage objects before changing a manifest.
+    // Reject them before reading an upload or starting a restore. A SQL query
+    // uses the database itself and does not change the manifest.
+    if (tenant == coworkerd::DEFAULT_TENANT && !is(kj::HttpMethod::GET) &&
+        (area == "workers" || (area == "databases" && !(n == 6 && segments[5] == "query"))))
+      co_return co_await fail(response, 403, "FORBIDDEN", "only the internal tool can change the system tenant");
     if (area == "credentials") {
       if (n == 4) {
         if (!caller.admin) co_return co_await adminOnly();

@@ -349,6 +349,8 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
     else base.tenant = name;
     TenantManifest next = base;
     co_await change(next);
+    KJ_REQUIRE(name != DEFAULT_TENANT || (next.record && next.record->status == "active" &&
+        next.record->deletion == "null"), "cannot delete the system tenant");
     next.tenant = name;
     result.attempts = attempt;
     if (base.revision && sameContent(next, base)) {
@@ -425,6 +427,7 @@ kj::Promise<void> ManifestStore::revert(const std::string& name, const TenantMan
   const auto* current = tenant(name);
   if (!current) co_return;
   if (!tenantIndex.tenants.contains(name) || !base.record) {
+    KJ_REQUIRE(name != DEFAULT_TENANT, "cannot remove the system tenant on rollback");
     for (const auto& object : (co_await store.list(tenantObjectsPrefix(name))).objects) co_await store.remove(object.key);
     manifests.erase(name);
     unindexed.erase(name);
@@ -535,6 +538,7 @@ kj::Promise<uint64_t> ManifestStore::syncIndex() {
 }
 
 kj::Promise<ManifestStore::Forgotten> ManifestStore::forgetTenant(std::string name) {
+  KJ_REQUIRE(name != DEFAULT_TENANT, "cannot delete the system tenant");
   auto held = co_await turn("tenant:" + name);
   Forgotten result;
   // Out of the index first; the name is not kept from the index afterwards, whatever the removals below meet.
