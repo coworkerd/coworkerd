@@ -28,6 +28,7 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 | `GET /v1/usage` | Administrator | Hourly usage of every tenant |
 | `POST /v1/tenants`, `GET /v1/tenants` | Administrator | Create, list tenants |
 | `GET /v1/tenants/{t}` | The tenant or the administrator | The tenant's record, its counts and its usage of the last 24 hours |
+| `GET /v1/tenants/{t}/deployment?writer={writer}&sequence={sequence}` | The tenant or the administrator | Confirm one published change against current membership |
 | `PATCH /v1/tenants/{t}`, `DELETE /v1/tenants/{t}` | Administrator | Change hostnames, quotas, default limits, outbound policy and network grant; delete the tenant record, credentials and eligible code objects; retained durable history is described in section 6 |
 | `POST /v1/tenants/{t}/credentials`, `GET /v1/tenants/{t}/credentials` | Administrator | Issue, list the tenant's credentials |
 | `DELETE /v1/tenants/{t}/credentials/{keyId}` | The tenant or the administrator | Revoke a credential |
@@ -105,7 +106,10 @@ state and cannot tell whether a node processed that change.
 
 The tenant or an administrator can check a change with
 `GET /v1/tenants/{id}/deployment?writer={writer}&sequence={sequence}`.
-The answer counts `confirmed` and `unconfirmed` nodes. Only administrators also receive node ids.
+For example, a tenant might receive `{"confirmed":2,"unconfirmed":1,"complete":false}`.
+An administrator also receives arrays `confirmedNodes` and `unconfirmedNodes` with those nodes' ids.
+Wait for `complete`. If the listing fails before any member is known, both counts are zero and
+`complete` remains false. During an outage all last known members count as unconfirmed.
 The control plane checks the [current member summaries](cluster-state.md#3-membership) against a complete,
 nonempty membership listing. Each active node must report its own current incarnation within the membership
 loss window, a position at least as high for that writer and a complete pending list without that tenant.

@@ -4,6 +4,7 @@
 #include "object-store.h"
 #include "object-store-test-support.h"
 #include "state/keys.h"
+#include "state/deployment-status.h"
 
 #include <kj/debug.h>
 
@@ -2117,8 +2118,169 @@ void controlPlaneAddresses() {
   }
 }
 
+void deploymentEvidence(kj::WaitScope& wait) {
+  const std::string a(16, 'a'), b(16, 'b');
+  const state::ChangeKey at{a, 9007199254740993ull};
+  auto make = [&](const std::string& id) {
+    catalog::ProgressSummary progress{{{a, at.sequence}, {b, 100}}, {"waiting"}, false, false, 2,
+        catalog::LoadedStats{3, std::string(64, 'c')}};
+    return "{\"nodeId\":\"" + id + "\",\"instance\":\"boot\",\"epoch\":\"7\",\"version\":{},"
+        "\"storage\":{\"appliedTenantsRevision\":null},\"server\":{},\"drain\":{\"draining\":false},"
+        "\"processes\":[],\"deployment\":{\"watchConnected\":true,\"progress\":" + progress.json() + "}}";
+  };
+  const auto original = make("east");
+  auto change = [&](const std::string& from, const std::string& to) {
+    auto result = original;
+    const auto offset = result.find(from);
+    KJ_REQUIRE(offset != result.npos);
+    return result.replace(offset, from.size(), to);
+  };
+  const auto heartbeat = memberRecordJson(MemberRecord{"east", "east:80", "active", "boot", 7});
+  KJ_REQUIRE(!parseMemberRecord(heartbeat.substr(0, heartbeat.size() - 1) + R"(,"instance":"boot"})"));
+  auto damaged = heartbeat;
+  damaged.replace(damaged.find("boot"), 4, R"(boot\u0000x)");
+  KJ_REQUIRE(!parseMemberRecord(damaged));
+  KJ_REQUIRE(validateNodeSummaryJson(original, "east", 7));
+  auto reject = [&](std::string from, std::string to) {
+    KJ_REQUIRE(!validateNodeSummaryJson(change(from, to), "east", 7), from.c_str(), to.c_str());
+  };
+  reject("\"boot\"", "\"boot\",\"instance\":\"other\"");
+  reject("boot", "boot\\u0000x");
+  reject("\"draining\":false", "\"draining\":false,\"draining\":true");
+  reject("\"draining\":false", "\"draining\":0");
+  reject("\"loaded\"", "\"global\"");
+  reject("null", "\"400\"");
+  reject("pendingCut", "missing");
+  reject("writersCut", "missing");
+  reject("\"pendingCut\":false", "\"pendingCut\":\"false\"");
+  reject("\"pendingCut\":false", "\"pendingCut\":false,\"pendingCut\":true");
+  reject("\"waiting\"", "\"waiting\",\"waiting\"");
+  reject("waiting", "bad-id-");
+  reject("waiting", "waiting\\u0000x");
+  reject("\"tenants\":2", "\"tenants\":0");
+  reject("\"workers\":3", "\"workers\":-1");
+  reject("digest", "other");
+  reject(std::string(64, 'c'), "xyz");
+  reject(a, "123");
+  reject(a, b);
+  reject("\"9007199254740993\"", "9007199254740993");
+  reject("9007199254740993", "09007199254740993");
+  reject("9007199254740993", "18446744073709551616");
+  reject("through", "missing");
+  reject("pending\"", "missing\"");
+
+  MemberStateDirectory directory(1, 500);
+  ObjectListing listing;
+  listing.objects = {{memberHeartbeatKey("east", 7), 9900, "h", 100, 10000},
+                     {memberSummaryKey("east", 7), 9900, "s", 400, 10400}};
+  auto summary = change("\"coverage\":", "\"private\":\"hidden\",\"coverage\":");
+  bool unavailable = false;
+  uint64_t reads = 0;
+  auto fetch = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+    if (key == memberHeartbeatKey("east", 7)) return ObjectFetchResult{true, false,
+        memberRecordJson(MemberRecord{"east", "east:80", "active", "boot", 7}), {}};
+    if (key == memberSummaryKey("east", 7)) {
+      ++reads;
+      if (unavailable) return ObjectFetchResult{false, false, {}, "unavailable"};
+      return ObjectFetchResult{true, false, summary, {}};
+    }
+    return ObjectFetchResult{false, true, {}, "gone"};
+  };
+  auto result = [&](std::string id, double now, bool admin = false) {
+    return directory.deploymentStatus(at, id, now, admin);
+  };
+  const std::string empty = R"({"confirmed":0,"unconfirmed":0,"complete":false})";
+  const std::string yes = R"({"confirmed":1,"unconfirmed":0,"complete":true})";
+  const std::string no = R"({"confirmed":0,"unconfirmed":1,"complete":false})";
+  KJ_REQUIRE(result("cold", 20) == empty);
+  directory.apply({}, 30, 10000, fetch).wait(wait);
+  KJ_REQUIRE(result("cold", 30) == empty);
+  auto first = directory.apply(listing, 100, 10000, fetch).wait(wait);
+  KJ_REQUIRE(first.size() == 1 && first.front().reachable && reads == 1);
+  auto tenant = renderNodeSummaryJson(first.front(), false, true);
+  auto admin = renderNodeSummaryJson(first.front(), true, false);
+  KJ_REQUIRE(!tenant.contains("waiting") && !tenant.contains("progress") && !tenant.contains(a));
+  KJ_REQUIRE(admin.contains("\"pending\":[\"waiting\"]") && admin.contains("\"9007199254740993\"") &&
+      admin.contains("\"appliedTenantsRevision\":null") && !admin.contains("hidden"));
+  KJ_REQUIRE(result("cold", 1100) == yes && result("waiting", 100) == no &&
+      result("cold", 1101) == no && result("cold", 99) == no);
+  KJ_REQUIRE(directory.deploymentStatus({a, at.sequence + 1}, "cold", 100, false) == no &&
+      directory.deploymentStatus({b, 100}, "cold", 100, false) == yes &&
+      directory.deploymentStatus({std::string(16, 'c'), 1}, "cold", 100, false) == no);
+  auto apply = [&] { return directory.apply(listing, 1200, 11000, fetch).wait(wait); };
+  listing.objects[1].pageDateUnixMs = 11401;
+  apply();
+  KJ_REQUIRE(reads == 1 && result("cold", 1200) == no);
+  listing.objects[1].pageDateUnixMs = 0;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects[1].pageDateUnixMs = 10400;
+  listing.objects[0].pageDateUnixMs = 0;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects[0].pageDateUnixMs = 11400;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes && result("cold", 1201) == no);
+  listing.objects[0].pageDateUnixMs = 10000;
+  for (auto& object: listing.objects) {
+    object.lastModifiedUnixMs = 10999;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == yes);
+    object.lastModifiedUnixMs = 11000;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == no);
+    object.lastModifiedUnixMs = 9900;
+  }
+  listing.objects.push_back({memberDrainKey("east", 7), 9900, "d", 100, 10000});
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.pop_back();
+  for (auto invalid: {change("boot", "other"), change("\"draining\":false", "\"draining\":true"),
+                      change("\"pendingCut\":false", "\"pendingCut\":true")}) {
+    listing.objects[1].etag += "x";
+    summary = invalid;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == no);
+  }
+  summary = change("\"writersCut\":false", "\"writersCut\":true");
+  listing.objects[1].etag += "x";
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+  unavailable = true;
+  listing.objects[1].etag += "x";
+  auto cached = apply();
+  KJ_REQUIRE(cached.front().summaryJson.has_value() && result("cold", 1200) == no);
+  unavailable = false;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+  // An older GET can finish after a newer membership scan failed.
+  listing.objects[1].etag += "x";
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto delay = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+    co_await gate.promise;
+    co_return co_await fetch(std::move(key));
+  };
+  auto previous = directory.apply(listing, 1200, 11000, delay);
+  KJ_REQUIRE(!previous.poll(wait));
+  directory.noteListingFailure(1200, 11000, "outage");
+  gate.fulfiller->fulfill();
+  previous.wait(wait);
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.push_back({memberHeartbeatKey("west", 7), 9900, "h", 100, 10000});
+  auto visible = apply();
+  KJ_REQUIRE(visible.size() == 1);
+  KJ_REQUIRE(result("cold", 1200) == R"({"confirmed":1,"unconfirmed":1,"complete":false})");
+  KJ_REQUIRE(result("cold", 1200, true) == R"({"confirmed":1,"unconfirmed":1,"complete":false,"confirmedNodes":["east"],"unconfirmedNodes":["west"]})");
+  directory.apply(listing, 1200, 11000, fetch, [](auto id) { return id == "east"; }).wait(wait);
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.pop_back();
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+}
+
 void nodeSummary() {
   auto io = kj::setupAsyncIo();
+  deploymentEvidence(io.waitScope);
 
   // Key parsing and listing separation: .summary is parsed on its epoch and never bumps ignoredKeys.
   {

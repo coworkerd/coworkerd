@@ -10,6 +10,7 @@
 #include "object-store.h"
 #include "object-state.h"
 #include "sql-http-cancellation.h"
+#include "state/deployment-status.h"
 #include "state/usage-response.h"
 #include "support.h"
 #include "shutdown-signals.h"
@@ -200,6 +201,7 @@ int runDrainTool(int argc, char** argv) {
 //   PATCH  /v1/tenants/{t}, DELETE /v1/tenants/{t}           admin (the deletion cascades: section 5)
 //   POST|GET /v1/tenants/{t}/credentials                     admin; DELETE .../{keyId}: admin, t (revoke)
 //   GET    /v1/tenants/{t}/usage?from&to&by=hour             admin, t
+//   GET    /v1/tenants/{t}/deployment?writer&sequence         admin, t: progress on one change
 //   GET    /v1/tenants/{t}/workers                           t: Workers, versions, active versions, routes, limits
 //   GET|PATCH|DELETE /v1/tenants/{t}/workers/{w}             t: look, set limits {"limits":{...}}, remove
 //   PUT    .../workers/{w}/versions/{v}[?activate=true]      t: a package (tar: manifest.json, {w}/{v}/...), trial-loaded
@@ -498,6 +500,25 @@ private:
       }
       if (is(kj::HttpMethod::DELETE)) co_return co_await send(response, co_await coworkerd::deleteTenant(context, tenant));
       co_return co_await methodNotAllowed(response, "GET, PATCH, DELETE");
+    }
+    if (n == 4 && segments[3] == "deployment") {
+      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+      // Parse before collapsing repeated query keys. A deletion can be
+      // confirmed after the tenant's own manifest has been removed.
+      std::string_view request(url.begin(), url.size());
+      auto mark = request.find('?');
+      auto change = coworkerd::catalog::deploymentQuery(
+          mark == request.npos ? std::string_view() : request.substr(mark + 1));
+      if (!change || !coworkerd::state::validTenantId(tenant))
+        co_return co_await fail(response, 400, "INVALID_REQUEST", "expected a tenant id, writer and sequence");
+      try {
+        co_await memberDirectory.refresh(storage, monotonicTimeMs(), wallTimeMsForTest(), controlName);
+      } catch (const kj::Exception& e) {
+        // The first listing can fail before there is even a cached view.
+        if (!coworkerd::isStorageFailure(e) || !memberDirectory.storeUnavailableSince()) throw;
+      }
+      co_return co_await sendJson(response, 200,
+          memberDirectory.deploymentStatus(*change, tenant, monotonicTimeMs(), caller.admin));
     }
     // Below a tenant: it exists, and only an active one is written to.
     auto read = coworkerd::readTenant(state, tenant);

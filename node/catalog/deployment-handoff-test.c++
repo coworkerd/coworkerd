@@ -324,6 +324,20 @@ void resident(kj::WaitScope& wait) {
       "successful replacement unconfirmed");
 }
 
+void query() {
+  check(deploymentQuery("writer=" + A + "&sequence=2") == a2 &&
+      deploymentQuery("sequence=18446744073709551615&writer=" + B) == ChangeKey{B, UINT64_MAX},
+      "lost exact deployment key");
+  for (std::string value: {"", "0", "01", "-1", "+1", "2.0", "1e2", "2 ", "2x",
+                           "18446744073709551616", "2&", "2&sequence=3", "2&unknown=x"})
+    check(!deploymentQuery("writer=" + A + "&sequence=" + value), "accepted invalid sequence");
+  for (std::string value: {"", "000000000000000", "aaaaaaaaaaaaaaaaa", "AAAAAAAAAAAAAAAA",
+                           "gggggggggggggggg", "bbbbbbbbbbbbbbbb&writer=aaaaaaaaaaaaaaaa"})
+    check(!deploymentQuery("writer=" + value + "&sequence=2"), "accepted invalid writer");
+  check(!deploymentQuery("sequence=9") && !deploymentQuery("writer=" + A) && !deploymentQuery(""),
+      "missing deployment key");
+}
+
 void membership() {
   DeploymentProgress progress({{A, 2}});
   auto view = std::make_shared<LoadedTenant>();
@@ -389,6 +403,7 @@ int main() try {
   delivery(wait, false);
   resident(wait);
   recovery();
+  query();
   membership();
   return 0;
 } catch (const kj::Exception& e) {

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "state/change-list.h"
+#include "state/deployment-status.h"
 #include "tenant-catalog.h"
 
 #include <cstddef>
@@ -15,24 +15,6 @@
 
 namespace coworkerd::catalog {
 
-// Only the node's loaded set contributes to these values.
-struct LoadedStats {
-  uint64_t workers;
-  std::string digest;
-};
-
-struct ProgressSummary {
-  state::Cursor through;
-  std::vector<std::string> pending;
-  bool pendingCut = false;
-  bool writersCut = false;
-  uint64_t loadedTenants = 0;
-  std::optional<LoadedStats> local;
-
-  std::string json() const;
-  bool took(const state::ChangeKey&, const std::string& tenant) const;
-};
-
 // XW pairs each current member with its own incarnation's summary and
 // age at evaluation time. Missing or unreadable summaries are null.
 struct MemberProgress {
@@ -40,10 +22,6 @@ struct MemberProgress {
   bool draining;
   std::optional<uint64_t> ageMs;
   std::optional<ProgressSummary> summary;
-};
-struct WaitDecision {
-  bool confirmed, keepWaiting;
-  std::vector<std::string> unconfirmed;
 };
 WaitDecision deploymentWait(const state::ChangeKey&, const std::string& tenant,
     std::span<const MemberProgress> members, bool membershipComplete, uint64_t lossWindowMs, bool timedOut);
