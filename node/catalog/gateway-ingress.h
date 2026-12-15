@@ -1,7 +1,11 @@
 #pragma once
 
 #include "../selected-ingress.h"
+#include "availability.h"
 #include "worker-source.h"
+#include "support.h"
+
+#include <kj/timer.h>
 
 namespace coworkerd::catalog {
 
@@ -27,11 +31,7 @@ struct AdmittedIngress {
       auto it = selection.pins->find(id);
       KJ_REQUIRE(it != selection.pins->end() && it->second == worker.pin, "changed ingress pin");
     }
-    std::shared_ptr<const RuntimeClosure> policy;
-    if (execution.outbound) policy = std::make_shared<const RuntimeClosure>(std::move(*execution.outbound));
-    return std::make_shared<const WorkerSource>(
-        std::make_shared<const RuntimeClosure>(std::move(execution.source)),
-        versionPin(*selection.version), std::move(policy));
+    return WorkerSource::take(std::move(execution), versionPin(*selection.version));
   }
 };
 
@@ -44,6 +44,24 @@ public:
   virtual kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod method,
       kj::StringPtr url, const kj::HttpHeaders& headers, kj::HttpService::Response& response,
       double deadline) = 0;
+
+  using Received = std::variant<ReceivedWorker, Refusal>;
+  virtual kj::Promise<Received> receive(
+      std::string worker, SharedVersionPins pins) = 0;
+
+  // Cancel a slow private read with the peer lease. No placement pins
+  // or retries survive the canceled coroutine. Never cast a remote time
+  // outside the clock's nanosecond range to an integer.
+  kj::Promise<Received> receiveUntil(std::string worker, SharedVersionPins pins,
+      kj::Timer& timer, double deadline) {
+    auto expired = []() -> Received {
+      return Refusal{410, "LEASE_EXPIRED", "lease expired during peer lookup", false, {}};
+    };
+    const auto remaining = deadline - monotonicTimeMs();
+    if (!(remaining > 0 && deadline < double(INT64_MAX) / 1000000)) return expired();
+    auto timeout = timer.afterDelay(static_cast<int64_t>(remaining * 1000) * kj::MICROSECONDS).then(expired);
+    return receive(std::move(worker), std::move(pins)).exclusiveJoin(kj::mv(timeout));
+  }
 
   // Keep the wait and memory reservations through the HTTP handoff.
   // The gateway exchanges the wait for its active count without yielding.

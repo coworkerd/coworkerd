@@ -32,6 +32,13 @@ public:
     modules = std::move(contents.modules);
   }
 
+  static std::shared_ptr<const WorkerSource> take(RuntimeExecution&& execution, const VersionPin& selected) {
+    std::shared_ptr<const RuntimeClosure> policy;
+    if (execution.outbound) policy = std::make_shared<const RuntimeClosure>(std::move(*execution.outbound));
+    return std::make_shared<const WorkerSource>(
+        std::make_shared<const RuntimeClosure>(std::move(execution.source)), selected, std::move(policy));
+  }
+
   const VersionPin& loaderPin() const { return loader; }
 
   const VersionDefinition& version() const { return closure->definition(loader.workerId); }
@@ -115,6 +122,13 @@ private:
     KJ_REQUIRE(found && found->key == key, "missing tenant code object");
     return *found;
   }
+};
+
+// CONTROL holds residency until placement completes. The execution
+// lease can keep the selected bytes independently for a late cold load.
+struct ReceivedWorker {
+  std::shared_ptr<const WorkerSource> source;
+  std::unique_ptr<PendingPlacement> placement;
 };
 
 }  // namespace coworkerd::catalog

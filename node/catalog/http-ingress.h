@@ -54,6 +54,11 @@ public:
       : live(live), limits(limits), open(std::move(open)), stats(stats), timer(timer), table(table) {}
   KJ_DISALLOW_COPY_AND_MOVE(HttpIngress);
 
+  kj::Promise<Received> receive(
+      std::string worker, SharedVersionPins pins) override {
+    return live.receive(std::move(worker), std::move(pins), limits, open);
+  }
+
   kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, kj::HttpService::Response& response, double deadline) override {
     std::string host = "localhost";

@@ -2268,6 +2268,198 @@ void workerSources(kj::WaitScope& wait) {
   check(loaderPayload(forwarded) == payload, "forwarded request lost its private package");
 }
 
+void peerSources(kj::WaitScope& wait) {
+  Node n(wait, {3, 8, 100, 32, 2500, 10});
+  n.tenant.defaultLimits = {8, 128, 17, 20};
+  n.tenant.outbound = TenantOutbound{"b/policy"};
+  n.store.publish(n.tenant);
+  Fixture provider("b");
+  provider.add("policy", "live", package("b", provider.contents));
+  n.store.data.merge(provider.store.data);
+  n.store.publish(provider.tenant);
+  n.store.publish(active("c"));
+
+  // The receiver is behind. Neither definition has reached its manifest.
+  // Exercise an actual cycle, a shared package, duplicated asset bytes
+  // and an unrelated pin belonging to an earlier caller.
+  Fixture sent("a", "export default {fetch(){}}");
+  sent.asset = module("a", "private asset");
+  sent.store.put(sent.asset);
+  sent.withAssets();
+  auto dir = package("a", sent.contents);
+  auto first = sent.add("first", "new", dir, true, "main.js", "a/second");
+  auto second = sent.add("second", "future", dir, true, "main.js", "a/first");
+  auto unused = sent.add("other", "caller", dir, true);
+  auto locks = std::make_shared<VersionPins>();
+  for (auto* object: {&first, &second, &unused}) {
+    auto pin = versionPin(readDefinition(*object));
+    locks->emplace(pin.workerId, pin);
+  }
+  n.store.data.merge(sent.store.data);
+  Gateway gateway(n);
+  GatewayIngress& receiver = gateway.ingress;
+  auto receive = [&] { return receiver.receive("a/first", locks); };
+  auto refused = [&](auto promise, std::string code) {
+    auto result = promise.wait(wait);
+    auto error = std::get_if<Refusal>(&result);
+    check(error && error->code == code && error->status == (code == "VERSION_UNAVAILABLE" ? 409 : 503) &&
+        error->retryable == (error->status == 503), "wrong peer refusal");
+  };
+  auto count = [&](const CodeObject& obj) { return n.store.reads[key(obj.key)]; };
+  auto pause = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = key(dir.key);
+  n.store.gate = &pause.promise;
+  auto pending = receive();
+  check(!pending.poll(wait) && !n.store.gate && count(first) == 1 && !count(second) && !count(sent.asset) &&
+      !count(sent.script) && !count(unused), "read before verifying pinned parent");
+  auto full = [&] {
+    return std::get<LookupError>(n.live.tenants().byId("c").wait(wait)) == LookupError::CACHE_FULL;
+  };
+  check(full(), "peer did not retain the receiving tenant and policy while loading");
+  pause.fulfiller->fulfill();
+  auto accepted = std::get<ReceivedWorker>(pending.wait(wait));
+  auto source = accepted.source;
+  check(accepted.placement && full() && count(first) == 1 && count(second) == 1 && count(dir) == 1 &&
+      count(sent.asset) == 1 && count(sent.script) == 1 && !count(unused), "wrong peer read set");
+  auto local = n.live.consumers().current("a")->revision;
+  check(!local->view()->manifest.workers.contains("first") && !local->version("second", "future") &&
+      !local->content(first.key) && source->bound().limits == n.tenant.defaultLimits &&
+      source->outbound() && source->outbound()->definition("b/policy").versionId == "live" &&
+      source->plainDispatch(8, 128).selection.contains(second.key.hash) &&
+      source->version().definitionHash == first.key.hash, "peer installed locks or mixed receiver inputs");
+  accepted.placement.reset();
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("c").wait(wait)) &&
+      loaderPayload(*source) == packageSource(packageJson(sent.contents), {{sent.script.key.hash, sent.script.bytes}}),
+      "lost peer source after placement");
+
+  auto bad = std::make_shared<VersionPins>(*locks);
+  bad->erase("a/second");
+  refused(receiver.receive("a/first", bad), "VERSION_UNAVAILABLE");
+  auto before = n.store.reads;
+  refused(receiver.receive("a/first", {}), "VERSION_UNAVAILABLE");
+  refused(receiver.receive("a/absent", locks), "VERSION_UNAVAILABLE");
+  check(n.store.reads == before, "missing pin reached storage");
+  auto& root = bad->at("a/first");
+  root.contentHash = first.key.hash;
+  auto packages = count(dir);
+  refused(receiver.receive("a/first", bad), "VERSION_UNAVAILABLE");
+  check(count(dir) == packages && !n.store.reads.contains(key(CodeKey{"a", CodeKey::PACKAGE, root.contentHash})),
+      "followed a mismatched pin");
+
+  auto corrupt = [&](const CodeObject& item, const CodeObject& next) {
+    auto& bytes = n.store.data.at(key(item.key));
+    auto prior = count(next);
+    bytes += ' ';
+    refused(receive(), "VERSION_UNAVAILABLE");
+    bytes.pop_back();
+    check(prior == count(next), "followed corrupt pinned content");
+  };
+  corrupt(first, dir);
+  corrupt(dir, sent.script);
+  corrupt(sent.asset, unused);
+  n.store.errors[key(first.key)] = {503, first.bytes};
+  refused(receive(), "VERSION_UNAVAILABLE");
+  n.store.errors.clear();
+  n.store.data.erase(key(sent.script.key));
+  refused(receive(), "VERSION_UNAVAILABLE");
+  n.store.put(sent.script);
+  check(std::holds_alternative<ReceivedWorker>(receive().wait(wait)), "failed peer read poisoned later requests");
+
+  // The sender cannot turn a missing receiving secret into a runnable
+  // Worker. Refuse before handing the source to execution.
+  VersionDefinition secured;
+  secured.versionId = "new";
+  secured.mainModule = "main.js";
+  secured.compatibilityDate = "2025-01-01";
+  secured.contentHash = dir.key.hash;
+  secured.assets = true;
+  secured.assetsNotFoundHandling = "none";
+  secured.secrets = {"CONFIG"};
+  auto privateCode = definition("a", "private", secured);
+  n.store.put(privateCode);
+  auto privateLocks = std::make_shared<VersionPins>(VersionPins{{"a/private", versionPin(readDefinition(privateCode))}});
+  refused(receiver.receive("a/private", privateLocks), "VERSION_UNAVAILABLE");
+
+  auto until = [&](double deadline) { return receiver.receiveUntil("a/first", locks, gateway.timer, deadline); };
+  auto expired = [&](auto promise) {
+    check(promise.poll(wait), "peer waited beyond the lease");
+    auto reply = promise.wait(wait);
+    auto* error = std::get_if<Refusal>(&reply);
+    check(error && error->code == "LEASE_EXPIRED" && error->status == 410 && !error->retryable,
+        "peer dispatch after the deadline");
+  };
+  auto initial = n.store.reads;
+  expired(until(monotonicTimeMs() - 1));
+  expired(until(1e20));
+  check(n.store.reads == initial, "invalid peer deadline read the bucket");
+  auto stalled = kj::newPromiseAndFulfiller<void>();
+  n.store.gate = &stalled.promise;
+  auto late = until(monotonicTimeMs() + 5000);
+  check(!late.poll(wait) && !n.store.gate && full(), "peer deadline did not cover the private read");
+  gateway.timer.advanceTo(gateway.timer.now() + 6 * kj::SECONDS);
+  expired(kj::mv(late));
+  check(!stalled.fulfiller->isWaiting() && std::holds_alternative<Tenant>(n.live.tenants().byId("c").wait(wait)),
+      "late peer leaked its read or placement");
+  check(std::holds_alternative<ReceivedWorker>(until(monotonicTimeMs() + 5000).wait(wait)),
+      "peer deadline prevented a fresh call");
+
+  Node unavailable(wait);
+  unavailable.tenant.outbound = TenantOutbound{"b/missing"};
+  unavailable.store.publish(unavailable.tenant);
+  Gateway policy(unavailable);
+  auto denied = policy.ingress.receive("a/first", locks).wait(wait);
+  check(std::get<Refusal>(denied).code == "WORKER_INVALID" && !unavailable.store.reads.contains(key(first.key)),
+      "missed required policy before reading locked data");
+
+  // A stop while a definition is in flight must also prevent the next
+  // package read. Do not rely on a later refusal at dispatch.
+  auto blocked = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = key(first.key);
+  n.store.gate = &blocked.promise;
+  auto ending = receive();
+  auto earlier = count(dir);
+  check(!ending.poll(wait) && !n.store.gate, "missing delayed peer definition");
+  n.bucket.stop();
+  blocked.fulfiller->fulfill();
+  refused(kj::mv(ending), "STORAGE_UNAVAILABLE");
+  check(count(dir) == earlier, "followed pinned references after stop");
+
+  // A resident parent still needs its locked child, even if its own
+  // active child uses the old version. A conflicting label cannot fetch.
+  Node hit(wait);
+  auto old = hit.add("child", "old", package("a", hit.contents), true);
+  auto parent = hit.add("parent", "one", package("a", hit.contents), true, "main.js", "a/child");
+  hit.store.publish(hit.tenant);
+  auto current = std::make_shared<VersionPins>(VersionPins{
+      {"a/parent", versionPin(readDefinition(parent))}, {"a/child", versionPin(readDefinition(old))}});
+  Gateway cached(hit);
+  auto known = [&] { return cached.ingress.receive("a/parent", current); };
+  check(std::holds_alternative<ReceivedWorker>(known().wait(wait)), "missing resident peer");
+  auto reads = hit.store.reads;
+  check(std::holds_alternative<ReceivedWorker>(known().wait(wait)) && reads == hit.store.reads, "reread resident locks");
+  auto next = hit.add("child", "new", package("a", hit.contents), true);
+  current->at("a/child").definitionHash = next.key.hash;
+  refused(known(), "VERSION_UNAVAILABLE");
+  check(reads == hit.store.reads, "conflicting label reached storage");
+  current->at("a/child") = versionPin(readDefinition(next));
+  auto changed = std::get<ReceivedWorker>(known().wait(wait));
+  ++reads[key(next.key)];
+  check(reads == hit.store.reads && changed.source->plainDispatch(7, 128).selection.contains(next.key.hash),
+      "missed a locked child of a resident Worker");
+
+  auto delayed = kj::newPromiseAndFulfiller<void>();
+  hit.store.delay = key(next.key);
+  hit.store.gate = &delayed.promise;
+  auto loading = known();
+  check(!loading.poll(wait) && !hit.store.gate, "private peer load became resident");
+  hit.bucket.stop();
+  delayed.fulfiller->fulfill();
+  refused(kj::mv(loading), "STORAGE_UNAVAILABLE");
+  reads = hit.store.reads;
+  refused(known(), "STORAGE_UNAVAILABLE");
+  check(reads == hit.store.reads, "fenced peer loaded code");
+}
+
 void workerLoads(kj::WaitScope& wait) {
   Node n(wait);
   Gateway gateway(n);
@@ -2573,6 +2765,7 @@ int main(int argc, char** argv) {
   gatewayHandoff(wait);
   httpAdmission(wait);
   workerSources(wait);
+  peerSources(wait);
   workerLoads(wait);
   dispatchPlans();
   outageStatus(wait);

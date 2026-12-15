@@ -3,6 +3,7 @@
 #include "bucket-reader.h"
 #include "namespace-owner.h"
 #include "routed-source.h"
+#include "runtime-consumers.h"
 #include "state/bucket-claim-directory.h"
 #include "state/node-registration.h"
 
@@ -72,6 +73,66 @@ public:
 
   kj::Promise<std::optional<state::Manifest>> read(std::string id) final {
     return reader.read(std::move(id));
+  }
+
+  // Fetch only the missing part of this call's binding tree. The table
+  // can include callers and siblings that this receiver will never run.
+  // A manifest hit needs no I/O but its bindings can still be missing.
+  kj::Promise<state::ReadContent> prefetch(Revision index, std::string worker, SharedVersionPins pins,
+      std::function<bool()> available) {
+    const auto& manifest = index->view()->manifest;
+    const auto& tenant = manifest.tenantId;
+    RuntimeClosure staged{index, {}, {}, {}, {}};
+    auto get = [&](state::CodeKey name) -> kj::Promise<const state::CodeObject*> {
+      if (auto known = staged.content(name)) co_return known;
+      auto response = co_await objects.get(state::key(name));
+      KJ_REQUIRE(available() && response.status == 200, "pinned content unavailable");
+      const auto id = std::pair{name.kind, name.hash};
+      co_return &staged.fetched.emplace(id, state::CodeObject{std::move(name), std::move(response.bytes)}).first->second;
+    };
+
+    KJ_REQUIRE(pins != nullptr && pins->size() <= MAX_DEPLOYMENT_CLOSURE, "invalid lock table");
+    std::vector<std::string> pending{std::move(worker)};
+    std::set<std::string> visited, packages;
+    while (!pending.empty()) {
+      auto id = std::move(pending.back());
+      pending.pop_back();
+      if (!visited.insert(id).second) continue;
+      auto found = pins->find(id);
+      KJ_REQUIRE(tenantOf(id) == tenant && found != pins->end() && found->second.workerId == id,
+          "incomplete forwarded closure");
+      const auto& pin = found->second;
+      auto name = workerNameOf(id);
+      auto version = index->version(name, pin.versionId);
+      std::optional<VersionDefinition> fetched;
+      if (!version) {
+        if (auto w = manifest.workers.find(name); w != manifest.workers.end()) {
+          auto label = w->second.versions.find(pin.versionId);
+          KJ_REQUIRE(label == w->second.versions.end() || label->second.definitionHash == pin.definitionHash,
+              "inconsistent version label");
+        }
+        auto object = co_await get({tenant, state::CodeKey::DEFINITION, pin.definitionHash});
+        fetched = state::readDefinition(*object);
+        version = &*fetched;
+      }
+      KJ_REQUIRE(versionPin(*version) == pin, "inconsistent pinned definition");
+      if (fetched && packages.insert(pin.contentHash).second) {
+        auto package = co_await get({tenant, state::CodeKey::PACKAGE, pin.contentHash});
+        for (auto& leaf: graph.references(*package)) co_await get(std::move(leaf));
+      }
+      for (const auto& binding: version->bindings)
+        if (!binding.assets) pending.push_back(binding.workerId);
+    }
+
+    // bindRuntime revalidates every requested object and takes ownership
+    // once. Neither the tenant index nor another request sees these bytes.
+    co_return state::ReadContent([tenant, objects = std::move(staged.fetched)](
+        const state::CodeKey& name) mutable -> std::optional<state::CodeObject> {
+      if (name.tenantId != tenant) return {};
+      auto item = objects.extract(std::pair{name.kind, name.hash});
+      if (item.empty()) return {};
+      return std::move(item.mapped());
+    });
   }
 
   bool matchesDefinition(const state::Manifest& manifest, const state::CodeObject& object) const final {

@@ -6,6 +6,7 @@
 #include "deployment-handoff.h"
 #include "json.h"
 #include "runtime-consumers.h"
+#include "worker-source.h"
 #include "state/bucket-changes.h"
 #include "state/node-bucket.h"
 #include "tenant-accounting.h"
@@ -215,6 +216,45 @@ public:
     }
     auto unavailable = co_await availability.prepare(LookupError::STORAGE_UNAVAILABLE);
     co_return std::get<Refusal>(std::move(unavailable));
+  }
+
+  // Peers bring an exact lock table, never an authority to select a
+  // route or the sender's limits and secret values.
+  kj::Promise<std::variant<ReceivedWorker, Refusal>> receive(
+      std::string worker, SharedVersionPins pins, WorkerLimits limits, OpenSecret open) {
+    auto unavailable = [] { return Refusal{503, "STORAGE_UNAVAILABLE", "Cannot verify request state", true, {}}; };
+    auto missing = [] { return Refusal{409, "VERSION_UNAVAILABLE", "Cannot load pinned Worker", false, {}}; };
+    if (!running()) co_return unavailable();
+    if (!workerFullName(worker) || !pins || !pins->contains(worker)) co_return missing();
+
+    auto lookup = co_await catalog.byId(tenantOf(worker));
+    if (!running()) co_return unavailable();
+    if (auto error = std::get_if<LookupError>(&lookup); error && *error == LookupError::NOT_FOUND)
+      co_return missing();
+    auto selected = std::get_if<Tenant>(&lookup);
+    auto index = selected ? runtime.retain(*selected) : nullptr;
+    auto prepared = co_await availability.prepare(std::move(lookup));
+    if (!running()) co_return unavailable();
+    if (auto error = std::get_if<Refusal>(&prepared)) co_return std::move(*error);
+
+    auto& views = std::get<RequestTenants>(prepared);
+    auto available = [&] {
+      return running() && runtime.current(views.source->manifest.tenantId) &&
+          (!views.outbound || runtime.current((*views.outbound)->manifest.tenantId));
+    };
+    if (!available()) co_return unavailable();
+    try {
+      RuntimeRequest request(runtime, {views.source, workerNameOf(worker), pins}, views, index);
+      auto placement = PendingPlacement::admit(catalog, request);
+      if (!placement) co_return unavailable();
+      auto read = co_await source.prefetch(index, worker, pins, available);
+      if (!available()) co_return unavailable();
+      auto execution = runtime.bind(request, limits, open, read);
+      co_return ReceivedWorker{WorkerSource::take(std::move(execution), pins->at(worker)), std::move(placement)};
+    } catch (const kj::Exception&) {
+      // Never return a storage diagnostic or a secret opening failure.
+    } catch (const std::exception&) {}
+    co_return available() ? missing() : unavailable();
   }
 
   kj::Promise<void> drain() {

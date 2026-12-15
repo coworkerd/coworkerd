@@ -3295,8 +3295,10 @@ public:
     }
     auto sequence = check.sequence ? check.sequence : nextSequence++;
     auto invocationId = this->invocationId(sequence);
-    const auto budget = invocationBudget(*version);
+    auto source = slot ? std::move(slot->workerSource) : nullptr;
+    const auto budget = invocationBudget(*version, source.get());
     InvocationLeaseState lease{treeId, budget, depth, expiresAtMonotonicMs, pins, ingressServerId};
+    lease.workerSource = std::move(source);
     lease.requestLease = std::move(requestLease);
     leases.add(invocationId, std::move(lease));
     return prepareExecution(
@@ -3951,9 +3953,13 @@ public:
     ++leaseReaperRuns;
   }
 
-  void useCatalogSources() {
+  // The catalog outlives both HTTP and peer admission on CONTROL.
+  coworkerd::catalog::GatewayIngress* catalogIngress() const { return tenantCatalog; }
+
+  void useCatalogSources(coworkerd::catalog::GatewayIngress& catalog) {
     KJ_REQUIRE(!workerLoads && leases.records().empty(), "late Worker catalog installation");
     workerLoads.emplace(leases);
+    tenantCatalog = &catalog;
   }
 
   kj::Promise<std::string> sourceJson(
@@ -4651,6 +4657,7 @@ private:
   std::deque<std::shared_ptr<DebitRecord>> debits;
   coworkerd::InvocationLeases leases;
   std::optional<WorkerLoads> workerLoads;
+  coworkerd::catalog::GatewayIngress* tenantCatalog = nullptr;
   struct SocketReportSource {
     const coworkerd::WebSocketPolicyReports* source;
     InvocationLeaseGeneration generation;
@@ -8123,6 +8130,7 @@ struct RemoteInvocationAdmission {
   std::shared_ptr<const VersionDefinition> version;
   std::shared_ptr<AdmissionSlot> slot;
   LoadCheck check;
+  std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
 };
 
 // Shared validation and admission sequence for peer invocations, called by both
@@ -8188,19 +8196,40 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     co_return reject(server.refusal("VERSION_PIN_MISMATCH", reason, 409));
   }
   std::string unavailable;
-  auto version = co_await server.availableVersion(invocation.workerId, invocation.pins, unavailable,
-      invocation.expiresAtMonotonicMs);
+  std::shared_ptr<const VersionDefinition> version;
+  coworkerd::catalog::ReceivedWorker received;
+  if (auto* catalog = server.catalogIngress()) {
+    auto result = co_await catalog->receiveUntil(invocation.workerId, invocation.pins,
+        server.clock(), invocation.expiresAtMonotonicMs);
+    if (auto error = std::get_if<coworkerd::catalog::Refusal>(&result)) {
+      if (error->code == "VERSION_UNAVAILABLE") server.rejectVersionUnavailable(error->reason);
+      if (error->code == "LEASE_EXPIRED") server.rejectExpiredLease(error->reason);
+      auto failure = server.refusal(error->code, error->reason, error->status);
+      failure.notExecuted = true;
+      failure.retryable = error->retryable;
+      co_return reject(std::move(failure));
+    }
+    received = std::get<coworkerd::catalog::ReceivedWorker>(std::move(result));
+    KJ_REQUIRE(received.placement != nullptr && received.source &&
+        coworkerd::versionPin(received.source->version()) == invocation.pins->at(invocation.workerId),
+        "peer lost its admitted Worker");
+    // A private pinned definition may be absent from the resident index.
+    version = std::shared_ptr<const VersionDefinition>(received.source, &received.source->version());
+  } else {
+    version = co_await server.availableVersion(invocation.workerId, invocation.pins, unavailable,
+        invocation.expiresAtMonotonicMs);
+  }
   if (version == nullptr) {
     server.rejectVersionUnavailable(unavailable);
     co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
   }
   if (!handleRelayHere && invocation.webSocketUpgrade && !invocation.ingressRoot && version->hasDurableObjects()) {
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
-        std::nullopt, std::move(version)};
+        std::nullopt, std::move(version), {}, {}, std::move(received.placement)};
   }
   if (!invocation.ingressRoot && server.shouldForward(invocation.workerId, alreadyPlaced)) {
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
-        std::nullopt, std::move(version)};
+        std::nullopt, std::move(version), {}, {}, std::move(received.placement)};
   }
   if (invocation.webSocketUpgrade) {
     if (auto refusal = server.nodeDaemonMemoryRefusal(true, true)) co_return reject(*refusal);
@@ -8214,7 +8243,7 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
   auto slot = std::move(reserved.slot);
   slot->entrypoint = invocation.entrypoint;
   if (invocation.ingressRoot) slot->peerIngressUpgrade = invocation.webSocketUpgrade;
-  unavailable = co_await server.ensureCode(*version, invocation.expiresAtMonotonicMs);
+  unavailable = co_await server.prepareWorkerCode(*version, invocation.expiresAtMonotonicMs, *slot, received.source);
   if (!unavailable.empty()) {
     server.rejectVersionUnavailable(unavailable);
     co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
@@ -8223,14 +8252,15 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     server.rejectExpiredLease("lease expired before remote execution");
     co_return reject(server.refusal("LEASE_EXPIRED", "lease expired before remote execution", 410));
   }
-  if (auto missing = server.secretRefusal(*version, invocation.ingressRoot)) co_return reject(*missing);
+  if (auto missing = server.secretRefusal(*version, invocation.ingressRoot, false, received.source.get()))
+    co_return reject(*missing);
   auto current = co_await server.admit(version->workerId, invocation.ingressRoot,
       invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
   if (current.refused) co_return reject(*current.refused);
   // The load check: a version that does not load here is refused before acceptance; the sender
   // decides whether another candidate follows (only for a package this Server lacks).
   auto check = co_await server.loadCheck(version, invocation.entrypoint, invocation.expiresAtMonotonicMs,
-      invocation.ingressRoot);
+      invocation.ingressRoot, {}, received.source);
   if (check.refusal) co_return reject(*check.refusal);
   current = co_await server.admit(version->workerId, invocation.ingressRoot,
       invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
@@ -8241,7 +8271,7 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
   }
   co_return RemoteInvocationAdmission{
       RemoteInvocationAdmission::Outcome::ADMITTED, std::nullopt,
-      std::move(version), std::move(slot), std::move(check)};
+      std::move(version), std::move(slot), std::move(check), std::move(received.placement)};
 }
 
 class PeerBootstrap final: public rpc::PeerServer::Server {
@@ -12687,7 +12717,7 @@ public:
       const kj::HttpHeaderTable& headerTable, coworkerd::catalog::GatewayIngress* tenantIngress)
       : server(server), peerForwarder(peerForwarder), forwarder(forwarder), trials(trials), logs(logs),
         headerTable(headerTable), assets(server.assetLayer(headerTable)), tenantIngress(tenantIngress) {
-    if (tenantIngress) server.useCatalogSources();
+    if (tenantIngress) server.useCatalogSources(*tenantIngress);
   }
 
   kj::Promise<void> request(
