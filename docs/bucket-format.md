@@ -1181,7 +1181,8 @@ on each node. Fetch its proof by exact key when needed.
 | `requests`, `logLines`, `egressBytes` | Both | Unsigned 64-bit counts as unpadded decimal strings, including `"0"` |
 | `cpuMs`, `isolateMs` | Both | Finite nonnegative JSON numbers in milliseconds |
 
-Require each listed field for its record exactly once. Apply section 5 rule 6
+Require each listed field for its record exactly once. Reject a replacement's
+`revision` in a proof. Apply section 5 rule 6
 to the version and unknown fields. The proof records acknowledged counts
 established independently under the fence. A missing proof or counts that
 disagree with it cannot authorize a seed. Prove an empty baseline under
