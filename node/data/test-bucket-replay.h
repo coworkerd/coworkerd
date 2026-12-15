@@ -89,13 +89,17 @@ Replay replayDatabase(Objects& objects, const Database& db, const ltx::Codec& co
     return AppliedFile{{true, h.preChecksum, metadata.trailer.postChecksum,
         sums.databaseChecksum(pageSize, checksums)}, pageSize, h.pageCount, changes.size()};
   };
-  auto result = VerifiedHistory::resolve(db, listing, apply);
+  VerifiedHistory::Pin pin;
+  if constexpr (requires { objects.headObject(std::string{}); }) {
+    pin = [&](const std::string& name) { return objects.headObject(name).wait(wait); };
+  }
+  auto result = VerifiedHistory::resolve(db, listing, apply, pin);
   if (auto failure = std::get_if<ReadFailure>(&result); failure && failure->reason == ReadFailure::GAP) {
     auto fresh = capture();
     KJ_REQUIRE(std::ranges::equal(listing, fresh, {}, &ListedObject::key, &ListedObject::key),
         "changed history after gap, restart both scans");
     listing = std::move(fresh);
-    result = VerifiedHistory::resolve(db, listing, apply);
+    result = VerifiedHistory::resolve(db, listing, apply, pin);
   }
   if (auto failure = std::get_if<ReadFailure>(&result)) {
     KJ_FAIL_REQUIRE("unverified history", static_cast<int>(failure->reason), failure->through);

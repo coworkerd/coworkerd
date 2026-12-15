@@ -60,7 +60,7 @@ const ReadRules& bucketReadRules() {
 }
 
 std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
-    Database db, std::span<const ListedObject> capture, const Apply& apply) {
+    Database db, std::span<const ListedObject> capture, const Apply& apply, const Pin& pin) {
   auto prefix = databasePrefix(db);
   std::string_view previous;
   for (const auto& item: capture) {
@@ -87,9 +87,20 @@ std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
     FileKey id{db, file};
     auto name = key(id);
     auto item = std::ranges::lower_bound(capture, name, {}, &ListedObject::key);
-    KJ_REQUIRE(item != capture.end() && item->key == name && item->size &&
-        ObjectStore::strongETag(item->etag), "missing pinned file");
-    auto checked = apply(id, *item);
+    requireStorage(item != capture.end() && item->key == name, "missing selected file");
+    auto selected = *item;
+    if (pin) {
+      auto head = pin(name);
+      requireStorage(head && head->key == name && head->size &&
+          ObjectStore::strongETag(head->etag) && (!item->size || item->size == head->size) &&
+          (item->etag.empty() || item->etag == head->etag ||
+           item->etag == std::string_view(head->etag).substr(1, head->etag.size() - 2)),
+          "selected file changed after listing");
+      selected.size = head->size;
+      selected.etag = std::move(head->etag);
+    }
+    KJ_REQUIRE(selected.size && ObjectStore::strongETag(selected.etag), "missing pinned file");
+    auto checked = apply(id, selected);
     if (!validPageJoin(previousImage, id, checked)) checked.checks.valid = false;
     previousImage = PageBoundary{db, file.term, file.end, checked.pageSize, checked.pageCount};
     checksum = checked.checks.actualAfterApply;

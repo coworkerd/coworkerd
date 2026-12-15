@@ -220,6 +220,35 @@ void incompleteResize() {
       failure->file == overlap, "accepted a partial image at an overlapping join");
 }
 
+void pinSelected() {
+  auto item = listed(snapshot);
+  item.etag = "listed";  // S1 returns the opaque LIST token without quotes.
+  std::vector<ListedObject> capture{item};
+  auto verify = [&](std::optional<ListedObject> head) {
+    return VerifiedHistory::resolve(db, capture, [&](const FileKey&, const ListedObject& pinned) {
+      expect(pinned.etag == "\"listed\"" && pinned.size == 2 && pinned.lastModifiedUnixMs == 10,
+          "changed LIST clock or unpinned selected file");
+      return AppliedFile{{true, 0, 42, 42}, 512, 1, 1};
+    }, [&](const std::string& name) {
+      expect(name == item.key, "probed a different file");
+      return head;
+    });
+  };
+  auto matched = listed(snapshot);
+  matched.lastModifiedUnixMs = 11;
+  expect(std::get<VerifiedHistory>(verify(matched)).checksum() == 42 &&
+      capture.front().etag == "listed", "changed original directory");
+  reject([&] { verify({}); });
+  reject([&] { verify(listed(overlap)); });
+  for (const auto& tag: {"listed", "W/\"listed\"", "\"different\""}) {
+    auto bad = matched;
+    bad.etag = tag;
+    reject([&] { verify(bad); });
+  }
+  ++matched.size;
+  reject([&] { verify(matched); });
+}
+
 void repeatCapture() {
   // Irregular widths fill the compact record window. The final merged
   // file covers every small log, so only one file needs to be read.
@@ -249,5 +278,6 @@ int main() {
   replay(wait);
   coverage();
   incompleteResize();
+  pinSelected();
   repeatCapture();
 }

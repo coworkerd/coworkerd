@@ -41,8 +41,11 @@ bool validPageJoin(const std::optional<PageBoundary>& previous, const FileKey&, 
 class VerifiedHistory {
 public:
   using Apply = std::function<AppliedFile(const FileKey&, const ListedObject&)>;
+  // ObjectStore LIST strips ETag quotes. Preserve that listing for the
+  // uploader and obtain a strong validator only for the selected files.
+  using Pin = std::function<std::optional<ListedObject>(const std::string&)>;
   static std::variant<VerifiedHistory, ReadFailure> resolve(
-      Database, std::span<const ListedObject>, const Apply&);
+      Database, std::span<const ListedObject>, const Apply&, const Pin& = {});
 
   const Database& database() const { return db; }
   const ReadPlan& plan() const { return selected; }
