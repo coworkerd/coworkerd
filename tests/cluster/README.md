@@ -102,9 +102,11 @@ All twelve cases below run in the default suite:
 Forwarded and two-peers share a project in that order. They use different tenants and read
 handoff counters on node-2 and node-3 respectively. Both use node-2 as the home. Each checks
 that all five gate files are absent before starting and after cleanup. After a normal close,
-each requires a 204 response from the home's `/release` and checks that socket and frame
-charges return to zero. If forwarded fails, the runner records the failure, closes that project
-and runs two-peers once in a fresh project. Local and home-peer variants reuse their route's
+each checks that socket and frame charges return to zero while the home hold is pending.
+Cleanup then requires a 204 response from the home's `/release`, even after a failed check.
+If forwarded fails, the runner records the failure and closes that project. Only successful
+teardown allows two-peers to run once in a fresh project. A teardown error, including an
+image removal error after the containers stop, ends the run. Local and home-peer variants reuse their route's
 tenant and require fresh counters. Lost-leg also stops the ingress node.
 
 The project's lifecycle scratch directory is mounted writable for these cases and permits writes
