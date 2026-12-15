@@ -39,7 +39,13 @@ public:
 
 private:
   using Publication = PartnerPublication<ObjectStore>;
+  struct Scan {
+    std::string prefix, token;
+    ListingProgress progress;
+  };
+  uint64_t sequence = 0;
   struct Active {
+    std::map<std::string, Scan> scans;
     PartnerAuthority authority;
     size_t users = 0;
     std::unique_ptr<HintStore> hints;
@@ -57,6 +63,9 @@ private:
   kj::Promise<PartnerPage> accept(LocalFinish);
   std::unique_ptr<Publication> writer(const Database&, Term);
   PartnerNamespace namespaceState(std::string_view) const override;
+  kj::Promise<bool> facetDeleted(Database) override;
+  kj::Promise<PartnerListingPage> listDatabase(Database, std::string) override;
+  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<std::string>) override;
   bool diskFull() const override;
   bool membershipValid() const override;
   kj::Promise<void> ensureHint(AlarmHint) override;

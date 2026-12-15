@@ -14,9 +14,12 @@ exclusive setup access and supply an independent complete listing of key
 names through `list()`. The helper creates its own temporary directory and
 uses Node's SQLite module to generate one WAL commit for each of two roots.
 
-The fixture seeds the previous OPEN, both cuts and a partner journal
-containing the two commits. The node log loop reopens the journal on its
-file worker. Before accepting a page, and again before each hint and log,
+The fixture seeds the previous OPEN, both cuts and the first LTX file
+for each root. The partner journal holds the second commit of each root
+without a saved page size for the prefix. The node log loop reopens the
+journal on its file worker. It needs two matching database listings and
+a verified prefix before publishing each second commit. Before accepting
+a page, and again before each hint and log,
 it asks the control loop to check the marker, the exact namespace
 registration and its deletion mark. A changed registration and a failed
 mark read must each leave the candidate waiting.
@@ -30,8 +33,8 @@ last page leaves the candidate without a start or a tenant pin.
 The fixture stops the log loop, checks its fence and uploaded positions
 offline and starts a new log loop under the same membership epoch. The
 original proposal retries. Both successor hints must precede the locator
-and OPEN. Each first open follows the previous cut, replays one LTX and
-checks the image against the original frame. SQLite checks integrity and
+and OPEN. Each first open follows the previous cut and replays both LTX
+files. The resulting image must match the original frame. SQLite checks integrity and
 reads 42 and 49. The caller receives the parsed data keys, including both
 locators. The process and bucket stay live. Remote sessions are exercised
 separately by `data-node-sessions`.

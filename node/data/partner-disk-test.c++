@@ -34,6 +34,11 @@ struct Disk: PartnerDisk {
   }
   bool membershipValid() const override { return true; }
   bool diskFull() const override { return false; }
+  kj::Promise<bool> facetDeleted(Database) override { KJ_UNREACHABLE; }
+  kj::Promise<PartnerListingPage> listDatabase(Database, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<std::string>) override {
+    KJ_UNREACHABLE;
+  }
   kj::Promise<void> ensureHint(AlarmHint) override { KJ_UNREACHABLE; }
   kj::Promise<void> createSmallLog(FileKey, std::string) override { KJ_UNREACHABLE; }
 };
@@ -41,6 +46,56 @@ struct Disk: PartnerDisk {
 template <class F>
 void reject(F f) {
   KJ_REQUIRE(kj::runCatchingExceptions(f) != kj::none, "unproven partner disk result");
+}
+
+void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
+  auto pos = at(4, 2);
+  ++pos.term.number;
+  auto entry = record(3, 2);
+  entry.term = pos.term;
+  if (!round) {
+    // The queued append owns its copy. Drop both waiters and require a
+    // closed stream with all evidence when the barrier returns.
+    { auto lost = disk.appendAndFlush(entry, true, 13); }
+    { auto lost = disk.closeDeleted(pos); }
+    disk.settleFailedAppend(pos).wait(wait);
+  }
+  auto row = disk.lookup(pos);
+  KJ_REQUIRE(row.has_value() && row->durable.through == 3 && row->closedThrough == 4 &&
+      row->uploadedThrough == 2 && row->notifiedThrough == 0);
+  reject([&] { disk.appendAndFlush(entry, true, 14).wait(wait); });
+  reject([&] { disk.trim(pos, true, 15).wait(wait); });
+  if (round < 2) {
+    KJ_REQUIRE(!row->settledThrough && row->lastRetained == 3 && disk.readCommit(row->durable).number == 3);
+    if (round == 0) return;
+    disk.fenceAndFlush(shard, pos.term).wait(wait);
+    reject([&] { disk.uploadedFor(shard, pos.term, "", 1).wait(wait); });
+    auto empty = pos;
+    empty.database.number = 5;
+    empty.through = 0;
+    disk.closeDeleted(empty).wait(wait);
+    auto pending = disk.recover(PartnerScope{shard, pos.term}, "", 2);
+    KJ_REQUIRE(pending.positions.size() == 2 && pending.positions.back().closedThrough == 0 &&
+        !pending.positions.back().settledThrough);
+    disk.settleDeleted(empty).wait(wait);
+    { auto lost = disk.settleDeleted(pos); }
+    disk.settleFailedAppend(pos).wait(wait);
+    row = disk.lookup(pos);
+  }
+  KJ_REQUIRE(row.has_value() && row->settledThrough == 4 && !row->lastRetained &&
+      row->uploadedThrough == 2 && !row->notifiedThrough);
+  reject([&] { disk.readCommit(row->durable); });
+  auto page = disk.uploadedFor(shard, pos.term, "", 1).wait(wait);
+  KJ_REQUIRE(page.databases == std::vector{pos.database} && !page.next.empty());
+  auto rest = disk.recover(PartnerScope{shard, pos.term}, "", 2);
+  KJ_REQUIRE(rest.positions.size() == 2 && rest.positions.back().settledThrough == 0);
+  if (round == 2) {
+    disk.status = PartnerNamespace::REMOVED;
+    KJ_DEFER(disk.status = PartnerNamespace::REGISTERED);
+    disk.discardDeleted(pos).wait(wait);
+    disk.discardDeleted(rest.positions.back().durable).wait(wait);
+    KJ_REQUIRE(!disk.lookup(pos) && disk.uploadedFor(shard, pos.term, "", 1).wait(wait).databases.empty());
+  }
 }
 
 void write(kj::WaitScope& wait, Disk& disk) {
@@ -159,8 +214,11 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
       log.start().wait(wait);
       log.restoreJournals().wait(wait);
       disk = std::make_unique<Disk>(log.partnerQueue(), ownerRecordBytes(4120));
-      if (!round) write(wait, *disk);
-      else if (round == 1) interrupt(wait, *disk, root / "partner-records");
+      if (round) facet(wait, *disk, round);
+      if (!round) {
+        write(wait, *disk);
+        facet(wait, *disk, round);
+      } else if (round == 1) interrupt(wait, *disk, root / "partner-records");
       else {
         KJ_REQUIRE(disk->admissionClosed() && disk->fenced(shard, term) &&
             disk->uploadedFor(shard, term, "", 1).wait(wait).databases == std::vector{db});
@@ -182,6 +240,14 @@ const TermRecord old{shard, 1, {"prior", 1}, "left", std::string(32, 'c'), "firs
 const TermRecord next{shard, 2, local, "one", std::string(32, 'd'), "timeout", 2, old.owner, 1, {}, 0};
 const Term previous{WRITE_GENERATION, old.number}, nextTerm{WRITE_GENERATION, next.number};
 
+// Give position one a different SQLite user_version. The retained
+// position two rewrites the same page with the original frame.
+std::string predecessor(std::string_view frames) {
+  std::string page(frames.substr(24));
+  page.at(63) ^= 1;
+  return page;
+}
+
 std::vector<Commit> inputs() {
   auto fs = kj::newDiskFilesystem();
   auto& directory = fs->getCurrent();
@@ -194,7 +260,10 @@ std::vector<Commit> inputs() {
     std::string frames(bytes.asChars().begin(), bytes.size());
     auto page = ltx::pageChecksum(1, std::string_view(frames).substr(24));
     auto sum = ltx::databaseChecksum(4096, {&page, 1});
-    records.push_back({rootDb, shard.number, previous, 1, 0, sum, {10, 4096, std::move(frames)}});
+    auto before = predecessor(frames);
+    auto checksum = ltx::pageChecksum(1, before);
+    auto pre = ltx::databaseChecksum(4096, {&checksum, 1});
+    records.push_back({rootDb, shard.number, previous, 2, pre, sum, {10, 4096, std::move(frames)}});
   }
   return records;
 }
@@ -217,13 +286,21 @@ void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStor
     for (auto& entry: inputs()) {
       auto cut = key(FileKey{entry.database, {File::CUT, 1, 1, previous}});
       KJ_REQUIRE(objects.createOnce(cut, state::formatOnlyBody(format)).wait(wait).created);
+      auto before = predecessor(entry.payload.frames);
+      auto name = key(FileKey{entry.database, {File::SMALL_LOG, 1, 1, previous}});
+      std::string bytes;
+      ltx::codec().write({3, 0, 4096, 1, 1, 1, 0, 9}, entry.preChecksum,
+          [&](const ltx::Page& emit) { emit(1, before); }, [&](std::string_view part) { bytes.append(part); });
+      KJ_REQUIRE(objects.createOnce(name, std::move(bytes)).wait(wait).created);
+      // The prefix proves coverage but the journal has no prior page size.
       disk.append(entry, true, 11);
+      KJ_REQUIRE(!disk.lookup({entry.database, shard.number, previous, 2})->uploadedPageSize);
     }
   } else {
     KJ_REQUIRE(disk.fenced(shard, previous), "partner fence lost on restart");
     for (auto& entry: inputs()) {
-      auto row = disk.lookup({entry.database, shard.number, previous, 1});
-      KJ_REQUIRE(row.has_value() && row->uploadedThrough == 1 && !row->firstRetained);
+      auto row = disk.lookup({entry.database, shard.number, previous, 2});
+      KJ_REQUIRE(row.has_value() && row->uploadedThrough == 2 && !row->firstRetained);
     }
   }
 }
@@ -260,8 +337,8 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
           answer.databases == std::vector{records.at(page).database});
       if (!page) {
         for (size_t i = 0; i < records.size(); ++i) {
-          co_await checkHint(i, previous, 1, true);
-          auto file = key(FileKey{records[i].database, {File::SMALL_LOG, 1, 1, previous}});
+          co_await checkHint(i, previous, 2, true);
+          auto file = key(FileKey{records[i].database, {File::SMALL_LOG, 2, 2, previous}});
           KJ_REQUIRE((co_await objects.get(file)).status == 200, "premature first page");
         }
       } else {
@@ -284,7 +361,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       probe.beforeMarker = {};
       KJ_REQUIRE(denied.status == Takeover::WAITING && denied.received == 0 && checks == 2 &&
           probe.fault == FinishProbe::NONE && !page && !pins && !locators);
-      for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 1, false).wait(wait);
+      for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     }
 
     // Hold both hint checks on CONTROL after LOG has persisted the
@@ -310,13 +387,13 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       }))).wait(wait);
       KJ_REQUIRE(!pending.addBranch().poll(wait) && checks == 4 && !page);
     }
-    for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 1, false).wait(wait);
+    for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
     release.fulfiller->fulfill();
     finish.timer.timeoutAfter(10 * kj::SECONDS, kj::mv(publishing.promise)).wait(wait);
     KJ_REQUIRE(checks == 6 && !page && !pins && !locators && !terms.start(shard, next.number).wait(wait));
     probe.beforeMarker = {};
     for (size_t i = 0; i < records.size(); ++i) {
-      checkHint(i, previous, 1, true).wait(wait);
+      checkHint(i, previous, 2, true).wait(wait);
       checkHint(i, nextTerm, 0, false).wait(wait);
     }
   }
@@ -338,13 +415,14 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
   for (auto& entry: records) {
     auto slot = std::make_shared<ProbeSlot>();
     slot->term = nextTerm;
-    const File required{File::CUT, 2, 2, nextTerm, previous};
+    const File required{File::CUT, 3, 3, nextTerm, previous};
     auto prepare = [&](NodeImage image, std::span<const ListedObject> listing) -> kj::Promise<void> {
       auto& meta = image.image->recovered.database;
       auto name = key(FileKey{entry.database, {File::SMALL_LOG, 1, 1, previous}});
+      auto second = key(FileKey{entry.database, {File::SMALL_LOG, 2, 2, previous}});
       KJ_REQUIRE(!slot->served && image.winner == next && image.cut == required &&
-          listing.size() == 1 && listing.front().key == name &&
-          meta.through == 1 && meta.pageSize == 4096 && meta.pageCount == 1 &&
+          listing.size() == 2 && listing.front().key == name && listing.back().key == second &&
+          meta.through == 2 && meta.pageSize == 4096 && meta.pageCount == 1 &&
           meta.checksum == entry.postChecksum && image.image->history.checksum() == meta.checksum);
       auto bytes = image.image->reader()->readAllBytes();
       KJ_REQUIRE(bytes.asChars() == kj::arrayPtr(entry.payload.frames.data() + 24, 4096));
@@ -355,7 +433,7 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       co_return;
     };
     grant.openDatabase({entry.database, nextTerm, 4096, slot, {}, prepare}).wait(wait);
-    LocalPosition replayed{previous, 1, entry.postChecksum};
+    LocalPosition replayed{previous, 2, entry.postChecksum};
     KJ_REQUIRE(slot->served && slot->answered == required && slot->position == replayed);
   }
   grant.release(nextTerm);

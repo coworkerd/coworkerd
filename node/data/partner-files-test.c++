@@ -1,4 +1,5 @@
-#include "partner-files.h"
+#include "ox-file-peer.h"
+#include "facet-marker.h"
 
 #include <filesystem>
 #include <sys/wait.h>
@@ -104,6 +105,209 @@ void separate(Run work) {
   int status = 0;
   KJ_SYSCALL(waitpid(pid, &status, 0));
   KJ_REQUIRE(WIFEXITED(status) && WEXITSTATUS(status) == 0, "partner child failed");
+}
+
+void deletedFacet(const kj::Directory& dir) {
+  separate([&] {
+    PartnerFiles files(dir);
+    reject([&] { files.closeDeleted(at(1, {db.object, 0})); });
+    reject([&] { files.settleDeleted(at(5)); });
+    files.append(record(3), true, 10);
+    files.append(record(4), false, 12);
+    files.closeDeleted(at(5));
+    _exit(0);  // The durable closure may have lost its reply.
+  });
+  PartnerFiles files(dir);
+  auto head = find(dir, ".head");
+  auto closed = get(dir, head);
+  auto three = find(dir, ".3.record");
+  auto four = find(dir, ".4.record");
+  auto bytes = get(dir, four);
+  files.closeDeleted(at(4));
+  KJ_REQUIRE(get(dir, head) == closed);
+  auto row = files.lookup(at(0));
+  KJ_REQUIRE(row.has_value() && row->closedThrough == 5 && !row->settledThrough &&
+      row->durable.through == 4 && row->firstRetained == 3 && row->lastRetained == 4 &&
+      files.read(at(4)).postChecksum == bit + 4);
+  reject([&] { files.append(record(5), false, 13); });
+  reject([&] { files.append(record(3), true, 14); });
+  reject([&] { files.trim(at(4), true, 15); });
+  reject([&] { files.settleDeleted(at(4)); });
+  KJ_REQUIRE(dir.exists(three) && dir.exists(four));
+
+  // An unindexed successor cannot have been admitted past the closure.
+  auto extra = four.toString();
+  auto stem = extra.slice(0, extra.size() - kj::StringPtr("4.record").size());
+  auto path = kj::Path::parse(kj::str(stem, "5.record"));
+  journal::install(dir, path, record(5), false, true);
+  reject([&] { files.reload(); });
+  dir.remove(path);
+  files.reload();
+  files.fence(shard, term);
+  reject([&] { files.uploadedFor(shard, term, "", 1); });
+  files.settleDeleted(at(5));
+  KJ_REQUIRE(!dir.exists(three) && !dir.exists(four));
+  auto settled = get(dir, head);
+  auto damaged = settled;
+  damaged.back() ^= 1;
+  put(dir, head, damaged);
+  put(dir, four, bytes);
+  reject([&] { files.reload(); });
+  KJ_REQUIRE(dir.exists(four));
+
+  // Crash after persisting settlement but before unlinking the last file.
+  put(dir, head, settled);
+  files.reload();
+  files.settleDeleted(at(5));
+  row = files.lookup(at(0));
+  KJ_REQUIRE(!dir.exists(four) && row.has_value() && row->closedThrough == 5 && row->settledThrough == 5 &&
+      row->durable.through == 4 && row->uploadedThrough == 2 && !row->notifiedThrough &&
+      row->uploadedChecksum == bit + 2 && !row->firstRetained && !row->lastRetained &&
+      files.uploadedFor(shard, term, "", 1).databases == std::vector{db});
+  reject([&] { files.read(at(4)); });
+  files.closeDeleted(at(6));
+  files.reload();
+  reject([&] { files.uploadedFor(shard, term, "", 1); });
+  files.settleDeleted(at(6));
+  KJ_REQUIRE(files.lookup(at(0))->settledThrough == 6);
+
+  // Empty is still a decision. A pending row outside the first page
+  // must block that page, even without a single retained frame.
+  Database empty{db.object, 8};
+  files.closeDeleted(at(0, empty));
+  files.reload();
+  reject([&] { files.uploadedFor(shard, term, "", 1); });
+  files.settleDeleted(at(0, empty));
+  files.reload();
+  auto rows = files.recover(PartnerScope{shard, term}, "", 2);
+  KJ_REQUIRE(rows.positions.size() == 2 && rows.positions[1].closedThrough == 0 &&
+      rows.positions[1].settledThrough == 0 &&
+      files.uploadedFor(shard, term, "", 2).databases == std::vector<Database>({db, empty}));
+  files.discard(at(0), PartnerNamespace::REMOVED);
+  files.reload();
+  reject([&] { files.closeDeleted(at(6)); });
+  KJ_REQUIRE(files.uploadedFor(shard, term, "", 2).databases == std::vector{empty});
+
+  auto next = Term{WRITE_GENERATION, term.number + 1};
+  Database sibling{db.object, 9};
+  files.append(record(3, sibling, next), true, 16);
+  files.closeDeleted(at(1, sibling, next));
+  files.settleDeleted(at(1, sibling, next));
+  files.reload();
+  auto saved = files.lookup(at(0, sibling, next));
+  KJ_REQUIRE(saved.has_value() && saved->closedThrough == 1 && saved->settledThrough == 3 &&
+      saved->uploadedThrough == 2 && !saved->lastRetained);
+  reject([&] { files.append(record(4, sibling, next), false, 17); });
+}
+
+// Exercise O6 on the actual journal with two streams of one object.
+// Lose each disk reply in turn. A closure or settlement of the facet
+// can never account for the live root's separate publication.
+const Database root{db.object, 0};
+struct RestartPeer final: probe::FilePeer {
+  using FilePeer::FilePeer;
+  enum Failure { MARK, CLOSE, SETTLE, ROOT, ABSENT, NONE } fail = MARK;
+  unsigned marks = 0, publications = 0, settled = 0;
+  bool hinted = false;
+  bool diskFull() const override { return false; }
+  bool membershipValid() const override { return true; }
+  PartnerNamespace namespaceState(std::string_view ns) const override {
+    KJ_REQUIRE(ns == shard.namespaceId);
+    return {PartnerNamespace::REGISTERED, 4};
+  }
+  bool acceptsRecord(rpc::Append::Reader) const override { KJ_UNREACHABLE; }
+  kj::Promise<void> appendAndFlush(const Commit&, bool, uint64_t) override { KJ_UNREACHABLE; }
+  kj::Promise<coworkerd::ObjectResponse> get(std::string name) {
+    KJ_REQUIRE(name == key(FacetKey{db, true}));
+    ++marks;
+    if (fail == ABSENT) {
+      co_return coworkerd::ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>", 0, 0, {}};
+    }
+    co_return coworkerd::ObjectResponse{fail == MARK ? 503u : 200u, {}, 0, 0, {}};
+  }
+  kj::Promise<bool> facetDeleted(Database target) override {
+    KJ_REQUIRE(target == db);
+    return facetMarkerPresent(*this, key(FacetKey{target, true}));
+  }
+  kj::Promise<void> closeDeleted(PartnerPosition pos) override {
+    KJ_REQUIRE(pos.database == db && marks);
+    co_await FilePeer::closeDeleted(pos);
+    KJ_REQUIRE(fail != CLOSE, "lost closure reply");
+  }
+  kj::Promise<void> settleDeleted(PartnerPosition pos) override {
+    KJ_REQUIRE(pos.database == db);
+    co_await FilePeer::settleDeleted(pos);
+    ++settled;
+    KJ_REQUIRE(fail != SETTLE, "lost settlement reply");
+  }
+  kj::Promise<void> ensureHint(AlarmHint hint) override {
+    KJ_REQUIRE(hint.commit == 1 && hint.objectId == root.object.objectId && !hint.dueUnixMs);
+    hinted = true;
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> createSmallLog(FileKey file, std::string bytes) override {
+    KJ_REQUIRE(file.database == root && hinted && file.file.term == term &&
+        file.file.start == 1 && file.file.end == 1 && !bytes.empty());
+    KJ_REQUIRE(fail == NONE, "root upload unavailable");
+    ++publications;
+    return kj::READY_NOW;
+  }
+  kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool notice, uint64_t now) override {
+    KJ_REQUIRE(publications == 1 && !notice && pos.database == root && pos.through == 1);
+    return files.trim(pos, false, now);
+  }
+};
+
+void deletedOnFinish(const kj::Directory& dir) {
+  {
+    PartnerFiles disk(dir);
+    for (const auto& which: {db, root}) {
+      auto entry = record(1, which);
+      auto& bytes = entry.payload.frames;
+      bytes.replace(0, 24, 24, '\0');
+      bytes[3] = bytes[7] = 1;
+      auto page = ltx::pageChecksum(1, std::string_view(bytes).substr(24));
+      entry.postChecksum = ltx::databaseChecksum(4096, {&page, 1});
+      disk.append(entry, true, 4);
+    }
+  }
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  for (auto failure: {RestartPeer::MARK, RestartPeer::CLOSE, RestartPeer::SETTLE,
+                     RestartPeer::ROOT, RestartPeer::NONE, RestartPeer::ABSENT, RestartPeer::NONE}) {
+    RestartPeer disk(dir);
+    disk.fail = failure;
+    bool covered = disk.lookup(at(0, root))->uploadedThrough == 1;
+    PartnerLog log("second", disk, 30000, 68u << 20, ltx::codec());
+    auto finish = [&] {
+      return log.finish(shard, term, {WRITE_GENERATION, term.number + 1}, {}, 2).wait(wait);
+    };
+    if (failure != RestartPeer::NONE) {
+      reject([&] { finish(); });
+      KJ_REQUIRE(!disk.publications);
+      if (failure == RestartPeer::ABSENT) {
+        KJ_REQUIRE(covered && disk.lookup(at(0, root))->uploadedThrough == 1);
+      } else {
+        KJ_REQUIRE(disk.lookup(at(0, root))->firstRetained == 1);
+      }
+    } else {
+      auto page = finish();
+      KJ_REQUIRE(page.nodeId == "second" && page.next.empty() &&
+          page.databases == std::vector<Database>({root, db}) &&
+          disk.publications == (covered ? 0u : 1u) && disk.lookup(at(0, root))->uploadedThrough == 1);
+    }
+    auto row = disk.lookup(at(0));
+    KJ_REQUIRE(disk.marks && disk.fenced(shard, term) && row.has_value() &&
+        row->durable.through == 1 && !row->uploadedThrough && !row->notifiedThrough);
+    if (failure == RestartPeer::MARK) {
+      KJ_REQUIRE(!row->closedThrough && row->lastRetained == 1);
+    } else if (failure == RestartPeer::CLOSE) {
+      KJ_REQUIRE(row->closedThrough == 1 && !row->settledThrough && row->lastRetained == 1);
+    } else {
+      KJ_REQUIRE(row->closedThrough == 1 && row->settledThrough == 1 && !row->lastRetained);
+      if (failure == RestartPeer::SETTLE) { KJ_REQUIRE(disk.settled == 1); }
+    }
+  }
 }
 
 void restart(const kj::Directory& dir) {
@@ -404,6 +608,8 @@ int main() {
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
   auto fs = kj::newDiskFilesystem();
   auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
+  deletedOnFinish(*dir->openSubdir(kj::Path({"lost"}), kj::WriteMode::CREATE));
+  deletedFacet(*dir->openSubdir(kj::Path({"facet"}), kj::WriteMode::CREATE));
   interrupted(*dir->openSubdir(kj::Path({"interrupted"}), kj::WriteMode::CREATE));
   finish(*dir->openSubdir(kj::Path({"finish"}), kj::WriteMode::CREATE));
   discarded(*dir->openSubdir(kj::Path({"discarded"}), kj::WriteMode::CREATE));

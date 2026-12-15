@@ -70,6 +70,13 @@ std::string encode(const std::string& name, const PartnerRecovery* row, bool del
         row->uploadedChecksum.value_or(0), uint64_t(row->uploadedPageSize.value_or(0)), uint64_t(deleted)}) {
       text += std::to_string(field) + "\n";
     }
+    // A closed facet keeps its original publication evidence. Append
+    // the independent closure and optional settlement to this same
+    // atomic index. A zero position is different from no decision.
+    if (row->closedThrough) {
+      for (uint64_t field: {*row->closedThrough, uint64_t(row->settledThrough.has_value()),
+          row->settledThrough.value_or(0)}) text += std::to_string(field) + "\n";
+    }
   }
   auto hash = journal::digest(text);
   text.append(reinterpret_cast<const char*>(hash.data()), hash.size());
@@ -91,8 +98,8 @@ void save(const kj::Directory& directory, const std::string& name,
 bool load(const kj::Directory& directory, const std::string& name, PartnerRecovery* row = nullptr) {
   auto file = directory.openFile(kj::Path::parse(name.c_str()));
   auto prefix = "COWPAR01\n" + name + "\n";
-  // At most six unsigned decimal integers, each with a newline.
-  KJ_REQUIRE(file->stat().size <= prefix.size() + 6 * 21 + OWNER_DIGEST, "oversized partner index");
+  // At most nine unsigned decimal integers, each with a newline.
+  KJ_REQUIRE(file->stat().size <= prefix.size() + 9 * 21 + OWNER_DIGEST, "oversized partner index");
   auto bytes = file->readAllBytes();
   std::string_view rest(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
   auto entire = rest;
@@ -100,6 +107,8 @@ bool load(const kj::Directory& directory, const std::string& name, PartnerRecove
   rest.remove_prefix(prefix.size());
   bool deleted = false;
   if (row) {
+    KJ_REQUIRE(rest.size() >= OWNER_DIGEST);
+    rest.remove_suffix(OWNER_DIGEST);
     auto field = [&] { return number(take(rest, '\n')); };
     auto through = row->durable.through = field();
     auto covered = row->uploadedThrough = field();
@@ -112,6 +121,15 @@ bool load(const kj::Directory& directory, const std::string& name, PartnerRecove
         "inconsistent partner progress");
     if (checksum) row->uploadedChecksum = checksum;
     if (page) row->uploadedPageSize = uint32_t(page);
+    if (!rest.empty()) {
+      KJ_REQUIRE(!deleted && row->durable.database.number, "invalid facet closure");
+      row->closedThrough = field();
+      auto settled = field(), upper = field();
+      if (settled) {
+        KJ_REQUIRE(upper >= through, "settlement behind the journal");
+        row->settledThrough = upper;
+      }
+    }
   }
   KJ_REQUIRE(encode(name, row, deleted) == entire, "corrupt partner index");
   return deleted;
@@ -124,8 +142,13 @@ Commit record(const kj::Directory& directory, const std::string& id, const Partn
   return std::move(*item);
 }
 
+bool settled(const PartnerRecovery& row) {
+  return row.closedThrough && row.settledThrough &&
+      *row.settledThrough >= std::max(*row.closedThrough, row.durable.through);
+}
+
 void retained(PartnerRecovery& row) {
-  if (row.durable.through > row.uploadedThrough) {
+  if (!row.settledThrough && row.durable.through > row.uploadedThrough) {
     row.firstRetained = row.uploadedThrough + 1;
     row.lastRetained = row.durable.through;
   } else {
@@ -149,9 +172,9 @@ void remove(const kj::Directory& directory, const std::string& id, const Partner
 void PartnerFiles::index(const std::string& id, Stream next) {
   auto& row = next.row;
   retained(row);
-  if (row.lastRetained) pending.insert(id);
+  if (row.lastRetained || (row.closedThrough && !settled(row))) pending.insert(id);
   else pending.erase(id);
-  if (row.durable.through > row.notifiedThrough) roster.insert(id);
+  if (row.closedThrough || row.durable.through > row.notifiedThrough) roster.insert(id);
   else roster.erase(id);
   streams.insert_or_assign(id, std::move(next));
 }
@@ -236,11 +259,11 @@ void PartnerFiles::reload() {
     bool discarded = load(directory, id + ".head", &row);
     auto through = row.durable.through;
     const auto prior = row;
-    auto checked = row.uploadedThrough;
+    auto checked = row.settledThrough ? through : row.uploadedThrough;
     auto previous = row.uploadedChecksum;
     std::sort(group.entries.begin(), group.entries.end());
     for (auto n: group.entries) {
-      if (discarded || n <= row.uploadedThrough) {
+      if (discarded || n <= row.uploadedThrough || (row.settledThrough && n <= through)) {
         directory.tryRemove(path(id, n));
         continue;
       }
@@ -250,7 +273,7 @@ void PartnerFiles::reload() {
         // A single file may have reached the directory before its
         // replacement index. Import only that exact writer's proof.
         auto shard = Shard{row.durable.database.object.namespaceId, row.durable.shard};
-        KJ_REQUIRE(!closed && !fences.contains(scope(shard, row.durable.term)) &&
+        KJ_REQUIRE(!row.closedThrough && !closed && !fences.contains(scope(shard, row.durable.term)) &&
             checked == through && n == group.entries.back(), "unsettled partner writes");
         advance(next, entry, prefix, {});
         break;
@@ -288,6 +311,7 @@ void PartnerFiles::append(const Commit& entry, bool prefix, uint64_t nowMs) {
   auto id = stream(pos);
   auto next = previous(pos);
   auto& row = next.row;
+  KJ_REQUIRE(!row.closedThrough, "partner facet closed to append");
   auto prior = row;
   auto n = pos.through;
   if (n <= row.uploadedThrough) {
@@ -326,6 +350,7 @@ PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t no
   auto id = stream(pos);
   auto next = previous(pos);
   auto& row = next.row;
+  KJ_REQUIRE(!row.closedThrough, "partner facet closed to publication");
   auto prior = row;
   auto n = pos.through;
   KJ_REQUIRE(n && (notice || n <= row.durable.through), "unproven partner trim");
@@ -357,8 +382,8 @@ PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t no
 
 Commit PartnerFiles::read(const PartnerPosition& pos) const {
   auto previousRow = previous(pos).row;
-  KJ_REQUIRE(pos.through > previousRow.uploadedThrough && pos.through <= previousRow.durable.through,
-      "partner record not retained");
+  KJ_REQUIRE(!previousRow.settledThrough && pos.through > previousRow.uploadedThrough &&
+      pos.through <= previousRow.durable.through, "partner record not retained");
   bool prefix;
   return record(directory, stream(pos), pos, pos.through, prefix);
 }
@@ -417,7 +442,8 @@ PartnerPage PartnerFiles::uploadedFor(Shard shard, Term term, std::string cursor
       break;
     }
     auto& row = streams.at(*it).row;
-    KJ_REQUIRE(row.uploadedThrough == row.durable.through, "partner upload still outstanding");
+    KJ_REQUIRE((row.closedThrough ? settled(row) : row.uploadedThrough == row.durable.through),
+        "partner upload or settlement still outstanding");
     cursor = *it++;
     page.databases.push_back(row.durable.database);
   }
@@ -449,6 +475,39 @@ void PartnerFiles::closeAdmission() {
 bool PartnerFiles::admissionClosed() const {
   KJ_REQUIRE(ready, "partner gate requires recovery");
   return closed;
+}
+
+void PartnerFiles::closeDeleted(const PartnerPosition& pos) {
+  KJ_REQUIRE(pos.database.number, "cannot close a root as a facet");
+  auto id = stream(pos);
+  auto next = previous(pos);
+  auto& bound = next.row.closedThrough;
+  if (bound && *bound >= pos.through) return;
+  bound = pos.through;
+  ready = false;
+  save(directory, id + ".head", &next.row);
+  index(id, std::move(next));
+  ready = true;
+}
+
+void PartnerFiles::settleDeleted(const PartnerPosition& pos) {
+  auto id = stream(pos);
+  auto next = previous(pos);
+  auto& row = next.row;
+  KJ_REQUIRE(pos.database.number && row.closedThrough && pos.through >= *row.closedThrough,
+      "missing or newer facet closure");
+  if (settled(row) && *row.settledThrough >= pos.through) return;
+  // All earlier worker writes have finished. A stale worker copy arriving
+  // later encounters the durable closure before any append or trim.
+  auto prior = row;
+  row.settledThrough = std::max(pos.through, row.durable.through);
+  next.post.reset();
+  next.pageSize.reset();
+  ready = false;
+  save(directory, id + ".head", &row);
+  if (!prior.settledThrough) remove(directory, id, prior, row.durable.through);
+  index(id, std::move(next));
+  ready = true;
 }
 
 void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status status) {

@@ -9,6 +9,43 @@ LocalPartner::LocalPartner(DurableLog& log, kj::TaskSet& commands, Check check)
       marks(log.store.value()), partner(log.settings.nodeId, *this, log.settings.config.segmentIntervalMs,
           GrowthLimits{}.encodedSmallLogLimit, ltx::codec()) {}
 
+kj::Promise<bool> LocalPartner::facetDeleted(Database db) {
+  auto auth = active.at(db.object.namespaceId).authority;
+  KJ_REQUIRE(current(auth));
+  auto marked = co_await marks.deleted(db);
+  KJ_REQUIRE(current(auth));
+  co_return marked;
+}
+
+kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::string cursor) {
+  auto& scope = active.at(db.object.namespaceId);
+  KJ_REQUIRE(current(scope.authority));
+  auto prefix = databasePrefix(db);
+  Scan scan{prefix, {}, {}};
+  if (!cursor.empty()) {
+    auto prior = scope.scans.extract(cursor);
+    KJ_REQUIRE(!prior.empty() && prior.mapped().prefix == prefix, "unrelated partner listing");
+    scan = std::move(prior.mapped());
+  }
+  auto page = co_await marks.objects.listPage(prefix, 1000, std::move(scan.token));
+  KJ_REQUIRE(current(scope.authority) && page.commonPrefixes.empty());
+  scan.progress.advance(page.nextToken);
+  PartnerListingPage result;
+  for (auto& object: page.objects) {
+    KJ_REQUIRE(object.key.starts_with(prefix));
+    result.names.push_back(object.key.substr(prefix.size()));
+  }
+  if (!page.nextToken.empty()) {
+    // O6 passes this opaque handle back. Keep the S1 walk and real
+    // continuation distinct even for concurrent reads of the same db.
+    scan.token = std::move(page.nextToken);
+    KJ_REQUIRE(sequence != UINT64_MAX);
+    result.next = std::to_string(++sequence);
+    KJ_REQUIRE(scope.scans.emplace(result.next, std::move(scan)).second);
+  }
+  co_return result;
+}
+
 bool LocalPartner::diskFull() const {
   return log.diskLimitBytes && log.diskUsedBytes >= log.diskLimitBytes;
 }

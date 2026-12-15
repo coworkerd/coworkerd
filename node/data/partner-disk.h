@@ -35,11 +35,13 @@ private:
 struct PartnerWrite { Commit entry; bool prefix; uint64_t now; };
 struct PartnerTrim { PartnerPosition position; bool notice; uint64_t now; };
 struct PartnerDiscard { PartnerPosition position; PartnerNamespace::Status status; };
+struct PartnerClosure { PartnerPosition position; };
+struct PartnerSettlement { PartnerPosition position; };
 struct PartnerBarrier { PartnerPosition position; };
 struct PartnerClose {};
 struct PartnerRoster { Shard shard; Term term; std::string cursor; uint32_t limit; };
 using PartnerMutation = std::variant<PartnerWrite, PartnerTrim, PartnerDiscard, PartnerBarrier,
-    PartnerScope, PartnerClose, PartnerRoster>;
+    PartnerClosure, PartnerSettlement, PartnerScope, PartnerClose, PartnerRoster>;
 using PartnerResult = std::variant<std::monostate, PartnerRecovery, PartnerPage>;
 
 struct PartnerQueue {
@@ -73,6 +75,8 @@ public:
   bool acceptsRecord(rpc::Append::Reader) const override;
   kj::Promise<void> appendAndFlush(const Commit&, bool prefix, uint64_t now) override;
   kj::Promise<void> settleFailedAppend(PartnerPosition) override;
+  kj::Promise<void> closeDeleted(PartnerPosition) override;
+  kj::Promise<void> settleDeleted(PartnerPosition) override;
   kj::Promise<void> discardDeleted(PartnerPosition) override;
   kj::Promise<PartnerRecovery> trim(PartnerPosition, bool notice, uint64_t now) override;
   kj::Promise<void> fenceAndFlush(Shard, Term) override;

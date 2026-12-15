@@ -4,7 +4,7 @@
 // guarded root commit. The node has no fixture protocol or test listener.
 #include "data-peer.h"
 #include "node-sessions.h"
-#include "partner-files.h"
+#include "ox-file-peer.h"
 
 #include <kj/filesystem.h>
 #include <sys/socket.h>
@@ -15,10 +15,10 @@ namespace coworkerd::data::probe {
 
 inline const Member partner{"second", 2};
 
-class Receipt: public PartnerIO {
+class Receipt: public FilePeer {
 public:
   Receipt(Database db, Term term, const kj::Directory& directory, const kj::Directory& journal)
-      : db(std::move(db)), term(term), directory(directory), journal(journal), files(journal) {}
+      : FilePeer(journal), db(std::move(db)), term(term), directory(directory), journal(journal) {}
 
   bool complete(bool orphan) const {
     if (!number || prefix != number - 1 || notified == orphan) return false;
@@ -56,12 +56,6 @@ public:
     after = commit.postChecksum;
     return kj::READY_NOW;
   }
-  std::optional<PartnerRecovery> lookup(const PartnerPosition& pos) const override {
-    return files.lookup(pos);
-  }
-  RecoveryPage recover(const std::optional<PartnerScope>& scope, std::string cursor, uint32_t limit) const override {
-    return files.recover(scope, std::move(cursor), limit);
-  }
   kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool notice, uint64_t now) override {
     KJ_REQUIRE(pos.database == db && pos.shard == 0 && pos.term == term && pos.through);
     auto row = files.trim(pos, notice, now);
@@ -83,39 +77,11 @@ public:
     return row;
   }
 
-  // This peer only receives appends and notices. A separate recovery
-  // process can take over the journal after this connection closes.
-  bool admissionClosed() const override { return files.admissionClosed(); }
-  bool fenced(const Shard& shard, Term term) const override { return files.fenced(shard, term); }
-  kj::Promise<void> discardDeleted(PartnerPosition) override { KJ_UNREACHABLE; }
-  kj::Promise<void> settleFailedAppend(PartnerPosition) override {
-    files.reload();
-    return kj::READY_NOW;
-  }
-  kj::Promise<void> closeAdmissionAndFlush() override {
-    files.closeAdmission();
-    return kj::READY_NOW;
-  }
-  kj::Promise<void> fenceAndFlush(Shard shard, Term term) override {
-    files.fence(shard, term);
-    return kj::READY_NOW;
-  }
-  Commit readCommit(const PartnerPosition& pos) const override { return files.read(pos); }
-  kj::Promise<void> ensureHint(AlarmHint) override { KJ_UNREACHABLE; }
-  kj::Promise<void> createSmallLog(FileKey, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<PartnerPage> uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) override {
-    return files.uploadedFor(std::move(shard), term, std::move(cursor), limit);
-  }
-
-protected:
-  PartnerFiles& journalFiles() { return files; }
-
 private:
   Database db;
   Term term;
   const kj::Directory& directory;
   const kj::Directory& journal;
-  PartnerFiles files;
   uint64_t number = 0, after = 0, prefix = 0;
   bool notified = false;
 

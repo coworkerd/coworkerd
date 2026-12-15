@@ -952,7 +952,8 @@ determines placement. A name alone cannot establish that registration.
 
 Each head, fence and closure file starts with the ASCII line `COWPAR01`
 and a line containing its exact file name. Only a head has the following
-six unsigned decimal lines. Every line ends in LF. Append the 32 raw
+six unsigned decimal lines, plus three more for a closed facet.
+Every line ends in LF. Append the 32 raw
 bytes of SHA-256 over all the preceding bytes, including the last LF.
 
 | Line | Field | Meaning |
@@ -963,6 +964,17 @@ bytes of SHA-256 over all the preceding bytes, including the last LF.
 | 6 | Uploaded checksum | Post-checksum at line 4, zero if unknown |
 | 7 | Uploaded page size | Size at line 4 from the exact boundary record, zero if unknown |
 | 8 | Namespace discarded | One after confirmed namespace deletion, otherwise zero. A discarded stream retains its refusal with lines 3–7 zeroed. |
+| 9 | Closure bound | Highest upper bound recorded when the partner closed this facet stream |
+| 10 | Settlement recorded | One if settlement has reached disk, otherwise zero |
+| 11 | Settlement position | Greatest position settled, zero when line 10 is zero |
+
+For a closed facet, even a zero bound is present. Refuse further appends
+and notices. Retain all outstanding frames through closure. Only after
+the worker has settled the writes and synced the settlement may it remove
+those frames. Line 11 then covers at least line 3. A larger closure bound
+blocks finish until line 11 also reaches it. Keep the row in the finish
+roster even after removing the frames. Neither decision advances line 4
+or 5. A confirmed namespace discard resets the head to lines 3–8.
 
 A partner installs the initial head before the first record. Sync the
 record, install it without replacement and sync the directory before
@@ -971,10 +983,10 @@ and sync its directory before returning success or removing any covered
 files. Sync the directory again after removal.
 
 At restart, check the full identity, length and digest of each retained
-commit, the complete suffix above line 4 and the checksum links. The
+commit, the complete unsettled suffix above line 4 and the checksum links. The
 serialized worker can leave one additional record awaiting a head update.
-Require that record's own prefix proof for a jump. A closed gate or term
-fence rules out such unfinished writes. Finish interrupted removals under
+Require that record's own prefix proof for a jump. A closed gate, facet closure
+or term fence rules out such unfinished writes. Finish interrupted removals under
 the durable head. Process clock readings expire at restart, so outstanding
 records are immediately eligible for upload.
 

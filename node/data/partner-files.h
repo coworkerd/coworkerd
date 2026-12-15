@@ -8,6 +8,23 @@
 
 namespace coworkerd::data {
 
+inline void selectPartnerWork(const PartnerIO& io, const std::optional<PartnerScope>& scope, RecoveryPage& page) {
+  // Keep the full inventory for cleanup, point lookups and answer pages.
+  // A confirmed live finish needs work, not a second drain reservation
+  // for a trim-only row. Filter after paging so the cursor still advances
+  // over a whole page of such rows without a longer index lock.
+  if (scope) {
+    auto ns = io.namespaceState(scope->first.namespaceId);
+    if (ns.status == PartnerNamespace::REGISTERED && ns.shardCount) {
+      std::erase_if(page.positions, [&](const PartnerRecovery& row) {
+        return !row.closedThrough && !row.firstRetained && !row.lastRetained &&
+            row.uploadedThrough == row.durable.through &&
+            shardOf(row.durable.database.object.objectId, ns.shardCount) == scope->first.number;
+      });
+    }
+  }
+}
+
 // Private to one serialized file worker. No bucket requests or clocks
 // run here. Pass the first receipt time from the partner's own loop.
 // After an interrupted mutation reload on the same worker before using
@@ -29,6 +46,10 @@ public:
   bool fenced(const Shard&, Term) const;
   void closeAdmission();
   bool admissionClosed() const;
+  // Only after an exact permanent facet mark. These are distinct
+  // serialized worker operations. A close never releases frames.
+  void closeDeleted(const PartnerPosition&);
+  void settleDeleted(const PartnerPosition&);
   void discard(const PartnerPosition&, PartnerNamespace::Status);
 
 private:

@@ -27,4 +27,10 @@ std::optional<PartnerBoundary> stagePartnerPrefix(const Database&, Term, uint64_
     std::span<const std::string> names, ObjectStore&, const kj::File&, kj::WaitScope&,
     const std::function<void()>& live);
 
+// Run on a recovery worker. Never pass it the caller's event loop,
+// store connection or a borrowed listing from an in-flight request.
+std::optional<PartnerBoundary> readPartnerPrefix(ObjectStoreConfig, const std::filesystem::path& scratch,
+    const Database&, Term, uint64_t previous, std::span<const std::string> names,
+    const std::function<void()>& live);
+
 }  // namespace coworkerd::data

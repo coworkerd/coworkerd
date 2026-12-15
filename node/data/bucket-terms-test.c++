@@ -901,6 +901,16 @@ struct FinishDisk final: PartnerIO {
     }
     return PartnerPage{self.nodeId, shard, epoch, {db}, includeFacet ? token : std::string{}};
   }
+  kj::Promise<bool> facetDeleted(Database facet) override {
+    KJ_REQUIRE(includeFacet && facet.object == db.object && facet.number == 19);
+    return false;
+  }
+  kj::Promise<void> closeDeleted(PartnerPosition) override { KJ_UNREACHABLE; }
+  kj::Promise<void> settleDeleted(PartnerPosition) override { KJ_UNREACHABLE; }
+  kj::Promise<PartnerListingPage> listDatabase(Database, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<std::string>) override {
+    KJ_UNREACHABLE;
+  }
   kj::Promise<void> discardDeleted(PartnerPosition) override { KJ_FAIL_REQUIRE("unexpected deletion"); }
   kj::Promise<void> settleFailedAppend(PartnerPosition) override { KJ_FAIL_REQUIRE("unexpected failure"); }
   kj::Promise<void> closeAdmissionAndFlush() override { KJ_FAIL_REQUIRE("unexpected departure"); }

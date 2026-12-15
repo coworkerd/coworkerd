@@ -1,5 +1,7 @@
 #include "open-image.h"
 
+#include <kj/async-io.h>
+#include <fcntl.h>
 #include <set>
 
 namespace coworkerd::data {
@@ -121,6 +123,19 @@ std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term,
   // including every file's adjacent checksums, has verified.
   (void)stage(capture, db, objects, staging, wait, live, nullptr, observe);
   return point;
+}
+
+std::optional<PartnerBoundary> readPartnerPrefix(ObjectStoreConfig config, const std::filesystem::path& scratch,
+    const Database& db, Term term, uint64_t previous, std::span<const std::string> names,
+    const std::function<void()>& live) {
+  live();
+  auto io = kj::setupAsyncIo();
+  ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
+  auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(scratch.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
+  auto staging = directory->createTemporary();
+  auto result = stagePartnerPrefix(db, term, previous, names, objects, *staging, io.waitScope, live);
+  live();
+  return result;
 }
 
 }  // namespace coworkerd::data

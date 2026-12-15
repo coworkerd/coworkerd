@@ -36,6 +36,12 @@ PartnerResult PartnerWorker::run(PartnerMutation mutation) {
       auto row = files.trim(trim->position, trim->notice, trim->now);
       view->publish(files, trim->position);
       return row;
+    } else if (auto* closure = std::get_if<PartnerClosure>(&mutation)) {
+      files.closeDeleted(closure->position);
+      view->publish(files, closure->position);
+    } else if (auto* settlement = std::get_if<PartnerSettlement>(&mutation)) {
+      files.settleDeleted(settlement->position);
+      view->publish(files, settlement->position);
     } else if (auto* discard = std::get_if<PartnerDiscard>(&mutation)) {
       files.discard(discard->position, discard->status);
       view->publish(files, discard->position);
@@ -76,6 +82,14 @@ kj::Promise<void> PartnerDisk::settleFailedAppend(PartnerPosition pos) {
   return queue.submit(PartnerBarrier{std::move(pos)}).ignoreResult();
 }
 
+kj::Promise<void> PartnerDisk::closeDeleted(PartnerPosition pos) {
+  return queue.submit(PartnerClosure{std::move(pos)}).ignoreResult();
+}
+
+kj::Promise<void> PartnerDisk::settleDeleted(PartnerPosition pos) {
+  return queue.submit(PartnerSettlement{std::move(pos)}).ignoreResult();
+}
+
 kj::Promise<void> PartnerDisk::discardDeleted(PartnerPosition pos) {
   auto status = namespaceState(pos.database.object.namespaceId).status;
   KJ_REQUIRE(status == PartnerNamespace::REMOVED || status == PartnerNamespace::MARKED_DELETED,
@@ -114,19 +128,7 @@ std::optional<PartnerRecovery> PartnerDisk::lookup(const PartnerPosition& pos) c
 RecoveryPage PartnerDisk::recover(const std::optional<PartnerScope>& scope,
     std::string cursor, uint32_t limit) const {
   auto page = queue.view->recover(scope, std::move(cursor), limit);
-  // Keep the full inventory for cleanup, point lookups and answer pages.
-  // A confirmed live finish needs work, not a second drain reservation
-  // for a trim-only row. Filter after paging so the cursor still advances
-  // over a whole page of such rows without a longer index lock.
-  if (scope) {
-    auto ns = namespaceState(scope->first.namespaceId);
-    if (ns.status == PartnerNamespace::REGISTERED && ns.shardCount) {
-      std::erase_if(page.positions, [&](const PartnerRecovery& row) {
-        return !row.firstRetained && !row.lastRetained && row.uploadedThrough == row.durable.through &&
-            shardOf(row.durable.database.object.objectId, ns.shardCount) == scope->first.number;
-      });
-    }
-  }
+  selectPartnerWork(*this, scope, page);
   return page;
 }
 Commit PartnerDisk::readCommit(const PartnerPosition& pos) const {

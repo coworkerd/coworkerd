@@ -74,7 +74,7 @@ void run() {
   if (paired) partner.emplace(expected, db, instance, epoch, orphan);
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
-  ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
+  ObjectStore objects(config, io.provider->getNetwork(), io.provider->getTimer());
   KJ_REQUIRE(expected.format == state::integration::FORMAT, "unexpected fixture bucket format");
   state::integration::SetupStore<ObjectStore> reader(objects);
   state::MemberFeatures member{drain ? probe::partner.nodeId : "owner", expected.clusterId, {}};
@@ -113,7 +113,7 @@ void run() {
   };
   if (drain) {
     KJ_REQUIRE(instance == "other", "foreign partner recovery process");
-    probe::drainPartner(db, shard, epoch, expected, objects, wait, check, observe);
+    probe::drainPartner(db, shard, epoch, expected, objects, std::move(config), wait, check, observe);
     return;
   }
 

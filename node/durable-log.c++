@@ -2,6 +2,8 @@
 #include "data/replay-job.h"
 #include "data/owner-files.h"
 #include "data/partner-disk.h"
+#include "data/local-partner.h"
+#include "data/open-image.h"
 #include "durable-root-guard.h"
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
@@ -6839,6 +6841,32 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
       return pool->running() && lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
     });
   });
+}
+
+// Partner verification uses the same bounded worker pool as first
+// open. Cancellation releases the wait but not the active worker slot.
+kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
+    PartnerPosition pos, std::vector<std::string> names) {
+  auto auth = active.at(pos.database.object.namespaceId).authority;
+  KJ_REQUIRE(current(auth) && log.lease && pos.term.generation == WRITE_GENERATION &&
+      pos.shard == shardOf(pos.database.object.objectId, auth.registration.shards));
+  auto tag = "partner/" + databasePrefix(pos.database) + std::to_string(pos.term.number);
+  if (!log.rebuildFileWorkers)
+    log.rebuildFileWorkers = std::make_unique<DurableLog::RebuildFileWorkers>(log.settings.config.rebuildConcurrency);
+  auto result = co_await log.runRebuildFileJob(tag, [auth, lease = log.lease, pool = log.rebuildFileWorkers.get(),
+      pos = std::move(pos), names = std::move(names), config = log.workerStoreConfig,
+      root = log.settings.stackDirectory]() mutable -> std::optional<PartnerImage> {
+    auto live = [&] {
+      KJ_REQUIRE(pool->running() && auth.start.current() &&
+          lease->judge(auth.start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD &&
+          !auth.revocations->isNamespaceDeleted(auth.registration.namespaceId), "lost partner prefix authority");
+    };
+    auto point = readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, names, live);
+    if (!point) return std::nullopt;
+    return PartnerImage{point->image.through, point->checksum, point->image.pageSize};
+  });
+  KJ_REQUIRE(current(auth), "stale partner verification");
+  co_return result;
 }
 
 kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string reason, RebuildRun& run) {

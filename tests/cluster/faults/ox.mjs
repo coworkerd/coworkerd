@@ -265,14 +265,15 @@ export async function oxTakeover(binary, keys, { port, bucket, accessKey, secret
     expected.push(
       { kind: 'cut', ...db, ...old, first: '1', last: '1', previousCut: null },
       { kind: 'small-log', ...db, ...old, first: '1', last: '1' },
-      { kind: 'cut', ...db, ...next, first: '2', last: '2', previousCut: old },
-      { kind: 'hint', ...shard, objectId, ...old, commit: '1', dueUnixMs: '0' },
+      { kind: 'small-log', ...db, ...old, first: '2', last: '2' },
+      { kind: 'cut', ...db, ...next, first: '3', last: '3', previousCut: old },
+      { kind: 'hint', ...shard, objectId, ...old, commit: '2', dueUnixMs: '0' },
       { kind: 'hint', ...shard, objectId, ...next, commit: '0', dueUnixMs: '0' });
   }
   assert.equal(records.length, expected.length, 'unexpected takeover key count');
   for (const entry of expected) {
     assert.deepEqual(records.find(({ parsed }) => parsed?.kind === entry.kind &&
-      parsed.term === entry.term && parsed.objectId === entry.objectId)?.parsed, entry);
+      parsed.term === entry.term && parsed.objectId === entry.objectId && parsed.first === entry.first)?.parsed, entry);
   }
   return records;
 }
