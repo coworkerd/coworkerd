@@ -581,6 +581,13 @@ if the partner received a record for C before one for B but the scan
 lists B first, start B then C. The partner can resume from a stable
 cursor after a restart without keeping a separate record of receipt order.
 
+When scans overlap, the first scan to queue each upload for a closed
+term fixes its place. Later scans join queued or running work without
+moving it, queuing it again or starting it twice. Never wait for a
+future scan. For example, a background scan queues C then B while all
+slots are busy. A scan for that shard and term then lists B before C.
+C keeps its place ahead of B.
+
 Within one database, follow the chain order in section 4.1. As soon as
 publication of the preceding file is proven and a slot is available,
 start the next upload even if the local trim or its reply is pending.
