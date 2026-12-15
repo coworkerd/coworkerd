@@ -360,17 +360,45 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   auto served = std::make_shared<bool>(false);
   auto current = [served, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
       slot = std::weak_ptr(request.slot), selected = *owner, local = local, eligible = eligible,
-      shard = shard, db, term] {
+      shard = shard, db, term](bool admitting) {
     auto control = weak.lock();
     auto open = grant.lock();
     auto active = slot.lock();
-    return *served && control && open && !open->draining && active && control->peers.ready(local) && eligible() &&
+    return *served && control && open && (!admitting || !open->draining) && active &&
+        control->peers.ready(local) && eligible() &&
         open->cuts.owns(db, term) && active->openAndLeased(term) &&
         control->dispatch.alarm(selected, shard, term, db.object, selected.registration.tenantId);
   };
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
-      node->peers.bucket(), std::move(current)};
+      node->peers.bucket(), [current] { return current(true); }};
   image.facet = request.facet;
+  image.attachOwner = [access = std::shared_ptr<NodeGrant>(
+      new NodeGrant(node, shard, local, objects, eligible, record)),
+      capture = std::weak_ptr(job), attached = std::make_shared<bool>(false), current, served,
+      staged, held, term, facet = request.facet](OwnerIO& io, NodeUploadBudget& budget,
+          PendingLimits limits, UploadPolicy policy, PublicationHooks hooks) {
+    auto opening = capture.lock();
+    KJ_REQUIRE(!*attached && !*served && opening && opening->current() && access->live() &&
+        !held->draining && held->cuts.owns(opening->db, term), "obsolete or duplicate owner attachment");
+    *attached = true;
+    // A partner change stops confirmations synchronously. Keep the old
+    // owner's publication authority until its uploads have settled.
+    auto authorized = [current] { return current(false); };
+    hooks.latest = [access, held, term, authorized](Term target) -> kj::Promise<bool> {
+      if (target != term || !authorized()) co_return false;
+      auto store = access->terms({.live = authorized});
+      auto& shard = access->shard;
+      if (!co_await store.active(shard) ||
+          co_await readRetirement(access->objects, access->local.nodeId, access->node->peers.bucket().format))
+        co_return false;
+      if (co_await store.start(shard, term.number) != Start::OPEN ||
+          co_await store.release(shard, term.number)) co_return false;
+      co_return co_await store.latest(shard) == held->winner && authorized();
+    };
+    return std::make_unique<OwnerStream>(staged->history, held->winner, facet, held->cuts,
+        access->objects, access->node->peers.bucket(), io, budget, limits, policy,
+        std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized));
+  };
   co_await request.prepare(std::move(image), job->directory.objects);
   KJ_REQUIRE(admitted(), "lost database while preparing local storage");
   request.slot->save(verifiedPosition(staged->history));

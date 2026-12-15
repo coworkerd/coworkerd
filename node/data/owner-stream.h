@@ -14,7 +14,8 @@ public:
   OwnerStream(const VerifiedHistory& image, TermRecord record, std::optional<FacetName> name,
       ShardOpenings& holder, ObjectStore& objects, const state::Bucket& expected,
       OwnerIO& io, NodeUploadBudget& budget, PendingLimits limits, UploadPolicy policy,
-      PublicationHooks hooks, RecoveredImage recovered, std::span<const ListedObject> capture)
+      PublicationHooks hooks, RecoveredImage recovered, std::span<const ListedObject> capture,
+      std::function<bool()> authority = {})
       : store(makeUploadStore(objects, state::formatOnlyBody(expected.format))),
         registered(io, objects, expected.format, holder, image.database(), record, name, hooks.latest),
         log(image.database(), record, recovered.database, std::move(recovered.sidecar), limits,
@@ -41,6 +42,7 @@ public:
       }
     }
     source.firstOpen(writer, logs, image.plan());
+    registered.requireAuthority(std::move(authority));
   }
   KJ_DISALLOW_COPY_AND_MOVE(OwnerStream);
   OwnerLog& owner() { return log; }

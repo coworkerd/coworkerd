@@ -29,7 +29,7 @@ void reject(F f) {
 }
 
 struct Disk final: OwnerIO {
-  bool live = true;
+  bool live = true, highest = true;
   std::optional<LiveFacet> registration;
   std::map<uint64_t, PublicationPoint> points;
   std::vector<kj::Own<kj::PromiseFulfiller<void>>> flushes;
@@ -62,12 +62,17 @@ struct Disk final: OwnerIO {
       KJ_REQUIRE(points.contains(n), "not admitted by the owner");
       return points.at(n);
     },
-      {}, {}, [](Term) -> kj::Promise<bool> { return true; }, {}};
+      {}, {}, [&](Term epoch) -> kj::Promise<bool> { return highest && epoch == term; }, {}};
   }
 };
 
 struct Writer {
   std::vector<File> cuts;
+  unsigned uploads = 0;
+  kj::Promise<void> upload(FileKey, std::vector<File>) {
+    ++uploads;
+    co_return;
+  }
   void firstOpen(std::span<const ListedObject>, const ReadPlan& plan) { cuts = plan.cutChain; }
 };
 
@@ -654,6 +659,24 @@ void switchWriter(Stream& s, Uploader& writer, Answers& store, kj::WaitScope& wa
       "missing upload or new confirmation after stop");
 }
 
+void drainAuthority(kj::WaitScope& wait) {
+  Stream idle;
+  idle.open();
+  idle.owner.stopConfirming();
+  idle.source.drain(idle.writer, 0).wait(wait);
+  expect(idle.owner.drained() && !idle.disk.registration && !idle.writer.uploads,
+      "required registration for an idle facet");
+  Stream s;
+  s.open();
+  auto answer = s.append(1);
+  s.disk.flushes.at(0)->fulfill();
+  expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing local registration");
+  s.owner.stopConfirming();
+  s.disk.highest = false;
+  reject([&] { s.source.drain(s.writer, 1).wait(wait); });
+  expect(!s.writer.uploads && !s.owner.drained(), "sent a stopped owner's log under a newer term");
+}
+
 void pendingFlush(kj::WaitScope& wait) {
   Stream s;
   Answers answers;
@@ -674,5 +697,6 @@ int main() {
   verifyRegistration(wait);
   retryRegistration(wait);
   pendingFlush(wait);
+  drainAuthority(wait);
   kernelWrites(wait);
 }

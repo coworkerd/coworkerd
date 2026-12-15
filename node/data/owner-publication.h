@@ -69,8 +69,12 @@ public:
     // An idle facet has no registration task and needs no publication.
     if (last == through && log.drained() && cutAnswered(db, term)) co_return;
     KJ_REQUIRE(prefixInBucket(db, term, through) && last >= through);
-    if (last > through)
-      co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
+    if (last > through) {
+      KJ_REQUIRE(co_await latest(term), "superseded owner before drain");
+      // A concurrent upload may have settled part of this range.
+      if (last > through)
+        co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
+    }
     KJ_REQUIRE(through == last && log.drained(), "incomplete owner drain");
   }
 

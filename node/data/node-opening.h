@@ -1,6 +1,6 @@
 #pragma once
 
-#include "facet-registry.h"
+#include "owner-stream.h"
 #include "replay-job.h"
 
 namespace coworkerd::data {
@@ -18,6 +18,12 @@ struct NodeImage {
   std::function<bool()> writerCurrent;
   std::shared_ptr<bool> writerBound = std::make_shared<bool>(false);
   std::optional<FacetName> facet = {};
+  // Called at most once in prepare. The node supplies the original
+  // listing, database, owner, bucket and live authority. The local I/O
+  // and node budget outlive the stream.
+  using Attach = std::function<std::unique_ptr<OwnerStream>(
+      OwnerIO&, NodeUploadBudget&, PendingLimits, UploadPolicy, PublicationHooks)>;
+  Attach attachOwner = {};
 };
 
 // One local slot per database. Concurrent callers share its first open.

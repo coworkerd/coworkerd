@@ -527,8 +527,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
   kj::Maybe<kj::Own<kj::ReadableFile>> empty;
   std::optional<probe::Delivery> delivery;
-  std::optional<OwnerStream> stream;
-  auto terms = grant.terms({});
+  std::unique_ptr<OwnerStream> stream;
   auto prepare = [&](NodeImage opening, std::span<const ListedObject> listing) -> kj::Promise<void> {
     KJ_REQUIRE(!opening.writerCurrent());
     auto& result = opening.image;
@@ -543,15 +542,12 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       empty = kj::mv(file);
       delivery.emplace(*slot, directory, *KJ_ASSERT_NONNULL(empty), OpenObserve{},
           PublicationPoint{{db, term, 0, meta.pageSize, 0}, 0});
-      PublicationHooks hooks{};
-      hooks.latest = [&](Term current) -> kj::Promise<bool> {
-        if (current != term || !grant.live() || !co_await terms.active(scope)) co_return false;
-        if (co_await terms.latest(scope) != initial->winner || co_await terms.release(scope, term.number))
-          co_return false;
-        co_return co_await terms.start(scope, term.number) == Start::OPEN && grant.live();
+      auto attach = [&] {
+        return opening.attachOwner(*delivery, *budget, defaultPendingLimits(1000), policy, {});
       };
-      stream.emplace(result->history, opening.winner, std::nullopt, *opening.holder, objects, opening.expected,
-          *delivery, *budget, defaultPendingLimits(1000), policy, std::move(hooks), result->recovered, listing);
+      stream = attach();
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)attach(); }) != kj::none);
+      KJ_REQUIRE(std::get<Refusal>(stream->owner().reserve(1)) == Refusal::TERM_INACTIVE);
       initial = std::move(opening);
     } else {
       KJ_REQUIRE(meta.through == 2 && meta.pageCount > 1 && meta.checksum == published && listing.size() == 2);
@@ -583,6 +579,9 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       preparations == 1 && serves == 1 && attempts == 1);
 
   KJ_REQUIRE(initial->writerCurrent());
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    (void)initial->attachOwner(*delivery, *budget, defaultPendingLimits(1000), policy, {});
+  }) != kj::none);
   if (writer) {
     // The kernel has one private control socket and sends the actual
     // shipper messages on a separate socket. No files mediate admission.

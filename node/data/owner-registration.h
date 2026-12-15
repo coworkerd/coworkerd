@@ -21,6 +21,10 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(RegisteredOwner);
 
+  // Install after synchronous firstOpen, before the stream can escape
+  // to a caller. A prepared stream cannot admit until its slot is served.
+  void requireAuthority(std::function<bool()> check) { authorized = std::move(check); }
+
   PublicationHooks bind(PublicationHooks hooks) {
     hooks.registration = [this]() -> std::optional<LiveFacet> {
       if (!verified || !current()) return {};
@@ -101,10 +105,11 @@ private:
   TermRecord record;
   std::optional<FacetName> name;
   std::function<kj::Promise<bool>(Term)> latest;
+  std::function<bool()> authorized;
   bool verified = false;
 
   bool current() const {
-    return holder.owns(db, term) && disk.openAndLeased(record);
+    return (!authorized || authorized()) && holder.owns(db, term) && disk.openAndLeased(record);
   }
   [[noreturn]] static void mismatch() {
     auto error = KJ_EXCEPTION(FAILED, "facet replaced or permanently deleted");
