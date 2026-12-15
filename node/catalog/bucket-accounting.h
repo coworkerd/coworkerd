@@ -28,23 +28,9 @@ public:
   // historicalUsage owns the continuation guard across all pages. Keep
   // just this page, even when retired nodes outnumber selected rows.
   kj::Promise<std::optional<NodeListing>> retentionNodes(std::string after) final {
-    const auto root = state::nodesPrefix();
     try {
-      auto page = co_await objects.listPage(root, 1000, std::move(after), "/");
-      if (page.objects.size() + page.commonPrefixes.size() > 1000) co_return std::nullopt;
-      for (const auto& entry: page.objects) {
-        if (!entry.key.starts_with(root) || entry.key.find('/', root.size()) != std::string::npos)
-          co_return std::nullopt;
-      }
-      NodeListing result;
-      result.nodes.reserve(page.commonPrefixes.size());
-      for (const auto& prefix: page.commonPrefixes) {
-        auto id = state::parseNodePrefix(prefix);
-        if (!id) co_return std::nullopt;
-        result.nodes.push_back(std::move(*id));
-      }
-      result.next = std::move(page.nextToken);
-      co_return std::move(result);
+      auto page = co_await state::readUsageNodes(objects, std::move(after));
+      co_return NodeListing{std::move(page.nodes), std::move(page.next)};
     } catch (const kj::Exception&) {
       co_return std::nullopt;
     }

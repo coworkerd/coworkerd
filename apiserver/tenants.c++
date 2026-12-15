@@ -4,6 +4,7 @@
 // sums, and once a day removes past their retention (a node removes its own; these are the ones of the nodes that left).
 #include "control.h"
 #include "object-state.h"
+#include "state/usage-response.h"
 #include "support.h"
 
 #include <capnp/compat/json.h>
@@ -11,8 +12,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
@@ -688,38 +691,16 @@ kj::Promise<ApiAnswer> usage(ObjectStore& storage, UsageCache& cache, std::optio
       }
     }
   }
-  struct Sum { UsageCounts counts; uint64_t rows = 0; std::set<std::string> nodes; };
-  std::map<std::pair<std::string, std::string>, Sum> sums;  // (hour, tenant)
-  Sum total;
+  control::UsageResponse answer(tenant, from, to, std::move(ids));
   for (const auto& object : wanted) {
     auto found = cache.objects.find(object.key);
     if (found == cache.objects.end()) continue;
     const auto& stored = found->second.second;
     // An object names the node and the hour of its key.
     if (stored.nodeId != object.node || nodeUsageKey(stored.nodeId, stored.hour) != object.key) continue;
-    for (const auto& [name, counts] : stored.tenants) {
-      if (tenant && name != *tenant) continue;
-      for (auto* sum : {&sums[{stored.hour, name}], &total}) {
-        sum->counts.add(counts);
-        ++sum->rows;
-        sum->nodes.insert(stored.nodeId);
-      }
-    }
+    answer.add(stored);
   }
-  auto fields = [](const Sum& sum) {
-    return usageCountsFields(sum.counts) + ",\"nodes\":" + std::to_string(sum.nodes.size()) + ",\"nodeRows\":" + std::to_string(sum.rows);
-  };
-  std::string out = "{" + (tenant ? "\"tenant\":" + quote(*tenant) + "," : std::string()) + "\"from\":" + std::to_string(from) +
-      ",\"to\":" + std::to_string(to) + ",\"by\":\"hour\",\"nodes\":[";
-  size_t n = 0;
-  for (const auto& id : ids) out += (n++ ? "," : "") + quote(id);
-  out += "],\"rows\":[";
-  size_t index = 0;
-  for (const auto& [key, sum] : sums) {
-    out += std::string(index++ ? "," : "") + "{\"hour\":" + quote(key.first) + ",\"startUnixMs\":" +
-        std::to_string(usageHourStartMs(key.first)) + (tenant ? std::string() : ",\"tenant\":" + quote(key.second)) + "," + fields(sum) + "}";
-  }
-  co_return ApiAnswer::ok(out + "],\"total\":{" + fields(total) + "}}");
+  co_return answer.finish();
 }
 
 kj::Promise<UsageCleanup> cleanUsage(ObjectStore& storage, uint32_t retentionHours, uint64_t nowUnixMs) {
@@ -746,3 +727,79 @@ std::string UsageCleanup::json() const {
 }
 
 }  // namespace coworkerd
+
+namespace coworkerd::control {
+namespace {
+void accumulate(UsageCounts& sum, const UsageCounts& counts) {
+  constexpr auto max = std::numeric_limits<uint64_t>::max();
+  requireStorage(counts.requests <= max - sum.requests && counts.logLines <= max - sum.logLines &&
+      counts.egressBytes <= max - sum.egressBytes && counts.cpuMs >= 0 && counts.isolateMs >= 0 &&
+      std::isfinite(sum.cpuMs + counts.cpuMs) && std::isfinite(sum.isolateMs + counts.isolateMs),
+      "invalid usage total");
+  sum.add(counts);
+}
+}  // namespace
+
+UsageResponse::UsageResponse(std::optional<std::string> tenant, uint64_t from, uint64_t to,
+    std::set<std::string> nodes)
+    : tenant(std::move(tenant)), from(from), to(to), first(usageHour(from)), last(usageHour(to - 1)),
+      nodes(std::move(nodes)) {}
+
+bool UsageResponse::inRange(const std::string& hour, const std::string& name) const {
+  return includes(hour) && (!tenant || *tenant == name);
+}
+
+void UsageResponse::add(const NodeUsageHour& hour) {
+  nodes.insert(hour.nodeId);
+  for (const auto& [name, counts]: hour.tenants) {
+    if (!inRange(hour.hour, name)) continue;
+    auto& sum = hours[{hour.hour, name}];
+    requireStorage(sum.nodes.insert(hour.nodeId).second, "duplicate usage contribution");
+    accumulate(sum.counts, counts);
+    ++sum.rows;
+  }
+}
+
+void UsageResponse::unproven(const std::string& hour, const std::string& name) {
+  if (inRange(hour, name)) hours[{hour, name}].incomplete = true;
+}
+
+void UsageResponse::bound(const std::string& node, const std::string& firstRetained) {
+  nodes.insert(node);
+  observed.insert(node);
+  greatestBound = std::max(greatestBound, firstRetained);
+}
+
+ApiAnswer UsageResponse::finish() const {
+  using json::quote;
+  auto fields = [](const Sum& sum, bool incomplete) {
+    std::string out;
+    if (sum.rows) out = usageCountsFields(sum.counts) + ",";
+    else if (incomplete) out = "\"unavailable\":true,";
+    return out + "\"complete\":" + (incomplete ? "false" : "true") +
+        ",\"nodes\":" + std::to_string(sum.nodes.size()) + ",\"nodeRows\":" + std::to_string(sum.rows);
+  };
+  std::string out = "{" + (tenant ? "\"tenant\":" + quote(*tenant) + "," : std::string()) +
+      "\"from\":" + std::to_string(from) + ",\"to\":" + std::to_string(to) +
+      ",\"by\":\"hour\",\"nodes\":[";
+  size_t n = 0;
+  for (const auto& id: nodes) out += (n++ ? "," : "") + quote(id);
+  out += "],\"rows\":[";
+  Sum total;
+  n = 0;
+  for (const auto& [key, sum]: hours) {
+    const bool incomplete = sum.incomplete || key.first < greatestBound;
+    out += std::string(n++ ? "," : "") + "{\"hour\":" + quote(key.first) + ",\"startUnixMs\":" +
+        std::to_string(usageHourStartMs(key.first)) + (tenant ? std::string() : ",\"tenant\":" + quote(key.second)) +
+        "," + fields(sum, incomplete) + "}";
+    // Decision 125. A missing count affects completeness, never the sum.
+    total.incomplete |= incomplete;
+    if (!sum.rows) continue;
+    accumulate(total.counts, sum.counts);
+    total.rows += sum.rows;
+    total.nodes.insert(sum.nodes.begin(), sum.nodes.end());
+  }
+  return ApiAnswer::ok(out + "],\"total\":{" + fields(total, total.incomplete) + "}}");
+}
+
+}  // namespace coworkerd::control

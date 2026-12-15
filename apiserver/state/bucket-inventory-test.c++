@@ -1,8 +1,11 @@
 #include "bucket-inventory.h"
 #include "bucket-test-support.h"
 
+#include <capnp/message.h>
+
 #include <array>
 #include <functional>
+#include <limits>
 #include <map>
 #include <stdexcept>
 
@@ -70,6 +73,15 @@ struct Store {
   }
   std::optional<LegacyUsageProof> proof;
   std::vector<std::string> proofs, bounds;
+  std::map<std::string, ObjectListingPage> directories{{"", {}}};
+  std::vector<std::string> nodeTokens;
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
+      std::string delimiter) {
+    check(prefix == nodesPrefix() && limit == 1000 && delimiter == "/", "invalid node discovery");
+    nodeTokens.push_back(token);
+    if (!directories.contains(token) || nodeTokens.size() > 8) failStorage("cannot discover usage nodes");
+    co_return directories.at(token);
+  }
   std::string sealOnProof;
   std::function<kj::Promise<ObjectListingPage>(std::string, uint32_t, std::string)> lookup;
   std::map<std::string, CodeObject> objects;
@@ -487,6 +499,112 @@ void usage(kj::WaitScope& wait) {
       "an unavailable hour reached the summing visitor");
 }
 
+void rangeResponse(kj::WaitScope& wait) {
+  const std::string hour = "2026-01-01T05", next = "2026-01-01T06";
+  const auto from = usageHourStartMs(hour), middle = usageHourStartMs(next), to = middle + 3600000;
+  Store s;
+  s.expected = "x";
+  s.directories = {{"", {{}, {nodePrefix("a")}, "more"}}, {"more", {{}, {nodePrefix("departed")}}}};
+  auto read = [&](uint64_t start, uint64_t end) {
+    s.visits.clear();
+    s.bounds.clear();
+    s.nodeTokens.clear();
+    Pass pass(s);
+    return pass.source.usageAnswer(TenantScope{"x"}, "x", start, end, {"a"}, 2).wait(wait);
+  };
+  auto fields = [](json::Json::Reader value, int count, bool complete) {
+    check(json::field(value, "complete").isBoolean() && json::boolean(value, "complete") == complete,
+        "wrong completeness in usage response");
+    auto requests = json::field(value, "requests");
+    if (count < 0) {
+      for (auto field: {"requests", "cpuMs", "egressBytes", "logLines", "isolateMs"})
+        check(json::field(value, field).isNull(), "fabricated a usage count");
+      check(json::boolean(value, "unavailable") == !complete, "incorrect unavailable mark");
+    } else {
+      check(requests.isNumber() && requests.getNumber() == count && json::field(value, "unavailable").isNull() &&
+          json::field(value, "cpuMs").getNumber() == count * 0.5 &&
+          json::field(value, "isolateMs").getNumber() == count * 0.25 &&
+          json::field(value, "logLines").getNumber() == count * 2 &&
+          json::field(value, "egressBytes").getNumber() == count * 3,
+          "incorrect sum or unavailable mark on proven counts");
+    }
+  };
+  auto verify = [&](uint64_t start, uint64_t end, int total, bool complete,
+                    std::vector<std::tuple<std::string, int, bool>> expected) {
+    auto reply = read(start, end);
+    check(reply.status == 200, "failed to return a completed history");
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(reply.body.data(), reply.body.size()), root);
+    auto rows = json::field(root, "rows").getArray();
+    check(rows.size() == expected.size() && json::text(root, "tenant") == "x", "wrong scope or rows");
+    for (size_t i = 0; i < expected.size(); ++i) {
+      auto& [time, count, proven] = expected[i];
+      check(json::text(rows[i], "hour") == time, "wrong UTC order");
+      fields(rows[i], count, proven);
+    }
+    fields(json::field(root, "total"), total, complete);
+  };
+  auto failure = [&] {
+    auto reply = read(from, to);
+    check(reply.status == 503 && reply.code == "STORAGE_UNAVAILABLE" && reply.body.empty(),
+        "a failed history exposed a range total");
+  };
+  check(read(from, from).status == 400 && s.visits.empty(), "empty interval reached storage");
+  check(read(from, from + 366ull * 86400000 + 1).status == 400 && s.visits.empty(), "oversize interval");
+  auto counts = [](uint64_t n) { return UsageCounts{n, 2 * n, 3 * n, n * 0.5, n * 0.25}; };
+  for (bool reverse: {false, true}) {
+    NodeUsageHour two{"b", hour, 1, {{"x", counts(2)}}}, eight{"b", next, 1, {{"x", counts(8)}}};
+    RawUsage::Row five{{"a", hour, "x"}, 1, counts(5)};
+    RawUsage first{{two}, {five}, {}}, second{{eight}, {}, {}};
+    s.hours = {{"", reverse ? second : first}, {"more", reverse ? first : second}};
+    s.hours[""].next = "more";
+    auto& h = s.hours[reverse ? "more" : ""];
+    auto& later = s.hours[reverse ? "" : "more"];
+    s.unproven = "x";
+    verify(from, to, 5, false, {{hour, 5, false}, {next, -1, false}});
+    verify(middle, to, -1, false, {{next, -1, false}});
+    verify(from, middle, 5, false, {{hour, 5, false}});
+    h.legacy.clear();
+    verify(from, to, 5, false, {{hour, 5, true}, {next, -1, false}});
+    h.legacy.push_back(two);
+    later.rows.push_back({{"b", next, "x"}, 1, counts(8)});
+    verify(from, to, 13, false, {{hour, 5, false}, {next, 8, true}});
+    s.unproven.clear();
+    verify(from, to, 15, true, {{hour, 7, true}, {next, 8, true}});
+    check(s.nodeTokens == std::vector<std::string>{"", "more"} &&
+        std::count(s.bounds.begin(), s.bounds.end(), usageRetentionPrefix("a")) == 1,
+        "did not complete discovery or rechecked a prior observation");
+    s.sealed = next;
+    verify(from, to, 15, false, {{hour, 7, false}, {next, 8, true}});
+    s.sealed.clear();
+    later.rows.front().counts.requests = std::numeric_limits<uint64_t>::max();
+    failure();
+    later.rows.front().counts = counts(8);
+    later.rows.front().counts.cpuMs = -1;
+    failure();
+    later.rows.front().counts = {};
+    verify(middle, to, 0, true, {{next, 0, true}});
+    // Sealing the earlier contribution entirely removes its mark.
+    h.legacy.clear();
+    h.rows.front().id.node = "departed";
+    s.sealed = next;
+    verify(from, to, 0, true, {{next, 0, true}});
+    verify(from, middle, -1, true, {});
+    s.sealed.clear();
+    s.hours[""].next = "lost";
+    failure();
+    s.hours[""].next = "more";
+    s.directories["more"].nextToken = "lost";
+    failure();
+    s.directories["more"].nextToken.clear();
+    verify(from, to, 5, true, {{hour, 5, true}, {next, 0, true}});
+  }
+  s.directories = {{"", {{}, {}, "A"}}, {"A", {{}, {}, "B"}}, {"B", {{}, {}, "A"}}};
+  failure();
+  check(s.nodeTokens == std::vector<std::string>{"", "A", "B"}, "followed a repeated node token");
+}
+
 // Shared storage outlives membership, the ledger and each inventory pass.
 struct Markers {
   const std::string node = "departed", five = "2026-01-01T05", six = "2026-01-01T06", seven = "2026-01-01T07";
@@ -818,6 +936,7 @@ int main() {
   kj::WaitScope wait(loop);
   pages(wait);
   usage(wait);
+  rangeResponse(wait);
   retention(wait);
   usageBudget(wait);
   maintenance(wait);

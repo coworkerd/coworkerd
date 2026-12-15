@@ -5,8 +5,35 @@
 #include "tenancy.h"
 
 #include <utility>
+#include <vector>
 
 namespace coworkerd::state {
+
+struct UsageNodePage {
+  std::vector<std::string> nodes;
+  std::string next;
+};
+
+// The caller guards the continuation for the entire scan and checks it
+// before acting on any entry. Include nodes with only a retention marker.
+template <typename Objects>
+kj::Promise<UsageNodePage> readUsageNodes(Objects& objects, std::string after) {
+  const auto root = nodesPrefix();
+  auto page = co_await objects.listPage(root, 1000, std::move(after), "/");
+  requireStorage(page.objects.size() + page.commonPrefixes.size() <= 1000, "oversized usage node page");
+  for (const auto& entry: page.objects)
+    requireStorage(entry.key.starts_with(root) && entry.key.find('/', root.size()) == std::string::npos,
+        "invalid usage directory entry");
+  UsageNodePage result;
+  result.nodes.reserve(page.commonPrefixes.size());
+  for (const auto& prefix: page.commonPrefixes) {
+    auto id = parseNodePrefix(prefix);
+    requireStorage(id.has_value(), "invalid usage node prefix");
+    result.nodes.push_back(std::move(*id));
+  }
+  result.next = std::move(page.nextToken);
+  co_return std::move(result);
+}
 
 // §12, decision 116. Only a confirmed miss leaves a tie unresolved.
 // A failed read invalidates the query, even if a later sweep would

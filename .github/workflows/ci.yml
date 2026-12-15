@@ -47,7 +47,7 @@ jobs:
                   # A cluster case compares this page with the product.
                   docs/guide/compat.md) code=true; break 2 ;;
                   docs/*|*.md) ;;
-                  node/data/*|common/state/*|apiserver/state/*) code=modules ;;
+                  node/data/*|common/state/*) code=modules ;;
                   *) code=true; break 2 ;;
                 esac
               done

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "tenant-inventory.h"
+#include "usage-response.h"
 #include "state/usage-history.h"
 #include "state/usage-retention.h"
 
@@ -46,6 +47,43 @@ public:
       : storage(storage), reader(reader), jobs(jobs), usageSlots(usageSlots) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketInventory);
 
+  // Run one authorized pass. Never expose earlier sums if a later page,
+  // exact reread or retention check fails. The caller supplies member IDs
+  // for the response only. Membership does not restrict the bucket walk.
+  kj::Promise<ApiAnswer> usageAnswer(InventoryAccess access, std::optional<std::string> tenant,
+      uint64_t from, uint64_t to, std::set<std::string> members, uint32_t limit = 1000) {
+    if (to <= from || to - from > 366ull * 24 * 3600 * 1000)
+      co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid usage range");
+    KJ_REQUIRE(!answer && !hours, "inventory pass already started");
+    UsageResponse result(tenant, from, to, std::move(members));
+    answer = &result;
+    KJ_DEFER(answer = nullptr);
+    try {
+      TenantInventory inventory(*this, limit);
+      co_await inventory.history(std::move(access), tenant, [&](const NodeUsageHour& hour) {
+        result.add(hour);
+        return kj::READY_NOW;
+      });
+      // Do not reclassify an already checked node using a later seal.
+      auto& objects = storage.usageObjects();
+      state::UsageRetention retention(objects);
+      ListingProgress guard(ListingProgress::Scope::INCREMENTAL);
+      std::string token;
+      do {
+        auto page = co_await state::readUsageNodes(objects, std::move(token));
+        guard.advance(page.next);
+        for (const auto& node: page.nodes) {
+          if (!result.checked(node)) result.bound(node, co_await retention.read(node));
+        }
+        token = std::move(page.next);
+      } while (!token.empty());
+      co_return result.finish();
+    } catch (const kj::Exception& e) {
+      if (!isStorageFailure(e)) throw;
+      co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot read usage history");
+    }
+  }
+
   kj::Promise<std::optional<state::Manifest>> read(std::string id) override {
     return reader.read(std::move(id));
   }
@@ -76,11 +114,13 @@ public:
           "incomplete or oversized usage page");
       raw.advance(page->next);
       for (auto& hour: page->legacy) {
+        if (answer && !answer->includes(hour.hour)) continue;
         for (auto& [id, counts]: hour.tenants) {
           batch.observe({hour.nodeId, hour.hour}, id, 0, hour.updatedAtUnixMs, counts);
         }
       }
       for (auto& row: page->rows) {
+        if (answer && !answer->includes(row.id.hour)) continue;
         requireStorage(row.revision != 0, "invalid usage revision");
         batch.observe({row.id.node, row.id.hour}, row.id.tenant, row.revision, 0, row.counts);
       }
@@ -132,6 +172,7 @@ public:
       if (node != hour.key.nodeId) {
         node = hour.key.nodeId;
         cutoff = co_await retention.read(node);
+        if (answer) answer->bound(node, cutoff);
       }
       hour.expired = hour.key.hour < cutoff;
     }
@@ -141,7 +182,8 @@ public:
       for (const auto& [tenant, best]: hour.tenants) {
         requireStorage(!best.revision || !best.conflict, "conflicting usage revision");
         if (!best.revision && !best.proven) {
-          storage.unprovenUsage(hour.key, tenant);
+          if (answer) answer->unproven(hour.key.hour, tenant);
+          else storage.unprovenUsage(hour.key, tenant);
           continue;
         }
         resolved.updatedAtUnixMs = std::max(resolved.updatedAtUnixMs, best.time);
@@ -228,6 +270,7 @@ private:
   Reader& reader;
   Jobs& jobs;
   size_t usageSlots;
+  UsageResponse* answer = nullptr;
   std::optional<ListingProgress> tenants, hours;
 
   static std::string usageName(const state::HourlyUsageKey& key) {
