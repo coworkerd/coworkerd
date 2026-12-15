@@ -36,11 +36,13 @@ struct Files {
   unsigned scans = 0, probes = 0, pages = 0;
   std::vector<File> opened;
   bool changed = false, unstable = false, cycle = false, partial = false;
-  unsigned deletedAt = 0;
+  unsigned deletedAt = 0, uncertainAt = 0;
 
-  kj::Promise<bool> exists(std::string name) {
+  kj::Promise<ObjectResponse> get(std::string name) {
     expect(name == key(FacetKey{db, true}), "wrong permanent mark");
-    return ++probes == deletedAt;
+    if (++probes == deletedAt) co_return ObjectResponse{200, "{}"};
+    if (probes == uncertainAt) co_return ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"};
+    co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor) {
     expect(prefix == databasePrefix(db), "wrong listing prefix");
@@ -179,6 +181,9 @@ void replay(kj::WaitScope& wait) {
   expect(gap.scans == 3 && gap.opened.empty(), "did not rescan a gap");
   auto duplicate = refuse([](auto& f, auto&) { f.items.push_back(listed({File::CUT, 3, 3, next})); });
   expect(duplicate.scans == 2 && duplicate.opened.empty(), "treated duplicate cut as a gap");
+  auto missing = refuse([](auto& f, auto&) { f.uncertainAt = 1; });
+  auto vanished = refuse([](auto& f, auto&) { f.uncertainAt = 2; });
+  expect(!missing.scans && vanished.opened.size() == 3, "accepted an uncertain facet before or after replay");
   auto before = refuse([](auto& f, auto&) { f.deletedAt = 1; });
   auto after = refuse([](auto& f, auto&) { f.deletedAt = 2; });
   expect(!before.scans && after.opened.size() == 3, "wrong deletion checks");

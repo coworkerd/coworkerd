@@ -1,5 +1,6 @@
 #pragma once
 
+#include "facet-marker.h"
 #include "state/bucket-marker.h"
 #include "keys.h"
 #include "object-store.h"
@@ -150,7 +151,7 @@ private:
       KJ_REQUIRE(it != scan.parents.end(), "missing or deleted parent facet");
       checkLive();
       auto path = key(FacetKey{{object, number}, true});
-      auto marked = co_await objects.exists(std::move(path));
+      auto marked = co_await facetMarkerPresent(objects, std::move(path));
       checkLive();
       KJ_REQUIRE(!marked, "facet was deleted");
       number = it->second;

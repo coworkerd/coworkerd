@@ -1,5 +1,6 @@
 #pragma once
 
+#include "facet-marker.h"
 #include "state/bucket-marker.h"
 #include "lazy-open.h"
 #include "upload-pruning.h"
@@ -162,7 +163,7 @@ public:
 
   kj::Promise<bool> facetIntentPresent(FacetIntentKey request) override {
     checkIntent(request);
-    auto present = co_await objects.exists(key(request));
+    auto present = co_await facetMarkerPresent(objects, key(request));
     checkLive();
     co_return present;
   }
@@ -207,7 +208,7 @@ public:
   kj::Promise<bool> facetDeleted(FacetKey mark) override {
     checkScope(mark.database);
     KJ_REQUIRE(mark.deleted, "expected a facet deletion mark");
-    auto deleted = co_await objects.exists(key(mark));
+    auto deleted = co_await facetMarkerPresent(objects, key(mark));
     checkLive();
     co_return deleted;
   }

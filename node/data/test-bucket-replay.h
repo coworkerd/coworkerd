@@ -1,5 +1,6 @@
 #pragma once
 
+#include "facet-marker.h"
 #include "bucket-history.h"
 #include "ltx.h"
 #include "object-store.h"
@@ -25,7 +26,7 @@ template <class Objects, class Progress = ListingProgress>
 Replay replayDatabase(Objects& objects, const Database& db, const ltx::Codec& codec,
     const ltx::Checksums& sums, kj::WaitScope& wait) {
   auto checkFacet = [&] {
-    KJ_REQUIRE(!db.number || !objects.exists(key(FacetKey{db, true})).wait(wait), "deleted facet");
+    KJ_REQUIRE(!db.number || !facetMarkerPresent(objects, key(FacetKey{db, true})).wait(wait), "deleted facet");
   };
   auto prefix = databasePrefix(db);
   auto capture = [&] {

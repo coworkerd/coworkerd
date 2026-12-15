@@ -31,7 +31,7 @@ void invalid(auto action) {
 struct Store {
   std::map<std::string, std::string> files;
   unsigned scans = 0;
-  kj::Promise<bool> exists(std::string) { KJ_FAIL_REQUIRE("unexpected root deletion check"); }
+  kj::Promise<ObjectResponse> get(std::string) { KJ_FAIL_REQUIRE("unexpected root deletion check"); }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor) {
     expect(prefix == databasePrefix(db), "unrelated prefix");
     if (cursor.empty()) ++scans;

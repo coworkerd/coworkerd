@@ -61,6 +61,7 @@ struct Store {
   std::string prefix, cursor, probe;
   ObjectListingPage page;
   bool deleted = false, lost = false;
+  ObjectResponse absent{404, "<Error><Code>NoSuchKey</Code></Error>"};
   uint status = 200;
   std::vector<std::pair<std::string, std::string>> writes;
   std::function<kj::Promise<void>()> reply = [] { return kj::READY_NOW; };
@@ -72,11 +73,12 @@ struct Store {
     co_await reply();
     co_return page;
   }
-  kj::Promise<bool> exists(std::string path) {
+  kj::Promise<ObjectResponse> get(std::string path) {
     ++probes;
     probe = std::move(path);
     co_await reply();
-    co_return deleted;
+    if (!deleted) co_return absent;
+    co_return ObjectResponse{200, body};
   }
   kj::Promise<CreateResult> createOnce(std::string path, std::string bytes) {
     writes.emplace_back(std::move(path), std::move(bytes));
@@ -169,6 +171,17 @@ void deletion(kj::WaitScope& wait) {
   reject(open.facetDeleted({facet, false}), wait);
   reject(open.facetDeleted({{object, 7}, true}), wait);
   expect(store.probes == 2, "probed a registry entry instead of this facet's mark");
+  FacetIntentKey request{facet, term};
+  expect(open.facetIntentPresent(request).wait(wait) && store.probe == key(request), "wrong request");
+  store.deleted = false;
+  expect(!open.facetIntentPresent(request).wait(wait), "missing request treated as present");
+  for (auto response: {ObjectResponse{404, ""}, ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"},
+                      ObjectResponse{403, "<Error><Code>NoSuchKey</Code></Error>"}, ObjectResponse{503, ""}}) {
+    store.absent = response;
+    reject(open.facetDeleted(mark), wait);
+    reject(open.facetIntentPresent(request), wait);
+  }
+  expect(store.writes.empty() && !local.served, "advanced an uncertain deletion check");
 }
 
 void cuts(kj::WaitScope& wait) {
@@ -271,7 +284,10 @@ struct FacetObjects {
     }
     co_return result;
   }
-  kj::Promise<bool> exists(std::string name) { co_return objects.contains(name); }
+  kj::Promise<ObjectResponse> get(std::string name) {
+    if (objects.contains(name)) co_return ObjectResponse{200, objects.at(name)};
+    co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+  }
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     sends.push_back(name);
     expect(bytes == body, "wrong marker body");

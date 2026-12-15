@@ -55,6 +55,8 @@ struct Store {
   unsigned pages = 0, readStatus = 200, cycle = 0;
   bool live = true, failedList = false, stalled = false, grouped = false, foreign = false, unordered = false;
   std::function<void()> afterList, afterRead, afterWrite, afterProbe;
+  std::string unavailable;
+  ObjectResponse failure{404, ""};
 
   void entry(uint32_t n, FacetName name) { bucket[path(n)] = encodeFacet(name, format); }
   void mark(uint32_t n) { bucket[path(n, true)] = "presence alone"; }
@@ -93,15 +95,17 @@ struct Store {
     co_return page;
   }
   kj::Promise<ObjectResponse> get(std::string name) {
+    if (name.ends_with(".deleted")) {
+      probes.push_back(name);
+      if (afterProbe) afterProbe();
+      if (name == unavailable) co_return failure;
+      if (bucket.contains(name)) co_return ObjectResponse{200, bucket.at(name)};
+      co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    }
     reads.push_back(name);
     if (afterRead) afterRead();
     if (!bucket.contains(name)) co_return ObjectResponse{404, ""};
     co_return ObjectResponse{readStatus, bucket.at(name)};
-  }
-  kj::Promise<bool> exists(std::string name) {
-    probes.push_back(name);
-    if (afterProbe) afterProbe();
-    co_return bucket.contains(name);
   }
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     writes.push_back(name);
@@ -153,6 +157,25 @@ void allocation(kj::WaitScope& wait) {
   store.mark(UINT32_MAX);
   reject(registry.resolve({0, "full"}, create), wait);
   expect(store.writes.size() == 5, "allocated on a missing parent or exhausted registry");
+}
+
+void missingBucket(kj::WaitScope& wait) {
+  Store store;
+  store.entry(1, room);
+  store.entry(2, {1, "child"});
+  auto registry = store.registry();
+  for (auto number: {1u, 2u}) {
+    store.unavailable = path(number, true);
+    for (auto response: {ObjectResponse{404, ""}, ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"},
+                        ObjectResponse{503, "<Error><Code>NoSuchKey</Code></Error>"}}) {
+      store.failure = response;
+      reject(registry.resolve({1, "child"}, lookup), wait);
+      reject(registry.resolve({2, "new"}, create), wait);
+      expect(store.writes.empty(), "allocated before proving the parent live");
+    }
+  }
+  store.unavailable.clear();
+  expect(registry.resolve({1, "child"}, lookup).wait(wait) == Database{object, 2}, "lost live binding");
 }
 
 void races(kj::WaitScope& wait) {
@@ -257,6 +280,7 @@ int main() {
   kj::WaitScope wait(loop);
   codec();
   allocation(wait);
+  missingBucket(wait);
   races(wait);
   failures(wait);
 }
