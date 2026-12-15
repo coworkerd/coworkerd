@@ -2568,6 +2568,38 @@ void missingSuffix(kj::WaitScope& wait) {
   KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.bucket.size() == 1);
 }
 
+Database otherTenant(uint32_t number = 0) {
+  auto object = onShard(tenantB.number);
+  object.namespaceId = tenantB.namespaceId;
+  return {object, number};
+}
+
+void continuationAtCapacity(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLimits limits;
+  limits.pendingScopes = 1;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  auto b = otherTenant();
+  for (auto number : {0u, 1u, 2u}) {
+    auto database = otherTenant(number);
+    confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+  }
+  auto first = log.finish(tenantB, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(first.databases == std::vector<Database>{b} && !first.next.empty());
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.create.hold = true;
+  auto a = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!a.poll(wait) && log.activity().pendingScopes == 1);
+  auto next = log.finish(tenantB, old, successor, first.next, 1).wait(wait);
+  KJ_REQUIRE(next.databases == std::vector<Database>{otherTenant(1)} && !next.next.empty());
+  auto last = log.finish(tenantB, old, successor, next.next, 1).wait(wait);
+  KJ_REQUIRE(last.databases == std::vector<Database>{otherTenant(2)} && last.next.empty());
+  fails(log.finish(tenantB, Term{1, 4}, successor, {}, 1), wait, "outstanding partner finishes");
+  KJ_REQUIRE(!a.poll(wait) && log.activity().pendingScopes == 1);
+  io.create.release();
+  a.wait(wait);
+}
+
 void pagedRetry(kj::WaitScope& wait) {
   Fake io;
   std::string cursor;
@@ -3968,6 +4000,7 @@ int main() {
   packedPages(wait);
   damagedReplay(wait);
   missingSuffix(wait);
+  continuationAtCapacity(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
   fullBeforeDeletionTick(wait);
