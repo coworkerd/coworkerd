@@ -91,12 +91,17 @@ export function checkWaiting({ old, candidate, completed, status, response, writ
 }
 
 export function checkRetirement(warning, record, decision) {
-  assert.ok(warning.includes(decision.nodeId), 'warning for another node');
-  assert.match(warning, /lose confirmed writes/i);
+  const risk = `Declaring node "${decision.nodeId}" permanently lost can lose confirmed writes held only on that node.`;
+  assert.ok(warning.split('\n').some(line => line === risk || line === 'WARNING: ' + risk),
+    'expected a warning that this node can lose confirmed writes');
+  assert.ok(record, 'inconclusive retirement lookup');
+  assert.equal(record.format, decision.format, 'wrong retirement format');
   assert.equal(record.nodeId, decision.nodeId);
   assert.equal(record.reason, decision.reason);
   assert.equal(record.requestedBy, decision.requestedBy);
-  assert.match(record.unixMs, /^[1-9][0-9]*$/);
+  assert.match(record.unixMs, /^(0|[1-9][0-9]{0,19})$/);
+  assert.ok(BigInt(record.unixMs) <= 0xffffffffffffffffn, 'retirement time outside uint64');
+  return record.nodeId;
 }
 
 // A cold root with a small, fixed history and no concurrent compaction.

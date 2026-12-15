@@ -38,17 +38,26 @@ test('reject stale waiting evidence, writes during a wait and opening on timeout
 });
 
 test('a recorded permanent loss is distinct from a missing reply', () => {
-  const decision = { nodeId: 'node-b', reason: 'lost disk', requestedBy: 'operator' };
+  const decision = { format: 7, nodeId: 'node-b', reason: 'lost disk', requestedBy: 'operator' };
   const record = { ...decision, unixMs: '12345' };
   const warning = 'Declaring node "node-b" permanently lost can lose confirmed writes held only on that node.';
-  checkRetirement(warning, record, decision);
+  for (const unixMs of ['0', '18446744073709551615']) {
+    checkRetirement('WARNING: ' + warning, { ...record, unixMs }, decision);
+  }
+  for (const unixMs of ['01', '18446744073709551616', '-1', 0]) {
+    assert.throws(() => checkRetirement(warning, { ...record, unixMs }, decision), assert.AssertionError);
+  }
+  assert.throws(() => checkRetirement(warning, undefined, decision), /inconclusive/);
+  for (const wrong of [warning.replace('"node-b"', '"node-b-backup"'), warning.replace('can', 'cannot')]) {
+    assert.throws(() => checkRetirement(wrong, record, decision), /lose confirmed writes/);
+  }
   assert.throws(() => checkRetirement('Retire node-b?', record, decision), /lose confirmed writes/);
-  for (const change of [{ nodeId: 'node-a' }, { reason: '' }, { requestedBy: '' }, { unixMs: '0' }]) {
+  for (const change of [{ nodeId: 'node-a' }, { reason: '' }, { requestedBy: '' }, { format: 8 }]) {
     assert.throws(() => checkRetirement(warning, { ...record, ...change }, decision), assert.AssertionError);
   }
   const lost = { ...opening, history: [{ ...old, partners: ['a', 'node-b'] }] };
   assert.throws(() => checkOpening(lost), /uncovered/);
-  checkOpening({ ...lost, retired: [record.nodeId] });
+  checkOpening({ ...lost, retired: [checkRetirement(warning, record, decision)] });
 });
 
 test('require the sole holder and reject partner calls on a released term', () => {
