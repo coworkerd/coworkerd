@@ -27,11 +27,13 @@
 //   page only while a §5 read after that page's listing still finds the
 //   walked revision. Otherwise it goes through the checks below.
 // - reportUnreferenced follows an age check, a reference check and a second
-//   age read. That read must show that the copy present then was written
-//   before the reference check began and was old by then: its age covers
-//   the minimum, MAINTENANCE_AGE_RESOLUTION_MS and the local time since the
-//   reference check began. Local time is taken to run at the store clock's
-//   rate during one check.
+//   age read. That read must show that the copy present then was written at
+//   least the minimum before the reference check began: its age covers the
+//   minimum, MAINTENANCE_AGE_RESOLUTION_MS and the growth of the tenant
+//   registration's age from before the reference check until after the
+//   second read. ageMs must therefore answer for tenant-ids/<tenant id>,
+//   which is created once and never rewritten (§6.3). Only store ages are
+//   compared; the local clock plays no part.
 // - reportUnreferenced is the only outcome for old unreferenced content.
 //   Nothing here deletes content. removeRevision is used by prune alone.
 // - The namespace store supplies permanentlyDeleted for the §9 flow that an
@@ -70,7 +72,8 @@ inline constexpr size_t MAINTENANCE_ORPHAN_CANDIDATES = 4096;
 
 // Store ages are differences of whole-second HTTP dates (Date minus
 // Last-Modified), so a reported age can exceed the true age by up to this
-// much. It delays an unreferenced-content report by at most this long.
+// much. It delays an unreferenced-content report by at most this long plus
+// the store time the reference check takes.
 inline constexpr uint64_t MAINTENANCE_AGE_RESOLUTION_MS = 1000;
 
 // A repair rereads the tenant after writing its hint and corrects a hint

@@ -299,21 +299,28 @@ struct TenantMaintenance::State {
   }
 
   // Old content outside the latest graph is reported and never deleted.
-  // Recheck the age first and the references last. Then read the age once
-  // more: the copy present now was written before the reference check
-  // began, and was old by then, only if its age covers the minimum, the
-  // resolution of store ages and all local time since that check began. A
-  // copy written later, a refresh included, is younger than that. So the
-  // object was old and unreferenced at the moment of the reference check.
+  // Recheck the age first and the references last, then compare the
+  // object's modification time with the store's time at the start of the
+  // reference check. Store time is measured by the tenant registration,
+  // which is created once and never rewritten (§6.3): the growth of its age
+  // bounds the store time from before the reference check until after the
+  // second age read. The copy present at that read was written at least the
+  // minimum before the reference check began only if its age covers the
+  // minimum, that growth and the resolution of store ages. So no write
+  // happened during the check, and the object was old and unreferenced at
+  // the moment of the reference check. No local clock is involved.
   kj::Promise<void> content(const CodeKey& ref) {
     auto minimum = storage.sweepAgeMs();
     auto age = co_await storage.ageMs(ref);
     if (!age || *age <= minimum) co_return;
-    auto start = storage.monotonicMs();
+    state::TenantIdKey registration{ref.tenantId, false};
+    auto before = co_await storage.ageMs(registration);
+    if (!before) co_return;
     if (co_await maintenance.latestReferences(ref)) co_return;
     auto again = co_await storage.ageMs(ref);
-    auto end = storage.monotonicMs();
-    if (!again || end < start || *again < minimum + MAINTENANCE_AGE_RESOLUTION_MS + (end - start)) co_return;
+    auto after = co_await storage.ageMs(registration);
+    if (!again || !after || *after < *before) co_return;
+    if (*again < minimum + MAINTENANCE_AGE_RESOLUTION_MS + (*after - *before)) co_return;
     maintenance.reportUnreferenced(ref, *again);
   }
 

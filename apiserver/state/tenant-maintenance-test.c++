@@ -76,9 +76,9 @@ struct Bucket {
   std::map<std::string, NamespaceRegistration> namespaces;
   std::set<std::string> marks, nonempty;
   // One clock for store ages and local elapsed time. Ages grow with it.
-  // With wholeSeconds the store reports Date minus Last-Modified, both
-  // truncated to whole seconds.
-  uint64_t now = 0;
+  // Local time runs behind the store's by lag. With wholeSeconds the store
+  // reports Date minus Last-Modified, both truncated to whole seconds.
+  uint64_t now = 0, lag = 0;
   bool wholeSeconds = false;
   std::map<std::string, int64_t> written;  // store write time by key
   void setAge(const std::string& name, uint64_t age) { written[name] = int64_t(now) - int64_t(age); }
@@ -204,7 +204,7 @@ struct Storage final: TenantStorage {
   }
   kj::Promise<TenantPage> list(std::string, uint32_t) override { KJ_UNREACHABLE; }
   uint64_t sweepAgeMs() const override { return AGE; }
-  uint64_t monotonicMs() const override { return b.now; }
+  uint64_t monotonicMs() const override { return b.now - b.lag; }
   kj::Promise<std::optional<uint64_t>> ageMs(Key k) override {
     auto name = key(k);
     co_await io.visit("age " + name);
@@ -213,6 +213,9 @@ struct Storage final: TenantStorage {
     } else if (auto manifest = std::get_if<ManifestKey>(&k)) {
       if (!b.history[manifest->tenantId].contains(manifest->revision.value())) co_return std::nullopt;
       co_return OLD;
+    } else if (auto tenant = std::get_if<TenantIdKey>(&k)) {
+      // Created once at time zero and never rewritten.
+      if (tenant->deleted || !b.tenants.contains(tenant->tenantId)) co_return std::nullopt;
     } else if (!b.content.contains(name)) {
       co_return std::nullopt;
     }
@@ -823,14 +826,41 @@ void replacedDuringCheck(kj::WaitScope& wait) {
       "reported an object that was never old and unreferenced at once");
 }
 
-// Store ages are whole seconds. Revision 2 lands while the page is listed,
-// so the walked graph filters nothing. X is refreshed 1 ms before a second
-// boundary while the reference check waits, and its last reference is
-// dropped. The second age read 1 ms later shows a whole second.
+// Store ages are whole seconds. A writer refreshes staged X 1 ms before a
+// second boundary, and the sweep reads its age 50 ms later. X reads as one
+// second old but is not old, so it is not reported. The version's other
+// staged content is old and is reported.
 void roundedAges(kj::WaitScope& wait) {
   World w;
   w.b.wholeSeconds = true;
-  w.b.now = 20999;
+  w.b.now = 19999;
+  auto v1 = version("a", "one", "v1");
+  auto x = version("a", "x", "vx");
+  w.b.deploy(v1);
+  w.b.deploy(x);
+  addVersion(w.b.commit("a", 1), v1, "v1");
+  auto X1 = key(x.script.key);
+  w.storage.upload(x.script).wait(wait);
+  w.b.now += 50;
+  w.pass(wait, "a");
+  auto& reported = w.maintenance.unreferenced;
+  check(w.b.age(X1) == 1000 && w.io.count("refs " + X1) == 1, "the order did not happen");
+  check(std::find(reported.begin(), reported.end(), key(x.directory.key)) != reported.end(),
+      "old unreferenced content was not reported");
+  check(std::find(reported.begin(), reported.end(), X1) == reported.end(), "a copy written 51 ms ago was reported");
+}
+
+// The store clock runs 200 ms ahead of the local clock during the check.
+// Revision 2 lands while the page is listed, so the walked graph filters
+// nothing. The reference check of old, referenced X starts at store time
+// 20.980 s. X is refreshed and dropped at 20.990 s, the check finds no
+// reference, and X is published again. The second age read comes at
+// 22.000 s, when 820 local ms have passed. X was unreferenced only while
+// young and is not reported.
+void fastStoreClock(kj::WaitScope& wait) {
+  World w;
+  w.b.wholeSeconds = true;
+  w.b.now = 20980;
   auto x = version("a", "x", "vx");
   w.b.deploy(x);
   addVersion(w.b.commit("a", 1), x, "vx");
@@ -838,23 +868,27 @@ void roundedAges(kj::WaitScope& wait) {
   w.maintenance.script = [&](const std::string&) {
     addVersion(w.b.commit("a", 2), x, "vx");
     MaintenancePage page;
-    page.entries = {{x.script.key, w.b.age(X1)}, {x.directory.key, w.b.age(key(x.directory.key))}};
+    page.entries = {{x.script.key, w.b.age(X1)}};
     return page;
   };
   w.io.pauseAt = "refs " + X1;
   auto sweep = w.job->sweep("a", "", 100);
   sweep.poll(wait);
   check(w.io.paused(), "the reference check was not reached");
+  auto start = w.storage.monotonicMs();
+  w.b.now += 10;
   w.storage.upload(x.script).wait(wait);
   w.b.commit("a", 3).workers["worker"].versions.erase("vx");
-  w.io.on["age " + X1] = [&] { w.b.now += 1; };
+  w.io.on["age " + X1] = [&] {
+    addVersion(w.b.commit("a", 4), x, "vx");
+    w.b.now += 1010;
+    w.b.lag += 200;
+  };
   w.io.resume();
   sweep.wait(wait);
-  auto& reported = w.maintenance.unreferenced;
-  check(w.b.age(X1) == 1000 && w.io.count("age " + X1) == 2, "the order did not happen");
-  check(std::find(reported.begin(), reported.end(), key(x.directory.key)) != reported.end(),
-      "old unreferenced content was not reported");
-  check(std::find(reported.begin(), reported.end(), X1) == reported.end(), "a copy written 1 ms ago was reported");
+  check(w.b.age(X1) == 2000 && w.storage.monotonicMs() - start == 820 && w.io.count("age " + X1) == 2,
+      "the order did not happen");
+  check(w.maintenance.unreferenced.empty(), "reported an object that was unreferenced only while young");
 }
 
 // The page is admitted and the graph walked under revision 1, which refers
@@ -1308,6 +1342,7 @@ int main(int argc, char** argv) {
       {"staleFilter", staleFilter},
       {"replacedDuringCheck", replacedDuringCheck},
       {"roundedAges", roundedAges},
+      {"fastStoreClock", fastStoreClock},
       {"changeBeforeListing", changeBeforeListing},
       {"corruption", corruption},
       {"deletingMappings", deletingMappings},
