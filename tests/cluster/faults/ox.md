@@ -340,7 +340,8 @@ descriptors. Daemon process launch and dispatch require separate coverage.
 For the same isolated writer, set `writerSockets.switchPartners` to
 `true`. Keep the writer's two acknowledgements in `single` mode or one
 in `batch` mode. The worker leaves the two confirmed commits pending
-publication. A second object on the shard loses its first cut reply.
+publication. The first object's cut is already visible after a lost reply.
+A second object's cut waits before dispatch across the change.
 
 The case supplies membership records in the disposable bucket and one
 connection event for a new partner. Before that event, the reported
@@ -354,7 +355,9 @@ an OPEN start. There must be no release marker.
 
 List the bucket independently. Both cuts must still name term 1. Each
 object has one cut, and only the object ending in `f` has a small log.
-The second object retries its exact pending name after eviction. Reopen
+The first object accepts the listed cut without another PUT. Two callers
+share a fresh slot for the second object and send its original name once.
+The late old caller must fail without dispatching another create. Reopen
 the written object under term 2 and compare its checksum and SQL as above.
 The recorded image still ends in term 1. The test does not send writes
 to the new partner.

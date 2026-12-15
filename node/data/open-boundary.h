@@ -63,33 +63,39 @@ public:
       KJ_REQUIRE(decision == FacetOpening::MAY_CHOOSE_CUT, "facet deleted before first cut");
     }
     co_await checkAuthority(store);
-    if (!answered && !pending) {
-      auto before = co_await capture(store);
-      if (!before.plan.cutChain.empty() && before.plan.cutChain.front().term == term) {
-        pending = before.plan.cutChain.front();
+    if (!answered) {
+      if (pending) {
+        KJ_REQUIRE(pending->kind == File::CUT &&
+            (pending->term == term || holder.pendingCut(db, term) == pending));
+      }
+      auto before = co_await capture(store, pending);
+      if (!before.plan.cutChain.empty() && before.plan.cutChain.front().term == (pending ? pending->term : term)) {
+        auto listed = before.plan.cutChain.front();
         co_await checkAuthority(store);
-        local.rememberCut(*pending);
+        if (!pending) local.rememberCut(listed);
+        pending = listed;
         acknowledge(*pending);
         co_await emit({"cut-answer", key(FileKey{db, *pending}), {}, 0, 0, pending->start});
         co_await checkAuthority(store);
         co_return before;
       }
-      requireStorage(before.plan.through != UINT64_MAX, "database position exhausted");
-      auto next = before.plan.through + 1;
-      File cut{File::CUT, next, next, term};
-      for (const auto& predecessor: before.plan.cutChain) {
-        if (predecessor.start < next) {
-          cut.previousCut = predecessor.term;
-          break;
+      if (!pending) {
+        requireStorage(before.plan.through != UINT64_MAX, "database position exhausted");
+        auto next = before.plan.through + 1;
+        File cut{File::CUT, next, next, term};
+        for (const auto& predecessor: before.plan.cutChain) {
+          if (predecessor.start < next) {
+            cut.previousCut = predecessor.term;
+            break;
+          }
         }
+        holder.remember({db, cut}, term);
+        local.rememberCut(cut);
+        pending = cut;
       }
-      holder.remember({db, cut}, term);
-      local.rememberCut(cut);
-      pending = cut;
     }
     if (!answered) {
-      KJ_REQUIRE(pending.has_value() && pending->kind == File::CUT &&
-          (pending->term == term || holder.pendingCut(db, term) == pending));
+      KJ_REQUIRE(pending.has_value());
       auto name = key(FileKey{db, *pending});
       co_await emit({"cut-before", name, {}, 0, 0, pending->start});
       co_await checkAuthority(store);
@@ -162,7 +168,7 @@ private:
     local.acknowledgeCut(cut);
     holder.answered({db, cut}, term);
   }
-  kj::Promise<Directory> capture(OpenStore& store);
+  kj::Promise<Directory> capture(OpenStore& store, std::optional<File> pending = {});
 };
 
 }  // namespace coworkerd::data

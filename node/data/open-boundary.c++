@@ -2,10 +2,12 @@
 
 namespace coworkerd::data {
 
-kj::Promise<OpenBoundary::Directory> OpenBoundary::capture(OpenStore& store) {
+kj::Promise<OpenBoundary::Directory> OpenBoundary::capture(OpenStore& store,
+    std::optional<File> pending) {
   const auto prefix = databasePrefix(db);
   for (unsigned pass = 0;; ++pass) {
     std::vector<ListedObject> objects;
+    bool found = false;
     std::string cursor;
     do {
       live();
@@ -17,11 +19,18 @@ kj::Promise<OpenBoundary::Directory> OpenBoundary::capture(OpenStore& store) {
         auto file = parseFileName(std::string_view(object.key).substr(prefix.size()));
         if (!file) continue;
         requireStorage(file->term <= term, "newer term in database directory");
+        if (pending && file->kind == File::CUT && file->term >= pending->term) {
+          requireStorage(*file == *pending, "different cut while awaiting the original");
+          found = true;
+        }
         object.pageDateUnixMs = page.dateUnixMs;
         objects.push_back(std::move(object));
       }
       cursor = std::move(page.nextToken);
     } while (!cursor.empty());
+    // A gap in the suffix that the pending cut will exclude cannot
+    // prevent sending its original name. Plan only after it is visible.
+    if (pending && !found) co_return Directory{};
     auto planner = bucketReadRules().newPlanner();
     do {
       for (auto& object: objects) {

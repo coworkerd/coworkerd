@@ -256,11 +256,13 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   const auto& db = history.current().database;
   const auto format = initial.expected.format;
   Term prior{WRITE_GENERATION, 1}, next{WRITE_GENERATION, 2};
-  // A second object lost its first cut answer. Both objects must keep
-  // their original cut through this switch, even after slot eviction.
+  // Hold a second object's cut before dispatch. Its old waiter stays
+  // alive across the switch and must not join or erase the next grant.
   const Database pending{{scope.namespaceId, "0000000000000003" + std::string(48, 'e')}, 0};
   const File sent{File::CUT, 1, 1, prior};
-  unsigned attempts = 0;
+  unsigned attempts = 0, createdCuts = 0;
+  auto paused = kj::newPromiseAndFulfiller<void>();
+  auto resume = kj::newPromiseAndFulfiller<void>();
   auto retry = [&](Term grantTerm) {
     auto slot = std::make_shared<ProbeSlot>();
     slot->term = grantTerm;
@@ -272,15 +274,21 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
     auto observe = [&](OpenEvent event) -> kj::Promise<void> {
       if (event.operation == "cut-before") {
         KJ_REQUIRE(event.name == key(FileKey{pending, sent}));
-        ++attempts;
+        if (++attempts == 1) {
+          paused.fulfiller->fulfill();
+          co_await kj::mv(resume.promise);
+        }
       }
-      if (event.operation == "cut-after" && attempts == 1) KJ_FAIL_REQUIRE("lost pending cut answer");
+      if (event.operation == "cut-after") ++createdCuts;
       co_return;
     };
     return NodeOpen{pending, grantTerm, 4096, slot, {}, prepare, observe};
   };
-  refused(other.openDatabase(retry(prior)), wait);
-  KJ_REQUIRE(attempts == 1 && initial.holder->pendingCut(pending, prior) == sent);
+  auto delayed = other.openDatabase(retry(prior)).fork();
+  paused.promise.exclusiveJoin(delayed.addBranch().then([] {
+    KJ_FAIL_REQUIRE("old open escaped its hold");
+  })).wait(wait);
+  KJ_REQUIRE(attempts == 1 && !createdCuts && initial.holder->pendingCut(pending, prior) == sent);
   auto join = [&](std::string id) -> kj::Promise<void> {
     auto record = memberRecordJson({id, "127.0.0.1:1235", "active", id, 1, 1, 1, 1, 0, 2});
     KJ_REQUIRE((co_await objects.createOnce(memberRegistrationKey(id, 1), record)).created);
@@ -397,8 +405,13 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(initial.holder->pendingCut(pending, next) == sent);
   auto request = retry(next);
   auto slot = std::static_pointer_cast<ProbeSlot>(request.slot);
-  other.openDatabase(std::move(request)).wait(wait);
-  KJ_REQUIRE(attempts == 2 && slot->served && slot->answered == sent &&
+  auto firstOpen = other.openDatabase(request);
+  auto joined = grant.openDatabase(request);
+  resume.fulfiller->fulfill();
+  refused(delayed.addBranch(), wait);
+  kj::mv(joined).wait(wait);
+  kj::mv(firstOpen).wait(wait);
+  KJ_REQUIRE(attempts == 2 && createdCuts == 1 && slot->served && slot->answered == sent &&
       initial.holder->answeredCut(pending) == sent && !initial.holder->pendingCut(pending, next));
   refused(binding->refresh(), wait);
   refused(binding->change(), wait);
@@ -491,7 +504,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   kj::mv(joined).wait(wait);
   kj::mv(first).wait(wait);
   KJ_REQUIRE(slot->served && slot->position.has_value() && !slot->recorded() && slot->position->term == Term{} &&
-      preparations == 1 && serves == 1 && attempts == 2);
+      preparations == 1 && serves == 1 && attempts == 1);
 
   KJ_REQUIRE(initial->writerCurrent());
   if (writer) {
@@ -555,12 +568,12 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   KJ_REQUIRE(!initial->writerCurrent());
   second->openDatabase(request()).wait(wait);
   KJ_REQUIRE(slot->served && slot->position->through == 2 && slot->position->term == term &&
-      slot->term == serving && preparations == 2 && serves == 2 && attempts == 2);
+      slot->term == serving && preparations == 2 && serves == 2 && attempts == 1);
 
   revoke = true;
   slot = std::make_shared<ProbeSlot>();
   refused(grant.openDatabase(request()), wait);
-  KJ_REQUIRE(preparations == 3 && serves == 3 && !slot->served && attempts == 2);
+  KJ_REQUIRE(preparations == 3 && serves == 3 && !slot->served && attempts == 1);
   grant.release(serving);
   KJ_REQUIRE(!initial->holder->owns(db, serving) && !initial->holder->answeredCut(db));
 }

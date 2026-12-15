@@ -438,7 +438,7 @@ void lostOpen(kj::WaitScope& wait) {
   store.objects.emplace(key(FileKey{root, {File::SMALL_LOG, 1, 1, {1, 7}}}), "late");
   auto selected = worker.select(open).wait(wait);
   expect(selected.plan.through == 0 && selected.plan.cutChain == std::vector{first} &&
-      local.ack && !holder.pendingCut(root, term) && store.sends == std::vector{path, path} && checks == 2,
+      local.ack && !holder.pendingCut(root, term) && store.sends == std::vector{path} && checks == 2,
       "changed the cut or served a late suffix");
   auto verified = VerifiedHistory::resolve(root, selected.objects, {});
   worker.serve(open, std::get<VerifiedHistory>(verified)).wait(wait);
@@ -487,8 +487,18 @@ void outstandingCut(kj::WaitScope& wait) {
     }
     evicted.sent.reset();
     OpenBoundary current(facet, later, holder, evicted, marker);
+    // No second PUT after a landed write. An unlanded write must
+    // still retry despite a gap in the excluded suffix.
+    auto gap = key(FileKey{facet, {File::SMALL_LOG, 3, 3, {1, 7}}});
+    store.objects.emplace(gap, "later");
+    auto conflict = key(FileKey{facet, linked});
+    store.objects.emplace(conflict, body);
+    reject(current.select(retry), wait);
+    expect(store.sends == std::vector{name} && !evicted.ack, "dispatched over a conflicting cut");
+    store.objects.erase(conflict);
     auto selected = current.select(retry).wait(wait);
-    expect(selected.plan.through == 0 && evicted.ack && store.sends == std::vector{name, name} &&
+    const auto sends = landed ? std::vector{name} : std::vector{name, name};
+    expect(selected.plan.through == 0 && evicted.ack && store.sends == sends &&
         holder.answeredCut(facet) == first && holder.cutAnswered(facet, later) &&
         !holder.pendingCut(facet, later), "replaced the pending cut across a partner change");
     store.objects.clear();
@@ -498,7 +508,7 @@ void outstandingCut(kj::WaitScope& wait) {
     holder.acquire(local.current);
     BucketOpenStore fresh(store, evicted, facet, evicted.current, expected, latest, holder);
     reject(fresh.createCutOnce({facet, first}), wait);
-    expect(store.sends.size() == 2 && !holder.answeredCut(facet), "reused cut after release");
+    expect(store.sends == sends && !holder.answeredCut(facet), "reused cut after release");
   }
 }
 
