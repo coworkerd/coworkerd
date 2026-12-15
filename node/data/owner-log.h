@@ -252,8 +252,10 @@ std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ul
 
 enum class Confirmation { CONFIRMED, NOT_CONFIRMED };
 
-// ensureFacet() marks a proved mismatch of the exact facet entry, and
-// only that, with this detail. The owner log never retries a marked failure.
+// ensureFacet() marks a failure no retry can clear with this detail: an
+// entry for this number with another parent or name, or its permanent
+// deletion mark. An unresolved deletion request is no such failure. The
+// owner log never retries a marked failure.
 constexpr kj::Exception::DetailTypeId FACET_MISMATCH_DETAIL = 0x636f776b2d666d6dull;
 void markFacetMismatch(kj::Exception&);
 bool isFacetMismatch(const kj::Exception&);
@@ -315,6 +317,7 @@ public:
   // this number across all openers, call stopConfirming() on its live
   // log and wait for drained(). Keep it fenced through an unknown result.
   // The shard may remain leased and other databases may keep writing.
+  // A drained log has no registration in flight and starts none.
   void stopConfirming();
   bool drained() const;
   // Reserve both limits or neither. Rollback releases both exactly once.
@@ -335,7 +338,7 @@ public:
   // gaps, future positions and late answers from expired epochs. Settle
   // each charge once and notify partners only through this bucket prefix.
   // A snapshot can end past the flushed prefix. Remember its end and
-  // settle each later flush through it as the flush lands.
+  // settle each later flush through it, with its node charge, as it lands.
   // Before a small log, merged log or snapshot first covers a commit
   // setting an alarm, the uploader makes its hint durable in the bucket
   // (§11). This includes a snapshot covering a still unlogged commit.

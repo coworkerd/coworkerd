@@ -695,6 +695,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   bool facetReady, registering = false;
   std::optional<kj::Exception> registrationError;
   bool retryScheduled = false;
+  // A failed registration waits for the stream's timer. Later flushes
+  // must not restart it early.
+  bool registrationRetry = false;
   bool diskFailed = false, draining = false;
   std::deque<Entry> tail;
   std::map<std::string, Partner> partners;
@@ -767,6 +770,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       retryScheduled = false;
       if (!leased()) return;
       if (!facetReady) {
+        registrationRetry = false;
         expose();
         return;
       }
@@ -799,9 +803,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
 
   // Settle the bucket's coverage through the contiguous flushed prefix,
   // even while registration is pending: a facet's entry precedes its
-  // first upload (§2). Never pass a pending flush.
-  void settle() {
+  // first upload (§2). Never pass a pending flush. Its frames stay in
+  // the tail, so its node charge stays too.
+  void settle(uint64_t from) {
     auto through = std::min(covered, flushed);
+    from = std::min(from, bucket + 1);
+    // The node settles exact positions, even those it still charges below
+    // the bucket. A log range names them.
+    if (from <= through) node.covered({db, {File::SMALL_LOG, from, through, term}});
     if (through <= bucket) return;
     // The store answered in the live epoch. Expiry between individual
     // client replies cannot undo that coverage or confirm another request.
@@ -876,7 +885,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     entry.landed = true;
     if (number != flushed + 1) return;
     do { ++flushed; } while (flushed < last() && at(flushed + 1).landed);
-    settle();
+    settle(bucket + 1);
     // With an exact binding, a single node need not await a second
     // registry lookup to confirm locally. Publication still waits.
     if (partners.empty() && bindingVerified) advance(flushed);
@@ -886,8 +895,11 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   void expose() {
     // This prefix feeds both peer sends and the uploader. Hold all later
     // flushes behind the first until the adapter proves the facet entry.
+    // A failed attempt waits for the stream's timer. A drain starts no
+    // registration once the bucket settled every admitted commit.
     if (!facetReady) {
-      if (registering || registrationError || !leased()) return;
+      if (registering || registrationError || registrationRetry || !leased() ||
+          (draining && tail.empty())) return;
       registering = true;
       auto registration = kj::evalNow([this]() { return io.ensureFacet(db, term); });
       tasks.add(registration.then([this]() {
@@ -900,6 +912,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         // Only a proved mismatch of the entry is permanent. A lost reply,
         // a store timeout or a server error retries on the stream's timer.
         if (!isFacetMismatch(error)) {
+          registrationRetry = true;
           scheduleRetry();
           return;
         }
@@ -953,7 +966,7 @@ void OwnerLog::stopConfirming() {
 
 bool OwnerLog::drained() const {
   auto& s = *state;
-  return s.draining && s.tail.empty() && !s.ledger->reserved && s.leased();
+  return s.draining && s.tail.empty() && !s.registering && !s.ledger->reserved && s.leased();
 }
 
 Admission OwnerLog::reserve(uint64_t bytes) {
@@ -1031,8 +1044,7 @@ void OwnerLog::uploaded(const FileKey& key) {
   if (key.database != s.db || f.term != s.term || !dataRange(f) ||
       f.end <= s.covered || f.end > s.last() || f.start > s.covered + 1 || !s.leased()) return;
   s.covered = f.end;
-  s.node.covered(key);
-  s.settle();
+  s.settle(f.start);
 }
 
 void OwnerLog::resume(std::string name, rpc::Position::Reader pos, ResumeReason reason) {

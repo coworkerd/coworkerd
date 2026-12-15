@@ -1088,16 +1088,89 @@ void registrationStoreErrors(kj::WaitScope& wait) {
     disk.holdRegistration = true;
     auto log = makeLog(disk, record(1), facet);
     auto reply = append(log, writePage(), 5000);
+    auto later = append(log, writePage('b'), 5000);
     disk.land(0, wait);
     disk.registrations.at(0)->reject(kj::mv(error));
     wait.poll();
     KJ_REQUIRE(!reply.poll(wait) && canAdmit(log, 1) && log.unuploaded(0, 1).empty());
+    // A later flush waits for the timer instead of registering again.
+    disk.advance(11);
+    disk.land(1, wait);
+    disk.advance(1009);
+    wait.poll();
+    KJ_REQUIRE(disk.registrations.size() == 1 && !reply.poll(wait) && !later.poll(wait));
     disk.advance(1010);
     wait.poll();
     KJ_REQUIRE(disk.registrations.size() == 2 && !reply.poll(wait));
     disk.registrations.at(1)->fulfill();
-    KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == yes);
-    KJ_REQUIRE(log.unuploaded(0, 1).size() == 1 && canAdmit(log, 1));
+    KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == yes && later.wait(wait) == yes);
+    KJ_REQUIRE(log.unuploaded(0, 2).size() == 2 && canAdmit(log, 1));
+  }
+}
+
+// A snapshot answer past the flushed prefix returns no node bytes while
+// the log still holds the frames. Other databases stay within the bound.
+void retainedPastFlush(kj::WaitScope& wait) {
+  auto node = makeNodeUploadBudget(recordSize);
+  Disk disk, other;
+  auto log = makeLog(disk, record(1), root, 0, limits, node.get());
+  auto reply = append(log, writePage(), 5000);
+  log.uploaded({root, {File::SNAPSHOT, 1, 1, first}});
+  KJ_REQUIRE(!reply.poll(wait) && log.pending().count == 1);
+  auto second = makeLog(other, record(1), facet, 0, limits, node.get());
+  auto refused = second.reserve(1);
+  auto refusal = std::get_if<Refusal>(&refused);
+  KJ_REQUIRE(refusal && *refusal == Refusal::NODE_UNUPLOADED_BYTES);
+  disk.land(0, wait);
+  KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == yes && log.pending().count == 0);
+  KJ_REQUIRE(canAdmit(second, recordSize));
+}
+
+// Coverage can settle the whole tail while registration is in flight.
+// The drain waits for that attempt and starts no other.
+void drainAfterCoverage(kj::WaitScope& wait) {
+  Disk disk;
+  disk.holdRegistration = true;
+  auto log = makeLog(disk, record(2), facet);
+  auto reply = append(log, writePage(), 5000);
+  disk.land(0, wait);
+  log.uploaded({facet, {File::SNAPSHOT, 1, 1, first}});
+  KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == yes);
+  log.stopConfirming();
+  KJ_REQUIRE(!log.drained() && disk.registrations.size() == 1);
+  disk.registrations.at(0)->reject(
+      coworkerd::storageFailure(kj::Exception::Type::FAILED, kj::str("HTTP 503 ServiceUnavailable")));
+  wait.poll();
+  KJ_REQUIRE(log.drained());
+  disk.advance(1010);
+  wait.poll();
+  KJ_REQUIRE(log.drained() && disk.registrations.size() == 1 && disk.sent.empty());
+}
+
+// Flushes land out of order behind a snapshot answer and a duplicate. In
+// one run the lease expires before the first flush lands.
+void snapshotBeforeFlushes(kj::WaitScope& wait) {
+  for (bool expire : {false, true}) {
+    Disk disk;
+    disk.budget = makeNodeUploadBudget(3 * recordSize);
+    auto log = makeLog(disk, record(2));
+    auto a = append(log, writePage(), 5000);
+    auto b = append(log, writePage('b'), 5000);
+    auto c = append(log, writePage('c'), 5000);
+    const FileKey snapshot{root, {File::SNAPSHOT, 1, 3, first}};
+    log.uploaded(snapshot);
+    disk.land(2, wait);
+    disk.land(1, wait);
+    log.uploaded(snapshot);
+    KJ_REQUIRE(!a.poll(wait) && !b.poll(wait) && !c.poll(wait) && log.pending().count == 3);
+    KJ_REQUIRE(disk.notices.empty() && !disk.budget->reserve(facet, nextTerm, 1));
+    if (expire) ++disk.membershipEpoch;
+    disk.land(0, wait);
+    auto result = expire ? no : yes;
+    KJ_REQUIRE(a.poll(wait) && a.wait(wait) == result && b.wait(wait) == result && c.wait(wait) == result);
+    KJ_REQUIRE(log.pending().count == 0 && log.unuploaded(0, 3).empty() && disk.sent.empty());
+    KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, 3 * recordSize)));
+    KJ_REQUIRE(expire ? disk.notices.empty() : disk.notices.at("p") == std::vector<uint64_t>{3});
   }
 }
 
@@ -1110,16 +1183,29 @@ void snapshotPastFlush(kj::WaitScope& wait) {
     disk.holdRegistration = held;
     disk.budget = makeNodeUploadBudget(3 * recordSize);
     auto log = makeLog(disk, record(2), facet);
+    // Node bytes left for other streams, and this log's pending charges.
+    auto charged = [&](uint64_t node, uint64_t count) {
+      KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, 3 * recordSize - node)));
+      KJ_REQUIRE(!disk.budget->reserve(facet, nextTerm, 3 * recordSize - node + 1));
+      KJ_REQUIRE(log.pending().count == count && log.pending().bytes == count * recordSize);
+    };
     auto a = append(log, writePage(), 5000);
     disk.land(0, wait);
     auto b = append(log, writePage('b'), 5000);
     KJ_REQUIRE(log.unuploaded(0, 2).size() == (held ? 0 : 1));
-    log.uploaded({facet, {File::SNAPSHOT, 1, 2, first}});
+    charged(2 * recordSize, 2);
+    const FileKey snapshot{facet, {File::SNAPSHOT, 1, 2, first}};
+    log.uploaded(snapshot);
     KJ_REQUIRE(a.poll(wait) && a.wait(wait) == yes && !b.poll(wait));
-    KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>{1} && log.pending().count == 1);
+    KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>{1});
+    charged(recordSize, 1);
+    log.uploaded(snapshot);
+    KJ_REQUIRE(!b.poll(wait) && disk.notices.at("p") == std::vector<uint64_t>{1});
+    charged(recordSize, 1);
     disk.land(1, wait);
-    KJ_REQUIRE(b.poll(wait) && b.wait(wait) == yes && log.pending().count == 0);
+    KJ_REQUIRE(b.poll(wait) && b.wait(wait) == yes);
     KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>({1, 2}) && log.unuploaded(0, 2).empty());
+    charged(0, 0);
     auto c = append(log, writePage('c'), 5000);
     disk.land(2, wait);
     log.uploaded(file(facet, first, 3, 3));
@@ -2066,11 +2152,62 @@ struct RegistryDisk final : Disk {
     return Disk::ensureFacet(db, term).then([this, db]() -> kj::Promise<void> {
       registry.entries.try_emplace(db.number, wanted);
       if (std::exchange(loseAnswer, false)) return KJ_EXCEPTION(DISCONNECTED, "lost create response");
-      if (!live(db)) return mismatch("registry conflict");
+      if (!live(db)) {
+        // Another binding or the permanent mark rules this number out for
+        // good. An unresolved deletion request can still be excluded (§2.1).
+        if (db.object == facet.object && registry.entries.at(db.number) == wanted &&
+            !registry.deleted.contains(db.number)) {
+          return KJ_EXCEPTION(FAILED, "facet deletion request unresolved");
+        }
+        return mismatch("registry conflict");
+      }
       return kj::READY_NOW;
     });
   }
 };
+
+// An unresolved deletion request leaves a matching binding closed to
+// publication. It names no other binding, so registration retries until
+// the request is excluded or the permanent mark settles it.
+void unresolvedDeletion(kj::WaitScope& wait) {
+  for (bool marked : {false, true}) {
+    RegistryDisk::Registry registry;
+    registry.unexcludedRequests.insert(facet.number);
+    RegistryDisk disk(registry);
+    auto log = makeLog(disk, record(2), facet);
+    auto reply = append(log, writePage(), 5000);
+    disk.land(0, wait);
+    auto closed = [&](size_t attempts) {
+      KJ_REQUIRE(disk.registrations.size() == attempts && registry.entries.at(facet.number) == disk.wanted);
+      KJ_REQUIRE(!reply.poll(wait) && log.unuploaded(0, 1).empty() && disk.sent.empty());
+      // A mismatch closes the term. Only the age bound may refuse here.
+      auto admission = log.reserve(1);
+      auto refusal = std::get_if<Refusal>(&admission);
+      KJ_REQUIRE(!refusal || *refusal == Refusal::PENDING_AGE);
+    };
+    closed(1);
+    disk.advance(1010);
+    wait.poll();
+    closed(2);
+    if (marked) registry.deleted.insert(facet.number);
+    else registry.unexcludedRequests.clear();
+    disk.advance(2010);
+    wait.poll();
+    KJ_REQUIRE(disk.registrations.size() == 3);
+    if (marked) {
+      KJ_REQUIRE(reply.poll(wait));
+      auto failure = kj::runCatchingExceptions([&]() { (void)reply.wait(wait); });
+      KJ_REQUIRE(failure != kj::none && !canAdmit(log, 1) && disk.sent.empty());
+      disk.advance(3010);
+      wait.poll();
+      KJ_REQUIRE(disk.registrations.size() == 3);
+    } else {
+      KJ_REQUIRE(log.unuploaded(0, 1).size() == 1 && disk.sent["p"].size() == 1);
+      ack(log, "p", 1, facet);
+      KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == yes);
+    }
+  }
+}
 
 void inspectedConflict(kj::WaitScope& wait) {
   enum Reattach { NONE, ORDINARY, ATTESTED };
@@ -3099,8 +3236,13 @@ struct Prefixes {
   int written = 0;
   unsigned flushed = 0;
   std::array<int, 3> held{};
+  // The highest coverage the store answered. It can pass the flushed
+  // prefix, which it settles only as far as that prefix.
   int bucket = 0;
   int expired = 0;
+  // A fence lands every flush after the lease ends. Coverage settles
+  // those positions without confirming them.
+  bool fenced = false;
   auto operator<=>(const Prefixes&) const = default;
 
   int local() const {
@@ -3108,10 +3250,11 @@ struct Prefixes {
     while (flushed & (1u << n)) ++n;
     return n;
   }
+  int settled() const { return fenced ? bucket : std::min(bucket, local()); }
   int durable() const {
     auto sorted = held;
     std::sort(sorted.begin(), sorted.end());
-    return std::max(bucket, sorted[1]);
+    return std::max(std::min(bucket, local()), sorted[1]);
   }
 };
 
@@ -3131,6 +3274,7 @@ struct Stream {
   Prefixes model;
   std::vector<kj::Promise<Confirmation>> replies;
   int answered = 0;
+  int confirmed = 0;
 
   Stream(kj::WaitScope& wait, Database db): wait(wait), db(db), log(makeLog(disk, record(), db)) {
     disk.holdSends = true;
@@ -3165,7 +3309,7 @@ struct Stream {
         auto offset = sent.size();
         position(log, peer, e.n, db, first, testShard, true, OwnerLog::ResumeReason::RECONNECTED);
         wait.poll();
-        for (int n = std::max({m.held[e.peer], e.n, m.bucket}); n < m.local(); ++n) {
+        for (int n = std::max({m.held[e.peer], e.n, m.settled()}); n < m.local(); ++n) {
           KJ_REQUIRE(offset < sent.size() && same(sent[offset], disk.local[n]));
           ++offset;
         }
@@ -3180,6 +3324,8 @@ struct Stream {
         break;
       case Event::FENCE: {
         disk.lease = false;
+        confirmed = m.durable();
+        m.fenced = true;
         bool registered = db.number == 0 || m.local() > 0;
         for (int n = 0; n < m.written; ++n) {
           if (m.flushed & (1u << n)) continue;
@@ -3195,18 +3341,20 @@ struct Stream {
       }
     }
     wait.poll();
-    auto covered = m.durable();
-    auto done = std::max(covered, m.expired);
+    auto covered = m.fenced ? confirmed : m.durable();
+    auto released = std::max(covered, m.settled());
+    auto done = std::max(released, m.expired);
     for (int n = answered; n < m.written; ++n) {
       KJ_REQUIRE(replies[n].poll(wait) == (n < done));
       if (n < done) { KJ_REQUIRE(replies[n].wait(wait) == (n < covered ? yes : no)); }
     }
     answered = done;
-    KJ_REQUIRE(log.pending().count == m.written - covered);
-    KJ_REQUIRE(log.pending().bytes == recordSize * (m.written - covered));
+    KJ_REQUIRE(log.pending().count == m.written - released);
+    KJ_REQUIRE(log.pending().bytes == recordSize * (m.written - released));
     auto tail = log.unuploaded(0, 3);
-    KJ_REQUIRE(tail.size() == m.local() - m.bucket);
-    for (size_t i = 0; i < tail.size(); ++i) KJ_REQUIRE(same(tail[i], disk.local[m.bucket + i]));
+    auto bucket = std::min(m.settled(), m.local());
+    KJ_REQUIRE(tail.size() == m.local() - bucket);
+    for (size_t i = 0; i < tail.size(); ++i) KJ_REQUIRE(same(tail[i], disk.local[bucket + i]));
     for (auto& [name, sent] : disk.sent) {
       for (auto& commit : sent) {
         KJ_REQUIRE(commit.number <= m.local() && same(commit, disk.local.at(commit.number - 1)));
@@ -3251,11 +3399,12 @@ void explore(kj::WaitScope& wait, Database db) {
       for (int n = 0; n <= m.local(); ++n) visit({Event::RECONNECT, n, i});
       for (int n = 1; n <= m.local(); ++n) visit({Event::ACK, n, i});
     }
-    for (int n = 1; n <= m.local(); ++n) visit({Event::UPLOAD, n});
+    for (int n = 1; n <= m.written; ++n) visit({Event::UPLOAD, n});
   }
   // For each written count and flush mask, each of the three partners
-  // and the bucket can hold any prefix up to the contiguous local one.
-  KJ_REQUIRE(seen.size() == 1 + 34 + 297 + 1492);
+  // can hold any prefix up to the contiguous local one, and the bucket
+  // any written prefix.
+  KJ_REQUIRE(seen.size() == 1 + 36 + 333 + 1776, seen.size());
 }
 
 void admissionDuringDrain(kj::WaitScope& wait) {
@@ -3454,7 +3603,11 @@ int main() {
   coverageExpiresBetweenReplies(wait);
   facetMismatch(wait);
   registrationStoreErrors(wait);
+  unresolvedDeletion(wait);
   snapshotPastFlush(wait);
+  retainedPastFlush(wait);
+  drainAfterCoverage(wait);
+  snapshotBeforeFlushes(wait);
   noticeFailure(wait);
   retryPressure(wait);
   reconnectAndRefuse(wait);
