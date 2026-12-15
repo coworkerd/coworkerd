@@ -1,0 +1,464 @@
+#include "partner-files.h"
+
+#include <algorithm>
+#include <bit>
+#include <charconv>
+
+namespace coworkerd::data {
+namespace {
+
+constexpr uint64_t CHECKSUM_BIT = uint64_t{1} << 63;
+
+std::string scope(const Shard& shard, Term term) {
+  (void)key(EpochKey{shard, term.number, EpochKey::TERM});
+  KJ_REQUIRE(term.generation == WRITE_GENERATION, "unrecognized partner generation");
+  return shard.namespaceId + "-" + std::to_string(shard.number) + "-" +
+      std::to_string(term.generation) + "-" + std::to_string(term.number) + "-";
+}
+
+std::string stream(const PartnerPosition& pos) {
+  const auto& db = pos.database;
+  (void)databasePrefix(db);
+  return scope({db.object.namespaceId, pos.shard}, pos.term) + db.object.objectId + "-" +
+      std::to_string(db.number);
+}
+
+std::string_view take(std::string_view& rest, char delimiter) {
+  auto end = rest.find(delimiter);
+  KJ_REQUIRE(end != rest.npos && end, "missing partner field");
+  auto result = rest.substr(0, end);
+  rest.remove_prefix(end + 1);
+  return result;
+}
+
+template <typename T = uint64_t>
+T number(std::string_view text) {
+  T result;
+  auto end = text.data() + text.size();
+  auto parsed = std::from_chars(text.data(), end, result);
+  KJ_REQUIRE(parsed.ec == std::errc{} && parsed.ptr == end &&
+      (text.size() == 1 || text.front() != '0'), "invalid partner number");
+  return result;
+}
+
+PartnerScope parseScope(std::string_view& rest) {
+  auto ns = take(rest, '-');
+  auto shard = number<uint32_t>(take(rest, '-'));
+  Term term{number<uint32_t>(take(rest, '-')), number(take(rest, '-'))};
+  return {{std::string(ns), shard}, term};
+}
+
+PartnerPosition position(std::string_view id) {
+  auto rest = id;
+  auto [shard, term] = parseScope(rest);
+  auto object = take(rest, '-');
+  PartnerPosition result{{{shard.namespaceId, std::string(object)}, number<uint32_t>(rest)},
+      shard.number, term, 0};
+  KJ_REQUIRE(stream(result) == id, "noncanonical partner stream");
+  return result;
+}
+
+kj::Path path(const std::string& id, uint64_t n) {
+  KJ_REQUIRE(n, "zero partner position");
+  return kj::Path::parse(kj::str(id.c_str(), ".", n, ".record"));
+}
+
+std::string encode(const std::string& name, const PartnerRecovery* row, bool deleted) {
+  std::string text = "COWPAR01\n" + name + "\n";
+  if (row) {
+    for (uint64_t field: {row->durable.through, row->uploadedThrough, row->notifiedThrough,
+        row->uploadedChecksum.value_or(0), uint64_t(row->uploadedPageSize.value_or(0)), uint64_t(deleted)}) {
+      text += std::to_string(field) + "\n";
+    }
+  }
+  auto hash = journal::digest(text);
+  text.append(reinterpret_cast<const char*>(hash.data()), hash.size());
+  return text;
+}
+
+void save(const kj::Directory& directory, const std::string& name,
+    const PartnerRecovery* row = nullptr, bool deleted = false) {
+  auto file = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  auto body = encode(name, row, deleted);
+  file->get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
+  file->get().sync();
+  file->commit();
+  directory.sync();
+}
+
+// The index stores no timestamps from a previous process's monotonic
+// clock. A recovered outstanding suffix is due immediately.
+bool load(const kj::Directory& directory, const std::string& name, PartnerRecovery* row = nullptr) {
+  auto file = directory.openFile(kj::Path::parse(name.c_str()));
+  auto prefix = "COWPAR01\n" + name + "\n";
+  // At most six unsigned decimal integers, each with a newline.
+  KJ_REQUIRE(file->stat().size <= prefix.size() + 6 * 21 + OWNER_DIGEST, "oversized partner index");
+  auto bytes = file->readAllBytes();
+  std::string_view rest(reinterpret_cast<const char*>(bytes.begin()), bytes.size());
+  auto entire = rest;
+  KJ_REQUIRE(rest.starts_with(prefix), "different partner index");
+  rest.remove_prefix(prefix.size());
+  bool deleted = false;
+  if (row) {
+    auto field = [&] { return number(take(rest, '\n')); };
+    auto through = row->durable.through = field();
+    auto covered = row->uploadedThrough = field();
+    auto notice = row->notifiedThrough = field();
+    auto checksum = field(), page = field();
+    deleted = bool(field());
+    KJ_REQUIRE(notice <= covered && covered <= through && (!deleted || !through) &&
+        (!checksum || (covered && (checksum & CHECKSUM_BIT))) &&
+        (!page || (checksum && page >= 512 && page <= 65536 && std::has_single_bit(page))),
+        "inconsistent partner progress");
+    if (checksum) row->uploadedChecksum = checksum;
+    if (page) row->uploadedPageSize = uint32_t(page);
+  }
+  KJ_REQUIRE(encode(name, row, deleted) == entire, "corrupt partner index");
+  return deleted;
+}
+
+Commit record(const kj::Directory& directory, const std::string& id, const PartnerPosition& pos,
+    uint64_t n, bool& prefix) {
+  auto item = journal::read(directory, path(id, n), pos.database, pos.shard, pos.term, n, &prefix);
+  KJ_REQUIRE(item.has_value(), "missing retained partner record");
+  return std::move(*item);
+}
+
+void retained(PartnerRecovery& row) {
+  if (row.durable.through > row.uploadedThrough) {
+    row.firstRetained = row.uploadedThrough + 1;
+    row.lastRetained = row.durable.through;
+  } else {
+    row.firstRetained = row.lastRetained = 0;
+    row.firstReceiptMs.reset();
+  }
+}
+
+// Remove only files actually known to this stream. A remote notice
+// can jump arbitrarily far beyond the last record held on this node.
+void remove(const kj::Directory& directory, const std::string& id, const PartnerRecovery& prior,
+    uint64_t covered) {
+  auto last = std::min(covered, prior.durable.through);
+  if (last <= prior.uploadedThrough) return;
+  for (auto n = prior.uploadedThrough; n < last;) directory.tryRemove(path(id, ++n));
+  directory.sync();
+}
+
+}  // namespace
+
+void PartnerFiles::index(const std::string& id, Stream next) {
+  auto& row = next.row;
+  retained(row);
+  if (row.lastRetained) pending.insert(id);
+  else pending.erase(id);
+  if (row.durable.through > row.notifiedThrough) roster.insert(id);
+  else roster.erase(id);
+  streams.insert_or_assign(id, std::move(next));
+}
+
+void PartnerFiles::replace(std::string id, Stream next, const PartnerRecovery& prior) {
+  save(directory, id + ".head", &next.row);
+  remove(directory, id, prior, next.row.uploadedThrough);
+  index(id, std::move(next));
+}
+
+void PartnerFiles::advance(Stream& next, const Commit& entry, bool prefix, std::optional<uint64_t> nowMs) {
+  auto& row = next.row;
+  auto through = row.durable.through;
+  auto n = entry.number;
+  KJ_REQUIRE(n > through && (n - 1 == through || prefix) &&
+      (entry.postChecksum & CHECKSUM_BIT) && (n == 1 ? !entry.preChecksum : (entry.preChecksum & CHECKSUM_BIT)),
+      "unproven partner suffix");
+  auto before = row.uploadedChecksum;
+  auto size = row.uploadedPageSize;
+  if (through > row.uploadedThrough) {
+    before = next.post;
+    size = next.pageSize;
+  }
+  if (n - 1 == through) {
+    KJ_REQUIRE(!before || *before == entry.preChecksum, "broken partner checksum chain");
+  } else {
+    size.reset();
+  }
+  if (prefix && n > 1) {
+    row.uploadedThrough = n - 1;
+    row.uploadedChecksum = entry.preChecksum;
+    row.uploadedPageSize = size;
+  }
+  if (row.uploadedThrough >= through) row.firstReceiptMs = nowMs;
+  else if (nowMs && row.firstReceiptMs) row.firstReceiptMs = std::min(*nowMs, *row.firstReceiptMs);
+  row.durable.through = n;
+  next.post = entry.postChecksum;
+  next.pageSize = entry.payload.pageSize;
+}
+
+void PartnerFiles::reload() {
+  ready = false;
+  streams.clear();
+  roster.clear();
+  pending.clear();
+  deleted.clear();
+  fences.clear();
+  closed = false;
+  directory.sync();
+  struct Group {
+    bool head = false;
+    std::vector<uint64_t> entries;
+  };
+  std::map<std::string, Group> groups;
+  for (auto& item: directory.listNames()) {
+    std::string name(item.begin(), item.size());
+    if (name == "closed") {
+      load(directory, name);
+      closed = true;
+    } else if (name.ends_with(".fence")) {
+      load(directory, name);
+      auto id = name.substr(0, name.size() - 6) + "-";
+      std::string_view rest(id);
+      auto [shard, term] = parseScope(rest);
+      KJ_REQUIRE(rest.empty() && scope(shard, term) == id);
+      fences.insert(id);
+    } else if (name.ends_with(".head")) {
+      groups[name.substr(0, name.size() - 5)].head = true;
+    } else if (name.ends_with(".record")) {
+      name.resize(name.size() - 7);
+      auto at = name.rfind('.');
+      KJ_REQUIRE(at != name.npos, "malformed partner record name");
+      auto n = number(std::string_view(name).substr(at + 1));
+      KJ_REQUIRE(n);
+      groups[name.substr(0, at)].entries.push_back(n);
+    }
+  }
+  for (auto& [id, group]: groups) {
+    KJ_REQUIRE(group.head, "partner records without an index");
+    Stream next{{position(id), 0, 0}, {}, {}};
+    auto& row = next.row;
+    bool discarded = load(directory, id + ".head", &row);
+    auto through = row.durable.through;
+    const auto prior = row;
+    auto checked = row.uploadedThrough;
+    auto previous = row.uploadedChecksum;
+    std::sort(group.entries.begin(), group.entries.end());
+    for (auto n: group.entries) {
+      if (discarded || n <= row.uploadedThrough) {
+        directory.tryRemove(path(id, n));
+        continue;
+      }
+      bool prefix;
+      auto entry = record(directory, id, row.durable, n, prefix);
+      if (n > through) {
+        // A single file may have reached the directory before its
+        // replacement index. Import only that exact writer's proof.
+        auto shard = Shard{row.durable.database.object.namespaceId, row.durable.shard};
+        KJ_REQUIRE(!closed && !fences.contains(scope(shard, row.durable.term)) &&
+            checked == through && n == group.entries.back(), "unsettled partner writes");
+        advance(next, entry, prefix, {});
+        break;
+      }
+      KJ_REQUIRE(n - 1 == checked && (!previous || *previous == entry.preChecksum),
+          "incomplete partner journal");
+      checked = n;
+      previous = next.post = entry.postChecksum;
+      next.pageSize = entry.payload.pageSize;
+    }
+    KJ_REQUIRE(checked == through, "missing partner tail");
+    if (discarded) {
+      deleted.insert(id);
+    } else if (row.durable.through > through) {
+      replace(id, std::move(next), prior);
+    } else {
+      index(id, std::move(next));
+    }
+  }
+  directory.sync();
+  ready = true;
+}
+
+PartnerFiles::Stream PartnerFiles::previous(const PartnerPosition& pos) const {
+  auto id = stream(pos);
+  KJ_REQUIRE(ready && !deleted.contains(id), "partner stream unavailable");
+  if (auto found = streams.find(id); found != streams.end()) return found->second;
+  return {{{pos.database, pos.shard, pos.term, 0}, 0, 0}, {}, {}};
+}
+
+void PartnerFiles::append(const Commit& entry, bool prefix, uint64_t nowMs) {
+  PartnerPosition pos{entry.database, entry.shard, entry.term, entry.number};
+  KJ_REQUIRE(pos.through && !admissionClosed() && !fenced({pos.database.object.namespaceId, pos.shard}, pos.term),
+      "partner admission closed");
+  auto id = stream(pos);
+  auto next = previous(pos);
+  auto& row = next.row;
+  auto prior = row;
+  auto n = pos.through;
+  if (n <= row.uploadedThrough) {
+    if (n < row.uploadedThrough) return;
+    // A notice won the race with an admitted flush. Retain what that
+    // record proves about the covered boundary without reviving a vote.
+    auto size = entry.payload.pageSize;
+    KJ_REQUIRE((entry.postChecksum & CHECKSUM_BIT) && size >= 512 && size <= 65536 && std::has_single_bit(size) &&
+        (!row.uploadedChecksum || *row.uploadedChecksum == entry.postChecksum) &&
+        (!row.uploadedPageSize || *row.uploadedPageSize == size), "different covered partner record");
+    row.uploadedChecksum = entry.postChecksum;
+    row.uploadedPageSize = size;
+  } else if (n <= row.durable.through) {
+    auto priorEntry = read(pos);
+    KJ_REQUIRE(priorEntry.payload.unixMs == entry.payload.unixMs && !entry.payload.alarmDueUnixMs &&
+        priorEntry.payload.pageSize == entry.payload.pageSize && priorEntry.payload.frames == entry.payload.frames &&
+        priorEntry.preChecksum == entry.preChecksum && priorEntry.postChecksum == entry.postChecksum,
+        "different partner record at the same position");
+    if (prefix && n - 1 > row.uploadedThrough) {
+      --pos.through;
+      trim(pos, false, nowMs);
+    }
+    return;
+  } else {
+    advance(next, entry, prefix, nowMs);
+    ready = false;
+    if (!streams.contains(id)) save(directory, id + ".head", &prior);
+    journal::install(directory, path(id, n), entry, prefix, true);
+  }
+  ready = false;
+  replace(id, std::move(next), prior);
+  ready = true;
+}
+
+PartnerRecovery PartnerFiles::trim(PartnerPosition pos, bool notice, uint64_t nowMs) {
+  auto id = stream(pos);
+  auto next = previous(pos);
+  auto& row = next.row;
+  auto prior = row;
+  auto n = pos.through;
+  KJ_REQUIRE(n && (notice || n <= row.durable.through), "unproven partner trim");
+  if (n > row.uploadedThrough) {
+    if (n <= row.durable.through) {
+      auto entry = read(pos);
+      row.uploadedChecksum = entry.postChecksum;
+      row.uploadedPageSize = entry.payload.pageSize;
+    } else {
+      row.uploadedChecksum.reset();
+      row.uploadedPageSize.reset();
+    }
+    row.uploadedThrough = n;
+    if (n >= row.durable.through) {
+      row.durable.through = n;
+      next.post.reset();
+      next.pageSize.reset();
+    }
+  }
+  if (notice && n > row.notifiedThrough) {
+    row.notifiedThrough = n;
+    row.lastNoticeMs = std::max(nowMs, row.lastNoticeMs.value_or(0));
+  }
+  ready = false;
+  replace(id, std::move(next), prior);
+  ready = true;
+  return streams.at(id).row;
+}
+
+Commit PartnerFiles::read(const PartnerPosition& pos) const {
+  auto previousRow = previous(pos).row;
+  KJ_REQUIRE(pos.through > previousRow.uploadedThrough && pos.through <= previousRow.durable.through,
+      "partner record not retained");
+  bool prefix;
+  return record(directory, stream(pos), pos, pos.through, prefix);
+}
+
+std::optional<PartnerRecovery> PartnerFiles::lookup(const PartnerPosition& pos) const {
+  KJ_REQUIRE(ready, "partner index requires recovery");
+  auto found = streams.find(stream(pos));
+  if (found == streams.end()) return {};
+  return found->second.row;
+}
+
+RecoveryPage PartnerFiles::recover(const std::optional<PartnerScope>& filter,
+    std::string cursor, uint32_t limit) const {
+  KJ_REQUIRE(ready && limit);
+  auto prefix = filter ? scope(filter->first, filter->second) : std::string();
+  if (!cursor.empty()) {
+    (void)position(cursor);
+    KJ_REQUIRE(cursor.starts_with(prefix), "different partner recovery scope");
+  }
+  RecoveryPage page;
+  auto it = cursor.empty() ? streams.lower_bound(prefix) : streams.upper_bound(cursor);
+  // Include trim-only state so a namespace deletion finds it too.
+  while (it != streams.end() && it->first.starts_with(prefix)) {
+    if (page.positions.size() == limit) {
+      page.next = cursor;
+      break;
+    }
+    cursor = it->first;
+    page.positions.push_back(it->second.row);
+    ++it;
+  }
+  return page;
+}
+
+PartnerPage PartnerFiles::uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) const {
+  KJ_REQUIRE(limit && fenced(shard, term), "missing durable partner fence");
+  auto prefix = scope(shard, term);
+  if (!cursor.empty()) {
+    (void)position(cursor);
+    KJ_REQUIRE(cursor.starts_with(prefix), "different partner finish scope");
+  }
+  auto outstanding = pending.lower_bound(prefix);
+  KJ_REQUIRE(outstanding == pending.end() || !outstanding->starts_with(prefix), "unfinished partner scope");
+  PartnerPage page{"", shard, term, {}, {}};
+  auto it = cursor.empty() ? roster.lower_bound(prefix) : roster.upper_bound(cursor);
+  while (it != roster.end() && it->starts_with(prefix)) {
+    if (page.databases.size() == limit) {
+      page.next = cursor;
+      break;
+    }
+    auto& row = streams.at(*it).row;
+    KJ_REQUIRE(row.uploadedThrough == row.durable.through, "partner upload still outstanding");
+    cursor = *it++;
+    page.databases.push_back(row.durable.database);
+  }
+  return page;
+}
+
+void PartnerFiles::fence(const Shard& shard, Term term) {
+  if (fenced(shard, term)) return;
+  auto name = scope(shard, term);
+  ready = false;
+  save(directory, name.substr(0, name.size() - 1) + ".fence");
+  fences.insert(name);
+  ready = true;
+}
+
+bool PartnerFiles::fenced(const Shard& shard, Term term) const {
+  KJ_REQUIRE(ready, "partner fence requires recovery");
+  return fences.contains(scope(shard, term));
+}
+
+void PartnerFiles::closeAdmission() {
+  if (admissionClosed()) return;
+  ready = false;
+  save(directory, "closed");
+  closed = true;
+  ready = true;
+}
+
+bool PartnerFiles::admissionClosed() const {
+  KJ_REQUIRE(ready, "partner gate requires recovery");
+  return closed;
+}
+
+void PartnerFiles::discard(const PartnerPosition& pos, PartnerNamespace::Status status) {
+  KJ_REQUIRE(ready && (status == PartnerNamespace::MARKED_DELETED || status == PartnerNamespace::REMOVED),
+      "unverified namespace deletion");
+  auto id = stream(pos);
+  if (deleted.contains(id)) return;
+  auto prior = previous(pos).row;
+  PartnerRecovery tombstone{{pos.database, pos.shard, pos.term, 0}, 0, 0};
+  ready = false;
+  save(directory, id + ".head", &tombstone, true);
+  remove(directory, id, prior, prior.durable.through);
+  deleted.insert(id);
+  roster.erase(id);
+  pending.erase(id);
+  streams.erase(id);
+  ready = true;
+}
+
+}  // namespace coworkerd::data

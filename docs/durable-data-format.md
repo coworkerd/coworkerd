@@ -836,6 +836,61 @@ cannot settle a replacement charge. An unexplained hole below the exposure
 watermark blocks recovery. A local miss above it still requires the
 separate suffix proof in section 4.1 before any refund.
 
+**Local partner records**
+
+The node stores its partner journal in the private `partner-records`
+directory. A stream name is
+`<namespace>-<shard>-<generation>-<term>-<object>-<database>`.
+The namespace and object use their canonical 64-character IDs. Numbers
+are unsigned decimal without leading zeros. The registered shard count
+determines placement. A name alone cannot establish that registration.
+
+| File | Contents |
+| --- | --- |
+| `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
+| `<stream>.head` | The durable and covered positions of this stream |
+| `<namespace>-<shard>-<generation>-<term>.fence` | Permanent refusal of appends for this shard and term |
+| `closed` | Permanent refusal of all partner appends on the node |
+
+| Record offset | Bytes | Partner field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `COWPRT01` |
+| 192 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
+| 193 | 8 | Zero |
+
+Each head, fence and closure file starts with the ASCII line `COWPAR01`
+and a line containing its exact file name. Only a head has the following
+six unsigned decimal lines. Every line ends in LF. Append the 32 raw
+bytes of SHA-256 over all the preceding bytes, including the last LF.
+
+| Line | Field | Meaning |
+| --- | --- | --- |
+| 3 | Durable through | Greatest contiguous position proved by retained commits and coverage |
+| 4 | Uploaded through | Prefix proved by a send, a verified upload or an owner notice |
+| 5 | Notified through | Prefix covered by actual owner notices |
+| 6 | Uploaded checksum | Post-checksum at line 4, zero if unknown |
+| 7 | Uploaded page size | Size at line 4 from the exact boundary record, zero if unknown |
+| 8 | Namespace discarded | One after confirmed namespace deletion, otherwise zero. A discarded stream retains its refusal with lines 3–7 zeroed. |
+
+A partner installs the initial head before the first record. Sync the
+record, install it without replacement and sync the directory before
+advancing the head. Sync each new head or refusal, atomically install it
+and sync its directory before returning success or removing any covered
+files. Sync the directory again after removal.
+
+At restart, check the full identity, length and digest of each retained
+commit, the complete suffix above line 4 and the checksum links. The
+serialized worker can leave one additional record awaiting a head update.
+Require that record's own prefix proof for a jump. A closed gate or term
+fence rules out such unfinished writes. Finish interrupted removals under
+the durable head. Process clock readings expire at restart, so outstanding
+records are immediately eligible for upload.
+
+Keep a self-uploaded database in the finish roster until an owner notice
+covers it. A prefix proof can supply the predecessor checksum without
+supplying its page size. The partner still has to verify that size before
+publishing under section 6.3.
+
 **Local database cache**
 
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.

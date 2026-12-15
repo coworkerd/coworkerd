@@ -1,21 +1,12 @@
 #pragma once
 
-#include "owner-log.h"
+#include "journal-entry.h"
 #include "owner-recovery.h"
 
 #include <array>
 #include <filesystem>
 
 namespace coworkerd::data {
-
-// Private to the owner. Include the fixed header and digest in the
-// reservation before SQLite can commit. The payload is the original WAL.
-constexpr uint64_t OWNER_HEADER = 8 + 2 * 64 + 3 * 4 + 5 * 8 + 4 + 1 + 2 * 8;
-constexpr uint64_t OWNER_DIGEST = 32;
-inline uint64_t ownerRecordBytes(uint64_t frames) {
-  KJ_REQUIRE(frames <= UINT64_MAX - OWNER_HEADER - OWNER_DIGEST);
-  return OWNER_HEADER + frames + OWNER_DIGEST;
-}
 
 // All calls, including inspection after cancellation, use the same
 // serialized file worker. A failed operation must not authorize deletion.
