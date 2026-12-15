@@ -146,11 +146,13 @@ void systemAndRestore(kj::WaitScope& wait) {
     auto& entry = m.databases.at("db");
     entry.status = activated ? "active" : "restoring";
     (activated ? entry.restoreReceipt : entry.restore) = restoreIntent;
+    if (activated) entry.restoredAtUnixMs = 250;
     restore.o.seed(m);
     restore.o.failAbort = true;
     failed(wait, deleteNamespace(restore.names, database, 30));
     auto deleting = restore.o.revision(3).databases.at("db");
     check(deleting.status == "deleting" && !deleting.restore && !deleting.restoreReceipt &&
+        !deleting.restoredAtUnixMs &&
         deleting.id == db && restore.o.data.contains(prefix + "data") &&
         !restore.o.data.contains(key(ManifestKey{"a", 4})), "restore identity or mapping survived the wrong step");
     restore.o.failAbort = false;

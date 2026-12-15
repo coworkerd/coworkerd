@@ -157,6 +157,7 @@ private:
         db.status = "deleting";
         db.restore.reset();
         db.restoreReceipt.reset();
+        db.restoredAtUnixMs.reset();
         return edit;
       }
     } else {

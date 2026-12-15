@@ -145,6 +145,7 @@ void repair(kj::WaitScope& wait) {
       database.restore = restoreIntent;
     } else {
       database.restoreReceipt = restoreIntent;
+      database.restoredAtUnixMs = 250;
     }
     pending.hostnames[host] = {"01", 1};
     o.seed(pending);
@@ -157,7 +158,7 @@ void repair(kj::WaitScope& wait) {
       retiring.o.data = o.data;
       static_cast<TenantRegistry&>(retiring.registry).markDeleting("a").wait(wait);
       auto mark = retiring.o.revision(2);
-      check(mark.status == "deleting" && mark.hostnames.empty() &&
+      check(mark.status == "deleting" && mark.hostnames.empty() && mark.databases == pending.databases &&
           !retiring.o.data.contains(slot(2)) && !retiring.o.data.contains(rev(3)),
           "tenant deletion repaired a losing claim");
     }
