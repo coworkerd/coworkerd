@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gateway-ingress.h"
 #include "live-catalog.h"
 #include "../asset-layer.h"
 
@@ -57,11 +58,25 @@ private:
 // before any asset lookup or placement. An empty result has sent the reply.
 // On success hand the admission itself to placement, without selecting again.
 template <typename Objects>
-class HttpIngress {
+class HttpIngress final: public GatewayIngress {
 public:
+  using Dispatch = std::function<kj::Promise<void>(AdmittedIngress, kj::HttpMethod, kj::StringPtr,
+      const kj::HttpHeaders&, kj::AsyncInputStream&, kj::HttpService::Response&, double)>;
+
   HttpIngress(LiveCatalog<Objects>& live, WorkerLimits limits, OpenSecret open,
-      AssetStats& stats, kj::Timer& timer, const kj::HttpHeaderTable& table)
-      : live(live), limits(limits), open(std::move(open)), stats(stats), timer(timer), table(table) {}
+      AssetStats& stats, kj::Timer& timer, const kj::HttpHeaderTable& table, Dispatch dispatch)
+      : live(live), limits(limits), open(std::move(open)), stats(stats), timer(timer), table(table),
+        dispatch(std::move(dispatch)) {
+    KJ_REQUIRE(bool(this->dispatch), "missing tenant ingress dispatch");
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(HttpIngress);
+
+  kj::Promise<void> serve(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, kj::HttpService::Response& response, double deadline) override {
+    auto admitted = co_await accept(method, url, headers, response, deadline);
+    if (!admitted) co_return;
+    co_await dispatch(std::move(*admitted), method, url, headers, body, response, deadline);
+  }
 
   kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod method, kj::StringPtr url,
       const kj::HttpHeaders& headers, kj::HttpService::Response& response, double deadline) {
@@ -112,6 +127,7 @@ private:
   AssetStats& stats;
   kj::Timer& timer;
   const kj::HttpHeaderTable& table;
+  Dispatch dispatch;
 
   std::optional<RuntimeExecution> bind(const RuntimeRequest& request) {
     // Never include a thrown secret or storage diagnostic in the response.

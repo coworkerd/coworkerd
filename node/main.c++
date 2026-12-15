@@ -1,5 +1,6 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
+#include "catalog/gateway-ingress.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
@@ -12621,9 +12622,9 @@ public:
       HttpForwarder& forwarder,
       TrialService& trials,
       WorkerLogsEndpoint& logs,
-      const kj::HttpHeaderTable& headerTable)
+      const kj::HttpHeaderTable& headerTable, coworkerd::catalog::GatewayIngress* tenantIngress)
       : server(server), peerForwarder(peerForwarder), forwarder(forwarder), trials(trials), logs(logs),
-        headerTable(headerTable), assets(server.assetLayer(headerTable)) {}
+        headerTable(headerTable), assets(server.assetLayer(headerTable)), tenantIngress(tenantIngress) {}
 
   kj::Promise<void> request(
       kj::HttpMethod method,
@@ -12635,6 +12636,7 @@ public:
   }
 
   bool usesNativeIngressPreparation() const override { return true; }
+  bool selectsIngressOnControl() const override { return tenantIngress != nullptr; }
 
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelected(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
@@ -12649,6 +12651,9 @@ public:
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener* opener) {
     KJ_REQUIRE(selected != nullptr && selected->http.has_value());
+    // A catalog request carries charged metadata only. Return a definite
+    // HTTP handoff before inspecting any file deployment selection.
+    if (tenantIngress) co_return tenantIngress->prepare(*this, std::move(selected));
     // Compatibility must be decided before any live admission/preparation.
     // Default placement needs the accepting owner's per-candidate callback.
     // Compatibility without that callback must precede admission side effects.
@@ -13280,39 +13285,42 @@ private:
     }
     const auto path = prepared ? prepared->path : coworkerd::ingressPath(url.cStr());
     const auto deadline = prepared && prepared->assetRouteDeadline ? *prepared->assetRouteDeadline : server.rootDeadline();
-    auto selected = prepared ? prepared->selection : server.route(host, path);
-    if (prepared) {
-      server.noteSelectedRoute(selected);
-    }
-    if (selected.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) {
-      // Nothing executed: no route, a broken route, or a Worker whose
-      // deployment state is invalid at this revision.
-      using Kind = coworkerd::DeploymentState::Selection::Kind;
-      const bool missing = selected.kind == Kind::NOT_FOUND;
-      const std::string code = missing ? "ROUTE_NOT_FOUND" : selected.kind == Kind::ROUTE_INVALID ? "ROUTE_INVALID" : "WORKER_INVALID";
-      const std::string reason = missing ? "no route matched " + host + path :
-          (selected.kind == Kind::ROUTE_INVALID ? "route " : "Worker ") +
-          (selected.kind == Kind::ROUTE_INVALID ? selected.routeKey : selected.workerId) + ": " + selected.reason;
-      auto failure = server.refusal(code, reason, missing ? 404 : 503, true);
-      server.observeLocalRefusal(failure, "localIngress");
-      co_return co_await sendText(response, failure.status, statusText(failure.status),
-          rejectionJson(code, reason, deadline), "application/json");
-    }
-    // A retained route pins a version, not permission to run a deleted Worker.
-    if (prepared) {
-      if (auto unavailable = server.selectedIngressRefusal(selected); !unavailable.first.empty()) {
-        auto failure = server.refusal(unavailable.first, unavailable.second, 503, true);
+    coworkerd::DeploymentState::Selection selected;
+    if (!tenantIngress) {
+      selected = prepared ? prepared->selection : server.route(host, path);
+      if (prepared) {
+        server.noteSelectedRoute(selected);
+      }
+      if (selected.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) {
+        // Nothing executed: no route, a broken route, or a Worker whose
+        // deployment state is invalid at this revision.
+        using Kind = coworkerd::DeploymentState::Selection::Kind;
+        const bool missing = selected.kind == Kind::NOT_FOUND;
+        const std::string code = missing ? "ROUTE_NOT_FOUND" : selected.kind == Kind::ROUTE_INVALID ? "ROUTE_INVALID" : "WORKER_INVALID";
+        const std::string reason = missing ? "no route matched " + host + path :
+            (selected.kind == Kind::ROUTE_INVALID ? "route " : "Worker ") +
+            (selected.kind == Kind::ROUTE_INVALID ? selected.routeKey : selected.workerId) + ": " + selected.reason;
+        auto failure = server.refusal(code, reason, missing ? 404 : 503, true);
+        server.observeLocalRefusal(failure, "localIngress");
+        co_return co_await sendText(response, failure.status, statusText(failure.status),
+            rejectionJson(code, reason, deadline), "application/json");
+      }
+      // A retained route pins a version, not permission to run a deleted Worker.
+      if (prepared) {
+        if (auto unavailable = server.selectedIngressRefusal(selected); !unavailable.first.empty()) {
+          auto failure = server.refusal(unavailable.first, unavailable.second, 503, true);
+          server.observeLocalRefusal(failure, "localIngress");
+          co_return co_await sendText(response, 503, "Service Unavailable",
+              rejectionJson(failure.code, failure.reason, deadline), "application/json");
+        }
+      }
+      // A tenant being deleted, or one whose record is gone: nothing of it starts here any more.
+      if (const auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selected.version->workerId)); !unavailable.empty()) {
+        auto failure = server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true);
         server.observeLocalRefusal(failure, "localIngress");
         co_return co_await sendText(response, 503, "Service Unavailable",
             rejectionJson(failure.code, failure.reason, deadline), "application/json");
       }
-    }
-    // A tenant being deleted, or one whose record is gone: nothing of it starts here any more.
-    if (const auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selected.version->workerId)); !unavailable.empty()) {
-      auto failure = server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true);
-      server.observeLocalRefusal(failure, "localIngress");
-      co_return co_await sendText(response, 503, "Service Unavailable",
-          rejectionJson(failure.code, failure.reason, deadline), "application/json");
     }
     // A burst of cold headers must not run every preparation chain before an
     // established Worker's ready I/O. Admission remains per request.
@@ -13328,6 +13336,11 @@ private:
           descriptorPressure ? "node descriptors" : "node ingress memory", true);
       server.observeLocalRefusal(refused, "localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(refused, deadline), "application/json");
+    }
+    if (tenantIngress) {
+      // Keep requestMemory (direct) or prepared (listener) alive for the
+      // entire exchange. The catalog owns assets and dispatch together.
+      co_return co_await tenantIngress->serve(method, url, headers, requestBody, response, deadline);
     }
     auto coldRoute = server.beginThreadedColdRoute(*selected.version);
     KJ_DEFER(server.endThreadedColdRoute(coldRoute));
@@ -13443,6 +13456,7 @@ private:
   WorkerLogsEndpoint& logs;
   const kj::HttpHeaderTable& headerTable;
   coworkerd::AssetLayer assets;
+  coworkerd::catalog::GatewayIngress* const tenantIngress;
 };
 
 template <typename T>
@@ -15185,7 +15199,7 @@ int run(Launch launch) {
   HttpForwarder forwarder(server, peerForwarder, httpOverCapnpFactory);
   TrialService trials(server, timer, httpOverCapnpFactory, *headerTable);
   WorkerLogsEndpoint workerLogs(server.placementConfig().serverId, *io.lowLevelProvider, timer, *headerTable);
-  GatewayService gateway(server, peerForwarder, forwarder, trials, workerLogs, *headerTable);
+  GatewayService gateway(server, peerForwarder, forwarder, trials, workerLogs, *headerTable, nullptr);
   BindingRpcService bindingRpc(
       server, peerForwarder, durable, httpOverCapnpFactory, *headerTable);
   PeerRpcService peerRpc(

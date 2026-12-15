@@ -1150,7 +1150,7 @@ void superseded(kj::WaitScope& wait) {
 }
 
 
-struct Gateway final: kj::HttpService {
+struct Gateway final: SelectedIngressOwner {
   kj::HttpHeaderTable table;
   kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
   AssetStats stats;
@@ -1158,13 +1158,34 @@ struct Gateway final: kj::HttpService {
   std::optional<AdmittedIngress> worker;
   unsigned calls = 0;
 
-  explicit Gateway(Node& n): ingress(n.live, {7, 128}, {}, stats, timer, table) {}
+  explicit Gateway(Node& n): ingress(n.live, {7, 128}, {}, stats, timer, table,
+      [this](AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
+          const kj::HttpHeaders& headers, kj::AsyncInputStream& body, Response& response, double deadline) {
+    return dispatch(std::move(admitted), method, url, headers, body, response, deadline);
+  }) {}
+  bool selectsIngressOnControl() const override { return true; }
+  bool usesNativeIngressPreparation() const override { return true; }
+  void observeForwardingRefusals(uint64_t) override {}
+  kj::Promise<void> requestSelected(std::shared_ptr<const SelectedIngressRequest> selected,
+      kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
+      kj::AsyncInputStream& body, Response& response) override {
+    check(selected && selected->http && selected->memory->isAcquired(), "lost listener reservation");
+    selected->http->wait.finish();
+    co_await request(method, url, headers, body, response);
+  }
+  const double requestDeadline = monotonicTimeMs() + 5000;
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream&, Response& response) override {
-    auto admitted = co_await ingress.accept(method, url, headers, response, monotonicTimeMs() + 5000);
-    if (!admitted) co_return;
+      kj::AsyncInputStream& body, Response& response) override {
+    return ingress.serve(method, url, headers, body, response, requestDeadline);
+  }
+  std::string lastBody, lastUrl;
+  kj::Promise<void> dispatch(AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
+      const kj::HttpHeaders&, kj::AsyncInputStream& body, Response& response, double deadline) {
+    check(deadline == requestDeadline, "changed ingress deadline");
     ++calls;
-    worker.emplace(std::move(*admitted));
+    worker.emplace(std::move(admitted));
+    lastUrl = url.cStr();
+    if (method == kj::HttpMethod::POST) lastBody = (co_await body.readAllText(1024)).cStr();
     response.send(204, "No Content", kj::HttpHeaders(table), uint64_t{0});
   }
   struct Reply {
@@ -1342,14 +1363,20 @@ struct RestartGateway final: kj::HttpService {
 
   RestartGateway(kj::AsyncIoProvider& io, LiveCatalog<Store>& live,
       const std::map<std::string, uint16_t>& ports)
-      : io(io), ports(ports), ingress(live, {7, 128}, {}, stats, io.getTimer(), table) {}
+      : io(io), ports(ports), ingress(live, {7, 128}, {}, stats, io.getTimer(), table,
+          [this](AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
+              const kj::HttpHeaders& headers, kj::AsyncInputStream&, Response& response, double) {
+        return dispatch(std::move(admitted), method, url, headers, response);
+      }) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream&, Response& response) override {
-    auto admitted = co_await ingress.accept(method, url, headers, response, monotonicTimeMs() + 5000);
-    if (!admitted) co_return;
-    const auto& source = admitted->execution.source;
-    const auto& version = source.definition(admitted->selection.workerId);
+      kj::AsyncInputStream& body, Response& response) override {
+    return ingress.serve(method, url, headers, body, response, monotonicTimeMs() + 5000);
+  }
+  kj::Promise<void> dispatch(AdmittedIngress admitted, kj::HttpMethod method, kj::StringPtr url,
+      const kj::HttpHeaders& headers, Response& response) {
+    const auto& source = admitted.execution.source;
+    const auto& version = source.definition(admitted.selection.workerId);
     const auto& id = source.revision->view()->manifest.tenantId;
     auto directory = source.content({id, CodeKey::PACKAGE, version.contentHash});
     check(directory, "missing Worker package");
@@ -1486,6 +1513,75 @@ void interruptedFallback(kj::WaitScope& wait) {
   auto reads = n.store.reads;
   check(std::get<Refusal>(n.live.prepare("other.test", "/blue").wait(wait)).code == "MISS_LIMIT" &&
       n.store.reads == reads, "cancelled observer refunded the cold lookup");
+}
+
+void gatewayHandoff(kj::WaitScope& wait) {
+  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  Gateway owner(n);
+  auto memory = std::make_shared<NativeExecutionByteBudget>(64 * 1024);
+  kj::HttpHeaders headers(owner.table);
+  headers.setPtr(kj::HttpHeaderId::HOST, "site.test:443");
+  kj::StringPtr path = "/asset/to-worker?preserved";
+  auto prepare = [&](kj::HttpMethod method, kj::StringPtr url) {
+    auto metadata = captureIngressRequest(nullptr, memory, method, url, headers);
+    auto result = GatewayIngress::prepare(owner, std::move(metadata));
+    return kj::mv(std::get<PreparedIngressHttp>(result).service);
+  };
+  auto released = [&] {
+    check(memory->snapshot() == NativeExecutionByteBudget::Totals{}, "gateway kept the ingress credit");
+  };
+  auto rejected = [&](auto&& action) {
+    check(kj::runCatchingExceptions(action) != kj::none, "accepted an invalid handoff");
+  };
+  for (unsigned step = 0; step < 6; ++step) {
+    auto metadata = captureIngressRequest(nullptr, memory, kj::HttpMethod::GET, path, headers);
+    if (step == 0) metadata->memory.reset();
+    if (step == 1) metadata->mayServeAssets = true;
+    if (step == 2) metadata->assetRouteDeadline = 1;
+    if (step == 3) metadata->http.reset();
+    if (step == 4) metadata->selection.version = std::make_shared<VersionDefinition>();
+    if (step == 5) metadata->selection.pins = std::make_shared<VersionPins>();
+    rejected([&] { GatewayIngress::prepare(owner, std::move(metadata)); });
+    released();
+  }
+  auto reads = n.store.reads;
+  for (unsigned step = 0; step < 3; ++step) {
+    auto handoff = prepare(kj::HttpMethod::GET, path);
+    auto client = kj::newHttpClient(*handoff);
+    auto wrong = headers.clone();
+    if (step == 0) wrong.setPtr(kj::HttpHeaderId::HOST, "other.test");
+    rejected([&] {
+      client->request(step == 1 ? kj::HttpMethod::POST : kj::HttpMethod::GET,
+          step == 2 ? kj::StringPtr("/asset") : path, wrong, uint64_t{0}).response.wait(wait);
+    });
+    released();
+  }
+  check(n.store.reads == reads && !owner.calls, "invalid metadata reached the catalog");
+  {
+    auto handoff = prepare(kj::HttpMethod::GET, "/asset");
+    auto client = kj::newHttpClient(*handoff);
+    auto response = client->request(kj::HttpMethod::GET, "/asset", headers).response.wait(wait);
+    auto bytes = response.body->readAllBytes().wait(wait);
+    check(response.statusCode == 200 && std::string(bytes.asChars().begin(), bytes.size()) == n.asset.bytes &&
+        !owner.calls, "asset handoff changed the response or reached Worker dispatch");
+    rejected([&] { client->request(kj::HttpMethod::GET, "/asset", headers).response.wait(wait); });
+  }
+  released();
+  {
+    auto handoff = prepare(kj::HttpMethod::POST, path);
+    auto client = kj::newHttpClient(*handoff);
+    kj::StringPtr bytes = "original body";
+    auto pending = client->request(kj::HttpMethod::POST, path, headers, bytes.size());
+    check(!pending.response.poll(wait) && memory->snapshot() != NativeExecutionByteBudget::Totals{},
+        "gateway answered or surrendered memory before dispatch consumed the body");
+    pending.body->write(bytes.asBytes()).wait(wait);
+    pending.body = nullptr;
+    auto response = pending.response.wait(wait);
+    check(response.statusCode == 204 && owner.calls == 1 && owner.lastBody == bytes.cStr() &&
+        owner.lastUrl == path.cStr() && owner.worker->selection.workerId == "a/site" && owner.worker->placement,
+        "gateway lost the selected Worker, request or placement pins");
+  }
+  released();
 }
 
 void httpAdmission(kj::WaitScope& wait) {
@@ -1636,6 +1732,7 @@ int main(int argc, char** argv) {
   stalledDelivery(wait);
   superseded(wait);
   interruptedFallback(wait);
+  gatewayHandoff(wait);
   httpAdmission(wait);
   outageStatus(wait);
   residentContent(wait);

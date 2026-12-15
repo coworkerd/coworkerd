@@ -1,5 +1,6 @@
 #include "forwarding-loop.h"
 #include "asset-layer.h"
+#include "catalog/gateway-ingress.h"
 #include "log-cleaning.h"
 
 #include <capnp/compat/http-over-capnp.h>
@@ -93,6 +94,7 @@ public:
         selected->http->url == url.cStr(), "real listener carries owned request metadata");
     if (beforeConsume) beforeConsume(*selected);
     selected->http->wait.finish();
+    if (controlHandler) co_return co_await controlHandler->request(method, url, headers, body, response);
     if (deployment != nullptr) {
       const auto refusal = coworkerd::selectedIngressRefusal(*deployment, tenants, selected->selection);
       if (!refusal.first.empty()) {
@@ -105,6 +107,7 @@ public:
     co_await request(method, url, headers, body, response);
   }
   std::function<void(const coworkerd::SelectedIngressRequest&)> beforeConsume;
+  kj::HttpService* controlHandler = nullptr;
   const coworkerd::DeploymentState* deployment = nullptr;
   const coworkerd::TenantView* tenants = nullptr;
   unsigned cancelled = 0;
@@ -857,15 +860,20 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
         co_await body->write(error.asBytes());
       }
     };
-    unsigned prepared = 0, fallbacks = 0;
-    owner.beforeConsume = [&](const auto&) { ++fallbacks; };
+    Refusal refusal;
+    owner.controlHandler = &refusal;
+    unsigned prepared = 0, dispatched = 0;
+    owner.beforeConsume = [&](const auto& selected) {
+      KJ_REQUIRE(sockets->waitingIngress() == 1 && selected.memory->isAcquired() &&
+          !selected.selection.version, "lost reservation before gateway admission");
+      ++dispatched;
+    };
     owner.prepareNative = [&](auto request) -> kj::Promise<std::optional<PreparedIngressResult>> {
       KJ_REQUIRE(request->host == "localhost" && request->path == "/asset" &&
           request->http->url == "/asset?test" && request->memory->isAcquired() &&
           sockets->waitingIngress() == 1 && !request->mayServeAssets && !request->selection.version);
-      request->http->wait.finish();
       if (++prepared == 2) co_return std::nullopt;
-      co_return PreparedIngressResult(PreparedIngressHttp{kj::heap<Refusal>()});
+      co_return catalog::GatewayIngress::prepare(owner, std::move(request));
     };
     auto address = io.provider->getNetwork().parseAddress("127.0.0.1", loops.port()).wait(io.waitScope);
     auto get = [&](kj::StringPtr url, unsigned status, kj::StringPtr text) {
@@ -891,6 +899,8 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
     settled();
     get("/asset?test", 500, "Coworkerd execution failed");
     settled();
+    KJ_REQUIRE(prepared == 2 && dispatched == 1 && !assetReader.indexesRead.load());
+    owner.controlHandler = nullptr;
     // A caller can also leave while the catalog is still loading. The
     // accepting loop must cancel the preparation and return both credits.
     auto loading = kj::newPromiseAndFulfiller<void>();
@@ -913,7 +923,7 @@ void stalledControl(unsigned count, bool descriptors = false, AssetExercise exer
     settled();
     owner.prepareNative = {};
     owner.beforeConsume = {};
-    KJ_REQUIRE(prepared == 2 && !fallbacks && !assetReader.indexesRead.load());
+    KJ_REQUIRE(prepared == 2 && dispatched == 1 && !assetReader.indexesRead.load());
     return;
   }
   if (reacquire || drainAsset) {
