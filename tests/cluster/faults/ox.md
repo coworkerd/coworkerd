@@ -361,3 +361,23 @@ The late old caller must fail without dispatching another create. Reopen
 the written object under term 2 and compare its checksum and SQL as above.
 The recorded image still ends in term 1. The test does not send writes
 to the new partner.
+
+### Lose the next term
+
+Keep `writerSockets.switchPartners` enabled and set
+`writerSockets.contest` to `'term'` or `'void'`. Both cases first
+complete the term 2 replay above. No writes remain on that shard.
+A connection makes a second partner eligible, then drops before
+dispatch. Check that the proposal is replaced while confirmations stay
+stopped and the shard still holds the term 1 cuts.
+
+* With `'term'`, another claimant wins term 3 immediately before the
+  conditional create. Verify its exact bytes and the absence of a start.
+* With `'void'`, pause the winner before locator publication. Verify
+  that term 3 has no start, create VOID from a separate store adapter,
+  then fail the locator attempt. Read back the original term and VOID.
+
+In each case the node must stop using the term 2 holder, discard its
+cut choices and drop the tenant pin without declaring the namespace
+deleted. Reject another open and another change on that binding. The
+independent listing must contain neither a third locator nor a release.

@@ -214,31 +214,21 @@ struct UploadHold {
   kj::PromiseFulfillerPair<void> entered = kj::newPromiseAndFulfiller<void>();
 };
 
-struct SwitchDrain final: LeavingIO {
+struct IdleDrain: LeavingIO {
   NodeGrant& grant;
   const NodeImage& initial;
-  OwnerStream& stream;
-  UploadHold& hold;
   unsigned stops = 0, uploads = 0;
-  SwitchDrain(NodeGrant& grant, const NodeImage& initial, OwnerStream& stream, UploadHold& hold)
-      : grant(grant), initial(initial), stream(stream), hold(hold) {}
-
+  IdleDrain(NodeGrant& grant, const NodeImage& initial): grant(grant), initial(initial) {}
   bool leaseValid() const override { return grant.live(); }
   std::optional<Member> selfMember() const override { return self; }
   void stopConfirming(const TermRecord& old) override {
     KJ_REQUIRE(old == initial.winner && !initial.writerCurrent() && !stops);
     ++stops;
-    stream.owner().stopConfirming();
   }
   kj::Promise<void> uploadAll(TermRecord old) override {
     KJ_REQUIRE(stops == 1 && old == initial.winner && !initial.writerCurrent());
-    if (++uploads == 1) {
-      hold.entered.fulfiller->fulfill();
-      co_await kj::mv(hold.gate.promise);
-      KJ_FAIL_REQUIRE("interrupted terminal upload");
-    }
-    co_await stream.drain(2);
-    KJ_REQUIRE(stream.owner().drained());
+    ++uploads;
+    co_return;
   }
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }
   kj::Promise<void> markRestart(Member, uint64_t) override { KJ_UNREACHABLE; }
@@ -247,6 +237,28 @@ struct SwitchDrain final: LeavingIO {
   kj::Promise<void> releasePrevious(Release) override { KJ_UNREACHABLE; }
   kj::Promise<void> uploadPartnerRecords() override { KJ_UNREACHABLE; }
   kj::Promise<void> retire(Member) override { KJ_UNREACHABLE; }
+};
+
+struct SwitchDrain final: IdleDrain {
+  OwnerStream& stream;
+  UploadHold& hold;
+  SwitchDrain(NodeGrant& grant, const NodeImage& initial, OwnerStream& stream, UploadHold& hold)
+      : IdleDrain(grant, initial), stream(stream), hold(hold) {}
+
+  void stopConfirming(const TermRecord& old) override {
+    IdleDrain::stopConfirming(old);
+    stream.owner().stopConfirming();
+  }
+  kj::Promise<void> uploadAll(TermRecord old) override {
+    co_await IdleDrain::uploadAll(std::move(old));
+    if (uploads == 1) {
+      hold.entered.fulfiller->fulfill();
+      co_await kj::mv(hold.gate.promise);
+      KJ_FAIL_REQUIRE("interrupted terminal upload");
+    }
+    co_await stream.drain(2);
+    KJ_REQUIRE(stream.owner().drained());
+  }
 };
 
 Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, NodeGrant& other,
@@ -420,11 +432,97 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   return next;
 }
 
+// The reopened second term has no pending stream. Lose a third term
+// either at its conditional create or while proving its locator.
+void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
+    const NodeImage& reopened, bool voidStart) {
+  const auto& old = reopened.winner;
+  const auto& db = reopened.image->history.database();
+  const auto format = reopened.expected.format;
+  BucketMembers members(objects, format, self, 60, 1000, [] { return BucketMembers::Recovery{}; },
+      [](const ObjectListing&) -> kj::Promise<std::vector<BucketMembers::Restart>> {
+    return std::vector<BucketMembers::Restart>{};
+  });
+  IdleDrain worker(grant, reopened);
+  MemberTable table;
+  table.grantedTtlSeconds = 60;
+  table.livenessGraceMs = 1000;
+  PartnerLinks links(old, table, [] { return 6; }, [] {});
+  TermChecks checks;
+  checks.fenced = [&](const TermRecord& record) { return !grant.live() || record.instance != old.instance; };
+  unsigned dispatches = 0;
+  std::optional<TermRecord> expected;
+  checks.waitToDispatch = [&]() -> kj::Promise<void> {
+    ++dispatches;
+    KJ_REQUIRE(dispatches == 1 && expected.has_value());
+    if (voidStart) co_return;
+    auto rival = *expected;
+    rival.owner = {"later", 1};
+    rival.instance = "later";
+    rival.nonce = std::string(32, 'a');
+    rival.partners = {self.nodeId};
+    rival.confirmations = 1;
+    rival.reason = "takeover";
+    KJ_REQUIRE((co_await objects.createOnce(key(EpochKey{scope, 3, EpochKey::TERM}),
+        encodeTerm(rival, format))).created);
+    expected = std::move(rival);
+  };
+  UploadHold locator;
+  checks.confirmLocator = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+    KJ_REQUIRE(voidStart && expected.has_value() && clue == termLocator(*expected));
+    locator.entered.fulfiller->fulfill();
+    co_await kj::mv(locator.gate.promise);
+    KJ_FAIL_REQUIRE("interrupted locator proof");
+  };
+  auto binding = NodePartners::bind(grant, members, checks, links, worker, [](const auto&) {});
+  auto terms = grant.terms(checks);
+  binding->refresh().wait(wait);
+  auto report = binding->reportFor(db);
+  KJ_REQUIRE(reopened.writerCurrent() && report.has_value() && report->openTerm == 2 &&
+      report->recorded == 1 && report->defaultPartners == 3 && !worker.stops);
+  links.connection({self, {"peer", 1}, 1, true});
+  links.connection({self, {"later", 1}, 2, true}, true);
+  auto stale = binding->propose(std::string(32, 'e'), 6);
+  KJ_REQUIRE(worker.stops == 1 && !reopened.writerCurrent() && stale.has_value() &&
+      stale->partners.size() == 2);
+  links.connection({self, {"later", 1}, 2, false});
+  KJ_REQUIRE(binding->change().wait(wait).status == Takeover::SUPERSEDED && binding->active() &&
+      reopened.holder->answeredCut(db) == reopened.cut && !dispatches && !worker.uploads);
+  // A new eligible choice gets fresh bytes. The stale plan did not
+  // transfer ownership or release the stopped term.
+  links.connection({self, {"after", 1}, 3, true}, true);
+  expected = binding->propose(std::string(32, 'f'), 7);
+  KJ_REQUIRE(expected.has_value() && expected->number == 3 && expected->nonce != stale->nonce &&
+      expected->partners != stale->partners && !reopened.writerCurrent());
+  auto attempt = binding->change().fork();
+  if (voidStart) {
+    locator.entered.promise.exclusiveJoin(attempt.addBranch().then([](Takeover) -> void {
+      KJ_FAIL_REQUIRE("opened without the locator");
+    })).wait(wait);
+    KJ_REQUIRE(!attempt.addBranch().poll(wait) && terms.latest(scope).wait(wait) == expected &&
+        !terms.start(scope, 3).wait(wait) && binding->active());
+    KJ_REQUIRE(terms.createStart(scope, 3, Start::VOID).wait(wait) == Start::VOID);
+    locator.gate.fulfiller->fulfill();
+  }
+  KJ_REQUIRE(attempt.addBranch().wait(wait).status == Takeover::SUPERSEDED);
+  KJ_REQUIRE(dispatches == 1 && worker.uploads == 1 && worker.stops == 1 &&
+      !binding->active() && !binding->reportFor(db) && !reopened.writerCurrent() &&
+      !reopened.holder->owns(db, {WRITE_GENERATION, 2}) && !reopened.holder->answeredCut(db));
+  refused(binding->change(), wait);
+  refused(binding->refresh(), wait);
+  auto bytes = objects.get(key(EpochKey{scope, 3, EpochKey::TERM})).wait(wait);
+  KJ_REQUIRE(bytes.status == 200 && bytes.bytes == encodeTerm(*expected, format));
+  KJ_REQUIRE(terms.latest(scope).wait(wait) == expected && !terms.release(scope, 2).wait(wait) &&
+      !terms.release(scope, 3).wait(wait) && terms.start(scope, 2).wait(wait) == Start::OPEN);
+  auto start = terms.start(scope, 3).wait(wait);
+  KJ_REQUIRE((voidStart ? start == Start::VOID : !start));
+}
+
 // The kernel proposes real SQLite commits starting at the empty image.
 // Independent readers inspect the resulting log and replayed SQLite file.
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
     catalog::NamespaceDispatch& dispatch, kj::LowLevelAsyncIoProvider* writer,
-    std::shared_ptr<NamespaceRevocations> rotate) {
+    std::shared_ptr<NamespaceRevocations> rotate, std::string_view mode) {
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
   const Term term{WRITE_GENERATION, 1};
   const File cut{File::CUT, 1, 1, term};
@@ -446,7 +544,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   auto filesystem = kj::newDiskFilesystem();
   auto& directory = filesystem->getCurrent();
   auto slot = std::make_shared<ProbeSlot>();
-  std::optional<NodeImage> initial;
+  std::optional<NodeImage> initial, reopened;
   uint64_t published = 0;
   auto budget = makeNodeUploadBudget();
   UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
@@ -485,6 +583,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
         auto copy = directory.openFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
         copy->writeAll(file->readAllBytes());
         copy->sync();
+        reopened = std::move(opening);
       }
     }
     co_return;
@@ -570,6 +669,14 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   KJ_REQUIRE(slot->served && slot->position->through == 2 && slot->position->term == term &&
       slot->term == serving && preparations == 2 && serves == 2 && attempts == 1);
 
+  if (mode == "data-port-contest" || mode == "data-port-void") {
+    KJ_REQUIRE(reopened.has_value());
+    contest(wait, objects, grant, *reopened, mode == "data-port-void");
+    slot = std::make_shared<ProbeSlot>();
+    refused(second->openDatabase(request()), wait);
+    KJ_REQUIRE(preparations == 2 && serves == 2 && attempts == 1 && !slot->served);
+    return;
+  }
   revoke = true;
   slot = std::make_shared<ProbeSlot>();
   refused(grant.openDatabase(request()), wait);
@@ -580,7 +687,13 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 }  // namespace
 
-void nodePortTest(bool bucket, bool race, bool opening, bool writer, bool rotate) {
+void nodePortTest(std::string_view mode) {
+  bool bucket = mode != "data-port";
+  bool race = mode == "data-port-race";
+  bool loss = mode == "data-port-contest" || mode == "data-port-void";
+  bool rotate = mode == "data-port-switch" || loss;
+  bool writer = mode == "data-port-writer" || rotate;
+  bool opening = mode == "data-port-open" || writer;
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
@@ -697,8 +810,8 @@ void nodePortTest(bool bucket, bool race, bool opening, bool writer, bool rotate
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
-          rotate ? registry : nullptr);
-      KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId));
+          rotate ? registry : nullptr, mode);
+      KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId) == !loss);
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;
     }

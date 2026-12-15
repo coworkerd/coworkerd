@@ -161,3 +161,12 @@ test('the direct kernel probe requires distinct private admission and frame sock
     await assert.rejects(run(...pair), { code: 'ERR_ASSERTION' });
   }
 });
+
+test('a competing term is confined to the partner switch fixture', async () => {
+  for (const settings of [{ contest: 'void' }, { switchPartners: true, contest: 'unknown' }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { admission: 3, frames: 4, confirmed() {}, ...settings },
+    }), { code: 'ERR_ASSERTION' });
+  }
+});

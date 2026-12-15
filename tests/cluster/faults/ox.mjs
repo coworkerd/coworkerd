@@ -221,7 +221,10 @@ export async function oxFirstTerm(binary, keys, {
   let turn = 0;
   let proposal;
   const rotate = writerSockets?.switchPartners === true;
-  const mode = rotate ? 'data-port-switch' : writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
+  const contest = writerSockets?.contest;
+  if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
+  const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
+  const mode = rotate ? switchMode : writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
     race ? 'data-port-race' : 'data-port-bucket';
   const stdio = ['pipe', 'pipe', 'inherit'];
   if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
@@ -314,6 +317,8 @@ export async function oxFirstTerm(binary, keys, {
     const next = { ...term, term: '2' };
     expected.push({ kind: 'term', ...next }, { kind: 'start', ...next },
       { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '1', presence: 'd'.repeat(32) });
+    if (contest) expected.push({ kind: 'term', ...term, term: '3' });
+    if (contest === 'void') expected.push({ kind: 'start', ...term, term: '3' });
   }
   if (imageDirectory) {
     const database = {
