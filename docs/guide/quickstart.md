@@ -193,6 +193,12 @@ cowctl usage
 Each node records, per hour and per tenant: requests, CPU milliseconds, egress bytes, log lines, isolate time; it writes them once a minute (so a request you just sent takes a little while to appear).
 `--since 7d` shows earlier ones; the administrator sees all tenants with `cowctl usage --all`.
 
+With the [0.7 usage reply](../control-plane-api.md#9-usage), `cowctl usage` and
+`cowctl tenant get` mark partial counts as `(incomplete)`. `unavailable` means
+the server could verify no count. `no recorded hours` means the range was empty.
+A measured zero prints as a number. If `--all` returns `USAGE_TENANT_REQUIRED`,
+repeat the query with `--tenant <id>` for each tenant.
+
 ## 8. A second tenant
 
 ```bash

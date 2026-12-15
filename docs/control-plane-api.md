@@ -401,6 +401,34 @@ A request whose hostname is registered to a tenant is matched against that tenan
 
 ## 9. Usage
 
+### 0.7 usage replies
+
+`GET /v1/usage` and `GET /v1/tenants/{t}/usage` return hourly `rows` and a
+range `total`. The same rules apply to the last day's `usageLast24h` total in
+`GET /v1/tenants/{t}`. Check the flags before using the counters.
+
+| Result | Fields | Meaning |
+| --- | --- | --- |
+| Complete | `complete: true` with counters | All contributions are accounted for. A measured zero has numeric counters. |
+| Incomplete | `complete: false` with counters | The counters give the proven subtotal. Other contributions may be missing. |
+| Unavailable | `complete: false`, `unavailable: true`, no counters | No contribution could be proved. |
+| Empty range | `rows: []` and `total` with `complete: true` and no counters | No hours were returned. |
+
+The counters are `requests`, `cpuMs`, `egressBytes`, `logLines` and `isolateMs`.
+Read the three integer counts without rounding them to floating point.
+The total sums the delivered counters once. An incomplete or unavailable
+hour makes the total incomplete. If every returned hour is unavailable, the
+total is unavailable too. Absent and fully expired hours contribute no rows
+or marks. For example, 5 proven requests in an incomplete hour followed by
+an unavailable hour give a total of 5 marked incomplete.
+
+An all-tenant query returns `422 USAGE_TENANT_REQUIRED` if a single node
+served more tenants in one hour than the inventory can hold (65,536 by
+default). Query one tenant at a time. A failed store read on a usage
+endpoint returns `503 STORAGE_UNAVAILABLE`. Neither error returns a total.
+
+### Before the 0.7 cutover
+
 Every node counts, per tenant and UTC hour: requests (each execution of one of the tenant's Workers, Binding calls included), CPU milliseconds, egress bytes, log lines kept and isolate time (resident isolates sampled every second). Every `usage.flushIntervalMs` (one minute) it writes each hour whose counts changed as one object below its own prefix, `nodes/<nodeId>/usage/<hour>`, holding every tenant of that hour, so while the store takes the writes a node that stops loses at most that much (counts whose writes failed stay in memory until a later write takes them; one that cannot read its hour's object at startup defers writing that hour, retries the read before later flushes and adds its new counts to the recovered values); a draining node writes its last counts before it leaves. Each node removes its own objects older than `usage.retentionHours` (31 days), and the control plane removes every node's at its start and once a day, those of departed nodes included. The usage endpoints list `nodes/` and `members/`, read the objects of the hours in range -- each again only when its ETag changed -- and sum them over whole UTC hours of a range of at most a year -- `?from=&to=` in Unix milliseconds, `to` exclusive, the last 24 hours by default, and `by=hour`, the only grouping; the answer's `nodes` are the nodes named in either listing. So the history does not depend on the control plane. When the store cannot be read, the usage endpoints answer `503 STORAGE_UNAVAILABLE`, and a tenant's `usageLast24h` is `null`.
 
 ## 10. Logs

@@ -165,6 +165,7 @@ Every `/v1/` request needs `Authorization: Bearer <credential>`: the **admin cre
 | HTTP | `code` | Meaning | What to do |
 | --- | --- | --- | --- |
 | 404 | `TENANT_NOT_FOUND` | No such tenant | `cowctl tenant create`, or check the id |
+| 422 | `USAGE_TENANT_REQUIRED` | One node served more tenants in an hour than an all-tenant usage query can hold | Run `cowctl usage --tenant <id>` for each tenant over the same range |
 | 404 | `CREDENTIAL_NOT_FOUND` | This tenant has no such credential (wrong `keyId`, or it belongs to another tenant) | `cowctl credential list --tenant T` |
 | 409 | `CONFLICT` | The tenant already exists; the hostname to register already belongs to another tenant (also when another tenant took it at the same moment: the change is undone); the hostname to remove is still routed by this tenant's Workers; the tenant is being deleted (no more writes accepted), or was deleted while a credential for it was being created; or another control plane kept writing the same tenant, so the change met another writer's revision 8 times in a row, with jittered pauses (nothing was written) | Change it as the reason says; retry on a concurrency conflict |
 | 503 | `DELETION_INCOMPLETE` | Deleting the tenant stopped halfway (for example object storage was temporarily unavailable, or did not remove an object); `reason` says at which step; the tenant stays `deleting` and is not served | Once recovered, `DELETE` again; it continues from where it stopped (every step can run again) |
