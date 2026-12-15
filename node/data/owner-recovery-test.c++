@@ -1,4 +1,5 @@
 #include "owner-recovery.h"
+#include "owner-log.h"
 
 #include "bucket-history.h"
 
@@ -26,18 +27,10 @@ void reject(Action action) {
   throw std::runtime_error("accepted uncertain recovery");
 }
 
-struct Stream { Database database; Term term; uint64_t through; };
-struct Namespace {
-  std::string namespaceId;
-  enum Evidence { MARK, KNOWN_REGISTRATION_ABSENT } evidence;
-};
-using Proof = std::variant<std::monostate, FacetKey, Namespace>;
-struct Recovery {
-  virtual ~Recovery() = default;
-  virtual kj::Promise<void> fence(Database, Term) = 0;
-  virtual kj::Promise<Proof> prove(Stream) = 0;
-  virtual kj::Promise<void> persist(Stream, Proof) = 0;
-};
+using Stream = DeletedStream;
+using Namespace = NamespaceDeletion;
+using Proof = DeletionProof;
+using Recovery = DeletionRecovery;
 using Settlement = OwnerSettlement<Recovery, Stream, Proof, Namespace>;
 
 struct Reader final: state::NamespaceReader {
@@ -65,6 +58,7 @@ struct Fixture {
   bool stopped = false, deleted = false, lose = false, drop = false, failStop = false;
   unsigned saves = 0, facets = 0;
   std::optional<OwnerEvidence> redirected;
+  std::function<kj::Promise<void>()> reply = [] { return kj::READY_NOW; };
   std::function<kj::Promise<void>()> lookup = [] { return kj::READY_NOW; };
   Fixture(const kj::Directory& dir, Database db): journal(dir, db, term), db(db) {}
   Settlement bind(RecordBorrows& borrows) {
@@ -78,8 +72,8 @@ struct Fixture {
       [&](uint64_t upper, DeletionBasis basis) -> kj::Promise<void> {
         ++saves;
         if (!drop) journal.settle(upper, basis);
-        if (lose) return KJ_EXCEPTION(DISCONNECTED, "lost settlement reply");
-        return kj::READY_NOW;
+        co_await reply();
+        KJ_REQUIRE(!lose, "lost settlement reply");
       },
       [&](std::string name) -> kj::Promise<bool> {
         ++facets;
@@ -161,7 +155,7 @@ void settlement(const kj::Directory& dir, Database db, kj::WaitScope& wait) {
       "lost settlement, invented coverage or forgot possible exposure");
   reject([&] { reopened.journal.expose(3); });
   reject([&] { reopened.journal.settle(3, state.deletion); });
-  reject([&] { reopened.journal.published({db, {File::SMALL_LOG, 1, 1, term}}); });
+  reject([&] { reopened.journal.published({db, {File::SMALL_LOG, 1, 3, term}}); });
 }
 
 void offline(const kj::Directory& dir, kj::WaitScope& wait) {
@@ -291,6 +285,55 @@ void publishedPrefix(const kj::Directory& dir) {
   reject([&] { reopened.retained(suffix, Prefix{}); });
 }
 
+// An independent partner may answer during persistence, between attempts
+// or during the retry. The terminal decision cannot mask that receipt or
+// allow any more bytes to be charged to the old stream.
+void lateCoverage(const kj::Directory& dir, kj::WaitScope& wait) {
+  Database db{facet.object, 20};
+  Database other{{std::string(64, 'c'), db.object.objectId}, 0};
+  Fixture f(dir, db);
+  f.deleted = f.lose = true;
+  f.journal.expose(4);
+  RecordBorrows borrows;
+  auto recovery = f.bind(borrows);
+  auto budget = makeNodeUploadBudget(40);
+  for (uint64_t n = 1; n <= 4; ++n) budget->recover(db, term, n, 10, true);
+  auto available = [&](uint64_t amount) {
+    expect(!budget->reserve(db, term, 1), "reopened a closed owner");
+    auto hold = budget->reserve(other, term, amount);
+    expect(hold && !budget->reserve(other, term, 1), "wrong independent refund");
+  };
+  auto deliver = [&](uint64_t number) {
+    FileKey answer{db, {File::SMALL_LOG, number, number, term}};
+    recovery.covered(*budget, answer).wait(wait);
+    recovery.covered(*budget, answer).wait(wait);
+    auto saved = RecoveryJournal(dir, db, term).read();
+    expect(saved.published == number && saved.settled == 4 && saved.exposed == 4 &&
+        saved.deletion == DeletionBasis::FACET, "coverage lost the terminal fence");
+    available(10 * number);
+  };
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.reply = [&] { return kj::mv(gate.promise); };
+  auto first = budget->settleDeleted(db, term, recovery);
+  expect(!first.poll(wait) && f.facets == 1 && f.saves == 1 && borrows.closed(), "save did not wait");
+  deliver(1);
+  expect(!first.poll(wait), "receipt finished deletion");
+  gate.fulfiller->fulfill();
+  reject([&] { first.wait(wait); });
+  deliver(2);
+  f.lose = false;
+  auto retry = kj::newPromiseAndFulfiller<void>();
+  f.reply = [&] { return kj::mv(retry.promise); };
+  auto again = budget->settleDeleted(db, term, recovery);
+  expect(!again.poll(wait) && f.saves == 2 && f.facets == 1, "did not retry persisted decision");
+  deliver(3);
+  reject([&] { recovery.covered(*budget, {db, {File::SMALL_LOG, 4, 5, term}}).wait(wait); });
+  available(30);
+  retry.fulfiller->fulfill();
+  expect(again.wait(wait), "settlement failed");
+  available(40);
+}
+
 void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
   Database db{facet.object, 15};
   struct Budget {
@@ -378,5 +421,6 @@ int main() {
   lateBorrow(wait);
   publishedPrefix(*dir);
   restartFence(*dir, wait);
+  lateCoverage(*dir, wait);
   laterTerm(*dir);
 }

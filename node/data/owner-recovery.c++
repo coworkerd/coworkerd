@@ -74,7 +74,11 @@ void RecoveryJournal::published(const FileKey& accepted) {
   auto& file = accepted.file;
   KJ_REQUIRE(accepted.database == database && file.term == term && file.kind != File::CUT);
   auto evidence = read();
-  KJ_REQUIRE(!evidence.settled && file.start - 1 <= evidence.published, "unproved publication prefix");
+  // An independent partner answer may arrive while the terminal save
+  // or its reply is outstanding. It can only prove prior positions. Keep
+  // the fence and the exposure history, including after a lost reply.
+  KJ_REQUIRE(!evidence.settled || file.end <= evidence.settled, "publication past deletion fence");
+  KJ_REQUIRE(file.start - 1 <= evidence.published, "unproved publication prefix");
   evidence.published = std::max(evidence.published, file.end);
   save(evidence);
 }
