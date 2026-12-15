@@ -236,3 +236,24 @@ test('tenant quotas cross the JSON boundary without binary64 rounding', async t 
   assert.match(duplicate.stderr, /duplicate quota/);
   assert.equal(requests.length, count);
 });
+
+test('tenant get and usage preserve large hourly and total counters', async t => {
+  const counters = '{"requests":9007199254740993,"egressBytes":9007199254740992,"logLines":18446744073709551615,' +
+    '"cpuMs":12.25,"isolateMs":1700}';
+  const { run } = await fixture(t, url => url === '/v1/tenants/default'
+    ? '{"tenant":{"id":"default","status":"active","createdAtUnixMs":0},"usageLast24h":' + counters + '}'
+    : '{"from":0,"to":3600000,"nodes":["a","b"],"rows":[{"hour":0,"tenant":"default",' +
+      counters.slice(1) + '],"total":' + counters + '}');
+  for (const args of [['tenant', 'get', 'default'], ['usage', '--tenant', 'default'], ['usage', '--all']]) {
+    const occurrences = args[0] === 'usage' ? 2 : 1;
+    const json = await run([...args, '--json']);
+    assert.equal(json.code, 0, json.stderr);
+    for (const field of ['"requests": 9007199254740993', '"egressBytes": 9007199254740992',
+      '"logLines": 18446744073709551615']) assert.equal(json.stdout.split(field).length - 1, occurrences);
+    const human = await run(args);
+    assert.equal(human.code, 0, human.stderr);
+    const text = '9007199254740993 requests, 12.3 CPU ms, 9007199254740992 egress bytes, ' +
+      '18446744073709551615 log lines, 1.7 isolate-seconds';
+    assert.equal(human.stdout.split(text).length - 1, occurrences);
+  }
+});

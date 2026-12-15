@@ -1141,9 +1141,12 @@ function tenantCall(config, method, path, options) {
       ? JSON.rawJSON(context.source) : value;
   } });
 }
+function numberToken(value) {
+  return JSON.isRawJSON(value) ? value.rawJSON : value;
+}
 function printTenant(tenant, extra = {}) {
   const id = tenant.id ?? tenant.name;
-  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${JSON.isRawJSON(v) ? v.rawJSON : v}`).join(" ");
+  const quotas = Object.entries(tenant.quotas ?? {}).map(([k, v]) => `${k}=${numberToken(v)}`).join(" ");
   console.log(`${id}  ${tenant.status}  created ${new Date(tenant.createdAtUnixMs).toISOString()}`);
   console.log(`  hostnames: ${(tenant.hostnames ?? []).join(", ") || "none (path routes under * /" + id + "/ only)"}`);
   console.log(`  quotas: ${quotas}`);
@@ -1313,8 +1316,9 @@ async function node(args) {
   }
 }
 function usageText(row) {
-  return `${row.requests} requests, ${Number(row.cpuMs).toFixed(1)} CPU ms, ${row.egressBytes} egress bytes, ${row.logLines} log lines, ` +
-    `${(Number(row.isolateMs) / 1000).toFixed(1)} isolate-seconds`;
+  return `${numberToken(row.requests)} requests, ${Number(numberToken(row.cpuMs)).toFixed(1)} CPU ms, ` +
+    `${numberToken(row.egressBytes)} egress bytes, ${numberToken(row.logLines)} log lines, ` +
+    `${(Number(numberToken(row.isolateMs)) / 1000).toFixed(1)} isolate-seconds`;
 }
 async function usage_(args) {
   const { options, positional } = parse(args, { tenant: "value", all: "flag", since: "value", until: "value", json: "flag" });
@@ -1323,7 +1327,7 @@ async function usage_(args) {
   const to = options.until ? sinceOf(options.until) : Date.now(), from = sinceOf(options.since ?? "24h");
   const query = `from=${Math.floor(from)}&to=${Math.ceil(to)}&by=hour`;
   const all = options.all, tenant = all ? null : tenantOf(options, config, { allowSystem: true });
-  const answer = (await call(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
+  const answer = (await tenantCall(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   console.log(`${all ? "every tenant" : `tenant ${tenant}`}, ${new Date(answer.from).toISOString()} to ${new Date(answer.to).toISOString()} ` +
     `(${answer.nodes.length} node${answer.nodes.length === 1 ? "" : "s"})`);
