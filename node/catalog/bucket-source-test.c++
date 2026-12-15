@@ -1,6 +1,7 @@
 #include "bucket-source.h"
 #include "http-ingress.h"
 #include "live-catalog.h"
+#include "state/tenant-ids.h"
 
 #include <capnp/message.h>
 #include <kj/async-io.h>
@@ -925,6 +926,65 @@ void contraryEvidence(kj::WaitScope& wait) {
   }
 }
 
+// §9 step 1 closes all mappings at once. The per-id marks and notices
+// can arrive later, after a term create that was already in flight.
+void deletingTenant(kj::WaitScope& wait) {
+  Node n(wait);
+  auto& live = n.live;
+  auto& dispatch = live.dispatch();
+  const std::string cls(64, 'c'), db(64, 'd');
+  auto tenant = active("b");
+  tenant.workers["work"].namespaces["Paused"] = {cls, 1, "active", 1024};
+  tenant.databases["data"] = {{db, 1, "active", 1024}, {}};
+  n.store.publish(tenant);
+  for (const auto& id: {cls, db}) {
+    auto kind = id == cls ? NamespaceRegistration::CLASS : NamespaceRegistration::DATABASE;
+    n.store.data[key(NamespaceKey{id, false})] = encodeRegistration({id, "b", kind, 1024, 1});
+  }
+  data::Shard held{cls, 2}, pending{cls, 3};
+  data::Term term{1, 3};
+  auto owner = std::get<NamespaceOwner>(dispatch.adopt(held, term, [] { return true; }).wait(wait));
+  check(dispatch.loadedTenant(cls) == "b" && std::get<NamespaceOwner>(dispatch.resolve(db).wait(wait)).active(),
+      "missing initial class pin or database");
+  auto reply = kj::newPromiseAndFulfiller<bool>();
+  bool started = false;
+  auto grant = dispatch.createTerm(pending, "b", [&] {
+    started = true;
+    return kj::mv(reply.promise);
+  });
+  check(!grant.poll(wait) && started, "term did not reach conditional create");
+
+  markTenantDeleting(tenant);
+  check(tenant.workers.at("work").namespaces.at("Paused").status == "active" &&
+      tenant.databases.at("data").status == "active", "tenant mark rewrote an individual mapping");
+  tenant.revision = 2;
+  tenant.computation.front() = 2;
+  n.store.publish(tenant);
+  n.feed.records[key(ChangeKey{n.feed.a, 2})].revisions = {{"b", 2}};
+  live.poll(8, false, false).wait(wait);
+  live.drain().wait(wait);
+  check(!live.tenants().isCurrent(owner.tenant) && !live.consumers().current("b") &&
+      n.report().through.at(n.feed.a) == 2, "tenant mark did not retire the installed view");
+  n.expectStatus({"default"});
+  reply.fulfiller->fulfill(true);
+  check(!grant.wait(wait), "late grant survived the tenant mark");
+  for (const auto& id: {cls, db}) {
+    auto result = dispatch.resolve(id).wait(wait);
+    auto error = std::get_if<LookupError>(&result);
+    check(error && *error == LookupError::NOT_FOUND &&
+        !n.revoked.isNamespaceDeleted(id), "mapping still serves or inferred a permanent namespace mark");
+  }
+
+  n.store.data[key(NamespaceKey{cls, true})] = encodeDeletion(NamespaceDeletion{cls, 3});
+  n.feed.records[key(ChangeKey{n.feed.b, 2})].deletedNamespaces = {cls};
+  live.poll(8, false, false).wait(wait);
+  live.drain().wait(wait);
+  check(n.revoked.isRevoked(held, term) && n.feed.released == std::vector{cls} &&
+      !n.revoked.isNamespaceDeleted(db) && n.report().through.at(n.feed.b) == 2,
+      "per-namespace release lost after tenant retirement");
+  dispatch.release(held, term);
+}
+
 void stalledDelivery(kj::WaitScope& wait) {
   // The same slot announced twice invalidates both outstanding probes.
   // The last probe transfers its fence to the ID load without a fourth read.
@@ -1494,6 +1554,7 @@ int main(int argc, char** argv) {
   requiredPolicy(wait);
   replies(wait);
   contraryEvidence(wait);
+  deletingTenant(wait);
   stalledDelivery(wait);
   superseded(wait);
   interruptedFallback(wait);
