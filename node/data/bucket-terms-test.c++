@@ -1,5 +1,6 @@
 #include "node-grant.h"
 #include "bucket-terms.h"
+#include "partner-switch.h"
 #include "append-transfer.h"
 
 #include <capnp/message.h>
@@ -83,6 +84,7 @@ struct Store {
   std::function<kj::Promise<AlarmLocator>(AlarmLocator)> confirm =
       [](AlarmLocator locator) -> kj::Promise<AlarmLocator> { return locator; };
   bool incomplete = false, stopped = false, unavailable = false;
+  bool oldFenced = false;
   std::vector<Member> current = original;
   std::function<kj::Promise<void>()> queued = [] { return kj::READY_NOW; };
   std::function<void()> afterRead = [] {};
@@ -135,8 +137,8 @@ struct Store {
   std::function<kj::Promise<bool>(TermChecks::Attempt)> grant =
       [](TermChecks::Attempt write) { return write(); };
   template <class Codec = Records>
-  auto terms(Codec codec = {}, Member owner = self) {
-    return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, {
+  auto terms(Codec codec = {}, Member owner = self, PartnerSwitch* switching = nullptr) {
+    TermChecks hooks{
       [this] { return live; },
       [this]() -> kj::Promise<void> { ++markers; return marker(); },
       [this]() -> kj::Promise<bool> { ++checks; return active; },
@@ -147,12 +149,223 @@ struct Store {
         afterRead();
         return current;
       },
-      [this](const TermRecord& term) { return term.instance != "instance" || (stopped && term.number == 9); },
+      [this](const TermRecord& term) {
+        return term.instance != "instance" || (stopped && term.number == 9) ||
+            (oldFenced && term.number == 1);
+      },
       [this](AlarmLocator locator) { return confirm(std::move(locator)); },
       [this] { return queued(); }, grant
-    });
+    };
+    if (switching) hooks = switching->bind(std::move(hooks));
+    return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, std::move(hooks));
   }
 };
+
+struct SwitchWorker final: LeavingIO {
+  unsigned stops = 0, drains = 0;
+  bool live = true, failStop = false;
+  std::function<kj::Promise<void>()> upload = [] { return kj::READY_NOW; };
+
+  bool leaseValid() const override { return live; }
+  std::optional<Member> selfMember() const override { return self; }
+  void stopConfirming(const TermRecord& t) override {
+    expect(t.number == 1, "fenced the proposal");
+    ++stops;
+    KJ_REQUIRE(!failStop, "interrupted local stop");
+  }
+  kj::Promise<void> uploadAll(TermRecord t) override {
+    expect(t.number == 1 && stops && !failStop, "upload before stop");
+    ++drains;
+    return upload();
+  }
+  kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }
+  kj::Promise<void> markRestart(Member, uint64_t) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> releaseIfHighest(Release) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<TermRecord>> latest(Shard) override { KJ_UNREACHABLE; }
+  kj::Promise<void> releasePrevious(Release) override { KJ_UNREACHABLE; }
+  kj::Promise<void> uploadPartnerRecords() override { KJ_UNREACHABLE; }
+  kj::Promise<void> retire(Member) override { KJ_UNREACHABLE; }
+};
+
+struct Switching {
+  Store store;
+  TermCodecs codec{37};
+  SwitchWorker worker;
+  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), "first", 10, {}, 0, {}, 0};
+  PartnerView view{original, {{"peer", true, false, 100, true}}, false, 100};
+  bool released = false;
+  unsigned samples = 0;
+  PartnerSwitch owner{worker, {old, 4, [&]() -> PartnerView& { ++samples; return view; },
+      [](const auto&) {}}, [&] { return released; }, codec.format};
+
+  Switching() {
+    store.listed = old.number;
+    store.bucket[name(1)] = codec.encodeTerm(old);
+    store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
+    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
+  }
+  auto terms() { return store.terms(codec, self, &owner); }
+  auto proposal() { return owner.propose(std::string(32, 'b'), 11).value(); }
+};
+
+void guardedSwitches(kj::WaitScope& wait) {
+  for (bool direct: {false, true}) {
+    {
+      Switching f;
+      auto terms = f.terms();
+      auto proposal = f.proposal();
+      f.store.oldFenced = true;
+      if (direct) {
+        expect(f.owner.change(terms, proposal).wait(wait).status == Takeover::SUPERSEDED,
+            "adopted a foreign fence");
+      } else {
+        expect(f.owner.withoutRelease(terms, proposal).wait(wait).status == PartnerSwitchResult::SUPERSEDED,
+            "adopted a foreign fence");
+      }
+      expect(!f.owner.fence() && !f.worker.stops && !f.worker.drains && !f.store.writes,
+          "started a drain of a fenced term");
+    }
+    for (auto fault: {"none", "order", "epoch", "connection", "lost-lease", "released"}) {
+      Switching f;
+      auto terms = f.terms();
+      auto proposed = f.proposal();
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      f.store.queued = [&] { return kj::mv(gate.promise); };
+      auto run = [&]() -> kj::Promise<bool> {
+        if (direct) {
+          auto result = co_await f.owner.change(terms, proposed);
+          co_return result.status == Takeover::OPEN;
+        }
+        auto result = co_await f.owner.withoutRelease(terms, proposed);
+        co_return result.status == PartnerSwitchResult::OPEN && !result.wroteRelease && !result.requiresNewCut;
+      };
+      auto attempt = run();
+      expect(!attempt.poll(wait) && f.store.writes == 0 && f.store.membershipReads == 1 &&
+          f.worker.stops == 1 && f.worker.drains == 1 && f.owner.fence() == PartnerFence{} &&
+          terms.fenced(f.old) && !terms.fenced(proposed.next), "missing guarded partner dispatch");
+      auto kind = std::string_view(fault);
+      if (kind == "order") std::swap(f.store.current[0], f.store.current[1]);
+      if (kind == "epoch") ++f.store.current.back().nodeEpoch;
+      if (kind == "connection") f.view.links.front().reachable = false;
+      if (kind == "lost-lease") f.worker.live = false;
+      if (kind == "released") f.released = true;
+      gate.fulfiller->fulfill();
+      bool opened = false;
+      try {
+        opened = attempt.wait(wait);
+      } catch (const kj::Exception&) {
+        if (kind != "lost-lease" && kind != "released") throw;
+      }
+      expect(f.store.membershipReads == 2 && opened == (kind == "none") &&
+          f.store.writes == (opened ? 2 : 0) && !f.store.bucket.contains(name(1, EpochKey::RELEASED)),
+          "stale partner create or premature release");
+    }
+  }
+}
+
+void retainedSwitch(kj::WaitScope& wait) {
+  Switching f;
+  auto terms = f.terms();
+  auto proposal = f.proposal();
+  auto growth = f.owner.growth(terms);
+  expect(growth.state == PartnerGrowth::DRAINING && f.worker.stops == 1 &&
+      terms.fenced(f.old) && !terms.fenced(proposal.next), "growth did not fence immediately");
+  auto upload = kj::newPromiseAndFulfiller<void>();
+  f.worker.upload = [&] { return kj::mv(upload.promise); };
+  {
+    auto blocked = f.owner.change(terms, proposal);
+    expect(!blocked.poll(wait) && f.worker.drains == 1, "no upload on growth");
+  }
+  expect(f.owner.fence() == PartnerFence{} && !f.store.writes, "cancel dropped the drain");
+  f.worker.upload = [] { return kj::READY_NOW; };
+  f.store.confirm = [](AlarmLocator) -> kj::Promise<AlarmLocator> { KJ_FAIL_REQUIRE("lost locator reply"); };
+  rejected(f.owner.withoutRelease(terms, proposal), wait);
+  expect(f.store.writes == 1 && f.worker.stops == 1 && f.owner.fence().has_value(),
+      "repeated the stop or created OPEN without its locator");
+
+  // An interrupted create may be resumed through a fresh bucket adapter.
+  // Do not recalculate the winning bytes, even after a membership change.
+  f.store.confirm = [](AlarmLocator locator) -> kj::Promise<AlarmLocator> { return locator; };
+  f.store.incomplete = true;
+  f.view.members.push_back({"joined", 55});
+  auto replacement = f.terms();
+  auto result = f.owner.withoutRelease(replacement, proposal).wait(wait);
+  expect(result.status == PartnerSwitchResult::OPEN && f.worker.stops == 1 && f.store.writes == 2 &&
+      f.store.bucket.at(name(2)) == f.codec.encodeTerm(proposal.next) &&
+      f.store.bucket.at(name(2, EpochKey::START)) == f.codec.encodeStart(Start::OPEN),
+      "failed to reuse the exact winner");
+}
+
+void liveDrain(kj::WaitScope& wait) {
+  // Both switches see the same local size history. Completing the last
+  // pending write can remove a silence trigger before the first fence.
+  for (bool direct: {false, true}) {
+    Store store;
+    SwitchWorker worker;
+    TermCodecs codecs{37};
+    TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), "first", 10,
+        {}, 0, {"peer"}, 1};
+    store.listed = 1;
+    store.bucket[name(1)] = codecs.encodeTerm(old);
+    store.bucket[name(1, EpochKey::START)] = codecs.encodeStart(Start::OPEN);
+    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
+    PartnerView view{store.current, {{"peer", false, false, 101}}, false, 100};
+    Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
+    Term term{WRITE_GENERATION, old.number};
+    SizeHistory history({db, term, 1, 0, 4096, 0});
+    PartnerSwitch owner(worker, {old, 4, [&]() -> PartnerView& { return view; },
+        [&](const auto& visit) { visit(history); }}, [] { return false; }, codecs.format);
+    auto terms = store.terms(codecs, self, &owner);
+    auto run = [&](PartnerSwitch::Proposal proposal) -> kj::Promise<bool> {
+      if (direct) co_return (co_await owner.change(terms, proposal)).status == Takeover::OPEN;
+      co_return (co_await owner.withoutRelease(terms, proposal)).status == PartnerSwitchResult::OPEN;
+    };
+    auto nonce = std::string(32, 'c');
+    expect(!owner.propose(nonce, 11), "idle silence caused a drain");
+    SizeHistory::Change commit(history, 4096, 1);
+    commit.commit();
+    auto stale = owner.propose(nonce, 11).value();
+    expect(stale.next.partners.empty() &&
+        history.confirmed(db, term, 1), "missing first silence decision");
+    bool won = false;
+    try { won = run(stale).wait(wait); } catch (const kj::Exception&) {}
+    expect(!won && !owner.fence() && !worker.stops && !store.writes,
+        "used a stale write after coverage");
+    view.links[0].announcedStop = true;
+    owner.stopping();
+    auto replace = owner.propose(std::string(32, 'd'), 12).value();
+    worker.failStop = true;
+    rejected(run(replace), wait);
+    expect(worker.stops == 1 && !worker.drains && !store.writes && terms.fenced(old) &&
+        owner.fence() == PartnerFence{{"peer"}}, "lost vacated partner on interrupted stop");
+    // The stop has been withdrawn, but the old slot was relinquished.
+    // A brief connection cannot silently reclaim that slot.
+    view.links[0] = {"peer", true, false, 1};
+    worker.failStop = false;
+    expect(run(replace).wait(wait) && worker.stops == 2 && worker.drains == 1 &&
+        owner.fence() == PartnerFence{{"peer"}} && store.writes == 2,
+        "lost the original fence or stopped a different term");
+  }
+}
+
+void membershipAtUpload(kj::WaitScope& wait) {
+  for (bool changedLocally: {false, true}) {
+    Switching f;
+    auto terms = f.terms();
+    auto proposal = f.proposal();
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.worker.upload = [&] { return kj::mv(gate.promise); };
+    auto blocked = f.owner.withoutRelease(terms, proposal);
+    expect(!blocked.poll(wait) && f.worker.stops == 1, "no held upload");
+    if (changedLocally) ++f.view.members.back().nodeEpoch;
+    else ++f.store.current.back().nodeEpoch;
+    gate.fulfiller->fulfill();
+    auto result = blocked.wait(wait);
+    expect(result.status == PartnerSwitchResult::SUPERSEDED &&
+        f.store.membershipReads == (changedLocally ? 0u : 1u) && !f.store.writes &&
+        f.owner.fence().has_value(), "dispatched with a replaced membership snapshot");
+  }
+}
 
 // Only the store and the binding normally supplied by the node are
 // substitutes. The bucket checks and the term adapter are the real ones.
@@ -943,6 +1156,10 @@ int main() {
   winners(wait);
   queuedCreate(wait);
   returningPartner(wait);
+  guardedSwitches(wait);
+  retainedSwitch(wait);
+  liveDrain(wait);
+  membershipAtUpload(wait);
   joinAfterDispatch(wait);
   releases(wait);
   watchedCreate(wait);
