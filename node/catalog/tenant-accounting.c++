@@ -37,7 +37,7 @@ bool empty(const UsageCounts& c) {
 struct Latest {
   uint64_t revision = 0, legacyTime = 0;
   UsageCounts counts;
-  bool conflict = false, expired = false;
+  bool conflict = false, expired = false, unproven = false;
 };
 bool equalCounts(const UsageCounts& a, const UsageCounts& b) {
   return std::tie(a.requests, a.logLines, a.egressBytes, a.cpuMs, a.isolateMs) ==
@@ -162,10 +162,11 @@ kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, Usage
   std::erase_if(selected, [](const auto& entry) { return entry.second.expired; });
 
   // A replacement or a strictly newer observation can resolve a tie
-  // on a later page. Require independent proof for any remaining legacy row.
-  for (const auto& [id, best] : selected) {
+  // on a later page. Require independent proof for any remaining legacy
+  // row. Proof covers one node and one hour (decision 105).
+  for (auto& [id, best] : selected) {
     if (!best.revision && (best.conflict || !source.confirmsLegacy(id, best.counts)))
-      co_return std::nullopt;
+      best.unproven = true;
   }
   co_return result;
 }
@@ -175,8 +176,15 @@ kj::Promise<std::optional<std::vector<HourlyTotal>>> historicalUsage(
     AccountingSource& source, UsageQuery query, size_t limit) {
   auto selected = co_await selectUsage(source, std::move(query), limit);
   if (!selected) co_return std::nullopt;
-  std::map<std::string, UsageCounts> hours;
-  for (const auto& [id, best] : selected->rows) hours[id.hour] = plus(hours[id.hour], best.counts);
+  std::map<std::string, std::optional<UsageCounts>> hours;
+  for (const auto& [id, best] : selected->rows) {
+    auto& counts = hours.try_emplace(id.hour, UsageCounts{}).first->second;
+    if (best.unproven) {
+      counts.reset();
+    } else if (counts) {
+      counts = plus(*counts, best.counts);
+    }
+  }
   std::vector<HourlyTotal> history;
   for (auto& [hour, counts] : hours) {
     // A node read in this query sealed the hour: its share may be missing.
@@ -301,6 +309,7 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
       if (id.hour < cutoff) co_return true;
       if (!previous) co_return false;
       auto& base = previous->rows[id];
+      if (base.unproven) co_return false;
       KJ_REQUIRE(base.revision != MAX_COUNT);
       entry.sending = HourlyRow{id, base.revision + 1, plus(plus({}, base.counts), entry.delta)};
       entry.delta = {};

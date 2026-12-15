@@ -98,7 +98,9 @@ public:
 // incomplete mark (§12, decisions 62 and 63).
 struct HourlyTotal {
   std::string hour;
-  UsageCounts counts;
+  // Absent when a count in this hour lacks proof (decision 105). Neither a
+  // zero nor the unproven count takes its place.
+  std::optional<UsageCounts> counts;
   bool complete;
 };
 
@@ -110,9 +112,11 @@ struct HourlyTotal {
 // only a retention marker are read one listing page at a time.
 constexpr size_t USAGE_SCAN_LIMIT = 65536;
 
-// No membership filter. Hours in order. An incomplete read, a failed bound
-// check, an unresolved tie or a legacy count without proof in a retained
-// hour produces no history at all.
+// No membership filter. Hours in order. An incomplete read, a failed reread
+// or a failed bound check produces no history at all. A retained hour with
+// a legacy count without proof, or with a tie no reread resolved, is
+// returned without counts, and the other hours are returned as usual
+// (decision 105). An expired or empty hour is left out.
 kj::Promise<std::optional<std::vector<HourlyTotal>>> historicalUsage(
     AccountingSource&, UsageQuery, size_t limit = USAGE_SCAN_LIMIT);
 
@@ -239,7 +243,9 @@ public:
   // Take a ticket immediately before a read's first I/O and deliver it to
   // refresh() exactly once, a failed read as an incomplete refresh without
   // owners. Tickets are unique in the process, so refresh() refuses a reply
-  // meant for a view that a restart replaced.
+  // meant for a view that a restart replaced. A refresh that throws on a
+  // malformed reply keeps its ticket outstanding: deliver it again as a
+  // failed read.
   uint64_t startRead();
   void refresh(const StorageFacts&);
   // Supply live local bytes at commit. Remote values reserve nothing.

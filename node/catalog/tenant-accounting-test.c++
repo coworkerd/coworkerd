@@ -45,15 +45,21 @@ bool same(const UsageCounts& a, const UsageCounts& b) {
 }
 
 using History = std::optional<std::vector<HourlyTotal>>;
-// The plain sum of a history in which no hour carries the incomplete mark.
+// The plain sum of a history in which every hour is proven and none
+// carries the incomplete mark.
 std::optional<UsageCounts> summed(const History& history) {
   if (!history) return std::nullopt;
   UsageCounts total;
   for (const auto& entry : *history) {
     check(entry.complete, "unexpected incomplete hour");
-    total.add(entry.counts);
+    if (!entry.counts) return std::nullopt;
+    total.add(*entry.counts);
   }
   return total;
+}
+// A history that was read and holds exactly one hour, `at`, without counts.
+bool unavailableOnly(const History& history, const std::string& at) {
+  return history && history->size() == 1 && history->front().hour == at && !history->front().counts;
 }
 
 struct Store final : AccountingSource {
@@ -252,7 +258,7 @@ void mixed(kj::WaitScope& wait) {
     }
   }
   store.incomplete = 1;
-  check(!summed(historicalUsage(store, query).wait(wait)), "partial query");
+  check(!historicalUsage(store, query).wait(wait), "partial query");
   TenantAccounting ledger(store, "own", start, 744);
   ledger.charge("routes", hour, {2});
   check(!ledger.flush(id).wait(wait) && store.writes == 0 && ledger.dirtyCount() == 1, "partial seed");
@@ -398,8 +404,9 @@ void legacyOrders(kj::WaitScope& wait) {
       bool ready = proof && landed == 7;
       check(restarted.flush(id).wait(wait) == ready && store.writes == size_t(ready) &&
           (restarted.dirtyCount() == 0) == ready, "seed ignored acknowledged prefix");
-      auto history = summed(historicalUsage(store, query).wait(wait));
-      check(ready ? history && history->requests == 8 : !history, "unproven legacy history");
+      auto read = historicalUsage(store, query).wait(wait);
+      auto history = summed(read);
+      check(ready ? history && history->requests == 8 : unavailableOnly(read, hour), "unproven legacy history");
       check(summed(historicalUsage(store, other).wait(wait))->requests == 13, "lost sibling baseline");
     }
   } while (std::next_permutation(events.begin(), events.end()));
@@ -416,7 +423,7 @@ void legacyOrders(kj::WaitScope& wait) {
     store.proven[sibling] = {13};
     TenantAccounting ledger(store, "own", start, 744);
     ledger.charge("routes", hour, {1});
-    check(!summed(historicalUsage(store, query).wait(wait)) && !ledger.flush(id).wait(wait) &&
+    check(unavailableOnly(historicalUsage(store, query).wait(wait), hour) && !ledger.flush(id).wait(wait) &&
         !store.writes, "page order resolved a conflicting tie");
     check(summed(historicalUsage(store, other).wait(wait))->requests == 13, "equal sibling tie");
     store.saved[id] = {id, 1, {7}};
@@ -631,8 +638,8 @@ void historyDuringExpiry(kj::WaitScope& wait) {
   store.proven.clear();
   // Decision 62: the peer's 11 is delivered, marked incomplete.
   auto spanned = historicalUsage(store, {"routes", hour, next, {}}).wait(wait).value();
-  check(spanned.size() == 2 && spanned[0].hour == hour && spanned[0].counts.requests == 11 &&
-      !spanned[0].complete && spanned[1].hour == next && spanned[1].counts.requests == 13 &&
+  check(spanned.size() == 2 && spanned[0].hour == hour && spanned[0].counts.value().requests == 11 &&
+      !spanned[0].complete && spanned[1].hour == next && spanned[1].counts.value().requests == 13 &&
       spanned[1].complete, "expiry hid peer or cutoff hour, left a partial hour unmarked, "
       "or required proof for expired data");
 }
@@ -659,7 +666,7 @@ void freshBounds(kj::WaitScope& wait) {
   listing.fulfiller->fulfill(Bound{six});
   check(history.wait(wait).value().empty(), "history used startup bound");
   store.listing.emplace(Bound{});
-  check(!summed(historicalUsage(store, query).wait(wait)), "incomplete marker listing counted");
+  check(!historicalUsage(store, query).wait(wait), "incomplete marker listing counted");
   store.listing.emplace(Bound{"invalid"});
   fails([&] { summed(historicalUsage(store, query).wait(wait)); }, "malformed marker accepted");
 
@@ -851,7 +858,7 @@ void partialHours(kj::WaitScope& wait) {
           check(history->empty(), c.name);
         } else {
           check(history->size() == 1 && history->front().hour == hour &&
-              history->front().counts.requests == *c.requests &&
+              history->front().counts.value().requests == *c.requests &&
               history->front().complete == c.complete, c.name);
         }
         // Every node with rows or a listed prefix is read once, after paging.
@@ -891,7 +898,7 @@ void sealOrder(kj::WaitScope& wait) {
     store.proven[{"a", hour, "routes"}] = {5};
     store.others = {{"a", ""}, {"b", ""}};
     auto total = now(store);
-    check(total && total->counts.requests == 12 && total->complete, "both retained");
+    check(total && total->counts.value().requests == 12 && total->complete, "both retained");
     auto gate = kj::newPromiseAndFulfiller<void>();
     store.boundGates.emplace("b", kj::mv(gate.promise));
     store.boundReads.clear();
@@ -900,12 +907,12 @@ void sealOrder(kj::WaitScope& wait) {
         "B checked before A");
     store.others["a"] = six;
     total = now(store);
-    check(total && total->counts.requests == 7 && !total->complete, "A sealed alone");
+    check(total && total->counts.value().requests == 7 && !total->complete, "A sealed alone");
     store.others["b"] = six;
     check(!now(store), "both sealed");
     gate.fulfiller->fulfill();
     auto result = mixed.wait(wait).value();
-    check(result.size() == 1 && result[0].counts.requests == 5 && !result[0].complete,
+    check(result.size() == 1 && result[0].counts.value().requests == 5 && !result[0].complete,
         "mixed observations did not return 5 marked incomplete");
   }
 }
@@ -923,7 +930,7 @@ void retiredMarkers(kj::WaitScope& wait) {
   }
   store.nodePage = 10;
   auto history = historicalUsage(store, query, 1).wait(wait).value();
-  check(history.size() == 1 && history[0].counts.requests == 7 && !history[0].complete,
+  check(history.size() == 1 && history[0].counts.value().requests == 7 && !history[0].complete,
       "retired marker lost its incomplete mark");
   check(store.largestNodePage == 10 && store.nodeListings == 100 && store.boundReads.size() == 1001,
       "retired nodes not read once each");
@@ -959,7 +966,7 @@ void rereadBeforeBounds(kj::WaitScope& wait) {
     if (seal) {
       check(result.empty(), "new cutoff did not suppress the expired contribution");
     } else {
-      check(result.size() == 1 && result[0].counts.requests == 6 && result[0].complete,
+      check(result.size() == 1 && result[0].counts.value().requests == 6 && result[0].complete,
           "reread did not resolve the tie");
     }
   }
@@ -991,9 +998,56 @@ void rereadBeforeBounds(kj::WaitScope& wait) {
   // An unresolved tie in a retained hour still gives no history.
   Store store;
   tiedPages(store);
-  check(!historicalUsage(store, query).wait(wait) && store.rereads == 1, "unresolved tie delivered");
+  check(unavailableOnly(historicalUsage(store, query).wait(wait), hour) && store.rereads == 1,
+      "unresolved tie delivered");
   store.exact = NodeUsageHour{"own", hour, 3, {{"routes", {5}}}};
-  check(!historicalUsage(store, query).wait(wait), "unproven reread delivered");
+  check(unavailableOnly(historicalUsage(store, query).wait(wait), hour), "unproven reread delivered");
+}
+
+// Decision 105. Of two retained hours, H is proven and H+1 holds a legacy
+// count without proof, or a tie that the reread does not resolve. H is
+// returned and H+1 is marked unavailable, in both page orders. Expiry
+// applies separately, and a proven replacement restores both hours.
+void unprovenHours(kj::WaitScope& wait) {
+  const auto next = usageHour(start + 3600000), later = usageHour(start + 7200000);
+  const UsageId nextId{"own", next, "routes"};
+  const UsageQuery both{"routes", hour, next, {}};
+  for (bool reversed : {false, true}) {
+    for (bool tie : {false, true}) {
+      Store store;
+      store.pages.resize(2);
+      store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+      store.pages[1].legacy = {{"own", next, 1, {{"routes", {7}}}}};
+      if (tie) {
+        // Proof exists for 7, but the tie with 6 stays unresolved.
+        store.pages[1].legacy.push_back({"own", next, 1, {{"routes", {6}}}});
+        store.proven[nextId] = {7};
+      }
+      if (reversed) std::reverse(store.pages.begin(), store.pages.end());
+      store.proven[id] = {5};
+      TenantAccounting ledger(store, "own", start, 744);
+      auto history = historicalUsage(store, both).wait(wait).value();
+      check(history.size() == 2 && history[0].hour == hour && history[0].counts &&
+          history[0].counts->requests == 5 && history[0].complete && history[1].hour == next &&
+          !history[1].counts && history[1].complete, "an hour without proof withheld a proven hour or got a count");
+      check(store.rereads == size_t(tie), "tie not read again");
+      ledger.charge("routes", next, {1});
+      check(!ledger.flush(nextId).wait(wait) && !store.writes, "writer seeded from an unproven count");
+      // H expires: only the unavailable hour remains.
+      store.sealed = next;
+      history = historicalUsage(store, both).wait(wait).value();
+      check(history.size() == 1 && history[0].hour == next && !history[0].counts && history[0].complete,
+          "expiry changed the unavailable hour");
+      // Both expire: nothing is left, not even the mark.
+      store.sealed = later;
+      check(historicalUsage(store, both).wait(wait).value().empty(), "expired unproven hour reported");
+      store.sealed.clear();
+      store.saved[nextId] = {nextId, 1, {8}};
+      history = historicalUsage(store, both).wait(wait).value();
+      check(history.size() == 2 && history[0].counts.value().requests == 5 &&
+          history[1].counts.value().requests == 8 && history[1].complete, "replacement did not restore both hours");
+    }
+  }
 }
 
 // Point 6 and bucket-format §7.2. Writes fail while loaded tenants keep
@@ -1312,6 +1366,7 @@ int main() {
     sealOrder(wait);
     retiredMarkers(wait);
     rereadBeforeBounds(wait);
+    unprovenHours(wait);
     dirtyAdmission(wait);
     flushPasses(wait);
     scanBounds(wait);
