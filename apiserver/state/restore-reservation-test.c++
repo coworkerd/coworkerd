@@ -64,7 +64,11 @@ struct Neighbours final: ClaimStore, ChangeStore, ContentGraph {
     if (auto gate = std::exchange(pauseAppend, nullptr)) co_await *gate;
     co_return true;
   }
-  kj::Promise<std::optional<Change>> read(ChangeKey) override { KJ_UNREACHABLE; }
+  unsigned expiredReads = 0;
+  kj::Promise<std::optional<Change>> read(ChangeKey) override {
+    ++expiredReads;
+    co_return std::nullopt;
+  }
   kj::Promise<Cursor> heads() override { KJ_UNREACHABLE; }
   kj::Promise<Cursor> firstKept() override { KJ_UNREACHABLE; }
 };
@@ -115,7 +119,7 @@ struct Bucket final: TenantStorage {
   bool delayCreate = false;
   std::vector<std::string> puts;
   std::function<bool()> deliver;
-  std::function<void()> beforeCreate, afterCreate;
+  std::function<void()> beforeCreate, afterCreate, afterList;
   std::function<void()> late;
 
   Bucket() {
@@ -150,6 +154,16 @@ struct Bucket final: TenantStorage {
       db.restoreReceipt = std::exchange(db.restore, std::nullopt);
       db.status = "active";
     });
+  }
+  void reserveElsewhere(bool activateNow) {
+    auto id = std::string(64, 'e');
+    names.entries[id] = {id, "org", NamespaceRegistration::DATABASE, 1024, 2};
+    edit([&](Manifest& m) {
+      RestorePosition p{source.object.objectId, 0, first.through, first.checksum, first.imageSha256};
+      m.databases[request.name] = {{id, m.revision, "restoring", 1024},
+          RestoreIntent{request.operationId, sourceId, int64_t{30}, p}};
+    });
+    if (activateNow) activate(request.name, id);
   }
   void abandon(const std::string& name) {
     edit([&](Manifest& m) {
@@ -187,6 +201,7 @@ struct Bucket final: TenantStorage {
     for (auto& [rev, bytes]: revisions) {
       if (rev > after) page.objects.push_back({key(ManifestKey{id, rev})});
     }
+    if (afterList) std::exchange(afterList, {})();
     co_return page;
   }
   kj::Promise<TenantPage> list(std::string, uint32_t) override { KJ_UNREACHABLE; }
@@ -573,6 +588,105 @@ void interruptions(kj::WaitScope& wait) {
       "cancelled a sibling or duplicated the shared publication");
 }
 
+void cancelledDelivery(kj::EventLoop& loop, kj::WaitScope& wait) {
+  bool covered = false;
+  for (unsigned turns = 0; turns <= 16; ++turns) {
+    Bucket b;
+    Client c{b};
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    c.other.pauseAppend = &gate.promise;
+    bool delivered = false;
+    {
+      auto writing = c.reserve();
+      check(!writing.poll(wait) && !c.other.pauseAppend, "missed pending append");
+      b.names.onRead = [&] { delivered = true; };
+      gate.fulfiller->fulfill();
+      loop.run(turns);
+    }
+    if (delivered) continue;
+    b.names.onRead = {};
+    bool confirmed = c.other.locallyConfirmed(c.other.appends.front().first);
+    // Reads of the original hint now see an expired position. Advance
+    // the writer too, so retaining only its highest digest cannot help.
+    auto other = request;
+    other.name += "2";
+    other.operationId += "2";
+    c.reserve(other).wait(wait);
+    auto retry = c.reserve().wait(wait);
+    check(retry.reservation.target == target && b.puts.size() == 2 && b.selections == 2 &&
+        c.other.expiredReads == 0, "retried a confirmed change after expiry");
+    check(c.other.appends.size() == (confirmed ? 2 : 3), "lost an unconfirmed append or replayed a confirmed one");
+    covered |= confirmed;
+  }
+  check(covered, "missed confirmation before delivery");
+}
+
+void retiredCorrection(kj::WaitScope& wait) {
+  for (bool replaced: {false, true}) {
+    Bucket b;
+    Client a{b};
+    b.afterCreate = [&] {
+      b.abandon("copy");
+      b.names.marks.insert(target.object.namespaceId);
+    };
+    refuses(a.reserve(), wait, "returned a deleting reservation");
+    check(b.latest().revision == 3 && b.latest().databases.at("copy").status == "deleting" &&
+        a.other.appends.empty(), "correction released the name before purge");
+    b.purge("copy");
+    if (replaced) b.reserveElsewhere(true);
+    auto fresh = a.reserve().wait(wait);
+    check(fresh.active == replaced && fresh.reservation.target != target &&
+        fresh.reservation.target.object.namespaceId == b.latest().databases.at("copy").id &&
+        b.puts.size() == (replaced ? 1 : 2), "resumed a retired correction");
+  }
+}
+
+void replacedFlight(kj::WaitScope& wait) {
+  Bucket b;
+  Client a{b};
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  a.other.pauseAppend = &gate.promise;
+  auto original = a.reserve();
+  check(!original.poll(wait) && !a.other.pauseAppend, "missed original append");
+  b.abandon("copy");
+  b.purge("copy");
+  b.reserveElsewhere(true);
+  auto fresh = a.reserve();
+  check(fresh.poll(wait), "joined the old destination's append");
+  auto winner = fresh.wait(wait);
+  check(winner.active && winner.reservation.target.object.namespaceId == b.latest().databases.at("copy").id &&
+      winner.reservation.target != target && b.puts.size() == 1, "missed replacement receipt");
+  gate.fulfiller->fulfill();
+  refuses(kj::mv(original), wait, "redirected the original caller to a new destination");
+}
+
+void releasedConflict(kj::WaitScope& wait) {
+  for (bool retry: {true, false}) {
+    Bucket b;
+    Client a{b};
+    auto conflict = [&] {
+      b.reserveElsewhere(false);
+      b.abandon("copy");
+      ++a.point.through;
+      // Only revision 3 follows the disputed revision 2 in the listing.
+      // Purge then releases the name before the conflict reload.
+      b.afterList = [&] { b.purge("copy"); };
+    };
+    b.delayCreate = true;
+    if (retry) {
+      refuses(a.reserve(), wait, "lost create returned a reservation");
+      conflict();
+    } else {
+      b.beforeCreate = conflict;
+    }
+    auto fresh = a.reserve().wait(wait);
+    check(fresh.reservation.resolved == a.point && b.selections == 2 &&
+        fresh.reservation.target != target && fresh.reservation.target.object.namespaceId != std::string(64, 'e') &&
+        b.latest().databases.at("copy").restore->resolved.through == 4 && !b.deliver(),
+        "reused the old timestamp selection after release");
+  }
+}
+
 void lateConfirmation(kj::WaitScope& wait) {
   for (bool keep: {false, true}) {
     Bucket b;
@@ -773,6 +887,7 @@ struct History final: RestoreSource {
   const File cut{File::CUT, 2, 2, {1, 2}};
   uint64_t now = 5;
   unsigned streams = 0;
+  std::function<void()> onInspect;
   Rules rules;
   struct Memory final: Scratch {
     std::vector<Page> pages;
@@ -795,6 +910,7 @@ struct History final: RestoreSource {
   }
   kj::Promise<End> inspect(FileKey k, std::string tag) override {
     check(k.database == source && tag == "\"v1\"", "wrong snapshot inspection");
+    if (onInspect) onInspect();
     if (k.file == cut) co_return End{20, 1, 2};
     co_return End{30, 0, first.checksum};
   }
@@ -809,6 +925,34 @@ struct History final: RestoreSource {
     return kj::READY_NOW;
   }
 };
+
+void sourceFailure(kj::WaitScope& wait, bool registration) {
+  for (bool winner: {true, false}) {
+    Bucket b;
+    Client a{b};
+    History history;
+    auto race = [&] {
+      if (winner) b.reserveElsewhere(true);
+      if (!registration) KJ_FAIL_REQUIRE("snapshot pruned during inspection");
+      b.abandon("original");
+      b.purge("original");
+    };
+    if (registration) b.names.onRead = race;
+    else history.onInspect = race;
+    auto action = a.reservations.reserve(request, [&](Database db, RestorePoint wanted) {
+      return selectRestore(history, history.rules, db, wanted, 100);
+    });
+    if (winner) {
+      auto done = action.wait(wait);
+      check(done.active && done.reservation.resolved == first &&
+          done.reservation.target.object.namespaceId == b.latest().databases.at("copy").id,
+          "source failure hid the receipt");
+    } else {
+      refuses(kj::mv(action), wait, "ignored a source failure without a winner");
+    }
+    check(b.puts.empty() && history.streams == 0 && b.names.draws.empty(), "copied after source failure");
+  }
+}
 
 void exchangePages(kj::WaitScope& wait) {
   Bucket b;
@@ -867,6 +1011,12 @@ int main() {
     admission(wait);
     unresolved(wait);
     interruptions(wait);
+    cancelledDelivery(loop, wait);
+    retiredCorrection(wait);
+    replacedFlight(wait);
+    images::sourceFailure(wait, true);
+    images::sourceFailure(wait, false);
+    releasedConflict(wait);
     lateConfirmation(wait);
     interruptedRelease(wait);
     exactWinner(wait);

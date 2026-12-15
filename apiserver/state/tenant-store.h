@@ -68,6 +68,9 @@ struct Publication {
   // position across interruptions without replacing the original attempt.
   struct Correction;
   std::shared_ptr<Correction> correction;
+  // The failed edit can be retired once its correction has published or
+  // a newer revision has already removed, replaced or retired the mapping.
+  bool correctionSettled = false;
 };
 struct LateRevision {
   // Outcome uncertain. The caller must read the current tenant state

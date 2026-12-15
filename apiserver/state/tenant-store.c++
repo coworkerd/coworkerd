@@ -433,7 +433,7 @@ kj::Promise<std::set<std::string>> invalidRegistrations(NamespaceStore& store, c
 
 // This is a conditional edit of the latest revision, including after a
 // conflict. Releasing a deleting mapping belongs to §9 step 5, after purge.
-Revision withdrawInvalid(const Manifest& base, const std::set<std::string>& invalid) {
+std::optional<Revision> withdrawInvalid(const Manifest& base, const std::set<std::string>& invalid) {
   KJ_REQUIRE(base.status != "deleting", "tenant deletion underway");
   Revision repair{base};
   auto remove = [&](const auto& mapping) {
@@ -442,7 +442,7 @@ Revision withdrawInvalid(const Manifest& base, const std::set<std::string>& inva
   };
   auto count = std::erase_if(repair.manifest.databases, remove);
   for (auto& [name, worker]: repair.manifest.workers) count += std::erase_if(worker.namespaces, remove);
-  KJ_REQUIRE(count > 0, "invalid mapping replaced or awaiting purge");
+  if (!count) return std::nullopt;
   return repair;
 }
 
@@ -573,6 +573,9 @@ struct TenantStore::State {
       std::optional<Publication>& attempt);
 
   kj::Promise<void> publish(const state::Manifest& manifest, state::Change& change, state::ChangeKey& position) {
+    // Dispatch can confirm before its fork delivers the result. The
+    // publication still owns this position even if the hint has expired.
+    if (changes.locallyConfirmed(position)) co_return;
     state::ManifestKey hint{manifest.tenantId, manifest.revision};
     auto current = co_await readHint(storage, manifest.tenantId);
     if (!current || !*current || *current > manifest.revision) {
@@ -685,7 +688,9 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
         proposal = std::move(*edited);
         checkTransition(base, proposal);
       } else if (auto invalid = std::get_if<std::set<std::string>>(&operation)) {
-        proposal = withdrawInvalid(base, *invalid);
+        auto repair = withdrawInvalid(base, *invalid);
+        if (!repair) co_return CommitResult{std::move(base)};
+        proposal = std::move(*repair);
       } else {
         const auto& completed = std::get<state::NamespaceRegistration>(operation);
         proposal = releasePurged(base, completed);
@@ -767,8 +772,13 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, ConditionalEdit ed
       // Resume the same proposal, including publication after confirmation.
       // Never announce the intermediate state or claim its hostnames.
       auto& repair = correction->attempt;
-      if (auto late = co_await s.write(id, correction->invalid, repair)) co_return std::move(*late);
+      if (auto done = co_await s.write(id, correction->invalid, repair)) {
+        if (std::holds_alternative<LateRevision>(*done)) co_return std::move(*done);
+        attempt->correctionSettled = true;
+        KJ_FAIL_REQUIRE("invalid mapping replaced or awaiting purge");
+      }
       co_await s.publish(repair->revision.manifest, repair->revision.change, repair->changeKey);
+      attempt->correctionSettled = true;
       KJ_FAIL_REQUIRE("new namespace unavailable after commit");
     }
     change.claimedHostnames.clear();
