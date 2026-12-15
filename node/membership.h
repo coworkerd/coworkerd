@@ -204,6 +204,7 @@ struct MembershipView: MemberTable {
   uint64_t lastListDateUnixMs = 0;
   // This node's durable processes, as its heartbeat announces them.
   uint32_t durableProcesses = 1;
+  bool stopping = false;  // Set before withdrawing the heartbeat. Never cleared.
   // Past the TTL without a heartbeat written, by this node's monotonic clock: the others drop it, and it places on
   // itself only when no other member takes a call (the calls addressed to an epoch it held are still served), until it
   // registers a new epoch.
@@ -296,7 +297,9 @@ public:
   // objectStore: this node's bounded state summary (members/<nodeId>/<epoch>.summary) on ObjectStoreLane::SHARED,
   // under the same epoch/stop/identity guards as writeSuspects().
   virtual kj::Promise<void> writeSummary(std::string bytes) { return kj::READY_NOW; }
-  // objectStore: called when something of the MemberTable changed; before onEpochChange for what a new epoch changes.
+  // objectStore: current view synchronously on installation after start, then
+  // every table change and admission withdrawal. Runs before the lease,
+  // identity or epoch callback that consumes the new view.
   virtual void onMembers(std::function<void()> callback) {}
   // objectStore: called when this process adopts a new membership epoch.
   virtual void onEpochChange(std::function<void()> callback) {}

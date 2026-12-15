@@ -20,7 +20,7 @@ public:
 
   void observe(const std::string& self, const MembershipView& view, kj::TaskSet& tasks) {
     decltype(rows) next;
-    if (active() && !view.identityTaken && view.backend == "objectStore") {
+    if (active() && !view.stopping && !view.identityTaken && view.backend == "objectStore") {
       for (const auto& [id, member]: view.members) {
         if (member.id != id || !nodeIdName(id) || member.instance.empty()) continue;
         // The local epoch changes before the next listing replaces its row.

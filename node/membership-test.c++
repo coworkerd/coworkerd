@@ -592,14 +592,15 @@ void testRegistrationDirectory() {
 }
 
 void testVerifiedEpoch() {
-  enum Mode { NORMAL, REFUSE, REVOKE, AFTER_ADOPTION, DURING_PUT };
-  for (Mode mode: {NORMAL, REFUSE, REVOKE, AFTER_ADOPTION, DURING_PUT}) {
+  enum Mode { NORMAL, REFUSE, REVOKE, AFTER_ADOPTION, DURING_PUT, AFTER_LIST, CLOSED };
+  for (Mode mode: {NORMAL, REFUSE, REVOKE, AFTER_ADOPTION, DURING_PUT, AFTER_LIST, CLOSED}) {
     auto io = kj::setupAsyncIo();
     auto headers = kj::HttpHeaderTable::Builder().build();
     MockS3 store(io, *headers);
     store.missing = "<Error><Code>NoSuchKey</Code></Error>";
     auto config = testMembershipConfig("127.0.0.1:19601");
     config.createSettleMs = 5;
+    config.listIntervalMs = 60000;  // No later listing can repair a missing notification.
     if (mode != NORMAL) config.startupTimeoutMs = 250;
     auto& timer = io.provider->getTimer();
     auto bucket = state::newBucket(state::integration::FORMAT);
@@ -613,8 +614,20 @@ void testVerifiedEpoch() {
     store.onPut = [&](const std::string& key) {
       if (key.starts_with(memberEpochsPrefix(local.memberId))) ++writes;
       if (mode == DURING_PUT && key == memberHeartbeatKey(local.memberId, 1)) revoked = true;
+      // Close the replacement lease before its first successful reply.
+      // Epoch 2 may rotate the log but must never appear as active.
+      if (key == memberHeartbeatKey(local.memberId, 2)) {
+        membership->lease()->close(2, "fenced before the first reply");
+        store.objects.at(memberRegistrationKey(local.memberId, 2)).lastModified = "2000-01-01T00:00:00Z";
+        store.objects.at(key).lastModified = "2000-01-01T00:00:00Z";
+      }
     };
     membership->onEpochChange([&] { revoked = mode == AFTER_ADOPTION; });
+    membership->onMembers([&] {
+      if (!membership->view().members.contains(local.memberId)) return;
+      if (mode == AFTER_LIST) revoked = true;
+      if (mode == CLOSED) membership->lease()->close(1, "lost while listing");
+    });
     struct Window final: catalog::RegistrationWindow<ObjectStore> {
       bool outstanding = false;
       bool heldFor(const ObjectStore&, const state::Bucket&, const state::MemberFeatures&,
@@ -664,6 +677,12 @@ void testVerifiedEpoch() {
     KJ_REQUIRE(attempts && started == (mode == NORMAL), "ignored the installed admission");
     rejectInstall();
     if (!started) {
+      if (mode == AFTER_LIST || mode == CLOSED) {
+        KJ_REQUIRE(membership->view().members.contains(local.memberId) &&
+            membership->lease()->judge(1).verdict == LeaseTracker::Verdict::EXPIRED,
+            "startup must recheck ownership and the lease after listing");
+        continue;
+      }
       if (mode == DURING_PUT) {
         KJ_REQUIRE(revoked && checks >= 3 && membership->lease()->judge(1).verdict == LeaseTracker::Verdict::EXPIRED,
             "late heartbeat renewed a lost registration");
@@ -687,15 +706,38 @@ void testVerifiedEpoch() {
           store.objects.contains(memberHeartbeatKey(local.memberId, epoch)), "unverified live epoch");
     };
     verified(1);
+    std::vector<std::string> events;
+    membership->onMembers([&] {
+      const auto& view = membership->view();
+      if (view.identityTaken) events.push_back("withdraw");
+      else if (view.selfExpired) events.push_back("fenced-" + view.epoch);
+      else if (view.members.at(local.memberId).state == "draining") events.push_back("draining");
+      else events.push_back("live-" + view.members.at(local.memberId).epoch);
+    });
+    membership->onLease([&](uint64_t, bool lost) { if (lost) events.push_back("lost"); });
+    membership->onIdentityTaken([&](auto) { events.push_back("taken"); });
+    membership->onEpochChange([&] { events.push_back("rotate"); });
+    KJ_REQUIRE(events == std::vector<std::string>{"live-1"}, "missing initial view");
     // The store clock also sees the first epoch expire before registration.
     store.objects.at(memberRegistrationKey(local.memberId, 1)).lastModified = "2000-01-01T00:00:00Z";
     store.objects.at(memberHeartbeatKey(local.memberId, 1)).lastModified = "2000-01-01T00:00:00Z";
     membership->lease()->close(1, "end test epoch");
     membership->leaseEnded(1);
     auto running = membership->run().eagerlyEvaluate([](kj::Exception&&) {});
-    pumpUntil(io, [&] { return membership->view().epoch == "2" && !membership->view().selfExpired; },
+    pumpUntil(io, [&] { return membership->view().epoch == "3" && !membership->view().selfExpired; },
         10000, "admitted replacement epoch");
-    verified(2);
+    verified(3);
+    const auto directory = membership->memberDirectoryPublication().snapshot();
+    KJ_REQUIRE(directory->members.at(local.memberId).epoch == "3", "missing replacement in published directory");
+    membership->announceDraining().wait(io.waitScope);
+    auto expected = std::vector<std::string>{"live-1", "fenced-1", "lost", "fenced-2", "rotate",
+        "fenced-3", "rotate", "live-3", "draining"};
+    KJ_REQUIRE(events == expected, "view not refreshed at the lease and epoch boundaries");
+    revoked = true;
+    pumpUntil(io, [&] { return membership->view().identityTaken; }, 10000, "ownership loss");
+    expected.insert(expected.end(), {"withdraw", "taken", "lost"});
+    KJ_REQUIRE(events == expected, "old registration visible during ownership loss");
+    membership->onMembers({});
     membership->stop().wait(io.waitScope);
   }
 }
@@ -938,14 +980,19 @@ void testLeaseClosedBeforeRemoval() {
       io.provider->getNetwork(), io.provider->getTimer(), *headerTable, store.storeConfig());
   membership->start().wait(io.waitScope);
   auto lease = membership->lease();
-  std::vector<LeaseTracker::Verdict> atRemoval;
+  bool withdrawn = false;
+  membership->onMembers([&] { withdrawn = membership->view().stopping; });
+  std::vector<std::pair<bool, LeaseTracker::Verdict>> atRemoval;
   store.onDelete = [&](const std::string& key) {
-    if (key == memberHeartbeatKey("node-1", 1)) atRemoval.push_back(lease->judge(1).verdict);
+    if (key == memberHeartbeatKey("node-1", 1)) atRemoval.emplace_back(withdrawn, lease->judge(1).verdict);
   };
   KJ_REQUIRE(lease->judge(1).verdict == LeaseTracker::Verdict::HELD);
   membership->stop().wait(io.waitScope);
   KJ_REQUIRE(!atRemoval.empty(), "the heartbeat was not removed");
-  for (auto verdict : atRemoval) KJ_REQUIRE(verdict == LeaseTracker::Verdict::EXPIRED, "a confirmation was still possible");
+  for (auto [closed, verdict] : atRemoval) {
+    KJ_REQUIRE(closed, "heartbeat removed before withdrawing admission");
+    KJ_REQUIRE(verdict == LeaseTracker::Verdict::EXPIRED, "a confirmation was still possible");
+  }
 }
 
 // While a loop that the node cannot do without stands still, the node sends no heartbeat and takes no new epoch, so that

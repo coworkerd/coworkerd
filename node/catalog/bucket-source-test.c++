@@ -1562,6 +1562,14 @@ void memberAdmission(kj::WaitScope& wait) {
   settle();
   check(!admitted(self) && admitted(peer), "admitted an expired local epoch");
   view.selfExpired = false;
+  view.stopping = true;
+  observe();
+  check(!admitted(peer), "kept admitted peers while stopping");
+  view.stopping = false;
+  observe();
+  settle();
+  check(admitted(peer) == remote, "failed to establish a fresh peer");
+  reads = store.reads[name];
   view.identityTaken = true;
   observe();
   check(!admitted(peer), "kept peers after losing local identity");
