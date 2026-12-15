@@ -45,6 +45,49 @@ test('maximum messages share only the two ingress-placement routes', async () =>
   }
 });
 
+test('only forwarded and two-peers share a busy handoff project', async () => {
+  const busy = 'websocket-parked-busy-';
+  const starts = (await projects()).filter(p => p.names.some(name => name.startsWith(busy)));
+  assert.deepEqual(starts.map(p => p.names.map(name => name.slice(busy.length))), [
+    ['local'], ['forwarded', 'two-peers'], ['home-peer'], ['local-long'], ['home-peer-long'],
+    ['local-park'], ['local-client'], ['local-object'], ['home-peer-client'], ['home-peer-object'],
+    ['two-peers-lost-leg'],
+  ]);
+  for (const { names, options } of starts) {
+    assert.equal(options.singleNode, names[0].startsWith(busy + 'local'));
+    assert.equal(options.controlDurableLifecycle, true);
+    assert.equal(options.writableDurableLifecycle, true);
+    assert.deepEqual(options.durableFixtureNodes, nodes);
+    const placed = names[0] === busy + 'forwarded' || names[0] === busy + 'two-peers-lost-leg';
+    for (const node of nodes) {
+      assert.deepEqual(options.nodeEnvironment(node), { COWORKERD_TIMING: '1' });
+      assert.deepEqual(options.configureNode(node), {
+        ingressPlacement: placed && node === 'node-1',
+        placement: { homeProbability: 1 },
+        processPool: { count: 1 },
+        durableObjects: { processes: 1, peers: 0 },
+      });
+    }
+  }
+});
+
+test('the seven CI shards take the next project in order of load, then shard number', async () => {
+  const weights = new Map([
+    ['ingress-placement-default', 6], ['native-session-working-set', 4],
+    ['outbound-worker', 4], ['live-request-lease', 9],
+  ]);
+  const loads = Array(7).fill(0);
+  const assigned = new Map();
+  for (let i = 0; i < loads.length; ++i) {
+    for (const { names } of await projects('--shard', (i + 1) + '/7')) assigned.set(names[0], i);
+  }
+  for (const { names: [first] } of await projects()) {
+    const actual = assigned.get(first);
+    assert.equal(actual, loads.indexOf(Math.min(...loads)), first);
+    loads[actual] += weights.get(first) ?? 1;
+  }
+});
+
 test('every shard count partitions whole projects in registration order', async () => {
   const all = (await projects()).map(p => p.names);
   const order = new Map(all.map((names, i) => [names[0], i]));

@@ -99,7 +99,12 @@ All twelve cases below run in the default suite:
   `websocket-parked-busy-home-peer-client`, and `websocket-parked-busy-home-peer-object` close from
   either end during deferral; `websocket-parked-busy-two-peers-lost-leg` loses the forwarded ingress.
 
-The per-test lifecycle scratch directory is mounted writable for these cases and permits writes
+Forwarded and two-peers share a project in that order. Their tenants differ and their handoff
+counters live on node-2 and node-3 respectively. Each case checks that socket and frame charges
+return to zero and removes its gate files. Local and home-peer variants reuse their route's
+tenant and require fresh counters. Lost-leg also stops the ingress node.
+
+The project's lifecycle scratch directory is mounted writable for these cases and permits writes
 from the container UID (10001), which may differ from the host runner UID. When the node holds an actual relay write
 at `hold-socket-handoff-write`, it writes `socket-handoff-write-held` and removes
 `hold-socket-handoff-ack` in the same event-loop turn. The harness observes that marker; it does not
