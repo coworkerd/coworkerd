@@ -12,18 +12,22 @@ const history = {
   ]),
 };
 
-async function trace() {
+async function trace(offsets = [0]) {
   return withBarriers(open.case, async b => {
     const emit = (operation, detail, part = open.position) =>
       b.reach(b.step(open.node, operation, part, open.attempt), { instance: 'new', term: 3n, ...detail });
     const parent = { parent: open.position, openAttempt: 2 };
     await emit('first-open', {});
-    await emit('listing', { ...parent, key: 'root/', offset: 0, count: 3 }, 'page');
+    for (const [i, offset] of offsets.entries()) {
+      const count = offsets.length === 1 ? 3 : 1;
+      await emit('listing', { ...parent, key: 'root/', offset, count }, 'page-' + i);
+    }
     await emit('cut-answer', history.cut);
-    await emit('read', { ...parent, key: 'root/base', etag: '"base"', begin: 0, end: 100 }, 'base');
+    await emit('read', { ...parent, key: 'root/base', etag: '"base"', ifMatch: '"base"',
+      begin: 0, end: 100 }, 'base');
     // Overlapping responses in reverse order cover the whole log.
-    await emit('read', { ...parent, key: 'root/log', etag: '"log"', begin: 20, end: 60 }, 'tail');
-    await emit('read', { ...parent, key: 'root/log', etag: '"log"', begin: 0, end: 30 }, 'head');
+    await emit('read', { ...parent, key: 'root/log', etag: '"log"', ifMatch: '"log"', begin: 20, end: 60 }, 'tail');
+    await emit('read', { ...parent, key: 'root/log', etag: '"log"', ifMatch: '"log"', begin: 0, end: 30 }, 'head');
     await emit('serve', { through: 4n });
     return b.events;
   });
@@ -41,7 +45,12 @@ test('cold takeover binds the listing, cut and service to the same opening', asy
   }
   assert.throws(() => check(change('listing', { key: 'other/' })), /listing prefix/);
   assert.throws(() => check(change('listing', { offset: 1 })), /missing directory/);
-  assert.throws(() => check(change('listing', { count: 0 })), /missing directory/);
+  for (const count of [0, 1]) {
+    assert.throws(() => check(change('listing', { count })), /missing directory/);
+  }
+  check(await trace([0, 1]));
+  const repeated = await trace([0, 0]);
+  assert.throws(() => check(repeated), /missing directory/);
   assert.throws(() => check(change('cut-answer', { key: 'other/cut' })), /cut key/);
   assert.throws(() => check(change('cut-answer', { start: 5n })), /cut boundary/);
   assert.throws(() => check(change('serve', { through: 3n })), /recovery position/);
@@ -63,6 +72,7 @@ test('only pinned bucket ranges from this attempt can cover the required files',
     [{ instance: 'stopped' }, /wrong instance/], [{ term: 2n }, /wrong term/],
     [{ openAttempt: 1 }, /wrong open attempt/], [{ parent: 'sibling' }, /incomplete/],
     [{ key: 'root/other' }, /unexpected recovery/], [{ etag: '"other"' }, /changed recovery/],
+    [{ ifMatch: undefined }, /If-Match/], [{ ifMatch: '"other"' }, /If-Match/],
     [{ begin: 31 }, /gap/], [{ end: 59 }, /incomplete/],
   ]) assert.throws(() => changed(detail), message);
   for (const range of [{ begin: -1 }, { begin: 20.5 }, { begin: 60 }, { end: 61 }, { end: 59.5 }]) {

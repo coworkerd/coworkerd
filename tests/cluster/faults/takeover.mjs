@@ -145,7 +145,7 @@ export function checkBucketRecovery(events, open, { prefix, cut, through, files 
   assert.equal(serve.detail.through, through, 'wrong recovery position');
 
   const ranges = new Map();
-  let listed = false;
+  let listed = 0;
   for (const { step, detail, sequence } of rows) {
     assert.equal(step.case, open.case, 'wrong case');
     assert.equal(step.node, open.node, 'wrong node');
@@ -157,7 +157,10 @@ export function checkBucketRecovery(events, open, { prefix, cut, through, files 
     if (step.operation === 'listing') {
       assert.equal(detail.key, prefix, 'wrong listing prefix');
       assert.ok(first.sequence < sequence && sequence < answer.sequence, 'listing outside selection');
-      if (detail.offset === 0 && detail.count > 0) listed = true;
+      if (detail.offset === 0) listed = 0; // A new pass cannot complete a truncated one.
+      assert.equal(detail.offset, listed, 'missing directory page');
+      assert.ok(Number.isSafeInteger(detail.count) && detail.count > 0, 'missing directory entries');
+      listed += detail.count;
       continue;
     }
     assert.ok(answer.sequence < sequence && sequence < serve.sequence, 'read outside replay');
@@ -165,12 +168,15 @@ export function checkBucketRecovery(events, open, { prefix, cut, through, files 
     const file = files.get(key);
     assert.ok(file, 'unexpected recovery file');
     assert.ok(etag && etag === file.etag, 'changed recovery file');
+    // Use the request header from the bucket observer, never infer it
+    // from the response validator or the selected directory entry.
+    assert.equal(detail.ifMatch, file.etag, 'missing or wrong If-Match');
     assert.ok(Number.isSafeInteger(begin) && Number.isSafeInteger(end) &&
       0 <= begin && begin < end && end <= file.size, 'invalid recovery range');
     if (!ranges.has(key)) ranges.set(key, []);
     ranges.get(key).push({ begin, end });
   }
-  assert.ok(listed, 'missing directory listing');
+  assert.ok(listed >= files.size, 'missing directory entries');
   assert.ok(files.size > 0, 'expected a nonempty history');
   for (const [key, file] of files) {
     let covered = 0;
