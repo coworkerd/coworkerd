@@ -198,6 +198,7 @@ struct Stream: Prefix {
   unsigned users = 0;
   uint64_t target = 0;
   uint64_t notified = 0;
+  Prefix published;
 
   void observe(const PartnerRecovery& row, bool independent = true) {
     covered(row.uploadedThrough, row.uploadedChecksum, row.uploadedPageSize);
@@ -720,7 +721,8 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     queue.erase(next);
   }
 
-  kj::Promise<void> publisher(const StreamId& id, Stream& stream, bool scoped, bool closed) {
+  kj::Promise<void> sendFiles(const StreamId& id, Stream& stream, bool scoped, bool closed,
+      std::optional<kj::Promise<void>>& firstTrim) {
     KJ_DEFER(removeWaiter(stream); stream.uploading.reset(); release(id, stream));
     auto pool = scoped ? &finishUploads : &recoveryUploads;
     if (pool->available) {
@@ -733,30 +735,38 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       if (!pool) co_return;
     }
     KJ_DEFER(++pool->available; handoff(*pool); resumeChecks());
-    while (!stream.deleted && stream.bucket < stream.target) {
-      // Keep the publisher's proof separate from the durable prefix used
-      // for reclamation. One outstanding trim and one high water mark
-      // suffice however many files we publish while the disk is busy.
-      Prefix published = stream;
-      std::optional<kj::Promise<void>> firstTrim;
-      std::exception_ptr failure;
-      try {
-        co_await publish(id, stream, published, firstTrim);
-      } catch (...) {
-        failure = std::current_exception();
-      }
-      if (firstTrim) co_await *firstTrim;
-      if (!stream.deleted && published.bucket > stream.bucket) {
-        if (!live(id.database.object.namespaceId)) co_await discardDeleted(id.position(0));
-        else co_await cover(id, stream, published.bucket, false);
-      }
-      if (failure) std::rethrow_exception(failure);
+    if (!stream.deleted && stream.bucket < stream.target)
+      co_await publish(id, stream, stream.published, firstTrim);
+  }
+
+  kj::Promise<void> publisher(const StreamId& id, Stream& stream, bool scoped, bool closed) {
+    ++stream.users;
+    KJ_DEFER(--stream.users; release(id, stream));
+    // Release the slot and the send operation before waiting for local
+    // persistence. A newer target can build on the same publication proof.
+    std::optional<kj::Promise<void>> firstTrim;
+    std::exception_ptr failure;
+    try {
+      co_await sendFiles(id, stream, scoped, closed, firstTrim);
+    } catch (...) {
+      failure = std::current_exception();
     }
+    auto last = stream.published.bucket;
+    if (firstTrim) co_await *firstTrim;
+    if (!stream.deleted && last > stream.bucket) {
+      if (!live(id.database.object.namespaceId)) co_await discardDeleted(id.position(0));
+      else co_await cover(id, stream, last, false);
+    }
+    if (failure) std::rethrow_exception(failure);
   }
 
   kj::Promise<void> upload(const StreamId& id, Stream& stream, bool scoped, bool closed) {
     auto target = stream.through;
     if (stream.bucket >= target) co_return;
+    if (!stream.uploading && stream.published.bucket >= target) {
+      co_await cover(id, stream, target, false);
+      co_return;
+    }
     stream.target = std::max(stream.target, target);
     if (!stream.proof.get()) {
       auto pair = kj::newPromiseAndFulfiller<void>();
@@ -831,7 +841,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto durable = io.lookup(id.position(0));
     KJ_REQUIRE(durable.has_value(), "missing partner position");
     stream.observe(*durable);
-    published = stream;
+    published.covered(stream.bucket, stream.uploadedChecksum, stream.uploadedPageSize);
     while (published.bucket < stream.target) {
       std::vector<Commit> batch;
       uint64_t raw = 0;
@@ -1029,14 +1039,28 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     std::string cursor;
     Window window;
     auto& pool = scope ? finishUploads : recoveryUploads;
+    // Once the scan encounters closed work, defer ordinary rows until
+    // all of that work has a place in the queue, even across pages.
+    std::optional<std::string> deferred;
+    bool closedSeen = false, timers = false;
     do {
       while (window.active && (window.active >= PAGE || !pool.available))
         co_await window.progress();
       auto limit = PAGE - window.active;
       auto page = io.recover(scope, cursor, limit);
       KJ_REQUIRE(page.positions.size() <= limit && (page.next.empty() || page.next != cursor));
+      auto fenced = [&](const PartnerRecovery& entry) {
+        auto& pos = entry.durable;
+        return io.fenced({pos.database.object.namespaceId, pos.shard}, pos.term);
+      };
+      if (!scope && !stopping && !closedSeen)
+        closedSeen = std::any_of(page.positions.begin(), page.positions.end(), fenced);
       for (auto& entry : page.positions) {
         auto& pos = entry.durable;
+        if (closedSeen && fenced(entry) == timers) {
+          if (!timers && !deferred) deferred = cursor;
+          continue;
+        }
         if (spareOnly) {
           auto it = streams.find({pos.database, pos.shard, pos.term});
           if (it != streams.end() &&
@@ -1049,7 +1073,12 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         window.add(visit(std::move(entry), now, force, scope.has_value(), spareOnly));
       }
       cursor = std::move(page.next);
-    } while (!cursor.empty());
+      if (!cursor.empty()) continue;
+      if (!deferred) break;
+      timers = true;
+      cursor = std::move(*deferred);
+      deferred.reset();
+    } while (true);
     if (!window.jobs.isEmpty()) co_await window.jobs.onEmpty();
     if (window.failure) kj::throwRecoverableException(kj::mv(*window.failure));
   }

@@ -2729,6 +2729,45 @@ void cleanupBehindDeadline(kj::WaitScope& wait) {
   KJ_REQUIRE(io.rows.size() == 1 && log.activity().liveStreams == 0);
 }
 
+void closedBeforeTimer(kj::WaitScope& wait) {
+  Fake io;
+  io.pageSizeLimit = 3;
+  PartnerLimits limits;
+  limits.recoveryUploads = 2;
+  PartnerLog log("peer", io, 30000, io.limit, io, limits);
+  for (auto database : {otherTenant(3), otherTenant(4), otherTenant(1), otherTenant(2)})
+    confirmed(Record{1, database, old, tenantB.number}.send(log).wait(wait), 1, database);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.fences.emplace_back(tenantB, old);
+  io.backgroundOrder = {0, 1, 4, 2, 3};
+  io.create.hold = true;
+  auto drain = log.tick(90000);
+  KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == 2);
+  for (auto n : {1u, 2u, 3u}) {
+    io.create.waiting.at(n)->fulfill();
+    KJ_REQUIRE(!drain.poll(wait) && io.attempts.size() == n + 2);
+    KJ_REQUIRE(io.attempts.back().database == (n == 3 ? db : otherTenant(n)));
+  }
+  io.create.release();
+  drain.wait(wait);
+}
+
+void nextTargetDuringTrim(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(Record{1}.send(log).wait(wait), 1);
+  io.evidence.hold = true;
+  auto first = log.tick(90000);
+  KJ_REQUIRE(!first.poll(wait) && io.bucket.size() == 1);
+  confirmed(Record{2}.send(log, 90001).wait(wait), 2);
+  auto finish = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!finish.poll(wait) && io.attempts.size() == 2 && io.durable.size() == 2);
+  io.evidence.release();
+  first.wait(wait);
+  finish.wait(wait);
+  KJ_REQUIRE(io.durable.empty() && io.attempts.size() == 2);
+}
+
 void scanOrder(kj::WaitScope& wait) {
   for (bool scoped : {false, true}) {
     for (bool reverse : {false, true}) {
@@ -4304,6 +4343,8 @@ int main() {
   observedCoverage(wait);
   deadlineBehindHint(wait);
   cleanupBehindDeadline(wait);
+  closedBeforeTimer(wait);
+  nextTargetDuringTrim(wait);
   scanOrder(wait);
   overlappingScans(wait);
   slotHandoff(wait);
