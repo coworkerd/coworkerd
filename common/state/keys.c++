@@ -108,6 +108,13 @@ std::string build(const HourlyUsageKey& usage) {
   require(validHour(usage.hour));
   return usagePrefix(usage.nodeId) + usage.hour;
 }
+std::string build(const UsageRowKey& row) {
+  return number(usageRevisionsPrefix(row.nodeId, row.tenantId, row.hour), row.revision);
+}
+std::string build(const UsageProofKey& proof) {
+  require(validTenantId(proof.tenantId) && validHour(proof.hour));
+  return usageProofPrefix(proof.nodeId) + proof.tenantId + '/' + proof.hour;
+}
 std::string build(const UsageRetentionKey& marker) {
   require(validHour(marker.firstHour));
   return usageRetentionPrefix(marker.nodeId) + marker.firstHour;
@@ -194,6 +201,16 @@ std::optional<std::string> parseNodePrefix(View prefix) {
   return node;
 }
 std::string usagePrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage/"; }
+std::string usageRowsPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-rows/"; }
+std::string usageRowsPrefix(const std::string& nodeId, const std::string& tenantId) {
+  require(validTenantId(tenantId));
+  return usageRowsPrefix(nodeId) + tenantId + '/';
+}
+std::string usageRevisionsPrefix(const std::string& nodeId, const std::string& tenantId, const std::string& hour) {
+  require(validHour(hour));
+  return usageRowsPrefix(nodeId, tenantId) + hour + '/';
+}
+std::string usageProofPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-proof/"; }
 std::string usageRetentionPrefix(const std::string& nodeId) { return nodePrefix(nodeId) + "usage-retention/"; }
 std::string tenantIdsPrefix() { return "tenant-ids/"; }
 std::string tenantsPrefix() { return "tenants/"; }
@@ -290,6 +307,15 @@ std::optional<Key> parseKey(View name) {
     if (name == "durable-usage") return DurableUsageKey{node};
     if (consume(name, "usage/")) {
       if (validHour(std::string(name))) return HourlyUsageKey{node, std::string(name)};
+    } else if (consume(name, "usage-rows/")) {
+      auto tenant = component(name);
+      auto hour = component(name);
+      auto revision = decimal(name);
+      if (validTenantId(tenant) && validHour(hour) && revision && *revision)
+        return UsageRowKey{node, tenant, hour, *revision};
+    } else if (consume(name, "usage-proof/")) {
+      auto tenant = component(name);
+      if (validTenantId(tenant) && validHour(std::string(name))) return UsageProofKey{node, tenant, std::string(name)};
     } else if (consume(name, "usage-retention/")) {
       if (validHour(std::string(name))) return UsageRetentionKey{node, std::string(name)};
     } else if (validProbe(ProbeKey::NODE, name)) {

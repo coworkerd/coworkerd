@@ -65,6 +65,9 @@ namespaces/<namespace id>                     a namespace's registration, create
 namespaces/<namespace id>.deleted             the mark of a deleted namespace, created once
 
 members/...   nodes/<node id>/...             written by nodes (section 12)
+nodes/<node id>/usage/<hour>                 legacy total for a node and UTC hour
+nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   one absolute replacement
+nodes/<node id>/usage-proof/<tenant id>/<hour>             acknowledged legacy total
 nodes/<node id>/usage-retention/<first retained hour>   create-only usage cutoff, ordered by UTC hour (section 12)
 do/<namespace id>/...                         object data and ownership (durable-data-format.md)
 ```
@@ -1163,6 +1166,37 @@ and tenant. Keep this evidence readable for the retained hour independently
 of membership. A final read of 5 after an older write overwrote an acknowledged
 7 cannot prove the count. Some hours of a departed node on an older installation
 may therefore be incomplete.
+
+Both the replacement and the independent proof are create-only JSON records.
+Use the same UTC hour as the legacy key, for example `2026-01-02T03`.
+The revision in the key has 20 decimal digits, starting at
+`00000000000000000001`. Scope a tenant read to that tenant's row prefix
+on each node. Fetch its proof by exact key when needed.
+
+| JSON field | Record | Value |
+| --- | --- | --- |
+| `format` | Both | The number 1 |
+| `nodeId`, `tenantId`, `hour` | Both | Strings equal to their key components |
+| `revision` | Replacement | The positive revision in the key, as an unpadded unsigned decimal string |
+| `requests`, `logLines`, `egressBytes` | Both | Unsigned 64-bit counts as unpadded decimal strings, including `"0"` |
+| `cpuMs`, `isolateMs` | Both | Finite nonnegative JSON numbers in milliseconds |
+
+Require each listed field for its record exactly once. Apply section 5 rule 6
+to the version and unknown fields. The proof records acknowledged counts
+established independently under the fence. A missing proof or counts that
+disagree with it cannot authorize a seed. Prove an empty baseline under
+the fence too. Keep the proof through the retained hour.
+
+Serialize replacements under the node writer fence. Advance by one from
+the greatest revision. An identical retry of the latest row succeeds.
+Reject a stale revision, a gap or different counts at the same revision.
+After a lost reply confirm the same key and counts before advancing.
+Only after confirming revision r + 1 does the writer delete revision r.
+If the delete fails or a delayed create restores r, readers still select
+r + 1. The fence must cover outstanding deletes as well as creates.
+Retention cleanup removes all revisions and proof for each expired hour.
+With one flush per minute, a tenant active for 744 complete hours normally
+leaves 744 replacement objects per node, plus the current hour.
 
 If a store read fails or times out, fail the entire history request with
 the store-unavailable error. This includes a page, an authoritative reread,

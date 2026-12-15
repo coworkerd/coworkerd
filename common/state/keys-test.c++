@@ -59,6 +59,24 @@ int main() {
   roundTrip(ProbeKey{node, ProbeKey::NODE, "check-910-7"}, "nodes/node.2/check-910-7");
   roundTrip(DurableUsageKey{node}, "nodes/node.2/durable-usage");
   roundTrip(HourlyUsageKey{node, "2024-02-29T23"}, "nodes/node.2/usage/2024-02-29T23");
+  const std::string hour = "2024-02-29T23", rows = "nodes/node.2/usage-rows/", proof = "nodes/node.2/usage-proof/";
+  const auto revisions = rows + "x-1/" + hour + "/";
+  roundTrip(UsageRowKey{node, "x-1", hour, 1}, revisions + "00000000000000000001");
+  roundTrip(UsageRowKey{node, "x-1", hour, UINT64_MAX}, revisions + "18446744073709551615");
+  roundTrip(UsageProofKey{node, "x-1", hour}, proof + "x-1/" + hour);
+  prefix(usageRowsPrefix(node), rows);
+  prefix(usageRowsPrefix(node, "x-1"), rows + "x-1/");
+  prefix(usageRevisionsPrefix(node, "x-1", hour), revisions);
+  prefix(usageProofPrefix(node), proof);
+  check(key(UsageRowKey{node, "x", hour, 9}) < key(UsageRowKey{node, "x", hour, 10}), "usage revision order");
+  invalid(UsageRowKey{node, "x", hour, 0});
+  for (auto bad: {"", "1", "00000000000000000000", "0000000000000000000a", "18446744073709551616", "1/2"})
+    check(!parseKey(revisions + bad), "bad usage revision");
+  for (auto bad: {"", "2024-02-30T00", "2024-01-01T24", "2024-01-01T00/extra"}) {
+    invalid(UsageRowKey{node, "x", bad, 3});
+    invalid(UsageProofKey{node, "x", bad});
+    check(!parseKey(rows + "x/" + bad + "/" + epoch) && !parseKey(proof + "x/" + bad), "bad usage hour");
+  }
   roundTrip(UsageRetentionKey{node, "2024-02-29T23"}, "nodes/node.2/usage-retention/2024-02-29T23");
   check(!parseKey("nodes/node.2/wal/" + epoch + "/00000000000000000009"), "obsolete segment");
   check(!parseKey("nodes/node.2/usage"), "hourly usage is separate");
@@ -123,6 +141,10 @@ int main() {
   for (auto bad : {"", "App", "-a", "a-", "a.b", "../a", "a/b", "a_b"}) {
     check(!validTenantId(bad), "invalid tenant id");
     invalid(TenantIdKey{bad, true});
+    invalid(UsageRowKey{node, bad, hour, 3});
+    invalid(UsageProofKey{node, bad, hour});
+    check(!parseKey(rows + bad + "/" + hour + "/" + epoch) &&
+        !parseKey(proof + bad + "/" + hour), "bad usage tenant");
     check(!parseKey("tenants/" + std::string(bad) + "/current"), "malformed tenant");
   }
   for (auto bad : {"cluster/bucket/1", "cluster/features/..", "cluster/retired-nodes/.",
@@ -145,6 +167,8 @@ int main() {
   }
   for (auto bad : {longNode + "x", std::string(""), std::string("n?")}) {
     invalid(DurableUsageKey{bad});
+    invalid(UsageRowKey{bad, "x", hour, 3});
+    invalid(UsageProofKey{bad, "x", hour});
     invalid(UsageRetentionKey{bad, "2024-02-29T23"});
     check(!parseKey("members/" + bad + "/" + epoch), "invalid member");
     check(!parseKey("cluster/retired-nodes/" + bad), "invalid retirement");
