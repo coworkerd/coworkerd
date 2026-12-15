@@ -116,7 +116,22 @@ Reading needs only a listing of the database's directory.
    the read without falling back to an overlapping log.
 4. **The higher term decides.** Two distinct cut markers of one term fail the read, even if excluded below. Consider terms from highest to lowest. Each snapshot that counts draws a line after its end, including a snapshot not chosen for replay. A cut on the chain draws a line at its start. A lower-term file reaching a line or beyond it does not count. This applies to cuts too. A cut starting beyond a higher-term snapshot’s end cannot head the chain or imply a gap. Start with the highest remaining cut, even if the excluded cut did not name it. From that head follow only its named predecessors, stopping at zero, a missing marker or an excluded one (6.5). A cut outside that chain does not count (6.5).
 5. **Checks.** Every file is verified on its own first. When a log's start equals the next position, its pre-apply checksum must equal the post-apply checksum of the file before it. In every case, after applying a file the checksum of the whole database must equal that file's post-apply checksum.
-6. **A broken chain is an error.** If the directory holds a file that counts and lies further on, and the chain does not reach it, the read fails. The reader does not guess and does not treat the database as empty. A listing comes in pages and is not one moment: a file created behind a page that was already read is missing from it, while a later one is seen. So a reader that finds a gap lists the directory again from the start, and it fails only on a gap that the fresh listing shows as well.
+6. **A broken chain is an error.** There is a gap if the chain stops before
+   a later file that counts. A file created behind a page already read can
+   be missing from that listing even though a later file appears in it.
+   A reader that finds a gap lists the directory again from the start, and
+   it fails only when the fresh listing stops at the same position. A gap
+   at another position means the directory moved, and it lists again.
+   Two consecutive complete listings must each show a gap after the same
+   last commit reached under the cut and snapshot rules. Different later
+   files can show that gap. Never combine listings, serve a partial chain
+   or treat a gap as an empty database.
+
+   A failed page or a resource limit proves no gap. Opening and cold
+   measurement keep their existing deadlines. If a deadline expires
+   first, return the usual result for expiry. If the uploader's pass ends
+   with a gap at a different position, it starts again on its next run.
+   A moving gap does not make the directory invalid.
 7. **Unknown names are skipped.**
 
 These seven rules are the whole meaning of the format. Who wrote a file, when, and through how many merges is of no concern to a reader.
