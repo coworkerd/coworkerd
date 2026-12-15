@@ -321,6 +321,8 @@ struct TenantCatalog::State {
       if (refresh) load->invalidate(minimum);
       else load->refreshOnly = false;
     } else {
+      if (name.kind == Name::ID && !residents.contains(name.value) && events && !events->admitsLoad())
+        co_return LookupError::STORAGE_UNAVAILABLE;
       if (!refresh) {
         if (name.kind == Name::ID && !residents.contains(name.value) &&
             residents.size() >= limits.maxTenants && lru.empty())

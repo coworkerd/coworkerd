@@ -6,6 +6,7 @@
 #include "json.h"
 #include "runtime-consumers.h"
 #include "state/node-bucket.h"
+#include "tenant-accounting.h"
 #include "../invocation-rejection.h"
 
 #include <kj/debug.h>
@@ -41,9 +42,9 @@ public:
   LiveCatalog(state::integration::NodeBucket& bucket, BucketSource<Objects>& source,
       CatalogLimits limits, std::string defaultHost,
       state::ChangeStore& changes, state::Cursor heads, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, Updates updates)
+      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates)
       : bucket(bucket), source(source), limits(limits), defaultHost(std::move(defaultHost)), cache(cache),
-        updates(std::move(updates)), progress(heads),
+        ledger(ledger), updates(std::move(updates)), progress(heads),
         catalog(source, limits, this->defaultHost, source.contentGraph(), this),
         binding(source, catalog, revoked), dependencies(catalog),
         availability([this](Tenant selected) { return dependencies.resolve(std::move(selected)); },
@@ -167,6 +168,7 @@ private:
   CatalogLimits limits;
   std::string defaultHost;
   DeploymentInvalidation& cache;
+  TenantAccounting& ledger;
   Updates updates;
   DeploymentProgress progress;
   TenantCatalog catalog;
@@ -179,6 +181,8 @@ private:
   uint64_t batch = 0;
   bool starting = false, ready = false, polling = false;
   kj::TaskSet tasks{*this};
+
+  bool admitsLoad() const override { return ledger.admitsLoad(); }
 
   bool running() const { return ready && !bucket.stopped() && availability.status() != AvailabilityStatus::STOPPED; }
 

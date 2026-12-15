@@ -1,3 +1,4 @@
+#include "bucket-accounting.h"
 #include "bucket-source.h"
 #include "http-ingress.h"
 #include "live-catalog.h"
@@ -478,12 +479,35 @@ struct Feed final: ChangeStore, DeploymentInvalidation {
   void release(const std::string& id) noexcept override { released.push_back(id); }
 };
 
+struct Meter final: BucketAccounting<Store> {
+  using BucketAccounting<Store>::BucketAccounting;
+  std::vector<HourlyRow> writes;
+  bool fail = false, unproven = false;
+  kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string) override {
+    UsagePage result;
+    if (unproven) result.legacy.push_back({"node", query.firstHour, 1, {{query.tenant, {5}}}});
+    co_return std::move(result);
+  }
+  bool confirmsLegacy(const UsageId&, const UsageCounts&) const override { return false; }
+  kj::Promise<bool> replace(HourlyRow row) override {
+    writes.push_back(std::move(row));
+    if (std::exchange(fail, false)) failStorage("unconfirmed replacement");
+    co_return true;
+  }
+  std::string sealedBefore(const std::string&) const override { return {}; }
+  kj::Promise<std::optional<std::string>> sealBefore(std::string, std::string) override {
+    co_return std::nullopt;
+  }
+};
+
 struct Stack {
   std::filesystem::path directory;
+  Meter meter;
+  TenantAccounting ledger{meter, "node", 0, 744, 1};
   Bucket proposal = newBucket(integration::FORMAT);
   MemberFeatures local{"node", proposal.clusterId, {}};
 
-  Stack(Store& store, kj::WaitScope& wait) {
+  Stack(Store& store, kj::WaitScope& wait): meter(store) {
     struct Exclusive final: integration::SetupExclusion<Store> {
       explicit Exclusive(Store& store): store(store) {}
       bool heldFor(const Store& other) const override { return &store == &other; }
@@ -519,7 +543,7 @@ struct Node: Fixture {
   explicit Node(kj::WaitScope& wait, CatalogLimits limits = {4, 8, 100, 100, 2500, 10})
       : stack(store, wait),
         live(bucket, source, limits, "entry.test", feed, LiveCatalog<Store>::checkedHeads(bucket, feed).wait(wait),
-            revoked, feed,
+            revoked, feed, stack.ledger,
             [this](auto work) {
     for (auto& item: work) installed.push_back(item->revision->view()->manifest.tenantId);
   }) {
@@ -621,6 +645,59 @@ void nodeIdentity(kj::WaitScope& wait) {
   refusedBucket([&] { boot(objects, stack); });
 }
 
+void usageAdmission(kj::WaitScope& wait) {
+  Node n(wait);
+  auto& access = n.live.tenants();
+  auto& ledger = n.stack.ledger;
+  auto& meter = n.stack.meter;
+  const std::string hour = "2026-01-01T05";
+  auto held = std::get<RuntimeRequest>(n.route(wait));
+  n.store.publish(active("b"));
+  n.store.delay = key(TenantIdKey{"b", false});
+  auto paused = kj::newPromiseAndFulfiller<void>();
+  n.store.gate = &paused.promise;
+  auto first = access.byId("b");
+  check(!first.poll(wait) && !n.store.gate, "pending tenant did not reach storage");
+  ledger.charge("a", hour, {2});
+  auto joined = access.byId("b");
+  check(!joined.poll(wait), "denied a waiter on a load already in progress");
+  auto cold = active("cold");
+  cold.hostnames["cold.test"] = {"02", 7};
+  n.store.publish(cold);
+  n.store.data[key(HostnameKey{"cold.test", 7})] = encodeClaim({"cold.test", "cold", "02", 7});
+  auto name = key(TenantIdKey{"cold", false});
+  check(std::get<LookupError>(access.byId("cold").wait(wait)) == LookupError::STORAGE_UNAVAILABLE &&
+      !n.store.reads[name], "started a tenant load at the dirty limit");
+  auto refusal = std::get<Refusal>(n.live.prepare("cold.test", "/").wait(wait));
+  check(refusal.status == 503 && refusal.code == "STORAGE_UNAVAILABLE" && !refusal.retryAfterSeconds &&
+      !refusal.dispatched && n.store.reads[name], "a confirmed claim bypassed the dirty limit");
+  check(std::get<RuntimeRequest>(n.route(wait)).views().source == held.views().source,
+      "blocked a resident tenant under usage pressure");
+  paused.fulfiller->fulfill();
+  auto loaded = std::get<Tenant>(first.wait(wait));
+  check(std::get<Tenant>(joined.wait(wait)) == loaded, "lost an admitted load");
+  n.source.now = 10;
+  auto before = n.store.reads[n.hint];
+  n.live.recheckDue().wait(wait);
+  check(n.store.reads[n.hint] > before && std::holds_alternative<RuntimeRequest>(n.route(wait)),
+      "usage pressure blocked resident refresh");
+  n.expectStatus({"a", "b", "default"});
+
+  ledger.charge("b", hour, {3});
+  meter.fail = true;
+  check(!flushUsageBatch(ledger, 2).wait(wait) && meter.writes.size() == 2 &&
+      meter.writes[0].id.tenant == "a" && meter.writes[1].id.tenant == "b" &&
+      ledger.dirtyCount() == 1 && !ledger.admitsLoad(), "failed delivery blocked or lost a sibling");
+  ledger.charge("b", "2026-01-01T06", {1});
+  check(flushUsageBatch(ledger, 1).wait(wait) && meter.writes.size() == 3 &&
+      meter.writes.back().id == meter.writes.front().id && meter.writes.back().counts.requests == 2 &&
+      ledger.dirtyCount() == 1, "flush exceeded the batch or changed the retry");
+  meter.unproven = true;
+  check(!flushUsageBatch(ledger, 1).wait(wait) && meter.writes.size() == 3 && ledger.dirtyCount() == 1 &&
+      std::holds_alternative<Tenant>(access.byId("cold").wait(wait)),
+      "a row awaiting only legacy proof prevented a new load");
+}
+
 void stoppedStartup(kj::WaitScope& wait) {
   for (auto step: {0, 1, 2, 3, 4}) {
     Store store;
@@ -637,7 +714,7 @@ void stoppedStartup(kj::WaitScope& wait) {
       check(step != 0, "returned change heads after a stop");
       if (step == 1) bucket.stop();
       LiveCatalog<Store> live(bucket, source, defaultCatalogLimits(100), "entry.test", feed,
-          std::move(heads), revoked, feed, [&](auto) {
+          std::move(heads), revoked, feed, stack.ledger, [&](auto) {
         // Stop after default was installed, just before start() resumes.
         if (step == 4) bucket.stop();
       });
@@ -1337,7 +1414,7 @@ void restartBurst(int argc, char** argv) {
     integration::NodeBucket bucket(reader, stack.proposal, stack.local, stack.directory);
     auto heads = LiveCatalog<Store>::checkedHeads(bucket, feed).wait(wait);
     LiveCatalog<Store> live(bucket, source, limits, "entry.test", feed, std::move(heads),
-        revoked, feed, [](auto) {});
+        revoked, feed, stack.ledger, [](auto) {});
     live.start().wait(wait);
     check(store.directories == std::vector<std::string>{featuresPrefix(), manifestsPrefix("default"),
         manifestsPrefix("default")}, "eager or unchecked restart");
@@ -1547,6 +1624,7 @@ int main(int argc, char** argv) {
   namespaceReads(wait);
   namespacePins(wait);
   nodeIdentity(wait);
+  usageAdmission(wait);
   stoppedStartup(wait);
   markerChecks(wait);
   delayedRefresh(wait);

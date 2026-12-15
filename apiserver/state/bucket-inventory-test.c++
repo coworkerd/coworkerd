@@ -57,6 +57,7 @@ struct Store {
   std::optional<std::string> expected;
   std::optional<NodeUsageHour> exact;
   kj::Promise<void>* pauseReread = nullptr;
+  std::string absentHour;
   std::vector<HourlyUsageKey> rereads;
   std::string sealed, sealOnRead;
   std::function<void()> beforeNextPage, beforeBound;
@@ -111,7 +112,7 @@ struct Store {
     if (id.hour == sealOnRead) sealed = sealOnRead;
     rereads.push_back(id);
     if (pauseReread) co_await *pauseReread;
-    if (!exact) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    if (!exact || id.hour == absentHour) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, nodeUsageHourJson(*exact)};
   }
   kj::Promise<std::optional<LegacyUsageProof>> legacyProof(HourlyUsageKey key, std::string id) {
@@ -417,6 +418,13 @@ void usage(kj::WaitScope& wait) {
   s.sealed = h;
   s.hours[""].next = "stale";
   s.hours["stale"] = {{stale}, {}, "A"};
+  // A reply for the wrong hour fails the query even if the hour has
+  // expired. Only a confirmed miss can wait for the final bound.
+  s.sealed = next;
+  read({}, true);
+  check(s.rereads.size() == 1 && s.bounds.empty(), "kept reading after a failed exact GET");
+  s.sealed = h;
+  s.absentHour = h;
   s.beforeBound = [&] {
     check(s.rereads.size() == 2, "checked retention before the final reread");
   };
@@ -424,6 +432,7 @@ void usage(kj::WaitScope& wait) {
   check(s.rereads == std::vector<HourlyUsageKey>{{"departed", h}, {"departed", next}} &&
       delivered == 1 && sums == Totals{{"x", 13}, {"y", 4}}, "rejected a tie in an expired hour");
   check(s.bounds == std::vector{usageRetentionPrefix("departed")}, "relisted retention per hour");
+  s.absentHour.clear();
 
   auto neighbor = old;
   neighbor.nodeId = "neighbor";

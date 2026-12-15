@@ -166,6 +166,9 @@ private:
 class CatalogEvents {
 public:
   virtual ~CatalogEvents() noexcept(false) = default;
+  // Called once before starting a new nonresident ID load. A waiter
+  // joining an admitted load needs no second reservation.
+  virtual bool admitsLoad() const = 0;
   virtual uint64_t loading(const std::string& id) = 0;
   virtual bool checking(uint64_t serial, const state::Manifest&) = 0;
   virtual void observed(const state::Claim&) = 0;
