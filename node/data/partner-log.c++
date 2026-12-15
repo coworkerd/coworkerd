@@ -971,7 +971,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       if (!pool) co_return;
     }
     KJ_DEFER(++pool->available; handoff(*pool));
-    if (!stream.deleted && stream.bucket < stream.target)
+    // A joining tick can extend the target even between publish()
+    // returning and this continuation taking back the slot.
+    while (!stream.deleted && std::max(stream.bucket, stream.published.bucket) < stream.target)
       co_await publish(id, stream, stream.published, firstTrim);
   }
 
@@ -1468,8 +1470,10 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
           auto it = streams.find({pos.database, pos.shard, pos.term});
           if (it != streams.end()) {
             auto& stream = it->second;
-            // A trim serializes reclamation, not publication of a new suffix.
-            if ((stream.uploading && !stream.waiting) || stream.discarding ||
+            // A later tick can make a new suffix due while the first
+            // PUT is still running. Join that publisher and extend its
+            // target without starting a second send.
+            if ((stream.uploading && !stream.waiting && pos.through <= stream.target) || stream.discarding ||
                 (stream.trimming && pos.through <= stream.published.bucket)) continue;
           }
         }
