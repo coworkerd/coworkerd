@@ -70,6 +70,26 @@ public:
 
   using Received = std::variant<ReceivedWorker, Refusal>;
   virtual const ResidentSecrets& currentSecrets() const = 0;
+  virtual const RuntimeConsumers& installedRuntime() const = 0;
+
+  // Pool accounting looks up the installed limits without a cold read.
+  // A forwarded definition absent here only inherits the tenant defaults.
+  // Dispatch itself uses the limits bound to its immutable source.
+  WorkerLimits namedLimits(const std::string& id) const {
+    if (!workerFullName(id)) return {};
+    auto ticket = installedRuntime().current(tenantOf(id));
+    if (!ticket) return {};
+    const auto& manifest = ticket->revision->view()->manifest;
+    auto limits = manifest.defaultLimits;
+    auto worker = manifest.workers.find(workerNameOf(id));
+    if (worker != manifest.workers.end() && worker->second.active) {
+      const auto& named = worker->second.active->limits;
+      if (named.cpuMs) limits.cpuMs = named.cpuMs;
+      if (named.memoryMiB) limits.memoryMiB = named.memoryMiB;
+    }
+    return limits;
+  }
+
   virtual uint64_t manifestReadBudget() const = 0;
   virtual kj::Promise<Received> trial(VersionPin pin, state::Manifest edit) = 0;
   virtual kj::Promise<Received> receive(

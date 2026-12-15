@@ -2403,6 +2403,42 @@ void bindingSources(kj::WaitScope& wait) {
   }
 }
 
+void poolLimits(kj::WaitScope& wait) {
+  Node n(wait, {2, 8, 100, 32, 2500, 10});
+  n.tenant.defaultLimits = {13, 192, 23, 41};
+  auto& limits = n.tenant.workers.at("site").active->limits;
+  limits = {31, 0};
+  n.store.publish(n.tenant);
+  Gateway gateway(n);
+  GatewayIngress& control = gateway.ingress;
+  auto maximum = [&] { return control.installedRuntime().maxNamedMemoryMiB(); };
+  auto cold = n.store.reads;
+  check(!maximum() && control.namedLimits("a/site").empty() && n.store.reads == cold,
+      "pool accounting loaded a cold Worker");
+  check(gateway.send(wait, "/asset/to-worker").status == 204, "failed to prepare Worker");
+  auto retained = gateway.worker->takeSource();
+  gateway.worker.reset();
+  auto reads = n.store.reads;
+  auto lists = n.store.directories.size();
+  check(control.namedLimits("a/site") == WorkerLimits{31, 192, 23, 41} &&
+      control.namedLimits("a/forwarded") == n.tenant.defaultLimits &&
+      control.namedLimits("aa/site").empty() && control.namedLimits("a/").empty() &&
+      maximum() == 192 && n.store.reads == reads && n.store.directories.size() == lists,
+      "pool limits missed a default, crossed tenants or accessed storage");
+
+  n.tenant.revision = 2;
+  n.tenant.computation[0] = 2;
+  limits = {0, 128};
+  n.store.publish(n.tenant);
+  n.live.poll(8, false, true).wait(wait);
+  n.live.drain().wait(wait);
+  check(control.namedLimits("a/site") == WorkerLimits{13, 128, 23, 41} && maximum() == 128 &&
+      retained->bound().limits == WorkerLimits{31, 192, 23, 41}, "retired demand changed the new cap");
+  n.store.publish(active("b"));
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("b").wait(wait)) &&
+      control.namedLimits("a/site").empty() && !maximum(), "pool retained an evicted Worker");
+}
+
 void residentSecrets(kj::WaitScope& wait) {
   SealedSecret seal{"aaaaaaaaaaaa", {std::string(16, 'A'), std::string(24, 'A'), 19}};
   SecretIdentity identity{"a", "site", "CONFIG"};
@@ -2686,7 +2722,8 @@ void trialSources(kj::WaitScope& wait) {
   auto& worker = *admitted.source;
   auto follow = worker.binding(versionPin(readDefinition(child)), false);
   check(admitted.placement && admitted.placement->requiredMiB(64, 512) == 256 &&
-      admitted.placement->nextCap(n.live.consumers(), 64, 512) == 256 &&
+      admitted.placement->nextCap(control.installedRuntime(), 64, 512) == 256 &&
+      control.namedLimits("a/site") == n.tenant.defaultLimits &&
       worker.tenant() != old && worker.tenant()->manifest.revision == 1 &&
       worker.tenant()->manifest.computation == old->manifest.computation &&
       worker.bound().pin == pin && worker.bound().limits == WorkerLimits{29, 256, 31, 53} &&
@@ -2889,6 +2926,7 @@ void policySources(kj::WaitScope& wait) {
       parent->startFixed(0 * kj::SECONDS);
       return PreparedBinding{std::move(child)};
     }
+    const RuntimeConsumers& installedRuntime() const override { KJ_UNREACHABLE; }
     const ResidentSecrets& currentSecrets() const override { KJ_UNREACHABLE; }
     uint64_t manifestReadBudget() const override { KJ_UNREACHABLE; }
     kj::Promise<Received> trial(VersionPin, Manifest) override { KJ_UNREACHABLE; }
@@ -3504,6 +3542,7 @@ int main(int argc, char** argv) {
   workerSources(wait);
   peerSources(wait);
   policySources(wait);
+  poolLimits(wait);
   residentSecrets(wait);
   trialRecords(wait);
   trialSources(wait);

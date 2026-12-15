@@ -1397,6 +1397,7 @@ public:
   // there. The invocation descriptor applies the ordinary CPU ceiling; durable
   // processes retain the declared limits and their own node default.
   coworkerd::WorkerLimits namedLimits(const std::string& workerId) const {
+    if (tenantCatalog) return tenantCatalog->namedLimits(workerId);
     coworkerd::WorkerLimits named;
     const auto* record = tenants ? tenants->tenant(coworkerd::tenantOf(workerId)) : nullptr;
     if (record) named = record->defaultLimits;
@@ -1409,6 +1410,7 @@ public:
   }
   // The largest memory limit any Worker here names, for the process-wide WebAssembly memory cap.
   uint32_t maxNamedMemoryMiB() const {
+    if (tenantCatalog) return tenantCatalog->installedRuntime().maxNamedMemoryMiB();
     uint32_t largest = 0;
     for (const auto& [id, worker] : desiredState.state().workers()) largest = std::max(largest, namedLimits(id).memoryMiB);
     return largest;

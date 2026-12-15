@@ -21,6 +21,7 @@ public:
     return live.bindPolicy(std::move(child), limits, open);
   }
 
+  const RuntimeConsumers& installedRuntime() const override { return live.consumers(); }
   const ResidentSecrets& currentSecrets() const override { return live.currentSecrets(); }
   uint64_t manifestReadBudget() const override { return live.manifestReadBudget(); }
 
