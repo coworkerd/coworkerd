@@ -1,0 +1,91 @@
+import assert from 'node:assert/strict';
+import { get } from 'node:http';
+import { text } from 'node:stream/consumers';
+import { eventually, json } from '../cluster.mjs';
+
+// Connect to the published IPv4 port but use a single-label authority.
+// Otherwise a cached miss for the numeric host can expire during the
+// outage and make even the warm path require a fresh claim lookup.
+function call(base, tenant, signal) {
+  const url = new URL(`/${tenant}/caller`, base);
+  return new Promise((resolve, reject) => {
+    get(url, { headers: { host: 'localhost' }, signal }, response => {
+      text(response).then(body => resolve({
+        status: response.statusCode, text: body, retryAfter: response.headers['retry-after'],
+      }), reject);
+    }).on('error', reject);
+  });
+}
+
+function checkPolicy(reply, tenant) {
+  assert.deepEqual(json(reply, 200, tenant), {
+    policy: 'guard-v1',
+    source: { tenant, worker: `${tenant}/caller`, version: 'v1' },
+  }, `wrong outbound policy or caller for ${tenant}`);
+}
+
+// Both callers use warm/guard. Only the warm path has served a request.
+// The status reader must report actual residency, not deployment records.
+export async function checkTenantOutage(cluster, barriers, isResident) {
+  const [node] = cluster.nodes;
+  const send = tenant => call(cluster.urls[node], tenant,
+    AbortSignal.any([barriers.signal, AbortSignal.timeout(30_000)]));
+  checkPolicy(await send('warm'), 'warm');
+  const before = await cluster.state(node);
+  const { pid, startedAtUnixMs } = before.server;
+  assert.ok(pid > 0 && startedAtUnixMs > 0);
+  assert.equal(before.deployment.watchConnected, true);
+
+  function checkState(state, cold) {
+    assert.equal(state.server.pid, pid, 'node PID changed');
+    assert.equal(state.server.startedAtUnixMs, startedAtUnixMs, 'node restarted');
+    assert.equal(isResident(state, 'warm'), true, 'warm tenant lost');
+    assert.equal(isResident(state, 'cold'), cold, 'unexpected cold residency');
+  }
+  checkState(before, false);
+
+  const step = barriers.step('storage', 'pause', 'warm-ready', 1);
+  const gate = barriers.hold(step);
+  const reached = barriers.reach(step, { failures: before.deployment.pollFailures });
+  await gate.reached;
+  await gate.stop();
+  gate.release();
+  await reached;
+  try {
+    const failed = await eventually('failed storage poll', async () => {
+      const state = await cluster.state(node);
+      assert.equal(state.deployment.watchConnected, false);
+      assert.ok(state.deployment.pollFailures > before.deployment.pollFailures);
+      assert.ok(state.deployment.watchLastError.length > 0);
+      return state;
+    });
+    checkState(failed, false);
+    const [cold, warm] = await Promise.all([send('cold'), send('warm')]);
+    const { code, dispatched, retryable } = json(cold, 503, 'cold request during outage');
+    barriers.clientResult(barriers.step(node, 'request', 'cold', 1),
+      { status: cold.status, code, dispatched, retryable });
+    assert.equal(code, 'STORAGE_UNAVAILABLE');
+    assert.equal(dispatched, false, 'cold request dispatched');
+    assert.equal(retryable, true, 'non-retryable storage failure');
+    assert.equal(cold.retryAfter, undefined, 'unexpected miss delay');
+    checkPolicy(warm, 'warm');
+    checkPolicy(await send('warm'), 'warm');
+    const during = await cluster.state(node);
+    checkState(during, false);
+    assert.equal(during.deployment.watchConnected, false);
+  } finally {
+    await gate.restore();
+  }
+
+  const recovered = await eventually('storage poll recovery', async () => {
+    const state = await cluster.state(node);
+    assert.equal(state.deployment.watchConnected, true);
+    assert.equal(state.deployment.watchLastError, '');
+    return state;
+  });
+  checkState(recovered, false);
+  // Retrying the first cold request could hide a cached failure.
+  checkPolicy(await send('cold'), 'cold');
+  checkPolicy(await send('warm'), 'warm');
+  checkState(await cluster.state(node), true);
+}
