@@ -4,8 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
+import { webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { main, runSuite } from './run.mjs';
+import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
 
 const prefix = 'websocket-maximum-message-';
@@ -43,6 +45,27 @@ test('maximum messages share only the two ingress-placement routes', async () =>
       });
     }
     assert.deepEqual(options.nodeComposeResources, { cpus: 2, mem_limit: '4g', memswap_limit: '4g' });
+  }
+});
+
+test('local placement runs first and log delivery runs last on one single-node project', async () => {
+  const pair = [['websocket-local-placement', webSocketLocalPlacement], ['tenant-log-delivery', tenantLogDelivery]];
+  const names = pair.map(([name]) => name);
+  const shared = (await projects()).filter(p => p.names.some(name => names.includes(name)));
+  assert.deepEqual(shared.map(p => p.selected), [pair]);
+  assert.equal(shared[0].freshAfterFailure, true);
+  const runs = [shared[0]];
+  for (const entry of pair) {
+    const named = await projects(entry[0]);
+    assert.deepEqual(named.map(p => p.selected), [[entry]]);
+    runs.push(named[0]);
+  }
+  for (const { options } of runs) {
+    const { configureNode, ...rest } = options;
+    assert.deepEqual(rest, { singleNode: true });
+    assert.deepEqual(configureNode('node-1'), {
+      ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+    });
   }
 });
 
@@ -262,7 +285,7 @@ test('busy project recovery preserves all outcomes and requires successful teard
 
 test('every shard count partitions whole projects by load in registration order', async () => {
   const weights = new Map([
-    ['ingress-placement-default', 6], ['native-session-working-set', 4],
+    ['ingress-placement-default', 6], ['websocket-local-placement', 2], ['native-session-working-set', 4],
     ['outbound-worker', 4], ['live-request-lease', 9],
   ]);
   const all = (await projects()).map(p => p.names);
