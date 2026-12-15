@@ -54,6 +54,11 @@ The fixture varies the home ceiling via `durableObjects.maxHomes` and the placem
 `COWORKERD_DO_TEST_BUSY_MS` control placement, and `COWORKERD_DO_TEST_FD_HEADROOM` sets the
 descriptor headroom before accounting for the home loops. These settings apply to disposable runs.
 
+The `shared-application-fenced` mode needs the kernel's ordinary test child
+(`//src/workerd/threaded:coworkerd-threaded-ordinary-test`) as the second argument: the published child ignores
+its fence gate. One receiving loop carries a held upload and a call that is then refused as fenced on the same
+session. The retry must run on another owner, and the upload must still complete.
+
 On Linux, run `node node/threaded-durable-launch.test.mjs "$NODE" "$KERNEL_DIR/coworkerd-threaded" measure 4 64`
 to fill one durable child with four copies of 64 real objects each. The tool checks the next object's admission after an idle retirement
 and prints baseline and saturated thread count, RSS, descriptors, and admission counters.
@@ -95,6 +100,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { pinnedIngress } from '../tests/cluster/pinned-ingress.mjs';
+import { fencedBesideUpload, servedBeside } from './native-receipt-checks.mjs';
 
 const [nodeBinary, threaded, scenario, homeArg = '8', treeArg = '64', busyArg = '3000'] = process.argv.slice(2);
 const measure = scenario === 'measure';
@@ -168,7 +174,9 @@ const env = {
   ...(sharedApplication || coldRegistration || registrationCapacity
     ? { COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' } : {}),
   ...(sharedWireBounds ? { COWORKERD_NATIVE_SHARED_WRITE_TRACE_FOR_TEST: '1' } : {}),
-  ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate } : {}),
+  // One receiving loop keeps every connection on one native session per route,
+  // so the fenced call shares the held upload's session.
+  ...(sharedFence ? { COWORKERD_TEST_ORDINARY_JOIN_GATE: ordinaryGate, COWORKERD_FORWARDING_LOOPS_FOR_TEST: '1' } : {}),
   ...(sharedRetire || plannedRotation || coldPlacement
     ? { COWORKERD_NATIVE_SHARED_HOLD_OPEN_FOR_TEST: sharedRotationGate } : {}),
   ...(coldPlacement ? { COWORKERD_DO_TEST_TREES_PER_COPY: '2' } : {}),
@@ -1569,9 +1577,15 @@ fixtureRun: try {
       const abort = new AbortController();
       let finished = false;
       let heldOutcome;
-      const upload = new ReadableStream({start: stream => stream.enqueue(new Uint8Array(8192))});
+      let uploadBody;
+      let uploaded = false;
+      const upload = new ReadableStream({start: stream => {
+        uploadBody = stream;
+        stream.enqueue(new Uint8Array(8192));
+      }});
       const pending = fetch(`${url}&hold&marker=held`, {
         method: 'POST', body: upload, duplex: 'half', signal: abort.signal,
+        headers: {'x-placement-call-id': `${role}-held`},
       }).then(response => {
         heldOutcome = response.status;
         return response;
@@ -1602,30 +1616,27 @@ fixtureRun: try {
           const seen = receipts(role).slice(start + completed.length);
           return seen.length >= besideCalls + 1 && seen;
         }, `${role} receipts during the held upload`);
-        assert.deepEqual(during.map(open => [open.owner, open.generation]),
-          Array(besideCalls + 1).fill([completed[0].owner, completed[0].generation]), sharedDiagnostics);
+        servedBeside(during, completed[0], `\n${sharedDiagnostics}`);
         if (role === 'ordinary' && sharedFence) {
           const {owner, generation} = completed[0];
+          const held = await ordinaryEntry('ordinary-held');
+          const heldReceipt = await observe(() => receipts(role).find(open => open.invocationId === held.invocationId),
+            'held upload receipt');
           await writeFile(`${ordinaryGate}.shared-fence`, '');
           const replacement = await request('after-fenced');
           const entry = await ordinaryEntry('ordinary-after-fenced');
-          const accepted = await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
+          await observe(() => receipts(role).find(open => open.invocationId === entry.invocationId),
             'replacement application receipt');
-          const attempts = forInvocation(accepted.invocationId);
-          assert.deepEqual(attempts.map(open => open.phase), ['submitted', 'fenced', 'submitted', 'prepared']);
-          const fenced = attempts[1];
-          assert.deepEqual(attempts[0], {...fenced, phase: 'submitted'});
-          assert.deepEqual(attempts[2], {...accepted, phase: 'submitted'});
-          assert.equal(fenced.generation, generation);
-          assert.equal(fenced.owner, owner);
-          // The refused call continues the sequence of whichever of the owner's sessions carried it.
-          const before = receipts(role).filter(open => open.owner === owner && open.session === fenced.session).at(-1);
-          assert.equal(fenced.sequence, (before?.sequence ?? 0) + 1);
-          assert.equal(accepted.generation, generation);
-          assert.notEqual(accepted.owner, owner);
-          assert.notEqual(accepted.session, fenced.session);
-          assert.equal(accepted.sequence, 1);
           assert.equal(finished, false, 'reselection must leave the prior session’s other invocation alive');
+          uploadBody.close();
+          uploaded = true;
+          const timeout = setTimeout(() => abort.abort(), 5000);
+          const done = await pending.finally(() => clearTimeout(timeout));
+          const text = await done.text();
+          assert.equal(done.status, 200, text + diagnostics);
+          assert.deepEqual(JSON.parse(text), {marker: 'held', entries: 1, held: 0, instance: first.instance});
+          const {fenced, accepted} = fencedBesideUpload(opens(), {upload: heldReceipt, invocationId: entry.invocationId});
+          assert.deepEqual([fenced.owner, fenced.generation], [owner, generation]);
           subsequentInstance = replacement.instance;
           subsequent = accepted;
           reselected = {generation, fenced, accepted, handlerEntries: replacement.entries};
@@ -1638,13 +1649,13 @@ fixtureRun: try {
           assert.equal(active.reservedDescriptors, durableDescriptors + extraSessions);
         }
       } finally {
-        abort.abort();
+        if (!uploaded) abort.abort();
       }
-      await assert.rejects(pending, {name: 'AbortError'});
+      if (!uploaded) await assert.rejects(pending, {name: 'AbortError'});
       const settled = receipts(role).length;
       const after = await request('after-cancel');
       assert.equal(after.instance, subsequentInstance);
-      const afterCancel = await observe(() => receipts(role)[settled], `${role} receipt after the cancelled upload`);
+      const afterCancel = await observe(() => receipts(role)[settled], `${role} receipt after the held upload`);
       assert.deepEqual([afterCancel.owner, afterCancel.generation], [subsequent.owner, subsequent.generation]);
       let sharedTrees;
       if (role === 'durable') {
