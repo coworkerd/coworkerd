@@ -8,7 +8,7 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
-  webSocketLocalPlacement } from './cases.mjs';
+  threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
@@ -145,7 +145,12 @@ function affinityEnvironment(loops) {
 }
 
 function defaultSuites() {
-  const regularCases = { 'ingress-placement-default': ingressPlacementDefault, ...cases };
+  // Run the release check before other SQL work. Its sql-release tenant uses the default peer settings.
+  const regularCases = {
+    'ingress-placement-default': ingressPlacementDefault,
+    'durable-threaded-database-release': threadedDatabaseRelease,
+    ...cases,
+  };
   const placementCases = {
     'ingress-placement': { test: ingressPlacementEnabled },
     'ingress-placement-saturation': { test: ingressPlacementSaturation, cpuPermilleOnThird: 949 },
@@ -163,15 +168,21 @@ function defaultSuites() {
       nodeComposeResources: { cpus: 2 },
     } },
     { selected: [['native-session-loss-outcomes', sessionLossOutcomes]], options: sessionLossOptions },
-    // Keep the shared projects together, including the owner kill at the end of the regular group.
-    { selected: Object.entries(regularCases), weight: 6 },
+    // Keep the owner kill last. Seven units keep the seven shards balanced after removing the SQL project.
+    { selected: Object.entries(regularCases), weight: 7 },
     { selected: Object.entries(webSocketCases), options: webSocketAdmissionOptions },
-    { selected: [['websocket-local-placement', webSocketLocalPlacement]], options: {
-      singleNode: true,
-      configureNode: () => ({
-        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
-      }),
-    } },
+    // Placement needs fresh close counters. Log delivery replaces the source socket, so it must run last.
+    {
+      selected: [['websocket-local-placement', webSocketLocalPlacement], ['tenant-log-delivery', tenantLogDelivery]],
+      freshAfterFailure: true,
+      weight: 2,
+      options: {
+        singleNode: true,
+        configureNode: () => ({
+          ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
+        }),
+      },
+    },
     { selected: [['websocket-local-close', localWebSocketClose]], options: {
       singleNode: true,
       configureNode: () => ({
@@ -541,12 +552,6 @@ function defaultSuites() {
     { selected: [['threaded-alarm-wall-time', cluster => checkNativeDurableEvents(cluster, 'alarm', 3, alarmRequestLease)]],
       options: { alarmWallMs: 1000, nodeEnvironment: () => ({ COWORKERD_NATIVE_SHARED_TRACE_FOR_TEST: '1' }) } },
     { selected: [['worker-history', workerHistory]], options: { nodeComposeResources: { cpus: 2 } } },
-    { selected: [['tenant-log-delivery', tenantLogDelivery]], options: {
-      singleNode: true,
-      configureNode: () => ({
-        ingressPlacement: true, processPool: { count: 1 }, durableObjects: { processes: 0, peers: 0 },
-      }),
-    } },
     { selected: [['forwarding-loop-http-drain', forwardingLoopHttpDrain]], options: {
       singleNode: true,
       // Exercise the one ordinary generation serving the request at drain.

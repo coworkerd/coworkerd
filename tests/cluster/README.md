@@ -59,6 +59,16 @@ For release verification, set `COWORKERD_CLUSTER_RELEASE_IMAGE` to the locally l
 `COWORKERD_CLUSTER_COWCTL` to the unpacked package's `bin/cowctl`. Projects with test hooks derive an image
 from the loaded image using `coworkerd-platform-test` from `COWORKERD_CLUSTER_BIN_DIR`.
 
+### Regular project
+
+`durable-threaded-database-release` runs just after `ingress-placement-default`, before the other
+database cases. It uses the default peer settings and checks the pinned executable and the SQL
+dispatch for its own tenant and namespace. `durable-takeover` runs last because it kills the owner.
+Selecting the release case by name still starts a fresh project for that case alone.
+
+Custom runners can request at most one shard per project. Sharing the regular project reduces
+the default maximum from 153 to 152. CI still runs seven shards.
+
 ### Node.js module guide
 
 `node-module-guide` reads the builtin import list from the compatibility guide and compares it with
@@ -85,6 +95,16 @@ limits keep their defaults. The node derives each child memory allowance from it
 budget and process count; the test reports that allowance. A smaller node can refuse a legal-size
 message when its process auxiliary-memory reservation has insufficient headroom. The 4 GiB
 test bound is not a minimum system requirement or a promise of delivery under memory pressure.
+
+### Local WebSocket placement and tenant logs
+
+`websocket-local-placement` and `tenant-log-delivery` share a single-node project in that order.
+Placement needs fresh close counters. It rotates the sole ordinary process, waits for the WebSocket
+counts to return to zero and checks that the replacement serves requests. Log delivery uses a
+different tenant and checks the process generation and CPU termination count relative to each call.
+It runs last because its proxy replaces the node's source socket. If placement fails, the runner
+records the failure and tears down the project before starting log delivery in a fresh one.
+Selecting either case by name runs only that case.
 
 ### Busy WebSocket handoff
 
