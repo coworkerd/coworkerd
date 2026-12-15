@@ -36,6 +36,11 @@ public:
 // For the setup tool, with ObjectStore or an in-memory store. It can write
 // exactly one kind of object and has no node data directory. Nodes supply
 // their own MarkerStore with a durable local binding to check().
+//
+// Both scans stop at 100,000 pages. A feature registry first exceeds
+// that budget at 100,000,001 entries with full 1,000-key pages or
+// 100,001 entries with one per page. Empty continuations can exhaust
+// it sooner. An unfinished scan cannot establish absence or compatibility.
 template <typename Objects>
 class SetupStore final: public MarkerStore {
 public:
