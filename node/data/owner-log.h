@@ -252,6 +252,12 @@ std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes = 4ul
 
 enum class Confirmation { CONFIRMED, NOT_CONFIRMED };
 
+// ensureFacet() marks a proved mismatch of the exact facet entry, and
+// only that, with this detail. The owner log never retries a marked failure.
+constexpr kj::Exception::DetailTypeId FACET_MISMATCH_DETAIL = 0x636f776b2d666d6dull;
+void markFacetMismatch(kj::Exception&);
+bool isFacetMismatch(const kj::Exception&);
+
 // Fake the local flush and each partner separately. Hold back or duplicate
 // replies, deliver the upload first, and reconnect from a durable position.
 // The log owns commit bytes until the outstanding operation completes.
@@ -267,9 +273,10 @@ public:
   // and unexcluded deletion requests. Until registration succeeds, expose
   // no commits through send, retransmission or unuploaded. The owner
   // initiates deletion separately through Uploader::deleteFacet (§§2, 5).
-  // DISCONNECTED denotes an uncertain create to recheck on retry. A
-  // permanent mismatch or read failure rejects waiting requests as
+  // Only a marked mismatch is permanent. It rejects waiting requests as
   // post-commit NOT_CONFIRMED and surfaces on unuploaded(), even in drain.
+  // Any other failure, such as an uncertain create, a store timeout or a
+  // server error, is rechecked on the stream's retry timer.
   virtual kj::Promise<void> ensureFacet(Database, Term) = 0;
   // Cancellation ends the borrow, including any subordinate transfers.
   // Recompute for each send, including retries. The first record in the
@@ -327,6 +334,8 @@ public:
   // still leased confirms only the file's actual contiguous range. Reject
   // gaps, future positions and late answers from expired epochs. Settle
   // each charge once and notify partners only through this bucket prefix.
+  // A snapshot can end past the flushed prefix. Remember its end and
+  // settle each later flush through it as the flush lands.
   // Before a small log, merged log or snapshot first covers a commit
   // setting an alarm, the uploader makes its hint durable in the bucket
   // (§11). This includes a snapshot covering a still unlogged commit.

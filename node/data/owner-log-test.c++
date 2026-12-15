@@ -1,4 +1,5 @@
 #include "owner-log.h"
+#include "object-store.h"
 
 #include <capnp/message.h>
 #include <kj/debug.h>
@@ -125,6 +126,13 @@ void resume(OwnerLog& log, std::string peer, uint64_t through, Database db = roo
 
 FileKey file(const Database& db, Term term, uint64_t end, uint64_t start = 1) {
   return {db, {File::SMALL_LOG, start, end, term}};
+}
+
+// The adapter marks a proved mismatch of the facet entry.
+kj::Exception mismatch(const char* why) {
+  auto error = KJ_EXCEPTION(FAILED, why);
+  markFacetMismatch(error);
+  return error;
 }
 
 bool same(const Commit& a, const Commit& b) {
@@ -289,7 +297,6 @@ void confirmations(kj::WaitScope& wait) {
     KJ_REQUIRE(disk.sent.empty() && log.unuploaded(0, 3).empty() && !a.poll(wait) && !b.poll(wait));
     ack(log, "p", 2);
     ack(log, "q", 2);
-    log.uploaded(file(root, first, 2));
     disk.land(0, wait);
     KJ_REQUIRE(disk.sent.size() == nodes - 1);
     for (const auto& [peer, sent] : disk.sent) {
@@ -1053,7 +1060,7 @@ void facetMismatch(kj::WaitScope& wait) {
   auto log = makeLog(disk, record(2), facet);
   auto a = append(log, writePage(), 5000);
   disk.land(0, wait);
-  disk.registrations.front()->reject(KJ_EXCEPTION(FAILED, "registry mismatch"));
+  disk.registrations.front()->reject(mismatch("registry mismatch"));
   wait.poll();
   KJ_REQUIRE(a.poll(wait));
   auto failure = kj::runCatchingExceptions([&]() { (void)a.wait(wait); });
@@ -1068,6 +1075,63 @@ void facetMismatch(kj::WaitScope& wait) {
   disk.advance(3010);
   wait.poll();
   KJ_REQUIRE(!canAdmit(log, 1) && disk.registrations.size() == 1 && disk.sent.empty());
+}
+
+// A store timeout or server error is ordinary. Registration retries it on
+// the stream's timer and keeps admission open.
+void registrationStoreErrors(kj::WaitScope& wait) {
+  for (bool timeout : {true, false}) {
+    // The store client's timeout and its HTTP 500, 502, 503 and 504.
+    auto error = timeout ? KJ_EXCEPTION(OVERLOADED, "object store request timeout") :
+        coworkerd::storageFailure(kj::Exception::Type::FAILED, kj::str("HTTP 503 ServiceUnavailable"));
+    Disk disk;
+    disk.holdRegistration = true;
+    auto log = makeLog(disk, record(1), facet);
+    auto reply = append(log, writePage(), 5000);
+    disk.land(0, wait);
+    disk.registrations.at(0)->reject(kj::mv(error));
+    wait.poll();
+    KJ_REQUIRE(!reply.poll(wait) && canAdmit(log, 1) && log.unuploaded(0, 1).empty());
+    disk.advance(1010);
+    wait.poll();
+    KJ_REQUIRE(disk.registrations.size() == 2 && !reply.poll(wait));
+    disk.registrations.at(1)->fulfill();
+    KJ_REQUIRE(reply.poll(wait) && reply.wait(wait) == yes);
+    KJ_REQUIRE(log.unuploaded(0, 1).size() == 1 && canAdmit(log, 1));
+  }
+}
+
+// A snapshot includes the unlogged tail (§11). Its answer settles the
+// flushed prefix and then each later flush through its end on landing,
+// also while the facet's registration is still pending.
+void snapshotPastFlush(kj::WaitScope& wait) {
+  for (bool held : {false, true}) {
+    Disk disk;
+    disk.holdRegistration = held;
+    disk.budget = makeNodeUploadBudget(3 * recordSize);
+    auto log = makeLog(disk, record(2), facet);
+    auto a = append(log, writePage(), 5000);
+    disk.land(0, wait);
+    auto b = append(log, writePage('b'), 5000);
+    KJ_REQUIRE(log.unuploaded(0, 2).size() == (held ? 0 : 1));
+    log.uploaded({facet, {File::SNAPSHOT, 1, 2, first}});
+    KJ_REQUIRE(a.poll(wait) && a.wait(wait) == yes && !b.poll(wait));
+    KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>{1} && log.pending().count == 1);
+    disk.land(1, wait);
+    KJ_REQUIRE(b.poll(wait) && b.wait(wait) == yes && log.pending().count == 0);
+    KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>({1, 2}) && log.unuploaded(0, 2).empty());
+    auto c = append(log, writePage('c'), 5000);
+    disk.land(2, wait);
+    log.uploaded(file(facet, first, 3, 3));
+    KJ_REQUIRE(c.poll(wait) && c.wait(wait) == yes && log.pending().count == 0);
+    KJ_REQUIRE(disk.notices.at("p") == std::vector<uint64_t>({1, 2, 3}));
+    KJ_REQUIRE(bool(disk.budget->reserve(facet, nextTerm, 3 * recordSize)));
+    // Settlement exposes nothing past the registration check.
+    KJ_REQUIRE(disk.sent["p"].size() == (held ? 0 : 2) && disk.registrations.size() == 1);
+    if (held) disk.registrations.at(0)->fulfill();
+    wait.poll();
+    KJ_REQUIRE(log.unuploaded(0, 3).empty() && disk.sent["p"].size() == (held ? 0 : 2));
+  }
 }
 
 void noticeFailure(kj::WaitScope& wait) {
@@ -1924,7 +1988,6 @@ void facetRegistration(kj::WaitScope& wait) {
   disk.land(0, wait);
   KJ_REQUIRE(disk.registrations.size() == 1);
   resume(log, "p", 0, facet);
-  log.uploaded(file(facet, first, 2));
   ack(log, "p", 2, facet);
   KJ_REQUIRE(log.unuploaded(0, 3).empty() && disk.sent.empty() && !second.poll(wait));
   disk.registrations[0]->reject(KJ_EXCEPTION(DISCONNECTED, "lost create reply"));
@@ -2003,7 +2066,7 @@ struct RegistryDisk final : Disk {
     return Disk::ensureFacet(db, term).then([this, db]() -> kj::Promise<void> {
       registry.entries.try_emplace(db.number, wanted);
       if (std::exchange(loseAnswer, false)) return KJ_EXCEPTION(DISCONNECTED, "lost create response");
-      if (!live(db)) return KJ_EXCEPTION(FAILED, "registry conflict");
+      if (!live(db)) return mismatch("registry conflict");
       return kj::READY_NOW;
     });
   }
@@ -3390,6 +3453,8 @@ int main() {
   localPrefix(wait, facet, true);
   coverageExpiresBetweenReplies(wait);
   facetMismatch(wait);
+  registrationStoreErrors(wait);
+  snapshotPastFlush(wait);
   noticeFailure(wait);
   retryPressure(wait);
   reconnectAndRefuse(wait);

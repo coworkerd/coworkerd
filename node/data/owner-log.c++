@@ -595,6 +595,13 @@ struct Ledger {
 
 }  // namespace
 
+void markFacetMismatch(kj::Exception& error) {
+  error.setDetail(FACET_MISMATCH_DETAIL, kj::heapArray<kj::byte>(0));
+}
+bool isFacetMismatch(const kj::Exception& error) {
+  return error.getDetail(FACET_MISMATCH_DETAIL) != kj::none;
+}
+
 std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes) {
   return std::make_unique<UploadBudget>(limitBytes);
 }
@@ -681,6 +688,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   // the uploader verifies them. A pending flush is never uploadable.
   uint64_t bucket, confirmed, local;
   uint64_t flushed;
+  // A store answer can end past the flushed prefix. A snapshot includes
+  // the unlogged tail (§11). Each later flush through this end settles.
+  uint64_t covered;
   const bool bindingVerified;
   bool facetReady, registering = false;
   std::optional<kj::Exception> registrationError;
@@ -696,7 +706,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         sums(sums), io(io), node(node), limits(bound),
         cache(recover(recovered, term, std::move(sidecar), io, sums)),
         checksum(recovered.checksum), bucket(recovered.through), confirmed(bucket), local(bucket),
-        flushed(bucket), bindingVerified(db.number == 0 || recovered.facetBindingVerified),
+        flushed(bucket), covered(bucket), bindingVerified(db.number == 0 || recovered.facetBindingVerified),
         facetReady(db.number == 0) {
     if (term.number == 0 || record.shard.namespaceId != db.object.namespaceId ||
         record.confirmations > record.partners.size() ||
@@ -787,6 +797,33 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     if (confirmed > previous) node.confirmed(db, term, confirmed);
   }
 
+  // Settle the bucket's coverage through the contiguous flushed prefix,
+  // even while registration is pending: a facet's entry precedes its
+  // first upload (§2). Never pass a pending flush.
+  void settle() {
+    auto through = std::min(covered, flushed);
+    if (through <= bucket) return;
+    // The store answered in the live epoch. Expiry between individual
+    // client replies cannot undo that coverage or confirm another request.
+    advance(through);
+    while (confirmed < through) {
+      auto& entry = at(++confirmed);
+      entry.protect();
+      if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
+      ledger->release(entry.charge);
+    }
+    for (auto& [name, peer] : partners) {
+      peer.retire(through);
+      peer.refused.reset();
+    }
+    while (bucket < through) {
+      tail.pop_front();
+      ++bucket;
+    }
+    local = std::max(local, bucket);
+    notify();
+  }
+
   void acknowledge(Partner& peer, uint64_t through) {
     if (through <= peer.durable || through > peer.sent) return;
     peer.durable = through;
@@ -839,6 +876,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     entry.landed = true;
     if (number != flushed + 1) return;
     do { ++flushed; } while (flushed < last() && at(flushed + 1).landed);
+    settle();
     // With an exact binding, a single node need not await a second
     // registry lookup to confirm locally. Publication still waits.
     if (partners.empty() && bindingVerified) advance(flushed);
@@ -859,7 +897,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
         expose();
       }, [this](kj::Exception&& error) {
         registering = false;
-        if (error.getType() == kj::Exception::Type::DISCONNECTED) {
+        // Only a proved mismatch of the entry is permanent. A lost reply,
+        // a store timeout or a server error retries on the stream's timer.
+        if (!isFacetMismatch(error)) {
           scheduleRetry();
           return;
         }
@@ -986,27 +1026,13 @@ void OwnerLog::uploaded(const FileKey& key) {
   auto& s = *state;
   auto& f = key.file;
   // The caller has the store's answer and made all required alarm hints
-  // durable before the file. A gap or an expired lease proves no prefix.
+  // durable before the file. A gap, a future position or an expired
+  // lease proves no prefix. The end can pass a flush still in progress.
   if (key.database != s.db || f.term != s.term || !dataRange(f) ||
-      f.end <= s.bucket || f.end > s.local || f.start > s.bucket + 1 || !s.leased()) return;
-  // The store answered in the live epoch. Expiry between individual
-  // client replies cannot undo that coverage or confirm another request.
-  s.advance(f.end);
-  while (s.confirmed < f.end) {
-    auto& entry = s.at(++s.confirmed);
-    if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
-    s.ledger->release(entry.charge);
-  }
-  for (auto& [name, peer] : s.partners) {
-    peer.retire(f.end);
-    peer.refused.reset();
-  }
-  while (s.bucket < f.end) {
-    s.tail.pop_front();
-    ++s.bucket;
-  }
+      f.end <= s.covered || f.end > s.last() || f.start > s.covered + 1 || !s.leased()) return;
+  s.covered = f.end;
   s.node.covered(key);
-  s.notify();
+  s.settle();
 }
 
 void OwnerLog::resume(std::string name, rpc::Position::Reader pos, ResumeReason reason) {
