@@ -120,7 +120,7 @@ struct UploadSlots {
 
 struct Waiter {
   const StreamId& id;
-  bool recovery, finish, closed;
+  bool finish, closed;
   kj::Own<kj::PromiseFulfiller<UploadSlots*>> wake;
 };
 using Queue = std::list<Waiter>;
@@ -938,7 +938,9 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (!pool.available) return;
     auto next = queue.end();
     for (auto it = queue.begin(); it != queue.end(); ++it) {
-      if (&pool == &finishUploads ? !it->finish : !it->recovery) continue;
+      // The finish reserve is scoped. Recovery serves every closed
+      // upload, even before a background cursor has reached its row.
+      if (&pool == &finishUploads && !it->finish) continue;
       if (next == queue.end()) next = it;
       if (it->closed) {
         next = it;
@@ -963,7 +965,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       --pool->available;
     } else {
       auto pair = kj::newPromiseAndFulfiller<UploadSlots*>();
-      stream.waiting = queue.emplace(queue.end(), Waiter{id, !scoped, scoped, closed, kj::mv(pair.fulfiller)});
+      stream.waiting = queue.emplace(queue.end(), Waiter{id, scoped, closed, kj::mv(pair.fulfiller)});
       ++queuedUploads;
       pool = co_await pair.promise;
       if (!pool) co_return;
@@ -1008,16 +1010,15 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       stream.proven = pair.promise.fork();
     }
     auto proof = stream.proven.addBranch();
-    if (stream.waiting) {
+    if (!queue.empty()) {
       // A second scan can visit this closed scope in reverse order.
       // Offer its pool to every waiter in the scope before handing off
-      // a slot, regardless of which scan queued the streams first.
+      // a slot, including when this row has no queue entry of its own.
       if (closed) {
         for (auto& queued : queue) {
           if (queued.id.scope() != id.scope() || queued.id.term != id.term) continue;
           queued.closed = true;
           if (scoped) queued.finish = true;
-          else queued.recovery = true;
         }
       }
       auto& pool = scoped ? finishUploads : recoveryUploads;
