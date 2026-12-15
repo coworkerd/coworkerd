@@ -1340,7 +1340,7 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
 - Completing an upload under an existing name is refused, including with a different upload id. The bytes, ETag and `LastModified` stay unchanged. A store that changes only the timestamp preserves the bytes but can shorten retention or make an expired restore point available again. It fails storage acceptance.
 - A multipart upload that was discarded cannot be completed afterwards, and unfinished uploads can be listed by prefix.
 
-The storage check reports each of them once the acceptance additions of 0.7 are in.
+`coworkerd check storage` with `COWORKERD_CHECK_DATA_FORMAT=all` checks each of them (`node/storage-format-probe.c++`), and the storage acceptance judges its facts (`tests/cluster/storage/format-probe.mjs`) for the bundled SeaweedFS and for RustFS.
 
 ## 13. Not in 0.7
 

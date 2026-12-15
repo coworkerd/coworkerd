@@ -199,6 +199,10 @@ public:
   bool failNextRelease = false;
   bool loseNextReleaseReplyAfterPersist = false;
   bool loseNextReleasePreviousReplyAfterPersist = false;
+  bool holdNotifyReply = false;
+  bool holdPartnerUpload = false;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldNotifyReplies;
+  std::deque<kj::Own<kj::PromiseFulfiller<void>>> heldPartnerUploads;
   bool holdRetireBeforePersist = false;
   bool holdRetireReply = false;
   bool loseRetireReplyAfterPersist = false;
@@ -454,6 +458,12 @@ public:
       notifiedLeaving.push_back(owner.nodeId);
       timeline.push_back("notify_leaving:" + owner.nodeId);
     }
+    if (holdNotifyReply) {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      heldNotifyReplies.push_back(kj::mv(paf.fulfiller));
+      co_await kj::mv(paf.promise);
+      timeline.push_back("notify_reply:" + owner.nodeId);
+    }
     co_return;
   }
 
@@ -557,6 +567,11 @@ public:
         "leaving.c++ must filter deleted namespaces before uploadPartnerTermRecords");
     timeline.push_back("partner_upload_depart:" + t.shard.namespaceId.substr(0, 4) + "#" +
         std::to_string(t.shard.number) + "@" + std::to_string(t.number));
+    if (holdPartnerUpload) {
+      auto paf = kj::newPromiseAndFulfiller<void>();
+      heldPartnerUploads.push_back(kj::mv(paf.fulfiller));
+      co_await kj::mv(paf.promise);
+    }
     if (failNextPartnerUpload) {
       failNextPartnerUpload = false;
       throw std::runtime_error("injected uploadPartnerTermRecords failure");
@@ -1961,6 +1976,44 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
         leavePermanently(io, StopPlan{NODE_A, StopReason::PERMANENT, std::nullopt, {}, {}}).wait(wait);
       }), "pagination cycle must throw rather than loop forever");
     }
+  }
+}
+
+// A delayed notice reply must not hold up the partner drain, which may
+// first read a missing predecessor page size (§§6.3, 6.4). Retirement
+// still waits for both.
+void testDepartureDrainStartsBeforeNoticeReply(kj::WaitScope& wait) {
+  for (const bool replyFirst : {true, false}) {
+    SharedBucket bucket;
+    DurableNodeDisk diskB{NODE_B};
+    std::vector<std::string> timeline;
+    FakeNodeProcess procB(bucket, diskB, timeline);
+    KJ_REQUIRE(procB.tryAdmitPartnerAppend("commit-from-A-1"));
+    procB.holdNotifyReply = true;
+    procB.holdPartnerUpload = true;
+
+    StopPlan plan{NODE_B, StopReason::PERMANENT, std::nullopt, {}, {NODE_A}};
+    auto dep = leavePermanently(procB, plan);
+    KJ_REQUIRE(!dep.poll(wait));
+    KJ_REQUIRE(procB.heldNotifyReplies.size() == 1 && procB.heldPartnerUploads.size() == 1,
+        "the partner drain must start while the notice reply is pending");
+    if (replyFirst) {
+      // Release the reply while the upload is still held.
+      procB.heldNotifyReplies.front()->fulfill();
+      KJ_REQUIRE(!dep.poll(wait) && !bucket.retiredNodes.contains("node-b"));
+      procB.heldPartnerUploads.front()->fulfill();
+    } else {
+      procB.heldPartnerUploads.front()->fulfill();
+      KJ_REQUIRE(!dep.poll(wait) && bucket.uploadedCommits.contains("commit-from-A-1"));
+      KJ_REQUIRE(!bucket.retiredNodes.contains("node-b"), "retirement must wait for every notice");
+      procB.heldNotifyReplies.front()->fulfill();
+    }
+    dep.wait(wait);
+    KJ_REQUIRE(bucket.uploadedCommits.contains("commit-from-A-1"));
+    KJ_REQUIRE(bucket.retiredNodes.contains("node-b"));
+    auto reply = std::find(timeline.begin(), timeline.end(), "notify_reply:node-a");
+    auto retire = std::find(timeline.begin(), timeline.end(), "retire_start:node-b");
+    KJ_REQUIRE(reply != timeline.end() && reply < retire);
   }
 }
 
@@ -3373,6 +3426,7 @@ int main() {
   coworkerd::data::testRestartProtectionDefaultDeadlineFenceAndPartneredRecovery(wait);
   coworkerd::data::testSoleHolderRecoveryIdentityRetirementLeaseAndOrder(wait);
   coworkerd::data::testPermanentDepartureHooksExclusionStalePlanCrashAndScale(wait);
+  coworkerd::data::testDepartureDrainStartsBeforeNoticeReply(wait);
   coworkerd::data::testPartnerTrackerSilenceEpochReadmissionCapAndRuling35();
   coworkerd::data::testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(wait);
   coworkerd::data::testMaintenanceLostReleasePartnerFailureAndPostOpenCases(wait);
