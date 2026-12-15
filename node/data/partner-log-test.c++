@@ -3193,6 +3193,49 @@ void publishBeforeTrim(kj::WaitScope& wait) {
   }
 }
 
+// Durable §§6.3, 10: a continuation joins no new drain. Deletion during
+// either the recovery check or the named-page mark still requires
+// reclamation and cannot yield a vote.
+void deletionDuringContinuation(kj::WaitScope& wait) {
+  for (unsigned mark : {1u, 2u}) {
+    Fake io;
+    PartnerLimits limits;
+    limits.pendingScopes = 1;
+    std::string cursor;
+    {
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      confirmed(Record{1}.send(log).wait(wait), 1);
+      confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+      io.deletedFacets.insert(Fake::markOf(facet));
+      auto first = log.finish(shard, old, successor, {}, 1).wait(wait);
+      KJ_REQUIRE(first.databases == std::vector<Database>{db} && !first.next.empty());
+      cursor = first.next;
+    }
+    PartnerLog log("peer", io, 30000, io.limit, io, limits);
+    auto b = otherTenant();
+    confirmed(Record{1, b, old, tenantB.number}.send(log).wait(wait), 1, b);
+    io.create.hold = true;
+    auto busy = log.finish(tenantB, old, successor, {}, 1);
+    KJ_REQUIRE(!busy.poll(wait) && log.activity().pendingScopes == 1);
+    io.holdMark = io.markReads + mark;
+    io.markGate.hold = io.discardGate.hold = true;
+    auto row = io.rows.at(Fake::key({facet, shard.number, old, 0}));
+    auto next = log.finish(shard, old, successor, cursor, 1);
+    KJ_REQUIRE(!next.poll(wait) && io.markGate.waiting.size() == 1);
+    io.status = mark == 1 ? PartnerNamespace::MARKED_DELETED : PartnerNamespace::REMOVED;
+    io.markGate.release();
+    KJ_REQUIRE(!next.poll(wait) && io.discardRequests == 1 && io.discards == 0, mark);
+    io.discardGate.release();
+    fails(kj::mv(next), wait, "inactive namespace");
+    KJ_REQUIRE(!io.lookup({facet, shard.number, old, 0}) && io.discards == 1);
+    auto& answer = io.roster[Fake::Scope{shard.namespaceId, shard.number, old}];
+    KJ_REQUIRE(!answer.contains(row));
+    KJ_REQUIRE(!busy.poll(wait) && io.attempts.size() == 2 && io.settles == 1);
+    io.create.release();
+    busy.wait(wait);
+  }
+}
+
 // A settled facet can still appear on a later page after a restart.
 // Even with the only drain occupied, its page must recheck the mark.
 void settledContinuationAtCapacity(kj::WaitScope& wait) {
@@ -5281,6 +5324,7 @@ int main() {
   deletionAfterHandoff(wait);
   continuationAtCapacity(wait);
   settledContinuationAtCapacity(wait);
+  deletionDuringContinuation(wait);
   pagedRetry(wait);
   deletionDuringPublication(wait);
   fullBeforeDeletionTick(wait);
