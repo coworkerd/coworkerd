@@ -64,7 +64,7 @@ kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, Usage
   };
   Selected result;
   auto& selected = result.rows;
-  // Too many node-hours for one tenant make the result incomplete.
+  // Too many node-hours for one tenant produce no result.
   auto slot = [&](const UsageId& id) -> Latest* {
     auto it = selected.find(id);
     if (it != selected.end()) return &it->second;

@@ -110,9 +110,10 @@ struct HourlyTotal {
 // One slot per node and hour of the queried tenant, about 35 MiB in all
 // with 255-byte node ids and 63-byte tenant ids. Ordinary traffic reaches
 // this bound when one tenant runs on 88 or more nodes in every hour of a
-// 745-hour query. A larger selection is reported incomplete. Each listing
-// keeps one 32-byte digest per continuation, at most 131,072. Nodes with
-// only a retention marker are read one listing page at a time.
+// 745-hour query. A larger selection produces no history, the same result
+// as a failed read. Each listing keeps one 32-byte digest per continuation,
+// at most 131,072. Nodes with only a retention marker are read one listing
+// page at a time.
 constexpr size_t USAGE_SCAN_LIMIT = 65536;
 
 // No membership filter. Hours in order. An incomplete read, a failed reread
