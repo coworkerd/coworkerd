@@ -194,8 +194,12 @@ count intact even if it precedes acceptance. Fill any missing slots under 6.3.
   locally, it reads the bucket under section 6.3. This applies even if the
   owner remains a member. After three upload intervals without a notice,
   on a full disk or during permanent departure (section 6.4), the partner
-  performs this check without waiting for the owner to answer. These
-  extra reads occur only during upload. Append admission is unchanged.
+  performs this check without waiting for the owner to answer. For
+  example, let the partner leave during the first interval with commit 2
+  still owed and no verified size at 1. Start recovery while the reply
+  to the departure notification is pending, even before the three
+  intervals elapse. These extra reads occur only during upload. Append
+  admission is unchanged.
 - When a request writes several databases of one object (facets), each database is confirmed on its own. If the request fails, some of them may have been written and others not. Data that must succeed or fail together belongs in one transaction of one database.
 
 **Object size before growth.** Count the root and every live facet of this object, including
@@ -361,7 +365,7 @@ The directory decides which files may be removed. The shard's latest term decide
 
 A holder answering `finish`, releasing a term or changing partners
 first settles admitted work and publishes the records it owes for every live
-database. A returning partner may settle a superseded record locally under
+database. A partner may settle a superseded record locally under
 section 6.3 once a later term is open. For a permanently deleted facet,
 verify the permanent mark for that exact number and finish durable
 settlement under section 4.1 instead. The deletion check also applies
@@ -444,10 +448,12 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
 6. Then it confirms its locator (section 11) and creates "open" for its own term. If that create finds "void", a newer successor has replaced it, and it steps back.
 7. Open a database only when a request or an alarm needs it. Verify its history and establish its cut (6.5) before serving. The size check in 4.1 may establish a sibling's cut without opening it for service. Takeover itself scans no object's facets.
 
-**Superseded records.** Once a later term of the shard is open, a returning
-partner may settle an old record locally if a non-owner read of that database
-under section 3 proves that the record can no longer affect replay.
-Require one of the following proofs.
+**Superseded records.** Once a later term of the shard is open, a partner
+may settle an old record locally if a non-owner read of that database under
+section 3 proves that the record can no longer affect replay. The same read
+and evidence apply whether the partner stayed online or returned. No
+disconnection, restart or recovery of the old stream is required.
+Require one of the following proofs for each record.
 
 - A higher-term cut on the selected chain starts at or before the record.
 - A verified, eligible higher-term snapshot on the selected chain covers
@@ -469,6 +475,10 @@ snapshot, persists settlement for T's 2, reclaims it and restarts.
 The snapshot covers position 2 and its line excludes T's 3. After
 repeating the read, P can settle 3 without reconstructing 1, publishing
 either old record or waiting for U to write again.
+
+If P stays online throughout, it can settle both records on the selected
+cut or, after pruning, on the verified snapshot while U stays idle.
+Neither settlement can supply an answer needed to open U.
 
 Persist the settlement for that database, term and position locally before
 reclaiming the record. This creates no bucket object, proves no publication
@@ -493,10 +503,11 @@ checksum mismatch blocks both the upload and the first answer page.
 If another uploader has already published the same commit 2, proof of
 that publication lets the partner settle it without a second PUT.
 
-A matching checksum alone gives no page size. If the verified image at 1
-has 4 KiB pages and commit 2 changes to a two-page image with 8 KiB pages,
-reject page 2 alone. Require both pages and all the usual checks before
-uploading (section 8).
+Neither a matching checksum nor a complete image at 2 proves the page
+size at 1. Verify that size before publishing even if commit 2 supplies
+every page. If the verified image at 1 has 4 KiB pages and commit 2
+changes to a two-page image with 8 KiB pages, reject page 2 alone.
+Require both pages and all the usual checks before uploading (section 8).
 
 The successor needs no database beforehand. It fetches no logs from partners and
 clears no node directory. If a step stops halfway, the next successor starts at step 1
