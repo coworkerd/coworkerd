@@ -14,7 +14,8 @@ export const FORMAT_CHECKS = ['largeCreate', 'rangeIfMatch', 'abortedUpload', 'u
 export const KNOWN_FAILURES = {
   seaweedfs: {
     uploadListing: 'https://github.com/coworkerd/coworkerd/issues/563#issuecomment-7724884203',
-    literalKeys: 'https://github.com/coworkerd/coworkerd/issues/563#issuecomment-7724945294',
+    listingAfterCreate: 'https://github.com/coworkerd/coworkerd/issues/563#issuecomment-7725351115',
+    literalKeys: 'https://github.com/coworkerd/coworkerd/issues/563#issuecomment-7724945294 and #issuecomment-7725351115',
   },
   rustfs: {},
 };

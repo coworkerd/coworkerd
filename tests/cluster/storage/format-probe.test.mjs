@@ -229,7 +229,9 @@ test('known store failures must keep failing, and nothing else may fail', () => 
   checks.uploadListing.ok = false;
   const judged = judgeFormatChecks(readFormatChecks(output(checks)));
   assert.ok(Object.hasOwn(KNOWN_FAILURES.seaweedfs, 'uploadListing'));
-  assert.deepEqual(formatFailures('seaweedfs', judged).filter(failure => !failure.startsWith('literalKeys')), []);
+  // Only the other known failures of SeaweedFS are reported, as now holding.
+  assert.deepEqual(formatFailures('seaweedfs', judged), Object.keys(KNOWN_FAILURES.seaweedfs)
+    .filter(name => name !== 'uploadListing').map(name => `${name} now holds on seaweedfs: take it out of the known failures`));
   assert.match(formatFailures('rustfs', judged).join(), /^uploadListing: complete run: error/);
   assert.match(formatFailures('seaweedfs', judgeFormatChecks(readFormatChecks(output(clean())))).join(),
     /uploadListing now holds on seaweedfs/);
