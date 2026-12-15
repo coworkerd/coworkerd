@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 using namespace coworkerd;
@@ -174,9 +175,26 @@ void codecs() {
   for (auto other : {"1.00000000000000001", "1."}) check(!decodeCredential(format(bytes, other)), "rounded format");
   auto extended = decodeCredential(replace(bytes, "{", R"({"extra":1,"extra":[2],)"));
   check(extended && encodeCredential(*extended) == bytes, "repeated unknown field");
-  for (auto field : {std::string(R"("format":1,)"), R"("tenantId":")" + TENANT + "\","}) {
-    check(!decodeCredential(replace(bytes, field, field + field)), "second defined field with an equal value");
+  // Each defined field, repeated with an equal value before or after the
+  // record's own fields. A member ends where the next defined name starts.
+  auto repeats = [](const std::string& record, std::vector<std::string> names) {
+    std::vector<std::string> result;
+    for (size_t i = 0; i < names.size(); ++i) {
+      auto from = record.find('"' + names[i] + "\":");
+      auto to = i + 1 < names.size() ? record.find(",\"" + names[i + 1] + "\":", from) : record.size() - 1;
+      check(from != record.npos && to != record.npos, "unexpected encoded field");
+      auto member = record.substr(from, to - from);
+      result.push_back("{" + member + "," + record.substr(1));
+      result.push_back(record.substr(0, record.size() - 1) + "," + member + "}");
+    }
+    return result;
+  };
+  for (auto& twice : repeats(bytes, {"format", "tenantId", "keyId", "scope", "secretHash", "description",
+           "createdUnixMs", "expiresUnixMs"})) {
+    check(!decodeCredential(twice), "second defined field with an equal value");
   }
+  // A skipped field is still JSON: the decoder alone would accept "1.".
+  check(!decodeCredential(replace(bytes, "{", R"({"extra":1.,"extra":2,)")), "malformed number in a skipped field");
   auto revoked = encodeRevocation(mark(token, UINT64_MAX));
   for (auto one : {"1.0", "1e0"}) {
     auto spelled = decodeRevocation(format(revoked, one));
@@ -186,8 +204,10 @@ void codecs() {
   auto repeated = decodeRevocation(replace(revoked, "{", R"({"extra":1,"extra":2,)"));
   check(repeated && encodeRevocation(*repeated) == revoked, "repeated unknown revocation field");
   check(!decodeRevocation(replace(revoked, "}", ",\"revokedUnixMs\":\"1\"}")), "duplicate revocation time");
-  check(!decodeRevocation(replace(revoked, "}", ",\"revokedUnixMs\":\"18446744073709551615\"}")),
-      "second revocation time with an equal value");
+  for (auto& twice : repeats(revoked, {"format", "tenantId", "keyId", "revokedUnixMs"})) {
+    check(!decodeRevocation(twice), "second revocation field with an equal value");
+  }
+  check(!decodeRevocation(replace(revoked, "{", R"({"extra":1.,"extra":2,)")), "malformed number in a skipped mark field");
   auto decoded = decodeRevocation(revoked);
   check(decoded && decoded->revokedUnixMs == UINT64_MAX && encodeRevocation(*decoded) == revoked,
       "mark round trip");

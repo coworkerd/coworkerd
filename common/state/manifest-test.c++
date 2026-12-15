@@ -313,8 +313,11 @@ void tokensAndRepeats() {
   auto read = [&](std::string_view from, std::string_view to) {
     return decodeManifest(replace(bytes, from, to), "org", 1);
   };
+  // The changed bytes are built first: a fixture that no longer holds
+  // `from` fails the test instead of passing as a refusal.
   auto refused = [&](std::string_view from, std::string_view to, const char* why) {
-    refuses([&] { read(from, to); }, why);
+    auto changed = replace(bytes, from, to);
+    refuses([&] { decodeManifest(changed, "org", 1); }, why);
   };
   for (auto one: {"1.0", "1e0", "10e-1", "0.1E+1"}) {
     check(read(R"("format":1,)", std::string(R"("format":)") + one + ',') == m, "format 1 in another spelling");
@@ -342,6 +345,15 @@ void tokensAndRepeats() {
   refused(R"("shards":1024)", R"("shards":1024,"shards":1024)", "second shard count with an equal value");
   refused(R"("operationId":"Restore-00000001")",
       R"("operationId":"Restore-00000001","operationId":"Restore-00000001")", "second operation id");
+  // A skipped field is still JSON: the decoder alone would accept "1.".
+  refused(R"("writer":)", R"("extra":1.,"extra":2,"writer":)", "malformed number in a repeated unknown field");
+  refused(R"("checksum":)", R"("extra":[01],"extra":2,"checksum":)", "malformed nested number");
+
+  // Application numbers keep their value, fractions included.
+  m.outbound = TenantOutbound{"org/policy", "", R"({"rate":0.125,"scale":[0.0015,-2,1e300]})"};
+  auto fractions = encodeManifest(m, {});
+  check(decodeManifest(fractions, "org", 1) == m && fractions.find(R"("rate":0.125)") != fractions.npos,
+      "application fraction lost");
 }
 
 void secrets() {
@@ -829,6 +841,20 @@ void content() {
     obj.bytes = replace(obj.bytes, "\"format\":1", "\"format\":2");
     obj.key.hash = sha256Hex(obj.bytes);
     check(!verifyContent(obj), "unknown hashed format");
+  }
+  // An optional count converts exactly, by its token (§4.1).
+  for (auto [spelled, accepted] : {std::pair{"11e0", true}, {"1.1e1", true}, {"11.0000000000000001", false},
+           {"11.", false}}) {
+    auto copy = def;
+    copy.bytes = replace(copy.bytes, R"("subrequestLimit":11})", std::string(R"("subrequestLimit":)") + spelled + "}");
+    copy.key.hash = sha256Hex(copy.bytes);
+    if (accepted) {
+      auto read = readDefinition(copy);
+      check(read.subrequestLimit == 11 && read.definitionHash == copy.key.hash, spelled);
+    } else {
+      refuses([&] { readDefinition(copy); }, spelled);
+      check(!verifyContent(copy), spelled);
+    }
   }
   auto escaped = def;
   escaped.bytes = replace(escaped.bytes, "org/site", R"(org\/site)");

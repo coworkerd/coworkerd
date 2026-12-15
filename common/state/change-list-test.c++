@@ -611,7 +611,11 @@ void churn(kj::WaitScope& wait) {
   }
 }
 
-void olderPolicy(kj::WaitScope& wait, const std::string& bytes) {
+// One writer's second hint is valid and the other's is `bytes`, which
+// this reader recovers as a gap; `swap` gives the gap to the first writer.
+void olderPolicy(kj::WaitScope& wait, const std::string& bytes, bool swap = false) {
+  auto& valid = swap ? b : a;
+  auto& later = swap ? a : b;
   Bucket bucket;
   PagedChangeStore store(bucket, 1);
   Catalog catalog;
@@ -622,20 +626,20 @@ void olderPolicy(kj::WaitScope& wait, const std::string& bytes) {
       check(batch.entries.empty() && batch.through == Cursor{{a, 2}, {b, 2}},
           "consumed an unsupported body or lost its recovery boundary");
     } else {
-      check(batch.entryKeys == std::vector{ChangeKey{a, 2}} ||
-          batch.entryKeys == std::vector{ChangeKey{b, 3}}, "published unsupported hint as a change");
+      check(batch.entryKeys == std::vector{ChangeKey{valid, 2}} ||
+          batch.entryKeys == std::vector{ChangeKey{later, 3}}, "published unsupported hint as a change");
     }
     co_await catalog(std::move(batch));
   });
-  bucket.put({a, 2}, edit(2, "left"));
-  bucket.objects[key(ChangeKey{b, 2})] = {bytes, bucket.now};
+  bucket.put({valid, 2}, edit(2, "left"));
+  bucket.objects[key(ChangeKey{later, 2})] = {bytes, bucket.now};
   reader.poll(2, false, true).wait(wait);
   check(reader.applied() == Cursor{{a, 2}, {b, 2}} && catalog.loaded == catalog.facts &&
       catalog.rechecks == 1 && !reader.pending(), "old size policy blocked a healthy writer or timer");
   catalog.facts["right"] = 3;
-  bucket.put({b, 3}, edit(3, "right"));
+  bucket.put({later, 3}, edit(3, "right"));
   reader.poll(2, false, false).wait(wait);
-  check(reader.applied().at(b) == 3 && catalog.loaded == catalog.facts, "could not resume oversized hint");
+  check(reader.applied().at(later) == 3 && catalog.loaded == catalog.facts, "could not resume oversized hint");
 }
 
 void bounds(kj::WaitScope& wait) {
@@ -652,7 +656,7 @@ void bounds(kj::WaitScope& wait) {
   auto at = encoded.find("\"revisions\":{") + std::string_view("\"revisions\":{").size();
   encoded.insert(at, R"("extra":"1",)");
   check(!decodeChange(encoded), "accepted excess entries");
-  olderPolicy(wait, encoded);
+  for (bool swap : {false, true}) olderPolicy(wait, encoded, swap);
   large.claimedHostnames = {"site.example"};
   rejects([&] { encodeChange(large); }, "counted collections separately");
   large.claimedHostnames.clear();
@@ -661,7 +665,16 @@ void bounds(kj::WaitScope& wait) {
   check(bucket.creates.empty(), "oversized deployment reached the bucket");
   auto padded = encodeChange(edit(1)) + std::string(MAX_CHANGE_BYTES, ' ');
   check(!decodeChange(padded), "accepted oversize JSON");
-  olderPolicy(wait, padded);
+  // A version past 2^64 - 1 is still a later version, not a damaged hint.
+  // A later version may also nest deeper than this reader decodes, with
+  // its version before or after that field.
+  auto nested = std::string(80, '[') + R"({"a\"[":["]"]})" + std::string(80, ']');
+  for (bool swap : {false, true}) {
+    olderPolicy(wait, padded, swap);
+    olderPolicy(wait, R"({"format":18446744073709551616})", swap);
+    olderPolicy(wait, R"({"format":2,"extension":)" + nested + "}", swap);
+    olderPolicy(wait, R"({"extension":)" + nested + R"(,"f\u006frmat" : 2e0 })", swap);
+  }
 
   Cursor heads;
   for (unsigned i = 1; i <= 40; ++i) {
@@ -1012,13 +1025,16 @@ void versionTokens(kj::WaitScope& wait) {
     auto hint = lookup(one);
     check(hint.change == decodeChange(bytes) && !hint.unsupported, "version 1 in another spelling");
   }
-  for (auto later : {"2.0", "2e0", "18446744073709551615"}) {
+  for (auto later : {"2.0", "2e0", "0.5e1", "18446744073709551615", "18446744073709551616", "1e400"}) {
     auto hint = lookup(later);
     check(hint.unsupported && !hint.change, "later version not recovered as a gap");
   }
-  for (auto invalid : {"1.00000000000000001", "2.0000000000000001", "1.", "0"}) {
+  for (auto invalid : {"1.00000000000000001", "2.0000000000000001", "1e-400", "1.", "01", "0", "-0", "-2"}) {
     rejects([&] { lookup(invalid); }, "read a rounded or invalid version");
   }
+  // Version 1 keeps the depth bound, and a repeated version is invalid.
+  rejects([&] { lookup(R"(1,"extension":)" + std::string(80, '[') + std::string(80, ']')); }, "version 1 too deep");
+  rejects([&] { lookup(R"(2,"format":2)"); }, "repeated version");
 }
 
 void lifecycleOrders(kj::WaitScope& wait) {

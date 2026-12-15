@@ -78,6 +78,115 @@ std::string encodeChange(const Change& change) {
 }
 
 namespace {
+// The token of the one top-level "format" member when the text is a JSON
+// object, read without a depth bound and without building a tree.
+std::optional<std::string_view> versionToken(std::string_view text) {
+  size_t i = 0;
+  auto skip = [&] {
+    while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\n' || text[i] == '\r')) ++i;
+  };
+  // Reads the string at i and tells whether its text is exactly "format".
+  auto string = [&](bool& format) {
+    if (i == text.size() || text[i] != '"') return false;
+    std::string head;  // up to seven characters, escapes decoded
+    for (++i; i < text.size(); ++i) {
+      auto c = static_cast<unsigned char>(text[i]);
+      if (c == '"') {
+        ++i;
+        format = head == "format";
+        return true;
+      }
+      if (c < 0x20) return false;
+      if (c == '\\') {
+        if (++i == text.size()) return false;
+        if (text[i] == 'u') {
+          auto digits = text.substr(i + 1, 4);
+          unsigned code;
+          auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), code, 16);
+          if (digits.size() != 4 || parsed.ptr != digits.data() + 4) return false;
+          c = code < 0x80 ? code : 0x80;
+          i += 4;
+        } else {
+          auto at = std::string_view("\"\\/bfnrt").find(text[i]);
+          if (at == std::string_view::npos) return false;
+          c = "\"\\/\b\f\n\r\t"[at];
+        }
+      }
+      if (head.size() < 7) head += static_cast<char>(c);
+    }
+    return false;
+  };
+  std::string open;  // the enclosing objects and arrays
+  std::optional<std::string_view> version;
+  unsigned formats = 0;
+  bool member = false;  // the next value belongs to a top-level "format"
+  auto key = [&] {
+    bool format = false;
+    skip();
+    if (!string(format)) return false;
+    skip();
+    if (i == text.size() || text[i] != ':') return false;
+    ++i;
+    member = format && open.size() == 1;
+    return true;
+  };
+  skip();
+  if (i == text.size() || text[i] != '{') return std::nullopt;
+  for (;;) {
+    skip();
+    if (i == text.size()) return std::nullopt;
+    bool top = std::exchange(member, false);
+    if (top) {
+      ++formats;
+      version.reset();
+    }
+    char c = text[i];
+    if (c == '{' || c == '[') {
+      open += c;
+      ++i;
+      skip();
+      if (i == text.size() || text[i] != (c == '{' ? '}' : ']')) {
+        if (c == '{' && !key()) return std::nullopt;
+        continue;
+      }
+      ++i;
+      open.pop_back();
+    } else if (c == '"') {
+      bool ignored;
+      if (!string(ignored)) return std::nullopt;
+    } else if (c == '-' || (c >= '0' && c <= '9')) {
+      auto end = std::min(text.find_first_not_of("+-.0123456789eE", i), text.size());
+      auto token = text.substr(i, end - i);
+      if (!jsonNumber(token)) return std::nullopt;
+      if (top) version = token;
+      i = end;
+    } else if (text.substr(i).starts_with("true") || text.substr(i).starts_with("null")) {
+      i += 4;
+    } else if (text.substr(i).starts_with("false")) {
+      i += 5;
+    } else {
+      return std::nullopt;
+    }
+    // After a value comes a separator or the end of its container.
+    for (;;) {
+      skip();
+      if (open.empty()) {
+        if (i != text.size() || formats != 1) return std::nullopt;
+        return version;
+      }
+      if (i == text.size()) return std::nullopt;
+      if (text[i] == ',') {
+        ++i;
+        if (open.back() == '{' && !key()) return std::nullopt;
+        break;
+      }
+      if (text[i] != (open.back() == '{' ? '}' : ']')) return std::nullopt;
+      ++i;
+      open.pop_back();
+    }
+  }
+}
+
 std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
   // Section 13 permits changing policy without rewriting retained
   // objects. A hint outside this reader's limits needs a fact recheck.
@@ -86,6 +195,12 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
     return std::nullopt;
   }
   try {
+    // A later version may use any JSON, nested deeper than this reader
+    // decodes. Read its version first and discard the body unread (§7.1).
+    if (auto later = versionToken(bytes); later && positiveInteger(*later) && exactInteger(*later) != 1) {
+      unsupported = true;
+      return std::nullopt;
+    }
     capnp::MallocMessageBuilder message;
     auto root = message.initRoot<Json>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
@@ -94,8 +209,10 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
     auto format = json::field(object, "format");
     if (!format.isNumber()) return std::nullopt;
     // Compare the token, not the rounded value: 1.00000000000000001 is not
-    // version 1. Another positive integer is a version this reader does not know.
-    auto version = exactInteger(NumberTokens(bytes, object)(format));
+    // version 1. Any other positive integer, however large, is a version
+    // this reader does not know (§7.1).
+    auto token = NumberTokens(bytes, object)(format);
+    auto version = exactInteger(token);
     std::set<std::string> names;
     for (auto field : object.getObject()) {
       auto name = field.getName();
@@ -105,7 +222,7 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
       }
     }
     if (version != 1) {
-      unsupported = version > 1;
+      unsupported = positiveInteger(token);
       return std::nullopt;
     }
     auto revisions = json::field(object, "revisions");
