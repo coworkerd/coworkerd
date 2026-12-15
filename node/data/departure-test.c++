@@ -1,8 +1,12 @@
 #include "departure.h"
+#include "departure-store.h"
+#include "state/fresh-bucket.h"
+#include "support.h"
 #include "locator-recovery.h"
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -491,9 +495,170 @@ void handover(kj::WaitScope& wait) {
   release();
   expect(sent == 1, "missing release after independent proofs");
 }
+
+struct Released final: VoluntaryDepartureIO {
+  std::set<std::string> uploaded, reclaimed;
+  std::set<Shard, ShardLess> released;
+  kj::Promise<void> uploadLiveRecord(std::string id) override {
+    expect(uploaded.insert(id).second, "repeat live upload");
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> reclaimDeletedDatabase(std::string id) override {
+    expect(reclaimed.insert(id).second, "repeat reclamation");
+    return kj::READY_NOW;
+  }
+  kj::Promise<void> releaseOwnedShard(Shard shard) override {
+    expect(released.insert(shard).second, "repeat owner release");
+    return kj::READY_NOW;
+  }
+};
+
+struct LostRetirement final: RetirementStore, EpochPublisher {
+  VoluntaryDepartureStore* local = nullptr;
+  unsigned sent = 0;
+  bool fenceHeld(const state::NodeRegistration&) const override { return true; }
+  kj::Promise<bool> publishIfFenced(const state::NodeRegistration&) override {
+    throw std::runtime_error("new epoch after retirement dispatch");
+  }
+  kj::Promise<bool> retired(std::string) override { return false; }
+  kj::Promise<Retirement> createOnce(const WriteToken&, Retirement request) override {
+    auto state = co_await local->load(request.nodeId);
+    expect(state && state->retirementDispatched && state->readyForRetirement(), "early retirement request");
+    ++sent;
+    KJ_FAIL_REQUIRE("lost retirement reply");
+  }
+  kj::Promise<void> removeMembership(const WriteToken&, std::string) override {
+    throw std::runtime_error("unconfirmed membership cleanup");
+  }
+  kj::Promise<void> removeDurableUsage(const WriteToken&, std::string) override {
+    throw std::runtime_error("unconfirmed usage cleanup");
+  }
+};
+
+void persistedDeparture(kj::WaitScope& wait) {
+  auto path = (std::filesystem::temp_directory_path() / "data-depart-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(path.data()));
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(path, ignored); });
+  auto save = [&](const char* name, const std::string& value) {
+    std::ofstream output(std::filesystem::path(path) / name, std::ios::binary | std::ios::trunc);
+    output.exceptions(std::ios::failbit | std::ios::badbit);
+    output << value;
+    output.close();
+  };
+  const auto& id = old.owner.nodeId;
+  state::Bucket expected{state::integration::FORMAT, std::string(32, 'a')};
+  bool owns = true;
+  auto open = [&] { return makeDepartureStore(path, expected, id, [&] { return owns; }); };
+  reject([&] { open(); });
+  save("cluster-id", std::string(32, 'b'));
+  reject([&] { open(); });
+  save("cluster-id", expected.clusterId);
+  const std::string record("a\n\0b", 4);
+  const Shard other{std::string(64, 'b'), 3};
+  VoluntaryDepartureState original{true, true, true, {"write"}, {record, "root"}, {"deleted"},
+      {other, old.shard}, false};
+  Retirement request{id, "permanent", "operator", 10};
+  LostRetirement retirement;
+  {
+    auto disk = open();
+    reject([&] { open(); });
+    expect(!disk->load(id).wait(wait), "stale departure");
+    reject([&] { disk->load("other").wait(wait); });
+    reject([&] { disk->update("other", [](auto&) {}).wait(wait); });
+    VoluntaryDepartureController controller(id, *disk);
+    controller.recover().wait(wait);
+    expect(controller.mayConfirmLocalWrite(), "unrelated departure closed local writes");
+    controller.beginDeparture({"write"}, {record, "root"}, {"deleted"}, {other, old.shard}).wait(wait);
+    expect(disk->load(id).wait(wait) == original, "incomplete departure");
+    for (auto flag: {&VoluntaryDepartureState::departureIntentPersisted,
+             &VoluntaryDepartureState::partnerAppendsClosed, &VoluntaryDepartureState::ownerAdmissionClosed}) {
+      reject([&] { disk->update(id, [flag](auto& s) { s.*flag = false; }).wait(wait); });
+    }
+    reject([&] { disk->update(id, [](auto& s) { s.retirementDispatched = true; }).wait(wait); });
+    reject([&] { disk->update(id, [&](auto& s) { s.pendingLiveUploads.clear(); owns = false; }).wait(wait); });
+    owns = true;
+    reject([&] { disk->load(id).wait(wait); });
+  }
+  auto file = std::filesystem::path(path) / "node-departure";
+  // Withdraw ownership as soon as the replacement is visible. No success
+  // may escape, but the next process must see the extra obligation.
+  {
+    auto prior = readFile(file);
+    auto disk = makeDepartureStore(path, expected, id, [&] { return readFile(file) == prior; });
+    reject([&] { disk->update(id, [](auto& state) { state.pendingLiveUploads.insert("uncertain"); }).wait(wait); });
+    original.pendingLiveUploads.insert("uncertain");
+  }
+  Released applied;
+  {
+    auto disk = open();
+    retirement.local = disk.get();
+    VoluntaryDepartureController controller(id, *disk);
+    controller.recover().wait(wait);
+    expect(controller.state() == original && !controller.mayConfirmLocalWrite() &&
+        !controller.mayOpenOrOwnShard() && !controller.mayAcceptPartnerAppend(), "reopened departure");
+    reject([&] { controller.retire(retirement, request).wait(wait); });
+    controller.settleAdmittedAppend({"write", SettledAppend::Outcome::FLUSHED_LIVE_RECORD, "late"}).wait(wait);
+    controller.uploadPendingLiveRecord(applied, record).wait(wait);
+    controller.recordRetainedDeletedDatabase("swept").wait(wait);
+  }
+  {
+    auto disk = open();
+    retirement.local = disk.get();
+    VoluntaryDepartureController controller(id, *disk);
+    controller.recover().wait(wait);
+    expect(!controller.state().pendingLiveUploads.contains(record) &&
+        controller.state().unsettledAdmittedAppends.empty(), "settled work restored");
+    controller.drain(applied).wait(wait);
+    expect(applied.uploaded == std::set<std::string>{record, "root", "late", "uncertain"} &&
+        applied.reclaimed == std::set<std::string>{"deleted", "swept"} &&
+        applied.released == original.liveOwnedShards && !retirement.sent, "lost departure work");
+    reject([&] { controller.retire(retirement, request).wait(wait); });
+    expect(retirement.sent == 1, "retirement never dispatched");
+  }
+  {
+    auto disk = open();
+    Directory directory;
+    NodeRegistrationGate gate(id, "return", retirement, directory, *disk);
+    expect(!gate.registerAndActivateEpoch(3, retirement).wait(wait) && gate.stoppedForGood(),
+        "retirement did not stop registration");
+    reject([&] { disk->update(id, [](auto& s) { s.retirementDispatched = false; }).wait(wait); });
+    reject([&] { disk->update(id, [](auto& s) { s.pendingLiveUploads.insert("late"); }).wait(wait); });
+  }
+  auto valid = readFile(file);
+  reject([&] { makeDepartureStore(path, expected, "other", [] { return true; })->load("other").wait(wait); });
+  auto otherBucket = expected;
+  otherBucket.clusterId[0] = 'b';
+  save("cluster-id", otherBucket.clusterId);
+  reject([&] { makeDepartureStore(path, otherBucket, id, [] { return true; })->load(id).wait(wait); });
+  save("cluster-id", expected.clusterId);
+  // Check the wire-independent private format even for a valid digest.
+  auto header = "COWDEP01\n" + expected.clusterId + "\n" + id + "\n";
+  auto expectedBody = header + "15\n0\n0\n0\n0\n";
+  expect(valid == expectedBody + sha256Hex(expectedBody), "unexpected dispatch record");
+  for (auto fields: {"31\n0\n0\n0\n0\n", "15\n00\n0\n0\n0\n", "8\n0\n0\n0\n0\n",
+           "7\n1\n99\nabc", "7\n2\n1\na1\na0\n0\n0\n", "7\n0\n0\n0\n0\n0\n"}) {
+    auto body = header + fields;
+    save("node-departure", body + sha256Hex(body));
+    reject([&] { open()->load(id).wait(wait); });
+  }
+  auto changed = valid;
+  changed.back() ^= 1;
+  save("node-departure", changed);
+  reject([&] { open()->load(id).wait(wait); });
+  save("node-departure", valid.substr(0, valid.size() - 1));
+  reject([&] { open()->load(id).wait(wait); });
+  save("node-departure", valid);
+  auto disk = open();
+  expect(disk->load(id).wait(wait)->retirementDispatched, "lost dispatch");
+  std::filesystem::remove(file);
+  reject([&] { disk->load(id).wait(wait); });
+  std::filesystem::create_symlink("unreadable", file);
+  disk.reset();
+  reject([&] { open()->load(id).wait(wait); });
+}
 }  // namespace
 
-int main() {
+int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   leaving(wait, false);
@@ -504,4 +669,12 @@ int main() {
   retained(wait);
   returning(wait);
   handover(wait);
+  persistedDeparture(wait);
+  return 0;
+} catch (const kj::Exception& error) {
+  KJ_LOG(ERROR, error);
+  return 1;
+} catch (const std::exception& error) {
+  KJ_LOG(ERROR, error.what());
+  return 1;
 }

@@ -847,6 +847,36 @@ A cut on the chain stays until a covering snapshot reaches the retention age. A 
 
 ## 7. Local files
 
+**Permanent departure**
+
+The node keeps `node-departure` beside its private `cluster-id`. Membership
+and the departure controller share one store for this directory. Only a
+missing file on first use means no local decision. A failed read, a bad
+digest or an identity mismatch blocks admission. The node holds the directory
+lock, syncs each replacement, checks the process fence, renames the file
+and syncs the directory before acknowledging the change. The first reader
+after a restart syncs the directory again in case the last sync was interrupted.
+
+| Order | Field | Encoding |
+| --- | --- | --- |
+| 1 | Version | `COWDEP01` and LF |
+| 2 | Cluster | 32 lowercase hexadecimal characters and LF, equal to `cluster-id` |
+| 3 | Node | Local node id and LF |
+| 4 | Closed operations | Sum of 1 for departure intent, 2 for partner admission closed, 4 for owner admission closed and 8 for retirement dispatched |
+| 5 | Admitted appends awaiting settlement | Count and identifiers |
+| 6 | Live records awaiting upload | Count and identifiers |
+| 7 | Deleted databases awaiting local reclamation | Count and identifiers |
+| 8 | Shards awaiting release | Count, then the 64 hexadecimal namespace characters and shard number for each entry |
+| 9 | Checksum | SHA-256 of all preceding bytes, 64 lowercase hexadecimal characters without LF |
+
+Every number is unsigned decimal followed by LF, with no leading zeros
+except for zero itself. Each identifier has a positive byte count followed
+by those exact bytes, with no trailing separator. Each set uses strict
+ascending byte order. Shards sort by namespace and then numeric shard.
+Bits in field 4 never clear. Dispatch requires all three earlier bits and
+four empty sets. Persist it before sending the retirement request. A lost
+reply cannot authorize a new registration.
+
 **Local owner recovery journal**
 
 The owner keeps this evidence with the durable log, outside the evictable database cache.
