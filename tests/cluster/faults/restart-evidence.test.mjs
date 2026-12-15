@@ -12,7 +12,9 @@ const a = Buffer.alloc(512, 'A');
 const b = Buffer.alloc(512, 'B');
 const c = Buffer.alloc(512, 'C');
 const sample = new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url);
-const base = { key: 'base', term: 7n, ...readLtx(readFileSync(sample)) };
+const data = readFileSync(sample);
+const base = { key: 'base', term: 7n, etag: 'v1', bytes: data.length, ...readLtx(data) };
+const endpoint = { key: 'base', etag: 'v1', bytes: 206, checksum: base.after, pageSize: 512, pageCount: 2 };
 const suffix = { key: 'suffix', first: 2n, last: 2n, term: 7n, size: 512, count: 1,
   changes: new Map([[1, c]]), before: base.after, after: checksum([c]), blocks: [[110, 140]] };
 // Separate captures from the held WAL and the owner. Two recovered frames,
@@ -40,7 +42,7 @@ const wal = {
     },
   },
 };
-const match = { wal, database: 'root', trigger: 'request', files: [base], local: Buffer.concat([a, b]),
+const match = { endpoint, wal, database: 'root', trigger: 'request', files: [base], local: Buffer.concat([a, b]),
   published: { key: 'root-cut', term: 8n, start: 2n, files: [base, suffix] },
   position: { term: 7n, through: 1n, checksum: base.after, frames: 2, pageSize: 512 }, result: 'stored value' };
 const current = { instance: 'new', term: 8n };
@@ -80,8 +82,8 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     barriers.observe(empty('first-open'), { ...current, trigger: 'request' });
     await createCut('empty', 'empty-cut', 1n);
     barriers.observe(empty('shipper-prepared'), { ...current, openId: 22n, source: 'empty', frames: 0 });
-    barriers.observe(empty('serve'), { ...current, openId: 22n, source: 'empty', pages: [] });
-    barriers.observe(empty('commit'), { ...current, number: 1n });
+    barriers.observe(empty('serve'), { ...current, openId: 22n, source: 'empty', through: 0n, pages: [] });
+    barriers.observe(empty('commit'), { ...current, number: 1n, preChecksum: 0n });
     barriers.clientResult(empty('result'), null);
     const database = prefix ? 'alarm' : 'root';
     const record = (operation, data) => barriers.observe(step(operation, database), { ...current, ...data });
@@ -92,17 +94,19 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
         ...current, parent: database, openAttempt: 1, key, begin, end,
       });
     }
+    await createCut(database, prefix ? 'alarm-cut' : 'root-cut', prefix ? 3n : 2n);
+    const matching = !prefix && !rebuild;
+    const open = { openId: 23n };
+    const source = rebuild ? 'bucket' : 'local';
+    if (kind === 'process') {
+      record('position-read', { ...open, recordedTerm: 7n, through: 1n, checksum: base.after, frames: 2, pageSize: 512 });
+      record('reopen-verified', { ...open, ok });
+    }
     range('base', 0, rebuild ? 206 : 110);
     if (prefix) {
       range('suffix', 120, 140);
       range('suffix', 105, 123);
     }
-    await createCut(database, prefix ? 'alarm-cut' : 'root-cut', prefix ? 3n : 2n);
-    const matching = !prefix && !rebuild;
-    const open = { openId: 23n };
-    const source = rebuild ? 'bucket' : 'local';
-    record('position-read', { ...open, recordedTerm: 7n, through: 1n, checksum: base.after, frames: 2, pageSize: 512 });
-    record('reopen-verified', { ...open, ok });
     const cursor = { ...open, walGeneration: 'first' };
     record('shipper-prepared', { ...cursor, source, frames: matching ? 2 : 0 });
     record('serve', { ...open, source, pages: prefix ? [c] : [a, b], through: prefix ? 2n : 1n });
@@ -233,6 +237,30 @@ test('an exact image still needs successful exclusive reopen on the same open', 
   }
 });
 
+test('a matching position needs the selected file and its retained proof', async () => {
+  const reused = await trace('process');
+  const rebuilt = await trace('process', { rebuild: true });
+  const skipped = change(rebuilt, 'reopen-verified', () => []);
+  const check = (rows, proof) => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, endpoint: proof });
+  // No exclusive attempt when the retained file is already ineligible.
+  for (const proof of [null, { ...endpoint, key: 'replaced' }, { ...endpoint, etag: 'v0' },
+    { ...endpoint, bytes: 205 }, { ...endpoint, checksum: 0n }]) {
+    check(skipped, proof);
+    assert.throws(() => check(reused, proof), /missing page bytes/);
+  }
+  // A pin can be returned and still fail the subsequent geometry checks.
+  for (const proof of [{ ...endpoint, pageSize: 1024 }, { ...endpoint, pageCount: 1 }]) {
+    check(rebuilt, proof);
+    assert.throws(() => check(reused, proof), /missing page bytes/);
+  }
+  assert.throws(() => check(skipped, undefined), /uncaptured endpoint/);
+  const owner = checkRestart(skipped, 'shard', 'process');
+  for (const bad of [{ etag: '' }, { bytes: 0 }]) {
+    assert.throws(() => checkOpen(skipped, owner, { ...match, files: [{ ...base, ...bad }] }),
+      /missing listed identity/);
+  }
+});
+
 test('the first write on a matching WAL delivers just the new frames and waits for its own confirmation', async () => {
   const events = await trace('process');
   const owner = checkRestart(events, 'shard', 'process');
@@ -345,7 +373,14 @@ test('alarm reads only the needed suffix, including every byte across overlappin
   const check = rows => checkOpen(rows, owner, { ...match, database: 'alarm', trigger: 'alarm', files: [base, suffix],
     published: { key: 'alarm-cut', term: 8n, start: 3n, files: [base, suffix] } });
   check(events);
-  check(await trace('process', { prefix: true, rebuild: true, ok: false }));
+  const rebuilt = await trace('process', { prefix: true, rebuild: true, ok: false });
+  check(rebuilt);
+  for (const rows of [events, rebuilt]) {
+    assert.throws(() => check(change(rows, 'serve', e => ({ ...e, detail: { ...e.detail, through: 1n } }))),
+      /reopened position/);
+    assert.throws(() => check(change(rows, 'commit', e => ({ ...e, detail: { ...e.detail, preChecksum: base.after } }))),
+      /commit predecessor/);
+  }
   assert.throws(() => check(change(events, 'cut-after', e =>
     ({ ...e, detail: { ...e.detail, start: 2n } }))), /cut-create/);
   assert.throws(() => check(change(events, 'read', e => e.detail.begin === 120 ? [] : e)), /missing page bytes/);
@@ -410,8 +445,10 @@ test('a refused final write cannot advance even an internally consistent recover
 test('a changed boot rebuilds even an exact match', async () => {
   const rows = await trace('host', { rebuild: true });
   checkOpen(rows, checkRestart(rows, 'shard', 'host'), match);
-  const skipped = rows.filter(e => !['position-read', 'reopen-verified'].includes(e.step.operation));
-  checkOpen(skipped, checkRestart(skipped, 'shard', 'host'), match);
+  for (const operation of ['position-read', 'reopen-verified']) {
+    const probed = change(rows, 'shipper-prepared', e => [e, { ...e, step: { ...e.step, operation } }]);
+    assert.throws(() => checkOpen(probed, checkRestart(probed, 'shard', 'host'), match), /host cache probe/);
+  }
   assert.throws(() => checkRestart(rows, 'shard', 'process'), /wrong boot/);
   const trusted = await trace('host');
   assert.throws(() => checkOpen(trusted, checkRestart(trusted, 'shard', 'host'), match), /missing page bytes/);

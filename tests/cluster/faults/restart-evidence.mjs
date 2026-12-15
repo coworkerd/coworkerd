@@ -89,6 +89,18 @@ export function checkCold(events, database) {
   assert.deepEqual(observations(events, database).map(e => e.step.operation), [], 'cold database touched');
 }
 
+// Compare the retained endpoint with the independently listed and
+// replayed file. null means the proof was absent on disk. Omitting the
+// capture must not silently turn a required reuse into a passing rebuild.
+function endpointMatches(files, position, endpoint) {
+  assert.notEqual(endpoint, undefined, 'uncaptured endpoint');
+  const file = files.find(f => f.last === position.through);
+  assert.ok(file.etag && file.bytes > 0, 'missing listed identity');
+  return endpoint && endpoint.key === file.key && endpoint.etag === file.etag &&
+    endpoint.bytes === file.bytes && endpoint.checksum === file.after &&
+    endpoint.pageSize === file.size && endpoint.pageCount === file.count;
+}
+
 // An independently reconstructed prefix can match even if the node
 // failed to truncate or verify its own WAL under the exclusive lock.
 function reopenSucceeded(rows, first, cursor, position) {
@@ -140,8 +152,6 @@ function checkDelivery(rows, wal, position, cursor, serve, commit, client) {
     e.detail.walGeneration === walGeneration), 'WAL generation');
   const write = commit.detail;
   assert.equal(write.openId, openId, 'commit open');
-  assert.equal(serve.detail.through, position.through, 'reopened position');
-  assert.equal(write.preChecksum, position.checksum, 'commit predecessor');
   assert.equal(write.pageSize, position.pageSize, 'commit page size');
   const stride = 24 + write.pageSize;
   assert.ok(prepared.length === 32 + frames * stride, 'prepared frame count');
@@ -191,7 +201,9 @@ function checkRefusal(events, owner, database, refusal, history, published) {
 
 // The fixture captures the position and recovered local bytes separately
 // from the bucket and the node's first served view. All pages are small.
-export function checkOpen(events, owner, { database, trigger, files, published, position, local, result, wal, refusal }) {
+export function checkOpen(events, owner, {
+  database, trigger, files, published, position, endpoint, local, result, wal, refusal,
+}) {
   const rows = observations(events, database);
   const first = one(rows, 'first-open');
   const cut = one(rows, 'cut-answer');
@@ -239,7 +251,10 @@ export function checkOpen(events, owner, { database, trigger, files, published, 
   const cursor = one(rows, 'shipper-prepared');
   ordered(first, cursor, serve);
   assert.ok(serve.detail.openId != null && cursor.detail.openId === serve.detail.openId, 'prepared open');
-  const reuse = owner.kind === 'process' && positionMatches && local &&
+  if (owner.kind === 'host') {
+    assert.ok(!rows.some(e => ['position-read', 'reopen-verified'].includes(e.step.operation)), 'host cache probe');
+  }
+  const reuse = owner.kind === 'process' && positionMatches && endpointMatches(files, position, endpoint) && local &&
     Buffer.concat(replay(files.filter(file => file.last <= position.through)).pages).equals(local) &&
     reopenSucceeded(rows, first, cursor, position);
   const reads = rows.filter(e => e.step.operation === 'read');
@@ -256,6 +271,8 @@ export function checkOpen(events, owner, { database, trigger, files, published, 
   // The second probe follows the late upload but precedes our first write.
   assert.deepEqual(replay(published.files, published), history, 'history changed across the cut');
   assert.deepEqual(serve.detail.pages, history.pages, 'first served pages');
+  assert.equal(serve.detail.through, history.next - 1n, 'reopened position');
+  assert.equal(commit.detail.preChecksum, history.positions.at(-1)?.checksum ?? 0n, 'commit predecessor');
   assert.equal(commit.detail.number, history.next, 'next commit');
   // Only the matching, WAL-backed fixture holds this generation. A
   // checkpointed base or a replayed suffix can start with a fresh WAL.
