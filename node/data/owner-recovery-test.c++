@@ -1,5 +1,6 @@
 #include "owner-recovery.h"
 #include "owner-files.h"
+#include "test-owner-recovery.h"
 #include "owner-log.h"
 
 #include "bucket-history.h"
@@ -331,6 +332,130 @@ void records(const kj::Directory& dir) {
   reject([&] { restarted.append(next); });
 }
 
+void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
+  const auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  OwnerFiles disk(dir, root, term, shard);
+  const uint64_t bytes = ownerRecordBytes(536);
+  std::shared_ptr<NodeUploadBudget> budget = makeNodeUploadBudget(bytes);
+  auto interrupt = [&] {
+    auto hold = budget->reserve(root, term, bytes);
+    expect(bool(hold), "missing owner hold");
+    hold->commit(1, bytes);
+    hold.reset();
+    auto ticket = budget->interrupted(root, term, 1);
+    expect(ticket && *ticket == UploadRecord{root, term, 1, bytes}, "lost interrupted ticket");
+    return ticket;
+  };
+  auto check = interrupt();
+  auto charged = [&] {
+    expect(budget->interrupted(root, term, 1) == check && !budget->reserve(facet, term, 1),
+        "lost the original interrupted charge");
+  };
+  auto inspect = [&](FlushCheck original) {
+    auto size = disk.inspect(original);
+    return OwnerFileReply{disk.evidence(), original, size};
+  };
+  reject([&] { inspect(check); });
+  RecoveryJournal journal(dir, root, term);
+  journal.registered(space);
+  reject([&] { inspect({}); });
+  for (auto record: {UploadRecord{facet, term, 1, bytes}, UploadRecord{root, {1, 8}, 1, bytes},
+      UploadRecord{root, term, 0, bytes}, UploadRecord{root, term, 1, 1}}) {
+    reject([&] { inspect(std::make_shared<const UploadRecord>(record)); });
+  }
+  auto absent = inspect(check);
+  expect(!absent.bytes, "invented a disk record");
+  OwnerFileJob job{{"owner", 1}, {}, space, root, term, shard, check};
+  job.verify(absent);
+  auto wrong = absent;
+  wrong.checked = std::make_shared<const UploadRecord>(*check);
+  reject([&] { job.verify(wrong); });
+  wrong = absent;
+  wrong.evidence.exposed = 1;
+  reject([&] { job.verify(wrong); });
+  wrong = absent;
+  wrong.evidence.published = 1;
+  reject([&] { job.verify(wrong); });
+  wrong = absent;
+  wrong.bytes = bytes + 1;
+  reject([&] { job.verify(wrong); });
+
+  probe::UnknownSuffix retirement;
+  bool stopped = false;
+  unsigned reads = 0;
+  auto run = [&](SubmitOwnerFile query) {
+    return reconcileOwnerFlush(budget, check, retirement, std::move(query), [&] { return stopped; });
+  };
+  auto read = [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+    ++reads;
+    auto received = std::get<FlushCheck>(action);
+    expect(received == check, "another ticket reached disk");
+    return std::make_shared<const OwnerFileReply>(inspect(received));
+  };
+  reject([&] { run(read).wait(wait); });
+  expect(!reads, "read before teardown");
+  stopped = true;
+  reject([&] { run(read).wait(wait); });
+  expect(retirement.fences == 1 && retirement.probes == 1, "local absence bypassed the suffix proof");
+  charged();
+
+  Commit entry{root, shard, term, 1, 0, 7, {1000, 512, std::string(536, 'a')}};
+  disk.append(entry);
+  auto alive = inspect(check);
+  job.verify(alive);
+  expect(alive.bytes == bytes, "inspection returned a partial charge");
+  auto other = *check;
+  ++other.recordBytes;
+  reject([&] { inspect(std::make_shared<const UploadRecord>(other)); });
+  auto stale = alive;
+  stale.checked = std::make_shared<const UploadRecord>(*check);
+  reject([&] {
+    run([&](OwnerAction) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+      return std::make_shared<const OwnerFileReply>(stale);
+    }).wait(wait);
+  });
+  charged();
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto delayed = [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+    auto result = co_await read(std::move(action));
+    co_await kj::mv(gate.promise);
+    co_return result;
+  };
+  auto earlier = run(delayed).eagerlyEvaluate(nullptr);
+  wait.poll();
+  stopped = false;
+  gate.fulfiller->fulfill();
+  reject([&] { earlier.wait(wait); });
+  charged();
+  stopped = true;
+  gate = kj::newPromiseAndFulfiller<void>();
+  auto late = run(delayed).eagerlyEvaluate(nullptr);
+  wait.poll();
+  charged();
+  run(read).wait(wait);
+  expect(!budget->interrupted(root, term, 1) && !budget->reserve(facet, term, 1),
+      "surviving record was refunded");
+  // Reuse only in the budget to force a stale completion at an identical
+  // tuple. The owner never issues this number again.
+  budget->covered({root, {File::SMALL_LOG, 1, 1, term}});
+  auto old = check;
+  check = interrupt();
+  expect(*check == *old && check != old, "reused flush ticket");
+  gate.fulfiller->fulfill();
+  late.wait(wait);
+  charged();
+  expect(retirement.probes == 1, "retired a surviving record");
+  for (auto& name: dir.listNames()) {
+    if (name.endsWith(".commit")) dir.remove(kj::Path::parse(name));
+  }
+  reject([&] { run(read).wait(wait); });
+  expect(retirement.probes == 1, "accepted an exposed hole as a clean miss");
+  charged();
+  journal.published({root, {File::SMALL_LOG, 1, 1, term}});
+  reject([&] { inspect(check); });
+}
+
 void laterTerm(const kj::Directory& dir) {
   Database db{facet.object, 10};
   FileKey cut{db, {File::CUT, 10, 10, term}};
@@ -539,6 +664,7 @@ int main() {
   auto fs = kj::newDiskFilesystem();
   auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
   records(*dir->openSubdir(kj::Path({"records"}), kj::WriteMode::CREATE));
+  inspections(*dir->openSubdir(kj::Path({"inspections"}), kj::WriteMode::CREATE), wait);
   offline(*dir, wait);
   settlement(*dir, facet, wait);
   settlement(*dir, root, wait);

@@ -3,6 +3,7 @@
 #include "writer-admission.h"
 #include "writer-frames.h"
 #include "ox-write-probe.h"
+#include "test-owner-recovery.h"
 #include "bucket-members.h"
 #include "../alarm-schedule.h"
 #include "../durable-log-port.h"
@@ -754,6 +755,49 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     slot = std::make_shared<ProbeSlot>();
     refused(second->openDatabase(request()), wait);
     KJ_REQUIRE(preparations == 2 && serves == 2 && attempts == 1 && !slot->served);
+    return;
+  }
+  if (mode == "data-port-fenced") {
+    // Separate, owner-only failure injection after checking the two
+    // actual kernel writes. Replay the final frame changes into position
+    // 3. Drop this stream before its queued worker can return a receipt.
+    auto frames = directory.openFile(kj::Path({"second.frames"}))->readAllBytes();
+    auto bytes = ownerRecordBytes(frames.size());
+    auto reservation = stream->owner().reserve(bytes);
+    KJ_REQUIRE(std::holds_alternative<Ticket>(reservation));
+    probe::UnknownSuffix retirement;
+    auto invalid = std::make_shared<const UploadRecord>(db, term, 3, bytes);
+    refused(reopened->reconcileFlush(invalid, retirement), wait);
+    KJ_REQUIRE(!retirement.fences && !retirement.probes);
+    auto pending = stream->owner().append(std::move(std::get<Ticket>(reservation)),
+        {3000, 4096, std::string(frames.asChars().begin(), frames.size())}, 1000);
+    stream->stop();
+    stream.reset();
+    auto check = budget->interrupted(db, term, 3);
+    KJ_REQUIRE(bool(check) && *check == *invalid && check != invalid && !reopened->writerCurrent());
+    // The previous slot had the same database and term. It must not
+    // inspect the replacement's interrupted ticket.
+    refused(initial->reconcileFlush(check, retirement), wait);
+    auto reconciliation = reopened->reconcileFlush(check, retirement);
+    KJ_REQUIRE(kj::mv(pending).wait(wait) == Confirmation::NOT_CONFIRMED);
+    kj::mv(reconciliation).wait(wait);
+    KJ_REQUIRE(!delivery->number && !retirement.fences && !retirement.probes &&
+        !budget->interrupted(db, term, 3), "lost or retired a surviving interrupted write");
+    auto dir = records();
+    OwnerFiles disk(*dir, db, term, scope.number);
+    auto survived = disk.read(3);
+    KJ_REQUIRE(survived.has_value() && survived->payload.frames == std::string_view(frames.asChars().begin(), frames.size()) &&
+        survived->preChecksum == published && survived->postChecksum == published &&
+        disk.evidence().exposed == 3 && disk.evidence().published == 2, "wrong interrupted record");
+    // Recovery must neither double-charge nor refund the unpublished bytes.
+    budget->recover(db, term, 3, bytes, false);
+    constexpr uint64_t limit = 4ull << 30;
+    KJ_REQUIRE(!budget->reserve(db, term, limit - bytes + 1) &&
+        budget->reserve(db, term, limit - bytes) != nullptr, "wrong surviving byte charge");
+    refused(grant.openDatabase(request()), wait);
+    dispatch.noticeDeletion(scope.namespaceId);
+    refused(reopened->reconcileFlush(check, retirement), wait);
+    grant.release(serving);
     return;
   }
   reopened->evictOwner().wait(wait);

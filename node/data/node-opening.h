@@ -28,6 +28,9 @@ struct NodeImage {
       std::shared_ptr<NodeUploadBudget>, PendingLimits, UploadPolicy, PublicationHooks)>;
   Attach attachOwner = {};
   std::function<kj::Promise<void>()> evictOwner = {};
+  // Retain the slot and the original interrupted() check after tearing
+  // down a failed stream. Reconciliation alone cannot reopen the slot.
+  std::function<kj::Promise<void>(FlushCheck, SuffixRecovery&)> reconcileFlush = {};
   std::function<bool(SizeHistory&, OwnerLog&)> ownsWriter = {};
 };
 

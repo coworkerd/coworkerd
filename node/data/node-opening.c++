@@ -12,6 +12,7 @@ using OpeningKey = std::pair<std::string, uint32_t>;
 struct Attachment {
   bool preparing = true, attempted = false;
   std::weak_ptr<OwnerStream> stream;
+  std::shared_ptr<NodeUploadBudget> budget;
 
   bool accepts() const {
     auto owner = stream.lock();
@@ -451,20 +452,21 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   image.evictOwner = [held, key, attachment, served] {
     return OpenedShard::evict(held, key, attachment->stream.lock(), served);
   };
-  WriteOwnerFile files = [node = node, local = local, space = record, db, term, shard = shard.number,
-      ticket = node->peers.ticket(local)](OwnerAction action) -> kj::Promise<void> {
-    auto work = std::make_shared<const OwnerFileJob>(OwnerFileJob{
-        local, ticket, space, db, term, shard, std::move(action)});
-    auto receipt = co_await node->port.ownerFiles(work);
-    KJ_REQUIRE(receipt->registered && !receipt->settled, "inactive owner journal");
-    if (auto commit = std::get_if<Commit>(&work->action)) {
-      KJ_REQUIRE(receipt->exposed >= commit->number, "unrecorded owner exposure");
-    } else if (auto covered = std::get_if<OwnerCoverage>(&work->action)) {
-      KJ_REQUIRE(receipt->published >= covered->accepted.file.end, "unsaved publication");
-    } else {
-      KJ_REQUIRE(receipt->published == std::get<OwnerBase>(work->action).result->history.plan().through,
-          "different owner prefix");
-    }
+  SubmitOwnerFile submit = [node = node, local = local, space = record, db, term, shard = shard.number,
+      ticket = node->peers.ticket(local)](OwnerAction action) {
+    return node->port.ownerFiles(std::make_shared<const OwnerFileJob>(OwnerFileJob{
+        local, ticket, space, db, term, shard, std::move(action)}));
+  };
+  WriteOwnerFile files = [submit](OwnerAction action) {
+    return submit(std::move(action)).ignoreResult();
+  };
+  image.reconcileFlush = [submit, attachment, held, current, key](FlushCheck check, SuffixRecovery& recovery) {
+    auto stopped = [attachment, held, current, key] {
+      auto found = held->owners.find(key);
+      return current(false) && attachment->stream.expired() && found != held->owners.end() &&
+          !found->second.owner_before(attachment->stream) && !attachment->stream.owner_before(found->second);
+    };
+    return reconcileOwnerFlush(attachment->budget, std::move(check), recovery, submit, std::move(stopped));
   };
   image.attachOwner = [access = std::shared_ptr<NodeGrant>(
       new NodeGrant(node, shard, local, objects, eligible, record)),
@@ -497,6 +499,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
         access->objects, access->node->peers.bucket(), *storage->disk, *storage->budget, limits, policy,
         std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized), files);
     auto result = std::shared_ptr<OwnerStream>(storage, storage->stream.get());
+    attachment->budget = storage->budget;
     attachment->stream = result;
     return result;
   };

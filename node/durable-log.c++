@@ -6763,7 +6763,7 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work,
 
 // The same serialized file worker orders a stream's flushes, coverage
 // and retries. Cancelling a mailbox question never cancels queued I/O.
-kj::Promise<std::shared_ptr<const data::OwnerEvidence>> DurableLog::ownerFiles(
+kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
     std::shared_ptr<const data::OwnerFileJob> job) {
   KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
@@ -6771,7 +6771,7 @@ kj::Promise<std::shared_ptr<const data::OwnerEvidence>> DurableLog::ownerFiles(
   return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory](int&) {
     KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "lost owner before disk dispatch");
-    return std::make_shared<const data::OwnerEvidence>(job->run(root));
+    return std::make_shared<const data::OwnerFileReply>(job->run(root));
   });
 }
 

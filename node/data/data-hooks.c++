@@ -31,18 +31,18 @@ template <> inline constexpr bool crossesLoops<data::ReplayJob> = plainStruct<da
 template <> inline constexpr bool crossesLoops<data::ReplayResult> = plainStruct<data::ReplayResult>;
 
 template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
-template <> inline constexpr bool crossesLoops<data::OwnerEvidence> = plainStruct<data::OwnerEvidence>;
+template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStruct<data::OwnerFileReply>;
 
-kj::Promise<std::shared_ptr<const data::OwnerEvidence>> DurableLogPort::ownerFiles(
+kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLogPort::ownerFiles(
     std::shared_ptr<const data::OwnerFileJob> job) {
   KJ_REQUIRE(bool(dataControl) && job && !job->registration.expired() && dataControl->peers.ready(job->owner));
-  auto answer = co_await end.ask<std::shared_ptr<const data::OwnerEvidence>>(shared.toLog,
+  auto answer = co_await end.ask<std::shared_ptr<const data::OwnerFileReply>>(shared.toLog,
       [](LogSide& side, std::shared_ptr<const data::OwnerFileJob> job) {
     return side.log.ownerFiles(std::move(job));
   }, job);
   KJ_REQUIRE(!job->registration.expired() && dataControl->peers.ready(job->owner) && answer,
       "expired owner file response");
-  answer->requireStream(job->db, job->term);
+  job->verify(*answer);
   co_return answer;
 }
 

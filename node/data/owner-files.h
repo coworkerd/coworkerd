@@ -27,6 +27,7 @@ public:
   void append(const Commit&);
   std::optional<Commit> read(uint64_t number) const;
   void published(const FileKey&, uint64_t previous);
+  std::optional<uint64_t> inspect(const FlushCheck&) const;
   OwnerEvidence evidence() const { return journal.read(); }
 
 private:
@@ -47,7 +48,13 @@ struct OwnerCoverage {
   FileKey accepted;
   uint64_t previous;
 };
-using OwnerAction = std::variant<OwnerBase, Commit, OwnerCoverage>;
+using OwnerAction = std::variant<OwnerBase, Commit, OwnerCoverage, FlushCheck>;
+struct OwnerFileReply {
+  OwnerEvidence evidence;
+  FlushCheck checked = {};
+  std::optional<uint64_t> bytes = {};
+};
+using SubmitOwnerFile = std::function<kj::Promise<std::shared_ptr<const OwnerFileReply>>(OwnerAction)>;
 using WriteOwnerFile = std::function<kj::Promise<void>(OwnerAction)>;
 
 // Only immutable data crosses the loop boundary. A cancelled caller
@@ -61,7 +68,14 @@ struct OwnerFileJob {
   uint32_t shard;
   OwnerAction action;
 
-  OwnerEvidence run(const std::filesystem::path& stack) const;
+  OwnerFileReply run(const std::filesystem::path& stack) const;
+  void verify(const OwnerFileReply&) const;
 };
+
+// The caller must use the original interrupted() ticket throughout,
+// including after cancellation or an inconclusive disk response. The
+// retirement proof is independent of the local observation.
+kj::Promise<void> reconcileOwnerFlush(std::shared_ptr<NodeUploadBudget> budget,
+    FlushCheck check, SuffixRecovery& retirement, SubmitOwnerFile submit, std::function<bool()> stopped);
 
 }  // namespace coworkerd::data

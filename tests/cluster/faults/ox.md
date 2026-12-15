@@ -361,6 +361,16 @@ keep both commits, upload through 2 during eviction and reject a new
 scheduled upload. The callback receives the verified replay checksum.
 Check the recovered SQL and the one log covering 1–2 as above.
 
+After verifying both kernel commits, inject a separate interruption in
+the reopened owner. Reuse the last batch of frames as a local third
+record and destroy the stream immediately after enqueueing its write.
+The first slot and a live stream must both reject reconciliation. Use the
+original interrupted flush ticket on the second slot. Its inspection
+queues behind the cancelled write on the same file worker. Verify the
+third record on disk with no local receipt, no new bucket log and exactly
+one outstanding charge. A revoked slot must reject a later attempt. This
+last record is a fixture injection and has no third kernel transaction.
+
 In ordinary delivery without a partner change, keep an admission ticket
 outstanding after both commits have been uploaded. Eviction and a second
 open must fail until the original reservation is returned. Retry eviction
