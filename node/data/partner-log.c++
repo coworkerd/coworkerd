@@ -955,7 +955,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(cursor.starts_with(prefix) && cursor.size() > prefix.size(), "wrong finish cursor");
       cursor.erase(0, prefix.size());
     }
-    co_await requestFinish(shard, term);
+    // A cursor alone proves nothing. A durable fence makes an empty
+    // scoped journal stable, even after a restart between answer pages.
+    bool drained = false;
+    if (!cursor.empty() && io.fenced(shard, term)) {
+      auto page = io.recover(PartnerScope{shard, term}, {}, 1);
+      drained = page.positions.empty() && page.next.empty();
+    }
+    if (!drained) co_await requestFinish(shard, term);
     auto answer = co_await io.uploadedFor(shard, term, cursor, pageLimit);
     KJ_REQUIRE(live(shard.namespaceId), "inactive namespace");
     KJ_REQUIRE(answer.next.empty() || answer.next != cursor, "stalled finish cursor");
