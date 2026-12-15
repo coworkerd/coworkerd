@@ -618,6 +618,12 @@ TenantStore::TenantStore(TenantStorage& storage, state::NamespaceStore& namespac
 }
 TenantStore::~TenantStore() = default;
 
+kj::Promise<void> TenantStore::publishReceipt(const state::Manifest& manifest,
+    state::Change& change, state::ChangeKey& position) {
+  co_await state->storage.checkWriter();
+  co_await state->publish(manifest, change, position);
+}
+
 state::ChangeStore& TenantStore::claimLog(TenantStorage& storage, state::ClaimStore& claims) const {
   KJ_REQUIRE(&state->storage == &storage && &state->claims == &claims, "different hostname store");
   return state->changes;
