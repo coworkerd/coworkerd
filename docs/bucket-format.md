@@ -110,7 +110,8 @@ itself. Keep the experimental parser out of the product. On every change, CI com
 benchmark's names for the supported layout with the product builders' output for the same
 inputs. Check all six database keys, complete tenant paths and the deletion marks at indices
 9 and 19. A change to a product prefix alone must fail this check before any fill runs.
-Until the candidate layout has a builder, check its names against the proposal's full examples.
+Until the candidate layout has a builder, compare its output with the
+[six complete candidate keys](durable-data-format.md#candidate-keys-for-the-fill-test).
 
 ### 4.1 Tenant manifests and content
 

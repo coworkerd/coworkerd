@@ -8,6 +8,9 @@ It covers the data of Durable Objects (and of everything built on them, D1 inclu
 
 Ownership is kept per shard; data is kept per database. Every database has one directory in the bucket with three kinds of data files (snapshots, merged logs and small logs) and, beside them, cut markers (6.5). Reading a database means taking the newest snapshot and applying the logs after it.
 
+The fill test compares the layout in section 2 with
+[a proposal that puts the file kind in the name](#candidate-keys-for-the-fill-test).
+
 Three policies write these files (the numbers are defaults):
 
 - **Upload**: every 30 seconds, each database that was written gets one small log.
@@ -62,6 +65,23 @@ do/<namespace>/
 - The generation is reserved for moving a namespace between clusters and is 1 in 0.7. "A higher term" below always means: compare the generation first, then the term.
 - There is no manifest, no directory per node, and no file that holds data of two databases.
 - Open until the fill test of the layout reports: whether the four sub-directories of a database become name prefixes in one directory. The names are frozen after that.
+
+### Candidate keys for the fill test
+
+These six keys illustrate the proposed layout for the benchmark only. At index 7,
+the namespace and object ids are the lowercase hexadecimal SHA-256 digests of
+`bucket-fill namespace` and `object/7`, respectively. Database 0 has a snapshot
+through commit 100, a merged log for 101–164, three small logs for 165–167 and
+a cut at 1. The small log prefix is `log0-`.
+
+```text
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/snapshot-0000000000000064-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log1-0000000000000065-00000000000000a4-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a5-00000000000000a5-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a6-00000000000000a6-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/log0-00000000000000a7-00000000000000a7-00000001-0000000000000001.ltx
+do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/cut-0000000000000001-00000001-0000000000000001-00000000-0000000000000000
+```
 
 ### 2.1 Deleting a facet
 
