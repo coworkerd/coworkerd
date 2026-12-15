@@ -32,7 +32,8 @@ public:
 
   ControlPeers(std::string node, state::Bucket expected, Check marker, std::function<bool(uint64_t)> held)
       : node(std::move(node)), expected(std::move(expected)), marker(std::move(marker)), held(std::move(held)) {
-    KJ_REQUIRE(!this->node.empty() && !this->expected.clusterId.empty() && this->marker && this->held);
+    KJ_REQUIRE(!this->node.empty() && this->expected.format && !this->expected.clusterId.empty() &&
+        this->marker && this->held);
   }
   KJ_DISALLOW_COPY_AND_MOVE(ControlPeers);
 

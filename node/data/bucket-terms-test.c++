@@ -93,6 +93,7 @@ struct Store {
   std::function<kj::Promise<AlarmLocator>(AlarmLocator)> confirm =
       [](AlarmLocator locator) -> kj::Promise<AlarmLocator> { return locator; };
   bool incomplete = false, stopped = false, unavailable = false;
+  std::string missing = "<Error><Code>NoSuchKey</Code></Error>";
   bool oldFenced = false;
   std::vector<Member> current = original;
   std::function<kj::Promise<void>()> queued = [] { return kj::READY_NOW; };
@@ -118,7 +119,7 @@ struct Store {
     ++reads;
     if (expireOnRead) live = false;
     if (unavailable) return ObjectResponse{503, {}};
-    if (!bucket.contains(path)) return ObjectResponse{404, {}};
+    if (!bucket.contains(path)) return ObjectResponse{404, missing};
     return ObjectResponse{200, bucket.at(path)};
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string cursor) {
@@ -511,6 +512,9 @@ void controlEvents(kj::WaitScope& wait) {
   bool held = true;
   unsigned reads = 0;
   std::function<kj::Promise<void>()> check = [] { return kj::READY_NOW; };
+  expect(kj::runCatchingExceptions([&] {
+    ControlPeers disabled(self.nodeId, {0, bucket.clusterId}, check, [](auto) { return true; });
+  }) != kj::none, "enabled object data for format zero");
   ControlPeers control(self.nodeId, bucket, [&] { ++reads; return check(); },
       [&](uint64_t epoch) { return held && epoch == self.nodeEpoch; });
   control.rotate(self.nodeEpoch);
@@ -1710,6 +1714,14 @@ void releases(kj::WaitScope& wait) {
   rejected(terms.start(shard, 9), wait);
   rejected(terms.release(shard, 9), wait);
   store.unavailable = false;
+  for (auto body: {"", "<Error><Code>NoSuchBucket</Code></Error>", "<Error><Code>AccessDenied</Code></Error>"}) {
+    store.missing = body;
+    rejected(terms.start(shard, 9), wait);
+    rejected(terms.release(shard, 9), wait);
+    rejected(terms.createStart(shard, 9, Start::OPEN), wait);
+    expect(!store.writes, "uncertain lookup created a start");
+  }
+  store.missing = "<Error><Code>NoSuchKey</Code></Error>";
   auto start = name(9, EpochKey::START);
   expect(!terms.start(shard, 9).wait(wait), "absent start counted");
   for (auto value: {Start::OPEN, Start::VOID}) {

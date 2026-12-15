@@ -214,7 +214,7 @@ public:
     requireScope(scope);
     auto response = co_await objects.get(key(EpochKey{scope, number, EpochKey::START}));
     checkLive();
-    if (response.status == 404) co_return std::nullopt;
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     requireStorage(response.status == 200, "cannot read term start");
     auto value = codecs.decodeStart(response.bytes);
     KJ_REQUIRE(value.has_value(), "invalid term start");
@@ -225,7 +225,7 @@ public:
     requireScope(scope);
     auto response = co_await objects.get(key(EpochKey{scope, number, EpochKey::RELEASED}));
     checkLive();
-    if (response.status == 404) co_return std::nullopt;
+    if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
     requireStorage(response.status == 200, "cannot read release");
     auto release = codecs.decodeRelease(response.bytes);
     KJ_REQUIRE(release.has_value() && release->shard == scope && release->number == number,
