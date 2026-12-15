@@ -2118,6 +2118,42 @@ kj::Promise<Manifest> erase(Client& c) {
   co_return m;
 }
 
+// The winning revision and its successor both disappear. The delayed
+// conditional create really succeeds at the old number, so no successor
+// count or collision can substitute for the final permanent mark read.
+void createAfterPurge(kj::WaitScope& wait) {
+  BucketFacts b;
+  b.seed(initial("a"));
+  Client slow(b), other(b, secondId);
+  slow.io.paused = true;
+  auto add = slow.commit("a", [](const Manifest& base) {
+    Revision edit{base};
+    edit.manifest.hostnames[host] = {"late", 0};
+    edit.claims.push_back({host, "a", "late", 0});
+    return edit;
+  });
+  for (;;) {
+    check(!add.poll(wait), "add finished before manifest dispatch");
+    auto& step = slow.io.steps.back();
+    if (step.write && step.name == key(ManifestKey{"a", 2})) break;
+    slow.io.resume();
+  }
+  check(other.commit("a", append("winner")).wait(wait).revision == 2 &&
+      erase(other).wait(wait).revision == 3 && b.deleted.contains("a") &&
+      !b.history.contains("a") && !b.hints.contains("a"), "missing competing commit or purge");
+  auto changes = b.changes.size();
+  slow.io.paused = false;
+  slow.io.resume();
+  auto error = fails(kj::mv(add), wait);
+  auto& history = b.history.at("a");
+  check(history.size() == 1 && history.at(2).hostnames.at(host) == HostnamePair{"late", 1} &&
+      slow.storage.starts == std::vector<uint64_t>{1, 2} &&
+      slow.io.steps.back().name == key(TenantIdKey{"a", true}) && !isWriteOutcomeUnknown(error),
+      "late create did not fail at the mark after the empty listing");
+  check(b.claims[host].empty() && slow.claims.published.empty() && !b.hints.contains("a") &&
+      b.changes.size() == changes && !other.store.read("a").wait(wait), "published after tenant deletion");
+}
+
 size_t schedules(kj::WaitScope& wait, Race race, const std::string& prefix = "", bool sleeping = false) {
   BucketFacts b;
   b.seed(initial("a"));
@@ -2986,6 +3022,7 @@ int main() {
   retries(wait);
   retryAfterSuccessor(wait);
   lateCreates(wait);
+  createAfterPurge(wait);
   confirmationRaces(wait);
   readBackPosition(wait);
   uncertainConflict(wait);

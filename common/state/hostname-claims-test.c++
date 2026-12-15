@@ -748,6 +748,74 @@ size_t explore(kj::WaitScope& wait, bool sameTenant, bool reacquire, Loss loss) 
   return visited.size();
 }
 
+// Both conditional creates can outlive their callers. Start after both
+// read-backs missed. Deliver either request independently of each retry
+// and a release of the first pair. For one tenant the second add needs
+// a withdrawal first, so the scheduled release is itself a stale retry.
+void outstandingCreates(kj::WaitScope& wait) {
+  unsigned orders = 0;
+  for (std::string second: {"a", "b"}) {
+    std::string order = "ABRXY";
+    do {
+      Bucket b;
+      seed(b);
+      Store a(b, "a"), peer(b, "peer"), retry(b, "retry");
+      releaseHostname(a, b.claims.at(1)).wait(wait);
+      a.loss = peer.loss = Loss::BEFORE_CREATE;
+      check(addHostname(a, "a", host).wait(wait) == Result::PENDING, "first create not delayed");
+      auto first = a.late.value();
+      if (second == "a") releaseHostname(a, first).wait(wait);
+      check(addHostname(peer, second, host).wait(wait) == Result::PENDING, "second create not delayed");
+      auto next = peer.late.value();
+      check(first.sequence == 2 && next.sequence == 2 && first.number != next.number,
+          "did not compete with fresh pairs in the same slot");
+      verify(b, wait);
+      bool refused = false;
+      for (char event: order) {
+        auto history = b.claims;
+        auto before = b.tenants.at("a");
+        switch (event) {
+          case 'A': deliver(a, wait); break;
+          case 'B': deliver(peer, wait); break;
+          case 'R':
+            releaseHostname(retry, first).wait(wait);
+            if (before.hostnames.contains(host) && before.hostnames.at(host).number == first.number)
+              check(!b.tenants.at("a").hostnames.contains(host), "release kept its own pair");
+            else
+              check(b.tenants.at("a") == before, "stale release changed a newer pair");
+            break;
+          case 'X': repairHostname(retry, "a", host).wait(wait); break;
+          case 'Y': {
+            // A refusal is final even when the winner releases later.
+            auto& head = b.claims.rbegin()->second;
+            refused = second != head.tenantId && before.hostnames.contains(host) &&
+                before.hostnames.at(host) == HostnamePair{head.number, head.sequence};
+            auto result = repairHostname(retry, second, host).wait(wait);
+            check(result == (refused ? Result::TAKEN : Result::CLAIMED), "wrong retry result");
+            break;
+          }
+        }
+        for (auto& [n, c]: history)
+          check(b.claims.contains(n) && describe(b.claims.at(n)) == describe(c), "lost a historical claim");
+        verify(b, wait);
+      }
+      auto& last = b.claims.rbegin()->second;
+      auto& winner = b.tenants.at(second).hostnames;
+      if (refused) {
+        check(b.tenants.at("a").hostnames.empty() && winner.empty(), "revived a rejected attempt");
+      } else {
+        check(last.tenantId == second && winner.contains(host) &&
+            winner.at(host) == HostnamePair{last.number, last.sequence} && b.published(last) &&
+            b.tenants.at("a").hostnames.size() + b.tenants.at("b").hostnames.size() == 1,
+            "retry did not converge on a single published pair");
+      }
+      ++orders;
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+  check(orders == 240, "incomplete late create orders");
+  std::cout << orders << " orders with two outstanding creates\n";
+}
+
 void schedules(kj::WaitScope& wait) {
   size_t count = 0;
   for (bool sameTenant: {false, true}) {
@@ -1051,6 +1119,7 @@ int main() {
   retryDuringRepair(wait, false);
   retryDuringRepair(wait, true);
   staleRetry(wait);
+  outstandingCreates(wait);
   lateManifest(wait);
   schedules(wait);
 }
