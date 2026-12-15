@@ -187,7 +187,7 @@ std::optional<std::string_view> versionToken(std::string_view text) {
   }
 }
 
-std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
+std::optional<Change> decode(std::string_view bytes, bool& unsupported, bool& damaged) {
   // Section 13 permits changing policy without rewriting retained
   // objects. A hint outside this reader's limits needs a fact recheck.
   if (bytes.size() > MAX_CHANGE_BYTES) {
@@ -196,9 +196,12 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
   }
   try {
     // A later version may use any JSON, nested deeper than this reader
-    // decodes. Read its version first and discard the body unread (§7.1).
-    if (auto later = versionToken(bytes); later && positiveInteger(*later) && exactInteger(*later) != 1) {
+    // decodes. Read the version first. Unless it is exactly 1, discard the
+    // body unread and recover the position. A version that is not a
+    // positive integer also marks the entry as damaged (§7.1).
+    if (auto token = versionToken(bytes); token && exactInteger(*token) != 1) {
       unsupported = true;
+      damaged = !positiveInteger(*token);
       return std::nullopt;
     }
     capnp::MallocMessageBuilder message;
@@ -210,7 +213,8 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
     if (!format.isNumber()) return std::nullopt;
     // Compare the token, not the rounded value: 1.00000000000000001 is not
     // version 1. Any other positive integer, however large, is a version
-    // this reader does not know (§7.1).
+    // this reader does not know. A token outside the JSON grammar, such as
+    // "01", leaves an entry that does not decode (§7.1).
     auto token = NumberTokens(bytes, object)(format);
     auto version = exactInteger(token);
     std::set<std::string> names;
@@ -222,7 +226,10 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
       }
     }
     if (version != 1) {
-      unsupported = positiveInteger(token);
+      if (jsonNumber(token)) {
+        unsupported = true;
+        damaged = !positiveInteger(token);
+      }
       return std::nullopt;
     }
     auto revisions = json::field(object, "revisions");
@@ -260,8 +267,8 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported) {
 }  // namespace
 
 std::optional<Change> decodeChange(std::string_view bytes) {
-  bool unsupported = false;
-  return decode(bytes, unsupported);
+  bool unsupported = false, damaged = false;
+  return decode(bytes, unsupported, damaged);
 }
 
 namespace {
@@ -346,10 +353,16 @@ kj::Promise<std::optional<Change>> PagedChangeStore::read(ChangeKey at) {
 
 kj::Promise<ChangeStore::Hint> PagedChangeStore::lookup(ChangeKey at) {
   Hint result;
-  result.bytes = co_await bucket.read(key(at));
+  auto name = key(at);
+  result.bytes = co_await bucket.read(name);
   if (result.bytes) {
-    result.change = decode(*result.bytes, result.unsupported);
+    result.change = decode(*result.bytes, result.unsupported, result.damaged);
     KJ_REQUIRE(result.unsupported || result.change.has_value(), "invalid change-list entry");
+    if (result.damaged) {
+      // Recover past a faulty writer's entry, but make it visible.
+      ++damaged;
+      KJ_LOG(ERROR, "damaged change-list entry", name.c_str());
+    }
   }
   co_return std::move(result);
 }

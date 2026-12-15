@@ -1009,32 +1009,90 @@ void futureHint(kj::WaitScope& wait) {
   }
 }
 
-// Section 4: the hint's version is compared by its token before rounding.
-// Only an exact positive integer other than 1 is a version to recover past.
+struct Errors final: kj::ExceptionCallback {
+  std::vector<std::string> messages;
+  void logMessage(kj::LogSeverity severity, const char*, int, int, kj::String&& text) override {
+    if (severity == kj::LogSeverity::ERROR) messages.emplace_back(text.cStr());
+  }
+};
+
+// Section 7.1: the hint's version is compared by its token before rounding.
+// Any version but 1 is recovered past. One that is not a positive integer
+// is also logged and counted as damaged.
 void versionTokens(kj::WaitScope& wait) {
   Bucket bucket;
   PagedChangeStore store(bucket, 1);
+  Errors errors;
   const auto bytes = encodeChange(edit(1, "left"));
+  const auto name = key(ChangeKey{a, 1});
   auto lookup = [&](std::string format) {
     auto copy = bytes;
     copy.replace(copy.find(R"("format":1)"), 10, R"("format":)" + format);
-    bucket.objects[key(ChangeKey{a, 1})] = {copy, bucket.now};
+    bucket.objects[name] = {copy, bucket.now};
     return store.lookup({a, 1}).wait(wait);
   };
   for (auto one : {"1.0", "1e0", "10e-1"}) {
     auto hint = lookup(one);
-    check(hint.change == decodeChange(bytes) && !hint.unsupported, "version 1 in another spelling");
+    check(hint.change == decodeChange(bytes) && !hint.unsupported && !hint.damaged, "version 1 in another spelling");
   }
   for (auto later : {"2.0", "2e0", "0.5e1", "18446744073709551615", "18446744073709551616", "1e400"}) {
     auto hint = lookup(later);
-    check(hint.unsupported && !hint.change, "later version not recovered as a gap");
+    check(hint.unsupported && !hint.change && !hint.damaged, "later version not recovered as a gap");
   }
-  for (auto invalid : {"1.00000000000000001", "2.0000000000000001", "1e-400", "1.", "01", "0", "-0", "-2"}) {
-    rejects([&] { lookup(invalid); }, "read a rounded or invalid version");
+  check(store.damagedEntries() == 0 && errors.messages.empty(), "reported a later version as damaged");
+  uint64_t count = 0;
+  for (auto damaged : {"0", "-0", "-2", "2.5", "1.00000000000000001", "2.0000000000000001", "1e-400"}) {
+    auto hint = lookup(damaged);
+    check(hint.unsupported && !hint.change && hint.damaged && store.damagedEntries() == ++count &&
+        errors.messages.size() == count && errors.messages.back().contains("damaged change-list entry") &&
+        errors.messages.back().contains(name), "damaged version not recovered, logged and counted");
   }
+  // The body after a damaged version is discarded unread.
+  auto deep = lookup(R"(0,"extension":)" + std::string(80, '[') + std::string(80, ']'));
+  check(deep.unsupported && deep.damaged && store.damagedEntries() == ++count, "decoded a damaged body");
+  // Spellings outside the JSON grammar leave an entry that does not decode.
+  for (auto invalid : {"1.", "01"}) rejects([&] { lookup(invalid); }, "read an invalid version");
   // Version 1 keeps the depth bound, and a repeated version is invalid.
   rejects([&] { lookup(R"(1,"extension":)" + std::string(80, '[') + std::string(80, ']')); }, "version 1 too deep");
   rejects([&] { lookup(R"(2,"format":2)"); }, "repeated version");
+  // A failed GET stays an error, never a gap or a damaged entry.
+  lookup("0");
+  ++count;
+  bucket.badRead = name;
+  rejects([&] { lookup("0"); }, "failed read of a damaged entry");
+  check(store.damagedEntries() == count && errors.messages.size() == count, "counted invalid or unread entries");
+}
+
+// Section 7.1: a damaged entry holds no later deployment by its writer.
+// Recover its position, deliver the other writer and continue after it.
+void damagedHint(kj::WaitScope& wait) {
+  Bucket bucket;
+  PagedChangeStore store(bucket, 2);
+  Errors errors;
+  bucket.put({a, 1}, edit(1, "left"));
+  bucket.put({b, 1}, edit(1, "right"));
+  auto start = startAtHeads(store).wait(wait);
+  check(start == Cursor{{a, 1}, {b, 1}}, "wrong heads");
+  for (auto version : {"0", "2.5"}) {
+    auto damaged = encodeChange(edit(2, "left"));
+    damaged.replace(damaged.find(R"("format":1)"), 10, std::string(R"("format":)") + version);
+    bucket.objects[key(ChangeKey{a, start.at(a) + 1})] = {damaged, bucket.now};
+    bucket.put({b, start.at(b) + 1}, edit(start.at(b) + 1, "right"));
+    auto next = advance(store, start, 4).wait(wait);
+    check(next.recheckLoaded && next.entries == std::vector{edit(start.at(b) + 1, "right")} &&
+        next.entryKeys == std::vector{ChangeKey{b, start.at(b) + 1}} &&
+        next.through == Cursor{{a, start.at(a) + 1}, {b, start.at(b) + 1}},
+        "damaged entry stopped the poll or hid the other writer");
+    check(store.damagedEntries() == errors.messages.size() && !errors.messages.empty() &&
+        errors.messages.back().contains(key(ChangeKey{a, start.at(a) + 1})), "damaged entry not logged and counted");
+    start = next.through;
+  }
+  check(store.damagedEntries() == 2, "damaged entries miscounted");
+  bucket.put({a, 4}, edit(4, "left"));
+  auto after = advance(store, start, 4).wait(wait);
+  check(!after.recheckLoaded && after.entries == std::vector{edit(4, "left")} &&
+      after.through == Cursor{{a, 4}, {b, 3}} && store.damagedEntries() == 2,
+      "writer stalled after its damaged entries");
 }
 
 void lifecycleOrders(kj::WaitScope& wait) {
@@ -1478,6 +1536,7 @@ int main() {
     kj::WaitScope wait(loop);
     codec();
     versionTokens(wait);
+    damagedHint(wait);
     dispatchOutcomes(wait);
     overlappingRetries(wait);
     cancelledDelivery(loop, wait);

@@ -66,10 +66,13 @@ public:
   // Typed fakes can use read(). A bucket supplies the original bytes
   // for exact read-back. Unknown versions and sizes outside the local
   // policy need gap recovery, independently of missing or failed GETs.
+  // So does a version that is not a positive integer, which is also
+  // damaged: a faulty writer to log and count.
   struct Hint {
     std::optional<Change> change;
     bool unsupported = false;
     std::optional<std::string> bytes{};
+    bool damaged = false;
   };
   virtual kj::Promise<Hint> lookup(ChangeKey at) {
     co_return Hint{co_await read(std::move(at))};
@@ -145,10 +148,13 @@ public:
   // entry or missing clock. A pass bounds work per writer too. The
   // next pass can continue a longer expired prefix from its new first key.
   kj::Promise<void> prune(uint64_t keepMs);
+  // Damaged entries read so far, each also logged with its key.
+  uint64_t damagedEntries() const { return damaged; }
 
 private:
   ChangeBucket& bucket;
   uint32_t pageSize, pagesPerPoll;
+  uint64_t damaged = 0;
   struct Scan;
   std::unique_ptr<Scan> scan;
   kj::Promise<bool> nextPage(Scan&);
