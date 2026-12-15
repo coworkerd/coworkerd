@@ -80,7 +80,10 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
     }
     const empty = operation => step(operation, 'empty');
     barriers.observe(empty('first-open'), { ...current, trigger: 'request' });
+    barriers.observe(step('listing', 'empty/list/1'), { ...current, parent: 'empty', openAttempt: 1, offset: 0, count: 0 });
     await createCut('empty', 'empty-cut', 1n);
+    barriers.observe(empty('position-saved'), { ...current, openId: 22n, recordedTerm: 0n,
+      through: 0n, checksum: 0n, frames: 0, pageSize: 0 });
     barriers.observe(empty('shipper-prepared'), { ...current, openId: 22n, source: 'empty', frames: 0 });
     barriers.observe(empty('serve'), { ...current, openId: 22n, source: 'empty', through: 0n, pages: [] });
     barriers.observe(empty('commit'), { ...current, number: 1n, preChecksum: 0n });
@@ -107,6 +110,8 @@ async function trace(kind, { rebuild = false, prefix = false, refusal = false, o
       range('suffix', 120, 140);
       range('suffix', 105, 123);
     }
+    record('position-saved', { ...open, recordedTerm: 7n, through: prefix ? 2n : 1n,
+      checksum: prefix ? suffix.after : base.after, frames: matching ? 2 : 0, pageSize: 512 });
     const cursor = { ...open, walGeneration: 'first' };
     record('shipper-prepared', { ...cursor, source, frames: matching ? 2 : 0 });
     record('serve', { ...open, source, pages: prefix ? [c] : [a, b], through: prefix ? 2n : 1n });
@@ -208,6 +213,36 @@ test('matching image requires a cut, exact pages, next commit and no page downlo
     'cold'), /cold database touched/);
 });
 
+test('the first save names the selected endpoint independently of the serving grant', async () => {
+  for (const kind of ['process', 'host']) {
+    const events = await trace(kind, { rebuild: kind === 'host' });
+    const owner = checkRestart(events, 'shard', kind);
+    const check = rows => checkOpen(rows, owner, match);
+    check(events);
+    const save = patch => change(events, 'position-saved', e => ({ ...e, detail: { ...e.detail, ...patch } }));
+    // The selected file can predate even the last owner term.
+    const earlier = { ...base, term: 6n };
+    const earlierRows = change(save({ recordedTerm: 6n }), 'position-read', e =>
+      ({ ...e, detail: { ...e.detail, recordedTerm: 6n } }));
+    checkOpen(earlierRows, owner, { ...match, files: [earlier], position: { ...match.position, term: 6n },
+      published: { ...match.published, files: [earlier, suffix] } });
+    for (const bad of [{ recordedTerm: owner.term }, { through: 0n }, { checksum: 0n }]) {
+      assert.throws(() => check(save(bad)), /saved position/);
+    }
+    assert.throws(() => check(save({ openId: 22n })), /save open/);
+    if (kind === 'process') {
+      const verification = events.find(e => e.step.operation === 'reopen-verified');
+      const early = change(events, 'position-saved', e => ({ ...e, sequence: verification.sequence }));
+      assert.throws(() => check(early), /reopen-verified must precede position-saved/);
+    }
+    assert.throws(() => check(change(events, 'position-saved', () => [])), /expected one position-saved/);
+    for (const sequence of [1, 999]) {
+      assert.throws(() => check(change(events, 'position-saved', e => ({ ...e, sequence }))),
+        /must precede|expected one position-saved/);
+    }
+  }
+});
+
 test('an exact image still needs successful exclusive reopen on the same open', async () => {
   const events = await trace('process');
   const check = rows => checkOpen(rows, checkRestart(rows, 'shard', 'process'), match);
@@ -242,6 +277,9 @@ test('a matching position needs the selected file and its retained proof', async
   const rebuilt = await trace('process', { rebuild: true });
   const skipped = change(rebuilt, 'reopen-verified', () => []);
   const check = (rows, proof) => checkOpen(rows, checkRestart(rows, 'shard', 'process'), { ...match, endpoint: proof });
+  const read = skipped.find(e => e.step.operation === 'position-read');
+  assert.throws(() => check(change(skipped, 'position-saved', e => ({ ...e, sequence: read.sequence })), null),
+    /position-read must precede position-saved/);
   // No exclusive attempt when the retained file is already ineligible.
   for (const proof of [null, { ...endpoint, key: 'replaced' }, { ...endpoint, etag: 'v0' },
     { ...endpoint, bytes: 205 }, { ...endpoint, checksum: 0n }]) {
@@ -382,6 +420,9 @@ test('alarm reads only the needed suffix, including every byte across overlappin
   const rebuilt = await trace('process', { prefix: true, rebuild: true, ok: false });
   check(rebuilt);
   for (const rows of [events, rebuilt]) {
+    assert.throws(() => check(change(rows, 'commit', e => ({ ...e, sequence: 1 }))), /must precede/);
+    assert.throws(() => check(change(rows, 'position-saved', e =>
+      ({ ...e, detail: { ...e.detail, through: 1n, checksum: base.after } }))), /saved position/);
     assert.throws(() => check(change(rows, 'serve', e => ({ ...e, detail: { ...e.detail, through: 1n } }))),
       /reopened position/);
     assert.throws(() => check(change(rows, 'commit', e => ({ ...e, detail: { ...e.detail, preChecksum: base.after } }))),
@@ -405,6 +446,18 @@ test('same number with wrong term, wrong checksum, corrupt bytes or absent posit
     check(rebuilt);
     assert.throws(() => check(reused), /missing page bytes/);
   }
+});
+
+test('a zero record skips repair even when the bucket has since advanced', async () => {
+  const rows = await trace('process', { rebuild: true });
+  const zero = { term: 0n, through: 0n, checksum: 0n, pageSize: 0, frames: 0 };
+  const events = change(rows, 'position-read', e => ({ ...e, detail: {
+    ...e.detail, recordedTerm: 0n, through: 0n, checksum: 0n, pageSize: 0, frames: 0,
+  } }));
+  const check = input => checkOpen(input, checkRestart(input, 'shard', 'process'),
+    { ...match, position: zero, endpoint: null, local: Buffer.alloc(0) });
+  check(change(events, 'reopen-verified', () => []));
+  assert.throws(() => check(events), /repair at zero/);
 });
 
 test('a refused final write cannot advance even an internally consistent recovery history', async () => {
@@ -474,7 +527,22 @@ test('a repeated gap fails while an empty directory starts at one', async () => 
   const owner = checkRestart(events, 'shard', 'process');
   const empty = { database: 'empty', files: [], result: null, trigger: 'request',
     published: { key: 'empty-cut', term: 8n, start: 1n, files: [] } };
-  checkOpen(events, owner, empty);
+  const checkEmpty = rows => checkOpen(rows, owner, empty);
+  checkEmpty(events);
+  for (const bad of [{ recordedTerm: owner.term }, { checksum: checksum([]) }, { through: 1n }]) {
+    assert.throws(() => checkEmpty(change(events, 'position-saved', e =>
+      ({ ...e, detail: { ...e.detail, ...bad } }))), /saved position/);
+  }
+  assert.throws(() => checkEmpty(change(events, 'listing', () => [])), /empty listing/);
+  for (const bad of [{ offset: 1 }, { count: 1 }, { openAttempt: 2 }]) {
+    assert.throws(() => checkEmpty(change(events, 'listing', e =>
+      ({ ...e, detail: { ...e.detail, ...bad } }))), /empty listing/);
+  }
+  for (const sequence of [1, 999]) {
+    assert.throws(() => checkEmpty(change(events, 'listing', e => ({ ...e, sequence }))), /empty listing/);
+  }
+  assert.throws(() => checkEmpty(change(events, 'position-saved', e =>
+    [e, { ...e, step: { ...e.step, operation: 'reopen-verified' } }])), /repair at zero/);
   assert.throws(() => checkOpen(change(events, 'commit', e =>
     ({ ...e, detail: { ...e.detail, number: 2n } })), owner, empty), /next commit/);
   const check = rows => checkBroken(rows, owner, 'broken', 'gap');

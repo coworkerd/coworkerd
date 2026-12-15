@@ -197,6 +197,28 @@ function checkRefusal(events, owner, database, refusal, history, published) {
   assert.ok(published.files.every(file => file.last <= seed.detail.through), 'refused write uploaded');
 }
 
+// The serving grant labels the event. The durable record names the file
+// proving the replayed tip. A save for the first write is already too late.
+function checkSavedPosition(rows, first, written, cut, serve, tip) {
+  const saved = one(rows.filter(e => e.sequence < serve.sequence), 'position-saved');
+  ordered(cut, saved);
+  for (const e of rows) {
+    if (['position-read', 'reopen-verified'].includes(e.step.operation)) ordered(e, saved);
+  }
+  assert.equal(saved.detail.openId, serve.detail.openId, 'save open');
+  const { recordedTerm, through, checksum } = saved.detail;
+  assert.deepEqual({ term: recordedTerm, through, checksum },
+    tip ?? { term: 0n, through: 0n, checksum: 0n }, 'saved position');
+  if (!tip) {
+    // This fixture starts with a truly empty directory. A post-create
+    // listing or a failed LIST cannot establish that initial state.
+    assert.ok(rows.some(e => e.step.operation === 'listing' &&
+      first.sequence < e.sequence && e.sequence < written.sequence &&
+      e.detail.openAttempt === first.step.attempt && e.detail.offset === 0 && e.detail.count === 0),
+      'missing empty listing');
+  }
+}
+
 // The fixture captures the position and recovered local bytes separately
 // from the bucket and the node's first served view. All pages are small.
 export function checkOpen(events, owner, {
@@ -214,7 +236,7 @@ export function checkOpen(events, owner, {
   assert.equal(first.detail.trigger, trigger);
   assert.equal(client.step.attempt, first.step.attempt, 'unrelated client attempt');
   assert.ok(first.sequence > owner.sequence, 'opened before term');
-  ordered(first, cut, serve, commit);
+  ordered(serve, commit);
   // This fixture holds the completed create. Its receipt, release and
   // acknowledgement must refer to the same cut in the independent listing.
   const create = events.filter(e => e.step.case === owner.caseName && e.step.position === database &&
@@ -252,6 +274,10 @@ export function checkOpen(events, owner, {
   if (owner.kind === 'host') {
     assert.ok(!rows.some(e => ['position-read', 'reopen-verified'].includes(e.step.operation)), 'host cache probe');
   }
+  if (position?.through === 0n || !files.length) {
+    assert.ok(!rows.some(e => e.step.operation === 'reopen-verified'), 'repair at zero');
+  }
+  checkSavedPosition(rows, first, written, cut, serve, history.positions.at(-1));
   const file = files.find(f => f.last === position?.through);
   const eligible = owner.kind === 'process' && positionMatches && eligibleForRepair(file, endpoint) && local &&
     Buffer.concat(replay(files.filter(f => f.last <= position.through)).pages).equals(local);
