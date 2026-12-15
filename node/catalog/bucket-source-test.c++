@@ -561,6 +561,17 @@ struct Node: Fixture {
   }
   auto route(kj::WaitScope& wait) { return live.prepare("SITE.TEST.:443", "/asset?rev=1").wait(wait); }
   auto report() { return deploymentSummary(live.deployment(), 8, 0, {1, "digest"}).value(); }
+  void expectWatch(bool connected, uint64_t failures, std::string error = {}) {
+    auto bytes = "{" + live.statusFields() + "}";
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
+    check(live.watchConnected() == connected && json::field(root, "watchConnected").isBoolean() &&
+        json::boolean(root, "watchConnected") == connected, "incorrect watch connection state");
+    check(json::field(root, "pollFailures").getNumber() == failures, "incorrect poll failure count");
+    check(json::field(root, "watchLastError").isString() && json::text(root, "watchLastError") == error,
+        "incorrect watch error");
+  }
   void expectStatus(std::vector<std::string> residents, std::vector<std::string> failed = {}) {
     auto reads = store.reads;
     auto listings = store.directories.size();
@@ -731,6 +742,42 @@ void stoppedStartup(kj::WaitScope& wait) {
   }
 }
 
+void discoveryWatch(kj::WaitScope& wait) {
+  const auto marker = key(Marker::BUCKET);
+  for (bool failed: {false, true}) {
+    Node n(wait);
+    kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+    auto held = kj::newPromiseAndFulfiller<void>();
+    n.feed.headGate = &held.promise;
+    auto driver = n.live.run(timer, 5, 8);
+    check(!driver.poll(wait), "driver did not start");
+    auto tick = [&] {
+      n.source.now += 5;
+      timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
+      check(!driver.poll(wait), "driver stopped during discovery");
+    };
+    tick();
+    check(!n.feed.headGate, "writer discovery did not start");
+    n.expectWatch(true, 0);
+    n.store.errors[marker] = {503, {}};
+    tick();
+    n.expectWatch(false, 1, "bucket marker read failed");
+    n.store.errors.clear();
+    tick();
+    n.expectWatch(false, 1, "bucket marker read failed");
+    if (failed) n.feed.onHeads = [] { failStorage("discovery failed"); };
+    held.fulfiller->fulfill();
+    check(!driver.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED,
+        "an old discovery healed a newer outage");
+    auto failures = failed ? 2u : 1u;
+    n.expectWatch(false, failures, "bucket marker read failed");
+    n.feed.onHeads = nullptr;
+    tick();
+    n.expectWatch(true, failures);
+    check(n.live.health().status() == AvailabilityStatus::HEALTHY, "fresh poll did not clear outage");
+  }
+}
+
 void catalogTimer(kj::WaitScope& wait) {
   const auto marker = key(Marker::BUCKET);
   const auto system = key(TenantIdKey{"default", false});
@@ -764,17 +811,21 @@ void catalogTimer(kj::WaitScope& wait) {
   advance(5);
   check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED,
       "marker outage ended scheduling or passed unnoticed");
+  n.expectWatch(false, 1, "bucket marker read failed");
   paused.fulfiller->fulfill();
   check(!background.poll(wait) && n.live.health().status() == AvailabilityStatus::DEGRADED &&
       std::holds_alternative<RuntimeRequest>(n.route(wait)), "old poll healed a marker outage or lost warm service");
+  n.expectWatch(false, 1, "bucket marker read failed");
   auto before = n.feed.headReads;
   advance(5);
   check(!background.poll(wait) && n.feed.headReads == before, "read changes without a verified bucket");
+  n.expectWatch(false, 2, "bucket marker read failed");
   n.store.errors.clear();
   reads = n.store.reads[system];
   advance(5);
   check(!background.poll(wait) && n.feed.headReads > before && n.store.reads[system] > reads &&
       n.live.health().status() == AvailabilityStatus::HEALTHY, "lost deferred full recheck or recovery");
+  n.expectWatch(true, 2);
   auto late = kj::newPromiseAndFulfiller<void>();
   n.feed.headGate = &late.promise;
   advance(5);
@@ -786,6 +837,7 @@ void catalogTimer(kj::WaitScope& wait) {
   check(!late.fulfiller->isWaiting() && n.bucket.stopped() &&
       n.live.health().status() == AvailabilityStatus::STOPPED &&
       std::get<Refusal>(n.route(wait)).status == 503 && held.worker() == "site", "missed terminal marker change");
+  n.expectWatch(false, 3, "incompatible bucket");
 
   Node stopped(wait);
   auto admitted = std::get<RuntimeRequest>(stopped.route(wait));
@@ -811,6 +863,7 @@ void catalogTimer(kj::WaitScope& wait) {
   stopped.live.drain().wait(wait);
   check(std::get<Refusal>(stopped.route(wait)).status == 503 && admitted.worker() == "site",
       "shutdown admitted work or revoked a held version");
+  stopped.expectWatch(false, 0);
 }
 
 void markerChecks(kj::WaitScope& wait) {
@@ -944,12 +997,16 @@ void liveAdmission(kj::WaitScope& wait) {
   try { live.poll(8, false, false).wait(wait); } catch (const kj::Exception&) { failed = true; }
   check(failed && live.health().status() == AvailabilityStatus::DEGRADED &&
       std::holds_alternative<RuntimeRequest>(n.route(wait)), "poll failure lost warm tenant");
+  n.expectWatch(false, 1, "change poll failed");
   n.feed.outage = false;
   live.poll(8, false, false).wait(wait);
   check(live.health().status() == AvailabilityStatus::HEALTHY, "failed poll did not recover");
+  n.expectWatch(true, 1);
   n.store.errors[n.hint] = {503, {}};
   try { live.recheckDue().wait(wait); } catch (const kj::Exception&) {}
   check(live.health().failedRefreshes().contains("a"), "missed periodic failure");
+  live.poll(8, false, false).wait(wait);
+  n.expectWatch(true, 1);
   n.expectStatus({"a", "default"}, {"a"});
   n.store.publish(active("b"));
   n.source.now = 2500;
@@ -959,6 +1016,8 @@ void liveAdmission(kj::WaitScope& wait) {
   n.expectStatus({"b", "default"});
   live.invalidBucket();
   n.expectStatus({});
+  live.invalidBucket();
+  n.expectWatch(false, 2, "incompatible bucket");
   check(n.bucket.stopped(), "catalog stop left the node bucket usable");
   before = n.store.reads;
   check(live.health().status() == AvailabilityStatus::STOPPED &&
@@ -1807,6 +1866,7 @@ int main(int argc, char** argv) {
   usageAdmission(wait);
   stoppedStartup(wait);
   markerChecks(wait);
+  discoveryWatch(wait);
   catalogTimer(wait);
   delayedRefresh(wait);
   liveAdmission(wait);

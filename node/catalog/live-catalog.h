@@ -70,6 +70,7 @@ public:
   RuntimeConsumers& consumers() { return runtime; }
   const DeploymentProgress& deployment() const { return progress; }
   const Availability& health() const { return availability; }
+  bool watchConnected() const { return running() && watchLastError.empty(); }
   // Full node state only. Read on the control loop without loading or
   // touching any tenant. A withdrawn slot may still have ownership pins.
   // Only installed views have a current publication in both indexes.
@@ -87,13 +88,20 @@ public:
     // A failed recheck can leave its last verified resident in service.
     out += "],\"failedRefreshes\":[";
     for (const auto& id: availability.failedRefreshes()) append(id);
-    out += ']';
+    out += "],\"watchConnected\":";
+    out += watchConnected() ? "true" : "false";
+    out += ",\"watchLastError\":" + json::quote(watchLastError) +
+        ",\"pollFailures\":" + std::to_string(pollFailures);
     return out;
   }
 
   void invalidBucket() {
     bucket.stop();
-    availability.pollFinished(PollOutcome::INVALID_BUCKET);
+    if (availability.status() != AvailabilityStatus::STOPPED) {
+      ++pollFailures;
+      watchLastError = "incompatible bucket";
+      availability.pollFinished(PollOutcome::INVALID_BUCKET);
+    }
   }
 
   // Also bind this to the data plane's per-attempt marker callback.
@@ -115,12 +123,22 @@ public:
     KJ_REQUIRE(running() && !polling, "catalog poll unavailable");
     polling = true;
     KJ_DEFER(polling = false);
+    // Only one reader runs. A marker failure during discovery invalidates
+    // this attempt even if another tick verifies the marker before it ends.
+    const auto failuresAtStart = pollFailures;
     batch = progress.batchVersion();
     try {
       co_await reader.poll(maxEntries, discover, recheck);
-      availability.pollFinished(markerFailed ? PollOutcome::FAILED : PollOutcome::OK);
+      if (running() && !markerFailed && failuresAtStart == pollFailures) {
+        watchLastError.clear();
+        availability.pollFinished(PollOutcome::OK);
+      }
     } catch (...) {
-      availability.pollFinished(PollOutcome::FAILED);
+      if (running()) {
+        if (failuresAtStart == pollFailures && !markerFailed) watchLastError = "change poll failed";
+        ++pollFailures;
+        availability.pollFinished(PollOutcome::FAILED);
+      }
       throw;
     }
   }
@@ -147,6 +165,8 @@ public:
       } catch (const kj::Exception& error) {
         if (!running() || !isStorageFailure(error)) throw;
         markerFailed = true;
+        ++pollFailures;
+        watchLastError = "bucket marker read failed";
         availability.pollFinished(PollOutcome::FAILED);
         continue;
       }
@@ -211,6 +231,8 @@ private:
   state::ChangeReader reader;
   std::map<std::string, RefreshTicket> assigned;
   uint64_t batch = 0;
+  uint64_t pollFailures = 0;
+  std::string watchLastError;
   bool starting = false, ready = false, polling = false;
   bool driving = false, checkingResidents = false, markerFailed = false;
   kj::TaskSet tasks{*this};
