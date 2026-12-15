@@ -3059,6 +3059,32 @@ void slotHandoff(kj::WaitScope& wait) {
   }
 }
 
+// A verified snapshot can prove publication of the first held record.
+// Its suffix has the same timing as a suffix after our own create.
+void suffixAfterSnapshot(kj::WaitScope& wait) {
+  for (bool reply : {false, true}) {
+    Fake io;
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    Record second{2};
+    second.proven = true;
+    confirmed(second.send(log).wait(wait), 2);
+    confirmed(Record{3}.send(log).wait(wait), 3);
+    io.files = {{"snapshot", {1, 2, second.post, pageSize}}};
+    io.bucket.emplace_back(FileKey{db, {File::SNAPSHOT, 1, 2, old}}, "snapshot");
+    auto& trim = reply ? io.trimReply : io.evidence;
+    trim.hold = true;
+    auto answer = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!answer.poll(wait) && io.verified == 1 && trim.waiting.size() == 1);
+    KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().file.start == 3);
+    KJ_REQUIRE(io.hints.size() == 1 && io.durable.size() == (reply ? 1 : 2));
+    KJ_REQUIRE(io.streams.front().uploadedThrough == (reply ? 2 : 1));
+    trim.release();
+    KJ_REQUIRE(answer.wait(wait).databases == std::vector<Database>{db});
+    KJ_REQUIRE(io.streams.front().uploadedThrough == 3 && io.durable.empty());
+    KJ_REQUIRE(io.attempts.size() == 1);
+  }
+}
+
 void publishBeforeTrim(kj::WaitScope& wait) {
   for (auto count : {2u, 40u}) {
     for (bool reply : {false, true}) {
@@ -3111,6 +3137,10 @@ void continuationAtCapacity(kj::WaitScope& wait) {
   journal.insert(retained);
   fails(log.finish(tenantB, old, successor, first.next, 1), wait, "outstanding partner finishes");
   journal.erase(retained);
+  // Bypass the drain reservation, but still check the mark on this page.
+  io.failMarkRead = true;
+  fails(log.finish(tenantB, old, successor, first.next, 1), wait, "facet mark read failed");
+  io.failMarkRead = false;
   auto next = log.finish(tenantB, old, successor, first.next, 1).wait(wait);
   KJ_REQUIRE(next.databases == std::vector<Database>{otherTenant(1)} && !next.next.empty());
   auto last = log.finish(tenantB, old, successor, next.next, 1).wait(wait);
@@ -4794,6 +4824,7 @@ int main() {
   scanOrder(wait);
   overlappingScans(wait);
   slotHandoff(wait);
+  suffixAfterSnapshot(wait);
   publishBeforeTrim(wait);
   continuationAtCapacity(wait);
   pagedRetry(wait);
