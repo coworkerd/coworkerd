@@ -878,9 +878,13 @@ transition whenever they encounter it.
 - After an uncertain completion or conflict the owner looks up the exact name. A conflict alone proves nothing. If the object is absent the owner discards the unfinished upload. It starts another only after the store confirms the discard or says it no longer knows the upload, and a fresh lookup still finds no object.
 - Pin each range with `If-Match`. If the validator changes, discard the
   staged bytes for that file, obtain fresh evidence and start again at
-  byte zero. Apply the retry limit separately to each file. If X changes
-  while being read and Y changes during replay, both get a restart.
-  Never publish an image or merge built from mixed versions of a file.
+  byte zero. Count these restarts separately for each file key throughout
+  one attempt. Keep the counts when replaying under the same answered cut
+  or rereading inputs in the same merge pass. If X, Y and Z each change
+  once during their reads and then stay stable, restart each in turn.
+  If X changes when it has no retries left, discard the staged bytes and
+  fail the attempt even if Y and Z never changed. Never publish an image
+  or merge built from mixed versions of a file.
 - Every log carries the database checksums before and after it. They are computed in one place, by the owner, and travel with the records, so a partner packs the same small log without having the database. A database's first file starts at commit 1, and its pre-apply checksum is what the pinned specification prescribes for a file that starts there; this document adds no value of its own, and a reference file holds the case. The header's time is the wall-clock time of the file's last commit.
 - If the lookup after a conflict or a lost completion reply finds the exact file, that lookup establishes
   publication under section 4.1. The owner stops trying to complete its upload and, while its lease permits,
