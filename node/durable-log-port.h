@@ -141,6 +141,8 @@ public:
   // The sessions that peers open to this node's log, and the ones it opens to them, are on the log's loop
   // (DurableLogPeers). The control loop signs and judges their handshakes.
 
+  std::optional<data::PeerIdentity> dataPeer(const std::string& node) const;
+
   // ---- The objects ----
   // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
   // in that turn what only the node knows; everything else is judged by the log once more when the process opens the
@@ -229,6 +231,7 @@ public:
   kj::Promise<std::string> memoryJson(size_t reportedAlarms, size_t scheduledAlarms);
 
 private:
+  friend class data::NodeFinishReceiver;
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   friend struct DurableLogChannelTest;
   using ObjectKey = std::tuple<std::string, std::string, uint64_t, uint64_t>;  // namespace, object, data and shard epoch

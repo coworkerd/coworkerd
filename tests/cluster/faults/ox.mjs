@@ -196,9 +196,71 @@ function checkBucketInputs(port, bucket, accessKey, secretKey, list) {
   }
 }
 
-// Exercise a local partner that must finish an older OPEN before taking
-// over. Each input is a real one-page SQLite commit with a distinct view.
-export async function oxTakeover(binary, keys, { port, bucket, accessKey, secretKey, list, signal }) {
+// The two processes share only the fixture inputs. Use a fresh session
+// key per run. Neither the object client nor RPC gets a public endpoint.
+async function remoteTakeover(binary, cwd, settings, signal) {
+  const { randomBytes } = await import('node:crypto');
+  const { writeFile } = await import('node:fs/promises');
+  const config = { keys: [{ id: 'test', secret: randomBytes(32).toString('hex') }] };
+  await writeFile(resolve(cwd, 'peer.json'), JSON.stringify(config), { mode: 0o600, flag: 'wx' });
+
+  const children = [];
+  const limit = AbortSignal.timeout(60000);
+  const stop = signal ? AbortSignal.any([signal, limit]) : limit;
+  function launch(mode, input) {
+    const child = spawn(resolve(binary), [mode], {
+      cwd, signal: stop, env: { PATH: process.env.PATH }, stdio: ['pipe', 'pipe', 'inherit'],
+    });
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const close = new Promise(resolve => child.once('close', resolve));
+    const failure = new Promise((_, reject) => {
+      child.once('error', reject);
+      child.stdin.once('error', reject);
+    });
+    // Capture early failure even while the other process is sending.
+    failure.catch(() => {});
+    children.push({ child, close });
+    child.stdin.write(input);
+    return {
+      async line() {
+        for (;;) {
+          const next = await Promise.race([lines.next(), failure]);
+          assert.ok(!next.done, mode + ' closed before its receipt');
+          if (!next.value.startsWith('[peer-auth] ') && !next.value.startsWith('[do-log] ')) return next.value;
+        }
+      },
+      send: value => child.stdin.write(value + '\n'),
+      async done() {
+        child.stdin.end();
+        assert.equal(await Promise.race([close, failure]), 0, mode + ' failed');
+      },
+    };
+  }
+
+  try {
+    const candidate = launch('data-port-remote', settings);
+    const cluster = await candidate.line();
+    assert.match(cluster, /^[0-9a-f]{32}$/);
+    for (const attempt of ['registration', 'disconnect', 'admission', 'lost', 'retry']) {
+      const holder = launch('data-port-holder', settings + cluster + '\n' + attempt + '\n');
+      const port = await holder.line();
+      assert.match(port, /^[0-9]{1,5}$/);
+      assert.ok(Number(port) > 0 && Number(port) <= 65535);
+      candidate.send(port);
+      if (attempt !== 'retry') assert.equal(await candidate.line(), 'retry');
+      else await candidate.done();
+      await holder.done();
+    }
+  } finally {
+    for (const { child } of children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+    await Promise.all(children.map(({ close }) => close));
+  }
+}
+
+// Each input is a real one-page SQLite commit with a distinct view.
+export async function oxTakeover(binary, keys, { port, bucket, accessKey, secretKey, list, signal, remote = false }) {
   signal?.throwIfAborted();
   checkBucketInputs(port, bucket, accessKey, secretKey, list);
   const { DatabaseSync } = await import('node:sqlite');
@@ -223,14 +285,19 @@ export async function oxTakeover(binary, keys, { port, bucket, accessKey, secret
       }
     }
 
-    const child = spawn(resolve(binary), ['data-port-finish'], {
-      cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', 'ignore', 'inherit'],
-    });
-    const [[code]] = await Promise.all([
-      once(child, 'close'),
-      pipeline([[port, bucket, accessKey, secretKey, ''].join('\n')], child.stdin),
-    ]);
-    assert.equal(code, 0, 'partner takeover failed');
+    const settings = [port, bucket, accessKey, secretKey, ''].join('\n');
+    if (remote) {
+      await remoteTakeover(binary, cwd, settings, signal);
+    } else {
+      const child = spawn(resolve(binary), ['data-port-finish'], {
+        cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', 'ignore', 'inherit'],
+      });
+      const [[code]] = await Promise.all([
+        once(child, 'close'),
+        pipeline([settings], child.stdin),
+      ]);
+      assert.equal(code, 0, 'partner takeover failed');
+    }
     for (const [id, value] of cases) {
       const db = new DatabaseSync(resolve(cwd, id + '.sqlite'), { readOnly: true });
       try {
@@ -250,6 +317,7 @@ export async function oxTakeover(binary, keys, { port, bucket, accessKey, secret
   // grammar. A second, legacy log anywhere in the bucket fails the check.
   const setup = new Set(['cluster/bucket', 'namespaces/' + namespaceId, 'nodes/owner/durable-usage',
     'members/owner/00000000000000000001', 'members/owner/epochs/00000000000000000001']);
+  if (remote) setup.add('nodes/peer/durable-usage');
   const records = rows.filter(row => !setup.has(row.key));
   const shard = { namespaceId, shard: 3 };
   const old = { generation: 1, term: '1' };

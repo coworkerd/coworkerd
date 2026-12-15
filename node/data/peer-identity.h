@@ -12,6 +12,7 @@ namespace coworkerd::data {
 struct PeerIdentity {
   state::MemberFeatures registration;
   uint64_t epoch = 0;
+  bool operator==(const PeerIdentity&) const = default;
 
   bool matches(const state::Bucket& expected, std::string_view node) const {
     return epoch != 0 && !node.empty() && registration.role == state::MemberFeatures::NODE &&

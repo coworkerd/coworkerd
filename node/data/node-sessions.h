@@ -5,6 +5,8 @@
 #include "../membership.h"
 #include "../peer-session-pool.h"
 
+namespace coworkerd { struct DurableLogChannelTest; }
+
 namespace coworkerd::data {
 
 // The log loop owns this binding for one registration. Outbound data calls
@@ -70,6 +72,7 @@ public:
   }
 
 private:
+  friend struct ::coworkerd::DurableLogChannelTest;
   struct Binding {
     state::Bucket expected;
     Member local;

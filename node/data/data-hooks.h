@@ -15,6 +15,7 @@ namespace catalog { class NamespaceDispatch; class TenantAccess; }
 namespace data {
 
 class NodeGrant;
+class NodeFinishReceiver;
 class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
@@ -30,6 +31,11 @@ struct NodeRecovery {
   OpenScratch& scratch;
 };
 
+// A synchronous lookup of an already admitted member on CONTROL.
+// Missing evidence disables peer calls. The shared reader stops the
+// node on a confirmed cluster mismatch.
+using PeerLookup = std::function<std::optional<state::MemberFeatures>(const state::NodeRegistration&)>;
+
 // Install once on CONTROL before the port starts. XW owns the shared
 // marker store, dispatch and tenant catalog until the port has stopped.
 struct DataHooks {
@@ -38,6 +44,7 @@ struct DataHooks {
   catalog::NamespaceDispatch& dispatch;
   catalog::TenantAccess& tenants;
   NodeRecovery recovery;
+  PeerLookup lookup = {};
 };
 
 struct NodeControl {
@@ -47,6 +54,7 @@ struct NodeControl {
   AlarmSchedule& alarms;
   DurableLogPort& port;
   NodeRecovery recovery;
+  PeerLookup lookup = {};
   // One node account across grants, databases and membership rotations.
   std::shared_ptr<NodeUploadBudget> uploads = {};
   std::shared_ptr<const OwnerInventory> retained = {};

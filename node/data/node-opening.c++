@@ -87,6 +87,9 @@ kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim
     return live() && canAcquire(proposal) && !stopped(proposal) && !fenced(proposal);
   };
   auto& bucket = node->peers.bucket();
+  if (node->lookup) {
+    transport.resolve = [this](const std::string& id) { return node->port.dataPeer(id); };
+  }
   auto hooks = transport.bind(proposal, bucket, [&](const TermRecord& candidate) {
     return proposal == candidate && current();
   }, [&, registry = claim.revocations](Shard scope, Term from, Term to, std::string cursor)
@@ -631,8 +634,12 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
         std::move(budget), nullptr});
     std::shared_ptr<OwnerDelivery> outbound;
     if (!held->winner.partners.empty()) {
+      auto resolve = peer;
+      if (access->node->lookup) {
+        resolve = [node = access->node](const std::string& id) { return node->port.dataPeer(id); };
+      }
       outbound = std::make_shared<OwnerDelivery>(db, held->winner, access->node->peers.bucket(),
-          OwnerDelivery::Hooks{peer, current,
+          OwnerDelivery::Hooks{std::move(resolve), current,
         [node = access->node](std::shared_ptr<const OwnerTransfer> request) {
           return node->port.transfer(std::move(request));
         },

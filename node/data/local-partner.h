@@ -2,6 +2,7 @@
 
 #include "control-peers.h"
 #include "partner-disk.h"
+#include "peer-identity.h"
 #include "partner-publication.h"
 #include "state/namespaces.h"
 
@@ -16,6 +17,8 @@ struct PartnerAuthority {
   SessionStart start;
   state::NamespaceRegistration registration;
   std::shared_ptr<NamespaceRevocations> revocations;
+  // Only the initial check is on behalf of a remote requester.
+  std::optional<PeerIdentity> requester = {};
 };
 
 struct LocalFinish {
@@ -26,6 +29,19 @@ struct LocalFinish {
   std::string cursor;
   uint32_t limit;
   std::weak_ptr<const uint8_t> attempt;
+
+  // Only a remote caller has a socket and two membership lifetimes.
+  // Neither an unanswered mailbox call nor a newly identical member
+  // table proves that the original requester is still connected.
+  struct Origin {
+    PeerRegistrations::Pair registrations;
+    std::weak_ptr<const uint8_t> connection;
+  };
+  std::optional<Origin> origin = std::nullopt;
+  bool requested() const {
+    return !attempt.expired() && (!origin ||
+        (origin->registrations.current() && !origin->connection.expired()));
+  }
 };
 
 // One per LOG loop. All candidates use the same fence decisions, worker,

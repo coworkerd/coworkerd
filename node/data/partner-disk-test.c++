@@ -5,6 +5,7 @@
 #include "ox-local.h"
 #include "partner-publication.h"
 #include "../durable-log.h"
+#include "../durable-log-port.h"
 
 #include <capnp/message.h>
 #include <filesystem>
@@ -272,14 +273,16 @@ std::vector<Commit> inputs() {
 // Seed the former partner's two durable commits before the port starts.
 // Inspect the recovered position only after the port and worker have ended.
 void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStore& objects,
-    uint64_t format, bool seed) {
+    uint64_t format, bool seed, bool remote) {
   auto fs = kj::newDiskFilesystem();
   auto path = fs->getCurrentPath().evalNative(root.c_str()).eval("partner-records");
   auto dir = fs->getRoot().openSubdir(path, seed ? kj::WriteMode::CREATE : kj::WriteMode::MODIFY);
   PartnerFiles disk(*dir);
   if (seed) {
+    auto source = old;
+    if (remote) source.partners = {"peer"};
     KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::TERM}),
-        encodeTerm(old, format)).wait(wait).created);
+        encodeTerm(source, format)).wait(wait).created);
     makeLocatorStore(objects, [] { return true; })->createLocator(termLocator(old)).wait(wait);
     KJ_REQUIRE(objects.createOnce(key(EpochKey{shard, old.number, EpochKey::START}),
         encodeStart(Start::OPEN, format)).wait(wait).created);
@@ -301,13 +304,17 @@ void takeoverJournal(kj::WaitScope& wait, std::filesystem::path root, ObjectStor
     for (auto& entry: inputs()) {
       auto row = disk.lookup({entry.database, shard.number, previous, 2});
       KJ_REQUIRE(row.has_value() && row->uploadedThrough == 2 && !row->firstRetained);
+      reject([&] { disk.append(entry, true, 12); });
+      ++entry.number;
+      entry.preChecksum = entry.postChecksum;
+      reject([&] { disk.append(entry, false, 13); });
     }
   }
 }
 
 void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant,
     BucketMembers& members, uint64_t format, std::shared_ptr<NamespaceRevocations> registry,
-    unsigned& pins, bool retry, FinishProbe& probe) {
+    unsigned& pins, bool retry, FinishProbe& probe, DurableLogPort* remote, const std::string& cluster, bool withdrew) {
   auto& wait = io.waitScope;
   auto records = inputs();
   NodeClaim claim{registry, [&](const TermRecord& value) { return value != next; }};
@@ -346,7 +353,19 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
       }
       if (++page == 2 && !retry) KJ_FAIL_REQUIRE("lost last partner page");
     }};
-  if (!retry) {
+  if (remote) {
+    auto target = remote->dataPeer("peer").value();
+    KJ_REQUIRE(target.registration.clusterId == cluster && target.registration.known.contains("fixture"));
+    finish.afterLocal = [](const PartnerPage&) -> kj::Promise<void> { KJ_FAIL_REQUIRE("local answer"); };
+    auto wrong = next;
+    wrong.number = 3;
+    auto call = std::make_shared<const FinishTransfer>(FinishTransfer{wrong, target, previous, {}, {}});
+    auto refused = kj::runCatchingExceptions([&] { remote->finishPage(call).wait(wait); });
+    KJ_REQUIRE(refused != kj::none && !pins && !terms.start(shard, next.number).wait(wait));
+    if (!retry) {
+      for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
+    }
+  } else if (!retry) {
     // Each acquire reads the marker for the term, then LOG consults
     // CONTROL for the partner page. A matching namespace id alone is
     // insufficient. A failed deletion read cannot authorize the page.
@@ -398,11 +417,15 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
     }
   }
   auto result = grant.acquire(members, claim, finish, next).wait(wait);
-  KJ_REQUIRE(page == 2 && result.required == 1 && result.received == unsigned(retry) &&
+  KJ_REQUIRE(page == (remote ? 0 : 2) && result.required == 1 && result.received == unsigned(retry) &&
       terms.latest(shard).wait(wait) == next && pins == unsigned(retry) && locators == unsigned(retry));
   auto start = terms.start(shard, next.number).wait(wait);
   if (!retry) {
     KJ_REQUIRE(result.status == Takeover::WAITING && !start);
+    if (withdrew) {
+      for (size_t i = 0; i < records.size(); ++i) checkHint(i, previous, 2, false).wait(wait);
+    }
+    checkHint(0, nextTerm, 0, !withdrew).wait(wait);
     checkHint(1, nextTerm, 0, false).wait(wait);
     return;
   }

@@ -36,8 +36,34 @@ original proposal retries. Both successor hints must precede the locator
 and OPEN. Each first open follows the previous cut and replays both LTX
 files. The resulting image must match the original frame. SQLite checks integrity and
 reads 42 and 49. The caller receives the parsed data keys, including both
-locators. The process and bucket stay live. Remote sessions are exercised
-separately by `data-node-sessions`.
+locators. The process and bucket stay live.
+
+## Takeover from another process
+
+Pass `remote: true` to `oxTakeover` on a separate new bucket. This runs
+one candidate and starts a fresh holder process for each attempt. The
+candidate seeds the holder's journal before starting the first holder.
+Only the holder opens it during takeover. Each process has its own
+CONTROL and LOG loops. The fixture supplies fixed admitted registrations,
+test generation 2 and a temporary peer key. It uses signed loopback
+CONNECT and the existing DataPeer protocol. It leaves daemon startup and
+the advertised generation unchanged.
+
+Each holder first rejects a request for a successor absent from the
+bucket. On the real proposal, the first three holders respectively
+replace the original registration, drop the connection lifetime and
+withdraw admission while LOG waits for its final check on CONTROL.
+None may fence the old term, publish its hints or vote. Each next
+process reopens the journal to verify the absence of the fence.
+
+The fourth holder loses its last reply after uploading both roots.
+The candidate must have just the first successor hint and no OPEN.
+It stops its log loop. The fifth holder checks the durable fence and
+both uploaded positions, then attempts a duplicate and a later append
+under the old term. Both must fail. The original proposal retries over
+a new session, records both hints before the locator and OPEN, and
+passes the same first-open, SQL, integrity and complete bucket listing
+checks as the local case.
 
 ## First open on a disposable bucket
 

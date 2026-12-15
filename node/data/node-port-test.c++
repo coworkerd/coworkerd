@@ -1,5 +1,6 @@
 #include "node-partners.h"
 #include "node-finish.h"
+#include "node-inbound.h"
 #include "local-partner.h"
 #include "node-opening.h"
 #include "partner-files.h"
@@ -921,11 +922,283 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
 
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
-void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed);
+void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
 void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
-    uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&);
+    uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&, DurableLogPort* remote, const std::string& cluster, bool withdrew = false);
+
+// Only on the isolated process fixture. No node advertises a new
+// generation until the cluster-wide switch.
+void selectFixtureGeneration(DurableLogPort&);
+
+namespace {
+const Member holder{"peer", 6};
+const auto holderRoot = std::filesystem::path("holder");
+
+PeerLookup admittedPeer(const state::Bucket& bucket, state::NodeRegistration expected) {
+  return [bucket, expected](const state::NodeRegistration& key) -> std::optional<state::MemberFeatures> {
+    if (key != expected) return std::nullopt;
+    return state::MemberFeatures{expected.nodeId, bucket.clusterId, {"fixture"}};
+  };
+}
+
+void receiverAdmission(DurableLogPort& port, DurableShards& shards, const state::Bucket& bucket,
+    std::shared_ptr<NamespaceRevocations> registry, MemberTable peers, PeerLookup& lookup) {
+  struct Receiver final: NodeFinishReceiver {
+    using NodeFinishReceiver::NodeFinishReceiver;
+    bool valid() const { return current(); }
+  };
+  bool connected = true;
+  DataConnection input{bucket, self, {{holder.nodeId, bucket.clusterId, {"fixture"}}, holder.nodeEpoch},
+      "two", {2, 2}, 1, [&] { return connected; }, {}, {},
+      [](FinishRequest) -> kj::Promise<bool> { KJ_UNREACHABLE; }, {}, [] {}};
+  auto reject = [&](DataConnection value, std::string instance) {
+    auto error = kj::runCatchingExceptions([&] {
+      Receiver invalid(port, shards, instance, registry, std::move(value));
+    });
+    KJ_REQUIRE(error != kj::none, "unverified peer registration");
+  };
+
+  auto wrong = input;
+  wrong.instance = "other";
+  reject(wrong, "one");
+  reject(input, "other");
+  wrong = input;
+  ++wrong.remote.epoch;
+  reject(wrong, "one");
+  wrong = input;
+  wrong.generations = {3, 3};
+  reject(wrong, "one");
+  wrong = input;
+  wrong.remote.registration.known.clear();
+  reject(wrong, "one");
+  wrong = input;
+  wrong.expected.clusterId.front() = bucket.clusterId.front() == '0' ? '1' : '0';
+  wrong.remote.registration.clusterId = wrong.expected.clusterId;
+  reject(wrong, "one");
+  KJ_REQUIRE(port.dataPeer(holder.nodeId) == input.remote && !port.dataPeer(self.nodeId));
+  // The lookup can stop admitting an otherwise unchanged member.
+  // Discard an old receiver and reject a new one in that interval.
+  auto originalLookup = lookup;
+  for (auto variant: {"tool", "cluster", "name", "missing"}) {
+    Receiver active(port, shards, "one", registry, input);
+    lookup = [&, variant = std::string_view(variant)](const state::NodeRegistration& key) {
+      auto result = originalLookup(key);
+      KJ_REQUIRE(result.has_value());
+      if (variant == "tool") result->role = state::MemberFeatures::TOOL;
+      if (variant == "cluster") result->clusterId = wrong.expected.clusterId;
+      if (variant == "name") result->memberId = self.nodeId;
+      if (variant == "missing") result.reset();
+      return result;
+    };
+    KJ_REQUIRE(!port.dataPeer(holder.nodeId) && !active.valid());
+    reject(input, "one");
+    lookup = originalLookup;
+  }
+  for (std::string invalid: {"0", "06", "6a", "7", "18446744073709551616"}) {
+    auto changed = peers;
+    changed.members.at(holder.nodeId).epoch = invalid;
+    port.setMembers(changed);
+    KJ_REQUIRE(!port.dataPeer(holder.nodeId));
+  }
+  auto restarted = peers;
+  restarted.members.at(holder.nodeId).instance = "restarted";
+  port.setMembers(restarted);
+  KJ_REQUIRE(!port.dataPeer(holder.nodeId));
+  port.setMembers(peers);
+  connected = false;
+  reject(input, "one");
+  connected = true;
+
+  // A removal and return to the same fields can be coalesced before
+  // LOG sees either one. The old connection must still lose authority.
+  for (auto id: {self.nodeId, holder.nodeId}) {
+    Receiver original(port, shards, "one", registry, input);
+    KJ_REQUIRE(original.valid());
+    auto other = peers;
+    other.members.at(id).address += "-changed";
+    port.setMembers(other);
+    port.setMembers(peers);
+    KJ_REQUIRE(!original.valid(), "reused disconnected registration");
+    Receiver replacement(port, shards, "one", registry, input);
+    KJ_REQUIRE(replacement.valid());
+    connected = false;
+    KJ_REQUIRE(!replacement.valid());
+    connected = true;
+    replacement.disconnect();
+    KJ_REQUIRE(!replacement.valid());
+  }
+}
+
+void connectHolder(DurableLogPort& port) {
+  std::string endpoint;
+  std::getline(std::cin, endpoint);
+  KJ_REQUIRE(!endpoint.empty() && endpoint.find_first_not_of("0123456789") == std::string::npos);
+  MemberTable peers;
+  peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
+  peers.members["peer"] = {"peer", "127.0.0.1:" + endpoint, "6", 2, "active", 0, 0, 1, "two", 0, 2};
+  port.setMembers(peers);
+  selectFixtureGeneration(port);
+}
+
+// The holder and candidate run in separate processes. Only the holder
+// owns the old journal. Its RPC loop asks the same port as local finish.
+struct Holder final: kj::HttpService {
+  kj::HttpHeaderTable headers;
+  PeerAuth& auth;
+  DurableLogPort& port;
+  DurableShards& shards;
+  ObjectStore& objects;
+  state::Bucket bucket;
+  std::shared_ptr<NamespaceRevocations> registry;
+  std::string phase;
+  MemberTable members;
+  std::function<void()> beforeCheck;
+  unsigned checks = 0;
+  bool admitted = true;
+  bool withdrawing() const { return phase == "registration" || phase == "disconnect" || phase == "admission"; }
+  unsigned pages = 0;
+  unsigned denied = 0;
+
+  Holder(PeerAuth& auth, DurableLogPort& port, DurableShards& shards, ObjectStore& objects, state::Bucket bucket,
+      std::shared_ptr<NamespaceRevocations> registry, std::string phase, MemberTable members)
+      : auth(auth), port(port), shards(shards), objects(objects), bucket(std::move(bucket)),
+        registry(std::move(registry)), phase(std::move(phase)), members(std::move(members)) {}
+
+  class Receiver final: public NodeFinishReceiver {
+  public:
+    Receiver(Holder& owner, DataConnection connection)
+        : NodeFinishReceiver(owner.port, owner.shards, "two", owner.registry, std::move(connection)), owner(owner) {}
+
+  private:
+    Holder& owner;
+
+    kj::Promise<PartnerPage> readPage(FinishRequest request, std::string cursor, uint32_t limit) override {
+      auto& count = owner.pages;
+      KJ_REQUIRE(request.shard == scope && request.partner == holder.nodeId &&
+          request.sender == self && request.instance == "one" && cursor.empty() == !count);
+      if (request.successor.number == 2 && owner.withdrawing()) {
+        // The sender was current when the term reader ran. Withdraw it
+        // during LOG's last round trip to CONTROL, just before acceptance.
+        owner.beforeCheck = [this] {
+          if (++owner.checks != 2) return;
+          if (owner.phase == "disconnect") {
+            disconnect();
+          } else if (owner.phase == "admission") {
+            owner.admitted = false;
+          } else {
+            auto removed = owner.members;
+            removed.members.erase(self.nodeId);
+            owner.port.setMembers(removed);
+            owner.port.setMembers(owner.members);
+          }
+        };
+      }
+      KJ_DEFER(owner.beforeCheck = {});
+      auto page = co_await NodeFinishReceiver::readPage(std::move(request), std::move(cursor), limit);
+      KJ_REQUIRE(count < 2 && page.databases.size() == 1 && page.next.empty() == bool(count) &&
+          page.databases.front().object.objectId.back() == (count ? 'd' : 'b'));
+      if (++count == 2) {
+        auto first = "0000000000000003" + std::string(48, 'b');
+        auto hint = co_await owner.objects.get(key(AlarmHint{scope, first, {WRITE_GENERATION, 2}, 0, 0}));
+        KJ_REQUIRE(hint.status == 200 && hint.bytes == state::formatOnlyBody(owner.bucket.format));
+        if (owner.phase == "lost") KJ_FAIL_REQUIRE("lost last remote page");
+      }
+      co_return page;
+    }
+  };
+
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response&) override { KJ_UNREACHABLE; }
+
+  kj::Promise<void> connect(kj::StringPtr host, const kj::HttpHeaders& request,
+      kj::AsyncIoStream& stream, ConnectResponse& response, kj::HttpConnectSettings) override {
+    KJ_REQUIRE(host == "coworkerd-peer" && peerHeader(request, "x-coworkerd-peer-protocol") == "2" &&
+        peerHeader(request, "x-coworkerd-peer-purpose") == PEER_PURPOSE_DURABLE_LOG);
+    auto verified = auth.verify(request, "CONNECT", host);
+    KJ_REQUIRE(verified.refusal.empty() && !verified.keyTag.empty());
+    kj::HttpHeaders accepted(headers);
+    accepted.addPtrPtr("X-Coworkerd-Peer-Protocol", "2");
+    auth.addConnectCapabilities(accepted, verified.connect, PeerAuth::ConnectDirection::RESPONSE, 0);
+    response.accept(200, "OK", accepted);
+
+    // One fixed, independently supplied membership view for this case.
+    auto source = port.dataPeer(self.nodeId);
+    KJ_REQUIRE(source.has_value());
+    DataConnection connection{bucket, holder, std::move(*source),
+      "one", {2, 2}, 1, [] { return true; }, {}, {},
+      [this](FinishRequest proof) -> kj::Promise<bool> {
+        KJ_REQUIRE(proof.sender == self && proof.partner == holder.nodeId);
+        if (proof.successor.number == 3) ++denied;
+        return true;
+      }, {}, [] {}};
+    auto receiver = kj::heap<Receiver>(*this, std::move(connection));
+    auto& session = *receiver;
+    RpcMessageCounts messages;
+    CoarseTwoPartyServer server(rpc::DataPeer::Client(kj::mv(receiver)));
+    KJ_DEFER(session.disconnect());
+    co_await server.accept(stream, &messages);
+  }
+};
+
+void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig config,
+    state::Bucket bucket, Reader& reader, Catalog& catalog, std::shared_ptr<NamespaceRevocations> registry,
+    catalog::NamespaceDispatch& dispatch, std::string phase) {
+  auto& wait = io.waitScope;
+  auto& network = io.provider->getNetwork();
+  auto& timer = io.provider->getTimer();
+  if (phase == "retry") {
+    takeoverJournal(wait, holderRoot, objects, bucket.format, false, true);
+  } else {
+    auto files = kj::newDiskFilesystem();
+    auto dir = files->getCurrent().openSubdir(kj::Path({"holder", "partner-records"}), kj::WriteMode::MODIFY);
+    PartnerFiles journal(*dir);
+    KJ_REQUIRE(!journal.fenced(scope, {WRITE_GENERATION, 1}), "withdrawn sender fenced the old term");
+  }
+  Holder* active = nullptr;
+  xs::SetupStore<ObjectStore> markers(objects);
+  state::MemberFeatures member{holder.nodeId, bucket.clusterId, {}};
+  auto marker = [&]() -> kj::Promise<void> {
+    if (active && active->beforeCheck) active->beforeCheck();
+    KJ_REQUIRE(!(co_await xs::check(markers, state::Access::READ, member)));
+  };
+  reader.bucket = &objects;
+  auto lease = std::make_shared<NodeLease>(60000, 5000);
+  lease->begin(holder.nodeEpoch);
+  KJ_REQUIRE(lease->settled(lease->sent(holder.nodeEpoch, false, 0, 0), true));
+  coworkerd::MembershipView membership;
+  membership.conditionalPutAtomic = "true";
+  membership.epoch = std::to_string(holder.nodeEpoch);
+  DurableShards shards({holder.nodeId}, config, network, timer, membership, [] { return false; });
+  auto root = std::filesystem::absolute(holderRoot);
+  AlarmSchedule alarms({holder.nodeId, root, {}}, config, network, timer, membership, {});
+  OpenScratch scratch(8u << 20, 4u << 20);
+  PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
+  DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {}, {&auth});
+  auto lookup = admittedPeer(bucket, {self.nodeId, "one", self.nodeEpoch});
+  bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
+      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; }});
+  port.start(holder.nodeEpoch).wait(wait);
+  MemberTable peers;
+  peers.members["owner"] = {"owner", "a", "1", 1, "active", 0, 0, 1, "one", 0, 2};
+  peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
+  port.setMembers(peers);
+  Holder service(auth, port, shards, objects, bucket, registry, phase, peers);
+  active = &service;
+  KJ_DEFER(active = nullptr);
+  kj::HttpServer server(timer, service.headers, service);
+  auto listener = network.parseAddress("127.0.0.1", 0).wait(wait)->listen();
+  std::cout << listener->getPort() << std::endl;
+  auto stream = timer.timeoutAfter(15 * kj::SECONDS, listener->accept()).wait(wait);
+  timer.timeoutAfter(25 * kj::SECONDS, server.listenHttp(kj::mv(stream))).wait(wait);
+  KJ_REQUIRE(service.denied == 1 && !catalog.pins);
+  if (service.withdrawing()) { KJ_REQUIRE(!service.pages && service.checks == 2); }
+  else KJ_REQUIRE(service.pages == 2);
+  KJ_REQUIRE(port.stop(0).wait(wait));
+}
+}  // namespace
 
 void nodePortTest(std::string_view mode) {
+  const bool remote = mode == "data-port-remote";
   bool bucket = mode != "data-port";
   bool race = mode == "data-port-race";
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
@@ -961,7 +1234,21 @@ void nodePortTest(std::string_view mode) {
     config.endpoint = "unused";
   }
   ObjectStore objects(config, network, timer);
-  auto expected = state::newBucket(xs::FORMAT);
+  auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
+  Reader namespaces;
+  Catalog catalog;
+  auto registry = std::make_shared<NamespaceRevocations>();
+  catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
+  if (mode == "data-port-holder") {
+    std::getline(std::cin, expected.clusterId);
+    std::string round;
+    std::getline(std::cin, round);
+    KJ_REQUIRE(expected.clusterId.size() == 32 &&
+        (round == "registration" || round == "disconnect" || round == "admission" ||
+          round == "lost" || round == "retry"));
+    runHolder(io, objects, config, expected, namespaces, catalog, registry, dispatch, round);
+    return;
+  }
   state::MemberFeatures member{"owner", expected.clusterId, {}};
   if (bucket) {
     Exclusive exclusion;
@@ -970,16 +1257,12 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(!xs::setup(setup, member).wait(wait));
   }
   xs::SetupStore<ObjectStore> reader(objects);
-  Reader namespaces;
   Receipts receipts{expected};
   if (bucket) {
     auto name = state::key(state::NamespaceKey{scope.namespaceId, false});
     KJ_REQUIRE(objects.createOnce(name, state::encodeRegistration(namespaces.record)).wait(wait).created);
     namespaces.bucket = &objects;
   }
-  Catalog catalog;
-  auto registry = std::make_shared<NamespaceRevocations>();
-  catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
   auto lease = std::make_shared<NodeLease>(60000, 5000);
   coworkerd::MembershipView membership;
   membership.conditionalPutAtomic = "true";
@@ -1004,6 +1287,10 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
+  auto lookup = admittedPeer(expected, {holder.nodeId, "two", holder.nodeEpoch});
+  if (!bucket || remote) {
+    hooks.lookup = [&](const state::NodeRegistration& key) { return lookup(key); };
+  }
   {
     DurableLogPort blocked({"owner", "one", root, {}}, config, timer, membership, lease, {});
     bindDataHooks(shards, blocked, alarms, hooks);
@@ -1033,7 +1320,12 @@ void nodePortTest(std::string_view mode) {
     files.trim({db, scope.number, term, 1}, true, 1);
     std::filesystem::rename(saved, covered);
   }
-  PeerAuth auth({}, "owner", timer);
+  if (remote) {
+    KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
+    takeoverJournal(wait, holderRoot, objects, expected.format, true, true);
+    std::cout << expected.clusterId << std::endl;
+  }
+  PeerAuth auth(remote ? PeerAuthConfig{"peer.json", 30000} : PeerAuthConfig{}, "owner", timer);
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
       config, timer, membership, lease, DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
@@ -1076,7 +1368,8 @@ void nodePortTest(std::string_view mode) {
     peers.members["peer"] = {"peer", "b", "6", 2, "active", 0, 0, 1, "two", 0, 2};
     port.setMembers(peers);
     TermRecord proposal{scope, 2, self, "wrong", std::string(32, 'd'), "timeout", 2, Member{"prior", 1}, 1, {}, 0};
-    PeerIdentity destination{{"peer", expected.clusterId, {}}, 6};
+    receiverAdmission(port, shards, expected, registry, peers, lookup);
+    auto destination = port.dataPeer("peer").value();
     auto ask = [&] {
       return port.finishPage(std::make_shared<const FinishTransfer>(
           FinishTransfer{proposal, destination, term, {}, {}}));
@@ -1088,13 +1381,25 @@ void nodePortTest(std::string_view mode) {
     auto removed = kj::runCatchingExceptions([&] { ask().wait(wait); });
     KJ_REQUIRE(KJ_ASSERT_NONNULL(removed).getDescription().contains("unregistered finish destination"));
   }
-  if (mode == "data-port-finish") {
+  if (remote || mode == "data-port-finish") {
     auto members = registerOwner(wait, objects, expected.format);
-    takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe);
+    if (remote) {
+      for (unsigned stage = 0; stage < 3; ++stage) {
+        connectHolder(port);
+        takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins,
+            false, namespaces.probe, &port, expected.clusterId, true);
+        port.setMembers(membership);
+        std::cout << "retry" << std::endl;
+      }
+      connectHolder(port);
+    }
+    takeoverTest(io, objects, *grant, members, expected.format, registry, catalog.pins, false, namespaces.probe,
+        remote ? &port : nullptr, expected.clusterId);
     KJ_REQUIRE(port.stop(0).wait(wait));
     grant.reset();
     instance = nullptr;
-    takeoverJournal(wait, root, objects, expected.format, false);
+    if (remote) std::cout << "retry" << std::endl;
+    else takeoverJournal(wait, root, objects, expected.format, false);
     // Keep this membership epoch and the exact winning proposal. Replace
     // the entire log loop and reopen the worker's private journal.
     DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
@@ -1102,7 +1407,9 @@ void nodePortTest(std::string_view mode) {
     bindDataHooks(replacement, nextPort, alarms, hooks);
     nextPort.start(1).wait(wait);
     auto fresh = replacement.dataGrant(scope).wait(wait);
-    takeoverTest(io, objects, *fresh, members, expected.format, registry, catalog.pins, true, namespaces.probe);
+    if (remote) connectHolder(nextPort);
+    takeoverTest(io, objects, *fresh, members, expected.format, registry, catalog.pins, true, namespaces.probe,
+        remote ? &nextPort : nullptr, expected.clusterId);
     KJ_REQUIRE(nextPort.stop(0).wait(wait));
     return;
   }

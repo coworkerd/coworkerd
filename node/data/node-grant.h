@@ -135,6 +135,7 @@ public:
   void release(Term term);
 
 private:
+  friend class NodeFinishReceiver;
   friend class NodePartners;
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
       std::function<void()> displaced = {}) const;

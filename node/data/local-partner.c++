@@ -74,13 +74,14 @@ kj::Promise<PartnerPage> LocalPartner::finish(LocalFinish job) {
   const auto& auth = job.authority;
   KJ_REQUIRE(bool(auth.revocations) && auth.start.local.nodeId == log.settings.nodeId &&
       job.instance == log.settings.instance && job.shard.namespaceId == auth.registration.namespaceId &&
-      job.shard.number < auth.registration.shards && job.limit && current(auth) && !job.attempt.expired(),
+      job.shard.number < auth.registration.shards && job.limit && current(auth) && job.requested(),
       "unrelated local finish");
   co_await check(auth);
-  KJ_REQUIRE(current(auth) && !job.attempt.expired(), "withdrawn local finish");
+  KJ_REQUIRE(current(auth) && job.requested(), "withdrawn local finish");
 
   // A cancelled mailbox call can drop its reply. Keep the authorization
   // and the disk adapter alive for the accepted fence and all its uploads.
+  job.authority.requester.reset();
   auto reply = kj::newPromiseAndFulfiller<PartnerPage>();
   commands.add(answer(std::move(job), kj::mv(reply.fulfiller)));
   co_return co_await reply.promise;

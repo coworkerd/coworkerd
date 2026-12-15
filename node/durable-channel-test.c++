@@ -3,6 +3,7 @@
 #include "execution-grant-handoff.h"
 #include "native-start-reports.h"
 #include "durable-log-port.h"
+#include "data/node-sessions.h"
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
@@ -2620,6 +2621,13 @@ struct DurableLogChannelTest {
     }, reinterpret_cast<uintptr_t>(task));
     return result.get();
   }
+  static void selectFixtureGeneration(DurableLogPort& port) {
+    onSide(port, [](LogSide& side) {
+      KJ_REQUIRE(bool(side.dataSessions));
+      side.dataSessions->binding->generation = 2;
+    });
+  }
+
   // For something that needs turns of the log's loop. This one goes on meanwhile.
   static kj::Promise<void> duringSide(DurableLogPort& port, std::function<kj::Promise<void>(LogSide&)> func) {
     auto held = kj::heap(std::move(func));
@@ -8555,7 +8563,10 @@ struct DurableLogChannelTest {
 
 }  // namespace coworkerd
 
-namespace coworkerd::data { void nodePortTest(std::string_view mode); }
+namespace coworkerd::data {
+void nodePortTest(std::string_view mode);
+void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
+}
 namespace coworkerd { void runDurableTailTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
@@ -8643,6 +8654,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
       mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-fenced" ||
       mode == "data-port-cold" || mode == "data-port-switch" || mode == "data-port-finish" ||
+      mode == "data-port-remote" || mode == "data-port-holder" ||
       mode == "data-port-contest" || mode == "data-port-void") {
     coworkerd::data::nodePortTest(mode);
   }

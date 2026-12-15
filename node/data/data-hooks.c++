@@ -1,6 +1,7 @@
 #include "data-hooks.h"
 #include "node-grant.h"
 #include "node-sessions.h"
+#include "node-inbound.h"
 #include "local-partner.h"
 #include "replay-job.h"
 #include "owner-files.h"
@@ -8,6 +9,50 @@
 #include "../durable-shards.h"
 
 namespace coworkerd::data {
+
+NodeFinishReceiver::NodeFinishReceiver(DurableLogPort& port, DurableShards& shards,
+    std::string localInstance, std::shared_ptr<NamespaceRevocations> registry, DataConnection connection)
+    : FinishReceiver(std::move(connection)), shards(shards), instance(std::move(localInstance)),
+      registry(std::move(registry)) {
+  const auto& local = binding.local;
+  auto peer = remote();
+  const auto& table = port.registrations;
+  KJ_REQUIRE(bool(port.dataControl) && this->registry && port.dataControl->peers.bucket() == binding.expected &&
+      port.dataPeer(peer.nodeId) == binding.remote &&
+      table.matches(local.nodeId, local.nodeEpoch, instance, binding.generations.local) &&
+      table.matches(peer.nodeId, peer.nodeEpoch, binding.instance, binding.generations.peer),
+      "unregistered partner connection");
+  start = {binding.expected, local, port.dataControl->peers.ticket(local)};
+  registrations = table.pair(local.nodeId, peer.nodeId);
+  binding.current = [epoch = start, pair = registrations, live = std::move(binding.current),
+      identity = binding.remote, weak = std::weak_ptr<NodeControl>(port.dataControl)] {
+    auto node = weak.lock();
+    return node && pair.current() && live() && node->peers.owns(epoch) && node->peers.ready(epoch.local) &&
+        node->port.dataPeer(identity.registration.memberId) == identity;
+  };
+  KJ_REQUIRE(current(), "inactive partner connection");
+}
+
+kj::Promise<PartnerPage> NodeFinishReceiver::readPage(FinishRequest request, std::string cursor, uint32_t limit) {
+  auto grant = co_await shards.dataGrant(request.shard);
+  auto& node = *grant->node;
+  KJ_REQUIRE(node.peers.owns(start) && current(), "unrelated partner registration");
+  TermChecks checks;
+  checks.live = [&] { return current() && !registry->isNamespaceDeleted(request.shard.namespaceId); };
+  checks.retired = [&](std::string id) -> kj::Promise<bool> {
+    co_return (co_await readRetirement(grant->objects, std::move(id), start.expected.format)).has_value();
+  };
+  auto store = grant->terms(std::move(checks));
+  co_await store.checkMarker();
+  KJ_REQUIRE((co_await request.verify(store)) && current(), "unverified finish candidate");
+  // A partner binds this particular registration and journal. It does
+  // not adopt the successor's shard or pin the tenant on its behalf.
+  LocalFinish job{{start, grant->record, registry, binding.remote}, instance, request.shard, request.previous,
+      request.successor, std::move(cursor), limit, {}, LocalFinish::Origin{registrations, connection()}};
+  auto page = co_await node.port.finishLocal(std::move(job));
+  KJ_REQUIRE(current() && grant->live(), "expired partner connection");
+  co_return page;
+}
 
 void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& alarms, DataHooks hooks) {
   KJ_REQUIRE(!port.started && !port.dataControl && shards.dataControl.expired(),
@@ -18,7 +63,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   };
   port.dataControl.reset(new NodeControl{
     {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held)},
-    hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery
+    hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup)
   });
   shards.dataControl = port.dataControl;
 }
@@ -48,13 +93,26 @@ bool DurableLog::holdsDataEpoch(uint64_t epoch) const {
       lease->judge(epoch).verdict == LeaseTracker::Verdict::HELD;
 }
 
+std::optional<data::PeerIdentity> DurableLogPort::dataPeer(const std::string& id) const {
+  if (!dataControl || !dataControl->lookup || id == nodeId) return std::nullopt;
+  auto key = registrations.key(id);
+  auto pair = registrations.pair(nodeId, id);
+  if (!key || !pair.current()) return std::nullopt;
+  auto admitted = dataControl->lookup(*key);
+  if (!admitted || !pair.current()) return std::nullopt;
+  data::PeerIdentity peer{std::move(*admitted), key->epoch};
+  if (!peer.matches(dataControl->peers.bucket(), id)) return std::nullopt;
+  return peer;
+}
+
 kj::Promise<data::TransferReply> DurableLogPort::transfer(std::shared_ptr<const data::OwnerTransfer> request) {
   KJ_REQUIRE(bool(dataControl) && request);
   const auto& local = request->owner.owner;
   auto attempt = std::make_shared<const uint8_t>(0);
   data::TransferGate gate{dataControl->peers.ticket(local),
       registrations.pair(local.nodeId, request->target.registration.memberId), attempt};
-  KJ_REQUIRE(gate.current(), "unregistered delivery");
+  auto& id = request->target.registration.memberId;
+  KJ_REQUIRE(gate.current() && dataPeer(id) == request->target, "unregistered delivery");
   auto reply = co_await end.ask<data::TransferReply>(shared.toLog,
       [](LogSide& side, std::shared_ptr<const data::OwnerTransfer> input, data::TransferGate gate) {
     KJ_REQUIRE(bool(side.dataSessions), "no log session binding");
@@ -63,7 +121,8 @@ kj::Promise<data::TransferReply> DurableLogPort::transfer(std::shared_ptr<const 
     };
     return side.dataSessions->transfer(std::move(input), std::move(gate), std::move(held));
   }, request, gate);
-  KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && reply.current(), "expired delivery");
+  KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && dataPeer(id) == request->target &&
+      reply.current(), "expired delivery");
   co_return reply;
 }
 
@@ -73,7 +132,8 @@ kj::Promise<data::FinishReply> DurableLogPort::finishPage(std::shared_ptr<const 
   auto attempt = std::make_shared<const uint8_t>(0);
   data::TransferGate gate{dataControl->peers.ticket(local),
       registrations.pair(local.nodeId, request->target.registration.memberId), attempt};
-  KJ_REQUIRE(gate.current(), "unregistered finish destination");
+  auto& id = request->target.registration.memberId;
+  KJ_REQUIRE(gate.current() && dataPeer(id) == request->target, "unregistered finish destination");
   auto reply = co_await end.ask<data::FinishReply>(shared.toLog,
       [](LogSide& side, std::shared_ptr<const data::FinishTransfer> input, data::TransferGate gate) {
     KJ_REQUIRE(bool(side.dataSessions), "no log session binding");
@@ -82,7 +142,8 @@ kj::Promise<data::FinishReply> DurableLogPort::finishPage(std::shared_ptr<const 
     };
     return side.dataSessions->finish(std::move(input), std::move(gate), std::move(held));
   }, request, gate);
-  KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && reply.link.current(), "expired finish page");
+  KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && dataPeer(id) == request->target &&
+      reply.link.current(), "expired finish page");
   co_return reply;
 }
 
@@ -108,6 +169,10 @@ kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority a
     KJ_REQUIRE(current() && found == registration, "unverified partner namespace");
     auto deleted = co_await reader.deleted(id);
     KJ_REQUIRE(!deleted && current(), "withdrawn partner namespace");
+    if (auth.requester) {
+      KJ_REQUIRE(port.dataPeer(auth.requester->registration.memberId) == auth.requester,
+          "withdrawn partner admission");
+    }
   }, std::move(auth));
 }
 

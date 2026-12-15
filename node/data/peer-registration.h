@@ -1,9 +1,12 @@
 #pragma once
 
 #include "../membership.h"
+#include "state/bucket-marker.h"
 
+#include <charconv>
 #include <map>
 #include <memory>
+#include <optional>
 
 namespace coworkerd::data {
 
@@ -45,6 +48,26 @@ public:
     auto a = registrations.find(local), b = registrations.find(remote);
     if (a == registrations.end() || b == registrations.end()) return {};
     return {a->second, b->second};
+  }
+
+  std::optional<state::NodeRegistration> key(const std::string& id) const {
+    auto it = registrations.find(id);
+    if (it == registrations.end()) return std::nullopt;
+    auto& row = *it->second;
+    auto begin = row.epoch.data();
+    auto end = begin + row.epoch.size();
+    uint64_t epoch = 0;
+    auto parsed = std::from_chars(begin, end, epoch);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !epoch || row.epoch.front() == '0') return std::nullopt;
+    return state::NodeRegistration{id, row.instance, epoch};
+  }
+
+  // Check on CONTROL before handing out a lifetime. The receiver only
+  // observes expiry after this point and never refreshes the pair in place.
+  bool matches(const std::string& id, uint64_t epoch, const std::string& instance, uint32_t generation) const {
+    auto it = registrations.find(id);
+    return it != registrations.end() && epoch && it->second->epoch == std::to_string(epoch) &&
+        it->second->instance == instance && it->second->generation == generation;
   }
 
   View update(const MemberTable& table) {
