@@ -275,7 +275,17 @@ test('a nonempty scan belongs to the triggering open and finishes before creatio
   for (const sequence of [1, 999]) {
     assert.throws(() => check(change(events, 'listing', e => ({ ...e, sequence }))), /listing/);
   }
-  for (const bad of [{ count: 0 }, { count: -1 }, { count: 0.5 }, { cursor: 'resumed' }, { next: 'more' },
+  // Keep the total at one. A bad page count must fail independently
+  // of the comparison with the directory's final file count.
+  const split = count => change(events, 'listing', e => e.detail.parent !== 'root' ? e : [
+    { ...e, detail: { ...e.detail, count, next: 'more' } },
+    { ...e, step: { ...e.step, position: 'root/list/2' }, sequence: e.sequence + 0.5,
+      detail: { ...e.detail, cursor: 'more', offset: count, count: 1 - count } },
+  ]);
+  check(split(0));
+  check(split(1));
+  for (const count of [-1, 0.5, 2]) assert.throws(() => check(split(count)), /listing count/);
+  for (const bad of [{ count: 0 }, { cursor: 'resumed' }, { next: 'more' },
     { next: undefined }, { openAttempt: 2 }, { ok: false }, { scan: 2 }]) {
     assert.throws(() => check(change(events, 'listing', e => ({ ...e, detail: { ...e.detail, ...bad } }))), /listing/);
   }
