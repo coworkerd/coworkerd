@@ -1,6 +1,7 @@
 #include "bucket-inventory.h"
 #include "bucket-maintenance.h"
 #include "bucket-test-support.h"
+#include "bucket-usage.h"
 
 #include <capnp/message.h>
 
@@ -504,6 +505,139 @@ void usage(kj::WaitScope& wait) {
   read();
   check(!delivered && s.marks == Store::Marks{{{"departed", h}, "x"}},
       "an unavailable hour reached the summing visitor");
+}
+
+struct UsageObjects {
+  std::map<std::string, std::string> data;
+  std::vector<std::string> reads, listings, repeated;
+  std::string broken, missing, cycle, wrong;
+  bool reverse = false;
+
+  kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
+      std::string delimiter = {}) {
+    listings.push_back(prefix);
+    if (prefix == cycle) {
+      repeated.push_back(token);
+      check(repeated.size() <= 3, "usage scan followed a cycle");
+      co_return ObjectListingPage{{}, {}, token == "A" ? "B" : "A"};
+    }
+    if (prefix == nodesPrefix()) {
+      check(delimiter == "/" && limit == 1000, "did not discover node prefixes");
+      if (token.empty()) co_return ObjectListingPage{{}, {nodePrefix("a")}, "next"};
+      check(token == "next", "wrong node continuation");
+      co_return ObjectListingPage{{}, {nodePrefix("departed"), nodePrefix("sealed")}};
+    }
+    check(delimiter.empty(), "unexpected usage grouping");
+    ObjectListingPage page;
+    if (prefix == wrong) page.objects.push_back({key(UsageRowKey{"a", "y", "2026-01-01T05", 1})});
+    for (const auto& [name, bytes]: data) {
+      if (name.starts_with(prefix)) page.objects.push_back({name});
+    }
+    if (reverse) std::reverse(page.objects.begin(), page.objects.end());
+    if (page.objects.size() > limit) {
+      check(page.objects.size() == 2 && limit == 1, "unexpected usage page size");
+      if (token.empty()) {
+        page.objects.pop_back();
+        page.nextToken = "next";
+      } else {
+        check(token == "next", "wrong row continuation");
+        page.objects.erase(page.objects.begin());
+      }
+    }
+    co_return page;
+  }
+  kj::Promise<ObjectResponse> get(std::string name) {
+    reads.push_back(name);
+    if (name == broken) co_return ObjectResponse{503, {}};
+    if (name == missing || !data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+    co_return ObjectResponse{200, data.at(name)};
+  }
+};
+
+void objectHistory(kj::WaitScope& wait) {
+  const std::string hour = "2026-01-01T05", later = "2026-01-01T06";
+  auto from = usageHourStartMs(hour);
+  UsageObjects objects;
+  fixture::Rig rig;
+  Store reports;
+  BucketInventoryStorage storage(objects, rig.storage, reports);
+  auto read = [&](bool all = false, int limit = 1) {
+    objects.reads.clear();
+    objects.listings.clear();
+    objects.repeated.clear();
+    BucketInventory source(storage, rig.names.tenants, reports);
+    auto access = all ? InventoryAccess(InventoryAdmin{}) : InventoryAccess(TenantScope{"x"});
+    auto tenant = all ? std::optional<std::string>() : std::optional<std::string>("x");
+    return source.usageAnswer(access, tenant, from, from + 3600000, {}, limit, UsageView::TOTAL).wait(wait);
+  };
+  auto verify = [&](int requests, bool complete, bool all = false) {
+    auto reply = read(all, all ? 10 : 1);
+    check(reply.status == 200 && reply.body.find("\"requests\":" + std::to_string(requests) + ",") != reply.body.npos &&
+        reply.body.find(complete ? "\"complete\":true" : "\"complete\":false") != reply.body.npos,
+        "wrong object-backed usage total");
+  };
+  auto unavailable = [&] {
+    auto reply = read(false, 10);
+    check(reply.status == 503 && reply.body.empty(), "incomplete object scan leaked a total");
+  };
+  UsageRowKey one{"a", "x", hour, 1}, two{"a", "x", hour, 2}, other{"a", "y", hour, 1};
+  UsageProofKey proof{"departed", "x", hour};
+  auto legacy = key(HourlyUsageKey{"departed", hour});
+  auto outside = key(HourlyUsageKey{"a", later});
+  auto& data = objects.data;
+  data[key(one)] = encodeUsageRecord(one, {5});
+  data[key(two)] = encodeUsageRecord(two, {7});
+  data[key(other)] = encodeUsageRecord(other, {11});
+  data[legacy] = nodeUsageHourJson({"departed", hour, 1, {{"x", {4}}}});
+  data[outside] = "outside requested range";
+  data[key(proof)] = encodeUsageRecord(proof, {4});
+  for (bool reverse: {false, true}) {
+    objects.reverse = reverse;
+    verify(11, true);
+    check(std::count(objects.listings.begin(), objects.listings.end(), usageRowsPrefix("a", "x")) > 1 &&
+        std::find(objects.reads.begin(), objects.reads.end(), key(other)) == objects.reads.end() &&
+        std::find(objects.reads.begin(), objects.reads.end(), outside) == objects.reads.end(),
+        "read another scope or ignored range");
+    verify(22, true, true);
+  }
+  data.erase(key(proof));
+  verify(7, false);
+  data[key(proof)] = encodeUsageRecord(proof, {3});
+  verify(7, false);
+  data[key(proof)] = encodeUsageRecord(UsageProofKey{"a", "x", hour}, {4});
+  unavailable();
+  data[key(proof)] = encodeUsageRecord(proof, {4});
+  data[key(UsageRetentionKey{"sealed", later})] = "{}";
+  verify(11, false);
+  data.erase(key(UsageRetentionKey{"sealed", later}));
+  for (const auto& name: {key(two), legacy, key(proof)}) {
+    objects.broken = name;
+    unavailable();
+  }
+  objects.broken.clear();
+  for (const auto& name: {key(two), legacy}) {
+    objects.missing = name;
+    unavailable();
+  }
+  objects.missing.clear();
+  for (const auto& prefix: {nodesPrefix(), usagePrefix("departed"), usageRowsPrefix("a", "x")}) {
+    objects.cycle = prefix;
+    unavailable();
+    check(objects.repeated == std::vector<std::string>{"", "A", "B"}, "did not stop on first repeated page");
+  }
+  objects.cycle.clear();
+  objects.wrong = usageRowsPrefix("a", "x");
+  unavailable();
+  objects.wrong.clear();
+  data[key(two)] = data[key(one)];
+  unavailable();
+  data[key(two)] = encodeUsageRecord(two, {7});
+  data[key(UsageRowKey{"a", "x", later, 1})] = "outside requested range";
+  auto reply = read(false, 10);
+  check(reply.status == 200 && reply.body.find("\"requests\":11,") != reply.body.npos,
+      "read a replacement outside the range");
+  data.erase(key(UsageRowKey{"a", "x", later, 1}));
+  verify(11, true);
 }
 
 void exactUsage(kj::WaitScope& wait) {
@@ -1081,6 +1215,7 @@ int main() {
   pages(wait);
   usage(wait);
   exactUsage(wait);
+  objectHistory(wait);
   rangeResponse(wait);
   retention(wait);
   usageBudget(wait);

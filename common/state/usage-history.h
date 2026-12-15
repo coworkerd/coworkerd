@@ -3,6 +3,7 @@
 #include "keys.h"
 #include "object-store.h"
 #include "tenancy.h"
+#include "usage-records.h"
 
 #include <utility>
 #include <vector>
@@ -50,6 +51,45 @@ kj::Promise<std::optional<NodeUsageHour>> readLegacyHour(Objects& objects, Hourl
   } catch (const kj::Exception&) {
     failStorage("invalid legacy usage response");
   }
+}
+
+template <typename Objects>
+kj::Promise<std::optional<UsageCounts>> readUsageProof(Objects& objects, UsageProofKey id) {
+  auto reply = co_await objects.get(key(id));
+  if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") co_return std::nullopt;
+  requireStorage(reply.status == 200, "cannot read usage proof");
+  co_return decodeUsageRecord(id, reply.bytes);
+}
+
+// A listed revision may disappear when a successor is confirmed. Do not
+// fall back to a lower row or a legacy share on that observation. Restart
+// the query from discovery so the caller cannot receive a partial sum.
+template <typename Objects>
+kj::Promise<UsageCounts> readUsageRow(Objects& objects, UsageRowKey id) {
+  auto reply = co_await objects.get(key(id));
+  requireStorage(reply.status == 200, "cannot read listed usage row");
+  co_return decodeUsageRecord(id, reply.bytes);
+}
+
+// Each prefix owns one continuation history. Validate a page before
+// invoking any consumer. Consumers must not publish partial results.
+template <typename Id, typename Objects, typename Visit>
+kj::Promise<void> scanUsageKeys(Objects& objects, std::string prefix, uint32_t limit, Visit visit) {
+  requireStorage(limit && limit <= 1000, "invalid usage page size");
+  ListingProgress progress(ListingProgress::Scope::INCREMENTAL);
+  std::string token;
+  do {
+    auto page = co_await objects.listPage(prefix, limit, std::move(token));
+    progress.advance(page.nextToken);
+    requireStorage(page.commonPrefixes.empty() && page.objects.size() <= limit, "invalid usage listing");
+    for (const auto& entry: page.objects) {
+      auto parsed = parseKey(entry.key);
+      auto id = parsed ? std::get_if<Id>(&*parsed) : nullptr;
+      requireStorage(id && entry.key.starts_with(prefix), "foreign usage key");
+      co_await visit(std::move(*id));
+    }
+    token = std::move(page.nextToken);
+  } while (!token.empty());
 }
 
 }  // namespace coworkerd::state

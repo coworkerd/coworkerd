@@ -1,6 +1,6 @@
 #pragma once
 
-#include "usage-records.h"
+#include "usage-history.h"
 #include "usage-retention.h"
 
 #include <kj/debug.h>
@@ -19,21 +19,11 @@ public:
   kj::Promise<bool> replace(UsageRowKey id, UsageCounts counts, Fence& fence) {
     auto body = encodeUsageRecord(id, counts);
     auto prefix = usageRevisionsPrefix(id.nodeId, id.tenantId, id.hour);
-    ListingProgress progress;
     uint64_t latest = 0;
-    std::string token;
-    do {
-      auto page = co_await objects.listPage(prefix, 1000, std::move(token));
-      progress.advance(page.nextToken);
-      requireStorage(page.objects.size() <= 1000 && page.commonPrefixes.empty(), "invalid usage row page");
-      for (const auto& entry: page.objects) {
-        auto parsed = parseKey(entry.key);
-        auto row = parsed ? std::get_if<UsageRowKey>(&*parsed) : nullptr;
-        requireStorage(row && entry.key.starts_with(prefix), "wrong usage row prefix");
-        latest = std::max(latest, row->revision);
-      }
-      token = std::move(page.nextToken);
-    } while (!token.empty());
+    co_await scanUsageKeys<UsageRowKey>(objects, std::move(prefix), 1000, [&](const UsageRowKey& row) -> kj::Promise<void> {
+      latest = std::max(latest, row.revision);
+      return kj::READY_NOW;
+    });
     if (latest > id.revision || latest < id.revision - 1) co_return false;
     if (!(co_await writable(id, fence))) co_return false;
     if (latest == id.revision) {

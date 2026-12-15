@@ -114,30 +114,7 @@ public:
     // token cannot resume selection: a later page can replace an earlier
     // observation. Rescan with a fresh guard and keep only the next batch.
     UsageBatch batch{continuation, filter, limit, usageSlots};
-    ListingProgress raw;
-    std::string token;
-    do {
-      // Stream both forms (catalog::UsagePage) including departed nodes.
-      // The reader decodes at most one multi-tenant legacy object per
-      // page. Other objects each carry one fixed set of counters.
-      auto page = co_await storage.usage(filter, std::move(token), limit);
-      requireStorage(page && page->legacy.size() <= 1 && page->legacy.size() + page->rows.size() <= limit,
-          "incomplete or oversized usage page");
-      raw.advance(page->next);
-      for (auto& hour: page->legacy) {
-        if (answer && !answer->includes(hour.hour)) continue;
-        for (auto& [id, counts]: hour.tenants) {
-          batch.observe({hour.nodeId, hour.hour}, id, 0, hour.updatedAtUnixMs, counts);
-        }
-      }
-      for (auto& row: page->rows) {
-        if (answer && !answer->includes(row.id.hour)) continue;
-        requireStorage(row.revision != 0, "invalid usage revision");
-        batch.observe({row.id.node, row.id.hour}, row.id.tenant, row.revision, 0, row.counts);
-      }
-      token = std::move(page->next);
-    } while (!token.empty());
-    raw = {};
+    co_await scanHours(filter, limit, batch);
 
     UsagePage result;
     if (!batch.deferred.empty()) result.continuation = batch.selected.rbegin()->first;
@@ -325,6 +302,38 @@ private:
           std::tie(b.requests, b.logLines, b.egressBytes, b.cpuMs, b.isolateMs);
     }
   };
+
+  kj::Promise<void> scanHours(const std::optional<std::string>& filter, uint32_t limit, UsageBatch& batch) {
+    if constexpr (requires { storage.scanHours(filter, limit, answer, batch); }) {
+      co_await storage.scanHours(filter, limit, answer, batch);
+    } else {
+      // A source that already supplies decoded pages owns its inner
+      // listings. Check its page cursor across the entire selection.
+      ListingProgress raw;
+      std::string token;
+      do {
+        // Stream both forms (catalog::UsagePage) including departed nodes.
+        // The reader decodes at most one multi-tenant legacy object per
+        // page. Other objects each carry one fixed set of counters.
+        auto page = co_await storage.usage(filter, std::move(token), limit);
+        requireStorage(page && page->legacy.size() <= 1 && page->legacy.size() + page->rows.size() <= limit,
+            "incomplete or oversized usage page");
+        raw.advance(page->next);
+        for (auto& hour: page->legacy) {
+          if (answer && !answer->includes(hour.hour)) continue;
+          for (auto& [id, counts]: hour.tenants) {
+            batch.observe({hour.nodeId, hour.hour}, id, 0, hour.updatedAtUnixMs, counts);
+          }
+        }
+        for (auto& row: page->rows) {
+          if (answer && !answer->includes(row.id.hour)) continue;
+          requireStorage(row.revision != 0, "invalid usage revision");
+          batch.observe({row.id.node, row.id.hour}, row.id.tenant, row.revision, 0, row.counts);
+        }
+        token = std::move(page->next);
+      } while (!token.empty());
+    }
+  }
 
   static ListingProgress& resume(std::optional<ListingProgress>& scan, const std::string& start) {
     if (!scan) {
