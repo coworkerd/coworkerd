@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { withBarriers } from './barriers.mjs';
 import { oxFirstTerm, oxPosition } from './ox.mjs';
-import { oxOpen } from './ox-open.mjs';
+import { oxOpen, oxDrainPartner } from './ox-open.mjs';
 
 // The process test only exercises framing, holds and teardown. The bucket
 // case runs the native worker against an independently provisioned store.
@@ -30,13 +30,25 @@ const ops = ['first-open', 'cut-before', 'cut-after', 'cut-answer', 'read', 'ser
 if (mode === 'early') ops.splice(4, 0, 'commit');
 if (mode === 'unanswered') ops.splice(3, 1);
 if (mode === 'paired') assert.equal(input[10], 'paired');
-if (['guarded', 'paired'].includes(input[10])) ops.push('admission-before', 'admission-granted', 'admission-live', 'local-commit');
+if (['guarded', 'paired', 'orphan'].includes(input[10])) ops.push('admission-before', 'admission-granted', 'admission-live', 'local-commit');
 if (input[10] !== 'open') ops.push('commit', 'confirmed', 'small-log-before', 'small-log-after');
+if (input[10] === 'orphan') ops.splice(-2);
+if (input[10] === 'partner-drain') {
+  ops.splice(0, ops.length, 'partner-recovered', 'partner-hint-before', 'partner-hint-after',
+    'partner-log-before', 'partner-log-after', 'partner-settled');
+  if (mode === 'order') ops.splice(1, 2);
+  if (mode === 'short') ops.pop();
+}
 if (mode === 'missing') ops.pop();
 for (const operation of ops) {
   const receiptId = String(++index);
   const detail = {instance:input[8],term:input[9],key:'cut',through:'3',etag:'"exact"',offset:'7',size:'19'};
-  if (index > 6 && ['guarded', 'paired'].includes(input[10])) {
+  if (input[10] === 'partner-drain') {
+    Object.assign(detail, {pageSize:4096, preChecksum:'9', postChecksum:'11'});
+    if (index === 5 && mode === 'key') detail.key = 'wrong';
+    if (index === 6 && mode === 'checksum') detail.postChecksum = '12';
+  }
+  if (index > 6 && ['guarded', 'paired', 'orphan'].includes(input[10])) {
     detail.walOpen = mode === 'stale' && operation === 'admission-live' ? '1' : '18446744073709551614';
     detail.walSequence = mode === 'replaced' && operation === 'confirmed' ? '8' : '7';
   }
@@ -177,5 +189,38 @@ test('a fenced delivery reports replay separately from confirmation', async () =
       ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
       writerSockets: { admission: 3, frames: 4, fenceBeforeDelivery: true, ...settings },
     }), { code: 'ERR_ASSERTION' });
+  }
+});
+
+test('a confirmed orphan ends without an owner upload', async t => {
+  const { worker, options } = await fixture(t);
+  await withBarriers('orphan', async b => {
+    await oxOpen(worker, b, { ...options, write: 'orphan' });
+    const steps = b.events.filter(e => e.action === 'reach').map(e => e.step.operation);
+    assert.deepEqual(steps.slice(-3), ['local-commit', 'commit', 'confirmed']);
+  });
+});
+
+test('a new partner attempt binds the hint, log and settlement to one recovered record', async t => {
+  const commit = { number: 3n, pageSize: 4096, preChecksum: 9n, postChecksum: 11n };
+  for (const mode of ['drain', 'order', 'key', 'checksum', 'short']) {
+    const { worker, options } = await fixture(t, mode);
+    await withBarriers(mode, async b => {
+      const input = { ...options, node: 'second', instance: 'other', attempt: 2, commit };
+      if (mode !== 'drain') {
+        await assert.rejects(oxDrainPartner(worker, b, input),
+          /wrong partner operation|different partner key|foreign partner commit|missing partner receipt/);
+        return;
+      }
+      const position = oxPosition({ ...work, partnerId: input.node });
+      const hold = b.hold(b.step(input.node, 'partner-log-after', position, 2));
+      const run = oxDrainPartner(worker, b, input);
+      const answer = await Promise.race([hold.reached, run]);
+      assert.equal(answer.number, commit.number);
+      assert.ok(!b.events.some(e => e.step.operation === 'partner-settled'));
+      hold.release();
+      await run;
+      assert.equal(b.events.filter(e => e.action === 'reach').at(-1).step.operation, 'partner-settled');
+    });
   }
 });

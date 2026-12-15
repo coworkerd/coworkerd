@@ -2,7 +2,7 @@
 // bucket and the image directory. The node executable has no test channel.
 #include "open-image.h"
 #include "ox-write-probe.h"
-#include "ox-peer-probe.h"
+#include "ox-partner-probe.h"
 #include "owner-stream.h"
 #include "owner-writes.h"
 #include "bucket-terms.h"
@@ -43,38 +43,24 @@ void run() {
   auto instance = line();
   Term epoch{WRITE_GENERATION, std::stoull(line())};
   auto action = line();
-  bool paired = action == "paired";
-  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired);
+  bool orphan = action == "orphan";
+  bool paired = action == "paired" || orphan;
+  bool drain = action == "partner-drain";
+  KJ_REQUIRE(action == "open" || action == "write" || action == "guarded" || paired || drain);
   std::optional<probe::PartnerProcess> partner;
-  if (paired) partner.emplace(expected, db, instance, epoch);
+  if (paired) partner.emplace(expected, db, instance, epoch, orphan);
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
   KJ_REQUIRE(expected.format == state::integration::FORMAT, "unexpected fixture bucket format");
   state::integration::SetupStore<ObjectStore> reader(objects);
-  state::MemberFeatures member{"owner", expected.clusterId, {}};
+  state::MemberFeatures member{drain ? probe::partner.nodeId : "owner", expected.clusterId, {}};
   auto check = [&]() -> kj::Promise<void> {
-    auto error = co_await state::integration::check(reader, state::Access::READ, member);
+    auto access = drain ? state::Access::REWRITE : state::Access::READ;
+    auto error = co_await state::integration::check(reader, access, member);
     KJ_REQUIRE(!error, "bucket identity or features changed at first open");
   };
   check().wait(wait);
-  Disk local;
-  local.term = epoch;
-  ShardOpenings holder(shard, 1, epoch);
-  TermChecks checks{};
-  checks.marker = check;
-  checks.live = [&] { return holder.owns(db, epoch); };
-  BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, {"owner", 1}, checks);
-  auto latest = [&](Term candidate) -> kj::Promise<bool> {
-    auto latest = co_await terms.latest(shard);
-    if (!latest || latest->number != candidate.number || latest->instance != instance ||
-        latest->owner.nodeId != "owner" || latest->owner.nodeEpoch != 1) co_return false;
-    if ((co_await terms.start(shard, candidate.number)) != Start::OPEN) co_return false;
-    co_return !(co_await terms.release(shard, candidate.number));
-  };
-  KJ_REQUIRE(latest(epoch).wait(wait), "missing OPEN grant");
-  BucketOpenStore store(objects, local, db, epoch, expected, latest, holder);
-
   // One process per isolated recovery worker. A delayed receipt can only
   // block this worker. The parent associates the channel with one attempt.
   unsigned next = 0;
@@ -97,6 +83,29 @@ void run() {
     KJ_REQUIRE(line() == id, "foreign test receipt");
     co_return;
   };
+  if (drain) {
+    KJ_REQUIRE(instance == "other", "foreign partner recovery process");
+    probe::drainPartner(db, shard, epoch, expected, objects, wait, check, observe);
+    return;
+  }
+
+  Disk local;
+  local.term = epoch;
+  ShardOpenings holder(shard, 1, epoch);
+  TermChecks checks{};
+  checks.marker = check;
+  checks.live = [&] { return holder.owns(db, epoch); };
+  BucketTerms<ObjectStore, TermCodecs> terms(objects, {expected.format}, shard, {"owner", 1}, checks);
+  auto latest = [&](Term candidate) -> kj::Promise<bool> {
+    auto latest = co_await terms.latest(shard);
+    if (!latest || latest->number != candidate.number || latest->instance != instance ||
+        latest->owner.nodeId != "owner" || latest->owner.nodeEpoch != 1) co_return false;
+    if ((co_await terms.start(shard, candidate.number)) != Start::OPEN) co_return false;
+    co_return !(co_await terms.release(shard, candidate.number));
+  };
+  KJ_REQUIRE(latest(epoch).wait(wait), "missing OPEN grant");
+  BucketOpenStore store(objects, local, db, epoch, expected, latest, holder);
+
   OpenBoundary boundary(db, epoch, holder, local, check, observe);
   auto directory = boundary.select(store).wait(wait);
   auto fs = kj::newDiskFilesystem();
@@ -133,6 +142,7 @@ void run() {
     std::optional<probe::Link> link;
     auto failed = kj::newPromiseAndFulfiller<Confirmation>();
     auto notification = kj::newPromiseAndFulfiller<void>();
+    auto inherited = kj::newPromiseAndFulfiller<void>();
     std::shared_ptr<OwnerDelivery> outbound;
     OwnerLog* log = nullptr;
     if (paired) {
@@ -154,6 +164,7 @@ void run() {
             KJ_REQUIRE(reply.kind == TransferReply::NONE);
             if (notice->through == prefix.through) {
               KJ_REQUIRE(notice->through + 1 == delivery.number);
+              if (inherited.fulfiller->isWaiting()) inherited.fulfiller->fulfill();
             } else {
               KJ_REQUIRE(notice->through == delivery.number);
               notification.fulfiller->fulfill();
@@ -167,7 +178,10 @@ void run() {
           else if (kind == TransferReply::RESUME) log->resume(std::move(id), pos);
         },
         [&]() -> kj::Promise<void> {
-          notification.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired notice failed"));
+          if (inherited.fulfiller->isWaiting())
+            inherited.fulfiller->reject(KJ_EXCEPTION(FAILED, "prefix failed"));
+          if (notification.fulfiller->isWaiting())
+            notification.fulfiller->reject(KJ_EXCEPTION(FAILED, "paired notice failed"));
           return kj::NEVER_DONE;
         }
       });
@@ -209,10 +223,17 @@ void run() {
       guard->sizes.sizeChanged(guard->history);
     }
     boundary.emit({"confirmed", {}, {}, 0, 0, delivery.number}).wait(wait);
-    FileKey file{db, {File::SMALL_LOG, delivery.number, delivery.number, epoch}};
-    stream.publish(file, [&](OpenEvent event) { return boundary.emit(std::move(event)); }).wait(wait);
-    KJ_REQUIRE(stream.owner().unuploaded(0, 1).empty());
-    if (paired) notification.promise.wait(wait);
+    if (orphan) {
+      // End this owner and the peer after the client's confirmation.
+      // Only the inherited prefix may have been advertised.
+      inherited.promise.wait(wait);
+      KJ_REQUIRE(stream.owner().unuploaded(0, 1).size() == 1);
+    } else {
+      FileKey file{db, {File::SMALL_LOG, delivery.number, delivery.number, epoch}};
+      stream.publish(file, [&](OpenEvent event) { return boundary.emit(std::move(event)); }).wait(wait);
+      KJ_REQUIRE(stream.owner().unuploaded(0, 1).empty());
+      if (paired) notification.promise.wait(wait);
+    }
   } else {
     boundary.serve(store, image).wait(wait);
   }

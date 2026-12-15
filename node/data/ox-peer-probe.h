@@ -15,18 +15,21 @@ namespace coworkerd::data::probe {
 
 inline const Member partner{"second", 2};
 
-class Receipt final: public PartnerIO {
+class Receipt: public PartnerIO {
 public:
   Receipt(Database db, Term term, const kj::Directory& directory, const kj::Directory& journal)
       : db(std::move(db)), term(term), directory(directory), journal(journal), files(journal) {}
 
-  bool complete() const {
-    if (!number || prefix != number - 1 || !notified) return false;
+  bool complete(bool orphan) const {
+    if (!number || prefix != number - 1 || notified == orphan) return false;
     auto stored = directory.openFile(kj::Path({"partner.prefix"}))->readAllText();
     PartnerFiles reopened(journal);
     auto row = reopened.lookup({db, 0, term, 0});
-    return stored == kj::str(number - 1) && row && row->uploadedThrough == number &&
-        row->notifiedThrough == number && row->uploadedChecksum == after && !row->firstRetained;
+    if (stored != kj::str(number - 1) || !row || row->durable.through != number) return false;
+    if (orphan) return row->uploadedThrough == prefix && row->notifiedThrough == prefix &&
+        row->firstRetained == number && reopened.read(row->durable).postChecksum == after;
+    return row->uploadedThrough == number && row->notifiedThrough == number &&
+        row->uploadedChecksum == after && !row->firstRetained;
   }
   bool diskFull() const override { return false; }
   bool membershipValid() const override { return true; }
@@ -80,8 +83,8 @@ public:
     return row;
   }
 
-  // The writer must obtain one real partner vote and then publish the
-  // small log. No takeover, independent upload or restart in this case.
+  // This peer only receives appends and notices. A separate recovery
+  // process can take over the journal after this connection closes.
   bool admissionClosed() const override { return files.admissionClosed(); }
   bool fenced(const Shard& shard, Term term) const override { return files.fenced(shard, term); }
   kj::Promise<void> discardDeleted(PartnerPosition) override { KJ_UNREACHABLE; }
@@ -103,6 +106,9 @@ public:
   kj::Promise<PartnerPage> uploadedFor(Shard shard, Term term, std::string cursor, uint32_t limit) override {
     return files.uploadedFor(std::move(shard), term, std::move(cursor), limit);
   }
+
+protected:
+  PartnerFiles& journalFiles() { return files; }
 
 private:
   Database db;
@@ -256,7 +262,7 @@ struct Service final: kj::HttpService {
 // Fork before creating an event loop. The child has no event pipe or
 // storage client. Its registration is fixed by the isolated fixture.
 inline void receive(int fd, const state::Bucket& bucket, const Database& db,
-    const std::string& instance, Term term) {
+    const std::string& instance, Term term, bool orphan) {
   auto io = kj::setupAsyncIo();
   auto fs = kj::newDiskFilesystem();
   auto stream = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(fd));
@@ -274,12 +280,13 @@ inline void receive(int fd, const state::Bucket& bucket, const Database& db,
   Service service(headers, messages, log, std::move(binding));
   kj::HttpServer server(io.provider->getTimer(), headers, service);
   server.listenHttp(kj::mv(stream)).wait(io.waitScope);
-  KJ_REQUIRE(disk.complete() && messages.received && messages.sent);
+  KJ_REQUIRE(disk.complete(orphan) && messages.received && messages.sent);
 }
 
 class PartnerProcess {
 public:
-  PartnerProcess(const state::Bucket& bucket, const Database& db, const std::string& instance, Term term) {
+  PartnerProcess(const state::Bucket& bucket, const Database& db, const std::string& instance,
+      Term term, bool orphan) {
     int pair[2];
     KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     kj::AutoCloseFd child(pair[1]);
@@ -290,7 +297,7 @@ public:
       close(STDIN_FILENO);
       close(STDOUT_FILENO);
       try {
-        receive(child.release(), bucket, db, instance, term);
+        receive(child.release(), bucket, db, instance, term, orphan);
         _exit(0);
       } catch (...) {
         _exit(1);

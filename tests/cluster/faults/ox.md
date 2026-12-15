@@ -116,6 +116,46 @@ owner notice. This checks local recovery with simulated publication.
 In `data-node-port`, startup must complete an interrupted partner trim
 on the log worker before the first database grant.
 
+### Recover an unadvertised partner commit
+
+Use the same paired inputs with `write: 'orphan'`. Hold `confirmed`,
+compare the kernel frames, then release it and wait for both processes
+to exit. Keep the original `commit` detail. The owner sends only the
+inherited prefix. No owner upload or final notice may appear.
+
+Move only `partner-records` into an empty directory. Call
+`oxPartnerRestart` from `ox-partner.mjs` with the native open binary
+and these options.
+
+- Pass `database`, `requestId`, `bucket`, `term`, the saved `commit`
+  and the new `directory`. Set `attempt` and `retry` to increasing
+  attempt numbers for this partner.
+- Set `keys` to the path of `coworkerd-data-ox-keys`. Supply `list()`
+  from a separate bucket client. It must return the complete ordered
+  listing with `key`, `etag` and `size` on every row. Use an isolated
+  bucket with no other active writers.
+
+The fresh process compares two paged listings and replays the predecessor
+from the bucket with pinned ranges. A locally consistent prefix proof
+with the wrong database checksum must fail before `partner-recovered`.
+For a negative control, use a private journal copy. Change the preceding
+checksum in both the record and its head and recompute both SHA-256
+digests. The mismatch must leave the record and the bucket unchanged.
+
+The helper requests permanent partner departure. It holds the reply for
+the due-now root hint and checks the exact new key against the independent
+listing. It then waits until the small log exists, checks that the original
+record is still present, and interrupts the process before trim. A second
+process on the same directory must prove both names, keep admission closed
+and settle without an owner notice or any further bucket change. Read
+the bucket from a fresh directory with `write: false`, verify the endpoint
+and check the resulting SQLite data and integrity independently.
+
+This case covers a single root record in the original open term with
+fixed test membership. It exercises the partner log's departure drain.
+It does not simulate a successor's `finish` authorization or the rest
+of node departure.
+
 In `data-node-sessions`, revoke a registration and restore the identical
 member before consuming the queued answer. Also cancel a dial, fence the
 owner between pieces and lose the session after the reply. None may
