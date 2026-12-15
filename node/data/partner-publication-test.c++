@@ -23,6 +23,17 @@ struct Store final: HintStore {
   std::optional<ListedObject> present;
   std::function<void()> onCheck, onHint, onCreate, onHead;
   std::string name;
+  ObjectResponse mark{404, "<Error><Code>NoSuchKey</Code></Error>"};
+  std::string facet;
+  size_t marks = 0;
+  std::function<void()> onMark;
+  kj::Promise<ObjectResponse> get(std::string key) {
+    ++marks;
+    KJ_REQUIRE(key == facet && checks >= marks);
+    co_await kj::yield();
+    if (onMark) onMark();
+    co_return mark;
+  }
 
   bool namespaceDeleted(const std::string& ns) const override {
     KJ_REQUIRE(ns == shard.namespaceId);
@@ -113,6 +124,7 @@ void boundaries(kj::WaitScope& wait) {
   KJ_REQUIRE(store.creates == 1 && !store.probes);
   auto facet = file;
   facet.database.number = 4;
+  store.facet = key(FacetKey{facet.database, true});
   Writer other(store, store, facet.database, shard, term, 3, store.access());
   auto prior = store.hints;
   reject([&] { other.ensureHint(due).wait(wait); });
@@ -161,6 +173,33 @@ void authority(kj::WaitScope& wait) {
   }
 }
 
+void deletedFacet(kj::WaitScope& wait) {
+  auto target = file;
+  target.database.number = 8;
+  for (int i = 0; i < 7; ++i) {
+    Store store;
+    store.facet = key(FacetKey{target.database, true});
+    PartnerPublication<Store> writer(store, store, target.database, shard, term, 3, store.access());
+    auto send = [&] { writer.createSmallLog(target, "wal").wait(wait); };
+    send();
+    KJ_REQUIRE(store.marks == 1 && store.creates == 1 && store.name == key(target));
+    store.onCheck = [&] {
+      KJ_REQUIRE(store.marks == 1 && store.checks == 2);
+      if (i == 0) store.mark = {200, ""};
+      if (i == 1) store.mark = {404, "<Error><Code>NoSuchBucket</Code></Error>"};
+      if (i == 2) store.mark = {404, ""};
+      if (i == 3) store.mark = {503, ""};
+    };
+    store.onMark = [&] {
+      if (i == 4) store.registered = false;
+      if (i == 5) store.state.status = PartnerNamespace::MARKED_DELETED;
+      if (i == 6) store.state.shardCount = 2;
+    };
+    reject(send);
+    KJ_REQUIRE(store.marks == 2 && store.creates == 1 && !store.probes && !store.hints);
+  }
+}
+
 void uncertainty(kj::WaitScope& wait) {
   for (unsigned status: {409, 412, 503, 0, 400}) {
     Store store;
@@ -202,5 +241,6 @@ int main() {
   kj::WaitScope wait(loop);
   boundaries(wait);
   authority(wait);
+  deletedFacet(wait);
   uncertainty(wait);
 }

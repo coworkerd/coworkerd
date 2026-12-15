@@ -1,6 +1,7 @@
 #pragma once
 
 #include "alarm-hints.h"
+#include "facet-marker.h"
 #include "partner-log.h"
 
 #include <kj/debug.h>
@@ -60,6 +61,14 @@ public:
     live();
     co_await access.check();
     live();
+    // The preliminary facet check can predate admission to a queued
+    // namespace or marker read. The exact permanent mark must be the
+    // final bucket operation before this conditional create.
+    if (db.number) {
+      bool deleted = co_await facetMarkerPresent(objects, key(FacetKey{db, true}));
+      live();
+      KJ_REQUIRE(!deleted, "partner facet deleted before publication");
+    }
     CreateResult result;
     bool uncertain = false;
     try {
