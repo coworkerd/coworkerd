@@ -335,6 +335,20 @@ to `confirmed` after independent bucket replay. Check the two flushed
 payload files and `opened.sqlite` as above. This fixture supplies prebound
 descriptors. Daemon process launch and dispatch require separate coverage.
 
+### Inspect the owner journal
+
+At each local flush receipt, open the log worker's private directory and
+read the commit back through the owner record reader. Check the registered
+shard, stream identity, checksums, page size and digest. The possible
+exposure watermark must cover the position while publication is still
+zero. In the fenced batch, check both pending charges including the two
+241-byte envelopes. After retirement, read the stream again. Both records
+must be gone, with exposure and publication through 2. A same-term reopen
+retains both values. After a partner change the new term starts with the
+same verified publication and zero local exposure. These checks use the
+node file worker. The fixture's two frame copies remain independent inputs
+to the SQLite comparison.
+
 ### Drain a committed batch without confirming it
 
 Run the writer with `fenced`. Supply

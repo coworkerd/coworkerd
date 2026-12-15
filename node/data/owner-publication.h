@@ -39,10 +39,10 @@ class OwnerPublication final: public UploadSource {
 public:
   OwnerPublication(Database db, TermRecord record, std::optional<FacetName> name,
       const RecoveredDatabase& recovered, ShardOpenings& holder, OwnerLog& log, OwnerIO& io,
-      PublicationHooks hooks)
+      PublicationHooks hooks, std::function<void(const FileKey&, uint64_t)> accepted = {})
       : db(std::move(db)), term{WRITE_GENERATION, record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
-        through(recovered.through) {
+        through(recovered.through), accepted(std::move(accepted)) {
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
 
@@ -152,6 +152,7 @@ public:
     }
     log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
+    if (accepted) accepted(file, through);
     through = f.end;
   }
   bool abandoned(const MultipartCandidate& candidate) const override {
@@ -168,6 +169,7 @@ private:
   OwnerIO& io;
   PublicationHooks hooks;
   uint64_t through;
+  std::function<void(const FileKey&, uint64_t)> accepted;
   bool opened = false;
 
   bool registered() const {

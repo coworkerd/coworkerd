@@ -451,9 +451,24 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   image.evictOwner = [held, key, attachment, served] {
     return OpenedShard::evict(held, key, attachment->stream.lock(), served);
   };
+  WriteOwnerFile files = [node = node, local = local, space = record, db, term, shard = shard.number,
+      ticket = node->peers.ticket(local)](OwnerAction action) -> kj::Promise<void> {
+    auto work = std::make_shared<const OwnerFileJob>(OwnerFileJob{
+        local, ticket, space, db, term, shard, std::move(action)});
+    auto receipt = co_await node->port.ownerFiles(work);
+    KJ_REQUIRE(receipt->registered && !receipt->settled, "inactive owner journal");
+    if (auto commit = std::get_if<Commit>(&work->action)) {
+      KJ_REQUIRE(receipt->exposed >= commit->number, "unrecorded owner exposure");
+    } else if (auto covered = std::get_if<OwnerCoverage>(&work->action)) {
+      KJ_REQUIRE(receipt->published >= covered->accepted.file.end, "unsaved publication");
+    } else {
+      KJ_REQUIRE(receipt->published == std::get<OwnerBase>(work->action).result->history.plan().through,
+          "different owner prefix");
+    }
+  };
   image.attachOwner = [access = std::shared_ptr<NodeGrant>(
       new NodeGrant(node, shard, local, objects, eligible, record)),
-      capture = std::weak_ptr(job), attachment, current, served, slot = std::weak_ptr(request.slot),
+      capture = std::weak_ptr(job), files, attachment, current, served, slot = std::weak_ptr(request.slot),
       staged, held, term, facet = request.facet](std::shared_ptr<OwnerIO> io, std::shared_ptr<NodeUploadBudget> budget,
           PendingLimits limits, UploadPolicy policy, PublicationHooks hooks) {
     auto opening = capture.lock();
@@ -480,7 +495,7 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
         std::move(budget), nullptr});
     storage->stream = std::make_unique<OwnerStream>(staged->history, held->winner, facet, held->cuts,
         access->objects, access->node->peers.bucket(), *storage->disk, *storage->budget, limits, policy,
-        std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized));
+        std::move(hooks), staged->recovered, opening->directory.objects, std::move(authorized), files);
     auto result = std::shared_ptr<OwnerStream>(storage, storage->stream.get());
     attachment->stream = result;
     return result;
@@ -492,6 +507,11 @@ kj::Promise<void> NodeGrant::recover(std::shared_ptr<OpenedShard> held, NodeOpen
   KJ_REQUIRE(admitted(), "lost database while preparing local storage");
   auto ownerStream = attachment->stream.lock();
   KJ_REQUIRE(!attachment->attempted || ownerStream, "incomplete owner preparation");
+  if (ownerStream) {
+    OwnerBase base{*cut, staged};
+    co_await files(std::move(base));
+    KJ_REQUIRE(admitted(), "owner expired while preparing the journal");
+  }
   request.slot->save(verifiedPosition(staged->history));
   co_await boundary.serve(store, staged->history, admitted);
   KJ_REQUIRE(admitted(), "lost authority while serving");

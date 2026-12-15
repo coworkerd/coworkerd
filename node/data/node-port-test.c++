@@ -515,13 +515,19 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
 // Independent readers inspect the resulting log and replayed SQLite file.
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
     catalog::NamespaceDispatch& dispatch, kj::LowLevelAsyncIoProvider* writer,
-    std::shared_ptr<NamespaceRevocations> rotate, std::string_view mode) {
+    std::shared_ptr<NamespaceRevocations> rotate, std::string_view mode,
+    const std::string& stack, kj::Timer& timer) {
   const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
   const Term term{WRITE_GENERATION, 1};
   const File cut{File::CUT, 1, 1, term};
   Term serving = term;
   unsigned attempts = 0, preparations = 0, serves = 0;
   bool drop = true, revoke = false;
+  auto records = [&] {
+    auto fs = kj::newDiskFilesystem();
+    return fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str())
+        .eval("owner-records"), kj::WriteMode::MODIFY);
+  };
   auto observe = [&](OpenEvent event) -> kj::Promise<void> {
     if (event.operation == "cut-before") ++attempts;
     if (drop && event.operation == "cut-after") {
@@ -530,7 +536,13 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     }
     if (event.operation == "serve") {
       ++serves;
-      if (revoke) dispatch.noticeDeletion(scope.namespaceId);
+      if (revoke) {
+        dispatch.noticeDeletion(scope.namespaceId);
+      } else {
+        auto base = OwnerFiles(*records(), db, serving, scope.number).evidence();
+        KJ_REQUIRE(base.registered && !base.settled && base.published == (serves == 1 ? 0 : 2),
+            "serving before the owner journal");
+      }
     }
     co_return;
   };
@@ -542,6 +554,19 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   std::shared_ptr<NodeUploadBudget> budget = makeNodeUploadBudget();
   UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20};
   kj::Maybe<kj::Own<kj::ReadableFile>> empty;
+  auto flushed = kj::newPromiseAndFulfiller<void>();
+  auto receipt = [&](OpenEvent event) -> kj::Promise<void> {
+    auto dir = records();
+    OwnerFiles disk(*dir, db, term, scope.number);
+    auto proof = disk.evidence();
+    auto entry = disk.read(event.through);
+    KJ_REQUIRE(entry.has_value() && event.operation == "commit" && proof.registered &&
+        !proof.published && proof.exposed >= event.through && !proof.settled &&
+        entry->postChecksum == event.postChecksum && entry->preChecksum == event.preChecksum &&
+        entry->payload.pageSize == event.pageSize, "flush without durable owner evidence");
+    if (event.through == 2) flushed.fulfiller->fulfill();
+    co_return;
+  };
   std::shared_ptr<probe::Delivery> delivery;
   std::shared_ptr<OwnerStream> stream;
   auto prepare = [&](NodeImage opening, std::span<const ListedObject> listing) -> kj::Promise<void> {
@@ -556,7 +581,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     if (++preparations == 1) {
       KJ_REQUIRE(!meta.through && !meta.checksum && !meta.pageCount && meta.pageSize == 4096 && listing.size() == 1);
       empty = kj::mv(file);
-      delivery = std::make_shared<probe::Delivery>(*slot, directory, *KJ_ASSERT_NONNULL(empty), OpenObserve{},
+      delivery = std::make_shared<probe::Delivery>(*slot, directory, *KJ_ASSERT_NONNULL(empty), receipt,
           PublicationPoint{{db, term, 0, meta.pageSize, 0}, 0});
       auto attach = [&] {
         return opening.attachOwner(delivery, budget, defaultPendingLimits(1000), policy, {});
@@ -633,9 +658,14 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     });
     if (mode == "data-port-fenced") {
       refused(kj::mv(channel), wait);
+      timer.timeoutAfter(10 * kj::SECONDS, kj::mv(flushed.promise)).wait(wait);
       KJ_REQUIRE(guard.writes.empty() && guard.history.writesPending() && delivery->number == 2);
       kj::evalLater([] {}).wait(wait);
-      KJ_REQUIRE(stream->owner().unuploaded(0, 2).size() == 2);
+      auto tail = stream->owner().unuploaded(0, 2);
+      auto pending = stream->owner().pending();
+      KJ_REQUIRE(tail.size() == 2 && pending.count == 2 &&
+          pending.bytes == tail[0].payload.frames.size() + tail[1].payload.frames.size() + 2 * 241,
+          "pending batch lost owner framing");
       refused(stream->publish({db, {File::SMALL_LOG, 1, 2, term}}), wait);
       initial->evictOwner().wait(wait);
       KJ_REQUIRE(!guard.history.writesPending() && !initial->ownerCurrent());
@@ -696,6 +726,13 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
   refused(initial->evictOwner(), wait);
   KJ_REQUIRE(!stream->accepting() && !initial->writerCurrent());
   KJ_REQUIRE(stream->owner().unuploaded(0, 1).empty());
+  {
+    auto dir = records();
+    OwnerFiles disk(*dir, db, term, scope.number);
+    auto saved = disk.evidence();
+    KJ_REQUIRE(saved.exposed == 2 && saved.published == 2 && !saved.settled &&
+        !disk.read(1) && !disk.read(2), "owner proof or trim missing on retirement");
+  }
   published = delivery->after;
   stream.reset();
   delivery.reset();
@@ -706,6 +743,9 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       slot->term == serving && preparations == 2 && serves == 2 && attempts == 1);
 
   KJ_REQUIRE(reopened.has_value() && stream->accepting() && reopened->writerCurrent());
+  auto recovered = OwnerFiles(*records(), db, serving, scope.number).evidence();
+  KJ_REQUIRE(recovered.registered && recovered.published == 2 &&
+      recovered.exposed == (serving == term ? 2 : 0), "wrong evidence after reopen");
   refused(initial->evictOwner(), wait);
   KJ_REQUIRE(stream->accepting() && reopened->writerCurrent());
   if (mode == "data-port-contest" || mode == "data-port-void") {
@@ -853,7 +893,7 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
-          rotate ? registry : nullptr, mode);
+          rotate ? registry : nullptr, mode, root, timer);
       KJ_REQUIRE(!catalog.pins && registry->isNamespaceDeleted(scope.namespaceId) == !loss);
       KJ_REQUIRE(port.stop(0).wait(wait));
       return;

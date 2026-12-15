@@ -150,6 +150,7 @@ public:
       bool background = false, bool waitForRebuild = true);
   kj::Promise<std::shared_ptr<const data::ReplayResult>> stageDatabase(
       std::shared_ptr<const data::ReplayJob>);
+  kj::Promise<std::shared_ptr<const data::OwnerEvidence>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
   struct LogSide;
   // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the

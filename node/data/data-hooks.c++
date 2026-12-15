@@ -1,6 +1,7 @@
 #include "data-hooks.h"
 #include "node-grant.h"
 #include "replay-job.h"
+#include "owner-files.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
 
@@ -28,6 +29,22 @@ namespace coworkerd {
 // weak lifetime tokens and an unlinked file descriptor.
 template <> inline constexpr bool crossesLoops<data::ReplayJob> = plainStruct<data::ReplayJob>;
 template <> inline constexpr bool crossesLoops<data::ReplayResult> = plainStruct<data::ReplayResult>;
+
+template <> inline constexpr bool crossesLoops<data::OwnerFileJob> = plainStruct<data::OwnerFileJob>;
+template <> inline constexpr bool crossesLoops<data::OwnerEvidence> = plainStruct<data::OwnerEvidence>;
+
+kj::Promise<std::shared_ptr<const data::OwnerEvidence>> DurableLogPort::ownerFiles(
+    std::shared_ptr<const data::OwnerFileJob> job) {
+  KJ_REQUIRE(bool(dataControl) && job && !job->registration.expired() && dataControl->peers.ready(job->owner));
+  auto answer = co_await end.ask<std::shared_ptr<const data::OwnerEvidence>>(shared.toLog,
+      [](LogSide& side, std::shared_ptr<const data::OwnerFileJob> job) {
+    return side.log.ownerFiles(std::move(job));
+  }, job);
+  KJ_REQUIRE(!job->registration.expired() && dataControl->peers.ready(job->owner) && answer,
+      "expired owner file response");
+  answer->requireStream(job->db, job->term);
+  co_return answer;
+}
 
 kj::Promise<std::shared_ptr<const data::ReplayResult>> DurableLogPort::stageDatabase(
     std::shared_ptr<const data::ReplayJob> job) {

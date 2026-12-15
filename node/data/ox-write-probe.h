@@ -80,7 +80,7 @@ struct GuardedWrite {
         sizes(cut.database.object, cut.file.term, tenant, hooks(holder)),
         writes(history, sizes, growth, stream.owner(),
             PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
-            [](uint64_t frames) { return frames; },
+            [&stream](uint64_t frames) { return stream.recordBytes(frames); },
             image.plan().through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE) {
     KJ_REQUIRE(history.current().database == cut.database && history.current().term == cut.file.term &&
         history.current().through == image.plan().through);

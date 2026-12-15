@@ -1,6 +1,7 @@
 #pragma once
 
 #include "owner-publication.h"
+#include "owner-files.h"
 
 namespace coworkerd::data {
 
@@ -24,6 +25,7 @@ public:
   // Install after synchronous firstOpen, before the stream can escape
   // to a caller. A prepared stream cannot admit until its slot is served.
   void requireAuthority(std::function<bool()> check) { authorized = std::move(check); }
+  void persistWith(WriteOwnerFile persist) { files = std::move(persist); }
 
   PublicationHooks bind(PublicationHooks hooks) {
     hooks.registration = [this]() -> std::optional<LiveFacet> {
@@ -82,8 +84,18 @@ public:
     verified = true;
   }
 
-  uint64_t recordBytes(const CommitFrames& data) const override { return disk.recordBytes(data); }
-  kj::Promise<void> flush(const Commit& commit) override { return disk.flush(commit); }
+  uint64_t recordBytes(const CommitFrames& data) const override {
+    return files ? ownerRecordBytes(data.frames.size()) : disk.recordBytes(data);
+  }
+  kj::Promise<void> flush(const Commit& commit) override {
+    if (files) {
+      KJ_REQUIRE(current() && commit.database == db && commit.term == term, "foreign owner record");
+      co_await files(commit);
+      KJ_REQUIRE(current(), "owner expired during file sync");
+    }
+    // Only now can the local index and its receipt observe this record.
+    co_await disk.flush(commit);
+  }
   kj::Promise<void> send(std::string peer, const Commit& commit, bool prefix) override {
     return disk.send(std::move(peer), commit, prefix);
   }
@@ -106,6 +118,7 @@ private:
   std::optional<FacetName> name;
   std::function<kj::Promise<bool>(Term)> latest;
   std::function<bool()> authorized;
+  WriteOwnerFile files;
   bool verified = false;
 
   bool current() const {
