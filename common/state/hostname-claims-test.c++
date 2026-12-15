@@ -788,21 +788,41 @@ void outstandingCreates(kj::WaitScope& wait) {
             else
               check(b.tenants.at("a") == before, "stale release changed a newer pair");
             break;
-          case 'X': {
-            auto result = repairHostname(retry, "a", host).wait(wait);
-            if (!before.hostnames.contains(host))
-              check(result == Result::RELEASED, "retry recreated a withdrawn pair");
-            else
-              check(result == Result::CLAIMED || result == Result::TAKEN, "retry left a pending pair");
-            break;
-          }
+          case 'X':
           case 'Y': {
-            // A refusal is final even when the winner releases later.
-            auto& head = b.claims.rbegin()->second;
-            refused = second != head.tenantId && before.hostnames.contains(host) &&
-                before.hostnames.at(host) == HostnamePair{head.number, head.sequence};
-            auto result = repairHostname(retry, second, host).wait(wait);
-            check(result == (refused ? Result::TAKEN : Result::CLAIMED), "wrong retry result");
+            // Decide from the pre-retry facts. A later release can hide
+            // both a skipped create and a failure to remove a losing pair.
+            auto id = event == 'X' ? "a" : second;
+            auto other = id == "a" ? "b" : "a";
+            auto pending = b.tenants.at(id).hostnames;
+            auto untouched = b.tenants.at(other);
+            auto& head = history.rbegin()->second;
+            bool taken = head.tenantId == other && untouched.hostnames.contains(host) &&
+                untouched.hostnames.at(host) == HostnamePair{head.number, head.sequence};
+            auto result = repairHostname(retry, id, host).wait(wait);
+            auto& pairs = b.tenants.at(id).hostnames;
+            check(b.tenants.at(other) == untouched, "retry edited the other tenant");
+            if (!pending.contains(host)) {
+              check(result == Result::RELEASED && pairs.empty() && b.claims.size() == history.size(),
+                  "retry recreated a withdrawn pair");
+            } else if (taken) {
+              check(result == Result::TAKEN && pairs.empty() && b.claims.size() == history.size(),
+                  "retry did not remove only the losing pair");
+              if (event == 'Y') refused = true;
+            } else {
+              auto expected = pending.at(host);
+              if (auto slot = history.find(expected.sequence); slot != history.end() &&
+                  (slot->second.tenantId != id || slot->second.number != expected.number)) {
+                // The old slot was taken and released. Only a fresh
+                // pair immediately after the immutable head can win.
+                check(retry.proposed != expected.number, "retry reused a losing number");
+                expected = {retry.proposed, head.sequence + 1};
+              }
+              auto& winner = b.claims.rbegin()->second;
+              check(result == Result::CLAIMED && pairs.contains(host) && pairs.at(host) == expected &&
+                  winner.tenantId == id && HostnamePair{winner.number, winner.sequence} == expected &&
+                  b.published(winner), "retry did not publish the expected pair");
+            }
             break;
           }
         }
