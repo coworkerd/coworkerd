@@ -49,6 +49,139 @@ void reject(F f) {
   KJ_REQUIRE(kj::runCatchingExceptions(f) != kj::none, "unproven partner disk result");
 }
 
+// An ordinary scoped continuation must not need another drain slot.
+// Read the actual journal after a node restart, with one unrelated
+// namespace consuming the only slot. Keep the raw page cursor from
+// before the restart and retire the earlier answer twice.
+const Shard other{std::string(64, 'e'), shard.number};
+const Term successor{WRITE_GENERATION, term.number + 1};
+constexpr uint64_t limit = 68u << 20;
+
+struct Store final: HintStore {
+  std::string permanent, failed;
+  std::vector<std::string> reads;
+  unsigned creates = 0;
+  kj::Promise<void>* hold = nullptr;
+  kj::Promise<ObjectResponse> get(std::string path) {
+    reads.push_back(path);
+    if (path == failed) co_return ObjectResponse{503, ""};
+    bool present = path == permanent;
+    if (hold) co_await *std::exchange(hold, nullptr);
+    if (present) co_return ObjectResponse{200, ""};
+    co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
+  }
+  kj::Promise<CreateResult> createOnce(std::string, std::string) {
+    ++creates;
+    return CreateResult{true, 200};
+  }
+  kj::Promise<std::optional<ListedObject>> headObject(std::string) { KJ_UNREACHABLE; }
+  kj::Promise<void> createOnce(AlarmHint) override { KJ_UNREACHABLE; }
+  kj::Promise<ObjectListingPage> list(Shard, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> latest(Shard, Term) override { KJ_UNREACHABLE; }
+  kj::Promise<void> remove(AlarmHint) override { KJ_UNREACHABLE; }
+};
+
+struct Peer final: Disk {
+  using Disk::Disk;
+  Store store;
+  PartnerFacetReads<Store> marks{store};
+  kj::Promise<void>* refusal = nullptr;
+  kj::Promise<void>* publication = nullptr;
+
+  PartnerNamespace namespaceState(std::string_view ns) const override {
+    if (ns == other.namespaceId) return {PartnerNamespace::REGISTERED, 4};
+    return Disk::namespaceState(ns);
+  }
+  kj::Promise<void> fenceAndFlush(Shard s, Term t) override {
+    if (s == other && refusal) co_await *std::exchange(refusal, nullptr);
+    co_await Disk::fenceAndFlush(std::move(s), t);
+  }
+  kj::Promise<bool> facetDeleted(Database facet) override {
+    return marks.deleted(facet);
+  }
+  kj::Promise<void> createSmallLog(FileKey file, std::string bytes) override {
+    PartnerPublication<Store> writer(marks, store, file.database, shard, file.file.term, limit,
+        {[]() -> kj::Promise<void> { return kj::READY_NOW; }, [] { return true; },
+         [&] { return namespaceState(shard.namespaceId); }});
+    store.hold = std::exchange(publication, nullptr);
+    co_await writer.createSmallLog(std::move(file), std::move(bytes));
+  }
+};
+
+void overlap(kj::WaitScope& wait, Peer& peer) {
+  PartnerLog log("receiver", peer, 30000, limit, ltx::codec());
+  auto entry = record(1, 6);
+  entry.term.number = 12;
+  auto& bytes = entry.payload.frames;
+  bytes.replace(0, 24, 24, '\0');
+  bytes[3] = bytes[7] = 1;
+  auto page = ltx::pageChecksum(1, std::string_view(bytes).substr(24));
+  entry.postChecksum = ltx::databaseChecksum(4096, {&page, 1});
+  peer.appendAndFlush(entry, true, 1).wait(wait);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  peer.publication = &gate.promise;
+  auto stale = log.tick(90001);
+  auto path = key(FacetKey{entry.database, true});
+  KJ_REQUIRE(!stale.poll(wait) && !peer.publication && !peer.store.hold &&
+      peer.store.reads == std::vector<std::string>({path, path}));
+  // O6's own mark check has returned. Only the final GET is outstanding.
+  entry.term.number++;
+  entry.number++;
+  entry.preChecksum = entry.postChecksum;
+  peer.appendAndFlush(entry, true, 2).wait(wait);
+  peer.store.permanent = path;
+  auto answer = log.finish(shard, entry.term, {WRITE_GENERATION, 14}, "", 1).wait(wait);
+  KJ_REQUIRE(answer.databases == std::vector{entry.database} && peer.store.reads.size() >= 4 &&
+      peer.store.reads.back() == path && peer.lookup({entry.database, shard.number, entry.term, 0})->settledThrough == 2);
+  gate.fulfiller->fulfill();
+  reject([&] { stale.wait(wait); });
+  PartnerPosition before{entry.database, shard.number, {WRITE_GENERATION, 12}, 1};
+  KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->firstRetained == 1);
+  log.tick(90002).wait(wait);
+  KJ_REQUIRE(!peer.store.creates && peer.lookup(before)->settledThrough == 1);
+}
+
+void continuation(kj::WaitScope& wait, Peer& peer, std::string& cursor) {
+  PartnerLimits limits;
+  limits.pendingScopes = 1;
+  PartnerLog log("receiver", peer, 30000, limit, ltx::codec(), limits);
+  auto finish = [&](std::string from) { return log.finish(shard, term, successor, std::move(from), 1).wait(wait); };
+  if (cursor.empty()) {
+    for (uint32_t n: {0, 1, 2}) {
+      peer.appendAndFlush(record(1, n), true, 3).wait(wait);
+      peer.trim(at(1, n), false, 4).wait(wait);
+    }
+    auto first = finish("");
+    KJ_REQUIRE(first.databases == std::vector{db} && !first.next.empty());
+    cursor = first.next;
+    return;
+  }
+  KJ_REQUIRE(peer.fenced(shard, term) && peer.recover(PartnerScope{shard, term}, "", 3).positions.empty());
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  peer.refusal = &gate.promise;
+  auto busy = log.finish(other, term, successor, "", 1);
+  KJ_REQUIRE(!busy.poll(wait) && !peer.refusal && log.activity().pendingScopes == 1);
+  reject([&] { finish(""); });
+  auto child = at(1, 1).database;
+  auto sibling = at(1, 2).database;
+  auto mark = key(FacetKey{child, true});
+  peer.store.failed = mark;
+  reject([&] { finish(cursor); });
+  KJ_REQUIRE(peer.store.reads == std::vector{mark});
+  peer.store.failed.clear();
+  auto second = finish(cursor);
+  KJ_REQUIRE(second.databases == std::vector{child} && !second.next.empty());
+  log.uploaded(at(1), 8).wait(wait);
+  log.uploaded(at(1), 9).wait(wait);
+  KJ_REQUIRE(peer.lookup(at(1))->notifiedThrough == 1 && finish(cursor).databases == second.databases);
+  auto last = finish(second.next);
+  KJ_REQUIRE(last.databases == std::vector{sibling} && last.next.empty() &&
+      peer.store.reads == std::vector<std::string>({mark, mark, mark, key(FacetKey{sibling, true})}));
+  KJ_REQUIRE(!busy.poll(wait) && log.activity().pendingScopes == 1);
+  gate.fulfiller->fulfill();
+  KJ_REQUIRE(busy.wait(wait).databases.empty() && !log.activity().pendingScopes);
+}
+
 void facet(kj::WaitScope& wait, Disk& disk, unsigned round) {
   auto pos = at(4, 2);
   ++pos.term.number;
@@ -205,6 +338,19 @@ void partnerDiskTest(kj::AsyncIoContext& io, std::filesystem::path root) {
   store.directory = root / "objects";
   store.endpoint = "unused";
   auto& wait = io.waitScope;
+  std::string cursor;
+  auto path = root / "finish";
+  std::filesystem::create_directories(path);
+  for (unsigned round = 0; round < 2; ++round) {
+    DurableLog log({"receiver", "restart", path, {}}, store, io.provider->getNetwork(),
+        io.provider->getTimer(), *io.lowLevelProvider, {}, {});
+    log.setNodeEpoch(1 + round).wait(wait);
+    log.start().wait(wait);
+    log.restoreJournals().wait(wait);
+    Peer peer(log.partnerQueue(), ownerRecordBytes(4120));
+    if (!round) overlap(wait, peer);
+    continuation(wait, peer, cursor);
+  }
   for (unsigned round = 0; round < 3; ++round) {
     std::unique_ptr<Disk> disk;
     {
