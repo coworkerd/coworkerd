@@ -3,6 +3,7 @@
 #include "availability.h"
 #include "bucket-source.h"
 #include "deployment-handoff.h"
+#include "json.h"
 #include "runtime-consumers.h"
 #include "state/node-bucket.h"
 #include "../invocation-rejection.h"
@@ -67,6 +68,27 @@ public:
   RuntimeConsumers& consumers() { return runtime; }
   const DeploymentProgress& deployment() const { return progress; }
   const Availability& health() const { return availability; }
+  // Full node state only. Read on the control loop without loading or
+  // touching any tenant. A withdrawn slot may still have ownership pins.
+  // Only installed views have a current publication in both indexes.
+  std::string statusFields() const {
+    std::string out = "\"residentTenants\":[";
+    auto append = [&](const std::string& id) {
+      if (out.back() != '[') out += ',';
+      out += json::quote(id);
+    };
+    if (running()) {
+      for (const auto& id: catalog.loadedIds()) {
+        if (runtime.current(id)) append(id);
+      }
+    }
+    // A failed recheck can leave its last verified resident in service.
+    out += "],\"failedRefreshes\":[";
+    for (const auto& id: availability.failedRefreshes()) append(id);
+    out += ']';
+    return out;
+  }
+
   void invalidBucket() {
     bucket.stop();
     availability.pollFinished(PollOutcome::INVALID_BUCKET);

@@ -534,6 +534,23 @@ struct Node: Fixture {
   }
   auto route(kj::WaitScope& wait) { return live.prepare("SITE.TEST.:443", "/asset?rev=1").wait(wait); }
   auto report() { return deploymentSummary(live.deployment(), 8, 0, {1, "digest"}).value(); }
+  void expectStatus(std::vector<std::string> residents, std::vector<std::string> failed = {}) {
+    auto reads = store.reads;
+    auto listings = store.directories.size();
+    auto bytes = "{" + live.statusFields() + "}";
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec codec;
+    codec.decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);
+    auto ids = [&](const char* field) {
+      std::vector<std::string> result;
+      for (auto id: json::field(root, field).getArray()) result.emplace_back(id.getString().cStr());
+      return result;
+    };
+    check(ids("residentTenants") == residents, "wrong resident tenants");
+    check(ids("failedRefreshes") == failed, "wrong failed refreshes");
+    check(reads == store.reads && listings == store.directories.size(), "status accessed storage");
+  }
 };
 
 template <typename F>
@@ -771,12 +788,15 @@ void liveAdmission(kj::WaitScope& wait) {
   n.store.errors[n.hint] = {503, {}};
   try { live.recheckDue().wait(wait); } catch (const kj::Exception&) {}
   check(live.health().failedRefreshes().contains("a"), "missed periodic failure");
+  n.expectStatus({"a", "default"}, {"a"});
   n.store.publish(active("b"));
   n.source.now = 2500;
   check(std::holds_alternative<Tenant>(live.tenants().byId("b").wait(wait)) &&
       live.health().status() == AvailabilityStatus::HEALTHY && !live.consumers().current("a") &&
       !live.deployment().hostname(n.host, 2500), "eviction left stale status or retained route");
+  n.expectStatus({"b", "default"});
   live.invalidBucket();
+  n.expectStatus({});
   check(n.bucket.stopped(), "catalog stop left the node bucket usable");
   before = n.store.reads;
   check(live.health().status() == AvailabilityStatus::STOPPED &&
@@ -894,10 +914,14 @@ void contraryEvidence(kj::WaitScope& wait) {
     live.drain().wait(wait);
     check(!live.deployment().hostname(n.host, 1) && held.views().source->verified.size() == 1,
         "retained a disproved owner or altered the admitted request");
-    if (cause == 2) check(!live.consumers().current("a") && !live.deployment().current("a"),
-        "withdrew only one serving index");
-    if (cause == 3) check(!live.deployment().resident("a") && live.health().failedRefreshes().empty(),
-        "deletion kept stale failure");
+    if (cause == 2) {
+      check(!live.consumers().current("a") && !live.deployment().current("a"), "withdrew only one serving index");
+      n.expectStatus({"default"}, {"a"});
+    }
+    if (cause == 3) {
+      check(!live.deployment().resident("a") && live.health().failedRefreshes().empty(), "deletion kept stale failure");
+      n.expectStatus({"default"});
+    }
   }
 }
 
@@ -1011,14 +1035,17 @@ struct Gateway final: kj::HttpService {
     std::string bytes, delay, type;
   };
   Reply send(kj::WaitScope& wait, kj::StringPtr path, kj::HttpMethod method = kj::HttpMethod::GET) {
+    return fetch(method, path, "SITE.TEST.:443").wait(wait);
+  }
+  kj::Promise<Reply> fetch(kj::HttpMethod method, kj::StringPtr path, kj::StringPtr host) {
     auto client = kj::newHttpClient(*this);
     kj::HttpHeaders headers(table);
-    headers.setPtr(kj::HttpHeaderId::HOST, "SITE.TEST.:443");
+    headers.setPtr(kj::HttpHeaderId::HOST, host);
     auto message = client->request(method, path, headers, uint64_t{0});
-    auto result = message.response.wait(wait);
+    auto result = co_await message.response;
     auto field = [&](kj::StringPtr name) { return AssetLayer::requestHeader(*result.headers, name).value_or(""); };
-    auto body = result.body->readAllBytes().wait(wait);
-    return {result.statusCode, std::string(body.asChars().begin(), body.size()),
+    auto body = co_await result.body->readAllBytes();
+    co_return Reply{result.statusCode, std::string(body.asChars().begin(), body.size()),
         field("retry-after"), field("content-type")};
   }
   void checkHead(kj::WaitScope& wait, unsigned expected) {
@@ -1048,6 +1075,78 @@ struct Gateway final: kj::HttpService {
         head.status == expected, "unexpected HEAD admission");
   }
 };
+
+void outageStatus(kj::WaitScope& wait) {
+  Node n(wait);
+  Revision trial;
+  for (std::string id: {"warm", "cold"}) {
+    Fixture f(id);
+    auto dir = package(id, f.contents);
+    f.add("caller", "v1", dir);
+    f.tenant.workers.at("caller").routes = {{"*", "/" + id + "/caller"}};
+    if (id == "warm") f.add("guard", "guard-v1", dir);
+    f.tenant.outbound = TenantOutbound{"warm/guard"};
+    n.store.data.merge(f.store.data);
+    n.store.publish(f.tenant);
+    if (id == "cold") {
+      // A private trial may have all the bytes without publishing a resident.
+      auto view = std::make_shared<LoadedTenant>();
+      view->manifest = f.tenant;
+      view->content = std::make_shared<const std::vector<CodeObject>>(n.source.content(f.tenant).wait(wait));
+      trial = n.live.consumers().retain(view);
+    }
+  }
+  Gateway gateway(n);
+  auto request = [&](kj::StringPtr path) {
+    return gateway.fetch(kj::HttpMethod::GET, path, "localhost");
+  };
+  auto admitted = [&](kj::StringPtr path, const std::string& worker) {
+    auto calls = gateway.calls;
+    check(request(path).wait(wait).status == 204 && gateway.calls == calls + 1, "policy request was refused");
+    auto& result = gateway.worker.value();
+    check(result.selection.workerId == worker && result.selection.version->versionId == "v1" &&
+        result.execution.outbound &&
+        result.execution.outbound->definition("warm/guard").versionId == "guard-v1",
+        "lost caller or policy across outage");
+    gateway.worker.reset();
+  };
+  n.expectStatus({"default"});
+  admitted("/warm/caller", "warm/caller");
+  n.expectStatus({"default", "warm"});
+
+  n.feed.outage = true;
+  refusedBucket([&] { n.live.poll(8, false, false).wait(wait); });
+  const auto cold = key(TenantIdKey{"cold", false});
+  n.store.errors[cold] = {503, {}};
+  n.source.now = 3000;  // Past both the hostname miss TTL and the miss window.
+  auto reads = n.store.reads;
+  auto listings = n.store.directories;
+  auto hold = kj::newPromiseAndFulfiller<void>();
+  n.store.delay = cold;
+  n.store.gate = &hold.promise;
+  auto pending = request("/cold/caller");
+  check(!pending.poll(wait) && !n.store.gate, "cold lookup did not wait for storage");
+  n.expectStatus({"default", "warm"});
+  admitted("/warm/caller", "warm/caller");
+  hold.fulfiller->fulfill();
+  auto reply = pending.wait(wait);
+  check(reply.status == 503 && reply.bytes.contains("\"code\":\"STORAGE_UNAVAILABLE\"") &&
+      reply.bytes.contains("\"dispatched\":false") && reply.bytes.contains("\"retryable\":true") &&
+      reply.delay.empty() && !gateway.worker, "wrong cold outage response");
+  ++reads[cold];
+  admitted("/warm/caller", "warm/caller");
+  check(n.store.reads == reads && n.store.directories == listings, "warm path needed storage or a hostname claim");
+  n.expectStatus({"default", "warm"});
+
+  n.store.errors.clear();
+  n.feed.outage = false;
+  n.live.poll(8, false, false).wait(wait);
+  n.expectStatus({"default", "warm"});
+  admitted("/cold/caller", "cold/caller");
+  auto current = n.live.consumers().current("cold");
+  check(current && current->revision != trial, "trial became a resident");
+  n.expectStatus({"cold", "default", "warm"});
+}
 
 // The release gateway has its own producer inventory. Compare the 0.7
 // table directly with replies from the catalog's HTTP admission path.
@@ -1399,5 +1498,6 @@ int main(int argc, char** argv) {
   superseded(wait);
   interruptedFallback(wait);
   httpAdmission(wait);
+  outageStatus(wait);
   residentContent(wait);
 }
