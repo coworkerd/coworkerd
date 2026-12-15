@@ -7,13 +7,14 @@
 #include "partner-files.h"
 #include "writer-admission.h"
 #include "writer-frames.h"
-#include "process-writers.h"
+#include "writer-host.h"
 #include "ox-write-probe.h"
 #include "test-owner-recovery.h"
 #include "bucket-members.h"
 #include "../alarm-schedule.h"
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
+#include "../root-objects.h"
 #include "state/fresh-bucket.h"
 
 #include <cstdlib>
@@ -596,6 +597,33 @@ void processHello(kj::WaitScope& wait) {
     KJ_REQUIRE(!process.ready());
     KJ_REQUIRE(kj::runCatchingExceptions([&] { process.receive(hello, 10).wait(wait); }) != kj::none);
   }
+  auto exchange = [&](uint32_t length, uint8_t type, bool valid) {
+    ProcessWriters channel(123, 7);
+    auto pipe = kj::newTwoWayPipe();
+    auto running = channel.run(*pipe.ends[1], [] { return 10; }).eagerlyEvaluate(nullptr);
+    auto command = little(hello.size(), 4) + hello;
+    pipe.ends[0]->write(kj::arrayPtr(command.data(), command.size()).asBytes()).wait(wait);
+    char reply[17];
+    pipe.ends[0]->read(kj::arrayPtr(reply, sizeof(reply)).asBytes()).wait(wait);
+    KJ_REQUIRE(std::string_view(reply, sizeof(reply)) ==
+        little(13, 4) + little(5, 1) + little(3, 4) + little(7, 8));
+    if (!valid) {
+      // A length or unknown open must fail on the header alone, even
+      // if the peer never closes its end or supplies the body.
+      auto header = little(length, 4) + little(type, 1) + little(3, 8);
+      pipe.ends[0]->write(kj::arrayPtr(header.data(), header.size()).asBytes()).wait(wait);
+      KJ_REQUIRE(running.poll(wait));
+      refused(kj::mv(running), wait);
+    } else {
+      pipe.ends[0]->shutdownWrite();
+      kj::mv(running).wait(wait);
+    }
+    KJ_REQUIRE(!channel.ready());
+  };
+  exchange(0, 0, true);
+  exchange(8, 12, false);
+  exchange(4 * (2 + UINT16_MAX) + 129, 12, false);
+  exchange(1024, 2, false);
   ProcessWriters process(123, 7);
   KJ_REQUIRE(process.receive(hello, 10).wait(wait) == little(5, 1) + little(3, 4) + little(7, 8));
   KJ_REQUIRE(process.ready());
@@ -654,6 +682,94 @@ kj::Promise<void> pumpWriter(ProcessWriters& process, kj::AsyncIoStream& socket)
     }
   }
   KJ_REQUIRE(process.ready() && records == 2 && !process.pendingBytes());
+}
+
+// CONTROL deliberately waits on the isolated fixture's stdin while a
+// threaded child uses LOG. The caller answers only after child exit.
+// No event on the control loop can help a grant, flush, ACK or RECORD.
+void logWriter(kj::WaitScope& wait, DurableLogPort& port, NodeGrant& grant,
+    const state::Bucket& bucket, const std::string& stack) {
+  std::string line;
+  std::getline(std::cin, line);
+  auto pid = uint32_t(std::stoul(line));
+  const Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
+  const Term term{WRITE_GENERATION, 1};
+  auto slot = std::make_shared<ProbeSlot>();
+  slot->term = term;
+  auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{pid, 7, 1,
+      {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}});
+  auto request = NodeOpen{db, term, 4096, slot, {},
+      [](NodeImage image, auto listing) -> kj::Promise<void> {
+    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor && listing.empty());
+    return kj::READY_NOW;
+  }};
+  request.process = spec;
+  // Fail after LOG has accepted the provisional route. A retry must
+  // find the same cut and may bind only the replacement registration.
+  bool rejected = false;
+  request.observe = [&](OpenEvent event) -> kj::Promise<void> {
+    if (event.operation == "serve") {
+      rejected = true;
+      KJ_FAIL_REQUIRE("withdraw provisional process dispatch");
+    }
+    return kj::READY_NOW;
+  };
+  refused(grant.openDatabase(request), wait);
+  KJ_REQUIRE(rejected && !slot->served);
+  request.observe = {};
+  auto open = grant.openDatabase(request);
+  auto duplicate = request;
+  duplicate.process = std::make_shared<const WriterDispatch>(*spec);
+  refused(grant.openDatabase(duplicate), wait);
+  kj::mv(open).wait(wait);
+  KJ_REQUIRE(slot->served && grant.live());
+  refused(grant.openDatabase(request), wait);
+  auto attached = grant.writerAttached(db, term);
+  KJ_REQUIRE(!attached.poll(wait), "slot installation reported a child open");
+  auto done = port.serveWriters(pid, 7, kj::OwnFd(3));
+  std::cout << "ox-control-held" << std::endl;
+  std::getline(std::cin, line);
+  KJ_REQUIRE(line == "exited");
+  kj::mv(done).wait(wait);
+  kj::mv(attached).wait(wait);
+  std::cout << "ox-writer-attached" << std::endl;
+
+  auto fs = kj::newDiskFilesystem();
+  auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
+  auto records = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
+  OwnerFiles disk(*records, db, term, scope.number);
+  auto first = disk.read(1), second = disk.read(2);
+  KJ_REQUIRE(first.has_value() && second.has_value() && first->preChecksum == 0 &&
+      first->postChecksum == second->preChecksum && disk.evidence().exposed == 2 &&
+      !disk.evidence().published, "missing owner records before upload");
+  // Borrow the exact remaining node allowance. These holds account
+  // bytes without allocating a record or writing to the fixture.
+  auto budget = grant.uploadBudget();
+  auto charge = ownerRecordBytes(first->payload.frames.size()) + ownerRecordBytes(second->payload.frames.size());
+  auto room = (4ull << 30) - charge;
+  KJ_REQUIRE(!budget->reserve(db, term, room + 1));
+  KJ_REQUIRE(bool(budget->reserve(db, term, room)));
+  CachedPosition receipt{bucket, self, term};
+  auto saved = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
+  KJ_REQUIRE(saved.has_value() && !saved->tip.frames && saved->tip.through == 2 &&
+      saved->checksum == second->postChecksum, "missing checkpoint receipt");
+  KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2 &&
+      disk.evidence().published == 2 && !disk.read(1) && !disk.read(2));
+  KJ_REQUIRE(bool(budget->reserve(db, term, 4ull << 30)));
+
+  auto restored = std::make_shared<ProbeSlot>();
+  restored->term = term;
+  auto restore = [&](NodeImage image, auto listing) -> kj::Promise<void> {
+    KJ_REQUIRE(image.image->history.plan().through == 2 && listing.size() == 1 &&
+        image.image->history.checksum() == second->postChecksum);
+    auto copy = fs->getCurrent().openFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
+    copy->writeAll(image.image->reader()->readAllBytes());
+    copy->sync();
+    return kj::READY_NOW;
+  };
+  grant.openDatabase({db, term, 4096, restored, {}, restore}).wait(wait);
+  KJ_REQUIRE(restored->served && restored->recorded()->position.through == 2);
+  std::cout << "ox-replayed " << second->postChecksum << std::endl;
 }
 
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
@@ -832,7 +948,8 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       std::string pid;
       std::getline(std::cin, pid);
       ProcessWriters process(std::stoul(pid), 7);
-      WriterRoute route{"obj", "coworkerd-do-root-v1-" + db.object.namespaceId, db.object.objectId};
+      auto root = makeRootStorageRef(db.object.namespaceId, db.object.objectId, 1);
+      WriterRoute route{durableHostName(root.namespaceId, root.objectId, 1), root.uniqueKey, root.storageId};
       wrongDispatch(wait, route, *initial, guard, *stream);
       process.registerWriter(route, *initial, guard.writes, guard.history, guard.sizes, stream->owner());
       pumpWriter(process, *admission).wait(wait);
@@ -1659,6 +1776,7 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
+  if (mode == "data-port-log") hooks.revocations = registry;
   auto lookup = admittedPeer(expected, {holder.nodeId, "two", holder.nodeEpoch});
   if (!bucket || remote) {
     hooks.lookup = [&](const state::NodeRegistration& key) { return lookup(key); };
@@ -1881,6 +1999,12 @@ void nodePortTest(std::string_view mode) {
       return;
     }
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
+    if (mode == "data-port-log") {
+      logWriter(wait, port, *grant, expected, root);
+      grant->release({WRITE_GENERATION, 1});
+      KJ_REQUIRE(!catalog.pins && port.stop(0).wait(wait));
+      return;
+    }
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);

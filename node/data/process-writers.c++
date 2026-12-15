@@ -56,15 +56,19 @@ struct ProcessWriters::Slot {
   ObjectSize& sizes;
   OwnerLog& owner;
   WriterAdmission gate;
+  std::function<void()> beforeProposal;
+  kj::Own<kj::PromiseFulfiller<void>> attached;
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false;
   kj::Own<WriterFrames> receiver;
 
   Slot(WriterRoute route, NodeImage image, OwnerWrites& writes, SizeHistory& history,
-      ObjectSize& sizes, OwnerLog& owner)
+      ObjectSize& sizes, OwnerLog& owner, std::function<void()> beforeProposal,
+      kj::Own<kj::PromiseFulfiller<void>> attached)
       : route(std::move(route)), image(std::move(image)), writes(writes), history(history),
-        sizes(sizes), owner(owner), gate(writes) {}
+        sizes(sizes), owner(owner), gate(writes), beforeProposal(std::move(beforeProposal)),
+        attached(kj::mv(attached)) {}
 
   const Database& database() const { return image.image->history.database(); }
 
@@ -131,6 +135,7 @@ struct ProcessWriters::Slot {
     if (action == Action::PROPOSE) {
       KernelWrite offer{database(), attempt, in.word(), in.word(), in.word(), in.word(), in.word()};
       in.end();
+      if (beforeProposal) beforeProposal();
       auto result = gate.propose(std::move(offer), image.writerCurrent());
       if (result != admission::Answer::ACCEPT) return status(result);
       // SQLite is at the final publication check. Reserve and check in
@@ -149,13 +154,161 @@ struct ProcessWriters::Slot {
   }
 };
 
+// Only the socket reader decodes admissions. A flush can take longer
+// than a second object needs to obtain a grant, even on the same Home.
+// Chain deliveries per open and serialize just the writes to the socket.
+struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
+  struct Lane {
+    kj::ForkedPromise<void> tail = kj::Promise<void>(kj::READY_NOW).fork();
+    uint64_t queued = 0;
+    bool closing = false, recording = false;
+  };
+  ProcessWriters& process;
+  kj::AsyncIoStream& socket;
+  std::function<uint64_t()> deadline;
+  kj::PromiseFulfillerPair<void> failure = kj::newPromiseAndFulfiller<void>();
+  std::map<uint64_t, Lane> deliveries;
+  kj::ForkedPromise<void> output = kj::Promise<void>(kj::READY_NOW).fork();
+  kj::TaskSet tasks{*this};
+
+  Channel(ProcessWriters& process, kj::AsyncIoStream& socket, std::function<uint64_t()> deadline)
+      : process(process), socket(socket), deadline(std::move(deadline)) {}
+
+  void taskFailed(kj::Exception&& error) override {
+    if (failure.fulfiller->isWaiting()) failure.fulfiller->reject(kj::mv(error));
+  }
+  kj::Promise<void> write(kj::Promise<void> previous, Slot* authority, std::string reply) {
+    Output frame;
+    frame.word(reply.size());
+    frame.bytes += reply;
+    co_await kj::mv(previous);
+    KJ_REQUIRE(process.ready() && (!authority || (!authority->closed && authority->image.writerCurrent())),
+        "writer fenced before answer");
+    co_await socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes());
+  }
+  kj::Promise<void> send(Slot* authority, std::string reply) {
+    if (reply.empty()) return kj::READY_NOW;
+    output = write(output.addBranch(), authority, std::move(reply)).fork();
+    return output.addBranch();
+  }
+
+  kj::Promise<void> deliver(kj::Promise<void> previous, Lane& lane, Slot& slot,
+      uint64_t bytes, std::string body, uint64_t until) {
+    co_await kj::mv(previous);
+    lane.queued -= bytes;
+    auto reply = co_await process.receive(std::move(body), until);
+    if (!bytes) lane.recording = false;
+    co_await send(&slot, std::move(reply));
+  }
+
+  kj::Promise<void> read() {
+    for (;;) {
+      // Read the type and open id before allocating the body. The
+      // envelope for FRAMES is fixed by the registered route. All
+      // payload, including deliveries queued behind earlier flushes,
+      // must fit this one open's settled reservations.
+      char header[13];
+      auto n = co_await socket.tryRead(header, sizeof(header), sizeof(header));
+      if (!n) break;
+      KJ_REQUIRE(n == sizeof(header), "truncated writer header");
+      Input head{{header, sizeof(header)}};
+      auto length = head.word();
+      auto type = head.byte();
+      auto id = head.id();
+      KJ_REQUIRE(length >= 9);
+      size_t offset = 0;
+      Slot* authority = nullptr;
+      if (type == 2) {
+        KJ_REQUIRE(process.opens.contains(id), "unregistered writer frames");
+        authority = process.opens.at(id);
+        KJ_REQUIRE(authority->receiver.get());
+        auto& lane = deliveries[id];
+        auto& route = authority->route;
+        auto keySize = route.objectName.size() + 1 + std::to_string(route.facet).size();
+        offset = 1 + 6 * 8 + 8 * 4 + 4 * 2 + keySize +
+            route.objectName.size() + route.storageId.size() + route.name.size();
+        auto pending = authority->receiver->pendingBytes();
+        KJ_REQUIRE(!lane.closing && !lane.recording && length > offset && lane.queued <= pending &&
+            length - offset - 1 <= 32 + pending - lane.queued, "unreserved writer frames");
+      } else {
+        // A page batch carries up to 256 KiB. SELECT and OPEN carry
+        // at most four u16 strings plus fixed metadata.
+        KJ_REQUIRE(length <= 4 * (2 + UINT16_MAX) + 128, "oversized writer command");
+      }
+      std::string body(header + 4, 9);
+      body.resize(length);
+      co_await socket.read(kj::arrayPtr(body.data() + 9, length - 9).asBytes());
+      if (type == 2 || type == 7) {
+        auto& lane = deliveries[id];
+        auto& slot = *process.opens.at(id);
+        KJ_REQUIRE(!lane.closing);
+        uint64_t bytes = 0;
+        if (type == 2) {
+          auto overhead = offset + 1 + (body[offset] ? 32 : 0);
+          KJ_REQUIRE(length > overhead);
+          bytes = length - overhead;
+          auto available = slot.receiver->pendingBytes();
+          KJ_REQUIRE(bytes >= 512 + 24 && lane.queued <= available && bytes <= available - lane.queued);
+          lane.queued += bytes;
+        } else {
+          lane.closing = true;
+        }
+        lane.tail = deliver(lane.tail.addBranch(), lane, slot, bytes, std::move(body), deadline()).fork();
+        tasks.add(lane.tail.addBranch());
+      } else {
+        uint64_t binding = 0;
+        if (type == 12) {
+          Input action{std::string_view(body).substr(9)};
+          binding = action.id();
+          auto op = static_cast<Action>(action.byte());
+          if (op != Action::SELECT) {
+            auto& slot = *process.bindings.at(binding);
+            if (slot.open) {
+              auto& lane = deliveries[slot.open];
+              KJ_REQUIRE(!lane.closing && !lane.recording, "outstanding writer barrier");
+              if (op == Action::RECORD) {
+                lane.recording = true;
+                lane.tail = deliver(lane.tail.addBranch(), lane, slot, 0, std::move(body), deadline()).fork();
+                tasks.add(lane.tail.addBranch());
+                continue;
+              }
+            }
+          }
+        }
+        auto reply = co_await process.receive(std::move(body), deadline());
+        if (type == 12 && !reply.empty() && reply[18] == 0) authority = process.bindings.at(binding);
+        if (type == 3) authority = process.opens.at(id);
+        bool attached = type == 12 && authority && reply[17] == char(Action::ATTACH);
+        co_await send(authority, std::move(reply));
+        // The bucket selection is not the child's first successful
+        // open. Report only a fully verified and answered ATTACH.
+        if (attached && authority->attached.get()) {
+          KJ_REQUIRE(authority->receiver.get() && authority->image.writerCurrent());
+          authority->attached->fulfill();
+          authority->attached = nullptr;
+        }
+      }
+    }
+    if (!tasks.isEmpty()) co_await tasks.onEmpty();
+    KJ_REQUIRE(process.ready(), "writer closed before negotiation");
+  }
+};
+
+kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline) {
+  KJ_REQUIRE(!negotiated && !stopped);
+  KJ_DEFER(disconnect());
+  Channel channel(*this, socket, std::move(deadline));
+  co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+}
+
 ProcessWriters::ProcessWriters(uint32_t pid, uint64_t generation): pid(pid), generation(generation) {
   KJ_REQUIRE(pid && generation);
 }
 ProcessWriters::~ProcessWriters() noexcept { disconnect(); }
 
 void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
-    SizeHistory& history, ObjectSize& sizes, OwnerLog& owner) {
+    SizeHistory& history, ObjectSize& sizes, OwnerLog& owner, std::function<void()> beforeProposal,
+    kj::Own<kj::PromiseFulfiller<void>> attached) {
   auto& db = image.image->history.database();
   KJ_REQUIRE(!stopped && !route.objectName.empty() && !route.uniqueKey.empty() &&
       db.object.namespaceId.size() == 64 && db.object.objectId.size() == 64 &&
@@ -166,7 +319,14 @@ void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWri
   auto key = route.objectName + "/" + std::to_string(route.facet);
   KJ_REQUIRE(!routes.contains(key));
   routes.emplace(std::move(key), std::make_unique<Slot>(std::move(route), std::move(image),
-      writes, history, sizes, owner));
+      writes, history, sizes, owner, std::move(beforeProposal), kj::mv(attached)));
+}
+
+void ProcessWriters::discardUnused(const WriterRoute& route) {
+  auto key = route.objectName + "/" + std::to_string(route.facet);
+  auto& slot = *routes.at(key);
+  KJ_REQUIRE(slot.route == route && !slot.binding && !slot.open && !*slot.image.writerBound);
+  routes.erase(key);
 }
 
 void ProcessWriters::disconnect() noexcept {

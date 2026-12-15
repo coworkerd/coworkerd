@@ -212,6 +212,9 @@ public:
   // The end of the process may be made known when this is answered, and not before.
   kj::Promise<void> processEnded(const std::string& processId);
   kj::Promise<void> drainChannel(const std::string& processId);
+  // The log owns the inherited writer socket until EOF. The endpoint
+  // survives the channel to settle or recover its original reservations.
+  kj::Promise<void> serveWriters(uint32_t pid, uint64_t generation, kj::OwnFd nodeEnd);
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled() { heartbeatSettled.raise(); }
@@ -234,6 +237,11 @@ public:
 
 private:
   friend class data::NodeFinishReceiver;
+  friend class data::NodeGrant;
+  kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
+  kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
+  kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>);
+  void forgetWriter(std::shared_ptr<const data::WriterOpening>);
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   friend struct DurableLogChannelTest;
   using ObjectKey = std::tuple<std::string, std::string, uint64_t, uint64_t>;  // namespace, object, data and shard epoch
@@ -359,6 +367,8 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   v1::rpc::PeerServer::Client inbound(std::shared_ptr<const data::PeerRegistrations::View>,
       std::weak_ptr<const uint8_t>, std::function<void()>);
   std::unique_ptr<data::LocalPartner> localPartner;
+  std::shared_ptr<data::WriterHost> writers;
+  data::WriterHost& writerHost();
   data::LocalPartner& partner();
   kj::Promise<void> checkPartner(data::PartnerAuthority);
   kj::Promise<void> partnerClock();

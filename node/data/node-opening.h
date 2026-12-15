@@ -13,8 +13,8 @@ struct NodeImage {
   File cut;
   TermRecord winner;
   state::Bucket expected;
-  // A prepared slot has no write authority until the final serve. Keep
-  // this on CONTROL and check it again on each proposal and live request.
+  // A prepared slot has no write authority until the final serve.
+  // Its owning loop checks again on each proposal and live request.
   std::function<bool()> writerCurrent;
   // Settled WAL may still need the old log after admission closes.
   // This never grants another write or a client confirmation.
@@ -39,6 +39,16 @@ struct NodeImage {
   std::function<uint64_t(uint64_t)> checksumAt = {};
 };
 
+struct CheckpointBinding {
+  std::weak_ptr<OwnerStream> stream;
+  bool saving = false;
+  std::optional<WalCursor> recorded;
+};
+kj::Promise<void> recordWal(std::shared_ptr<CheckpointBinding>,
+    std::shared_ptr<const WalDelivery>, std::function<bool()>, ReplayJob, RunReplay, WalCursor);
+
+struct WriterDispatch;
+
 // One local slot per database. Concurrent callers share its first open.
 // prepare stages the verified prefix and hands its listing to the uploader.
 // The slot must stay private until serve() and discard failed preparations.
@@ -55,6 +65,7 @@ struct NodeOpen {
   // registration on each attempt for a term with partners.
   OwnerDelivery::Resolve peer = {};
   ReopenKernel reopen = {};
+  std::shared_ptr<const WriterDispatch> process = {};
 };
 
 }  // namespace coworkerd::data

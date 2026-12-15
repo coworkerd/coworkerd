@@ -146,6 +146,10 @@ public:
   }
 
   kj::Promise<void> openDatabase(NodeOpen request);
+  // Historical evidence of an answered ATTACH, never a fresh route
+  // grant or proof that the child has returned any SQL result.
+  kj::Promise<void> writerAttached(Database db, Term term);
+  kj::Promise<uint64_t> drainWriter(Database db, Term term);
   // A cold sibling uses the same slot and cut but has no prepare callback.
   kj::Promise<OpenedDatabase> measureDatabase(NodeOpen request);
   // Keep the local inventory, reservations and cold ledger on CONTROL.

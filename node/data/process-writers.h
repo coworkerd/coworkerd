@@ -22,12 +22,16 @@ public:
   ~ProcessWriters() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(ProcessWriters);
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
-      SizeHistory& history, ObjectSize& sizes, OwnerLog& owner);
+      SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
+      std::function<void()> beforeProposal = {},
+      kj::Own<kj::PromiseFulfiller<void>> attached = {});
+  void discardUnused(const WriterRoute& route);
 
   // Bodies exclude the length prefix. Do not wait for peer votes or the
   // file worker on the socket's read loop. Calls for each individual
   // writer remain in wire order. Retain this table through cancellation.
   kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
+  kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
   bool ready() const { return negotiated && !stopped; }
   void disconnect() noexcept;
   uint64_t pendingBytes() const;
@@ -35,6 +39,7 @@ public:
 
 private:
   struct Slot;
+  struct Channel;
   uint32_t pid;
   uint64_t generation;
   bool negotiated = false, stopped = false;

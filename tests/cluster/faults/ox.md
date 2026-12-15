@@ -560,9 +560,51 @@ remain. Require the independent listing to contain the locator, term,
 start, cut and small log. Verify the kernel checksum at commit 2, SQLite
 integrity, value 42 and payload length 150000 after replay.
 
-This case uses the fork's threaded storage factory, socket and SQLite
-admission. The fixture supplies registration and the grant. The daemon
-and a routed JavaScript request need separate coverage.
+The child restores and verifies `FD_CLOEXEC` on entry, before constructing
+the threaded WAL connection. Use descriptors above stderr. Both sides
+use the root name `<namespace>/<object>/1`. The receiver derives its
+storage id from the registered root and data epoch. The child uses an
+independently fixed test vector. Update the two fixture binaries together.
+
+### Keep the control loop stopped through both confirmations
+
+For the log-loop case supply `writerSockets.process.waitForExit` as well
+as the pid and descriptor. It must wait for the threaded child's stdout
+to reach EOF and retain its two `confirmed` lines. Collect stderr and
+check the child exit status independently. Use a bounded outer timeout.
+The node blocks the control thread on stdin until the callback finishes.
+It can only make progress on the durable log loop and its workers.
+Compare the second checksum with the subsequent `confirmed` callback.
+
+This case withdraws a provisional registration at `serve`, retries the
+same cut and rejects a conflicting dispatch. `serve` means the node
+has selected the image. Observe `writerSockets.process.attached` for
+evidence that the child passed verification and OPEN and the node
+wrote the ATTACH reply. The callback runs after the control thread resumes.
+Neither observation establishes a successful SQL read or client result.
+
+Before draining, read the two owner records, the exposure watermark
+and the final synced checkpoint from disk. Try to reserve one byte
+more than the remaining node upload allowance, then try the exact
+remainder. Only the latter should fit. After draining and checking
+the publication receipt, the full allowance should fit again. Replay
+from the fresh bucket and verify the checksum and SQL as above. This
+case covers a new root with no partners or existing siblings. The fixture
+supplies process registration, lease and local slot. Daemon dispatch and
+the first routed client result need separate coverage.
+
+For timing, replace the payload insert with 512 separate
+`INSERT INTO proof VALUES(42,NULL)` transactions after the confirmed
+CREATE. Wait for each confirmation before issuing the next insert.
+Sample `CLOCK_THREAD_CPUTIME_ID` on the log thread after the CREATE ACK
+write and after the final ACK write. Divide the difference by 512.
+Within that window time PROPOSE and COMMITTED separately from receipt
+of the whole body through completion of the reply write, if any.
+On the child measure elapsed time around the synchronous PROPOSE and
+separately around the subsequent `onCommit()` wait. Verify 512 rows and
+their sum after replay. The reciprocal of mean log CPU estimates one
+busy loop at that cost. The serial rate also includes the file worker
+and cannot establish saturation.
 
 ### Return after publishing both commits
 

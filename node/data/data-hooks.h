@@ -21,6 +21,7 @@ class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
 struct OpenedShard;
+struct WriterOpening;
 struct OwnerInventory;
 class NodeUploadBudget;
 class OpenScratch;

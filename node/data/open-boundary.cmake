@@ -1,8 +1,8 @@
 target_sources(coworkerd-node PRIVATE node/data/open-boundary.c++ node/data/open-image.c++
-  node/data/replay-job.c++ node/data/cached-position.c++ node/data/node-opening.c++ node/data/writer-admission.c++ node/data/writer-frames.c++ node/data/process-writers.c++)
+  node/data/replay-job.c++ node/data/cached-position.c++ node/data/node-opening.c++ node/data/writer-admission.c++ node/data/writer-frames.c++ node/data/process-writers.c++ node/data/writer-host.c++)
 target_sources(coworkerd-durable-channel-test PRIVATE node/data/lazy-open.c++
   node/data/open-boundary.c++ node/data/open-image.c++
-  node/data/node-opening.c++ node/data/facet-registry.c++ node/data/writer-admission.c++ node/data/writer-frames.c++ node/data/process-writers.c++
+  node/data/node-opening.c++ node/data/facet-registry.c++ node/data/writer-admission.c++ node/data/writer-frames.c++ node/data/process-writers.c++ node/data/writer-host.c++
   node/data/owner-log.c++ node/data/commit-guard.c++ node/data/uploader.c++ node/data/append-transfer.c++
   node/data/replay-job.c++ node/data/cached-position.c++ node/data/recovered-position.c++ node/data/read-rules.c++
   node/data/bucket-history.c++ node/data/upload-pruning.c++)

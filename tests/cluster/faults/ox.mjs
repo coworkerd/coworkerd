@@ -413,7 +413,9 @@ export async function oxFirstTerm(binary, keys, {
   const contest = writerSockets?.contest;
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
-  const mode = processWriter ? 'data-port-process' : resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
+  let attached = false, held = false;
+  const logWriter = typeof processWriter?.waitForExit === 'function';
+  const mode = logWriter ? 'data-port-log' : processWriter ? 'data-port-process' : resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
     returning === 'release' ? (retained ? 'data-port-tail-release' : 'data-port-release') :
     rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
     writerSockets ? 'data-port-writer' : imageDirectory ? 'data-port-open' :
@@ -437,7 +439,21 @@ export async function oxFirstTerm(binary, keys, {
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {
+      if (line === 'ox-control-held') {
+        assert.ok(logWriter && !held);
+        held = true;
+        await processWriter.waitForExit();
+        child.stdin.write('exited\n');
+        continue;
+      }
+      if (line === 'ox-writer-attached') {
+        assert.ok(held && !attached);
+        attached = true;
+        await processWriter.attached?.();
+        continue;
+      }
       if (line.startsWith('ox-replayed ')) {
+        if (logWriter) assert.ok(attached);
         assert.ok(writerSockets && !replayed);
         const [, checksum] = /^ox-replayed (\d+)$/.exec(line);
         if (fenced) await writerSockets.replayed(BigInt(checksum));

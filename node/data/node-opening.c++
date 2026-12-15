@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "writer-host.h"
 #include "owner-handover.h"
 #include "node-finish.h"
 #include "local-partner.h"
@@ -8,25 +9,7 @@
 
 namespace coworkerd::data {
 
-namespace {
-using OpeningKey = std::pair<std::string, uint32_t>;
-
-// A single registration for the original slot. A missing stream after
-// serve means recovery is required, never that its tail was uploaded.
-struct Attachment {
-  bool preparing = true, attempted = false;
-  std::weak_ptr<OwnerStream> stream;
-  std::shared_ptr<NodeUploadBudget> budget;
-  bool saving = false;
-  std::optional<WalCursor> recorded;
-
-  bool accepts() const {
-    auto owner = stream.lock();
-    return !attempted || (owner && owner->accepting());
-  }
-};
-
-kj::Promise<void> recordWal(std::shared_ptr<Attachment> binding,
+kj::Promise<void> recordWal(std::shared_ptr<CheckpointBinding> binding,
     std::shared_ptr<const WalDelivery> delivered, std::function<bool()> current,
     ReplayJob job, RunReplay run, WalCursor cursor) {
   auto stream = binding->stream.lock();
@@ -56,6 +39,21 @@ kj::Promise<void> recordWal(std::shared_ptr<Attachment> binding,
   binding->recorded = std::move(cursor);
 }
 
+namespace {
+using OpeningKey = std::pair<std::string, uint32_t>;
+
+// A single registration for the original slot. A missing stream after
+// serve means recovery is required, never that its tail was uploaded.
+struct Attachment: CheckpointBinding {
+  bool preparing = true, attempted = false;
+  std::shared_ptr<NodeUploadBudget> budget;
+
+  bool accepts() const {
+    auto owner = stream.lock();
+    return !attempted || (owner && owner->accepting());
+  }
+};
+
 // Keep every resource borrowed by the stream alive across a suspended
 // upload, even when the last request on the slot goes away.
 struct OwnerStorage {
@@ -70,6 +68,7 @@ struct JoinedOpen {
   std::optional<FacetName> facet;
   uint32_t pageSize;
   bool serving;
+  std::shared_ptr<const WriterDispatch> process;
   kj::ForkedPromise<OpenedDatabase> work;
 };
 
@@ -188,9 +187,32 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
   };
 }
 
-// Owned by CONTROL across retries, even when the caller that chose the
-// name goes away. A branch keeps the original slot and callbacks alive.
-// The table holds only weak references so the last waiter can cancel.
+// CONTROL keeps the opening alive across requests. Only a synchronous
+// fence or loss of ownership can invalidate its admission token.
+struct ProcessPin {
+  std::shared_ptr<const uint8_t> owner = std::make_shared<const uint8_t>();
+  std::shared_ptr<const uint8_t> admission = std::make_shared<const uint8_t>();
+  std::shared_ptr<std::atomic<bool>> served = std::make_shared<std::atomic<bool>>(false);
+  std::shared_ptr<LocalDatabase> slot;
+  std::shared_ptr<const WriterOpening> opening;
+  std::function<kj::Promise<uint64_t>()> drain;
+  std::function<void()> forget;
+  std::optional<uint64_t> result;
+  bool busy = false;
+
+  kj::Promise<uint64_t> finish() {
+    if (result) co_return *result;
+    KJ_REQUIRE(!busy && served->load() && bool(owner), "writer not ready for retirement");
+    admission.reset();
+    busy = true;
+    KJ_DEFER(busy = false);
+    result = co_await drain();
+    forget();
+    owner.reset();
+    co_return *result;
+  }
+};
+
 struct OpenedShard {
   TermRecord winner;
   Term term;
@@ -201,8 +223,16 @@ struct OpenedShard {
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
   std::map<OpeningKey, std::weak_ptr<OwnerStream>> owners;
 
+  std::map<OpeningKey, std::shared_ptr<ProcessPin>> writers;
+  void release() {
+    stopOwners();
+    for (auto& [_, pin]: writers) pin->owner.reset();
+    cuts.release();
+  }
+
   void stopOwners() {
     draining = true;
+    for (auto& [_, pin]: writers) pin->admission.reset();
     for (auto& [_, link]: owners) {
       if (auto owner = link.lock()) owner->stop();
     }
@@ -219,6 +249,14 @@ struct OpenedShard {
   kj::Promise<void> drainOwners() {
     KJ_REQUIRE(draining, "owner drain before fence");
     // No new owner or eviction can complete once the fence is set.
+    // Keep each pin alive even if its installation is cancelled.
+    while (!writers.empty()) {
+      auto it = writers.begin();
+      auto key = it->first;
+      auto pin = it->second;
+      co_await pin->finish();
+      writers.erase(key);
+    }
     for (auto& [_, link]: owners) {
       auto owner = link.lock();
       KJ_REQUIRE(bool(owner), "missing owner during drain");
@@ -246,8 +284,7 @@ struct OpenedShard {
 
 void NodeControl::releaseOpenings() {
   for (auto& [_, held]: openings) {
-    held->stopOwners();
-    held->cuts.release();
+    held->release();
     dispatch.release(held->winner.shard, held->term);
   }
   openings.clear();
@@ -432,8 +469,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
 void NodeGrant::release(Term term) {
   auto it = node->openings.find({shard.namespaceId, shard.number});
   if (it != node->openings.end() && it->second->term == term && it->second->winner.owner == local) {
-    it->second->stopOwners();
-    it->second->cuts.release();
+    it->second->release();
     node->openings.erase(it);
   }
   node->dispatch.release(shard, term);
@@ -497,8 +533,32 @@ kj::Promise<void> NodeGrant::openDatabase(NodeOpen request) {
   return joinOpening(std::move(request)).ignoreResult();
 }
 
+kj::Promise<void> NodeGrant::writerAttached(Database db, Term term) {
+  auto held = node->openings.at({shard.namespaceId, shard.number});
+  OpeningKey key{db.object.objectId, db.number};
+  auto pin = held->writers.at(key);
+  auto current = [&] {
+    return live() && held->cuts.owns(db, term) && !held->draining && pin->admission &&
+        pin->opening->owns() && pin->served->load() && pin->slot->openAndLeased(term);
+  };
+  KJ_REQUIRE(current());
+  co_await node->port.writerAttached(pin->opening);
+  KJ_REQUIRE(current());
+}
+
+kj::Promise<uint64_t> NodeGrant::drainWriter(Database db, Term term) {
+  auto held = node->openings.at({shard.namespaceId, shard.number});
+  OpeningKey key{db.object.objectId, db.number};
+  KJ_REQUIRE(live() && held->winner.owner == local && held->cuts.owns(db, term) && !held->draining);
+  auto pin = held->writers.at(key);
+  auto result = co_await pin->finish();
+  KJ_REQUIRE(live() && held->cuts.owns(db, term) && !held->draining && held->writers.at(key) == pin);
+  held->writers.erase(key);
+  co_return result;
+}
+
 kj::Promise<OpenedDatabase> NodeGrant::measureDatabase(NodeOpen request) {
-  KJ_REQUIRE(!request.prepare && !request.peer, "cold measurement cannot install an owner");
+  KJ_REQUIRE(!request.prepare && !request.peer && !request.process, "cold measurement cannot install an owner");
   return joinOpening(std::move(request));
 }
 
@@ -510,7 +570,9 @@ kj::Promise<OpenedDatabase> NodeGrant::joinOpening(NodeOpen request) {
   KJ_REQUIRE(!held->draining && held->winner.owner == local && held->cuts.owns(request.db, request.term) &&
       request.slot->openAndLeased(request.term), "foreign or expired opening");
   OpeningKey key{request.db.object.objectId, request.db.number};
-  KJ_REQUIRE(!held->owners.contains(key), "owner requires eviction or recovery before reopen");
+  KJ_REQUIRE(!held->owners.contains(key) &&
+      (!held->writers.contains(key) || held->pending.contains(key)),
+      "owner requires eviction or recovery before reopen");
   auto& pending = held->pending[key];
   auto opening = pending.lock();
   if (!opening) {
@@ -518,11 +580,13 @@ kj::Promise<OpenedDatabase> NodeGrant::joinOpening(NodeOpen request) {
     // predicate and registration until all joined callers have left.
     auto copy = std::unique_ptr<NodeGrant>(new NodeGrant(node, shard, local, objects, eligible, record));
     opening = std::make_shared<JoinedOpen>(JoinedOpen{request.slot.get(), request.facet, request.emptyPageSize,
-        bool(request.prepare), copy->recover(held, std::move(request)).attach(std::move(copy)).fork()});
+        bool(request.prepare), request.process, copy->recover(held, std::move(request)).attach(std::move(copy)).fork()});
     pending = opening;
   } else {
     KJ_REQUIRE(opening->slot == request.slot.get() && opening->facet == request.facet &&
-        opening->pageSize == request.emptyPageSize, "conflicting local opening");
+        opening->pageSize == request.emptyPageSize &&
+        (!request.prepare || !opening->serving || opening->process == request.process),
+        "conflicting local opening");
   }
   KJ_DEFER({
     auto pos = held->pending.find(key);
@@ -744,6 +808,16 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     attachment->stream = result;
     return result;
   };
+  if (request.process) {
+    KJ_REQUIRE(!request.facet && !request.peer && held->winner.partners.empty() &&
+        !staged->recovered.database.through && node->revocations && !needsLocalSize(db),
+        "process requires a settled first root");
+    // CONTROL installs the selected image. No callback in this view
+    // may attach a second stream or bind a writer on the wrong loop.
+    image.attachOwner = {};
+    image.writerCurrent = [] { return false; };
+    image.recordCursor = {};
+  }
   {
     KJ_DEFER(attachment->preparing = false);
     co_await request.prepare(std::move(image), *privateImage.window());
@@ -751,17 +825,40 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   KJ_REQUIRE(admitted(), "lost database while preparing local storage");
   auto ownerStream = attachment->stream.lock();
   KJ_REQUIRE(!attachment->attempted || ownerStream, "incomplete owner preparation");
-  if (ownerStream) {
+  if (ownerStream || request.process) {
     OwnerBase base{*cut, staged};
     co_await files(std::move(base));
     KJ_REQUIRE(admitted(), "owner expired while preparing the journal");
     co_await privateImage.persist(node->peers.bucket());
+  }
+  std::shared_ptr<ProcessPin> pin;
+  KJ_DEFER(if (pin && !pin->served->load()) {
+    pin->admission.reset();
+    pin->owner.reset();
+    if (pin->opening) node->port.forgetWriter(pin->opening);
+    auto it = held->writers.find(key);
+    if (it != held->writers.end() && it->second == pin) held->writers.erase(it);
+  });
+  if (request.process) {
+    pin = std::make_shared<ProcessPin>();
+    pin->slot = request.slot;
+    auto window = privateImage.window();
+    pin->opening = std::make_shared<const WriterOpening>(WriterOpening{
+        {node->peers.bucket(), local, node->peers.ticket(local)}, record, held->winner, *cut, staged,
+        {window->begin(), window->end()}, *request.process, node->revocations, node->uploads,
+        pin->owner, pin->admission, pin->served});
+    pin->drain = [&port = node->port, input = pin->opening] { return port.drainWriter(input); };
+    pin->forget = [&port = node->port, input = pin->opening] { port.forgetWriter(input); };
+    KJ_REQUIRE(held->writers.emplace(key, pin).second, "duplicate process writer");
+    co_await node->port.installWriter(pin->opening);
+    KJ_REQUIRE(admitted() && pin->admission, "writer expired while preparing its account");
   }
   co_await boundary.serve(store, staged->history, admitted, [&] { privateImage.publish(); });
   KJ_REQUIRE(admitted(), "lost authority while serving");
   if (ownerStream) {
     KJ_REQUIRE(held->owners.emplace(key, ownerStream).second, "duplicate live owner");
   }
+  if (pin) pin->served->store(true, std::memory_order_release);
   *served = true;
   auto& last = staged->history.boundary();
   co_return OpenedDatabase{position, *cut, last ? last->pageSize : 0, last ? last->pageCount : 0};
