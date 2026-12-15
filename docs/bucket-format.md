@@ -210,9 +210,25 @@ text field. With a 16-byte tag and four characters per group of up to three byte
 Each array and map must fit a single list in the JSON decoder. Writers allow at most 178,956,969
 items per array and 268,435,454 entries per map, including room for a list tag and a far pointer landing pad.
 The manifest limit counts every encoded byte, including JSON quoting and base64 expansion.
-Writers can reserve space below that limit for required edits such as marking
-a tenant for deletion. Readers need a byte budget large enough for every retained revision, even after
-the write limit falls. Both budgets default to 8 MiB.
+On every attempt to write an active revision for an ordinary tenant,
+including creation, retries and tool writes, encode the candidate and
+measure its first `deleting` successor as well. For that measurement,
+use the next revision number, including any extra digit, set the status
+to `deleting`, clear the hostnames and keep the other fields, including
+any existing `deletion` object. Each encoding must fit the write limit.
+An exact fit succeeds. If either exceeds the limit, refuse the edit
+before publication with `413 MANIFEST_TOO_LARGE`. Report the required
+size and the limit. The previous revision stays usable.
+
+For example, revision 8 fits and its deletion at 9 takes exactly 8,192
+bytes under an 8,192-byte limit. Another writer wins revision 8. On
+retry the candidate still fits at 9, but its deletion at 10 requires
+8,193 bytes. Refuse the retry and leave the winner unchanged.
+
+Readers need a byte budget large enough for every retained revision,
+even after the write limit falls. Both budgets default to 8 MiB.
+Deletion must remain possible without operator intervention even for
+an existing manifest at the limit or after a limit reduction.
 
 ## 5. Reading
 
@@ -246,6 +262,10 @@ the write limit falls. Both budgets default to 8 MiB.
 3. For the requested hostname, the claim with the largest sequence must name the active tenant
    whose current manifest lists that hostname with both that sequence and that claim number.
    Otherwise the hostname has no owner. A manifest entry alone cannot establish ownership.
+   For example, suppose the highest claim names red at sequence 1 with
+   number N, but red's manifest lists sequence 2 with the same number N.
+   The hostname has no owner. Readers check both fields even though
+   writers must never reuse a known number for a new attempt (section 6.2).
    A verified claim stays valid while that tenant remains active and keeps the exact pair
    in its manifest (section 6.2). Find the claim with the largest sequence by
    listing the names after the sequence the hostname's `current` gives, to the end of the listing, or the whole
@@ -746,6 +766,13 @@ Only the internal tool changes the system tenant's manifest.
 
 A tenant id is one DNS label: lowercase letters, digits and hyphens, at most 63 characters, not starting or
 ending with a hyphen, so that it fits in a hostname and in a path. `default` is reserved for the system tenant.
+
+An administrator can follow `default` from the inventory and read its
+record and hourly usage by id through both the API and the CLI.
+Ordinary tenants cannot read either. The id remains unavailable for
+ordinary creation. Administrators cannot edit its manifest, delete the
+tenant or issue tenant credentials for it (sections 6.3, 7.2 and 10).
+
 The base knows no tenant names: a name is at most a note in the tenant's record, and uniqueness or lookup by
 name is the platform's business. Paths, namespace registrations, credentials and usage records carry tenant
 ids. The hash of a version definition covers "tenant id / Worker name".
@@ -1145,7 +1172,18 @@ query. The sum can mix observation times. It need not match the total at
 any single instant. Apply the proof, expiry, deduplication and completeness
 rules above separately for each node and UTC hour.
 
-For this total, count every node whose `usage-retention/` prefix the query
+In a query spanning several hours, return the proven hours in UTC order.
+If a retained contribution still lacks proof after reconciliation, mark
+that hour unavailable. Return no count for it, including zero. Keep the
+other hours. An unavailable hour is distinct from an omitted hour and
+from a delivered total marked incomplete because of expiry.
+
+For example, suppose H has a proven count of 5 and H+1 has only a legacy
+count of 7 without proof. In either page order return 5 for H and mark
+H+1 unavailable. A proven replacement of 8 for H+1 gives 5 then 8.
+If instead both hours expire, omit both.
+
+For each hourly total, count every node whose `usage-retention/` prefix the query
 lists as a node read in the query. Include live, offline and
 retired nodes, with or without usage rows. If a retired node's only object
 is its marker, that marker still supplies its bound. Cleanup may remove a
