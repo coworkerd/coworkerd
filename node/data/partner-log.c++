@@ -199,7 +199,8 @@ struct Prefix {
 
 struct Stream: Prefix {
   // Highest record ever admitted to disk work, even if a barrier later
-  // fenced it unsaved. Settlement must reach it (§6.1).
+  // fenced it unsaved. Settlement must reach it (§6.1). Kept across
+  // eviction (release()) while it exceeds the durable position.
   uint64_t admitted = 0;
   std::map<PartnerAttempt*, Partial> parts;
   std::map<uint64_t, Writing> writing;
@@ -289,7 +290,14 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // Mark reads in flight per exact database, and whether one of them
   // found the mark (§2.1).
   using MarkKey = std::tuple<std::string, std::string, uint32_t>;
+  static MarkKey markKey(const Database& d) { return {d.object.namespaceId, d.object.objectId, d.number}; }
   std::map<MarkKey, std::pair<unsigned, bool>> markReads;
+  // Durable §6.1: after a restart each holder verifies the exact mark. A
+  // closure interrupted before it was durable leaves no field behind, so
+  // a facet stream held at startup admits and answers nothing until this
+  // life has read its mark. Listed at the first facet append; only shrinks.
+  std::optional<std::map<MarkKey, std::set<StreamId>>> unverified;
+  std::set<StreamId> verifying;
   // A queued reply may be consumed after the log was destroyed.
   struct Epoch { PartnerIO& io; State& state; };
   std::shared_ptr<Epoch> epoch = std::make_shared<Epoch>(io, *this);
@@ -399,6 +407,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     if (stream.facetMarked && live(ns)) {
       auto bound = std::max(stream.admitted, stream.through);
       co_await io.closeDeleted(id.position(bound));
+      forgetUnverified(id);
       if (live(ns)) co_await io.settleDeleted(id.position(bound));
     }
     if (!stream.facetMarked || !live(ns)) co_await io.discardDeleted(id.position(0));
@@ -423,7 +432,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   // database. A negative reply still in flight when any read of that
   // database, under any term, found the mark counts as found.
   kj::Promise<bool> facetMark(Database database) {
-    MarkKey key{database.object.namespaceId, database.object.objectId, database.number};
+    auto key = markKey(database);
     ++markReads[key].first;
     KJ_DEFER({
       auto it = markReads.find(key);
@@ -432,7 +441,53 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     auto marked = co_await io.facetDeleted(std::move(database));
     auto& found = markReads.at(key).second;
     if (marked) found = true;
+    // Confirmed absence also proves that no earlier read found the mark.
+    else if (!found && unverified) unverified->erase(key);
     co_return found;
+  }
+
+  void listUnverified() {
+    if (unverified) return;
+    std::map<MarkKey, std::set<StreamId>> held;
+    std::set<std::string> cursors;
+    std::string cursor;
+    do {
+      auto page = io.recover({}, cursor, PAGE);
+      KJ_REQUIRE(page.positions.size() <= PAGE &&
+          (page.next.empty() || cursors.insert(page.next).second), "stalled partner journal");
+      for (auto& entry : page.positions) {
+        auto& pos = entry.durable;
+        if (pos.database.number && !entry.closedThrough && !entry.settledThrough)
+          held[markKey(pos.database)].insert({pos.database, pos.shard, pos.term});
+      }
+      cursor = std::move(page.next);
+    } while (!cursor.empty());
+    unverified = std::move(held);
+  }
+
+  void forgetUnverified(const StreamId& id) {
+    if (!unverified) return;
+    auto it = unverified->find(markKey(id.database));
+    if (it != unverified->end() && it->second.erase(id) && it->second.empty()) unverified->erase(it);
+  }
+
+  // Refuse with FULL, so the owner retries, and read the mark once.
+  bool heldUnverified(const StreamId& id) {
+    if (!id.database.number) return false;
+    listUnverified();
+    auto it = unverified->find(markKey(id.database));
+    if (it == unverified->end() || !it->second.contains(id)) return false;
+    if (verifying.insert(id).second) tasks.add(verifyHeld(id));
+    return true;
+  }
+
+  kj::Promise<void> verifyHeld(StreamId key) {
+    KJ_DEFER(verifying.erase(key));
+    if (!co_await facetMark(key.database)) co_return;
+    auto& [id, stream] = lookup(key);
+    ++stream.users;
+    KJ_DEFER(--stream.users; release(id, stream));
+    co_await settleFacet(id, stream);
   }
 
   // Settled through the closure bound and every admitted record.
@@ -514,14 +569,17 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   }
 
   void expire(uint64_t now, kj::Vector<kj::Promise<void>>& jobs) {
-    if (!retained.count && !pendingDiscards) return;
+    if (!retained.count && !pendingDiscards && streams.empty()) return;
     for (auto it = streams.begin(); it != streams.end();) {
       auto& [id, stream] = *it++;
       if (stream.needsDiscard) {
         jobs.add(discardDeleted(id.position(0)));
         continue;
       }
-      if (stream.parts.empty() && stream.writing.empty() && stream.workerCharges.empty()) continue;
+      if (stream.parts.empty() && stream.writing.empty() && stream.workerCharges.empty()) {
+        if (!stream.deleted && stream.admitted > stream.through) release(id, stream);
+        continue;
+      }
       // A deleted tenant may have only an unfinished append and no
       // journal row for the recovery scan. Return its budget on this tick.
       bool deleted = false, registered = false;
@@ -553,7 +611,24 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         stream.trimming || stream.discarding || stream.settling || stream.needsDiscard ||
         !stream.workerCharges.empty() || stream.users)
       return;
+    // Durable §6.1: a barrier can fence an admitted record unsaved, and a
+    // failed flush leaves its outcome unknown. Keep the admission bound
+    // until a write or the closure covers it, or the row is gone. The
+    // tick retries the check.
+    if (!stream.deleted && stream.admitted > stream.through && !boundEnded(id, stream)) return;
     streams.erase(id);
+  }
+
+  // Nothing settles a stream without a row, so the bound ends with it.
+  bool boundEnded(const StreamId& id, Stream& stream) {
+    try {
+      auto row = io.lookup(id.position(0));
+      if (!row) return true;
+      stream.observe(*row);
+    } catch (...) {
+      return false;  // Keep the bound until a lookup succeeds.
+    }
+    return stream.deleted || stream.admitted <= stream.through;
   }
 
   // A lost RPC reply must not cancel disk I/O. The task owns the operation
@@ -608,6 +683,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
     // A marked facet stays closed, also after a lost settlement reply or a
     // restart. Neither a repeat nor a later record gets an answer (§6.1).
     if (stream.deleted) return invalid;
+    if (heldUnverified(id)) return PartnerReply{PartnerReply::FULL, {}};
     discardThrough(stream, stream.bucket);
     // A held record must still match the whole logical retry. Only
     // covered positions may be answered without retaining the payload.

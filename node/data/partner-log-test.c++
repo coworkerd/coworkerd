@@ -728,6 +728,9 @@ void flushAndRecover(kj::WaitScope& wait) {
   io.flush.hold = false;
   {
     PartnerLog log("peer", io, 30000, io.limit, io);
+    // A facet held at startup waits for one mark read (§6.1).
+    refused(Record{1, facet}.send(log).wait(wait), PartnerReply::FULL);
+    wait.poll();
     confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
     confirmed(Record{1}.send(log).wait(wait), 1);
     io.flush.hold = true;
@@ -954,8 +957,9 @@ void brokenStreamOnFirstPage(kj::WaitScope& wait) {
   }
   io.missingDatabase = 0;
   fails(log.tick(90000), wait, "incomplete partner replay");
-  // Two pages to check for closed terms and two to publish timer work.
-  KJ_REQUIRE(io.recoveryPages == 4 && io.bucket.size() == 32 && io.durable.size() == 1);
+  // One startup page for held facets, then two pages for closed terms
+  // and two for timer work.
+  KJ_REQUIRE(io.recoveryPages == 5 && io.bucket.size() == 32 && io.durable.size() == 1);
   KJ_REQUIRE(io.durable.begin()->second.database == db);
   io.missingDatabase.reset();
   log.tick(90001).wait(wait);
@@ -1361,9 +1365,10 @@ void boundedScopes(kj::WaitScope& wait) {
     fails(log.finish(shard, Term{1, n}, Term{1, n + 1}, {}, 1), wait, "outstanding partner finishes");
   auto activity = log.activity();
   KJ_REQUIRE(activity.pendingFences == 0 && activity.pendingScopes == 3 && activity.liveStreams == 96);
-  KJ_REQUIRE(io.create.waiting.size() == 2 && io.recoveryPages == 3 && io.fences.size() == 3);
+  // One more page: the first facet append lists the facets held at startup.
+  KJ_REQUIRE(io.create.waiting.size() == 2 && io.recoveryPages == 4 && io.fences.size() == 3);
   auto retry = log.finish(shard, old, successor, {}, 1);
-  KJ_REQUIRE(!retry.poll(wait) && io.recoveryPages == 3);
+  KJ_REQUIRE(!retry.poll(wait) && io.recoveryPages == 4);
   io.create.release();
   KJ_REQUIRE(retry.wait(wait).databases.size() == 1);
   wait.poll();
@@ -1629,14 +1634,15 @@ void indexedDrains(kj::WaitScope& wait) {
       Record unrelated{1, other, successor, uint32_t(i + 10)};
       confirmed(unrelated.send(log).wait(wait), 1, other, successor);
     }
-    KJ_REQUIRE(io.scanVisits == 0);
+    // The first facet append listed the facets held at startup, once.
+    KJ_REQUIRE(io.scanVisits == 1);
     io.replays = 0;
     auto page = log.finish(shard, old, successor, {}, 1).wait(wait);
     KJ_REQUIRE(page.databases == std::vector<Database>{db});
-    KJ_REQUIRE(io.scanVisits == 1 && io.replays == count);
+    KJ_REQUIRE(io.scanVisits == 2 && io.replays == count);
     KJ_REQUIRE(io.bucket.size() == count && io.durable.size() == count);
     KJ_REQUIRE(log.finish(shard, old, Term{1, 9}, {}, 1).wait(wait).databases == page.databases);
-    KJ_REQUIRE(io.scanVisits == 1 && io.replays == count);
+    KJ_REQUIRE(io.scanVisits == 2 && io.replays == count);
   }
 }
 
@@ -4209,6 +4215,11 @@ void firstRecordAfterRestart(kj::WaitScope& wait) {
 
   PartnerLog log("peer", io, 30000, io.limit, io);
   for (auto& database : {db, facet}) {
+    // A facet held at startup waits for one mark read (§6.1).
+    if (database.number) {
+      refused(Record{7, database}.send(log).wait(wait), PartnerReply::FULL);
+      wait.poll();
+    }
     confirmed(Record{7, database}.send(log).wait(wait), 7, database);
     auto pos = io.lookup({database, shard.number, old, 0});
     KJ_REQUIRE(pos.has_value() && pos->durable.through == 7 && pos->uploadedThrough == 6 && pos->notifiedThrough == 0);
@@ -5237,6 +5248,76 @@ void cyclingListing(kj::WaitScope& wait) {
   KJ_REQUIRE(io.listed == 1 && io.listPages == 3 && io.attempts.empty());
 }
 
+// Durable §6.1: the admission bound of a record that a barrier fenced
+// unsaved outlives the eviction of its stream from memory, so a finish
+// settles through it. A bound whose stream has no row ends.
+void admittedAcrossEviction(kj::WaitScope& wait) {
+  Fake io;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  for (uint64_t n = 1; n <= 4; ++n) confirmed(Record{n, facet}.send(log).wait(wait), n, facet);
+  io.copyToWorker = io.failFlush = io.failSettlement = true;
+  fails(Record{5, facet}.send(log), wait, "worker barrier failed");
+  io.copyToWorker = io.failFlush = io.failSettlement = false;
+  KJ_REQUIRE(io.worker.has_value() && io.durable.size() == 4 && io.settlements == 1);
+  io.deletedFacets.insert(Fake::markOf(facet));
+  auto answer = log.finish(shard, old, successor, {}, 4).wait(wait);
+  KJ_REQUIRE(answer.databases == std::vector<Database>{facet} && io.settlements == 2 && !io.worker);
+  auto& row = io.streams.front();
+  KJ_REQUIRE(row.closedThrough == 5 && row.settledThrough == 5 && io.durable.empty());
+
+  // A failed flush with no row: the bound ends once a lookup succeeds.
+  Fake fresh;
+  PartnerLog other("peer", fresh, 30000, fresh.limit, fresh);
+  fresh.flush.hold = true;
+  auto lost = Record{1}.send(other);
+  KJ_REQUIRE(!lost.poll(wait));
+  fresh.failFlush = fresh.lookupFails = true;
+  fresh.flush.release();
+  fails(kj::mv(lost), wait, "failed flush");
+  fresh.failFlush = fresh.lookupFails = false;
+  KJ_REQUIRE(fresh.rows.empty() && other.activity().liveStreams == 1);
+  other.tick(1).wait(wait);
+  KJ_REQUIRE(other.activity().liveStreams == 0);
+}
+
+// Durable §6.1: after a restart each holder verifies the exact mark. When
+// the closure itself failed, no field records the mark, so the restarted
+// log refuses a delayed repeat and the next record of each facet held at
+// startup until it has read the mark. A confirmed absence releases one.
+void unclosedAcrossRestart(kj::WaitScope& wait) {
+  Fake io;
+  const Database sibling{db.object, 13};
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1, facet}.send(log).wait(wait), 1, facet);
+    confirmed(Record{2, facet}.send(log).wait(wait), 2, facet);
+    io.deletedFacets.insert(Fake::markOf(facet));
+    io.failClose = true;
+    fails(log.tick(90000), wait, "closure failed");
+    KJ_REQUIRE(io.closeRequests == 1 && io.markReads == 1);
+    KJ_REQUIRE(!io.streams.front().closedThrough && !io.streams.front().settledThrough);
+    confirmed(Record{1, sibling}.send(log).wait(wait), 1, sibling);
+  }
+  io.failClose = false;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  io.holdMark = 2;
+  io.markGate.hold = true;
+  refused(Record{2, facet}.send(log).wait(wait), PartnerReply::FULL);
+  refused(Record{3, facet}.send(log).wait(wait), PartnerReply::FULL);
+  KJ_REQUIRE(io.markReads == 2 && io.appends == 3 && io.durable.size() == 3);
+  refused(Record{2, sibling}.send(log).wait(wait), PartnerReply::FULL);
+  wait.poll();
+  KJ_REQUIRE(io.markReads == 3 && io.appends == 3);
+  confirmed(Record{2, sibling}.send(log).wait(wait), 2, sibling);
+  io.markGate.release();
+  wait.poll();
+  auto& row = io.streams.front();
+  KJ_REQUIRE(row.closedThrough == 2 && row.settledThrough == 2 && io.settles == 1);
+  refused(Record{2, facet}.send(log).wait(wait), PartnerReply::INVALID);
+  refused(Record{3, facet}.send(log).wait(wait), PartnerReply::INVALID);
+  KJ_REQUIRE(io.appends == 4 && io.durable.size() == 2 && io.closeRequests == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -5388,4 +5469,6 @@ int main() {
   ineligibleNames(wait);
   cyclingListing(wait);
   deletionDuringClosedCheck(wait);
+  admittedAcrossEviction(wait);
+  unclosedAcrossRestart(wait);
 }
