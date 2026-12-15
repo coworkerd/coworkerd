@@ -98,9 +98,12 @@ public:
 // incomplete mark (§12, decisions 62 and 63).
 struct HourlyTotal {
   std::string hour;
-  // Absent when a count in this hour lacks proof (decision 105). Neither a
-  // zero nor the unproven count takes its place.
+  // The sum of the proven node contributions. Absent when the hour has
+  // contributions and none of them is proven (decision 105). Neither a zero
+  // nor an unproven count takes the place of a missing contribution.
   std::optional<UsageCounts> counts;
+  // False when a contribution may be missing: a node read in the query
+  // sealed the hour (decision 62), or a node's count lacks proof (§12 step 3).
   bool complete;
 };
 
@@ -113,10 +116,12 @@ struct HourlyTotal {
 constexpr size_t USAGE_SCAN_LIMIT = 65536;
 
 // No membership filter. Hours in order. An incomplete read, a failed reread
-// or a failed bound check produces no history at all. A retained hour with
-// a legacy count without proof, or with a tie no reread resolved, is
-// returned without counts, and the other hours are returned as usual
-// (decision 105). An expired or empty hour is left out.
+// or a failed bound check produces no history at all. A node's legacy count
+// without proof in a retained hour, or its tie that no reread resolved, is
+// left out of that hour's sum and marks the hour incomplete; an hour with
+// no proven contribution is returned without counts. Other hours are
+// returned as usual (§12 step 3, decision 105). An expired or empty hour
+// is left out.
 kj::Promise<std::optional<std::vector<HourlyTotal>>> historicalUsage(
     AccountingSource&, UsageQuery, size_t limit = USAGE_SCAN_LIMIT);
 
@@ -145,14 +150,19 @@ struct LogCursor {
   uint64_t sequence = 0, epoch = 0, kept = 0;
 };
 
-// Dirty tenant-hours at which new tenant loads are refused. Loaded tenants
-// keep serving, each adding at most one tenant-hour per hour, and the flush
-// pass after a sweep attempt drops hours before the retention cutoff. So
-// the ledger holds at most this many plus 745 per loaded tenant, under
-// 1 KiB each. Ordinary traffic reaches the bound when 65,536 tenant-hours
-// wait for their writes: while writes fail, a node serving 1,000 tenants
-// each hour fills it after about 65 hours; with working writes, only when
-// 65,536 distinct tenants charge before the first flush completes.
+// Dirty tenant-hours at which new tenant loads are refused, under 1 KiB
+// each. Loaded tenants keep serving and accepted charges are kept, so work
+// of tenants admitted earlier, including log deltas that arrive after an
+// eviction, can exceed the bound. The flush pass after a sweep attempt drops
+// hours before the retention cutoff. Rows that wait only for proof of a
+// legacy baseline do not count: they exist only for hours that hold legacy
+// rows of this node, which current writers never create, and they leave
+// with retention. Ordinary traffic reaches the bound when 65,536
+// tenant-hours wait for their writes at once: while writes fail (a node
+// serving 1,000 tenants each hour fills it after about 65 hours), or with
+// working writes when that many tenant-hours are charged before a flush
+// completes, for example 65,536 tenants in one hour, or 32,768 tenants on
+// both sides of an hour rollover while a flush is delayed.
 constexpr size_t DIRTY_LIMIT = 65536;
 
 // Node lifetime, one event loop. Never holds a catalog entry. Pass deltas
@@ -168,8 +178,9 @@ public:
   // for usage: charge() and logs() keep every delta, also across an outage
   // and an hour rollover. Before loading a tenant that is not loaded, check
   // admitsLoad() and refuse the load with the store-unavailable answer when
-  // it returns false.
-  bool admitsLoad() const { return pending.size() < dirtyLimit; }
+  // it returns false. Rows waiting for proof of a legacy baseline do not
+  // count, so they never block loads while the store is healthy.
+  bool admitsLoad() const { return pending.size() - proofWaits < dirtyLimit; }
   uint32_t retentionHours() const { return keepMs / 3600000; }
   // Advance the ledger cutoff and establish the writer fence before
   // starting any listing. On failure retry before reading page one.
@@ -183,9 +194,10 @@ public:
   size_t dirtyCount() const { return pending.size(); }
   bool isDirty(const UsageId& id) const { return pending.contains(id); }
   // The next identities of the current flush pass, at most `limit`, oldest
-  // hour first. A pass ends after the last identity dirty when it started,
-  // and the next call starts a new pass from the first identity. So a row
-  // dirtied again behind the pass, or one that failed, waits only for the
+  // hour first. A pass covers exactly the rows dirty when it started; rows
+  // that become dirty later, wherever they sort, wait for the next pass,
+  // which starts once this one has returned all of its rows. So a row
+  // dirtied again behind the cursor, or one that failed, waits only for the
   // current pass, however many new identities arrive. Concurrent charges
   // remain dirty. Retry false or failed calls on a later pass. Empty when
   // nothing is dirty.
@@ -196,16 +208,19 @@ private:
   struct Pending {
     UsageCounts delta;
     std::optional<HourlyRow> sending;
-    bool busy = false;
+    uint64_t arrival = 0;  // a pass covers rows that arrived before it started
+    bool busy = false, waitsForProof = false;
   };
+  void drop(std::map<UsageId, Pending>::iterator);
   AccountingSource& source;
   std::string node;
   uint64_t keepMs;
   size_t dirtyLimit;
   std::string cutoff;
   std::map<UsageId, Pending> pending;
+  size_t proofWaits = 0;
+  uint64_t arrivals = 0, passStart = 0;
   std::optional<UsageId> passCursor;
-  UsageId passEnd;
 };
 
 struct OwnerSample {
@@ -242,10 +257,12 @@ public:
   StorageContributions(std::string tenant, std::string local);
   // Take a ticket immediately before a read's first I/O and deliver it to
   // refresh() exactly once, a failed read as an incomplete refresh without
-  // owners. Tickets are unique in the process, so refresh() refuses a reply
-  // meant for a view that a restart replaced. A refresh that throws on a
-  // malformed reply keeps its ticket outstanding: deliver it again as a
-  // failed read.
+  // owners. A reply is the result of a read that this process started, so
+  // it never reaches a view in another process: a process restart drops
+  // every outstanding read. Tickets are unique in the process, so refresh()
+  // refuses a reply meant for a view that it replaced. A refresh that
+  // throws on a malformed reply keeps its ticket outstanding: deliver it
+  // again as a failed read.
   uint64_t startRead();
   void refresh(const StorageFacts&);
   // Supply live local bytes at commit. Remote values reserve nothing.

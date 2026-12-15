@@ -51,8 +51,8 @@ std::optional<UsageCounts> summed(const History& history) {
   if (!history) return std::nullopt;
   UsageCounts total;
   for (const auto& entry : *history) {
-    check(entry.complete, "unexpected incomplete hour");
     if (!entry.counts) return std::nullopt;
+    check(entry.complete, "unexpected incomplete hour");
     total.add(*entry.counts);
   }
   return total;
@@ -100,15 +100,27 @@ struct Store final : AccountingSource {
     ++nodeListings;
     boundReadsAtListing.push_back(boundReads.size());
     if (failNodes) return std::optional<NodeListing>{};
-    std::vector<std::string> nodes;
-    if (!sealed.empty()) nodes.push_back("own");
-    for (const auto& [node, bound] : others) {
-      if (!bound.empty()) nodes.push_back(node);
-    }
-    size_t first = after.empty() ? 0 : std::stoul(after);
+    // Page straight from the markers in name order, resuming after the last
+    // name returned, so no call holds more than one page.
+    auto marked = [&](const std::string& from) -> std::optional<std::string> {
+      std::optional<std::string> found;
+      if (!sealed.empty() && from < "own") found = "own";
+      for (auto it = others.upper_bound(from); it != others.end(); ++it) {
+        if (it->second.empty()) continue;
+        if (!found || it->first < *found) found = it->first;
+        break;
+      }
+      return found;
+    };
     NodeListing page;
-    for (size_t i = first; i < nodes.size() && page.nodes.size() < nodePage; ++i) page.nodes.push_back(nodes[i]);
-    if (first + page.nodes.size() < nodes.size()) page.next = std::to_string(first + page.nodes.size());
+    std::string from = after;
+    while (page.nodes.size() < nodePage) {
+      auto node = marked(from);
+      if (!node) break;
+      page.nodes.push_back(*node);
+      from = *node;
+    }
+    if (marked(from)) page.next = from;
     largestNodePage = std::max(largestNodePage, page.nodes.size());
     return std::optional{page};
   }
@@ -932,8 +944,10 @@ void retiredMarkers(kj::WaitScope& wait) {
   auto history = historicalUsage(store, query, 1).wait(wait).value();
   check(history.size() == 1 && history[0].counts.value().requests == 7 && !history[0].complete,
       "retired marker lost its incomplete mark");
-  check(store.largestNodePage == 10 && store.nodeListings == 100 && store.boundReads.size() == 1001,
-      "retired nodes not read once each");
+  std::vector<std::string> expected{"b"};
+  for (const auto& [node, bound] : store.others) expected.push_back(node);
+  check(store.largestNodePage == 10 && store.nodeListings == 100 && store.boundReads == expected,
+      "retired nodes not read once each, in listing order");
   for (size_t i = 0; i < store.boundReadsAtListing.size(); ++i) {
     check(store.boundReadsAtListing[i] == 1 + 10 * i, "node listing read ahead of its bounds");
   }
@@ -970,9 +984,10 @@ void rereadBeforeBounds(kj::WaitScope& wait) {
           "reread did not resolve the tie");
     }
   }
-  // A failed reread fails the query even when the hour expires before
-  // its reply: the failure stays visible instead of an omitted hour.
-  {
+  // A reread times out, then the sweep confirms a seal, or the other way
+  // round. The query fails either way: the failure stays visible instead of
+  // an omitted hour, and no bound is read after it.
+  for (bool sealFirst : {false, true}) {
     Store store;
     tiedPages(store);
     store.rereadFails = true;
@@ -981,9 +996,11 @@ void rereadBeforeBounds(kj::WaitScope& wait) {
     TenantAccounting ledger(store, "own", start, 1);
     auto history = historicalUsage(store, query);
     check(!history.poll(wait) && store.rereads == 1, "reread did not suspend");
-    check(ledger.beginSweep(start + 7200000).wait(wait).has_value(), "sweep failed");
+    if (sealFirst) check(ledger.beginSweep(start + 7200000).wait(wait).has_value(), "sweep failed");
     gate.fulfiller->fulfill();
-    check(!history.wait(wait) && !store.nodeListings, "failed reread hidden by a later seal");
+    check(!history.wait(wait) && !store.nodeListings && store.boundReads.empty(),
+        "failed reread hidden by a seal");
+    if (!sealFirst) check(ledger.beginSweep(start + 7200000).wait(wait).has_value(), "sweep failed");
   }
   // The writer seeds its first revision from a resolved tie.
   {
@@ -1004,50 +1021,105 @@ void rereadBeforeBounds(kj::WaitScope& wait) {
   check(unavailableOnly(historicalUsage(store, query).wait(wait), hour), "unproven reread delivered");
 }
 
-// Decision 105. Of two retained hours, H is proven and H+1 holds a legacy
-// count without proof, or a tie that the reread does not resolve. H is
-// returned and H+1 is marked unavailable, in both page orders. Expiry
-// applies separately, and a proven replacement restores both hours.
+// Decision 105 and §12 step 3. Of two retained hours, H is proven and H+1
+// holds a legacy count without proof, or a tie that the reread does not
+// resolve. H is returned and H+1 has no counts, in both page orders.
+// Expiry applies separately, and a proven replacement restores both hours.
 void unprovenHours(kj::WaitScope& wait) {
   const auto next = usageHour(start + 3600000), later = usageHour(start + 7200000);
   const UsageId nextId{"own", next, "routes"};
   const UsageQuery both{"routes", hour, next, {}};
   for (bool reversed : {false, true}) {
     for (bool tie : {false, true}) {
+      auto fixture = [&](Store& store) {
+        store.pages.resize(2);
+        store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+        store.pages[1].legacy = {{"own", next, 1, {{"routes", {7}}}}};
+        if (tie) {
+          // Proof exists for 7, but the tie with 6 stays unresolved.
+          store.pages[1].legacy.push_back({"own", next, 1, {{"routes", {6}}}});
+          store.proven[nextId] = {7};
+        }
+        if (reversed) std::reverse(store.pages.begin(), store.pages.end());
+        store.proven[id] = {5};
+      };
       Store store;
-      store.pages.resize(2);
-      store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
-      store.pages[1].legacy = {{"own", next, 1, {{"routes", {7}}}}};
-      if (tie) {
-        // Proof exists for 7, but the tie with 6 stays unresolved.
-        store.pages[1].legacy.push_back({"own", next, 1, {{"routes", {6}}}});
-        store.proven[nextId] = {7};
-      }
-      if (reversed) std::reverse(store.pages.begin(), store.pages.end());
-      store.proven[id] = {5};
+      fixture(store);
       TenantAccounting ledger(store, "own", start, 744);
       auto history = historicalUsage(store, both).wait(wait).value();
       check(history.size() == 2 && history[0].hour == hour && history[0].counts &&
           history[0].counts->requests == 5 && history[0].complete && history[1].hour == next &&
-          !history[1].counts && history[1].complete, "an hour without proof withheld a proven hour or got a count");
+          !history[1].counts && !history[1].complete, "an hour without proof withheld a proven hour or got a count");
       check(store.rereads == size_t(tie), "tie not read again");
       ledger.charge("routes", next, {1});
       check(!ledger.flush(nextId).wait(wait) && !store.writes, "writer seeded from an unproven count");
-      // H expires: only the unavailable hour remains.
+      // H expires: only the hour without counts remains.
       store.sealed = next;
       history = historicalUsage(store, both).wait(wait).value();
-      check(history.size() == 1 && history[0].hour == next && !history[0].counts && history[0].complete,
-          "expiry changed the unavailable hour");
+      check(history.size() == 1 && history[0].hour == next && !history[0].counts && !history[0].complete,
+          "expiry changed the hour without proof");
       // Both expire: nothing is left, not even the mark.
       store.sealed = later;
       check(historicalUsage(store, both).wait(wait).value().empty(), "expired unproven hour reported");
-      store.sealed.clear();
-      store.saved[nextId] = {nextId, 1, {8}};
-      history = historicalUsage(store, both).wait(wait).value();
-      check(history.size() == 2 && history[0].counts.value().requests == 5 &&
+      // A proven replacement in a store that never sealed either hour.
+      Store replaced;
+      fixture(replaced);
+      replaced.saved[nextId] = {nextId, 1, {8}};
+      history = historicalUsage(replaced, both).wait(wait).value();
+      check(history.size() == 2 && history[0].counts.value().requests == 5 && history[0].complete &&
           history[1].counts.value().requests == 8 && history[1].complete, "replacement did not restore both hours");
     }
   }
+  // Proof applies per node: A's unproven 5 leaves B's proven 7 in the hour,
+  // marked incomplete, in both page orders.
+  for (bool reversed : {false, true}) {
+    Store store;
+    store.pages.resize(2);
+    store.pages[0].legacy = {{"a", hour, 1, {{"routes", {5}}}}};
+    store.pages[1].rows = {{{"b", hour, "routes"}, 1, {7}}};
+    if (reversed) std::reverse(store.pages.begin(), store.pages.end());
+    auto history = historicalUsage(store, query).wait(wait).value();
+    check(history.size() == 1 && history[0].counts.value().requests == 7 && !history[0].complete,
+        "an unproven node cleared another node's proven count");
+    store.proven[{"a", hour, "routes"}] = {5};
+    history = historicalUsage(store, query).wait(wait).value();
+    check(history.size() == 1 && history[0].counts.value().requests == 12 && history[0].complete,
+        "proof did not complete the hour");
+  }
+}
+
+// Point 14. With a healthy store, a row that waits for proof of its legacy
+// baseline never blocks another tenant's load, and it is written once the
+// proof appears.
+void proofAdmission(kj::WaitScope& wait) {
+  Store store;
+  store.pages.resize(1);
+  store.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+  TenantAccounting ledger(store, "own", start, 744, 1);
+  check(ledger.admitsLoad(), "empty ledger refused a load");
+  ledger.charge("routes", hour, {1});
+  for (int pass = 0; pass < 3; ++pass) {
+    for (const auto& key : ledger.flushBatch(1)) check(!ledger.flush(key).wait(wait), "seeded without proof");
+  }
+  check(ledger.isDirty(id) && !store.writes && ledger.admitsLoad(), "a row waiting for proof blocked loads");
+  const UsageId other{"own", hour, "b"};
+  ledger.charge("b", hour, {2});
+  check(!ledger.admitsLoad(), "a dirty row outside proof did not count");
+  check(ledger.flush(other).wait(wait) && !ledger.isDirty(other) && ledger.admitsLoad(), "healthy write blocked");
+  store.proven[id] = {5};
+  check(ledger.flush(id).wait(wait) && !ledger.dirtyCount() && ledger.admitsLoad() &&
+      store.saved.at(id).revision == 1 && store.saved.at(id).counts.requests == 6, "proven baseline not written");
+  // A row that expires while waiting for proof leaves the count too.
+  Store expiring;
+  expiring.pages.resize(1);
+  expiring.pages[0].legacy = {{"own", hour, 1, {{"routes", {5}}}}};
+  TenantAccounting waiting(expiring, "own", start, 1, 1);
+  waiting.charge("routes", hour, {1});
+  check(!waiting.flush(id).wait(wait) && waiting.admitsLoad(), "proof wait not recorded");
+  check(waiting.beginSweep(start + 7200000).wait(wait).has_value() && waiting.flush(id).wait(wait) &&
+      !waiting.dirtyCount(), "expired proof wait kept");
+  waiting.charge("b", usageHour(start + 7200000), {1});
+  check(!waiting.admitsLoad(), "expired proof wait left the count wrong");
 }
 
 // Point 6 and bucket-format §7.2. Writes fail while loaded tenants keep
@@ -1093,20 +1165,30 @@ void dirtyAdmission(kj::WaitScope& wait) {
 }
 
 // A row dirtied again behind the flush pass gets its next revision before
-// expiry while new identities keep arriving after the cursor.
+// expiry while new identities keep arriving, after the cursor and inside
+// the pass's key range alike.
 void flushPasses(kj::WaitScope& wait) {
-  Store store;
-  TenantAccounting ledger(store, "own", start, 1);
-  ledger.charge("routes", hour, {1});
-  store.duringWrite = [&] { ledger.charge("routes", hour, {.logLines = 1}); };
-  check(ledger.flushBatch(1) == std::vector{id} && ledger.flush(id).wait(wait) && ledger.isDirty(id),
-      "log delta lost during the put");
-  for (int i = 0; i < 20; ++i) {
-    ledger.charge("t" + std::to_string(100 + i), hour, {1});
-    for (const auto& key : ledger.flushBatch(1)) check(ledger.flush(key).wait(wait), "flush failed");
+  const auto next = usageHour(start + 3600000);
+  for (bool inside : {false, true}) {
+    Store store;
+    // One-hour retention at H+1: A at H is still retained.
+    TenantAccounting ledger(store, "own", start + 3600000, 1);
+    ledger.charge("routes", hour, {1});
+    if (inside) ledger.charge("z", next, {1});
+    store.duringWrite = [&] { ledger.charge("routes", hour, {.logLines = 1}); };
+    check(ledger.flushBatch(1) == std::vector{id} && ledger.flush(id).wait(wait) && ledger.isDirty(id),
+        "log delta lost during the put");
+    store.duringWrite = {};
+    for (int i = 0; i < 20; ++i) {
+      // Inside: b100, b101, ... sort between A and Z.
+      ledger.charge((inside ? "b" : "t") + std::to_string(100 + i), next, {1});
+      for (const auto& key : ledger.flushBatch(1)) check(ledger.flush(key).wait(wait), "flush failed");
+    }
+    check(!ledger.isDirty(id) && store.saved.at(id).revision == 2 && store.saved.at(id).counts.logLines == 1,
+        "a row behind the cursor starved while new identities arrived");
+    check(ledger.beginSweep(start + 7200000).wait(wait).has_value(), "sweep failed");
+    check(store.saved.at(id).revision == 2, "the delta was not written before expiry");
   }
-  check(!ledger.isDirty(id) && store.saved.at(id).revision == 2 && store.saved.at(id).counts.logLines == 1,
-      "a row behind the cursor starved while new identities arrived");
 }
 
 // Point 7. Duplicates, mixed page orders and a selection bound.
@@ -1194,10 +1276,13 @@ void reclaimRetired() {
   check(view.atCommit(1).bytes == 6 && view.peerCount() == 2, "retired id dropped before the delayed read");
   StorageContributions restarted("routes", "own");
   restarted.refresh({"routes", restarted.startRead(), true, {{"p", false, OwnerSample{1, 1, 5}}}});
+  auto pending = restarted.startRead();
   bool refused = false;
   try { restarted.refresh(delayed); } catch (const std::invalid_argument&) { refused = true; }
   check(refused && restarted.atCommit(1).bytes == 6 && restarted.peerCount() == 1,
       "delayed read restored a retired contribution after restart");
+  restarted.refresh({"routes", pending, true, {{"p", false, {}}}});
+  check(restarted.atCommit(1).bytes == 6, "the restarted view lost its own read");
   view.refresh(delayed);
   check(view.atCommit(1).bytes == 6 && view.peerCount() == 1, "delayed read restored a retired contribution");
   view.refresh({"routes", view.startRead(), true, {{"p", false, {}}, {"r", false, OwnerSample{1, 1, 100}}}});
@@ -1236,8 +1321,10 @@ void storage() {
   check(view.atCommit(UINT64_MAX).overflow && !view.atCommit(UINT64_MAX).complete && !view.atCommit(UINT64_MAX).allows(1, 0), "sum overflow");
   check(!view.atCommit(UINT64_MAX - 10).allows(1, 0), "growth overflow");
   bool invalid = false;
-  try { view.refresh({"other", independent.startRead(), true, {}}); } catch (const std::invalid_argument&) { invalid = true; }
+  auto foreign = view.startRead();
+  try { view.refresh({"other", foreign, true, {}}); } catch (const std::invalid_argument&) { invalid = true; }
   check(invalid, "tenant isolation");
+  view.refresh({"routes", foreign, false, {}});
   bool repeated = false;
   try { view.refresh({"routes", older, true, {}}); } catch (const std::invalid_argument&) { repeated = true; }
   check(repeated, "repeated delivery accepted");
@@ -1265,13 +1352,19 @@ void orderings(kj::WaitScope& wait) {
     store.proven[{"peer", hour, "routes"}] = {7};
     auto ledger = std::make_unique<TenantAccounting>(store, "own", start, 744);
     StorageContributions view("routes", "own");
-    bool retired = false, staleDone = false, lateDone = false;
-    // The stale and late reads start before the view restores, so their
-    // tickets precede the restore and any retirement.
-    uint64_t staleRead = 0, lateRead = 0;
+    bool retired = false, restarted = false, staleDone = false, lateDone = false;
+    // The stale and late reads start before the first view restores, so
+    // their tickets precede the restore and any retirement. A view that
+    // replaced the first one refuses them.
+    const auto staleRead = view.startRead(), lateRead = view.startRead();
+    auto deliver = [&](uint64_t ticket, OwnerSample sample) {
+      const StorageFacts facts{"routes", ticket, true, {{"peer", false, sample}}};
+      if (!restarted) return view.refresh(facts);
+      bool refused = false;
+      try { view.refresh(facts); } catch (const std::invalid_argument&) { refused = true; }
+      check(refused, "a replaced view's read reached the new view");
+    };
     auto restore = [&] {
-      if (!staleDone) staleRead = view.startRead();
-      if (!lateDone) lateRead = view.startRead();
       std::optional<OwnerSample> sample;
       if (!retired) sample = OwnerSample{2, 4, 11};
       view.refresh({"routes", view.startRead(), true, {{"peer", retired, sample}}});
@@ -1305,13 +1398,14 @@ void orderings(kj::WaitScope& wait) {
           break;
         case STALE:
           staleDone = true;
-          view.refresh({"routes", staleRead, true, {{"peer", false, OwnerSample{2, 3, 98}}}});
+          deliver(staleRead, OwnerSample{2, 3, 98});
           break;
         case RESTART:
           drain();
           ledger = std::make_unique<TenantAccounting>(store, "own", start, 744);
           resident.reset();
           view = StorageContributions("routes", "own");
+          restarted = true;
           restore();
           break;
         case RETIRE:
@@ -1325,12 +1419,13 @@ void orderings(kj::WaitScope& wait) {
           expected.isolateMs = 13;
           expected.logLines = 6;
           lateDone = true;
-          view.refresh({"routes", lateRead, true, {{"peer", false, OwnerSample{2, 4, 11}}}});
+          deliver(lateRead, OwnerSample{2, 4, 11});
           break;
       }
       auto total = view.atCommit(17);
       check(total.complete && total.bytes == (retired ? 17u : 28u), "retirement or stale publication");
-      check(view.peerCount() == (!retired || !staleDone || !lateDone), "retired id kept or reclaimed early");
+      check(view.peerCount() == (!retired || (!restarted && (!staleDone || !lateDone))),
+          "retired id kept or reclaimed early");
       if (event == RESTART || event == RETIRE) {
         drain();
         check(same(summed(historicalUsage(store, query).wait(wait)).value(), expected), "history across retirement or restart");
@@ -1367,6 +1462,7 @@ int main() {
     retiredMarkers(wait);
     rereadBeforeBounds(wait);
     unprovenHours(wait);
+    proofAdmission(wait);
     dirtyAdmission(wait);
     flushPasses(wait);
     scanBounds(wait);

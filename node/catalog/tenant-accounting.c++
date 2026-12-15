@@ -176,20 +176,26 @@ kj::Promise<std::optional<std::vector<HourlyTotal>>> historicalUsage(
     AccountingSource& source, UsageQuery query, size_t limit) {
   auto selected = co_await selectUsage(source, std::move(query), limit);
   if (!selected) co_return std::nullopt;
-  std::map<std::string, std::optional<UsageCounts>> hours;
+  // §12: proof, expiry and completeness apply per node and hour.
+  struct Hour {
+    std::optional<UsageCounts> proven;
+    bool unproven = false;
+  };
+  std::map<std::string, Hour> hours;
   for (const auto& [id, best] : selected->rows) {
-    auto& counts = hours.try_emplace(id.hour, UsageCounts{}).first->second;
+    auto& total = hours[id.hour];
     if (best.unproven) {
-      counts.reset();
-    } else if (counts) {
-      counts = plus(*counts, best.counts);
+      total.unproven = true;
+    } else {
+      total.proven = plus(total.proven.value_or(UsageCounts{}), best.counts);
     }
   }
   std::vector<HourlyTotal> history;
-  for (auto& [hour, counts] : hours) {
-    // A node read in this query sealed the hour: its share may be missing.
-    bool complete = hour >= selected->bound;
-    history.push_back({hour, counts, complete});
+  for (auto& [hour, total] : hours) {
+    // A node read in this query sealed the hour, or a node's count lacks
+    // proof: a share may be missing.
+    bool complete = hour >= selected->bound && !total.unproven;
+    history.push_back({hour, total.proven, complete});
   }
   co_return history;
 }
@@ -253,7 +259,13 @@ void TenantAccounting::charge(std::string tenant, std::string hour, UsageCounts 
   }
   auto it = pending.find(id);
   auto sum = plus(it == pending.end() ? UsageCounts{} : it->second.delta, delta);
-  pending[id].delta = sum;
+  if (it == pending.end()) it = pending.try_emplace(id, Pending{.arrival = ++arrivals}).first;
+  it->second.delta = sum;
+}
+
+void TenantAccounting::drop(std::map<UsageId, Pending>::iterator it) {
+  if (it->second.waitsForProof) --proofWaits;
+  pending.erase(it);
 }
 
 bool TenantAccounting::logs(std::string tenant, std::string hour, LogCursor& cursor,
@@ -274,14 +286,18 @@ bool TenantAccounting::logs(std::string tenant, std::string hour, LogCursor& cur
 std::vector<UsageId> TenantAccounting::flushBatch(size_t limit) {
   std::vector<UsageId> rows;
   if (!limit || pending.empty()) return rows;
+  auto member = [&](const auto& entry) { return entry.second.arrival <= passStart; };
   auto it = passCursor ? pending.upper_bound(*passCursor) : pending.end();
-  if (it == pending.end() || passEnd < it->first) {
-    // The pass is over. New identities after its end wait for this one.
-    passEnd = pending.rbegin()->first;
+  it = std::find_if(it, pending.end(), member);
+  if (it == pending.end()) {
+    // The pass is over. Rows that arrive from now on wait for the next one.
+    passStart = arrivals;
     it = pending.begin();
   }
-  for (; it != pending.end() && !(passEnd < it->first) && rows.size() < limit; ++it)
-    rows.push_back(it->first);
+  // Each row that arrived during the pass is skipped at most once.
+  for (; it != pending.end() && rows.size() < limit; ++it) {
+    if (member(*it)) rows.push_back(it->first);
+  }
   passCursor = rows.back();
   return rows;
 }
@@ -292,7 +308,7 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
   auto& entry = it->second;
   if (entry.busy) co_return false;
   if (id.hour < cutoff) {
-    pending.erase(it);
+    drop(it);
     co_return true;
   }
   {
@@ -301,7 +317,7 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
     // active flush may release its entry, including on cancellation.
     KJ_DEFER({
       entry.busy = false;
-      if (id.hour < cutoff) pending.erase(it);
+      if (id.hour < cutoff) drop(it);
     });
     if (!entry.sending) {
       UsageQuery query{id.tenant, id.hour, id.hour, node};
@@ -309,7 +325,12 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
       if (id.hour < cutoff) co_return true;
       if (!previous) co_return false;
       auto& base = previous->rows[id];
-      if (base.unproven) co_return false;
+      if (base.unproven) {
+        // Retried on every pass, but blocks no load (DIRTY_LIMIT).
+        if (!std::exchange(entry.waitsForProof, true)) ++proofWaits;
+        co_return false;
+      }
+      if (std::exchange(entry.waitsForProof, false)) --proofWaits;
       KJ_REQUIRE(base.revision != MAX_COUNT);
       entry.sending = HourlyRow{id, base.revision + 1, plus(plus({}, base.counts), entry.delta)};
       entry.delta = {};
@@ -321,7 +342,7 @@ kj::Promise<bool> TenantAccounting::flush(UsageId id) {
     if (!applied) co_return false;
     entry.sending.reset();
   }
-  if (empty(entry.delta)) pending.erase(it);
+  if (empty(entry.delta)) drop(it);
   co_return true;
 }
 
