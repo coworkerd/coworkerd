@@ -1,0 +1,206 @@
+#include "partner-publication.h"
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::data;
+const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 0};
+const Term term{WRITE_GENERATION, 7};
+const Shard shard{db.object.namespaceId, 0};
+const AlarmHint due{shard, db.object.objectId, term, 3, 0};
+const FileKey file{db, {File::SMALL_LOG, 2, 3, term}};
+
+template <class F>
+void reject(F fn) {
+  try { fn(); } catch (const kj::Exception&) { return; }
+  KJ_FAIL_REQUIRE("accepted an unproved partner upload");
+}
+
+struct Store final: HintStore {
+  PartnerNamespace state{PartnerNamespace::REGISTERED, 1};
+  bool registered = true, deleted = false, unknown = false, failed = false;
+  size_t checks = 0, hints = 0, creates = 0, probes = 0;
+  CreateResult result{true, 200};
+  std::optional<ListedObject> present;
+  std::function<void()> onCheck, onHint, onCreate, onHead;
+  std::string name;
+
+  bool namespaceDeleted(const std::string& ns) const override {
+    KJ_REQUIRE(ns == shard.namespaceId);
+    return deleted;
+  }
+  kj::Promise<void> createOnce(AlarmHint hint) override {
+    ++hints;
+    KJ_REQUIRE(hint == due);
+    if (onHint) onHint();
+    co_return;
+  }
+  kj::Promise<CreateResult> createOnce(std::string key, std::string bytes) {
+    ++creates;
+    KJ_REQUIRE(bytes == "wal");
+    name = std::move(key);
+    if (onCreate) onCreate();
+    if (unknown || failed) {
+      auto error = KJ_EXCEPTION(DISCONNECTED, "lost write");
+      if (unknown) markWriteOutcomeUnknown(error);
+      kj::throwFatalException(kj::mv(error));
+    }
+    co_return result;
+  }
+  kj::Promise<std::optional<ListedObject>> headObject(std::string key) {
+    KJ_REQUIRE(key == name);
+    ++probes;
+    if (onHead) onHead();
+    co_return present;
+  }
+  kj::Promise<ObjectListingPage> list(Shard, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> latest(Shard, Term) override { KJ_UNREACHABLE; }
+  kj::Promise<void> remove(AlarmHint) override { KJ_UNREACHABLE; }
+
+  PartnerPublication<Store>::Access access() {
+    return {[this]() -> kj::Promise<void> {
+      ++checks;
+      co_await kj::yield();
+      if (onCheck) onCheck();
+    }, [this] { return registered; }, [this] { return state; }};
+  }
+};
+
+void boundaries(kj::WaitScope& wait) {
+  Store store;
+  using Writer = PartnerPublication<Store>;
+  Writer writer(store, store, db, shard, term, 3, store.access());
+  auto send = [&] { writer.createSmallLog(file, "wal").wait(wait); };
+  auto hint = [&] { writer.ensureHint(due).wait(wait); };
+  reject(send);
+  for (int i = 0; i < 6; ++i) {
+    auto bad = due;
+    switch (i) {
+      case 0: bad.dueUnixMs = 1; break;
+      case 1: ++bad.term.number; break;
+      case 2: ++bad.shard.number; break;
+      case 3: bad.commit = 0; break;
+      case 4: bad.objectId[0] = 'e'; break;
+      case 5: ++bad.term.generation; break;
+    }
+    reject([&] { writer.ensureHint(bad).wait(wait); });
+  }
+  KJ_REQUIRE(!store.hints && !store.creates);
+  hint();
+  auto earlier = file;
+  earlier.file.end = 2;
+  reject([&] { writer.createSmallLog(earlier, "wal").wait(wait); });
+  reject(send);
+  KJ_REQUIRE(store.hints == 1 && !store.creates);
+  hint();
+  send();
+  KJ_REQUIRE(store.creates == 1 && !store.probes && store.name == key(file) && store.checks == 3);
+  reject(send);
+  for (int i = 0; i < 7; ++i) {
+    hint();
+    auto bad = file;
+    std::string bytes = "wal";
+    switch (i) {
+      case 0: ++bad.database.number; break;
+      case 1: ++bad.file.term.number; break;
+      case 2: bad.file.kind = File::MERGED_LOG; break;
+      case 3: bad.file.start = 4; break;
+      case 4: bytes += '4'; break;
+      case 5: bytes.clear(); break;
+      case 6: bad.file.previousCut = term; break;
+    }
+    reject([&] { writer.createSmallLog(bad, bytes).wait(wait); });
+  }
+  KJ_REQUIRE(store.creates == 1 && !store.probes);
+  auto facet = file;
+  facet.database.number = 4;
+  Writer other(store, store, facet.database, shard, term, 3, store.access());
+  auto prior = store.hints;
+  reject([&] { other.ensureHint(due).wait(wait); });
+  other.createSmallLog(facet, "wal").wait(wait);
+  KJ_REQUIRE(store.creates == 2 && store.hints == prior && store.name == key(facet));
+  auto outside = shard;
+  outside.number = 1;
+  reject([&] { Writer wrong(store, store, db, outside, term, 3, store.access()); });
+  auto future = term;
+  ++future.generation;
+  reject([&] { Writer wrong(store, store, db, shard, future, 3, store.access()); });
+}
+
+void authority(kj::WaitScope& wait) {
+  for (int i = 0; i < 8; ++i) {
+    Store store;
+    PartnerPublication<Store> writer(store, store, db, shard, term, 3, store.access());
+    auto hint = [&] { writer.ensureHint(due).wait(wait); };
+    auto send = [&] { writer.createSmallLog(file, "wal").wait(wait); };
+    if (!i) {
+      store.onCheck = [&] { store.state.status = PartnerNamespace::MARKED_DELETED; };
+      reject(hint);
+      KJ_REQUIRE(!store.hints);
+    } else if (i == 1) {
+      store.onHint = [&] { store.deleted = true; };
+      reject(hint);
+      store.deleted = false;
+      reject(send);
+    } else {
+      hint();
+      store.onCheck = [&] {
+        if (i == 2) store.registered = false;
+        if (i == 3) store.state.status = PartnerNamespace::UNVERIFIED;
+        if (i == 4) store.state.shardCount = 2;
+        if (i == 5) store.deleted = true;
+      };
+      if (i == 6) store.onCreate = [&] { store.state.status = PartnerNamespace::REMOVED; };
+      if (i == 7) {
+        store.result = {false, 409};
+        store.present = ListedObject{key(file), 0, "\"other\"", 5};
+        store.onHead = [&] { store.registered = false; };
+      }
+      reject(send);
+    }
+    KJ_REQUIRE(store.creates == size_t(i >= 6) && store.probes == size_t(i == 7));
+  }
+}
+
+void uncertainty(kj::WaitScope& wait) {
+  for (unsigned status: {409, 412, 503, 0, 400}) {
+    Store store;
+    PartnerPublication<Store> writer(store, store, db, shard, term, 3, store.access());
+    auto send = [&] {
+      writer.ensureHint(due).wait(wait);
+      writer.createSmallLog(file, "wal").wait(wait);
+    };
+    store.unknown = status == 503;
+    store.failed = !status;
+    store.result = {false, status};
+    reject(send);
+    KJ_REQUIRE(store.creates == 1);
+    auto exact = ListedObject{key(file), 0, "\"other\"", 5};
+    if (!status || status == 400) {
+      store.present = exact;
+      reject(send);
+      KJ_REQUIRE(!store.probes);
+      continue;
+    }
+    store.present = exact;
+    store.present->key += "-other";
+    reject(send);
+    store.present = exact;
+    store.present->size = 0;
+    reject(send);
+    store.present = exact;
+    store.present->etag = "W/\"weak\"";
+    reject(send);
+    store.present = exact;
+    send();
+    KJ_REQUIRE(store.creates == 5 && store.probes == 5 && store.hints == 5);
+  }
+}
+}  // namespace
+
+int main() {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  boundaries(wait);
+  authority(wait);
+  uncertainty(wait);
+}

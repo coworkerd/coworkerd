@@ -17,4 +17,14 @@ VerifiedHistory stageOpening(const OpenBoundary::Directory&, const Database&, Op
 VerifiedHistory stageHistory(const OpenBoundary::Directory&, const Database&, ObjectStore&,
     const kj::File& staging, kj::WaitScope&, const std::function<void()>& live);
 
+// A non-owner supplies exactly the relative names agreed on by two
+// complete walks. Return only an endpoint from the verified chain.
+struct PartnerBoundary {
+  PageBoundary image;
+  uint64_t checksum;
+};
+std::optional<PartnerBoundary> stagePartnerPrefix(const Database&, Term, uint64_t previous,
+    std::span<const std::string> names, ObjectStore&, const kj::File&, kj::WaitScope&,
+    const std::function<void()>& live);
+
 }  // namespace coworkerd::data

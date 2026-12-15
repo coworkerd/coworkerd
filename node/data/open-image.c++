@@ -6,7 +6,8 @@ namespace coworkerd::data {
 
 static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Database& db,
     ObjectStore& objects, const kj::File& staging, kj::WaitScope& wait,
-    const std::function<void()>& live, OpenBoundary* observed) {
+    const std::function<void()>& live, OpenBoundary* observed,
+    const std::function<void(const File&, const AppliedFile&)>& applied = {}) {
   live();
   requireStorage(staging.stat().size == 0, "recovery image is not empty");
   uint32_t pageSize = 0;
@@ -54,8 +55,10 @@ static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Dat
       slots[lock - 1] = 0;
       staging.zero(uint64_t(lock - 1) * pageSize, pageSize);
     }
-    return AppliedFile{{true, h.preChecksum, result.trailer.postChecksum,
+    AppliedFile resultFile{{true, h.preChecksum, result.trailer.postChecksum,
         sums.databaseChecksum(pageSize, slots)}, pageSize, h.pageCount, changed.size()};
+    if (applied) applied(file.file, resultFile);
+    return resultFile;
   };
   auto result = VerifiedHistory::resolve(db, directory.objects, apply, [&](const std::string& key) {
     live();
@@ -81,6 +84,43 @@ VerifiedHistory stageHistory(const OpenBoundary::Directory& directory, const Dat
     ObjectStore& objects, const kj::File& staging, kj::WaitScope& wait,
     const std::function<void()>& live) {
   return stage(directory, db, objects, staging, wait, live, nullptr);
+}
+
+std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term, uint64_t previous,
+    std::span<const std::string> names, ObjectStore& objects, const kj::File& staging,
+    kj::WaitScope& wait, const std::function<void()>& live) {
+  live();
+  const auto prefix = databasePrefix(db);
+  OpenBoundary::Directory capture;
+  for (const auto& name: names) {
+    requireStorage(capture.objects.empty() || capture.objects.back().key < prefix + name,
+        "partner listing out of order");
+    capture.objects.push_back({prefix + name, 0, {}, 0});
+  }
+  // No re-list between selection and replay. Pin each selected file
+  // with HEAD and use that strong validator on every range.
+  auto planner = bucketReadRules().newPlanner();
+  do {
+    for (auto& name: names) {
+      std::string_view relative = name;
+      planner->add({&relative, 1});
+    }
+  } while (planner->repeat());
+  auto result = planner->finish();
+  requireStorage(std::holds_alternative<ReadPlan>(result), "invalid partner history");
+  capture.plan = std::get<ReadPlan>(std::move(result));
+  std::optional<PartnerBoundary> point;
+  auto observe = [&](const File& file, const AppliedFile& image) {
+    if (file.end == previous || (!point && file.term == term && file.end > previous &&
+        file.start - 1 <= previous)) {
+      point = PartnerBoundary{{db, file.term, file.end, image.pageSize, image.pageCount},
+          image.checks.actualAfterApply};
+    }
+  };
+  // A staged endpoint cannot escape until the entire selected plan,
+  // including every file's adjacent checksums, has verified.
+  (void)stage(capture, db, objects, staging, wait, live, nullptr, observe);
+  return point;
 }
 
 }  // namespace coworkerd::data
