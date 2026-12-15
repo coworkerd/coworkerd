@@ -256,6 +256,9 @@ void interrupted(kj::WaitScope& wait) {
     io.data.erase(k);
   };
   auto e = failed(wait, static_cast<ClaimStore&>(late.claims).listPair(original));
+  auto attempted = tenantWriteAttempt(e);
+  check(attempted && attempted->tenantId == "a" && attempted->revision == 2,
+      "lost late hostname revision");
   check(isWriteOutcomeUnknown(e) && io.count("head " + rev(4)) && io.changes.empty(),
       "late revision was not reread");
   auto reads = io.events.size();

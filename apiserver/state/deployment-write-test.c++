@@ -138,7 +138,7 @@ void late(kj::WaitScope& wait) {
     };
     if (fault == 2) {
       auto& store = static_cast<NamespaceStore&>(r.names);
-      check(isWriteOutcomeUnknown(failed(wait, store.markDeleting(database))), "deletion not uncertain");
+      receipt(failed(wait, store.markDeleting(database)));
       auto error = kj::runCatchingExceptions([&] { r.registry.beginDeployment("a", update); });
       check(error != kj::none, "reused a writer with unresolved deletion");
       continue;

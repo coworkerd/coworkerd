@@ -296,6 +296,9 @@ void late(kj::WaitScope& wait) {
     auto request = service.activate("a", "db", db, restoreIntent, 250);
     if (abandoned) {
       auto error = failed(wait, kj::mv(request));
+      auto attempted = tenantWriteAttempt(error);
+      check(attempted && attempted->tenantId == "a" && attempted->revision == 2,
+          "lost late restore revision");
       check(isWriteOutcomeUnknown(error) && isWriteConflict(error) && r.o.changes.empty(),
           "late abandoned restore published");
     } else {

@@ -97,7 +97,7 @@ private:
         co_await tenants.read(late->key.tenantId);
         failConflict("late deletion revision");
       } catch (kj::Exception& error) {
-        markWriteOutcomeUnknown(error);
+        state::markTenantRevisionUnknown(error, late->key);
         throw;
       }
     }

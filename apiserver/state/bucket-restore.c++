@@ -72,7 +72,7 @@ kj::Promise<void> BucketRestore::publish(Pending& work) {
 
   // A competing activation or a LateRevision permits only a fresh
   // receipt check. Never replay the edit or publish a late revision.
-  bool late = std::holds_alternative<LateRevision>(result);
+  auto late = std::get_if<LateRevision>(&result);
   try {
     current = co_await live(binding.tenantId);
     if (binding.matches(current, true)) {
@@ -82,7 +82,7 @@ kj::Promise<void> BucketRestore::publish(Pending& work) {
       failConflict("late restore activation");
     }
   } catch (kj::Exception& error) {
-    if (late) markWriteOutcomeUnknown(error);
+    if (late) state::markTenantRevisionUnknown(error, late->key);
     throw;
   }
 }
