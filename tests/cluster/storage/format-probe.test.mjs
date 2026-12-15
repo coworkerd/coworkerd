@@ -404,6 +404,32 @@ test('decision 127: a refusal after the marker\'s upload disappeared repeats, an
   }, /complete run: the identical continuation failed before the removal/);
 });
 
+test('decision 138: any 404 qualifies, its code recorded or absent, only when the fresh scan finds every other upload', () => {
+  const failed = code => ({ status: 404, code, error: `multipart listing failed: HTTP 404${code ? ` ${code}` : ''}` });
+  const refuse = (run, failure, repeat = failure) => {
+    Object.assign(run, { pages: [], failure, repeat: clone(repeat), continuationRejected: true });
+  };
+  // NoSuchBucket, a code no list names, and no code at all; after completing and after discarding the listed upload.
+  for (const code of ['NoSuchBucket', 'NoSuchWidget', '']) {
+    for (const [index, action] of [[0, 'complete'], [1, 'abort']]) {
+      assert.deepEqual(verdict('uploadListing', c => refuse(c.runs[index], failed(code)), true), { ok: true, reasons: [] },
+        `${action}, 404 ${code}`);
+      // The same refusal, while the fresh scan lost another upload: the same key's other id, or the later key.
+      for (const lost of ['k1/1', 'k2/0']) {
+        assert.deepEqual(verdict('uploadListing', c => {
+          refuse(c.runs[index], failed(code));
+          c.runs[index].freshScan = c.runs[index].freshScan.filter(label => label !== lost);
+        }).reasons, [`${action} run: a fresh scan missed a survivor`], `${action}, 404 ${code}, ${lost} lost`);
+      }
+    }
+  }
+  // The code, or its absence, is part of the answer that must repeat.
+  assert.deepEqual(verdict('uploadListing', c => {
+    refuse(c.runs[1], failed('NoSuchBucket'), failed(''));
+    c.runs[1].continuationRejected = false;
+  }).reasons, ['abort run: the continuation failed with 404 NoSuchBucket after 0 pages (again: 404 ), not an allowed refusal']);
+});
+
 test('decision 128: the pair is an opaque cursor, and a synthetic pair gets no disappearance exception', () => {
   // An empty truncated page first, and a pair that names no upload of the run: the continuation lists both survivors.
   const synthetic = run => Object.assign(run, { leadPages: 1, pair: 'unknown', pairNamesTarget: false,
