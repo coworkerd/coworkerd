@@ -2,6 +2,7 @@
 
 #include "state/bucket-marker.h"
 #include "owner-recovery.h"
+#include "shard-state.h"
 #include "term-membership.h"
 
 #include <kj/debug.h>
@@ -134,10 +135,14 @@ struct ProtectedReturn {
   state::NodeRegistration current;
   Store& store;
   std::function<bool()> leased;
+  // Departure can close ownership without revoking the lease needed
+  // to drain the previous term. Only renewed ownership needs both.
+  const VoluntaryDepartureController& admission;
 
   kj::Promise<void> propose(TermRecord next, std::function<kj::Promise<void>(TermRecord)> acquire) const {
     KJ_REQUIRE(next.owner.nodeId == current.nodeId && next.owner.nodeEpoch == current.epoch &&
-        next.instance == current.instance && leased(), "wrong returning process");
+        next.instance == current.instance && leased() && admission.mayOpenOrOwnShard(),
+        "inactive returning process");
     KJ_REQUIRE((co_await directory.newest(current.nodeId)) == current, "newer registration on return");
     KJ_REQUIRE(!(co_await directory.retired(current.nodeId)), "retired owner");
     KJ_REQUIRE(co_await store.active(next.shard), "inactive shard");
@@ -148,7 +153,8 @@ struct ProtectedReturn {
     KJ_REQUIRE(!(co_await store.release(next.shard, prior->number)), "released before return");
     state::NodeRegistration original{prior->owner.nodeId, prior->instance, prior->owner.nodeEpoch};
     KJ_REQUIRE(directory.boundNodeId() == current.nodeId && directory.recorded(original) &&
-        directory.recorded(current) && leased(), "different directory or lost lease");
+        directory.recorded(current) && leased() && admission.mayOpenOrOwnShard(),
+        "returning owner no longer eligible");
     co_await acquire(std::move(next));
   }
 };

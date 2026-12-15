@@ -120,6 +120,7 @@ struct Store {
   std::optional<Start> started = Start::OPEN;
   std::optional<Release> released;
   bool exists = true;
+  std::function<kj::Promise<void>()> beforeRelease;
   kj::Promise<bool> active(Shard) { return exists; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) { return std::optional{highest}; }
   kj::Promise<std::optional<TermRecord>> previous(Shard shard, uint64_t before) {
@@ -132,11 +133,12 @@ struct Store {
   }
   kj::Promise<std::optional<Release>> release(Shard shard, uint64_t number) {
     expect(shard == old.shard && number == old.number, "read another release");
-    return released;
+    if (beforeRelease) co_await beforeRelease();
+    co_return released;
   }
 };
 
-void protectedReturn(kj::WaitScope& wait) {
+void protectedReturn(kj::WaitScope& wait, VoluntaryDepartureController& admission) {
   Directory dir;
   Store store;
   store.highest.partners = {"other"};
@@ -157,7 +159,7 @@ void protectedReturn(kj::WaitScope& wait) {
   next.nonce = "reopen";
   members.front() = next.owner;
   expect(!includesOwner(members, old.owner), "returned epoch authorized old writes");
-  ProtectedReturn<Store> holder{dir, dir.current, store, [&] { return dir.live; }};
+  ProtectedReturn<Store> holder{dir, dir.current, store, [&] { return dir.live; }, admission};
   auto opening = kj::newPromiseAndFulfiller<void>();
   auto start = [&](TermRecord proposal) -> kj::Promise<void> {
     ++proposals;
@@ -566,10 +568,51 @@ void persistedDeparture(kj::WaitScope& wait) {
     reject([&] { disk->load("other").wait(wait); });
     reject([&] { disk->update("other", [](auto&) {}).wait(wait); });
     VoluntaryDepartureController controller(id, *disk);
+    Directory directory;
+    Store terms;
+    auto leased = [&] { return directory.live; };
+    ProtectedReturn<Store> holder{directory, directory.current, terms, leased, controller};
+    auto proposal = old;
+    ++proposal.number;
+    proposal.owner.nodeEpoch = directory.current.epoch;
+    proposal.instance = directory.current.instance;
+    proposal.nonce = "next";
+    unsigned proposals = 0, lookups = 0;
+    auto acquire = [&](TermRecord) -> kj::Promise<void> {
+      ++proposals;
+      co_return;
+    };
+    auto release = kj::newPromiseAndFulfiller<void>();
+    terms.beforeRelease = [&]() -> kj::Promise<void> {
+      ++lookups;
+      return kj::mv(release.promise);
+    };
+    reject([&] { holder.propose(proposal, acquire).wait(wait); });
+    expect(!lookups && !proposals, "unrecovered store reached the term lookup");
     controller.recover().wait(wait);
     expect(controller.mayConfirmLocalWrite(), "unrelated departure closed local writes");
+    protectedReturn(wait, controller);
+
+    // Pause at the last bucket read. Neither the live lease nor the
+    // recorded directory changes while departure closes new ownership.
+    auto pending = holder.propose(proposal, acquire);
+    expect(!pending.poll(wait) && lookups == 1, "did not reach the previous release");
     controller.beginDeparture({"write"}, {record, "root"}, {"deleted"}, {other, old.shard}).wait(wait);
     expect(disk->load(id).wait(wait) == original, "incomplete departure");
+    terms.beforeRelease = {};
+    release.fulfiller->fulfill();
+    reject([&] { pending.wait(wait); });
+    reject([&] { holder.propose(proposal, acquire).wait(wait); });
+    expect(directory.live && !proposals, "departure reopened ownership");
+
+    unsigned uploads = 0;
+    SoleHolder<Store> draining(directory, directory.current, terms, leased, {});
+    draining.dispatch(old, SoleHolder<Store>::Operation::UPLOAD, [&](TermRecord prior) -> kj::Promise<void> {
+      expect(prior == old, "drained a different term");
+      ++uploads;
+      co_return;
+    }).wait(wait);
+    expect(uploads == 1, "departure blocked the previous term upload");
     for (auto flag: {&VoluntaryDepartureState::departureIntentPersisted,
              &VoluntaryDepartureState::partnerAppendsClosed, &VoluntaryDepartureState::ownerAdmissionClosed}) {
       reject([&] { disk->update(id, [flag](auto& s) { s.*flag = false; }).wait(wait); });
@@ -665,7 +708,6 @@ int main() try {
   leaving(wait, true);
   incomplete(wait);
   wrongProof(wait);
-  protectedReturn(wait);
   retained(wait);
   returning(wait);
   handover(wait);
