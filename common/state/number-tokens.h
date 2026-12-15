@@ -16,15 +16,15 @@ namespace coworkerd::state {
 // The original token of each number in a decoded value. `text` is the input
 // the value was decoded from; joining escaped surrogate pairs in strings
 // first changes no number. The constructor refuses a number that is not
-// JSON, such as "1." or "01", which the decoder accepts (section 4).
+// JSON, such as "1.", which the pinned decoder accepts (section 4).
 class NumberTokens {
 public:
   NumberTokens(std::string_view text, json::Json::Reader root);
   // The token of a number within `root`; throws for any other value.
-  // Readers ask in document order, so a lookup resumes the walk after the
-  // previous one and the constructor and lookups together read the input
-  // once. Only a lookup of an earlier number indexes all numbers, 16 bytes
-  // each, for binary search.
+  // The constructor scans the whole input to check every token. Lookups
+  // in document order resume one walk, which scans the input once more.
+  // A lookup of an earlier number, as a schema-order read of reordered
+  // fields makes, indexes all numbers, 16 bytes each, for binary search.
   std::string_view operator()(json::Json::Reader number) const;
 
 private:

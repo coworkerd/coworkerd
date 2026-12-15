@@ -188,6 +188,17 @@ std::optional<std::string_view> versionToken(std::string_view text) {
 }
 
 std::optional<Change> decode(std::string_view bytes, bool& unsupported, bool& damaged) {
+  // A later version may use any JSON, nested deeper than this reader
+  // decodes. Read the version first, whatever the size. Unless it is
+  // exactly 1, discard the body unread and recover the position. A
+  // version that is not a positive integer also marks the entry as
+  // damaged (§7.1), independently of the size policy below.
+  auto token = versionToken(bytes);
+  if (token && exactInteger(*token) != 1) {
+    unsupported = true;
+    damaged = !positiveInteger(*token);
+    return std::nullopt;
+  }
   // Section 13 permits changing policy without rewriting retained
   // objects. A hint outside this reader's limits needs a fact recheck.
   if (bytes.size() > MAX_CHANGE_BYTES) {
@@ -195,15 +206,6 @@ std::optional<Change> decode(std::string_view bytes, bool& unsupported, bool& da
     return std::nullopt;
   }
   try {
-    // A later version may use any JSON, nested deeper than this reader
-    // decodes. Read the version first. Unless it is exactly 1, discard the
-    // body unread and recover the position. A version that is not a
-    // positive integer also marks the entry as damaged (§7.1).
-    if (auto token = versionToken(bytes); token && exactInteger(*token) != 1) {
-      unsupported = true;
-      damaged = !positiveInteger(*token);
-      return std::nullopt;
-    }
     capnp::MallocMessageBuilder message;
     auto root = message.initRoot<Json>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), root);

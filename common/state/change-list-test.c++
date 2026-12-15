@@ -621,13 +621,15 @@ void olderPolicy(kj::WaitScope& wait, const std::string& bytes, bool swap = fals
   Catalog catalog;
   catalog.facts = {{"left", 2}, {"right", 2}};
   catalog.loaded = {{"left", 1}, {"right", 1}};
+  // Ordinary deliveries, each as its source key and change.
+  std::vector<std::pair<ChangeKey, Change>> delivered;
   ChangeReader reader(store, {{a, 1}, {b, 1}}, [&](Changes batch) -> kj::Promise<void> {
     if (batch.recheckLoaded) {
       check(batch.entries.empty() && batch.through == Cursor{{a, 2}, {b, 2}},
           "consumed an unsupported body or lost its recovery boundary");
     } else {
-      check(batch.entryKeys == std::vector{ChangeKey{valid, 2}} ||
-          batch.entryKeys == std::vector{ChangeKey{later, 3}}, "published unsupported hint as a change");
+      check(batch.entryKeys.size() == batch.entries.size(), "entry without its source");
+      for (size_t i = 0; i < batch.entries.size(); ++i) delivered.emplace_back(batch.entryKeys[i], batch.entries[i]);
     }
     co_await catalog(std::move(batch));
   });
@@ -636,10 +638,14 @@ void olderPolicy(kj::WaitScope& wait, const std::string& bytes, bool swap = fals
   reader.poll(2, false, true).wait(wait);
   check(reader.applied() == Cursor{{a, 2}, {b, 2}} && catalog.loaded == catalog.facts &&
       catalog.rechecks == 1 && !reader.pending(), "old size policy blocked a healthy writer or timer");
+  check(delivered == std::vector{std::pair{ChangeKey{valid, 2}, edit(2, "left")}},
+      "the valid second hint was not delivered, or the unsupported one was");
   catalog.facts["right"] = 3;
   bucket.put({later, 3}, edit(3, "right"));
   reader.poll(2, false, false).wait(wait);
   check(reader.applied().at(later) == 3 && catalog.loaded == catalog.facts, "could not resume oversized hint");
+  check(delivered == std::vector{std::pair{ChangeKey{valid, 2}, edit(2, "left")},
+      std::pair{ChangeKey{later, 3}, edit(3, "right")}}, "the hint after the gap was not delivered");
 }
 
 void bounds(kj::WaitScope& wait) {
@@ -1050,6 +1056,21 @@ void versionTokens(kj::WaitScope& wait) {
   // The body after a damaged version is discarded unread.
   auto deep = lookup(R"(0,"extension":)" + std::string(80, '[') + std::string(80, ']'));
   check(deep.unsupported && deep.damaged && store.damagedEntries() == ++count, "decoded a damaged body");
+  // The version is checked whatever the size: past the size limit, zero
+  // is still damaged, while version 1 or a later version is only a gap.
+  auto padded = [&](std::string head) {
+    bucket.objects[name] = {head + std::string(MAX_CHANGE_BYTES, ' '), bucket.now};
+    return store.lookup({a, 1}).wait(wait);
+  };
+  auto oversized = padded(R"({"format":0})");
+  check(oversized.unsupported && !oversized.change && oversized.damaged && store.damagedEntries() == ++count &&
+      errors.messages.size() == count && errors.messages.back().contains(name),
+      "an oversized damaged version was not logged and counted");
+  for (auto head : {bytes, std::string(R"({"format":2})")}) {
+    auto gap = padded(head);
+    check(gap.unsupported && !gap.change && !gap.damaged && store.damagedEntries() == count &&
+        errors.messages.size() == count, "an oversized hint was reported as damaged");
+  }
   // Spellings outside the JSON grammar leave an entry that does not decode.
   for (auto invalid : {"1.", "01"}) rejects([&] { lookup(invalid); }, "read an invalid version");
   // Version 1 keeps the depth bound, and a repeated version is invalid.
