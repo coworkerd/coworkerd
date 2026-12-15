@@ -44,11 +44,7 @@ void AppendSender::taskFailed(kj::Exception&& error) {
   KJ_LOG(ERROR, error);
 }
 
-kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, bool prefixInBucket) {
-  auto& payload = commit.payload;
-  KJ_REQUIRE(commit.number && !payload.frames.empty() && commit.shard == owner.shard.number &&
-      owner.shard.namespaceId == commit.database.object.namespaceId &&
-      commit.term.generation == WRITE_GENERATION && commit.term.number == owner.number, "unrelated commit");
+kj::Promise<AppendSender::Channel> AppendSender::open(const std::string& partner) {
   KJ_REQUIRE(std::find(owner.partners.begin(), owner.partners.end(), partner) != owner.partners.end(),
       "unrecorded partner");
   auto peer = co_await hooks.connect(partner);
@@ -64,7 +60,28 @@ kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, 
   sender.setDestinationEpoch(member.nodeEpoch);
   sender.setClusterId(expected.clusterId.c_str());
   auto opened = co_await call.send();
-  auto sink = opened.getSink();
+  KJ_REQUIRE(hooks.current(owner, member), "expired data channel");
+  co_return Channel{std::move(member), opened.getSink()};
+}
+
+kj::Promise<void> AppendSender::uploaded(std::string partner, Database db, Term term, uint64_t through) {
+  KJ_REQUIRE(through && db.object.namespaceId == owner.shard.namespaceId &&
+      term.generation == WRITE_GENERATION && term.number == owner.number, "unrelated bucket notice");
+  auto channel = co_await open(partner);
+  KJ_REQUIRE(hooks.current(owner, channel.member), "expired upload notice");
+  auto call = channel.sink.uploadedRequest();
+  writePosition(call.initThrough(), db, owner.shard.number, term, through);
+  co_await call.send().ignoreResult();
+}
+
+kj::Promise<void> AppendSender::send(std::string partner, const Commit& commit, bool prefixInBucket) {
+  auto& payload = commit.payload;
+  KJ_REQUIRE(commit.number && !payload.frames.empty() && commit.shard == owner.shard.number &&
+      owner.shard.namespaceId == commit.database.object.namespaceId &&
+      commit.term.generation == WRITE_GENERATION && commit.term.number == owner.number, "unrelated commit");
+  auto channel = co_await open(partner);
+  auto& member = channel.member;
+  auto& sink = channel.sink;
   auto frames = kj::arrayPtr(payload.frames.data(), payload.frames.size()).asBytes();
   size_t offset = 0;
   while (offset < frames.size()) {

@@ -3,6 +3,10 @@
 #include "partner-switch.h"
 #include "bucket-members.h"
 #include "append-transfer.h"
+#include "data-peer.h"
+#include "partner-round.h"
+#include <sys/socket.h>
+#include <sys/wait.h>
 
 #include <capnp/message.h>
 #include "departure.h"
@@ -79,6 +83,7 @@ std::string name(uint64_t number, EpochKey::Kind kind = EpochKey::TERM) {
 struct Store {
   enum Mode { NORMAL, LOST, IN_FLIGHT, FAILED } mode = NORMAL;
   bool live = true, active = true, expireOnRead = false, failListing = false;
+  std::function<void()> duringCheck = [] {};
   unsigned cycle = 0, membershipReads = 0;
   uint64_t listed = 0;
   bool grouped = false;
@@ -142,7 +147,7 @@ struct Store {
     TermChecks hooks{
       [this] { return live; },
       [this]() -> kj::Promise<void> { ++markers; return marker(); },
-      [this]() -> kj::Promise<bool> { ++checks; return active; },
+      [this]() -> kj::Promise<bool> { ++checks; duringCheck(); return active; },
       [](std::string node) -> kj::Promise<bool> { return node == "retired"; },
       [this]() -> kj::Promise<std::vector<Member>> {
         ++membershipReads;
@@ -455,7 +460,9 @@ struct FinishDisk final: PartnerIO {
   Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
   Term epoch{WRITE_GENERATION, 1};
   bool closed = false, pageSent = false, hint = false, uploaded = false;
-  unsigned writes = 0;
+  unsigned writes = 0, pages = 0;
+  bool includeFacet = false;
+  std::function<kj::Promise<void>()> awaitFence = [] { return kj::READY_NOW; };
   std::optional<Commit> held;
   PartnerPosition first{db, shard.number, epoch, 1};
   bool diskFull() const override { return false; }
@@ -473,7 +480,7 @@ struct FinishDisk final: PartnerIO {
   kj::Promise<void> fenceAndFlush(Shard scope, Term t) override {
     KJ_REQUIRE(scope == shard && t == epoch);
     closed = true;
-    return kj::READY_NOW;
+    return awaitFence();
   }
   bool fenced(const Shard& scope, Term t) const override { return scope == shard && t == epoch && closed; }
   bool admissionClosed() const override { return false; }
@@ -508,14 +515,312 @@ struct FinishDisk final: PartnerIO {
     return saved;
   }
   kj::Promise<PartnerPage> uploadedFor(Shard scope, Term t, std::string cursor, uint32_t limit) override {
-    KJ_REQUIRE(scope == shard && t == epoch && cursor.empty() && limit == 1 && uploaded && !held);
+    KJ_REQUIRE(scope == shard && t == epoch && limit == 1 && uploaded && !held);
     pageSent = true;
-    return PartnerPage{self.nodeId, shard, epoch, {db}, {}};
+    ++pages;
+    std::string token("p\0q", 3);
+    if (!cursor.empty()) {
+      KJ_REQUIRE(includeFacet && cursor == token);
+      return PartnerPage{self.nodeId, shard, epoch, {{db.object, 19}}, {}};
+    }
+    return PartnerPage{self.nodeId, shard, epoch, {db}, includeFacet ? token : std::string{}};
   }
   kj::Promise<void> discardDeleted(PartnerPosition) override { KJ_FAIL_REQUIRE("unexpected deletion"); }
   kj::Promise<void> settleFailedAppend(PartnerPosition) override { KJ_FAIL_REQUIRE("unexpected failure"); }
   kj::Promise<void> closeAdmissionAndFlush() override { KJ_FAIL_REQUIRE("unexpected departure"); }
 };
+
+// Two authenticated connections to the same partner, one from the
+// previous owner and one from its successor. Only the registration
+// snapshots and local I/O are supplied by the test.
+struct Transfer {
+  state::Bucket bucket{37, std::string(32, 'a')};
+  TermCodecs codec{bucket.format};
+  TermRecord old{shard, 1, {"previous", 8}, "prior", std::string(32, 'd'), "first", 10,
+      {}, 0, {self.nodeId}, 1};
+  TermRecord next{shard, 2, {"next", 10}, "instance", std::string(32, 'e'), "takeover", 12,
+      old.owner, 1, {}, 0};
+  Store store;
+
+  Transfer() {
+    store.listed = 1;
+    store.current = {next.owner};
+    store.bucket[name(1)] = codec.encodeTerm(old);
+    store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
+    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
+  }
+  PeerIdentity identity(Member member) {
+    return {{member.nodeId, bucket.clusterId, {}}, member.nodeEpoch};
+  }
+  void successor() {
+    store.bucket[name(2)] = codec.encodeTerm(next);
+    store.listed = 2;
+  }
+};
+
+void finishAuthority(kj::WaitScope& wait) {
+  for (auto fault: {"none", "instance", "epoch", "stranger", "old-void", "released", "later",
+                    "missing-start", "inactive", "generation", "skipped-open", "retired", "changed",
+                    "void-candidate", "released-candidate"}) {
+    Transfer f;
+    f.successor();
+    auto terms = f.store.terms(f.codec);
+    auto kind = std::string_view(fault);
+    FinishRequest proof{shard, {1, 1}, {1, 2}, f.next.owner, f.next.instance, self.nodeId};
+    if (kind == "instance") proof.instance += 'x';
+    if (kind == "epoch") ++proof.sender.nodeEpoch;
+    if (kind == "stranger") proof.partner = "foreign";
+    if (kind == "old-void") f.store.bucket[name(1, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
+    if (kind == "released") f.store.bucket[name(1, EpochKey::RELEASED)] =
+        encodeRelease({shard, 1, f.old.owner}, f.bucket.format);
+    if (kind == "void-candidate") f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
+    if (kind == "released-candidate") f.store.bucket[name(2, EpochKey::RELEASED)] =
+        encodeRelease({shard, 2, f.next.owner}, f.bucket.format);
+    if (kind == "missing-start") f.store.bucket.erase(name(1, EpochKey::START));
+    if (kind == "inactive") f.store.active = false;
+    if (kind == "generation") ++proof.successor.generation;
+    if (kind == "retired") {
+      f.old.partners = {proof.partner = "retired"};
+      f.store.bucket[name(1)] = f.codec.encodeTerm(f.old);
+    }
+    if (kind == "later" || kind == "skipped-open") {
+      auto latest = f.next;
+      latest.number = 3;
+      latest.previousTerm = 2;
+      latest.previousOwner = f.next.owner;
+      f.store.bucket[name(3)] = f.codec.encodeTerm(latest);
+      f.store.listed = 3;
+      if (kind == "skipped-open") {
+        proof.successor.number = 3;
+        f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::VOID);
+        expect(proof.verify(terms).wait(wait), "failed to step across VOID");
+        f.store.bucket[name(2, EpochKey::START)] = f.codec.encodeStart(Start::OPEN);
+      }
+    }
+    if (kind == "changed") {
+      f.store.duringCheck = [&] {
+        if (f.store.checks == 2) {
+          f.next.nonce.assign(32, 'f');
+          f.successor();
+        }
+      };
+    }
+    expect(proof.verify(terms).wait(wait) == (kind == "none"), "wrong finish authority");
+  }
+}
+
+void interruptedFinish(kj::WaitScope& wait) {
+  for (auto fault: {"generation", "role", "destination", "shard", "refused", "before", "after", "none"}) {
+    auto kind = std::string_view(fault);
+    Transfer f;
+    FinishDisk disk;
+    // A previously published database with a retained hint, no WAL left.
+    disk.uploaded = true;
+    PartnerLog log(self.nodeId, disk, 30000, 68ull << 20, ltx::codec());
+    auto pipe = kj::newTwoWayPipe();
+    RpcMessageCounts messages;
+    bool live = true, asked = false;
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    DataConnection binding{f.bucket, self, f.identity(f.next.owner), f.next.instance, {2, 2}, 1,
+      [&] { return live; }, [](const PartnerPosition&) { return false; }, [] { return 10; },
+      [&](FinishRequest proof) -> kj::Promise<bool> {
+        asked = true;
+        KJ_REQUIRE(proof.sender == f.next.owner && proof.partner == self.nodeId &&
+            proof.instance == f.next.instance && proof.shard == shard &&
+            proof.previous == disk.epoch && proof.successor.number == f.next.number);
+        co_await gate.promise;
+        co_return kind != "refused";
+      }, {}, {}};
+    if (kind == "generation") binding.generations = {1, 1};
+    if (kind == "role") binding.remote.registration.role = state::MemberFeatures::TOOL;
+    auto serving = serveDataPeer(*pipe.ends[0], messages, log, std::move(binding));
+    if (kind == "generation" || kind == "role") {
+      expect(serving.poll(wait), "admitted incompatible connection");
+      rejected(kj::mv(serving), wait);
+      continue;
+    }
+    auto other = kj::newPromiseAndFulfiller<void>();
+    if (kind == "after") disk.awaitFence = [&] { return kj::mv(other.promise); };
+    CoarseTwoPartyClient client(*pipe.ends[1]);
+    auto session = client.bootstrap().castAs<rpc::DataPeer>();
+    auto call = session.finishTermRequest();
+    auto from = call.initSender();
+    from.setNodeId(f.next.owner.nodeId.c_str());
+    from.setNodeEpoch(f.next.owner.nodeEpoch);
+    from.setInstance(f.next.instance.c_str());
+    from.setDestinationEpoch(self.nodeEpoch + (kind == "destination"));
+    from.setClusterId(f.bucket.clusterId.c_str());
+    auto request = call.initRequest();
+    auto setScope = [&](rpc::ShardTerm::Builder output) {
+      output.setNamespaceId(shard.namespaceId.c_str());
+      output.setGeneration(WRITE_GENERATION);
+      output.setShard(shard.number);
+    };
+    setScope(request.initPrevious());
+    setScope(request.initSuccessor());
+    request.getPrevious().setTerm(1);
+    request.getSuccessor().setTerm(2);
+    if (kind == "shard") request.getSuccessor().setShard(4);
+    auto reply = call.send().then([](auto response) { return response.getResult().isFinished(); });
+    if (kind == "destination" || kind == "shard") {
+      rejected(kj::mv(reply), wait);
+      expect(!asked && !disk.closed, "authorized unrelated partner");
+      continue;
+    }
+    expect(!reply.poll(wait) && asked && !disk.closed, "fenced before authorization");
+    live = kind != "before";
+    gate.fulfiller->fulfill();
+    if (kind == "after") {
+      expect(!reply.poll(wait) && disk.closed && !disk.pageSent, "answered before durable refusal");
+      live = false;
+      other.fulfiller->fulfill();
+      rejected(kj::mv(reply), wait);
+      expect(disk.pageSent, "dropped accepted finish after session loss");
+    } else {
+      expect(reply.wait(wait) == (kind == "none") && disk.closed == (kind == "none"),
+          "ignored the final session or term check");
+    }
+  }
+}
+
+void partnerProcess(int owner, int candidate) {
+  auto io = kj::setupAsyncIo();
+  auto first = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(owner));
+  auto second = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(candidate));
+  Transfer f;
+  f.successor();
+  auto terms = f.store.terms(f.codec);
+  FinishDisk disk;
+  disk.includeFacet = true;
+  PartnerLog log(self.nodeId, disk, 30000, 68ull << 20, ltx::codec());
+  RpcMessageCounts messages;
+  unsigned notices = 0, pings = 0;
+  auto connection = [&](const TermRecord& sender) -> DataConnection {
+    return {f.bucket, self, f.identity(sender.owner), sender.instance, {2, 2}, 1,
+      [] { return true; },
+      [&, member = sender.owner](const PartnerPosition& pos) {
+        return member == f.old.owner && pos.database == disk.db &&
+            pos.shard == shard.number && pos.term == disk.epoch;
+      }, [] { return 10; },
+      [&](FinishRequest proof) -> kj::Promise<bool> { co_return co_await proof.verify(terms); },
+      [&](Member from, std::optional<uint64_t> deadline) {
+        ++notices;
+        expect(from == f.old.owner && (notices == 1 ? deadline == 97 : !deadline), "misrouted stop");
+      }, [&] { ++pings; }};
+  };
+  auto serving = kj::arr(serveDataPeer(*first, messages, log, connection(f.old)),
+      serveDataPeer(*second, messages, log, connection(f.next)));
+  kj::joinPromises(kj::mv(serving)).wait(io.waitScope);
+  expect(notices == 2 && pings == 1 && messages.received && messages.sent &&
+      disk.closed && disk.uploaded && disk.writes == 1 && disk.pages == 2, "missing partner operations");
+}
+
+void ownerProcess(int owner, int candidate) {
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
+  auto first = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(owner));
+  auto second = io.lowLevelProvider->wrapSocketFd(kj::AutoCloseFd(candidate));
+  CoarseTwoPartyClient writer(*first), takeover(*second);
+  auto append = writer.bootstrap().castAs<rpc::DataPeer>();
+  auto finish = takeover.bootstrap().castAs<rpc::DataPeer>();
+  Transfer f;
+  append.keepAliveRequest().send().wait(wait);
+  for (auto fault: {"owner", "epoch", "instance", "destination", "cluster", "zero", "restart", "leave"}) {
+    auto request = append.partnerStoppingRequest();
+    auto from = request.initPartner();
+    auto kind = std::string_view(fault);
+    from.setNodeId(kind == "owner" ? "another" : f.old.owner.nodeId.c_str());
+    from.setNodeEpoch(f.old.owner.nodeEpoch + (kind == "epoch"));
+    from.setInstance(kind == "instance" ? "other" : f.old.instance.c_str());
+    from.setDestinationEpoch(self.nodeEpoch + (kind == "destination"));
+    from.setClusterId(kind == "cluster" ? "elsewhere" : f.bucket.clusterId.c_str());
+    if (kind == "leave") request.initNotice().setLeaving();
+    else request.initNotice().setRestarting(kind == "zero" ? 0 : 97);
+    auto promise = request.send().ignoreResult();
+    if (kind == "restart" || kind == "leave") promise.wait(wait);
+    else rejected(kj::mv(promise), wait);
+  }
+  FinishDisk disk;
+  std::string bytes(24, 0);
+  bytes[3] = bytes[7] = 1;
+  bytes.append(512, 1);
+  auto page = ltx::pageChecksum(1, std::string_view(bytes).substr(24));
+  Commit commit{disk.db, shard.number, disk.epoch, 1, 0, ltx::databaseChecksum(512, {&page, 1}),
+      {12, 512, bytes}};
+  unsigned confirmed = 0;
+  AppendSender sender(f.old, f.bucket, {
+    [&](std::string) -> kj::Promise<AppendSender::Peer> {
+      return AppendSender::Peer{f.identity(self), append, {2, 2}};
+    },
+    [&](const TermRecord& open, const Member& peer) { return open == f.old && peer == self; },
+    [&](std::string id, rpc::Position::Reader ack) {
+      expect(id == self.nodeId && ack.getCommit() == 1, "wrong partner ack");
+      ++confirmed;
+    }, [](auto, auto) { KJ_FAIL_REQUIRE("unexpected resume"); }
+  });
+  sender.send(self.nodeId, commit, true).wait(wait);
+  expect(confirmed == 1, "missing partner receipt");
+
+  auto terms = f.store.terms(f.codec, f.next.owner);
+  PartnerRound round(f.next, f.bucket, 4, io.provider->getTimer(), 5 * kj::SECONDS, {
+    [&](const TermRecord& pending) { return pending == f.next; }, {},
+    [&](std::string id) -> kj::Promise<FinishPeer> {
+      expect(id == self.nodeId, "unknown partner");
+      return FinishPeer{f.identity(self), finish, {2, 2}, [] { return true; }};
+    }
+  });
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto arrived = kj::newPromiseAndFulfiller<void>();
+  unsigned pages = 0;
+  auto pending = takeOver(terms, round, f.next, f.store.current,
+      [&](Shard scope, Term term, std::vector<Database> dbs) -> kj::Promise<void> {
+        expect(scope == shard && term == Term{1, 2} && dbs.size() == 1 && dbs[0].object == disk.db.object &&
+            dbs[0].number == (pages ? 19u : 0u), "unrelated partner hint");
+        if (++pages == 2) {
+          arrived.fulfiller->fulfill();
+          return kj::mv(gate.promise);
+        }
+        return kj::READY_NOW;
+      });
+  io.provider->getTimer().timeoutAfter(10 * kj::SECONDS, kj::mv(arrived.promise)).wait(wait);
+  expect(!pending.poll(wait) && !f.store.bucket.contains(name(2, EpochKey::START)), "early OPEN");
+  commit.number = 2;
+  commit.preChecksum = commit.postChecksum;
+  sender.send(self.nodeId, commit, false).wait(wait);
+  expect(confirmed == 1, "new acknowledgement after partner finish");
+  gate.fulfiller->fulfill();
+  auto result = pending.wait(wait);
+  expect(result.status == Takeover::OPEN && result.received == 1 &&
+      terms.start(shard, 2).wait(wait) == Start::OPEN, "missing remote finish");
+}
+
+// Fork before either event loop exists. The partner cannot share callbacks,
+// cursors or log state with either of the clients.
+void processTransport() {
+  int owner[2], candidate[2];
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, owner));
+  KJ_SYSCALL(socketpair(AF_UNIX, SOCK_STREAM, 0, candidate));
+  pid_t pid;
+  KJ_SYSCALL(pid = fork());
+  if (!pid) {
+    close(owner[0]);
+    close(candidate[0]);
+    try {
+      partnerProcess(owner[1], candidate[1]);
+      _exit(0);
+    } catch (...) {
+      _exit(1);
+    }
+  }
+  close(owner[1]);
+  close(candidate[1]);
+  int status;
+  {
+    KJ_DEFER(KJ_SYSCALL(waitpid(pid, &status, 0)));
+    ownerProcess(owner[0], candidate[0]);
+  }
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "partner process failed");
+}
 
 void finishBeforeOpen(kj::WaitScope& wait) {
   Store store;
@@ -683,9 +988,10 @@ void evidence(kj::WaitScope& wait) {
 
   store.bucket[name(9)] = Records{}.encodeTerm(proposal());
   store.bucket[name(8)] = "eight";
+  auto previousCalls = TestListingProgress::calls;
   expect(terms.latest(shard).wait(wait)->number == 9 && store.lists == 2 && store.reads == 1,
       "latest skipped a page or read the wrong key");
-  expect(TestListingProgress::calls == 2, "missed a term page");
+  expect(TestListingProgress::calls == previousCalls + 2, "missed a term page");
   store.cycle = 1;
   rejected(terms.latest(shard), wait);
   expect(store.cycle == 4, "passed a repeated term cursor");
@@ -1226,10 +1532,13 @@ void fenced(kj::WaitScope& wait) {
 }  // namespace
 
 int main() {
+  processTransport();
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   evidence(wait);
   locatorBeforeOpen(wait);
+  finishAuthority(wait);
+  interruptedFinish(wait);
   finishBeforeOpen(wait);
   markerBeforeTerm(wait);
   locatorRaces(wait);

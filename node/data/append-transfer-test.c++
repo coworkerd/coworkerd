@@ -66,7 +66,7 @@ struct State {
   Fault fault = Fault::NONE;
   AppendGenerations generations = compatible;
   bool live = true, hold = false, replied = false;
-  unsigned opens = 0, confirms = 0, resumes = 0;
+  unsigned opens = 0, confirms = 0, resumes = 0, notices = 0;
   std::function<void()> beforeDelivery, onReply;
   std::vector<unsigned> order;
   std::vector<std::string> received;
@@ -77,6 +77,18 @@ struct State {
 class Sink final: public rpc::DataLogSink::Server {
 public:
   Sink(State& state, unsigned id): state(state), id(id) {}
+
+  kj::Promise<void> uploaded(UploadedContext context) override {
+    auto pos = context.getParams().getThrough();
+    auto scope = pos.getShard();
+    auto database = pos.getDatabase();
+    KJ_REQUIRE(state.received[id].empty() && scope.getNamespaceId() == shard.namespaceId.c_str() &&
+        scope.getShard() == shard.number && scope.getGeneration() == term.generation &&
+        scope.getTerm() == term.number && database.getObjectId() == db.object.objectId.c_str() &&
+        database.getNumber() == db.number && pos.getCommit() == 2);
+    ++state.notices;
+    return kj::READY_NOW;
+  }
 
   kj::Promise<void> append(AppendContext context) override {
     auto part = context.getParams().getPart();
@@ -197,6 +209,26 @@ void overlap(kj::WaitScope& wait) {
         "prefix proof leaked across sends");
     expect(s.confirms == 2 && !s.resumes, "missing complete replies");
   }
+}
+
+void uploadNotices(kj::WaitScope& wait) {
+  Case test;
+  auto commit = record(false);
+  test.transport.send("peer", commit, false).wait(wait);
+  test.transport.uploaded("peer", db, term, 2).wait(wait);
+  test.transport.uploaded("peer", db, term, 2).wait(wait);
+  expect(test.state.opens == 3 && test.state.notices == 2 && test.state.confirms == 1 &&
+      test.state.resumes == 0, "used an append capability or counted a notice");
+  auto other = db;
+  other.object.namespaceId[0] = 'd';
+  reject(test.transport.uploaded("peer", other, term, 2), wait);
+  reject(test.transport.uploaded("peer", db, term, 0), wait);
+  reject(test.transport.uploaded("peer", db, {2, 9}, 2), wait);
+  reject(test.transport.uploaded("peer", db, {1, 8}, 2), wait);
+  reject(test.transport.uploaded("another", db, term, 2), wait);
+  test.state.fault = Fault::OPEN_EXPIRED;
+  reject(test.transport.uploaded("peer", db, term, 2), wait);
+  expect(test.state.opens == 4 && test.state.notices == 2, "sent notice after lease loss");
 }
 
 void cancelFromReply(kj::WaitScope& wait) {
@@ -592,6 +624,7 @@ int main() {
   lossScopes(wait);
   dropSink(wait);
   overlap(wait);
+  uploadNotices(wait);
   cancelFromReply(wait);
   replies(wait);
   cancelQueuedReply(wait);

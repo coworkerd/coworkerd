@@ -46,7 +46,16 @@ public:
   // prefixInBucket for the next call, including simultaneous retries.
   kj::Promise<void> send(std::string partner, const Commit&, bool prefixInBucket);
 
+  // Send only a proven prefix from OwnerLog::uploaded. A notice uses a
+  // fresh capability and never feeds the confirmation or resume path.
+  kj::Promise<void> uploaded(std::string partner, Database, Term, uint64_t through);
+
 private:
+  struct Channel {
+    Member member;
+    rpc::DataLogSink::Client sink;
+  };
+  kj::Promise<Channel> open(const std::string& partner);
   TermRecord owner;
   state::Bucket expected;
   Hooks hooks;

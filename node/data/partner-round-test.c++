@@ -35,7 +35,9 @@ enum class Fault {
 struct Trace {
   Fault fault = Fault::NONE;
   unsigned calls = 0;
-  bool current = true;
+  bool current = true, live = true;
+  AppendGenerations generations{2, 2};
+  std::function<void()> beforeReply;
   NodeIds connections;
 };
 
@@ -67,6 +69,7 @@ public:
       result.setRefused("unavailable");
       return kj::READY_NOW;
     }
+    if (trace.beforeReply) trace.beforeReply();
     auto page = result.initFinished();
     page.setPrevious(old);
     if (trace.fault == Fault::WRONG_TERM) page.getPrevious().setTerm(5);
@@ -99,7 +102,8 @@ struct Case {
       state::MemberFeatures peer{id, expected.clusterId, {}};
       if (trace.fault == Fault::OTHER_CLUSTER) peer.clusterId[0] = 'b';
       if (trace.fault == Fault::TOOL) peer.role = state::MemberFeatures::TOOL;
-      return FinishPeer{{peer, trace.fault == Fault::NO_EPOCH ? 0u : 93u}, kj::heap<Peer>(trace)};
+      return FinishPeer{{peer, trace.fault == Fault::NO_EPOCH ? 0u : 93u}, kj::heap<Peer>(trace),
+          trace.generations, [this] { return trace.live; }};
     }
   };
 
@@ -133,6 +137,67 @@ void localAndRemote(kj::WaitScope& wait) {
   expect(local && local->databases == std::vector<Database>{{object, 11}}, "local partner not consulted");
   expect(test.trace.connections == NodeIds{"absent", "peer"} && test.trace.calls == 2,
       "used another session or sent the local request over the network");
+}
+
+void concurrentPages(kj::WaitScope& wait) {
+  Case test;
+  auto round = test.round();
+  auto old = candidate();
+  old.number = from.number;
+  old.partners = {"first", "second", "self"};
+  auto hold = kj::newPromiseAndFulfiller<void>();
+  unsigned facets = 0, roots = 0;
+  NodeIds finished;
+  auto pending = round.finish(old, candidate(),
+      [&](Shard scope, Term term, std::vector<Database> dbs) -> kj::Promise<void> {
+        expect(scope == shard && term == to && dbs.size() == 1, "unrelated hints");
+        if (dbs[0].number == 19 && !facets++) return kj::mv(hold.promise);
+        if (!dbs[0].number) ++roots;
+        return kj::READY_NOW;
+      }, [&](const std::string& id, bool complete) {
+        expect(complete, "lost concurrent answer");
+        finished.push_back(id);
+      });
+  expect(!pending.poll(wait) && facets == 2 && roots == 1 && finished.size() == 2 &&
+      test.trace.calls == 3, "one partner blocked the other");
+  hold.fulfiller->fulfill();
+  pending.wait(wait);
+  std::sort(finished.begin(), finished.end());
+  expect(finished == old.partners && roots == 2 && test.trace.calls == 4 &&
+      test.trace.connections == NodeIds{"first", "second"}, "lost an independent continuation");
+}
+
+void sessionChanges(kj::WaitScope& wait) {
+  for (auto generations: {AppendGenerations{1, 1}, AppendGenerations{2, 1}, AppendGenerations{2, 3}}) {
+    Case test;
+    test.trace.generations = generations;
+    auto round = test.round();
+    expect(!round.finishPage("peer", shard, from, to, {}).wait(wait) && !test.trace.calls,
+        "sent finish before checking generation");
+  }
+  for (bool atReply: {false, true}) {
+    Case test;
+    auto round = test.round();
+    auto page = round.finishPage("peer", shard, from, to, {}).wait(wait);
+    if (atReply) test.trace.beforeReply = [&] { test.trace.live = false; };
+    else test.trace.live = false;
+    expect(page && !round.finishPage("peer", shard, from, to, page->next).wait(wait) &&
+        test.trace.calls == (atReply ? 2u : 1u), "used an expired finish session");
+  }
+  Case test;
+  auto round = test.round();
+  test.trace.fault = Fault::STALL;
+  {
+    auto pending = round.finishPage("peer", shard, from, to, {});
+    expect(!pending.poll(wait), "unexpected answer");
+    auto overlap = round.finishPage("peer", shard, from, to, {});
+    expect(overlap.poll(wait) && test.trace.connections.size() == 1 && test.trace.calls == 1,
+        "opened a second page while the first was pending");
+    reject(kj::mv(overlap), wait);
+  }
+  test.trace.fault = Fault::NONE;
+  expect(round.finishPage("peer", shard, from, to, {}).wait(wait).has_value(),
+      "cancellation left a busy partner");
 }
 
 void unavailable(kj::WaitScope& wait) {
@@ -245,7 +310,7 @@ void lateAnswers(kj::WaitScope& wait) {
   expect(!pending.poll(wait), "answered before connection");
   test.trace.current = false;
   PeerIdentity identity{{"peer", expected.clusterId, {}}, 93};
-  connection.fulfiller->fulfill(FinishPeer{identity, kj::heap<Peer>(test.trace)});
+  connection.fulfiller->fulfill(FinishPeer{identity, kj::heap<Peer>(test.trace), {2, 2}, [] { return true; }});
   reject(kj::mv(pending), wait);
   expect(test.trace.calls == 0, "sent finish after losing the candidate");
 }
@@ -255,6 +320,8 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   localAndRemote(wait);
+  concurrentPages(wait);
+  sessionChanges(wait);
   unavailable(wait);
   invalidPages(wait);
   lateAnswers(wait);

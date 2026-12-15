@@ -49,7 +49,10 @@ kj::Promise<PartnerPage> remotePage(FinishPeer& peer, const std::string& cluster
 
 PartnerRound::PartnerRound(TermRecord successor, state::Bucket expected, uint32_t shardCount,
     kj::Timer& timer, kj::Duration peerTimeout, Hooks hooks)
-    : successor(std::move(successor)), expected(std::move(expected)), shardCount(shardCount),
+    : PagedTermPartners([shardCount](const Object& object, const Shard& scope) {
+        return object.namespaceId == scope.namespaceId && shardCount &&
+            shardOf(object.objectId, shardCount) == scope.number;
+      }), successor(std::move(successor)), expected(std::move(expected)), shardCount(shardCount),
       timer(timer), peerTimeout(peerTimeout), hooks(std::move(hooks)) {}
 
 kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
@@ -62,12 +65,14 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
 
   // A continuation stays on the original connection. On failure or
   // cancellation discard it. Never send another peer the opaque cursor.
-  auto saved = std::exchange(continuation, std::nullopt);
+  KJ_REQUIRE(active.insert(id).second, "overlapping finish pages for one partner");
+  KJ_DEFER(active.erase(id));
+  auto saved = continuations.extract(id);
   std::optional<FinishPeer> peer;
   if (!cursor.empty()) {
-    KJ_REQUIRE(saved.has_value() && saved->nodeId == id && saved->previous == previous &&
-        saved->cursor == cursor, "unrelated partner continuation");
-    peer = std::move(saved->peer);
+    KJ_REQUIRE(!saved.empty() && saved.mapped().previous == previous &&
+        saved.mapped().cursor == cursor, "unrelated partner continuation");
+    peer = std::move(saved.mapped().peer);
   } else if (id != successor.owner.nodeId) {
     try {
       peer.emplace(co_await timer.timeoutAfter(peerTimeout, hooks.connect(id)));
@@ -78,6 +83,10 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
     KJ_REQUIRE(peer->identity.matches(expected, id), "wrong partner session");
   }
 
+  auto connected = [&] {
+    return !peer || (peer->generations.compatible() && peer->current && peer->current());
+  };
+  if (!connected()) co_return std::nullopt;
   PartnerPage page;
   try {
     if (peer) {
@@ -92,6 +101,7 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
     co_return std::nullopt;
   }
   check();
+  if (!connected()) co_return std::nullopt;
   KJ_REQUIRE(page.nodeId == id && page.shard == shard && page.term == previous, "unrelated partner answer");
   KJ_REQUIRE(page.next.empty() || page.next != cursor, "stalled partner continuation");
   for (const auto& db : page.databases) {
@@ -99,7 +109,7 @@ kj::Promise<std::optional<PartnerPage>> PartnerRound::finishPage(
         shardOf(db.object.objectId, shardCount) == shard.number, "misplaced partner database");
   }
   if (!page.next.empty()) {
-    continuation.emplace(Continuation{std::move(id), page.next, previous, std::move(peer)});
+    continuations.emplace(id, Continuation{page.next, previous, std::move(peer)});
   }
   co_return std::move(page);
 }
