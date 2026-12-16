@@ -2166,6 +2166,21 @@ void testPartnerStopRetry(kj::WaitScope& wait) {
         KJ_REQUIRE(sender.notice == Connection::Notice::REQUIRED && plan.change == PartnerChange::REPLACE &&
             plan.partners == next.partners && plan.confirmations == next.confirmations,
             "refresh lost B's decision before it returned");
+        // If membership advances again first, the same return is stale.
+        auto delayed = tracker;
+        auto advanced = members;
+        advanced[1].nodeEpoch = 3;
+        delayed.onMembership(term, advanced);
+        delayed.onReachability("node-b", true, 6, 2);
+        KJ_REQUIRE(delayed.evaluate(term, advanced, false, 6, 100) == PartnerChange::REPLACE,
+            "a late epoch-2 link ended B's decision in epoch 3");
+        PartnerView stale{advanced, delayed.snapshot(6), false, 100};
+        KJ_REQUIRE(planPartners(term, stale).change == PartnerChange::REPLACE &&
+            stale.links.front().notice == Connection::Notice::REQUIRED &&
+            !stale.links.front().reachable && stale.links.front().unchangedMs == 3);
+        delayed.onReachability("node-b", true, 7, 3);
+        KJ_REQUIRE(delayed.evaluate(term, advanced, false, 7, 100) == PartnerChange::KEEP);
+
         tracker.onReachability("node-b", true, 6, 2);
         check(PartnerChange::KEEP, 6);
         break;

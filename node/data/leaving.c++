@@ -688,6 +688,12 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
   if (memberEpoch == 0) {
     throw std::invalid_argument("onReachability requires a positive memberEpoch");
   }
+  if (reachable) {
+    // Membership can advance ahead of the link. A late return cannot
+    // end a required stop or interrupt the current epoch's silence.
+    const auto slot = openPartners.find(nodeId);
+    if (slot != openPartners.end() && memberEpoch < slot->second.epoch) return;
+  }
   const auto unobservedIt = unobservedSinceMs.find(nodeId);
   const std::optional<uint64_t> priorUnobserved = unobservedIt != unobservedSinceMs.end()
       ? std::optional<uint64_t>(unobservedIt->second)
