@@ -1026,7 +1026,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     return result;
   };
   if (request.process) {
-    KJ_REQUIRE(!request.facet && !request.peer && held->winner.partners.empty() &&
+    KJ_REQUIRE(!request.facet && !request.peer && (held->winner.partners.empty() || node->lookup) &&
         !staged->physical && node->revocations && !needsLocalSize(db),
         "process requires a settled first root");
     // CONTROL installs the selected image. No callback in this view

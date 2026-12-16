@@ -394,15 +394,21 @@ void relay(kj::WaitScope& wait) {
   bool fail = false;
   auto retry = kj::newPromiseAndFulfiller<void>();
   auto notified = kj::newPromiseAndFulfiller<void>();
+  auto both = kj::newPromiseAndFulfiller<void>();
+  auto failedNotice = kj::newPromiseAndFulfiller<void>();
   OwnerDelivery delivery(db, owner, bucket, {
     [&](const std::string& name) { KJ_REQUIRE(name == other.nodeId); return resolved; },
     [&](bool admitting) { return serving && (!admitting || accepting); },
     [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
       if (auto append = std::get_if<OwnerTransfer::Append>(&job->message)) {
         copies.push_back(append->record);
+        if (copies.size() == 2) both.fulfiller->fulfill();
       } else {
         notices.push_back(std::get<PartnerPosition>(job->message).through);
-        if (fail) KJ_FAIL_REQUIRE("lost upload notice");
+        if (fail) {
+          failedNotice.fulfiller->fulfill();
+          KJ_FAIL_REQUIRE("lost upload notice");
+        }
       }
       auto result = co_await f.peers->transfer(job, f.gate, [&] { return f.held; });
       if (afterAnswer) afterAnswer();
@@ -437,8 +443,16 @@ void relay(kj::WaitScope& wait) {
   ++wrong.shard;
   reject(delivery.send(other.nodeId, wrong, true), wait);
   KJ_REQUIRE(copies.empty());
+  // A process writer resolves the registered peer on CONTROL. Its
+  // opening must still admit the append when that answer reaches LOG.
+  auto stale = send();
+  accepting = false;
+  reject(kj::mv(stale), wait);
+  KJ_REQUIRE(copies.empty());
+  accepting = true;
   auto first = send();
   auto second = delivery.send(other.nodeId, commit, false);
+  both.promise.wait(wait);
   KJ_REQUIRE(copies.size() == 2 && !copies[0].expired() && copies[0].lock() == copies[1].lock());
   first.wait(wait);
   second.wait(wait);
@@ -475,6 +489,7 @@ void relay(kj::WaitScope& wait) {
   delivery.uploaded(other.nodeId, db, term, 7);
   delivery.uploaded(other.nodeId, db, term, 9);
   delivery.uploaded(other.nodeId, db, term, 8);
+  failedNotice.promise.wait(wait);
   KJ_REQUIRE(notices == std::vector<uint64_t>{7});
   fail = false;
   retry.fulfiller->fulfill();
