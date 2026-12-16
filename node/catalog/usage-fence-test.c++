@@ -40,6 +40,7 @@ struct Store {
   size_t lists = 0;
   kj::Promise<void>* gate = nullptr;
   kj::Promise<void>* listing = nullptr;
+  kj::Promise<void>* reading = nullptr;
   bool refused = false, failConfirmation = false;
   uint32_t retries = 0;
   std::string failedRead, missing;
@@ -67,6 +68,7 @@ struct Store {
   }
 
   kj::Promise<ObjectResponse> get(std::string name) {
+    if (reading) co_await *std::exchange(reading, nullptr);
     if (name == failedRead) failStorage("failed fixture GET");
     if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, data.at(name)};
@@ -491,8 +493,39 @@ void existingEvidence(kj::WaitScope& wait) {
   }
 }
 
+void numericProof(kj::WaitScope& wait) {
+  for (int mismatch = 0; mismatch < 6; ++mismatch) {
+    Fixture f;
+    auto a = f.authority();
+    UsageCounts imported{UINT64_MAX, 5, 9, 0.0, 0.0};
+    auto existing = imported;
+    existing.cpuMs = existing.isolateMs = -0.0;
+    if (mismatch == 1) --existing.requests;
+    if (mismatch == 2) ++existing.logLines;
+    if (mismatch == 3) ++existing.egressBytes;
+    if (mismatch == 4) existing.cpuMs = 0.5;
+    if (mismatch == 5) existing.isolateMs = 0.5;
+    auto prior = encodeUsageRecord(proof, existing);
+    check(prior != encodeUsageRecord(proof, imported), "proof fixture used identical bytes");
+    f.store.data[key(proof)] = prior;
+    a.provision = [&]() -> kj::Promise<UsageOrigin> {
+      co_return UsageOrigin{f.bucket, "n", UsageOrigin::IMPORTED, {{proof, imported}}};
+    };
+    auto owner = f.writer(a);
+    if (mismatch) {
+      refuses([&] { owner.open(now, 1).wait(wait); }, "unequal numeric proof accepted");
+    } else {
+      owner.open(now, 1).wait(wait);
+    }
+    check(owner.held("n") == !mismatch && f.store.data.at(key(proof)) == prior &&
+        f.store.mutations == std::vector{key(proof)}, "incorrect numeric proof recovery");
+  }
+}
+
 void deletionProof(kj::WaitScope& wait) {
   Fixture f;
+  auto greatest = key(UsageRetentionKey{"n", hour});
+  f.store.data[greatest] = formatOnlyBody(f.bucket.format);
   f.store.data[key(row)] = encodeUsageRecord(row, {5});
   auto owner = f.writer(f.fresh());
   auto gate = kj::newPromiseAndFulfiller<void>();
@@ -506,9 +539,30 @@ void deletionProof(kj::WaitScope& wait) {
   owner.excludeBefore("n", next).wait(wait);
   refuses([&] { owner.remove(key(row)).wait(wait); }, "unconfirmed cutoff deleted row");
   refuses([&] { owner.remove(legacy).wait(wait); }, "unconfirmed cutoff deleted history");
-  refuses([&] { owner.remove(key(UsageRetentionKey{"n", hour})).wait(wait); }, "deleted greatest marker");
+  refuses([&] { owner.remove(greatest).wait(wait); }, "deleted greatest marker");
+  check(f.store.data.at(greatest) == formatOnlyBody(f.bucket.format), "lost confirmed retention marker");
   check(f.store.mutations.empty() && owner.held("n") && f.journal().ends_with("clean\n"),
       "invalid deletion reached bucket");
+}
+
+void predecessor(kj::WaitScope& wait) {
+  Fixture f;
+  auto owner = f.writer(f.fresh());
+  owner.open(now, 1).wait(wait);
+  f.store.data[key(row)] = encodeUsageRecord(row, {5});
+  auto replace = [&] { return owner.createOnce(key(secondRow), encodeUsageRecord(secondRow, {8})); };
+  f.store.failedRead = key(row);
+  refuses([&] { replace().wait(wait); }, "unreadable predecessor admitted");
+  f.store.failedRead.clear();
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.store.reading = &gate.promise;
+  auto create = replace();
+  check(!create.poll(wait) && f.store.mutations.empty(), "replacement skipped predecessor");
+  owner.excludeBefore("n", next).wait(wait);
+  gate.fulfiller->fulfill();
+  refuses([&] { create.wait(wait); }, "late predecessor reopened sealed hour");
+  check(f.store.mutations.empty() && owner.held("n") && f.journal().ends_with("clean\n"),
+      "failed predecessor left a reservation");
 }
 
 void definitiveReplies(kj::WaitScope& wait) {
@@ -565,9 +619,17 @@ void limits(kj::WaitScope& wait) {
     Fence owner(f.store, f.dir, f.bucket, id.nodeId, a);
     owner.open(now, 1).wait(wait);
     check(encodeUsageRecord(id, maximum) == f.store.data.at(key(id)), "maximum counters truncated");
+    UsageRowKey last{id.nodeId, id.tenantId, hour, UINT64_MAX};
+    auto before = f.store.mutations;
+    refuses([&] { owner.createOnce(key(last), encodeUsageRecord(last, maximum)).wait(wait); },
+        "accepted maximum first revision");
+    check(f.store.mutations == before && owner.held(id.nodeId), "revision gap reached bucket");
+    // Model a retained maximum predecessor after earlier rows were pruned.
+    auto previous = last;
+    --previous.revision;
+    f.store.data[key(previous)] = encodeUsageRecord(previous, maximum);
     auto gate = kj::newPromiseAndFulfiller<void>();
     f.store.gate = &gate.promise;
-    UsageRowKey last{id.nodeId, id.tenantId, hour, UINT64_MAX};
     auto put = owner.createOnce(key(last), encodeUsageRecord(last, maximum));
     check(!put.poll(wait) && f.journal().size() < 16384, "maximum identity did not fit");
     auto drain = owner.excludeBefore(id.nodeId, next);
@@ -721,7 +783,9 @@ int main() {
   refusedCreate(wait);
   retiredHistory(wait);
   existingEvidence(wait);
+  numericProof(wait);
   deletionProof(wait);
+  predecessor(wait);
   definitiveReplies(wait);
   confirmation(wait);
   limits(wait);

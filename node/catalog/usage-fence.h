@@ -127,7 +127,7 @@ public:
       auto reply = co_await create(state::key(id), body);
       if (!reply.created) {
         auto prior = co_await state::readUsageProof(objects, id);
-        requireStorage(owned() && prior && state::encodeUsageRecord(id, *prior) == body, "conflicting usage proof");
+        requireStorage(owned() && prior && Ledger::same(*prior, counts), "conflicting usage proof");
       }
     });
     requireStorage(owned(), "lost usage directory at startup");
@@ -178,7 +178,18 @@ public:
 
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     requireStorage(held(journal.node), "unfenced usage create");
-    return create(std::move(name), std::move(bytes));
+    // UsageWriter checks the greatest revision before publication. Even
+    // a direct conditional create cannot start at a later revision or
+    // skip a row. Recheck ownership and the admission bound after the GET.
+    auto parsed = state::parseKey(name);
+    if (auto row = parsed ? std::get_if<state::UsageRowKey>(&*parsed) : nullptr;
+        row && row->revision > 1) {
+      requireStorage(row->nodeId == journal.node && row->hour >= cutoff, "invalid usage replacement");
+      --row->revision;
+      auto prior = co_await state::readUsageRow(objects, *row);
+      requireStorage(prior.has_value(), "missing usage predecessor");
+    }
+    co_return co_await create(std::move(name), std::move(bytes));
   }
 
   kj::Promise<ObjectResponse> remove(std::string name) {
