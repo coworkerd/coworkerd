@@ -41,6 +41,19 @@ node tests/cluster/run.mjs "$kernel" durable-takeover
 node tests/cluster/run.mjs --help
 ```
 
+### First deployment on a fresh bucket
+
+Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
+This named-only case uses one fresh project, the packaged init command and one node. It creates
+`smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
+A private relay observes storage requests and the trial without fetching any keys itself. After
+the tenant deployment query confirms the returned writer and sequence, the case restarts only
+the node, keeps its directory and checks the full resident list before and after the first request.
+The `First smoke` JSON line records the upload digest, position, scoped keys and cold response.
+It contains no credentials. Each repetition starts a new project.
+
+### Running shards
+
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
 setup or teardown exits nonzero. Linux pull-request CI runs seven shards on separate Ubuntu runners,
 using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
