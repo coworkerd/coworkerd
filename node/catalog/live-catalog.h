@@ -161,6 +161,11 @@ public:
   TenantAccess& tenants() { return catalog; }
   // Restore must recheck the live reservation even when the tenant is resident.
   CatalogSource& restoreSource() { return source; }
+  // The reservation may have been published since the source preview.
+  // The owner must still match its exact operation before taking a grant.
+  kj::Promise<Lookup> restoreBase(std::string id, uint64_t minimum) {
+    return catalog.trialBase(std::move(id), minimum);
+  }
   NamespaceDispatch& dispatch() { return binding.dispatch; }
   RuntimeConsumers& consumers() { return runtime; }
   const ResidentSecrets& currentSecrets() const { return secrets; }

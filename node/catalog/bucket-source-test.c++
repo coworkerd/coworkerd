@@ -3017,6 +3017,34 @@ void generationDemand() {
       "stale trial still authorized a generation");
 }
 
+void restoreBeforePoll(kj::WaitScope& wait) {
+  Node n(wait);
+  const std::string source(64, 'b'), destination(64, 'c');
+  for (const auto& id: {source, destination})
+    n.store.data[key(NamespaceKey{id, false})] = encodeRegistration({id, "a", NamespaceRegistration::DATABASE, 1024, 1});
+  n.tenant.databases["original"] = {{source, n.tenant.revision}, {}};
+  n.store.publish(n.tenant);
+  auto preview = std::get<Tenant>(n.live.tenants().byId("a").wait(wait));
+  ++n.tenant.revision;
+  ++n.tenant.computation[0];
+  auto& copy = n.tenant.databases["copy"];
+  copy.id = destination;
+  copy.createdRevision = n.tenant.revision;
+  copy.status = "restoring";
+  RestorePosition point{databaseRootId(source), 0, 2, uint64_t{1} << 63, std::string(64, 'd')};
+  copy.restore = RestoreIntent{"Restore-00000001", source, point, point};
+  n.store.publish(n.tenant);
+  auto fresh = n.live.restoreSource().read("a").wait(wait);
+  auto lookup = n.live.restoreBase("a", fresh.value().revision).wait(wait);
+  check(std::holds_alternative<Tenant>(lookup), "restore did not refresh a resident tenant");
+  auto base = std::get<Tenant>(lookup);
+  check(n.live.tenants().isCurrent(base) && base->manifest.databases.at("copy") == copy &&
+      !preview->manifest.databases.contains("copy"), "restore missed the reservation or changed the preview");
+  auto missing = n.live.restoreBase("a", n.tenant.revision + 1).wait(wait);
+  check(std::get<LookupError>(missing) == LookupError::STORAGE_UNAVAILABLE,
+      "restore accepted a revision below its minimum");
+}
+
 void trialBeforePoll(kj::WaitScope& wait) {
   Node n(wait);
   auto pin = versionPin(readDefinition(n.add("site", "one", package("a", n.contents), true)));
@@ -4288,6 +4316,7 @@ int main(int argc, char** argv) {
   deploymentReport(wait);
   deploymentStatus(wait);
   generationDemand();
+  restoreBeforePoll(wait);
   trialBeforePoll(wait);
   trialPlacement(wait);
   poolLimits(wait);
