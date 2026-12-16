@@ -132,13 +132,12 @@ void counterRange(kj::WaitScope& wait) {
     Service s(wait);
     s.objects.listing = [](auto prefix, auto, auto) -> std::optional<ObjectListingPage> {
       if (prefix != nodesPrefix()) return {};
-      return ObjectListingPage{{}, {nodePrefix("a"), nodePrefix("b")}};
+      return ObjectListingPage{{}, {nodePrefix("a"), nodePrefix("b"), nodePrefix("sealed")}};
     };
     auto previous = usageHour(now - 3600000);
     UsageRowKey first{"a", "a", sameHour ? hour : previous, 1}, second{sameHour ? "b" : "a", "a", hour, 1};
-    // An unproven contribution marks the total incomplete. It cannot hide overflow.
-    auto earlier = usageHour(now - 7200000);
-    s.objects.data[key(HourlyUsageKey{"b", earlier})] = nodeUsageHourJson({"b", earlier, 1, {{"a", {7}}}});
+    // A departed node's seal makes the result incomplete. It cannot hide overflow.
+    s.objects.data[key(UsageRetentionKey{"sealed", usageHour(now + 3600000)})] = "{}";
     for (auto field: {&UsageCounts::requests, &UsageCounts::logLines, &UsageCounts::egressBytes}) {
       for (bool reverse: {false, true}) {
         for (uint64_t extra: {0, 1}) {

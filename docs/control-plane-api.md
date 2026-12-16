@@ -464,6 +464,13 @@ served more tenants in one hour than the inventory can hold (65,536 by
 default). Query one tenant at a time. A failed store read on a usage
 endpoint returns `503 STORAGE_UNAVAILABLE`. Neither error returns a total.
 
+Each node writes its own counts per tenant and UTC hour, starting at revision 1.
+If the highest listed revision has disappeared, the reader lists that node,
+tenant and hour again and reads the highest revision, up to twice per request.
+It never substitutes an older revision. After the final retention check, it
+omits an expired contribution. If a retained contribution is still missing,
+the usage endpoint returns `503 STORAGE_UNAVAILABLE` without rows or a total.
+
 ### Before the 0.7 cutover
 
 Every node counts, per tenant and UTC hour: requests (each execution of one of the tenant's Workers, Binding calls included), CPU milliseconds, egress bytes, log lines kept and isolate time (resident isolates sampled every second). Every `usage.flushIntervalMs` (one minute) it writes each hour whose counts changed as one object below its own prefix, `nodes/<nodeId>/usage/<hour>`, holding every tenant of that hour, so while the store takes the writes a node that stops loses at most that much (counts whose writes failed stay in memory until a later write takes them; one that cannot read its hour's object at startup defers writing that hour, retries the read before later flushes and adds its new counts to the recovered values); a draining node writes its last counts before it leaves. Each node removes its own objects older than `usage.retentionHours` (31 days), and the control plane removes every node's at its start and once a day, those of departed nodes included. The usage endpoints list `nodes/` and `members/`, read the objects of the hours in range -- each again only when its ETag changed -- and sum them over whole UTC hours of a range of at most a year -- `?from=&to=` in Unix milliseconds, `to` exclusive, the last 24 hours by default, and `by=hour`, the only grouping; the answer's `nodes` are the nodes named in either listing. So the history does not depend on the control plane. When the store cannot be read, the usage endpoints answer `503 STORAGE_UNAVAILABLE`, and a tenant's `usageLast24h` is `null`.
