@@ -165,7 +165,6 @@ add_library(coworkerd-node OBJECT
   node/desired-state.c++
   node/desired-state-store.c++
   node/tenants.c++
-  node/usage.c++
   node/storage-probe.c++
   node/storage-format-probe.c++
   node/egress.c++
