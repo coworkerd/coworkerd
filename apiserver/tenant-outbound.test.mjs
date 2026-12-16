@@ -57,7 +57,10 @@ test('outbound tenant records persist, validate and expose only authorized confi
     const stored = objects.get(key);
     const tag = '"' + createHash('sha256').update(stored).digest('hex') + '"';
     response.setHeader('etag', tag);
-    response.setHeader('last-modified', new Date().toUTCString());
+    // Node's cached Date can otherwise precede Last-Modified by a second.
+    const modified = new Date().toUTCString();
+    response.setHeader('last-modified', modified);
+    response.setHeader('date', modified);
     if (request.headers.range) {
       if (request.headers['if-match'] !== tag) return reply(response, 412);
       const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range);
