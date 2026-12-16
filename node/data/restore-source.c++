@@ -11,9 +11,11 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <fcntl.h>
 #include <map>
 #include <mutex>
+#include <semaphore>
 #include <thread>
 
 namespace coworkerd::data {
@@ -107,12 +109,84 @@ struct Lookup {
   }
 };
 
+// The codec pulls sequential ranges synchronously. For a multi-window
+// object, hand off one input window or one batch of output pages at a
+// time. Only the lookup thread touches the bucket, scratch or callbacks.
+// The two sides alternate exclusive access to the buffers. The async
+// side can always cancel, even with a bucket read outstanding.
+class DecodeStream {
+  std::counting_semaphore<2> resume{0};
+  kj::Own<kj::CrossThreadPromiseFulfiller<void>> ready;
+  std::thread worker;
+  struct Cancelled {};
+  void pause() {
+    auto signal = kj::mv(ready);
+    signal->fulfill();
+    resume.acquire();
+    if (!ready) throw Cancelled{};
+  }
+
+public:
+  std::string input;
+  std::vector<std::pair<uint32_t, std::string>> pages;
+  std::optional<ltx::Metadata> result;
+  std::exception_ptr failure;
+
+  explicit DecodeStream(uint64_t size) {
+    worker = std::thread([this, size] {
+      resume.acquire();
+      if (!ready) return;
+      try {
+        uint64_t next = 0;
+        size_t used = 0, output = 0;
+        result = ltx::codec().read(size, [&](uint64_t at, uint64_t n) {
+          KJ_REQUIRE(at == next && n <= WINDOW, "nonsequential restore input");
+          if (used == input.size()) {
+            input.clear();
+            pause();
+            used = output = 0;
+          }
+          auto bytes = input.substr(used, n);
+          used += bytes.size();
+          next += bytes.size();
+          return bytes;
+        }, [&](uint32_t n, std::string_view bytes) {
+          if (output + bytes.size() > WINDOW) {
+            pause();
+            output = 0;
+          }
+          pages.emplace_back(n, bytes);
+          output += bytes.size();
+        });
+      } catch (const Cancelled&) {
+        return;
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      auto signal = kj::mv(ready);
+      signal->fulfill();
+    });
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(DecodeStream);
+
+  kj::Promise<void> step() {
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+    ready = kj::mv(pair.fulfiller);
+    resume.release();
+    return kj::mv(pair.promise);
+  }
+  ~DecodeStream() noexcept(false) {
+    // One extra permit lets a running codec stop at its next yield.
+    // A moved-out fulfiller distinguishes cancellation from another step.
+    resume.release();
+    worker.join();
+  }
+};
+
 class Source final: public RestoreSource {
   Lookup& job;
 
-  // One anonymous encoded file bridges asynchronous S3 ranges to the
-  // synchronous codec. Inspection and replay each use their own pinned
-  // read. Never decode a different object on the strength of its name.
+  // Inspection and replay each use their own pinned, bounded range reads.
   kj::Promise<ltx::Metadata> decode(const FileKey& id, const std::string& tag,
       uint64_t listedBytes, ltx::Page visit) {
     job.live();
@@ -124,8 +198,7 @@ class Source final: public RestoreSource {
         "missing restore input");
     if (head->etag != tag) job.drift(name);
     requireStorage(head->size == listedBytes, "restore length changed under one validator");
-    auto encoded = job.dir.createTemporary();
-    for (uint64_t at = 0; at < head->size;) {
+    auto fetch = [&](uint64_t at) -> kj::Promise<std::string> {
       auto count = std::min(WINDOW, head->size - at);
       ObjectResponse response;
       try {
@@ -138,13 +211,35 @@ class Source final: public RestoreSource {
       if (response.status == 412) job.drift(name);
       requireStorage(response.status == 206 && response.etag == tag && response.bytes.size() == count,
           "invalid restore range");
-      encoded->write(at, kj::arrayPtr(response.bytes.data(), count).asBytes());
-      at += count;
+      co_return std::move(response.bytes);
+    };
+    auto first = co_await fetch(0);
+    ltx::Metadata m;
+    if (head->size <= WINDOW) {
+      m = ltx::codec().read(head->size, [&](uint64_t at, uint64_t n) {
+        return first.substr(at, n);
+      }, visit);
+    } else {
+      DecodeStream stream(head->size);
+      stream.input = std::move(first);
+      uint64_t next = stream.input.size();
+      for (;;) {
+        co_await stream.step();
+        if (stream.failure) std::rethrow_exception(stream.failure);
+        job.live();
+        for (auto& [n, bytes]: stream.pages) visit(n, bytes);
+        stream.pages.clear();
+        if (stream.result) {
+          m = std::move(*stream.result);
+          break;
+        }
+        if (stream.input.empty()) {
+          KJ_REQUIRE(next < head->size, "restore input exhausted");
+          stream.input = co_await fetch(next);
+          next += stream.input.size();
+        }
+      }
     }
-    auto m = ltx::codec().read(head->size, [&](uint64_t at, uint64_t n) {
-      job.live();
-      return readBytes(*encoded, at, n);
-    }, visit);
     KJ_REQUIRE(m.header.first == id.file.start && m.header.last == id.file.end,
         "restore file does not match its key");
     co_return m;
@@ -489,9 +584,16 @@ ScheduleRestore RestoreWorkers::schedule(std::string tenantId) const {
       Database source, RestoreAddress address) -> kj::Promise<RestoreSelection> {
     auto pool = weak.lock();
     if (!pool) return KJ_EXCEPTION(DISCONNECTED, "restore workers stopped");
-    return pool->submit<RestoreSelection>([owner = pool.get(), tenant, source = std::move(source),
-        address = std::move(address)](auto current) mutable -> RestoreSelection {
-      auto charge = std::make_shared<Pool::Charge>(owner->budget, tenant);
+    std::shared_ptr<Pool::Charge> reservation;
+    KJ_IF_SOME(error, kj::runCatchingExceptions([&] {
+      reservation = std::make_shared<Pool::Charge>(pool->budget, tenant);
+    })) {
+      return kj::mv(error);
+    }
+    return pool->submit<RestoreSelection>([owner = pool.get(), reservation = std::move(reservation),
+        source = std::move(source), address = std::move(address)](auto current) mutable -> RestoreSelection {
+      // Release a failed lookup before waking its caller.
+      auto charge = std::move(reservation);
       auto selected = owner->lookup(std::move(source), std::move(address), current,
           [charge](uint64_t bytes) { charge->resize(bytes); });
       if (!selected) return {};

@@ -64,7 +64,9 @@ OpenRestoreCopy bucketRestoreCopy(ScheduleRestore, RestoreWindow, OpenRestoreTar
 // Worker concurrency bounds active I/O. Separately budget open images
 // and one read window per image until the last file reference is gone.
 // Bind schedule() to the authenticated tenant, across all its sources.
-// Leave room for transient listings and encoded input on each worker.
+// Listing scratch is separate. Encoded objects never use scratch files.
+// Each lookup decodes at most one large object at a time with a codec
+// thread, 256 KiB of input and up to 256 KiB of queued output pages.
 class RestoreWorkers {
 public:
   struct Limits {
