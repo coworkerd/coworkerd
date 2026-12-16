@@ -442,6 +442,15 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
     return refusal;
   }
   if (it->second->child.lock() != found->second) {
+    auto& previous = *it->second;
+    // EOF alone cannot retire a generation. The process table and
+    // every outstanding request own a reference until reaped/released.
+    if (previous.child.expired() && !previous.installing && !previous.closing &&
+        !previous.requests && previous.relays.use_count() == 1 && previous.matches(object) &&
+        previous.leased() && previous.opening->served->load(std::memory_order_acquire)) {
+      previous.opening->detached->store(true, std::memory_order_release);
+      needsRoot = true;
+    }
     refusal.notReady = true;
     return refusal;
   }

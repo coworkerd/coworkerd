@@ -636,7 +636,7 @@ instead of `run`. Set `writerSockets.process.reopen` with a second
 process socket and these callbacks. Each generation has one connection
 for all its databases.
 
-- Pass the node end as `fd`. After exit and independent bucket replay,
+- Pass the node end as `fd`. After the first child exits,
   `start()` starts the second child with its end and the argument
   `reopen`, returning its pid. Use generation 8 after generation 7.
 - `waitForReady()` consumes the second child's `ready` line. After
@@ -646,10 +646,18 @@ for all its databases.
   confirmation and the independently replayed image. The kernel also
   checks that the single SQL row has value 42 and a 150000-byte payload.
 
+Hold the first request open across process exit. The next reservation
+must wait for that hold, and a wrong tenant cannot retire the owner.
+Once the hold returns, the next valid reservation drives the original
+owner through upload and drain before replay. Check both published
+records and the return of the exact upload allowance.
+
 Before the initial dispatch the fixture seeds stale main, WAL, journal
-and shared memory files. Before the second it spoils them again. A
-synthetic pending WAL marker must first block replacement. After removing
-that fixture marker, require a fresh replay, no surviving WAL tail, a
+and shared memory files. Before the second it spoils them again. Run
+once without a marker, then again with `reopen.blocked` set to true.
+In the latter case a synthetic pending WAL marker must first block
+replacement. After removing it, retry the same request. In both cases
+require a fresh replay, no surviving WAL tail, a
 separate facet file left intact and a read with no new commit. The node
 and term stay live throughout this process restart.
 

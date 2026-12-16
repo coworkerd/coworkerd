@@ -466,7 +466,7 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(logWriter && !introduced);
         await processWriter.waitForReady();
         introduced = true;
-        child.stdin.write(reopen ? 'reopen\n' :
+        child.stdin.write(reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
           processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' : 'ready\n');
         continue;
       }
@@ -495,6 +495,11 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(held && !attached && closedWriter === closeWriter);
         attached = true;
         await processWriter.attached?.();
+        if (reopen) {
+          const pid = await reopen.start();
+          assert.ok(Number.isInteger(pid) && pid > 0 && pid <= 0xffffffff);
+          child.stdin.write(String(pid) + '\n');
+        }
         continue;
       }
       if (line.startsWith('ox-replayed ')) {
@@ -504,25 +509,20 @@ export async function oxFirstTerm(binary, keys, {
         if (fenced) await writerSockets.replayed(BigInt(checksum));
         else await writerSockets.confirmed(BigInt(checksum));
         replayed = true;
-        if (reopen) {
-          selection = BigInt(checksum);
-          const pid = await reopen.start();
-          assert.ok(Number.isInteger(pid) && pid > 0 && pid <= 0xffffffff);
-          child.stdin.write(String(pid) + '\n');
-        }
+        if (reopen) assert.equal(selection, BigInt(checksum));
         continue;
       }
       if (line === 'ox-restarting') {
-        assert.ok(reopen && replayed && !restarting);
+        assert.ok(reopen && attached && !replayed && !restarting);
         await reopen.waitForReady();
         restarting = true;
         child.stdin.write('ready\n');
         continue;
       }
       if (line === 'ox-read-held') {
-        assert.ok(restarting && !restarted);
+        assert.ok(restarting && !replayed && !restarted);
         await reopen.dispatch();
-        assert.equal(await reopen.waitForExit(), selection);
+        selection = await reopen.waitForExit();
         restarted = true;
         child.stdin.write('exited\n');
         continue;

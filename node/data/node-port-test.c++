@@ -938,7 +938,8 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
   bool maintenance = line == "namespace";
-  bool reopen = line == "reopen";
+  bool marker = line == "reopen-blocked";
+  bool reopen = marker || line == "reopen";
   KJ_REQUIRE(line == "ready" || line == "retry" || maintenance || reopen);
   auto storage = makeRootStorageRef(db.object.namespaceId, db.object.objectId, 1);
   constexpr std::string_view debris = "not a selected file";
@@ -1069,7 +1070,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   bool graceful = line == "checkpointed";
   kj::mv(attached).wait(wait);
   if (graceful) timer.timeoutAfter(5 * kj::SECONDS, kj::mv(resetEvent.promise)).wait(wait);
-  place.hold.finish();
+  if (!reopen) place.hold.finish();
   auto fs = kj::newDiskFilesystem();
   auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
   CachedPosition receipt{bucket, self, term};
@@ -1153,8 +1154,52 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   KJ_REQUIRE(saved.has_value() && !saved->tip.frames && saved->tip.through == 2 &&
       saved->checksum == second->postChecksum, "missing checkpoint receipt");
   KJ_REQUIRE(!receipt.run(*root, db, CachedPosition::boot(), [] {}));
-  KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2 &&
-      disk.evidence().published == 2 && !disk.read(1) && !disk.read(2));
+  if (reopen) {
+    std::getline(std::cin, line);
+    auto next = uint32_t(std::stoul(line));
+    auto bytes = std::filesystem::file_size(storage.databasePath(stack, 0));
+    KJ_REQUIRE(bytes > 0);
+    KJ_REQUIRE(channel.launch("durable-8", 8, next, kj::OwnFd(4)) == "3");
+    std::cout << "ox-restarting" << std::endl;
+    std::getline(std::cin, line);
+    KJ_REQUIRE(line == "ready");
+    // A reaped child with a live request cannot be replaced. A wrong
+    // tenant cannot provoke publication, even after that request ends.
+    auto busy = reserve(object, 8);
+    KJ_REQUIRE(!busy.ready && busy.notReady && !disk.evidence().published);
+    place.hold.finish();
+    auto wrong = object;
+    wrong.tenant = "someone-else";
+    KJ_REQUIRE(!reserve(wrong, 8).ready && !disk.evidence().published);
+    KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
+    for (auto suffix: {"", "-wal", "-journal", "-shm"}) seedStale(suffix);
+    if (marker) {
+      seedStale("-wal-pending");
+      // The marker requires separate reconciliation. An otherwise valid
+      // replay cannot clear it or replace the suspect WAL in passing.
+      auto denied = reserve(object, 8);
+      KJ_REQUIRE(!denied.ready && std::filesystem::file_size(storage.databasePath(stack, 0, "-wal")) == debris.size() &&
+          std::filesystem::file_size(storage.databasePath(stack, 0)) == debris.size());
+      KJ_REQUIRE(std::filesystem::remove(storage.databasePath(stack, 0, "-wal-pending")));
+    }
+    auto read = reserve(object, 8);
+    KJ_REQUIRE(read.ready, read.code.c_str(), read.reason.c_str());
+    KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) == bytes &&
+        std::filesystem::file_size(storage.databasePath(stack, 1)) == debris.size());
+    for (auto suffix: {"-wal", "-journal", "-shm"})
+      KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
+    read.hold.sent();
+    auto resumed = grant.writerAttached(db, term);
+    KJ_REQUIRE(!resumed.poll(wait));
+    std::cout << "ox-read-held" << std::endl;
+    std::getline(std::cin, line);
+    KJ_REQUIRE(line == "exited");
+    kj::mv(resumed).wait(wait);
+    read.hold.finish();
+    channel.ended("durable-8").wait(wait);
+  }
+  KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2);
+  KJ_REQUIRE(disk.evidence().published == 2 && !disk.read(1) && !disk.read(2));
   KJ_REQUIRE(bool(budget->reserve(db, term, 4ull << 30)));
 
   auto logical = receipt.run(*root, db, CachedPosition::boot(), [] {});
@@ -1177,41 +1222,6 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   grant.openDatabase({db, term, 4096, restored, {}, restore}).wait(wait);
   KJ_REQUIRE(restored->served && restored->recorded()->position.through == 2);
   std::cout << "ox-replayed " << second->postChecksum << std::endl;
-  if (!reopen) return;
-
-  std::getline(std::cin, line);
-  auto next = uint32_t(std::stoul(line));
-  KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) ==
-      uint64_t(logical->endpoint->pageCount) * logical->endpoint->pageSize);
-  KJ_REQUIRE(channel.launch("durable-8", 8, next, kj::OwnFd(4)) == "3");
-  std::cout << "ox-restarting" << std::endl;
-  std::getline(std::cin, line);
-  KJ_REQUIRE(line == "ready");
-  for (auto suffix: {"", "-wal", "-journal", "-shm", "-wal-pending"}) seedStale(suffix);
-  // The marker requires separate reconciliation. An otherwise valid
-  // replay cannot clear it or replace the suspect WAL in passing.
-  auto denied = reserve(object, 8);
-  KJ_REQUIRE(!denied.ready && std::filesystem::file_size(storage.databasePath(stack, 0, "-wal")) == debris.size() &&
-      std::filesystem::file_size(storage.databasePath(stack, 0)) == debris.size());
-  KJ_REQUIRE(std::filesystem::remove(storage.databasePath(stack, 0, "-wal-pending")));
-  auto read = reserve(object, 8);
-  KJ_REQUIRE(read.ready, read.code.c_str(), read.reason.c_str());
-  auto bytes = uint64_t(logical->endpoint->pageCount) * logical->endpoint->pageSize;
-  KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) == bytes &&
-      std::filesystem::file_size(storage.databasePath(stack, 1)) == debris.size());
-  for (auto suffix: {"-wal", "-journal", "-shm"})
-    KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
-  read.hold.sent();
-  auto resumed = grant.writerAttached(db, term);
-  KJ_REQUIRE(!resumed.poll(wait));
-  std::cout << "ox-read-held" << std::endl;
-  std::getline(std::cin, line);
-  KJ_REQUIRE(line == "exited");
-  kj::mv(resumed).wait(wait);
-  read.hold.finish();
-  channel.ended("durable-8").wait(wait);
-  KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2 && disk.evidence().published == 2 &&
-      bool(budget->reserve(db, term, 4ull << 30)));
 }
 
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,

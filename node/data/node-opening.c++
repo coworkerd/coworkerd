@@ -353,10 +353,23 @@ struct FirstRoot final: LocalDatabase {
 };
 
 kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr<OpenedShard> held,
-    Database db, Term term, std::shared_ptr<const WriterDispatch> target) {
+    Database db, Term term, std::shared_ptr<const WriterDispatch> target,
+    std::shared_ptr<ProcessPin> previous) {
   auto grant = co_await node->shards.dataGrant(held->winner.shard);
-  KJ_REQUIRE(grant->live() && !held->draining && held->cuts.owns(db, term) &&
-      grant->registration() == held->registration, "lost root registration");
+  auto current = [&] {
+    auto entry = node->openings.find({db.object.namespaceId, held->winner.shard.number});
+    return grant->live() && entry != node->openings.end() && entry->second == held && !held->draining &&
+        held->cuts.owns(db, term) && grant->registration() == held->registration;
+  };
+  KJ_REQUIRE(current(), "lost root registration");
+  if (previous) {
+    // Close the original ledger first. Failed or cancelled drains leave
+    // exactly this pin for a retry, including any interrupted write.
+    KJ_REQUIRE(held->writers.at({db.object.objectId, 0}) == previous &&
+        previous->opening->detached->load(std::memory_order_acquire));
+    co_await grant->drainWriter(db, term);
+    KJ_REQUIRE(current(), "lost root during writer replacement");
+  }
   auto slot = std::make_shared<FirstRoot>(held, db);
   NodeOpen open{db, term, 4096, slot, {}, [slot](NodeImage image, auto) -> kj::Promise<void> {
     KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor &&
@@ -383,8 +396,12 @@ DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>& node,
   auto pin = held.writers.find({target.objectId, 0});
   if (pin == held.writers.end() || !pin->second->served->load()) {
     if (requireWriter) return stale;
-  } else if (pin->second->opening->process.dataEpoch != target.dataEpoch ||
-      !pin->second->admission || !pin->second->current()) return stale;
+  } else {
+    auto& active = *pin->second;
+    if (active.opening->process.dataEpoch != target.dataEpoch || !active.current()) return stale;
+    bool detached = active.opening->detached->load(std::memory_order_acquire);
+    if (detached ? requireWriter : !active.admission) return stale;
+  }
   return {};
 }
 
@@ -422,10 +439,11 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   if (route) {
     if (!matches(*route->target)) co_return busy;
   } else {
-    auto pin = held->writers.find(key);
-    if (pin != held->writers.end()) {
-      if (!matches(pin->second->opening->process)) co_return busy;
-      co_return checkRoot(node, target, epoch, true);
+    std::shared_ptr<ProcessPin> previous;
+    if (auto pin = held->writers.find(key); pin != held->writers.end()) {
+      if (matches(pin->second->opening->process)) co_return checkRoot(node, target, epoch, true);
+      if (!pin->second->opening->detached->load(std::memory_order_acquire)) co_return busy;
+      previous = pin->second;
     }
     // Format sections 4.2, 10 and 12. Use the same conditional limit
     // in the precommit check and in the publisher.
@@ -434,7 +452,8 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{processId, generation, target.dataEpoch,
         {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT}});
     Database db{{target.namespaceId, target.objectId}, 0};
-    route = std::make_shared<RootRoute>(RootRoute{spec, installRoot(node, held, db, held->term, spec).fork()});
+    route = std::make_shared<RootRoute>(RootRoute{spec,
+        installRoot(node, held, db, held->term, spec, std::move(previous)).fork()});
     weak = route;
   }
   KJ_DEFER({
