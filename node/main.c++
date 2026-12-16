@@ -2135,8 +2135,8 @@ public:
     drain.startedAt = monotonicTimeMs();
     drain.startedAtUnixMs = wallTimeMsForTest();
     drain.inFlightAtStart = inFlightJson(processes);
-    drain.deploymentRevisionAtStart = desiredState.state().revision();
-    drain.deploymentGenerationAtStart = desiredState.state().generation();
+    if (!tenantCatalog) drain.deploymentRevisionAtStart = desiredState.state().revision();
+    drain.deploymentGenerationAtStart = deploymentGeneration();
     // The WebSocket connections end now, with 1001 (going away): the clients reconnect through the platform's front, which
     // no longer sends them here; a connection forwarded here from another ingress ends there with the same code.
     drain.webSocketsIngress = static_cast<uint32_t>(webSocketRegistry.openCount(WebSocketRegistry::Role::INGRESS));
@@ -2181,6 +2181,9 @@ public:
         "\",\"pid\":" + std::to_string(::getpid()) + ",\"startedAtUnixMs\":" + std::to_string(serverStartedAtUnixMs) +
         ",\"drainTimeoutMs\":" + std::to_string(serverConfig.drainTimeoutMs) + "}";
   }
+  uint64_t deploymentGeneration() const {
+    return tenantCatalog ? tenantCatalog->deploymentStatus(false).generation : desiredState.state().generation();
+  }
   std::string drainJson() const {
     const auto& r = drain;
     std::ostringstream out;
@@ -2200,8 +2203,10 @@ public:
     out << "},\"processesClosedAtUnixMs\":" << r.processesClosedAtUnixMs << ",\"close\":" << r.close << ",\"usage\":" << r.usage
         << ",\"revokeStatus\":\"" << jsonEscape(membership.view().revokeStatus) << "\",\"revokedAtUnixMs\":" << membership.view().revokedAtUnixMs
         << ",\"exitAtUnixMs\":" << r.exitAtUnixMs << ",\"exitCode\":" << r.exitCode
-        << ",\"deployment\":{\"revisionAtStart\":" << r.deploymentRevisionAtStart << ",\"generationAtStart\":" << r.deploymentGenerationAtStart
-        << ",\"revisionNow\":" << desiredState.state().revision() << ",\"generationNow\":" << desiredState.state().generation() << "}"
+        << ",\"deployment\":{\"revisionAtStart\":" << (tenantCatalog ? "null" : std::to_string(r.deploymentRevisionAtStart))
+        << ",\"generationAtStart\":" << r.deploymentGenerationAtStart
+        << ",\"revisionNow\":" << (tenantCatalog ? "null" : std::to_string(desiredState.state().revision()))
+        << ",\"generationNow\":" << deploymentGeneration() << "}"
         << ",\"emergency\":";
     if (r.emergency.empty()) out << "null";
     else out << "{\"trigger\":\"" << jsonEscape(r.emergency) << "\",\"atUnixMs\":" << r.emergencyAtUnixMs
@@ -11678,8 +11683,8 @@ private:
 // use one authenticated service on CONTROL. A file deployment's JSON names a
 // published version, {"workerId","versionId","definitionHash"}, with optional
 // "contentHash" (lets the definition be fetched from the object store),
-// "revision" (the tenant index's revision that published it, which this Server's view
-// must reach first), "timeoutMs" (whole trial, default 5000) and "routed"
+// "revision" (the file deployment revision this Server's view must reach
+// first), "timeoutMs" (whole trial, default 5000) and "routed"
 // (the Worker has routes, so its default export must serve fetch), and "limits"
 // (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.

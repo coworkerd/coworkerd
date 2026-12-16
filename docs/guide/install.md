@@ -221,8 +221,11 @@ for port in 18080 18081 18082; do curl -s http://127.0.0.1:$port/acme/hello-worl
 docker compose --profile cluster down -v      # stops all three nodes and deletes the data
 ```
 
-The three nodes find each other in the object store: each registers an epoch below `members/<nodeId>/` (`nodeId` being `node-1..3`), writes its heartbeat there every 5 seconds and lists `members/` every 10 seconds,
-and they connect to each other by their alias on the internal network (`node-N-peer:8934`). One deployment takes effect on all three nodes within about 5 seconds: each node reads the desired state that often, and `cowctl deploy` waits up to 15 seconds for non-draining nodes to report the new revision, then warns and returns successfully if some remain behind; `--no-wait` skips that wait.
+Each node registers an epoch below `members/<nodeId>/`, writes its heartbeat every 5 seconds and lists
+`members/` every 10 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
+By default each node checks for changes every 5 seconds. After activation, `cowctl deploy` waits up to
+15 seconds for confirmation of the tenant's writer and sequence. A warning means publication succeeded
+but confirmation is incomplete. `--no-wait` prints the published position and skips the confirmation check.
 A node that stops is dropped by the others at their next listing, one that crashed about half a minute after its last heartbeat; a fourth node joins as "Adding a node" in section 2 describes.
 
 **The sandbox under compose**: the nodes' `sandbox.mode` defaults to `auto` -- each workerd starts through `coworkerd-launcher` in a least-privilege environment (see "Sandbox" in section 4),
@@ -1319,6 +1322,10 @@ age. A draining node cannot confirm. During a membership outage all last known n
 unconfirmed. The epoch registration and `members/<nodeId>/<epoch>.summary` carry no `format`
 field. Check the required identity fields. In the summary, `storage.appliedTenantsRevision`
 is null. Read `deployment.progress` in the [member summary](../cluster-state.md#3-membership).
+
+On a bucket-backed node, `GET /__coworkerd/drain` reports null for both `deployment.revisionAtStart`
+and `deployment.revisionNow`. The two generation fields track local changes to the installed catalog.
+Use the tenant's writer and sequence to check publication across nodes.
 
 - `coverage: "loaded"` limits the counts to this node. Neither `digest` nor the tenant revision
   establishes progress. `through` must include the writer at or beyond the requested sequence.

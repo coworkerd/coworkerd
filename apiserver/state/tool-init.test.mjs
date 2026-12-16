@@ -675,7 +675,10 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
           headers: { authorization: 'Bearer ' + admin }, signal: AbortSignal.timeout(3000),
         });
         assert.equal(result.status, 200);
-        const { deployment, tenants: { tenants: summaries } } = await result.json();
+        const { deployment, drain, tenants: { tenants: summaries } } = await result.json();
+        assert.equal(drain.deployment.revisionAtStart, null);
+        assert.equal(drain.deployment.revisionNow, null);
+        assert.equal(drain.deployment.generationNow, deployment.generation);
         for (const id of tenants) {
           if (!loaded.includes(id)) {
             assert.equal(summaries[id], undefined, 'a cold tenant appeared in Worker status');
@@ -713,6 +716,12 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
       try { assert.deepEqual(await stopped, [0, null]); }
       finally { clearTimeout(kill); }
     }
+    const exit = output.split('\n').find(line => line.startsWith('[server-drain] ') && line.includes('"event":"exit"'));
+    assert.ok(exit, 'missing final drain record');
+    const { deployment } = JSON.parse(exit.slice('[server-drain] '.length)).record;
+    assert.equal(deployment.revisionAtStart, null);
+    assert.equal(deployment.revisionNow, null);
+    assert.ok(deployment.generationAtStart > 0 && deployment.generationNow >= deployment.generationAtStart);
   } finally {
     await rm(stack, { recursive: true, force: true });
   }
