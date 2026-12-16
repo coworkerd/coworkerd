@@ -1117,9 +1117,13 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   must-understand feature it does not know. For a valid marker compare the format number and cluster id.
   Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
-  must-understand. Members list the features they know in their membership records. Registration requires
-  a complete membership check including the control plane and every participating internal tool,
-  even before the first node joins. Every member must support the new feature. Identify the issuing
+  must-understand. Members list the features they know in their membership records.
+  No command registers a feature in 0.7.0. The first command to do so must
+  publish the issuing tool's record at `members/tool-<id>` (section 4)
+  before the final membership check. A reserved name alone supplies no record.
+  Registration requires a complete membership check including the control
+  plane and every participating internal tool, even before the first node
+  joins. Every member must support the new feature. Identify the issuing
   tool by its cluster id, tool role and member id, regardless of list order. Exactly one record must
   identify it. Membership publication uses the same three fields. A node and a tool
   with equal member ids occupy separate entries. The issuer's advertised capabilities
@@ -1302,8 +1306,17 @@ If a store read fails or times out, fail the entire history request with
 the store-unavailable error. This includes a page, an authoritative reread,
 a node listing or a retention check. Return no hours, even those already
 proven. Discard the partial result so the caller can retry from the start.
-If an authoritative reread confirms absence, continue reconciliation
-with the tie unresolved.
+If an authoritative reread of a legacy hour confirms absence, continue
+reconciliation with the tie unresolved.
+
+When the highest listed replacement for a node, tenant and hour is
+confirmed absent, list that share's revisions afresh. Read the highest
+successor found, then check retention. Never fall back to an earlier
+revision or a legacy count. For example, the last page lists a row for 6
+requests. Before the reader fetches it, the writer confirms a successor
+for 7 and prunes the row for 6. A fresh listing finds the successor. If
+the hour is retained, count 7 even if the legacy count of 5 has proof.
+If the final retention check shows the hour has expired, suppress that share.
 
 Before delivering any count for a node and hour, the inventory source
 reconciles all its pages in this order.

@@ -356,6 +356,9 @@ installed plan. A complete, contiguous walk ending below that position
 has no gap under section 3, rule 6. The installed plan supplies no listed
 file. As a separate safeguard the uploader walks again from the start.
 Two walks ending at the same shorter position give a storage error.
+This also holds if one walk shows a gap after 3 and the other ends
+contiguously at 3 with 5 installed, in either order. Only the uploader's
+safeguard applies to that pair. Section 3 still requires two gaps.
 If the shorter position changes, defer the pass. A walk that reaches
 the installed position permits normal planning. With 5 installed, 3 then
 3 fails, 3 then 4 defers and 3 then 5 permits planning. Never roll back
@@ -584,7 +587,10 @@ alone does not qualify. Section 6.4 covers the protected owner's return.
    `finish` answers from partners that have not retired. A successor that is
    itself a partner counts itself after meeting step 3. A retirement supplies
    no answer. A timeout cannot establish retirement. If all partners have retired,
-   the successor waits for no answers.
+   the successor waits for no answers. If a takeover wait was already
+   recorded, inspection shows `0/0 awaiting OPEN` with no missing partners
+   until the term opens or the wait is invalidated. Retirement alone
+   neither creates a wait nor authorizes service.
 
    With P − Q + 1 answers, every set of Q confirming partners includes at least
    one that answered. If fewer than P − Q + 1 partners remain, every remaining
