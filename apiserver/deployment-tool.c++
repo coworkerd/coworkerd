@@ -1089,57 +1089,6 @@ int runSecretTool(int argc, char** argv) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// The control plane (`coworkerd-apiserver`, served by main.c++; declared in control.h): the
-// tool's own operations behind an HTTP API -- the same reads, plans, publication, trial loads, flips
-// and secret writes, with the tool's retries. Each answers {"ok":true,"record":<the tool's record>}
-// or {"ok":false,"kind":<exception kind>,"reason":<the refusal or failure>,"record":<a refused trial's
-// record, or null>}; the caller cleans a reason before it leaves the control plane.
-
-namespace {
-std::string controlSuccess(const std::string& printed) {
-  auto record = printed;
-  while (!record.empty() && (record.back() == '\n' || record.back() == ' ')) record.pop_back();
-  return "{\"ok\":true,\"record\":" + (record.empty() ? std::string("null") : record) + '}';
-}
-std::string controlFailure(const kj::Exception& error, const std::string& printed, const std::string& withheld = {},
-    bool deployment = false) {
-  std::string reason = error.getDescription().cStr();
-  // A secret's value never leaves in a reason (as the secret tool withholds it).
-  if (withheld.size() >= WITHHELD_MIN_BYTES &&
-      (reason.find(withheld) != std::string::npos || reason.find(base64(withheld)) != std::string::npos))
-    reason = "secret put failed (detail withheld: it would quote the value)";
-  auto record = printed;
-  while (!record.empty() && (record.back() == '\n' || record.back() == ' ')) record.pop_back();
-  // Only a refused trial prints before it refuses: its record is the last line.
-  if (auto line = record.rfind('\n'); line != std::string::npos) record = record.substr(line + 1);
-  // The failure's kind decides its answer (main.c++), never its reason's words: the store's, another writer's, or else.
-  auto attempted = deployment ? state::tenantWriteAttempt(error) : std::nullopt;
-  const char* kind = deployment && (attempted || error.getDetail(DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL) != kj::none)
-      ? "deployment-outcome-unknown"
-      : isStorageFailure(error) ? "storage" : isWriteConflict(error) ? "conflict"
-      : error.getType() == kj::Exception::Type::DISCONNECTED ? "disconnected"
-      : error.getType() == kj::Exception::Type::OVERLOADED ? "overloaded" : "failed";
-  std::string identity;
-  if (attempted) {
-    identity = ",\"tenantId\":" + quote(attempted->tenantId);
-    if (attempted->revision) identity += ",\"attemptedRevision\":" + quote(std::to_string(*attempted->revision));
-  }
-  return "{\"ok\":false,\"kind\":\"" + std::string(kind) + "\",\"reason\":" + quote(reason) + identity +
-      ",\"record\":" + (record.starts_with("{") ? record : std::string("null")) + '}';
-}
-ToolOptions controlOptions(ControlContext& context) {
-  ToolOptions options;
-  options.controlPlane = true;
-  options.maxRetries = 8;
-  options.token = context.token;
-  options.memberTtlSeconds = context.memberTtlSeconds;
-  options.memberGraceMs = context.memberGraceMs;
-  options.memberStore = &context.storage;
-  options.cleanupGraceMs = context.cleanupGraceMs;
-  return options;
-}
-}  // namespace
-
 kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
     const state::Manifest& base, const state::Manifest& proposed,
     std::shared_ptr<const VersionDefinition> target, state::ManifestLimits limits) {
@@ -1169,80 +1118,6 @@ kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
   result.loaded = !plan.trialLoaded.empty();
   result.record = R"({"operation":"activate")" + report.str() + '}';
   co_return result;
-}
-
-// Activate a version uploaded before (a rollback is the activation of an older one); the Worker keeps
-// its routes unless `routes` is given (PUT routes is the activation of the active version with new routes).
-// A version already active, with no routes to change, answers {"unchanged":true}.
-kj::Promise<std::string> controlActivate(ControlContext& context, std::string workerId, std::string versionId,
-    std::optional<std::vector<RouteDefinition>> routes, std::optional<WorkerLimits> limits) {
-  std::ostringstream out;
-  try {
-    if (!workerFullName(workerId) || (!versionId.empty() && !deploymentSafeName(versionId))) refuse("invalid workerId or versionId");
-    if (versionId.empty() && !routes) refuse("an activation names its version");
-    if (routes) for (const auto& route : *routes)
-      if (route.workerId != workerId) refuse("the routes may only name Worker " + workerId);
-    if (!routes) {
-      const auto manifest = currentOf(context.state, tenantOf(workerId));
-      co_await context.state.fetchDefinitions(namedDefinitions(manifest));
-      auto state = context.state.stateOf(tenantOf(workerId), &manifest);
-      const auto* worker = state.worker(workerId);
-      if (worker && worker->valid && worker->versionId == versionId && (!limits || worker->limits == *limits)) {
-        // The mirror can already hold the pointer while its hint/index write
-        // failed. A same-version retry must finish that publication too.
-        try {
-          co_await context.state.writeTenant(tenantOf(workerId), [&](TenantManifest& next) -> kj::Promise<void> {
-            prepareWrite(tenantOf(workerId), next, true);
-            co_return;
-          }, true);
-        } catch (kj::Exception& error) {
-          if (isWriteOutcomeUnknown(error)) markDeploymentOutcomeUnknown(error);
-          throw;
-        }
-        co_return controlSuccess("{\"operation\":\"activate\",\"unchanged\":true,\"workerId\":" + quote(workerId) +
-            ",\"versionId\":" + quote(versionId) + ",\"readRevision\":\"" + std::to_string(context.state.index().revision) + "\"}");
-      }
-    }
-    auto options = controlOptions(context);
-    options.tenant = tenantOf(workerId);
-    options.activation = ToolOptions::Activation{workerId, versionId, routes, limits};
-    TrialContext trials{context.network, context.headers, context.token};
-    co_await write(Operation::UPSERT, context.timer, context.state, nullptr, options, trials, out);
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str(), {}, true);
-  }
-  co_return controlSuccess(out.str());
-}
-
-// A Worker's own limits: its pointer rewritten with them.
-kj::Promise<std::string> controlLimits(ControlContext& context, std::string workerId, WorkerLimits limits) {
-  std::ostringstream out;
-  try {
-    if (!workerFullName(workerId)) refuse("invalid workerId");
-    const auto tenant = tenantOf(workerId);
-    std::string versionId;
-    WorkerLimits previous;
-    auto written = co_await context.state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      prepareWrite(tenant, next, true);
-      auto entry = next.workers.find(workerNameOf(workerId));
-      if (entry == next.workers.end() || !entry->second.active)
-        refuse("Worker " + workerId + " is not deployed (its limits travel with its active version)");
-      // The request's earlier check can precede an administrator lowering a ceiling.
-      // Recheck the record of this write, including after a manifest conflict/retry.
-      if (auto reason = workerLimitsRefusal(*next.record, limits); !reason.empty()) refuse(reason);
-      versionId = entry->second.active->versionId;
-      previous = entry->second.active->limits;
-      entry->second.active->limits = limits;
-      co_return;
-    }, true);
-    out << "{\"operation\":\"limits\",\"workerId\":" << quote(workerId) << ",\"versionId\":" << quote(versionId)
-        << ",\"limits\":" << workerLimitsJson(limits) << ",\"previous\":" << workerLimitsJson(previous)
-        << ",\"revision\":\"" << context.state.index().revision << "\",\"manifestRevision\":" << written.manifest.revision
-        << ",\"attempts\":" << written.attempts << '}';
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
-  }
-  co_return controlSuccess(out.str());
 }
 
 int runDeploymentTool(int argc, char** argv) {

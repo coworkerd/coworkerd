@@ -35,9 +35,6 @@ struct ControlContext {
 };
 
 // ---- deployment-tool.c++ ----
-kj::Promise<std::string> controlActivate(ControlContext& context, std::string workerId, std::string versionId,
-    std::optional<std::vector<RouteDefinition>> routes, std::optional<WorkerLimits> limits = std::nullopt);
-kj::Promise<std::string> controlLimits(ControlContext& context, std::string workerId, WorkerLimits limits);
 int runDeploymentTool(int argc, char** argv);
 
 // ---- HTTP responses and caller scope ----
