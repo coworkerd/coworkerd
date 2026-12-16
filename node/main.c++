@@ -3238,7 +3238,9 @@ public:
     auto id = invocationId(sequence);
     // The request is the object's next event for its log lines.
     startObjectLogEvent(id, target.key());
-    const auto budget = invocationBudget(*version);
+    // Charge the object event against the same admitted limits as its root
+    // descriptor, including the tenant's D1 allowance.
+    const auto budget = invocationBudget(*version, slot->workerSource.get());
     if (allocation) {
       if (slot) slot->timing = allocation->timing;
       InvocationLeaseState lease{allocation->treeId, budget, allocation->depth,
