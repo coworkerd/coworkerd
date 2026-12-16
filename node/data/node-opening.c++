@@ -618,23 +618,24 @@ kj::Promise<Takeover> NodePartners::change() {
   changing = true;
   KJ_DEFER(changing = false);
   auto terms = store();
-  terms.observeChange({original, pending->next, dispatched, [this] { stepBack(); }});
+  terms.observeChange({original, pending->next, dispatch, [this] { stepBack(); }});
+  co_await terms.replayChange([this] { return transition.recheckHandover(); });
   auto result = co_await transition.change(terms, *pending);
   if (result.status != Takeover::OPEN) {
     if (result.status == Takeover::NAMESPACE_GONE) stepBack();
-    // A failed or cancelled create leaves the original bytes for
-    // read-back. A stale selection can be replaced while we still own
+    // Keep an uncertain send for exact replay. A stale selection
+    // can be replaced only before dispatch while we still own
     // the shard. Never undo an existing drain to do so.
     if (!active()) {
       pending.reset();
     } else if (result.status == Takeover::UNCHANGED || result.status == Takeover::DRAINING) {
       // Membership or coverage changed before this proposal was sent.
       // Retire just the selection. A previous fence still owns its drain.
-      KJ_REQUIRE(!dispatched && held->draining == (result.status == Takeover::DRAINING),
+      KJ_REQUIRE(!dispatch.sent && held->draining == (result.status == Takeover::DRAINING),
           "inconsistent partner fence");
       pending.reset();
       coverage.progress(original.number, PartnerBlocker::ELIGIBILITY);
-    } else if (!dispatched && (result.status == Takeover::INELIGIBLE ||
+    } else if (!dispatch.sent && (result.status == Takeover::INELIGIBLE ||
         (result.status == Takeover::SUPERSEDED && !terms.fenced(pending->next)))) {
       pending.reset();
       coverage.progress(original.number, PartnerBlocker::MEMBERSHIP);

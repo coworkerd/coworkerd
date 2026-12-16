@@ -328,8 +328,19 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   claim.waitToDispatch = [&]() -> kj::Promise<void> {
     if (++dispatches == 1) co_await join("later");
   };
+  std::optional<std::string> inFlight;
+  claim.sending = [&](const TermRecord& winner, bool sending) {
+    // Model an outstanding request with neither a visible write nor a
+    // definite refusal. The retry itself uses the real conditional store.
+    KJ_REQUIRE(sending && !inFlight && dispatches == 2);
+    inFlight = encodeTerm(winner, format);
+    auto lost = KJ_EXCEPTION(DISCONNECTED, "indeterminate term dispatch");
+    markWriteOutcomeUnknown(lost);
+    kj::throwFatalException(kj::mv(lost));
+  };
   claim.afterCreate = [&](const TermRecord& winner) -> kj::Promise<void> {
-    KJ_REQUIRE(winner.nonce == std::string(32, 'd') && !created);
+    KJ_REQUIRE(winner.nonce == std::string(32, 'd') && !created &&
+        inFlight == encodeTerm(winner, format));
     ++created;
     KJ_FAIL_REQUIRE("lost second term reply");
   };
@@ -413,7 +424,12 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   auto second = binding->propose(std::string(32, 'd'), 3);
   KJ_REQUIRE(second.has_value() && second->nonce != first->nonce && second->partners == first->partners);
   refused(binding->change(), wait);
-  KJ_REQUIRE(created == 1 && !observed && terms.latest(scope).wait(wait) == second &&
+  KJ_REQUIRE(inFlight == encodeTerm(*second, format) && dispatches == 2 && !created &&
+      terms.latest(scope).wait(wait) == old && !initial.writerCurrent());
+  links.connection({self, {"peer", 1}, 1, false});
+  KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
+  refused(binding->change(), wait);
+  KJ_REQUIRE(dispatches == 3 && created == 1 && !observed && terms.latest(scope).wait(wait) == second &&
       !terms.start(scope, 2).wait(wait) && !initial.writerCurrent());
   shortfall = binding->reportFor(db);
   KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::OPENING);
@@ -425,8 +441,8 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(binding->active() && !initial.writerCurrent() && initial.holder->owns(db, prior));
   locator.gate.fulfiller->fulfill();
   auto result = attempt.addBranch().wait(wait);
-  KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 2 &&
-      worker.stops == 1 && worker.uploads == 4 && created == 1 && observed == 1);
+  KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 3 &&
+      worker.stops == 1 && worker.uploads == 5 && created == 1 && observed == 1);
   // No refresh, I/O or connection event between adoption and this
   // inspection. The new binding must replay the complete four-member
   // view, even though its accepted proposal predates the last join.

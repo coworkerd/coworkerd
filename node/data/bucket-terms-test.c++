@@ -106,11 +106,13 @@ struct Store {
     return std::optional<uint64_t>{bucket.at(path).size()};
   }
   unsigned writes = 0, reads = 0, lists = 0, markers = 0, checks = 0;
+  std::vector<std::pair<std::string, std::string>> attempts;
   std::map<std::string, std::string> bucket;
   std::function<kj::Promise<void>()> onWrite = [] { return kj::READY_NOW; };
 
   kj::Promise<CreateResult> createOnce(std::string path, std::string bytes) {
     ++writes;
+    attempts.emplace_back(path, bytes);
     co_await onWrite();
     if (mode == IN_FLIGHT) co_return CreateResult{false, 409};
     if (mode == FAILED) failStorage("request failed before write");
@@ -412,7 +414,7 @@ void displacedSwitch(kj::WaitScope& wait) {
     auto request = f.proposal();
     auto terms = f.terms();
     unsigned losses = 0;
-    bool dispatched = false;
+    PartnerDispatch dispatched;
     terms.observeChange({f.old, request.next, dispatched, [&] {
       ++losses;
       f.owner.displaced();
@@ -461,7 +463,7 @@ void uncertainSwitch(kj::WaitScope& wait) {
   for (bool cancel: {false, true}) {
     Switching f;
     auto request = f.proposal();
-    bool dispatched = false;
+    PartnerDispatch dispatched;
     auto bind = [&] {
       auto terms = f.terms();
       terms.observeChange({f.old, request.next, dispatched, [] {
@@ -473,7 +475,7 @@ void uncertainSwitch(kj::WaitScope& wait) {
     f.store.mode = Store::FAILED;
     auto first = bind();
     rejected(f.owner.change(first, request), wait);
-    expect(!dispatched && f.worker.stops == 1, "definite failure prevented dispatch");
+    expect(!dispatched.sent && f.worker.stops == 1, "definite failure prevented dispatch");
     f.store.mode = Store::IN_FLIGHT;
     if (cancel) {
       auto gate = kj::newPromiseAndFulfiller<void>();
@@ -483,13 +485,13 @@ void uncertainSwitch(kj::WaitScope& wait) {
     } else {
       rejected(f.owner.change(first, request), wait);
     }
-    expect(dispatched && f.store.writes == 2, "forgot dispatched partner term");
+    expect(dispatched.sent && f.store.writes == 2, "forgot dispatched partner term");
     f.store.mode = Store::NORMAL;
     f.store.onWrite = [] { return kj::READY_NOW; };
     auto retry = bind();
     auto drains = f.worker.drains;
     rejected(f.owner.change(retry, request), wait);
-    expect(f.store.writes == 2 && dispatched && f.worker.drains == drains,
+    expect(f.store.writes == 2 && dispatched.sent && f.worker.drains == drains,
         "restarted a drain or recreated a term after an empty probe");
     f.store.bucket[name(2)] = f.codec.encodeTerm(request.next);
     f.store.listed = 2;
@@ -498,6 +500,97 @@ void uncertainSwitch(kj::WaitScope& wait) {
         f.store.writes == 3 && f.worker.stops == 1 &&
         f.store.bucket.at(name(2, EpochKey::START)) == f.codec.encodeStart(Start::OPEN),
         "failed to resume the original term after a late reply");
+  }
+}
+
+void replaySwitch(kj::WaitScope& wait) {
+  for (std::string_view fault: {"none", "cancel", "visible", "conflict", "other", "lease",
+          "namespace", "release", "handover", "changed", "absent", "definite"}) {
+    Switching f;
+    auto request = f.proposal();
+    const auto expected = f.codec.encodeTerm(request.next);
+    PartnerDispatch dispatch;
+    unsigned losses = 0;
+    auto bind = [&] {
+      auto terms = f.terms();
+      terms.observeChange({f.old, request.next, dispatch, [&] { ++losses; }});
+      return terms;
+    };
+    auto first = bind();
+    f.store.mode = Store::IN_FLIGHT;
+    f.store.onWrite = [] { return kj::READY_NOW; };
+    if (fault == "cancel") {
+      auto pending = kj::newPromiseAndFulfiller<void>();
+      f.store.onWrite = [&] { return kj::mv(pending.promise); };
+      auto attempt = f.owner.change(first, request);
+      expect(!attempt.poll(wait), "missed sent request");
+    } else {
+      rejected(f.owner.change(first, request), wait);
+    }
+    expect(dispatch.sent && dispatch.unresolved == expected && f.worker.stops == 1 &&
+        f.store.writes == 1 && f.worker.drains == 1, "lost first dispatch or fence");
+
+    // The old term is still latest. The former selection would now fail
+    // both membership and partner eligibility at a fresh dispatch.
+    f.store.current = {self, {"replacement", 52}};
+    f.view.members = f.store.current;
+    f.view.links.clear();
+    const auto checks = f.store.membershipReads;
+    f.store.mode = Store::NORMAL;
+    f.store.onWrite = [&]() -> kj::Promise<void> {
+      f.store.listed = 2;
+      if (fault == "conflict") f.store.bucket[name(2)] = expected;
+      if (fault == "other") f.store.bucket[name(2)] = expected + " ";
+      co_return;
+    };
+    if (fault == "visible") {
+      f.store.bucket[name(2)] = expected;
+      f.store.listed = 2;
+    }
+    if (fault == "lease") f.store.queued = [&] { f.worker.live = false; return kj::READY_NOW; };
+    if (fault == "namespace") f.store.active = false;
+    if (fault == "release") {
+      f.store.bucket[name(1, EpochKey::RELEASED)] = encodeRelease({shard, 1, self}, f.codec.format);
+    }
+    if (fault == "handover") {
+      f.worker.upload = []() -> kj::Promise<void> { KJ_FAIL_REQUIRE("still draining"); };
+    }
+    if (fault == "changed") request.next.nonce.assign(32, 'z');
+    if (fault == "absent") {
+      f.store.listed = 0;
+      f.store.grouped = true;
+    }
+    auto retry = bind();
+    auto replay = [&] {
+      return retry.replayChange([&] { return f.owner.recheckHandover(); });
+    };
+    if (fault == "definite") {
+      f.store.mode = Store::FAILED;
+      rejected(replay(), wait);
+      expect(dispatch.sent && dispatch.unresolved == expected && f.store.writes == 2,
+          "definite retry failure erased the still unresolved first request");
+    } else if (fault == "other") {
+      rejected(replay(), wait);
+      expect(losses == 1 && f.store.writes == 2 && !f.store.bucket.contains(name(2, EpochKey::START)),
+          "accepted a different byte winner");
+    } else if (fault == "none" || fault == "cancel" || fault == "visible" || fault == "conflict") {
+      replay().wait(wait);
+      expect(f.store.writes == (fault == "visible" ? 1u : 2u) &&
+          f.store.attempts.front() == std::pair{name(2), expected} &&
+          f.store.attempts.back() == f.store.attempts.front() && f.store.bucket.at(name(2)) == expected,
+          "wrong conditional replay or rewrote a visible winner");
+      auto result = f.owner.change(retry, request).wait(wait);
+      expect(result.status == Takeover::OPEN && f.store.membershipReads == checks &&
+          f.worker.stops == 1 && f.worker.drains == (fault == "visible" ? 1u : 2u) &&
+          !dispatch.unresolved && !losses, "replanned or lost the original winner");
+      const auto writes = f.store.writes;
+      replay().wait(wait);
+      expect(f.store.writes == writes, "recreated a resolved term");
+    } else {
+      rejected(replay(), wait);
+      expect(f.store.writes == 1 && dispatch.sent && f.worker.stops == 1,
+          "replayed without authority or with different bytes");
+    }
   }
 }
 
@@ -2013,6 +2106,7 @@ int main() {
   guardedSwitches(wait);
   displacedSwitch(wait);
   uncertainSwitch(wait);
+  replaySwitch(wait);
   retainedSwitch(wait);
   liveDrain(wait);
   linkNotices();
