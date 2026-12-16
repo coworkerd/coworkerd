@@ -458,7 +458,7 @@ export class Cluster {
 
   // Ask about the acknowledged writer position, including for a cold
   // tenant. A partial membership listing cannot confirm every fixture node.
-  async waitForChange(tenantPath, change) {
+  async waitForChange(tenantPath, change, options) {
     const { writer, sequence } = change ?? {};
     assert.match(writer, /^[0-9a-f]{16}$/, 'expected the publication writer');
     assert.match(sequence, /^[1-9][0-9]{0,19}$/, 'expected the publication sequence');
@@ -470,7 +470,7 @@ export class Cluster {
       assert.equal(result.unconfirmed, 0);
       assert.equal(result.confirmed, this.nodes.length);
       assert.deepEqual(result.confirmedNodes.toSorted(), this.nodes.toSorted());
-    });
+    }, options);
   }
 
   async grantPrivateNetwork(tenant) {

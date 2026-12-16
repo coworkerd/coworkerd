@@ -77,6 +77,34 @@ test('outbound and socket setup wait for each edited tenant using the PATCH rece
     'socket-drain-normal'].map(name => '/v1/tenants/' + name));
 });
 
+test('log delivery checks the limit receipt before the first request', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/tenant-log-delivery';
+  const change = { writer: '1234567890abcdef', sequence: '7' };
+  cluster.tenant = async name => ({ name, path });
+  cluster.deploy = async () => {};
+  const stop = new Error('stop before the first request');
+  cluster.api = async (target, options) => {
+    assert.equal(target, path + '/workers/worker');
+    assert.equal(options.method, 'PATCH');
+    assert.equal(options.body.limits.cpuMs, 100);
+    return { change };
+  };
+  cluster.waitForChange = async (target, receipt) => {
+    assert.equal(target, path);
+    assert.deepEqual(receipt, change);
+    throw stop;
+  };
+  await assert.rejects(tenantLogDelivery(cluster), error => error === stop);
+});
+
+test('a bounded change wait still requires the whole fixture', async () => {
+  const cluster = new Cluster(tmpdir());
+  cluster.api = async () => ({ complete: true, confirmed: 2, unconfirmed: 0, confirmedNodes: nodes.slice(0, 2) });
+  await assert.rejects(cluster.waitForChange('/v1/tenants/shop',
+    { writer: '1234567890abcdef', sequence: '7' }, { timeout: 0, interval: 0 }), /within 0 ms/);
+});
+
 test('the last known summary must cover this writer even above the safe integer range', () => {
   const writer = '0123456789abcdef';
   const sequence = '9007199254740993';

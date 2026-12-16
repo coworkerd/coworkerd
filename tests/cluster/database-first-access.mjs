@@ -36,10 +36,12 @@ function rankOwners(namespace) {
 
 async function databases(tenant, total) {
   const selected = [];
+  let change;
   const perSuccessor = new Map(survivors.map(node => [node, 0]));
   for (let index = 0; selected.length < total; ++index) {
     const name = 'db-' + index;
     const created = await cluster.api(`${tenant.path}/databases/${name}`, { method: 'POST', token: tenant.token });
+    change = created.change;
     assert.equal(created.database.shards, 1);
     const namespace = created.database.namespaceId;
     const [owner, successor] = rankOwners(namespace);
@@ -49,13 +51,8 @@ async function databases(tenant, total) {
     }
     selected.push({ name, namespace, successor });
   }
-  const { revision } = await cluster.api('/v1/tenants');
-  await eventually('the database catalog revision is applied', async () => {
-    for (const node of cluster.nodes) {
-      const { deployment } = await cluster.state(node);
-      assert.ok(Number(deployment.revision) >= Number(revision), `${node} sees revision ${revision}`);
-    }
-  }, { timeout: 60000 });
+  // These databases were created serially under one tenant.
+  await cluster.waitForChange(tenant.path, change, { timeout: 60000 });
   assert.equal(new Set(selected.map(database => database.namespace)).size, total);
   return selected;
 }
