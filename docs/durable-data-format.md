@@ -469,6 +469,15 @@ qualifies again and 7 is still the latest, it can compete for 8. A successful
 open and the authority checks above allow it to proceed. A delayed report
 of an earlier open cannot restore authority after release or replacement.
 
+For example, C queues a proposal for term 8 and its membership epoch
+expires. C registers a higher membership epoch while 7 is still the latest
+term. The queued proposal is refused before dispatch because its epoch
+expired. C's fresh proposal wins 8 and C verifies the open under its new
+lease. Reporting the refusal before or after the verified open can neither
+cancel the fresh attempt's wait nor close 8. The expired epoch has no
+authority. If 8 is then released or replaced by 9, a delayed report of
+the open for 8 cannot enable service again.
+
 ### 6.2 Who takes over
 
 Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. The walk wraps once and ends at the owner itself: a node that released the shard and is back, with a higher node epoch, as the only member takes its own released term, since a release needs no partner round (6.1). While another member is present, that member takes over. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
