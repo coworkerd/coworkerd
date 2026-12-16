@@ -454,12 +454,16 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   }
   auto& writer = *it->second;
   auto& opening = *writer.opening;
+  auto stale = [] {
+    return DurableLog::ObjectReady{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root changed before dispatch"};
+  };
+  // An unrelated dispatch must never rotate an entire shared child.
+  if (!writer.matches(object) || !writer.leased()) return stale();
   if (!child.connection->available(opening.route())) {
     refusal.generationMustClose = true;
     return refusal;
   }
-  if (!writer.accepting() || !writer.matches(object))
-    return {false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root changed before dispatch"};
+  if (!writer.accepting()) return stale();
   if (writer.definition && *writer.definition != definition) {
     refusal.generationMustClose = true;
     return refusal;

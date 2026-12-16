@@ -1099,6 +1099,17 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     KJ_REQUIRE(close().empty() && !authorize() && !reserve(object, 7, "v2").ready);
     active.hold.neverSent();
     KJ_REQUIRE(close().empty());
+    // CLOSED is ordered on LOG. Only the matching request for this
+    // closed route may ask the shared process to rotate.
+    auto until = timer.now() + 10 * kj::SECONDS;
+    for (;;) {
+      auto current = reserve(object, 7, "v2");
+      KJ_REQUIRE(!current.ready && timer.now() < until);
+      if (current.generationMustClose) break;
+      timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+    }
+    auto obsolete = reserve(other, 7, "v2");
+    KJ_REQUIRE(!obsolete.ready && obsolete.status == 409 && !obsolete.generationMustClose);
     timer.timeoutAfter(10 * kj::SECONDS, channel.drain("durable-7")).wait(wait);
     // CLOSED alone cannot release a root while its real relay is live.
     // A stray relay for another process must not keep it busy.
