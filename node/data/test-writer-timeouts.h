@@ -99,6 +99,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(12, 1) + cmd + payload);
       if (kind != 6) read(le(9, 1) + cmd + le(status, 1), kind == 1 ? 176 : 0);
     };
+    auto selection = kj::newPromiseAndFulfiller<void>();
     auto attach = [&](Root& root, uint64_t id, Database base, std::string tenant) {
       root.id = id;
       auto& obj = base.object;
@@ -144,6 +145,10 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         .skippedGrant = [&root](WriteCheck check) {
           KJ_REQUIRE(!root.skipped);
           root.skipped = std::move(check);
+        },
+        .openFacet = [&](uint32_t slot, std::string name) {
+          KJ_REQUIRE(slot == 7 && name == "page");
+          return kj::mv(selection.promise);
         }
       });
       auto name = text(route.objectName);
@@ -156,9 +161,15 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     };
     attach(a, 21, db, "blue");
     if (order == IDLE_CLOSE) {
-      KJ_REQUIRE(!channel.detachClosed(a.route));
-      send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
+      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
+      send(le(12, 1) + cmd + text(a.route.objectName) + text(a.route.uniqueKey) +
+          text(a.route.storageId) + le(7, 4) + le(0, 4) + text("page"));
       attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
+      KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id) && selection.fulfiller->isWaiting());
+      selection.fulfiller->reject(KJ_EXCEPTION(FAILED, "no verified image"));
+      read(le(9, 1) + cmd + le(1, 1));
+      KJ_REQUIRE(channel.active() == 2 && !channel.detachClosed(a.route));
+      send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
       auto wrong = a.route;
       wrong.storageId = b.route.storageId;

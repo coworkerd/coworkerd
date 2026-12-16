@@ -33,6 +33,8 @@ public:
     // Only after actual exit and the last captured command. A started
     // socket write has an unknown outcome even on a transport error.
     std::function<void(WriteCheck)> skippedGrant;
+    // The selected parent, never the child, supplies the durable identity.
+    std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,

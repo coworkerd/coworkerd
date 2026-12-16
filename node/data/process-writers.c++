@@ -69,6 +69,7 @@ struct ProcessWriters::Slot {
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false, unconfirmed = false;
+  bool openingFacet = false;
   kj::Own<WriterFrames> receiver;
 
   Slot(WriterRoute route, NodeImage image, OwnerWrites& writes, SizeHistory& history,
@@ -308,6 +309,14 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     co_await send(&slot, std::move(reply));
   }
 
+  // A first facet selection may have to replay a database. Keep reading
+  // the channel so unrelated WAL settlements are never queued behind it.
+  kj::Promise<void> select(uint64_t binding, std::string body) {
+    auto reply = co_await process.receive(std::move(body), deadline());
+    auto slot = reply.at(18) == 0 ? process.bindings.at(binding) : nullptr;
+    co_await send(slot, std::move(reply));
+  }
+
   kj::Promise<void> read() {
     for (;;) {
       // Read the type and open id before allocating the body. The
@@ -381,8 +390,9 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           if (op == Action::SELECT) {
             if (ended || broken) continue;
             KJ_REQUIRE(!draining, "writer channel is closing");
-          }
-          if (op != Action::SELECT) {
+            tasks.add(select(binding, std::move(body)));
+            continue;
+          } else {
             auto& slot = *process.bindings.at(binding);
             if (slot.open) {
               auto& lane = deliveries[slot.open];
@@ -439,7 +449,7 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end()) return false;
   auto& slot = *it->second;
-  if (slot.route != route || !slot.closed || slot.unconfirmed || !slot.receiver.get() ||
+  if (slot.route != route || !slot.closed || slot.unconfirmed || slot.openingFacet || !slot.receiver.get() ||
       !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
   auto lane = running->deliveries.find(slot.open);
   if (lane == running->deliveries.end() || !lane->second.closed) return false;
@@ -590,7 +600,38 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     if (action == Action::SELECT) {
       WriterRoute route{in.text(), in.text(), in.text(), in.word(), in.word(), in.text()};
       in.end();
-      auto found = routes.find(route.objectName + "/" + std::to_string(route.facet));
+      auto key = route.objectName + "/" + std::to_string(route.facet);
+      auto found = routes.find(key);
+      if (found == routes.end() && route.facet) {
+        auto it = routes.find(route.objectName + "/" + std::to_string(route.parent));
+        KJ_REQUIRE(it != routes.end() && route.parent != route.facet && !bindings.contains(binding),
+            "unregistered facet parent");
+        auto& parent = *it->second;
+        KJ_REQUIRE(parent.route.uniqueKey == route.uniqueKey && parent.route.storageId == route.storageId &&
+            parent.receiver.get() && parent.reports.openFacet, "foreign facet selection");
+        auto live = [&] {
+          return ready() && !parent.closed && !parent.unconfirmed && parent.image.writerCurrent() &&
+              (!running || (!running->ended && !running->draining && !running->broken &&
+                  !running->asked.contains(parent.open) && !running->deliveries[parent.open].closing));
+        };
+        if (parent.openingFacet || !live()) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        parent.openingFacet = true;
+        KJ_DEFER(parent.openingFacet = false);
+        try {
+          co_await parent.reports.openFacet(route.facet, route.name);
+        } catch (const kj::Exception&) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        if (!live()) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        found = routes.find(key);
+      }
       KJ_REQUIRE(found != routes.end() && !bindings.contains(binding), "unregistered WAL selection");
       auto& slot = *found->second;
       KJ_REQUIRE(!slot.binding && route == slot.route, "wrong dispatched database");
