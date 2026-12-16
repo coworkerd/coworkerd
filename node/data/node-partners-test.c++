@@ -70,7 +70,10 @@ struct Driver {
   ShardWaitTracker* tracker = nullptr;
   PartnerSchedule<Binding> drive{shard, local, {
     [&] { return live; },
-    [&](uint64_t candidate) { return candidate <= fence; },
+    [&](uint64_t candidate) {
+      check(candidate != 0, "wrapped term number");
+      return candidate <= fence;
+    },
     [&](Shard scope) -> kj::Promise<std::optional<IdleDispatch>> {
       check(scope == shard, "lookup changed scope");
       ++reads;
@@ -255,7 +258,7 @@ void pendingAndReturn(kj::WaitScope& wait) {
     };
     d.drive.wake();
     auto run = d.drive.run();
-    check(!run.poll(wait) && d.takes == 1 && d.timer->isWaiting(), "no automatic acquisition retry");
+    check(!run.poll(wait) && d.takes == 1 && d.timer.get() && d.timer->isWaiting(), "no automatic acquisition retry");
     d.dispatch->members.push_back(peer);
     d.timer->fulfill();
     check(!run.poll(wait) && d.takes == 2 && d.dispatch->start == Start::OPEN &&
@@ -481,7 +484,7 @@ void secondLookup(kj::WaitScope& wait) {
     };
     d.drive.wake();
     auto run = d.drive.run();
-    check(!run.poll(wait) && d.timer->isWaiting() && d.errors == fail && !d.takes,
+    check(!run.poll(wait) && d.timer.get() && d.timer->isWaiting() && d.errors == fail && !d.takes,
         "failed recheck or changed head skipped retry");
     d.timer->fulfill();
     check(!run.poll(wait) && d.reads == 4 && d.takes == 1 &&
