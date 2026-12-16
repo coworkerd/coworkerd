@@ -1,0 +1,383 @@
+#include "worker-management.h"
+#include "bucket-writer.h"
+#include "bucket-test-support.h"
+
+#include <capnp/message.h>
+#include <unistd.h>
+
+namespace {
+using namespace coworkerd;
+using namespace coworkerd::control;
+using namespace coworkerd::control::fixture;
+using namespace coworkerd::state;
+
+SecretsKey freshKey() {
+  auto file = (std::filesystem::temp_directory_path() / "worker-management-XXXXXX").string();
+  auto fd = mkstemp(file.data());
+  check(fd >= 0, "temporary key");
+  KJ_DEFER(unlink(file.c_str()));
+  KJ_DEFER(close(fd));
+  auto data = SecretsKey::generateJson();
+  check(write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size()), "temporary key write");
+  return SecretsKey::load(file);
+}
+
+struct Fixture {
+  WorkerSnapshot view{};
+  Manifest& m = view.manifest;
+  WorkerTarget target{"a", "app", 900};
+  std::optional<ApiAnswer> refusal;
+  bool stale = false;
+  std::vector<SecretsKey> keys{freshKey(), freshKey()};
+  std::vector<Claim> claims{{"example.org", "a", freshClaimNumber(), 4}};
+  WorkerRoutes routes{"shared.example", claims};
+
+  void add(std::string worker, std::string version, uint64_t revision,
+      std::vector<std::string> secrets = {}, std::vector<BindingDefinition> bindings = {}) {
+    VersionDefinition v;
+    v.versionId = version;
+    v.compatibilityDate = "2025-01-01";
+    v.mainModule = "entry";
+    v.contentHash = std::string(64, 'c');
+    v.secrets = std::move(secrets);
+    v.bindings = std::move(bindings);
+    auto o = definition("a", worker, v);
+    m.workers[worker].versions[version] = {o.key.hash, revision};
+    view.definitions.emplace(o.key.hash, o);
+  }
+
+  void activate(std::string worker, std::string version) {
+    auto& w = m.workers.at(worker);
+    w.active = ManifestPointer{version, w.versions.at(version).definitionHash, {22, 128}};
+  }
+
+  Fixture() {
+    m.tenantId = "a";
+    m.status = "active";
+    m.revision = 9007199254740995ull;
+    m.generation = 11;
+    m.updatedAtUnixMs = 700;
+    m.hostnames["example.org"] = {claims.front().number, 4};
+    add("app", "z", 2);
+    add("app", "a", m.revision, {"TOKEN"});
+    add("app", "b", m.revision);
+    activate("app", "a");
+    auto& w = m.workers.at("app");
+    w.routes = {{"*", "/a/"}, {"example.org", "/"}};
+    w.namespaces["Counter"] = {std::string(64, 'd'), 3, "active", 1024};
+    w.secrets["TOKEN"] = seal(keys[0], {"a", "app", "TOKEN"}, "example-value", 41);
+    w.secrets["OTHER"] = seal(keys[1], {"a", "app", "OTHER"}, "", 46);
+    add("other", "live", 3);
+    activate("other", "live");
+    auto& sibling = m.workers.at("other");
+    sibling.routes = {{"*", "/a/other"}};
+    sibling.secrets["TOKEN"] = seal(keys[0], {"a", "other", "TOKEN"}, "sibling", 91);
+  }
+
+  void refused(ConditionalEdit edit, uint status, std::string code, const char* why, std::string part = {}) {
+    refusal = ApiAnswer::error(500, "previous", "previous");
+    auto ex = kj::runCatchingExceptions([&] { edit(m); });
+    KJ_IF_SOME(e, ex) {
+      check(isWriteConflict(e) && refusal && refusal->status == status && refusal->code == code &&
+          refusal->reason.contains(part), why);
+      return;
+    }
+    check(false, why);
+  }
+
+  void only(ConditionalEdit edit, Worker expected, const char* why) {
+    auto before = m;
+    auto result = edit(m);
+    check(m == before && !refusal && result && result->claims.empty() && result->registrations.empty() &&
+        result->content.empty() && result->change == Change{}, why);
+    before.workers.at("app") = std::move(expected);
+    before.updatedAtUnixMs = target.nowUnixMs;
+    check(result->manifest == before, why);
+  }
+};
+
+void inspect() {
+  Fixture f;
+  auto& w = f.m.workers.at("app");
+  auto before = f.m;
+  auto list = inspectWorkers(f.view, f.keys, f.routes);
+  capnp::MallocMessageBuilder message;
+  auto record = message.initRoot<json::Json>();
+  capnp::JsonCodec().decodeRaw(kj::arrayPtr(list.body.data(), list.body.size()), record);
+  auto workers = json::field(record, "workers").getArray();
+  check(list.status == 200 && json::integer(record, "revision") == f.m.revision &&
+      workers.size() == 2 && json::text(workers[0], "workerId") == "a/app", "wrong tenant list");
+  auto app = workers[0];
+  check(json::text(app, "activeVersion") == "a" && json::boolean(app, "valid") &&
+      json::field(json::field(app, "limits"), "cpuMs").getNumber() == 22, "wrong active pointer");
+  auto versions = json::field(app, "versions").getArray();
+  check(versions.size() == 3 && json::text(versions[0], "versionId") == "z" &&
+      json::text(versions[1], "versionId") == "a" && json::text(versions[2], "versionId") == "b" &&
+      json::integer(versions[1], "uploadedRevision") == f.m.revision &&
+      json::text(versions[1], "definitionHash") == w.active->definitionHash, "wrong upload order or hash");
+  auto routes = json::field(app, "routes").getArray();
+  check(routes.size() == 2 && json::boolean(routes[0], "effective") &&
+      json::boolean(routes[1], "effective"), "lost effective routes");
+  auto one = inspectWorkers(f.view, f.keys, f.routes, "app");
+  check(list.body.contains(one.body) && !one.body.contains("a/other") &&
+      one.body.contains(std::string(64, 'd')), "wrong Worker detail");
+  f.claims[0].sequence++;
+  f.routes.pathRouting = false;
+  check(!inspectWorkers(f.view, f.keys, f.routes, "app").body.contains(R"("effective":true)"),
+      "served an unverified route");
+  check(inspectWorkers(f.view, f.keys, f.routes, "missing").code == "WORKER_NOT_FOUND", "missing detail");
+  check(f.m == before, "inspection changed the tenant");
+}
+
+void secretMetadata() {
+  Fixture f;
+  auto& w = f.m.workers.at("app");
+  auto list = inspectSecrets(f.m, f.keys, "app");
+  auto one = inspectSecrets(f.m, f.keys, "app", "TOKEN");
+  auto details = inspectWorkers(f.view, f.keys, f.routes, "app");
+  check(one.body == R"({"workerId":"a/app","name":"TOKEN","bytes":13,"setAtUnixMs":41})" &&
+      list.body.contains(R"("name":"OTHER","bytes":0,"setAtUnixMs":46)") &&
+      list.body.contains(R"("name":"TOKEN","bytes":13,"setAtUnixMs":41)"), "metadata for two keys");
+  for (auto& text: {list.body, one.body, details.body}) {
+    auto& sealed = w.secrets.at("TOKEN");
+    check(!text.contains("example-value") && !text.contains(sealed.value.ciphertext) &&
+        !text.contains(sealed.value.nonce) && !text.contains(sealed.keyFingerprint), "secret leaked");
+  }
+  check(inspectSecrets(f.m, f.keys, "app", "UNKNOWN").code == "SECRET_NOT_FOUND", "missing secret");
+  check(inspectSecrets(f.m, f.keys, "unknown").code == "WORKER_NOT_FOUND", "missing Worker list");
+  check(inspectSecrets(f.m, f.keys, "app", "bad name").status == 400, "invalid name");
+  w.secrets.at("TOKEN") = f.m.workers.at("other").secrets.at("TOKEN");
+  check(inspectSecrets(f.m, f.keys, "app", "TOKEN").body.contains(R"("bytes":null)"), "accepted swapped seal");
+  auto invalid = inspectWorkers(f.view, f.keys, f.routes, "app");
+  check(invalid.body.contains(R"("missingSecrets":["TOKEN"])") &&
+      !invalid.body.contains(R"("effective":true)"), "missing secret left Worker effective");
+}
+
+void definitionIdentity() {
+  Fixture f;
+  auto& w = f.m.workers.at("app");
+  auto version = w.versions.at("a");
+  auto reject = [&] {
+    check(kj::runCatchingExceptions([&] { inspectWorkers(f.view, f.keys, f.routes, "app"); }) != kj::none,
+        "inspected a substituted definition");
+  };
+  w.versions.at("a").definitionHash = w.active->definitionHash = f.m.workers.at("other").active->definitionHash;
+  reject();
+  w.versions.at("a") = version;
+  reject();
+  w.active->definitionHash = version.definitionHash;
+  auto& object = f.view.definitions.at(version.definitionHash);
+  auto saved = object;
+  auto versionData = readDefinition(saved);
+  versionData.definitionHash.clear();
+  versionData.mainModule = "different";
+  object = definition("a", "app", versionData);
+  reject();
+  object = saved;
+  object.key.tenantId = "x";
+  reject();
+  object.key.tenantId = "a";
+  object.bytes += " ";
+  reject();
+}
+
+void removal() {
+  Fixture f;
+  const auto checked = f.view;
+  auto remove = removeWorker(f.target, checked, f.refusal, f.stale);
+  auto want = f.m.workers.at("app");
+  want.active.reset();
+  want.routes.clear();
+  f.only(remove, want, "removal changed retained Worker state");
+  check(checked.manifest == f.m, "edited the borrowed snapshot");
+  auto winner = f.m;
+  winner.note = "other writer";
+  check(!remove(winner) && f.stale && !f.refusal, "removed using stale definitions");
+  f.add("other", "bound", 7, {}, {{"SERVICE", "a/app"}});
+  f.activate("other", "bound");
+  f.refused(removeWorker(f.target, f.view, f.refusal, f.stale), 422, "DEPLOYMENT_REFUSED", "removed a binding target");
+  check(!f.stale, "stale signal survived refusal");
+  f.m.workers.at("app").active.reset();
+  f.refused(removeWorker(f.target, f.view, f.refusal, f.stale), 404, "WORKER_NOT_FOUND", "removed inactive Worker");
+}
+
+void versionsAndLimits() {
+  Fixture f;
+  auto& w = f.m.workers.at("app");
+  auto drop = deleteWorkerVersion(f.target, "z", f.refusal);
+  auto want = w;
+  want.versions.erase("z");
+  f.only(drop, want, "version deletion changed sibling state");
+  f.refused(deleteWorkerVersion(f.target, "none", f.refusal), 404, "VERSION_NOT_FOUND", "missing version");
+  auto limits = setWorkerLimits(f.target, {70, 128}, f.refusal);
+  want = w;
+  want.active->limits = {70, 128};
+  f.only(limits, want, "limits changed routes or version");
+  check(!setWorkerLimits(f.target, {22, 128}, f.refusal)(f.m) && !f.refusal, "identical limits published");
+  f.activate("app", "z");
+  f.refused(drop, 422, "DEPLOYMENT_REFUSED", "deleted newly active version");
+  f.m.quotas.maxWorkerCpuMs = 69;
+  f.refused(limits, 422, "QUOTA_EXCEEDED", "missed lowered CPU ceiling", "maxWorkerCpuMs");
+  f.m.quotas.maxWorkerMemoryMiB = 127;
+  f.m.quotas.maxWorkerCpuMs = 70;
+  f.refused(limits, 422, "QUOTA_EXCEEDED", "missed lowered memory ceiling", "maxWorkerMemoryMiB");
+  w.active.reset();
+  f.refused(limits, 404, "WORKER_NOT_FOUND", "changed limits on inactive Worker");
+}
+
+void secretChanges() {
+  Fixture f;
+  auto& w = f.m.workers.at("app");
+  auto del = deleteWorkerSecret(f.target, "OTHER", f.view, f.refusal, f.stale);
+  auto want = w;
+  want.secrets.erase("OTHER");
+  f.only(del, want, "secret deletion touched another seal");
+  auto changed = f.m;
+  changed.workers.at("app").active.reset();
+  check(!del(changed) && f.stale && !f.refusal, "secret delete accepted another base");
+  f.refused(deleteWorkerSecret(f.target, "TOKEN", f.view, f.refusal, f.stale), 422, "SECRET_REFUSED",
+      "deleted a referenced secret");
+  f.refused(deleteWorkerSecret(f.target, "UNSET", f.view, f.refusal, f.stale), 404, "SECRET_NOT_FOUND",
+      "deleted an absent secret");
+  auto key = freshKey();
+  auto set = putWorkerSecret(f.target, "TOKEN", key, "new", f.refusal);
+  f.m.quotas.secrets = 3;
+  auto edit = set(f.m);
+  check(edit && !f.refusal, "counted an overwrite as another secret");
+  auto& replacement = edit->manifest.workers.at("app").secrets.at("TOKEN");
+  check(open(std::span(&key, 1), {"a", "app", "TOKEN"}, replacement) == "new" &&
+      !open(std::span(&key, 1), {"a", "other", "TOKEN"}, replacement) &&
+      replacement.value.setAtUnixMs == 900, "wrong seal identity or time");
+  want = w;
+  want.secrets.at("TOKEN") = replacement;
+  f.only(set, want, "retry resealed or changed another secret");
+  check(!set(edit->manifest) && !f.refusal, "republished the same prepared seal");
+  uint64_t bytes = 0;
+  for (auto& [name, worker]: edit->manifest.workers)
+    for (auto& [label, secret]: worker.secrets) bytes += sealedBytes(secret);
+  f.m.quotas.secretBytes = bytes;
+  f.only(set, want, "denied an exact byte quota");
+  --f.m.quotas.secretBytes;
+  f.refused(set, 422, "QUOTA_EXCEEDED", "ignored total sealed bytes", "secretBytes");
+  f.m.quotas.secretBytes = bytes + 1000;
+  WorkerTarget first{"a", "new", 800};
+  auto create = putWorkerSecret(first, "X", key, "value", f.refusal);
+  f.refused(create, 422, "QUOTA_EXCEEDED", "ignored tenant secret count", "secrets");
+  f.m.quotas.secrets = 4;
+  f.m.quotas.workers = 2;
+  f.refused(create, 422, "QUOTA_EXCEEDED", "first secret bypassed Worker quota", "workers");
+  f.m.quotas.workers = 3;
+  auto created = create(f.m);
+  check(created && created->manifest.workers.size() == 3 &&
+      created->manifest.workers.at("new").secrets.contains("X"), "missing first secret");
+  WorkerSnapshot snapshot{created->manifest};
+  auto clear = deleteWorkerSecret(first, "X", snapshot, f.refusal, f.stale)(snapshot.manifest);
+  check(clear && clear->manifest.workers == f.m.workers, "empty Worker retained its slot");
+}
+
+void rejection() {
+  Fixture f;
+  auto& key = f.keys.front();
+  for (auto value: {std::string("x\0y", 3), std::string("\xff"), std::string(MAX_SECRET_BYTES + 1, 'x')})
+    f.refused(putWorkerSecret(f.target, "X", key, value, f.refusal), 422, "SECRET_REFUSED", "bad secret accepted");
+  f.refused(putWorkerSecret(f.target, "bad name", key, "", f.refusal), 400, "INVALID_REQUEST",
+      "bad secret name accepted");
+  f.refused(setWorkerLimits(f.target, {1, 32, 4}, f.refusal), 400, "INVALID_REQUEST", "set a tenant default");
+  f.refused(deleteWorkerVersion(f.target, "../a", f.refusal), 400, "INVALID_REQUEST", "invalid version name");
+  auto put = putWorkerSecret(f.target, "X", key, "test", f.refusal);
+  f.m.tenantId = "b";
+  f.refused(put, 403, "FORBIDDEN", "foreign edit");
+  f.m.tenantId = DEFAULT_TENANT;
+  f.refused(putWorkerSecret({DEFAULT_TENANT, "app", 999}, "X", key, "test", f.refusal),
+      403, "FORBIDDEN", "system tenant edit");
+  f.m.tenantId = "a";
+  f.m.status = "deleting";
+  f.refused(put, 409, "CONFLICT", "edited closing tenant");
+  f.m.status = "active";
+  f.m.revision = 0;
+  f.refused(put, 404, "TENANT_NOT_FOUND", "edited absent tenant");
+  f.m.revision = 12;
+  f.m.readOnly = true;
+  auto error = kj::runCatchingExceptions([&] { put(f.m); });
+  check(error != kj::none && !f.refusal, "rewrote unknown fields or misreported a storage failure");
+}
+
+void bindingClosure() {
+  Fixture f;
+  f.add("other", "bound", 6, {}, {{"APP", "a/app"}});
+  f.activate("other", "bound");
+  auto other = [&] { return inspectWorkers(f.view, f.keys, f.routes, "other").body; };
+  check(other().contains(R"("valid":true)"), "lost valid dependency");
+  f.m.workers.at("app").secrets.clear();
+  check(other().contains(R"("valid":false)") && !other().contains(R"("effective":true)"),
+      "broken dependency stayed effective");
+  f.add("app", "cycle", 7, {}, {{"OTHER", "a/other"}});
+  f.activate("app", "cycle");
+  check(other().contains(R"("valid":true)"), "counted a cycle twice");
+  f.m.workers.at("app").active.reset();
+  check(other().contains(R"("valid":false)"), "binding to an inactive Worker");
+}
+
+// A conditional create loses to a real, encoded revision. The prepared
+// secret must be charged against that revision and preserve its fields.
+void competingPublication(kj::WaitScope& wait) {
+  for (bool quota: {true, false}) {
+    Objects objects{MemberFeatures::CONTROL_PLANE};
+    BucketWriter<Objects> api{objects, objects.marker, objects.local,
+        {"*", {}, 60000, ManifestLimits{}.encodedBytes, [&] { return objects.writerAllowed; },
+            [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }}};
+    objects.data[key(Marker::BUCKET)] = encodeBucket(objects.marker);
+    api.check().wait(wait);
+    TenantRegistrationRequest request;
+    request.identity.id = "a";
+    std::get<PublishedTenant>(api.create(request).wait(wait));
+    auto winner = objects.revision(1);
+    auto ring = freshKey();
+    winner.note = "other writer";
+    winner.revision = 2;
+    winner.writer = writer;
+    winner.quotas.workers = quota ? 1 : 2;
+    winner.workers["sibling"].secrets["X"] = seal(ring, {"a", "sibling", "X"}, "retained", 42);
+    objects.beforeCreate = [&](auto name) {
+      if (name == key(ManifestKey{"a", 2})) objects.seed(winner);
+    };
+    std::optional<ApiAnswer> refusal;
+    auto write = api.publish("a", putWorkerSecret({"a", "app", 42}, "X", ring, "new", refusal));
+    if (quota) {
+      failed(wait, kj::mv(write));
+      check(refusal && refusal->code == "QUOTA_EXCEEDED" && refusal->reason.contains("workers") &&
+          !objects.data.contains(key(ManifestKey{"a", 3})), "conflict ignored winner quota");
+    } else {
+      auto receipt = write.wait(wait);
+      auto& result = receipt.manifest;
+      check(!refusal && receipt.change && result == objects.revision(3) && result.note == winner.note &&
+          result.workers.at("sibling") == winner.workers.at("sibling") &&
+          result.workers.at("app").secrets.contains("X"), "lost concurrent seal");
+      auto change = decodeChange(objects.data.at(key(*receipt.change)));
+      check(change && change->revisions == Cursor{{"a", 3}} && !objects.count("list " + tenantIdsPrefix()),
+          "lost tenant scope on retry");
+    }
+  }
+}
+}  // namespace
+
+int main() try {
+  kj::EventLoop loop;
+  kj::WaitScope wait(loop);
+  inspect();
+  secretMetadata();
+  definitionIdentity();
+  removal();
+  versionsAndLimits();
+  secretChanges();
+  rejection();
+  bindingClosure();
+  competingPublication(wait);
+  return 0;
+} catch (const kj::Exception& e) {
+  std::cerr << e.getDescription().cStr() << '\n';
+  return 1;
+} catch (const std::exception& e) {
+  std::cerr << e.what() << '\n';
+  return 1;
+}
