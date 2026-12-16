@@ -645,6 +645,30 @@ bool sawReceipt(const Node& node, const RestoreCall& c, const Database& target, 
       it->second.status == "active" && !it->second.restore && it->second.restoreReceipt == intentOf(c, point);
 }
 
+void destinationOwner(kj::WaitScope& wait) {
+  World w;
+  Node writer(w, "tenant"), owner(w, "owner");
+  auto c = call("copy", "Restore-00000001");
+  auto reservation = writer.reserve(c).wait(wait);
+  owner.binding = reservation;
+  auto verify = [&](RestoreCall request) {
+    return verifyReservedRestore(owner, owner,
+        [&](std::string tenant) { return owner.live(std::move(tenant)); },
+        std::move(request), reservation, [&] { return w.clock; });
+  };
+  auto other = c;
+  other.operationId.back() = '2';
+  refuses(verify(other), wait, "copied another operation");
+  check(!w.grants, "foreign operation took a copy grant");
+  auto time = verify(c).wait(wait);
+  const auto& id = reservation.target.object.namespaceId;
+  check(time == w.targets.at(id).timestampMs && time > 0 && w.grants == 2 && !w.activateCalls &&
+      w.live().databases.at(c.name).status == "restoring", "owner did not leave the verified copy pending");
+  writer.activate(c.tenantId, c.name, id, intentOf(c, reservation.resolved), time).wait(wait);
+  refuses(verify(c), wait, "owner returned a new activation time for an active receipt");
+  check(w.published(id) && w.grants == 2 && w.finishes == 1, "rewrote the active copy");
+}
+
 void copiesAndActivates(kj::WaitScope& wait) {
   for (auto requested: {std::variant<int64_t, Bookmark>(int64_t{40}), std::variant<int64_t, Bookmark>(pointAt(5))}) {
     World w;
@@ -1497,6 +1521,7 @@ void schedules(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  destinationOwner(wait);
   copiesAndActivates(wait);
   lostActivation(wait);
   deletionReleasesIdentity(wait);

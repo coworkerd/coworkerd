@@ -103,7 +103,7 @@ struct Whole final: RestorePages {
 
 struct Attempt {
   RestoreCopy& copy;
-  RestoreActivation& activation;
+  ReadRestoreManifest read;
   state::NamespaceReader& names;
   RestoreCall call;
   RestoreIO::Reservation r;
@@ -114,13 +114,13 @@ struct Attempt {
   const std::string& targetId() const { return r.target.object.namespaceId; }
 
   kj::Promise<Live> current(bool source = false) {
-    co_return live(co_await activation.live(call.tenantId), call, targetId(), expected, source);
+    co_return live(co_await read(call.tenantId), call, targetId(), expected, source);
   }
 
   // A receipt answers only once published (§6.1 step 3). For an entry that
   // already holds it, activate commits nothing and completes publication.
   // Before verify, firstFileMs is 0 and activate commits nothing.
-  kj::Promise<Database> done() {
+  kj::Promise<Database> done(RestoreActivation& activation) {
     co_await activation.activate(call.tenantId, call.name, targetId(), expected, firstFileMs);
     auto state = co_await current();
     KJ_REQUIRE(state == Live::ACTIVE, "restore activation unconfirmed");
@@ -210,8 +210,8 @@ struct Attempt {
     firstFileMs = progress.timestampMs;
   }
 
-  kj::Promise<Database> run() {
-    if (co_await current() == Live::ACTIVE) co_return co_await done();
+  kj::Promise<void> copyPending() {
+    if (co_await current() == Live::ACTIVE) co_return;
     // Take the grant first. It excludes every earlier attempt, a stopped one
     // included, before progress is read.
     auto grant = co_await copy.fence(r.target);
@@ -220,7 +220,7 @@ struct Attempt {
     bool source = !progress.complete && !staged(progress);
     co_await registered(targetId());
     if (source) co_await registered(call.source.object.namespaceId);
-    if (co_await current(source) == Live::ACTIVE) co_return co_await done();
+    if (co_await current(source) == Live::ACTIVE) co_return;
     if (!progress.complete) co_await resume(grant, progress);
     // Take another grant before the last read, also for a target that was
     // already complete. Delayed writes under every earlier grant, ours and
@@ -230,45 +230,62 @@ struct Attempt {
     co_await copy.fence(r.target);
     co_await verify();
     co_await registered(targetId());
-    co_await current();
-    co_return co_await done();
+    if (co_await current() == Live::ACTIVE) firstFileMs = 0;
   }
 
   // A lost reply, a later attempt or a user write after activation can fail
   // a step. Only a matching live receipt turns that into success.
-  kj::Promise<Database> settle() {
+  kj::Promise<Database> settle(RestoreActivation& activation) {
     std::optional<kj::Exception> failure;
     try {
-      co_return co_await run();
+      co_await copyPending();
+      co_return co_await done(activation);
     } catch (...) {
       failure.emplace(kj::getCaughtExceptionAsKj());
     }
     // An unreadable live state leaves the outcome unknown. Return that error.
-    auto m = co_await activation.live(call.tenantId);
+    auto m = co_await read(call.tenantId);
     bool active = false;
     try {
       active = live(m, call, targetId(), expected) == Live::ACTIVE;
     } catch (...) {
     }
     if (!active) kj::throwFatalException(kj::mv(*failure));
-    co_return co_await done();
+    co_return co_await done(activation);
   }
 };
 
-}  // namespace
-
-kj::Promise<Database> restore(RestoreIO& io, RestoreCopy& copy, RestoreActivation& activation,
-    state::NamespaceReader& names, RestoreCall call, std::function<int64_t()> wallClockMs) {
+void validate(const RestoreCall& call) {
   KJ_REQUIRE(state::validRestoreOperationId(call.operationId) &&
       call.source == root(call.source.object.namespaceId), "invalid restore request");
   if (auto point = std::get_if<Bookmark>(&call.requested)) {
     KJ_REQUIRE(point->database == call.source && committed(*point), "invalid restore bookmark");
   }
+}
+
+}  // namespace
+
+kj::Promise<int64_t> verifyReservedRestore(RestoreCopy& copy, state::NamespaceReader& names,
+    ReadRestoreManifest read, RestoreCall call, RestoreIO::Reservation reservation,
+    std::function<int64_t()> wallClockMs) {
+  validate(call);
+  auto expected = intent(call, reservation);
+  Attempt attempt{copy, std::move(read), names, std::move(call), std::move(reservation),
+      std::move(expected), std::move(wallClockMs)};
+  co_await attempt.copyPending();
+  KJ_REQUIRE(attempt.firstFileMs > 0, "restore is already active");
+  co_return attempt.firstFileMs;
+}
+
+kj::Promise<Database> restore(RestoreIO& io, RestoreCopy& copy, RestoreActivation& activation,
+    state::NamespaceReader& names, RestoreCall call, std::function<int64_t()> wallClockMs) {
+  validate(call);
   auto reservation = co_await io.reserve(call);
   auto expected = intent(call, reservation);
-  Attempt attempt{copy, activation, names, std::move(call), std::move(reservation), std::move(expected),
-      std::move(wallClockMs)};
-  co_return co_await attempt.settle();
+  auto read = [&activation](std::string tenant) { return activation.live(std::move(tenant)); };
+  Attempt attempt{copy, std::move(read), names, std::move(call), std::move(reservation),
+      std::move(expected), std::move(wallClockMs)};
+  co_return co_await attempt.settle(activation);
 }
 
 }  // namespace coworkerd::data
