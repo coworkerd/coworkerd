@@ -550,7 +550,15 @@ void compete() {
   check(winner == duplicate.manifest && duplicate.content.size() == edit.content.size(), "retry changed version");
   p.source.variables.push_back({"TEST", "text", "new"});
   auto different = p.make();
-  refused([&] { stage(different, winner); }, "overwrote a competing version", true);
+  auto collision = kj::runCatchingExceptions([&] { stage(different, winner); });
+  auto& conflict = KJ_REQUIRE_NONNULL(collision);
+  check(isWriteConflict(conflict) && isVersionConflict(conflict), "missing version conflict");
+  auto closing = winner;
+  closing.status = "deleting";
+  auto closed = kj::runCatchingExceptions([&] { stage(different, closing); });
+  check(!isVersionConflict(KJ_REQUIRE_NONNULL(closed)), "new version suggested for a closing tenant");
+  auto capped = std::get<TenantRefusal>(different.propose(winner, winner.quotas.packageBytes + 1));
+  check(capped.status == 422 && capped.code == "QUOTA_EXCEEDED", "version collision hid quota");
 
   auto lowered = winner;
   lowered.workers["app"].versions = {{"older", {std::string(64, 'c'), 4}}};
