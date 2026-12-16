@@ -401,6 +401,30 @@ void cancelledOrphan(kj::WaitScope& wait) {
         "retried an unproven orphan mark or skipped a confirmed one");
   }
 }
+
+void pendingSystemMapping(kj::WaitScope& wait) {
+  Removal tool(wait, MemberFeatures::TOOL, DEFAULT_TENANT);
+  auto& o = tool.o;
+  o.failAbort = true;
+  failed(wait, tool.remove.removeNamespace(DEFAULT_TENANT, Record::DATABASE, db, 30));
+  o.failAbort = false;
+  auto local = o.local;
+  local.role = MemberFeatures::CONTROL_PLANE;
+  BucketWriter<Objects> api(o, o.marker, local, {"entry.test", {}, 60000, ManifestLimits{}.encodedBytes,
+      [] { return true; }, [](Record) -> kj::Promise<void> { co_return; }});
+  api.check().wait(wait);
+  BucketRemoval maintenance(api);
+  auto retire = [&] { return maintenance.retireNamespace({db, 30}, 10, 20, 30); };
+  auto before = o.data;
+  maintenance.resumeNamespace(db).wait(wait);
+  retire().wait(wait);
+  check(o.data == before && !o.uploads.empty(), "control plane purged a mapped system id");
+  tool.remove.resumeNamespace(db).wait(wait);
+  retire().wait(wait);
+  auto head = api.read(DEFAULT_TENANT).wait(wait);
+  check(head && head->status == "active" && head->databases.empty() && !o.data.contains(reg) &&
+      !o.data.contains(mark) && o.uploads.empty(), "failed to retire a tool-released id");
+}
 }  // namespace
 
 int main() try {
@@ -414,6 +438,7 @@ int main() try {
   retirement(wait);
   interruptedOrphan(wait);
   cancelledOrphan(wait);
+  pendingSystemMapping(wait);
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';

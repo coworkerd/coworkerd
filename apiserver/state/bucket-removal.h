@@ -59,7 +59,9 @@ public:
       }
       if (!(co_await names.deleted(id))) {
         auto head = co_await names.tenants.read(owner);
-        if (!head || !deleting(*head, *record)) co_return;
+        if (!head) co_return;
+        auto entry = mapping(*head, *record);
+        if (!entry || (head->status != "deleting" && entry->status != "deleting")) co_return;
       }
       co_await state::deleteNamespace(names, *record, now);
     });
@@ -69,8 +71,20 @@ public:
   // including if the registration disappeared after a lost DELETE reply.
   kj::Promise<void> retireNamespace(state::NamespaceDeletion mark, uint64_t recheckMs,
       uint64_t partnerWaitMs, uint64_t leaseMs) {
-    return request([mark = std::move(mark), keep = state::namespaceKeepMs(recheckMs, partnerWaitMs, leaseMs)]
-        (Names& names) { return state::sweepNamespace(names, mark, Writer::nowUnixMs(), keep); });
+    auto keep = state::namespaceKeepMs(recheckMs, partnerWaitMs, leaseMs);
+    return request([this, mark = std::move(mark), keep](Names& names) -> kj::Promise<void> {
+      if (writer.servesApi()) {
+        auto record = co_await names.registration(mark.namespaceId);
+        if (record && record->tenantId == DEFAULT_TENANT) {
+          // Only the tool can release this mapping. Let the explicit pass
+          // continue to the next id while the tool finishes its deletion.
+          auto head = co_await names.tenants.read(DEFAULT_TENANT);
+          requireStorage(head.has_value(), "system tenant unavailable during retirement");
+          if (mapping(*head, *record)) co_return;
+        }
+      }
+      co_await state::sweepNamespace(names, mark, Writer::nowUnixMs(), keep);
+    });
   }
 
   // One outstanding orphan per maintenance driver. The driver owns the
@@ -123,20 +137,18 @@ private:
   std::optional<Pending> pending;
   bool busy = false;
 
-  static bool deleting(const state::Manifest& head, const Record& record) {
-    auto matches = [&](const ManifestNamespace& entry) {
-      return entry.id == record.namespaceId && entry.shards == record.shards &&
-          (head.status == "deleting" || entry.status == "deleting");
+  static const ManifestNamespace* mapping(const state::Manifest& head, const Record& record) {
+    auto matches = [&](const ManifestNamespace& entry, Record::Kind kind) {
+      if (entry.id != record.namespaceId) return false;
+      requireStorage(record.kind == kind && entry.shards == record.shards, "inconsistent namespace mapping");
+      return true;
     };
-    if (record.kind == Record::DATABASE) {
-      for (const auto& [name, entry]: head.databases)
-        if (matches(entry)) return true;
-    } else {
-      for (const auto& [worker, value]: head.workers)
-        for (const auto& [name, entry]: value.namespaces)
-          if (matches(entry)) return true;
-    }
-    return false;
+    for (const auto& [name, entry]: head.databases)
+      if (matches(entry, Record::DATABASE)) return &entry;
+    for (const auto& [worker, value]: head.workers)
+      for (const auto& [name, entry]: value.namespaces)
+        if (matches(entry, Record::CLASS)) return &entry;
+    return nullptr;
   }
 
   kj::Promise<void> tenant(std::string id, uint64_t started, bool resume) {
