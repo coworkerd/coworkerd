@@ -789,8 +789,17 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   auto key = databasePrefix(expected->db());
   auto& writer = *streams.at(key);
   KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
-      writer.child.expired() && !writer.requests && writer.relays.use_count() == 1 &&
-      writer.leased(), "owner still bound or unavailable");
+      !writer.requests && writer.relays.use_count() == 1 && writer.leased(), "owner still bound or unavailable");
+  if (auto process = writer.child.lock()) {
+    // An idle home sent a CLOSE for each open database on the same
+    // live process. The reservation detached only the root. Require
+    // this facet's own completed CLOSE before retiring its ledger.
+    KJ_REQUIRE(bool(writer.parent) && writer.root().opening->detached->load(std::memory_order_acquire) &&
+        !process->ending, "owner still bound or unavailable");
+    KJ_REQUIRE(process->connection->detachClosed(expected->route()), "facet still attached to the active home");
+    writer.child.reset();
+    expected->detached->store(true, std::memory_order_release);
+  }
   if (writer.retired) co_return *writer.retired;
   // Eviction cannot discard an unresolved clear or let a replacement
   // process reuse a name while permanent marks remain outstanding.
