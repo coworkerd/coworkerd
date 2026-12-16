@@ -115,7 +115,45 @@ public:
   // Returns true at end of pass. On a scheduler error, keep progress
   // past the failed object. The next full pass retries the untouched hint.
   // The source and scanner must outlive the pending call.
-  kj::Promise<bool> scan(AlarmSource& source, Schedule schedule, size_t maxPages = 1) {
+  template <typename Fn>
+    requires std::invocable<Fn&, const std::string&, const std::string&, uint32_t, uint64_t,
+                 const std::string&, uint64_t> &&
+             std::is_void_v<std::invoke_result_t<Fn&, const std::string&, const std::string&,
+                 uint32_t, uint64_t, const std::string&, uint64_t>>
+  kj::Promise<bool> scan(AlarmSource& source, Fn schedule, size_t maxPages = 1) {
+    return scanImpl(source, std::move(schedule), maxPages);
+  }
+
+  // Bind source to this invocation's database-zero observation. Accept
+  // synchronously checks the same opening, local SQL revision, owner and
+  // cut, including when the uploaded commit did not change. A queued fire
+  // must repeat that check at delivery. False or failure permits retry.
+  // Reconcile only against a confirmed position via reconcileHints.
+  kj::Promise<bool> fire(AlarmSource& source, ColdWake wake,
+      std::function<uint64_t()> nowUnixMs, Accept accept) {
+    KJ_REQUIRE(nowUnixMs != nullptr && accept != nullptr, "missing cold alarm callback");
+    if (wake.shard != shard.number || wake.term != term || wake.tenant != registration.tenantId ||
+        !objectOnShard(wake.object, shard, registration.shards) ||
+        wake.dueUnixMs > nowUnixMs() || !current(source)) co_return false;
+
+    auto sql = co_await source.readAlarm(wake.object, term);
+    if (!current(source) || !source.cutAnswered(wake.object, term)) co_return false;
+    if (!(co_await store.latestForWake(shard, term, source))) co_return false;
+
+    const auto action = sql.dueUnixMs && *sql.dueUnixMs <= nowUnixMs() ? Action::FIRE : Action::NOT_DUE;
+    if (!current(source) || !source.cutAnswered(wake.object, term)) co_return false;
+    co_return accept(wake, sql, action);
+  }
+
+private:
+  HintStore& store;
+  state::NamespaceRegistration registration;
+  Shard shard;
+  Term term;
+  WakeScanCursor cursor;
+  bool scanning = false;
+
+  kj::Promise<bool> scanImpl(AlarmSource& source, Schedule schedule, size_t maxPages) {
     KJ_REQUIRE(!scanning && schedule != nullptr && maxPages > 0, "invalid cold scan");
     scanning = true;
     KJ_DEFER(scanning = false);
@@ -134,38 +172,6 @@ public:
     }
     co_return done;
   }
-
-  // Bind source to this invocation's database-zero observation. Accept
-  // synchronously checks the same opening, local SQL revision, owner and
-  // cut, including when the uploaded commit did not change. A queued fire
-  // must repeat that check at delivery. False or failure permits retry.
-  // Reconcile only against a confirmed position via reconcileHints.
-  kj::Promise<bool> fire(AlarmSource& source, ColdWake wake,
-      std::function<uint64_t()> nowUnixMs, Accept accept) {
-    KJ_REQUIRE(nowUnixMs != nullptr && accept != nullptr, "missing cold alarm callback");
-    if (wake.shard != shard.number || wake.term != term || wake.tenant != registration.tenantId ||
-        !objectOnShard(wake.object, shard, registration.shards) ||
-        wake.dueUnixMs > nowUnixMs() || !current(source)) co_return false;
-
-    auto sql = co_await source.readAlarm(wake.object, term);
-    if (!current(source) || !source.cutAnswered(wake.object, term)) co_return false;
-    if (!(co_await store.latest(shard, term))) {
-      source.noteAuthorityLost(shard, term, store.namespaceDeleted(shard.namespaceId));
-      co_return false;
-    }
-
-    const auto action = sql.dueUnixMs && *sql.dueUnixMs <= nowUnixMs() ? Action::FIRE : Action::NOT_DUE;
-    if (!current(source) || !source.cutAnswered(wake.object, term)) co_return false;
-    co_return accept(wake, sql, action);
-  }
-
-private:
-  HintStore& store;
-  state::NamespaceRegistration registration;
-  Shard shard;
-  Term term;
-  WakeScanCursor cursor;
-  bool scanning = false;
 
   bool current(const AlarmSource& source) const {
     auto revoked = store.sharedRevocations();

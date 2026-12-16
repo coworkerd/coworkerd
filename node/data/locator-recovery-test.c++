@@ -1,4 +1,5 @@
 #include "locator-recovery.h"
+#include "../catalog/namespace-owner.h"
 
 #include <cstdio>
 #include <iterator>
@@ -213,10 +214,12 @@ struct ColdStore final: HintStore {
   std::shared_ptr<NamespaceRevocations> revoked = std::make_shared<NamespaceRevocations>();
   std::set<std::string> names;
   std::vector<std::string> requests;
+  Shard expected = shard;
   bool winner = true, deleted = false;
   unsigned probes = 0;
   std::function<kj::Promise<void>()> onList = [] { return kj::READY_NOW; };
   std::function<kj::Promise<void>()> onLatest = [] { return kj::READY_NOW; };
+  std::function<kj::Promise<void>()> afterLoss = [] { return kj::READY_NOW; };
 
   std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return revoked; }
   bool namespaceDeleted(const std::string&) const override { return deleted; }
@@ -241,18 +244,33 @@ struct ColdStore final: HintStore {
   }
 
   kj::Promise<bool> latest(Shard scope, Term term) override {
-    expect(scope == shard && term == acquired, "checked clue term");
+    return check(std::move(scope), term, nullptr);
+  }
+  kj::Promise<bool> latestForWake(Shard scope, Term term, AlarmSource& observer) override {
+    return check(std::move(scope), term, &observer);
+  }
+  kj::Promise<bool> check(Shard scope, Term term, AlarmSource* observer) {
+    expect(scope == expected && term == acquired, "checked clue term");
     ++probes;
     co_await onLatest();
-    co_return winner;
+    if (!winner || deleted) {
+      loseAuthority(scope, term, deleted, observer);
+      co_await afterLoss();
+      co_return false;
+    }
+    co_return true;
   }
 };
 
 // One per firing. A local setter may race the read and need not have
 // advanced the last uploaded commit, even if it sets the same time.
 struct ColdSource final: AlarmSource {
-  explicit ColdSource(ColdStore& store): store(store) {}
+  explicit ColdSource(ColdStore& store, Shard scope = shard, Object object = root.object)
+      : store(store), expected(std::move(scope)), target(std::move(object)) {}
   ColdStore& store;
+  Shard expected;
+  Object target;
+  coworkerd::catalog::NamespaceDispatch* dispatch = nullptr;
   AlarmState sql{12, 20, false};
   bool owner = true, cut = true, lost = false, deletion = false;
   unsigned reads = 0, revision = 1, observed = 0;
@@ -260,20 +278,22 @@ struct ColdSource final: AlarmSource {
 
   std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return store.revoked; }
   bool stillOwner(const Shard& scope, Term term) const override {
-    return owner && scope == shard && term == acquired;
+    return owner && scope == expected && term == acquired;
   }
   bool cutAnswered(const Object& object, Term term) const override {
-    return cut && object == root.object && term == acquired;
+    return cut && object == target && term == acquired;
   }
   void noteAuthorityLost(const Shard& scope, Term term, bool erased) override {
-    expect(scope == shard && term == acquired, "revoked a different shard");
+    expect(scope == expected && term == acquired, "revoked a different shard");
+    expect(store.revoked->isRevoked(scope, term), "notified before shared revocation");
+    if (erased && dispatch) dispatch->noticeDeletion(scope.namespaceId);
     lost = true;
     deletion = erased;
     owner = false;
   }
   kj::Promise<AlarmState> readAlarm(Object object, Term term) override {
     ++reads;
-    expect(object == root.object && term == acquired, "opened wrong database");
+    expect(object == target && term == acquired, "opened wrong database");
     observed = revision;
     auto result = sql;
     co_await onRead();
@@ -344,6 +364,7 @@ void coldSchedule(kj::WaitScope& wait) {
   f.store.names = bucket.names;
   f.store.names.insert(key(AlarmHint{shard, sibling.objectId, {1, 1}, 9, 120}));
   f.store.names.insert(key(AlarmHint{shard, std::string(64, '0'), {1, 1}, 1, 0}));
+  // Deliberately unrecognized. The scanner must skip future key types.
   f.store.names.insert(alarmsPrefix(shard) + "unknown");
   const auto before = f.store.names;
   for (size_t i = 0; i < before.size(); ++i) {
@@ -461,6 +482,129 @@ void coldSql(kj::WaitScope& wait) {
       "clock rollback during authority check");
 }
 
+template <typename Fn>
+concept ColdScheduler = requires(ColdAlarms& alarms, AlarmSource& source, Fn fn) {
+  alarms.scan(source, fn);
+};
+static_assert(ColdScheduler<ColdAlarms::Schedule>);
+static_assert(!ColdScheduler<decltype([](auto&&...) { return kj::Promise<void>(kj::READY_NOW); })>);
+
+namespace catalog = coworkerd::catalog;
+namespace state = coworkerd::state;
+
+// Use the real dispatch and a one-tenant catalog. A suspended class still
+// owns its shards and pins its tenant until the deletion is observed.
+struct CacheSource final: catalog::CatalogSource, state::NamespaceReader {
+  uint64_t monotonicMs() const override { return 1; }
+  kj::Promise<std::optional<state::Manifest>> read(std::string tenant) override {
+    state::Manifest m{};
+    m.tenantId = tenant;
+    m.status = "active";
+    m.writer = "0000000000000001";
+    m.revision = 1;
+    m.computation[0] = 1;
+    if (tenant == "blue") m.workers["work"].namespaces["Count"] = {shard.namespaceId, 1, "active", 1024};
+    co_return m;
+  }
+  kj::Promise<std::optional<Registration>> registration(std::string id) override {
+    expect(id == shard.namespaceId, "unrelated namespace");
+    co_return ::registration;
+  }
+  kj::Promise<bool> deleted(std::string) override { return false; }
+  kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) override {
+    co_return std::vector<state::CodeObject>{};
+  }
+  kj::Promise<std::optional<state::Claim>> latest(std::string) override {
+    KJ_FAIL_REQUIRE("unexpected hostname lookup");
+  }
+  bool matchesDefinition(const state::Manifest& m, const state::CodeObject& o) const override {
+    return state::matchesDefinition(m, o);
+  }
+  catalog::Tenant selectRoute(std::string_view, std::string_view,
+      std::span<const catalog::Tenant>) const override {
+    KJ_FAIL_REQUIRE("unexpected route lookup");
+  }
+};
+
+void cancelledDeletion(kj::WaitScope& wait) {
+  ColdCase f;
+  CacheSource storage;
+  state::ManifestContentGraph graph;
+  catalog::TenantCatalog tenants(storage, {1, 8, 100, 10, 100, 1}, "base.test", graph);
+  catalog::NamespaceDispatch dispatch(storage, tenants, *f.store.revoked);
+  f.source.dispatch = &dispatch;
+  Shard adjacent{shard.namespaceId, 4};
+  Object object{shard.namespaceId, "0000000000000004" + std::string(48, 'b')};
+  for (auto scope: {shard, adjacent}) {
+    auto adopted = dispatch.adopt(scope, acquired, [] { return true; }).wait(wait);
+    expect(std::holds_alternative<catalog::NamespaceOwner>(adopted), "blue failed to adopt shard");
+  }
+  auto full = tenants.byId("red").wait(wait);
+  expect(std::holds_alternative<catalog::LookupError>(full) &&
+      std::get<catalog::LookupError>(full) == catalog::LookupError::CACHE_FULL, "blue did not pin last slot");
+
+  // A second adapter intentionally has no local indication of deletion.
+  ColdStore other;
+  other.revoked = f.store.revoked;
+  other.expected = adjacent;
+  ColdSource source(other, adjacent, object);
+  ColdAlarms scanner(other, registration, adjacent, acquired);
+  auto hold = kj::newPromiseAndFulfiller<void>();
+  other.onLatest = [&] { return kj::mv(hold.promise); };
+  bool offered = false;
+  auto parallel = scanner.fire(source, {object, 4, acquired, "blue", 0}, [] { return 40; },
+      [&](auto&, auto&, auto) { offered = true; return true; });
+  expect(!parallel.poll(wait) && other.probes == 1, "missing adjacent firing");
+
+  f.store.onLatest = [&] { f.store.deleted = true; return kj::READY_NOW; };
+  f.store.afterLoss = []() -> kj::Promise<void> { return kj::NEVER_DONE; };
+  {
+    auto pending = f.attempt();
+    expect(!pending.poll(wait) && f.store.revoked->isNamespaceDeleted(shard.namespaceId),
+        "lost discovery barrier");
+    expect(f.source.deletion, "notification waited for negative reply");
+  }
+  expect(std::holds_alternative<catalog::Tenant>(tenants.byId("red").wait(wait)),
+      "deletion retained blue pin after cancellation");
+  hold.fulfiller->fulfill();
+  expect(!parallel.wait(wait) && !offered && !f.offered, "deletion dispatched on adjacent shard");
+}
+
+void minimumFirst(kj::WaitScope& wait) {
+  ColdCase f;
+  uint64_t commit = 0;
+  for (auto time: {15u, 120u, 90u}) {
+    f.store.names.insert(key(AlarmHint{shard, root.object.objectId, acquired, ++commit, time}));
+  }
+  for (unsigned i = 1; i <= 3; ++i) {
+    expect(f.scanner.scan(f.source, f.scheduler()).wait(wait) == (i == 3) &&
+        f.scheduled.size() == (i == 3), "split hint scheduled before completion");
+  }
+  f.source.sql.dueUnixMs = f.now = 15;
+  expect(f.scheduled[0].dueUnixMs == 15 && f.attempt(f.scheduled[0]).wait(wait) &&
+      f.fired == std::vector<uint64_t>{15}, "lost first minimum on split pages");
+}
+
+void midPassFailure(kj::WaitScope& wait) {
+  ColdCase f;
+  Object last{shard.namespaceId, "0000000000000803" + std::string(48, 'c')};
+  for (auto& object: {root.object, sibling, last}) {
+    f.store.names.insert(key(AlarmHint{shard, object.objectId, acquired, 1, 50}));
+  }
+  expect(!f.scanner.scan(f.source, f.scheduler()).wait(wait), "ended before second page");
+  auto refuse = [](auto&&...) { KJ_FAIL_REQUIRE("scheduler rejected A"); };
+  rejects([&] { f.scanner.scan(f.source, refuse).wait(wait); }, "lost scheduler failure mid-pass");
+  f.store.onList = []() -> kj::Promise<void> { KJ_FAIL_REQUIRE("one failed LIST"); };
+  rejects([&] { f.scanner.scan(f.source, f.scheduler()).wait(wait); }, "lost LIST failure");
+  f.store.onList = [] { return kj::READY_NOW; };
+  expect(f.scanner.scan(f.source, f.scheduler()).wait(wait) && f.scheduled.size() == 2 &&
+      f.scheduled[0].object == sibling && f.scheduled[1].object == last &&
+      f.store.requests.at(2) == f.store.requests.at(3), "replayed failed A before B");
+  expect(f.scanner.scan(f.source, f.scheduler(), 3).wait(wait) && f.scheduled.size() == 5 &&
+      f.scheduled[2].object == root.object, "next pass skipped rejected A");
+}
+
+
 void coldRaces(kj::WaitScope& wait) {
   for (bool duringRead: {false, true}) {
     for (unsigned i = 0; i < 5; ++i) {
@@ -490,7 +634,11 @@ void coldRaces(kj::WaitScope& wait) {
     };
     expect(!f.attempt().wait(wait) && !f.offered && f.source.lost && f.source.deletion == deletion,
         "missing shared authority loss");
-    expect(!f.attempt().wait(wait) && f.source.reads == 1, "reopened a revoked database");
+    ColdSource fresh(f.store);
+    auto retry = f.scanner.fire(fresh, wake, [] { return 40; }, [](auto&, auto&, auto) { return true; });
+    expect(f.store.revoked->isRevoked(shard, acquired) &&
+        f.store.revoked->isNamespaceDeleted(shard.namespaceId) == deletion &&
+        !retry.wait(wait) && fresh.reads == 0, "reopened a revoked database");
   }
   for (bool duringRead: {false, true}) {
     ColdCase f;
@@ -515,6 +663,9 @@ int main() try {
   coldBinding(wait);
   coldSql(wait);
   coldRaces(wait);
+  cancelledDeletion(wait);
+  minimumFirst(wait);
+  midPassFailure(wait);
 } catch (const kj::Exception& error) {
   std::fprintf(stderr, "%s\n", error.getDescription().cStr());
   return 1;

@@ -220,11 +220,16 @@ public:
     co_return co_await checkLatest(std::move(shard), term, /*revokeIfOwnTermAbsent=*/false);
   }
 
-  kj::Promise<bool> checkLatest(Shard shard, Term term, bool revokeIfOwnTermAbsent) {
+  kj::Promise<bool> latestForWake(Shard shard, Term term, AlarmSource& observer) override {
+    return checkLatest(std::move(shard), term, true, &observer);
+  }
+
+  kj::Promise<bool> checkLatest(Shard shard, Term term, bool revokeIfOwnTermAbsent,
+      AlarmSource* observer = nullptr) {
     validateShard(shard);
     validateReadTerm(term);
     if (co_await store.exists(state::key(state::NamespaceKey{shard.namespaceId, true}))) {
-      revocations->revokeNamespaceDeleted(shard.namespaceId);
+      loseAuthority(shard, term, true, observer);
       co_return false;
     }
     const auto ownKey = key(EpochKey{shard, term.number, EpochKey::TERM});
@@ -234,7 +239,7 @@ public:
       // on the shared registry so paused dispatches stop. Candidate probes
       // (`probeCandidateLatest()`) return false without revoking the uncreated term.
       if (revokeIfOwnTermAbsent) {
-        revocations->revokeTerm(shard, term);
+        loseAuthority(shard, term, false, observer);
       }
       co_return false;
     }
@@ -253,7 +258,7 @@ public:
         if (!parsed) continue;
         if (const auto* epoch = std::get_if<EpochKey>(&*parsed)) {
           if (epoch->shard == shard && epoch->number > term.number) {
-            revocations->revokeTerm(shard, term);
+            loseAuthority(shard, term, false, observer);
             co_return false;
           }
         }
@@ -663,6 +668,20 @@ bool NamespaceRevocations::isRevoked(const Shard& shard, Term term) const {
   std::lock_guard lock(mutex);
   return deletedNamespaces.contains(shard.namespaceId) ||
       revokedTerms.contains(std::make_tuple(shard.namespaceId, shard.number, term.generation, term.number));
+}
+
+kj::Promise<bool> HintStore::latestForWake(Shard, Term, AlarmSource&) {
+  KJ_FAIL_REQUIRE("missing cold wake authority observer");
+}
+
+void HintStore::loseAuthority(const Shard& shard, Term term, bool deleted, AlarmSource* observer) {
+  auto registry = sharedRevocations();
+  KJ_REQUIRE(registry != nullptr, "missing hint revocation registry");
+  if (deleted) registry->revokeNamespaceDeleted(shard.namespaceId);
+  else registry->revokeTerm(shard, term);
+  // The registry lock is released. Deletion can now synchronously call
+  // NamespaceDispatch::noticeDeletion, which also updates this registry.
+  if (observer) observer->noteAuthorityLost(shard, term, deleted);
 }
 
 kj::Promise<bool> HintStore::probeCandidateLatest(Shard shard, Term term) {

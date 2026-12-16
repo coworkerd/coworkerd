@@ -29,6 +29,7 @@
 namespace coworkerd::data {
 
 class NamespaceRevocations;
+class AlarmSource;
 
 // Fakes delay one create or delete across a term change. Each name is
 // immutable. Its body carries only the format number. A create that finds
@@ -42,6 +43,10 @@ public:
   // Revokes the namespace on `.deleted`, and revokes `term` on the shared registry
   // whenever a higher term exists OR the acquired term is absent from the bucket (§10).
   virtual kj::Promise<bool> latest(Shard, Term) = 0;
+  // A cold firing also owns a catalog pin. Notify its source in the same
+  // turn as discovery, before cancellation can discard the negative reply.
+  // Adapters without synchronous notification cannot authorize a firing.
+  virtual kj::Promise<bool> latestForWake(Shard, Term, AlarmSource&);
   // Candidate-term probe before a term's create has landed (§6.1): revokes on
   // `.deleted` or a strictly higher term, but returns false WITHOUT revoking
   // `term` when `term` itself is not yet present. Default delegates to latest().
@@ -58,6 +63,9 @@ public:
   // ObjectStore adapter; operations enforce that AlarmSource shares the exact
   // same NamespaceRevocations instance across adapters and dispatch (§10).
   virtual std::shared_ptr<NamespaceRevocations> sharedRevocations() const;
+
+protected:
+  void loseAuthority(const Shard&, Term, bool deleted, AlarmSource* observer);
 };
 
 // Shared namespace-deletion and lost-term authority revocation state shared
