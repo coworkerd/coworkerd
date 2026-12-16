@@ -5,6 +5,10 @@
 
 namespace coworkerd::control {
 
+// A competing definition under the submitted label is the only conflict
+// for which the CLI may automatically select a new label.
+bool isVersionConflict(const kj::Exception&);
+
 // A single version from readDeploymentManifest and readDeploymentCode. The
 // unpacker's file names never enter a store request. Keep the result while
 // re-planning after a competing write, even after removing the input files.

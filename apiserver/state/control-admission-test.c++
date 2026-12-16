@@ -36,6 +36,9 @@ void joins(kj::WaitScope& wait) {
       "ordinary address reader");
   check(body == R"({"instance":"host:1","addresses":["entry.test","::1"],"clusterId":")" + o.marker.clusterId +
       R"(","role":"control-plane","memberId":")" + id + R"(","knownFeatures":["known","other"]})", "wrong identity");
+  auto extended = parseControlPlaneRecord(body.substr(0, body.size() - 1) + R"(,"future":{"enabled":true}})");
+  check(extended && extended->instance == record->instance && extended->addresses == record->addresses,
+      "unknown member field hid the address");
   check(api.registrationKey() == name && o.count("list " + featuresPrefix()) == 2 &&
       o.count("write " + name) == 1 && o.data.size() == 4, "startup and admission rounds");
   // Joining as a reader does not entitle an old writer to erase a field.
@@ -93,7 +96,7 @@ void startup(kj::WaitScope& wait) {
 }
 
 void replies(kj::WaitScope& wait) {
-  for (const std::string reason: {"same", "missing", "different", "unmarked", "stop"}) {
+  for (const std::string reason: {"same", "missing", "different", "no-features", "unmarked", "stop"}) {
     Objects o(MemberFeatures::CONTROL_PLANE);
     o.data[marker] = encodeBucket(o.marker);
     Admission api(o, local, address);
@@ -101,6 +104,12 @@ void replies(kj::WaitScope& wait) {
       if (reason == "stop") { api.stop(); return; }
       if (reason == "missing") o.data.erase(k);
       if (reason == "different") o.data[k] += ' ';
+      if (reason == "no-features") {
+        // The address still works, but this cannot confirm our advertised capabilities.
+        auto& bytes = o.data.at(k);
+        bytes.erase(bytes.find(R"(,"knownFeatures":)"));
+        bytes += '}';
+      }
       auto lost = storageFailure(kj::Exception::Type::FAILED, kj::str("registration reply failed"));
       if (reason != "unmarked") markWriteOutcomeUnknown(lost);
       kj::throwFatalException(kj::mv(lost));
@@ -112,6 +121,11 @@ void replies(kj::WaitScope& wait) {
       failed(wait, api.refresh());
       check(api.isStopped() && !api.active(), "admitted after loss");
       failed(wait, api.refresh());
+    }
+    if (reason == "no-features") {
+      auto record = parseControlPlaneRecord(o.data.at(name));
+      check(record && record->instance == address.instance &&
+          record->addresses == std::vector<std::string>{"entry.test", "[::1]"}, "address needs knownFeatures");
     }
     check(o.count("write " + name) == 1 && o.count("get " + name) ==
         (reason == "unmarked" || reason == "stop" ? 0 : 1), "wrong registration reconciliation");

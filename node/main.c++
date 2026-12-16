@@ -8741,7 +8741,7 @@ public:
       co_return;
     }
     const auto tenant = path.substr(0, slash), database = path.substr(slash + 1);
-    if (!coworkerd::tenantName(tenant) || !coworkerd::tenantName(database)) {
+    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database)) {
       co_await sendJson(response, 400, "Bad Request",
           "{\"code\":\"INVALID_REQUEST\",\"reason\":\"a tenant and a database are named [a-z0-9][a-z0-9-]{0,62}\"}");
       co_return;
@@ -9975,7 +9975,7 @@ kj::Promise<DurableDispatch::Received> receivePeerObject(ServerCore& server, Dur
   // The shard owner's catalog selects the class. This build can serve peers that send older class hints.
   if (!request.target.database.empty()) {
     request.target.tenant = coworkerd::tenantOf(request.workerId);
-    KJ_REQUIRE(coworkerd::tenantName(request.target.database) &&
+    KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
             request.target.className == coworkerd::DATABASE_CLASS_NAME,
         "invalid remote database call: the database's name or class");
     if (request.target.alarmAtUnixMs == 0) {
@@ -10762,7 +10762,7 @@ public:
       request.target.database = call.getDatabase().cStr();
       if (!request.target.database.empty()) {
         request.target.tenant = coworkerd::tenantOf(workerId);
-        KJ_REQUIRE(coworkerd::tenantName(request.target.database) &&
+        KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
                 request.target.className == coworkerd::DATABASE_CLASS_NAME,
             "invalid database call: the database's name or class");
         const auto* space = server.database(request.target.tenant, request.target.database);

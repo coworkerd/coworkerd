@@ -22,6 +22,9 @@ struct TrialResult {
   // Operator diagnostics can include addresses. Do not forward to tenants.
   std::string record;
   std::optional<TenantRefusal> refusal;
+  // Only the matched node's verdict can supply the public load diagnostic.
+  std::string category, message;
+  bool loaded = false;  // Unchanged pointers and asset-only versions skip loading.
 };
 
 // The target is a stored definition, including the directory digest. The

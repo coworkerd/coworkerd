@@ -309,7 +309,7 @@ TenantManifest decodeTenantManifest(const std::string& bytes) {
       KJ_REQUIRE(databases.isObject(), "databases is an object");
       for (auto entry : databases.getObject()) {
         const std::string name = entry.getName().cStr();
-        KJ_REQUIRE(deploymentSafeName(name) && tenantName(name), "invalid database name");
+        KJ_REQUIRE(deploymentSafeName(name) && apiName(name), "invalid database name");
         auto record = entry.getValue();
         ManifestNamespace item;
         item.id = string(record, "id");

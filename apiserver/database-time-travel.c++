@@ -366,7 +366,7 @@ kj::Promise<ApiAnswer> DatabaseTimeTravel::start(std::string tenant, std::string
     };
     auto intent = std::make_shared<Intent>(); intent->tenant = tenant; intent->sourceDatabase = database;
     intent->name = text("name"); intent->operationId = text("operationId");
-    if (!tenantName(intent->name) || !operation(intent->operationId)) refuse(400, "INVALID_REQUEST", "invalid destination name or operationId (16-128 alphanumeric/hyphen characters)");
+    if (!apiName(intent->name) || !operation(intent->operationId)) refuse(400, "INVALID_REQUEST", "invalid destination name or operationId (16-128 alphanumeric/hyphen characters)");
     std::map<std::string, std::string> selector;
     for (const auto* name : {"bookmark", "timestamp"}) if (!json::field(root, name).isNull()) selector[name] = text(name);
     if (selector.size() != 1) refuse(400, "INVALID_REQUEST", "restore requires exactly one bookmark or timestamp");

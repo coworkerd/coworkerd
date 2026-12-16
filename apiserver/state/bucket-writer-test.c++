@@ -649,8 +649,8 @@ void systemSetup(kj::WaitScope& wait) {
   const auto id = key(TenantIdKey{"default", false});
   const auto first = key(ManifestKey{"default", 1});
   const auto hint = key(ManifestKey{"default", {}});
-  for (const std::string mode: {"fresh", "resume", "lost", "absent", "unreadable", "failed", "api", "marker",
-      "fence", "taken", "marked", "confirmed", "interrupt", "postcheck"}) {
+  for (const std::string mode: {"fresh", "resume", "lost", "absent", "unreadable", "api", "marker",
+      "fence", "taken", "marked", "registration-refused", "manifest-refused", "confirmed", "interrupt", "postcheck"}) {
     Objects o(MemberFeatures::TOOL);
     Reservation reserved(o);
     integration::SetupStore<Objects> setup(o, reserved);
@@ -660,7 +660,10 @@ void systemSetup(kj::WaitScope& wait) {
     if (mode == "api") member.role = MemberFeatures::CONTROL_PLANE;
     Writer init(o, o.marker, member, options(o));
     init.check().wait(wait);
-    if (mode == "resume") o.data[id] = encodeRegistration(TenantRegistration{"default", 37});
+    // A resumed setup already has its reservation. Refusing revision one
+    // must leave that reservation and the bucket marker untouched.
+    if (mode == "resume" || mode == "manifest-refused")
+      o.data[id] = encodeRegistration(TenantRegistration{"default", 37});
     if (mode == "marked") o.data[key(TenantIdKey{"default", true})] =
         encodeDeletion(TenantDeletion{"default", 50});
     if (mode == "marker") o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
@@ -669,21 +672,26 @@ void systemSetup(kj::WaitScope& wait) {
         if (mode == "fence") o.writerAllowed = false;
         if (mode == "absent") o.data.erase(k);
         if (mode == "unreadable") o.beforeRead = [](auto) { failStorage("cannot inspect reservation"); };
-        if (mode == "lost" || mode == "absent" || mode == "unreadable" || mode == "failed") {
+        if (mode == "lost" || mode == "absent" || mode == "unreadable") {
           auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("reservation failed"));
-          if (mode != "failed") markWriteOutcomeUnknown(error);
+          markWriteOutcomeUnknown(error);
           kj::throwFatalException(kj::mv(error));
         }
       }
       if (k == first && (mode == "confirmed" || mode == "interrupt")) {
         if (mode == "interrupt") o.beforeRead = [](auto) { failStorage("interrupted confirmation"); };
-        failStorage("lost after first manifest");
+        auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost after first manifest"));
+        markWriteOutcomeUnknown(error);
+        kj::throwFatalException(kj::mv(error));
       }
       if (k.starts_with(changesPrefix()) && mode == "postcheck")
         o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
     };
+    const auto before = o.data;
     o.beforeCreate = [&](auto k) {
       if (mode == "taken" && k == first) seed(o, "default");
+      if ((mode == "registration-refused" && k == id) || (mode == "manifest-refused" && k == first))
+        failStorage("create refused");
     };
     if (mode == "fresh" || mode == "resume" || mode == "lost" || mode == "confirmed") {
       init.initializeSystemTenant().wait(wait);
@@ -711,6 +719,12 @@ void systemSetup(kj::WaitScope& wait) {
     auto failure = kj::runCatchingExceptions([&] { init.initializeSystemTenant().wait(wait); });
     KJ_REQUIRE(failure != kj::none, "expected system setup failure", mode.c_str());
     auto& error = KJ_REQUIRE_NONNULL(failure);
+    if (mode == "registration-refused" || mode == "manifest-refused") {
+      check(isStorageFailure(error) && !isWriteOutcomeUnknown(error) && !tenantWriteAttempt(error),
+          "known setup refusal became an uncertain write");
+      check(o.data == before && o.count("write " + id) == (mode == "registration-refused") &&
+          o.count("write " + first) == (mode == "manifest-refused"), "refused setup wrote or retried");
+    }
     if (mode == "interrupt") {
       auto attempt = tenantWriteAttempt(error);
       check(attempt && attempt->tenantId == "default" && attempt->revision == 1 && isWriteOutcomeUnknown(error),
