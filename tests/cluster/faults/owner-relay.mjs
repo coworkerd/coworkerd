@@ -46,16 +46,18 @@ if (operation === 'probe') {
   assert.equal(reply.status, 200);
   console.log(await reply.text());
 } else {
-  const before = Promise.withResolvers(), after = Promise.withResolvers();
-  const forward = Promise.withResolvers(), finish = Promise.withResolvers();
-  let creates = 0;
+  const after = Promise.withResolvers(), finish = Promise.withResolvers();
+  let scope, creates = 0;
   createServer(async (req, res) => {
+    const arm = /^\/arm\/([a-f0-9]{64})$/.exec(req.url);
+    if (arm && !scope) {
+      scope = 'do/' + arm[1] + '/objects/';
+      return res.end('{}');
+    }
     switch (req.url) {
-      case '/before': return res.end(JSON.stringify(await before.promise));
       case '/after': return res.end(JSON.stringify(await after.promise));
-      case '/forward': forward.resolve(); break;
       case '/finish': finish.resolve(); return res.end(JSON.stringify({ creates }));
-      case '/close': forward.resolve(); finish.resolve(); break;
+      case '/close': finish.resolve(); break;
       default: res.statusCode = 404;
     }
     res.end('{}');
@@ -64,16 +66,12 @@ if (operation === 'probe') {
   createServer(async (incoming, outgoing) => {
     const { method, url, headers } = incoming;
     const path = decodeURIComponent(url.split('?')[0].replace(/^\/coworkerd\//, ''));
-    const hold = method === 'PUT' && prefix.test(path) && path.includes('/log0-');
-    if (hold) {
-      creates++;
-      before.resolve({ key: path, conditional: headers['if-none-match'] === '*' });
-      await forward.promise;
-    }
+    const hold = scope && method === 'PUT' && path.startsWith(scope) && prefix.test(path) && path.includes('/log0-');
+    if (hold) creates++;
     const upstream = request({ host: 'storage', port: 8333, method, path: url, headers }, async reply => {
       reply.on('error', () => outgoing.destroy());
       if (hold) {
-        after.resolve({ key: path, status: reply.statusCode });
+        after.resolve({ key: path, status: reply.statusCode, conditional: headers['if-none-match'] === '*' });
         await finish.promise;
       }
       outgoing.writeHead(reply.statusCode, reply.headers);

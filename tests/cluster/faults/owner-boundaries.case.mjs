@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { eventually, json, request } from '../cluster.mjs';
-import { hash } from '../storage/s3-request.mjs';
-import { loseReply } from './owner-reply.mjs';
 import { checkRows, ownerFiles, replayOwner } from './owner-history.mjs';
 
-const route = '/history/ledger';
 const source = `
   import { DurableObject } from 'cloudflare:workers';
   export class Ledger extends DurableObject {
@@ -27,34 +26,19 @@ const source = `
   export default { fetch(req, env) { return env.DB.getByName('ledger').fetch(req); } };
 `;
 
-// Use the public upload and wait for this change before the first write.
-async function deploy(cluster) {
-  const tenant = '/v1/tenants/history';
-  await cluster.api('/v1/tenants', { method: 'POST', body: { id: 'history' } });
-  const { credential: token } = await cluster.api(tenant + '/credentials', { method: 'POST', body: {} });
-  const pkg = JSON.stringify({ modules: [
-    { bytes: Buffer.byteLength(source), name: 'index.js', sha256: hash(source), type: 'esm' },
-  ] });
-  const version = { versionId: 'v1', format: 'v2', mainModule: 'index.js', compatibilityDate: '2026-10-01',
-    contentHash: hash(pkg), durableObjects: [{ binding: 'DB', className: 'Ledger' }],
-    classes: { declared: ['Ledger'] } };
-  const manifest = { workers: [{ workerId: 'ledger', activeVersion: 'v1', versions: [version] }],
-    routes: [{ host: '*', pathPrefix: route, workerId: 'ledger' }] };
-  const dir = cluster.directory;
-  await mkdir(join(dir, 'ledger/v1'), { recursive: true });
-  await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest));
-  await writeFile(join(dir, 'ledger/v1/package.json'), pkg);
-  await writeFile(join(dir, 'ledger/v1/index.js'), source);
-  await cluster.command('tar', ['--format=ustar', '-cf', 'ledger.tar', 'manifest.json',
-    'ledger/v1/package.json', 'ledger/v1/index.js'], { env: { COPYFILE_DISABLE: '1' } });
-  const response = await fetch(cluster.urls.apiserver + tenant + '/workers/ledger/versions/v1?activate=true', {
-    method: 'PUT', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/x-tar' },
-    body: await readFile(join(dir, 'ledger.tar')), signal: AbortSignal.timeout(30_000),
-  });
-  const { activated, change } = json({ status: response.status, text: await response.text() }, 200, 'upload ledger');
-  assert.equal(activated, true);
-  const path = tenant + '/deployment?' + new URLSearchParams({ writer: change.writer, sequence: change.sequence });
-  await eventually('ledger active', async () => assert.equal((await cluster.api(path, { token })).complete, true));
+async function deploy(cluster, name, values) {
+  const tenant = await cluster.tenant(name);
+  await cluster.deploy(tenant, 'ledger', source, { wrangler: {
+    durable_objects: { bindings: [{ name: 'DB', class_name: 'Ledger' }] },
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Ledger'] }],
+  } });
+  const { namespaceId } = await cluster.api(tenant.path + '/workers/ledger/namespaces/Ledger',
+    { token: tenant.token });
+  assert.match(namespaceId, /^[a-f0-9]{64}$/);
+  const object = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('nameledger').digest('hex');
+  const directory = 'do/' + namespaceId + '/objects/' + object + '/00000000/';
+  const rows = values.map((value, i) => ({ id: i + 1, value }));
+  return { name, route: '/' + name + '/ledger', namespaceId, directory, object, rows };
 }
 
 // The fresh root has one small log and its cuts. Bind the two positions
@@ -84,35 +68,28 @@ async function run(cluster, b) {
   const control = async (op, ...args) => JSON.parse(await cluster.compose(
     ['exec', '-T', 'owner-relay', 'node', '/faults/owner-relay.mjs', op, ...args], { cleanup: op === 'close' }));
   b.onCleanup(() => control('close'));
-  await deploy(cluster);
-  const rows = [{ id: 1, value: 'one' }, { id: 2, value: 'two' }];
-  const call = async body => json(await request(cluster.urls[node], route,
-    { ...(body && { method: 'POST', body }), timeout: 20_000 }), 200, 'routed ledger');
-  const first = await call(rows[0]);
-  assert.deepEqual(first.rows, [rows[0]]);
-  assert.match(first.object, /^[a-f0-9]{64}$/);
-  const result = (row, outcome, attempt = 1) => b.clientResult(step('write', row.id, attempt),
-    { database: 0, ...row, outcome });
-  result(rows[0], 'confirmed');
-
-  async function stopped(event, receipt, check, mode = 'pause') {
-    const gate = b.hold(event);
-    const pending = b.afterWrite(event, receipt);
-    const detail = await Promise.race([gate.reached, pending]);
-    await gate.stop(mode);
-    await check(detail);
-    gate.release();
-    await pending;
-    await gate.restore();
+  // Keep the Worker, class, binding, object name and request numbers identical.
+  // An accidental lookup by any of these alone must return the wrong value.
+  const a = await deploy(cluster, 'history', ['one', 'two']);
+  const other = await deploy(cluster, 'witness', ['red', 'blue']);
+  assert.notEqual(a.namespaceId, other.namespaceId);
+  assert.notEqual(a.object, other.object);
+  const clients = db => b.clientResults.filter(event => event.detail.namespaceId === db.namespaceId);
+  async function call(db, row, attempt = 1) {
+    const reply = json(await request(cluster.urls[node], db.route,
+      { ...(row && { method: 'POST', body: row }), timeout: 20_000 }), 200, db.name);
+    if (row) b.clientResult(step('write', db.name + '/' + row.id, attempt),
+      { namespaceId: db.namespaceId, database: 0, ...row, outcome: 'confirmed' });
+    assert.equal(reply.object, db.object);
+    checkRows(clients(db), 0, reply.rows);
   }
-  await stopped(step('reply-after', 1), () => first, () => assert.equal(b.clientResults.length, 1));
-
-  // The fixture receives the server result, then drops it before handing
-  // anything to the caller. The SQL read must still contain both rows.
-  await loseReply(b, step('reply-before', 2), rows[1], call, receipt => {
-    assert.deepEqual(receipt, { object: first.object, rows });
-    assert.equal(b.clientResults.length, 1);
-  });
+  for (const i of [0, 1]) {
+    await call(a, a.rows[i]);
+    await call(other, other.rows[i]);
+  }
+  await call(a);
+  await call(other);
+  await control('arm/' + a.namespaceId);
 
   const state = await cluster.state(node);
   const child = state.processes.entries.find(p => p.processClass === 'durable' && p.state === 'ready');
@@ -131,56 +108,54 @@ async function run(cluster, b) {
     assert.equal(next.state, 'ready');
     assert.equal(next.generation, child.generation + 1);
   });
-  // Do not let an HTTP rejection or an unrelated timeout stand in for
-  // the connection lost when this node is killed.
-  const opening = request(cluster.urls[node], route, { timeout: 30_000 })
-    .then(response => ({ response }), error => ({ error }));
-  let key, directory;
-  async function inspect(stage) {
-    const list = await control('probe', directory);
-    const files = rootListing(directory, list);
+  async function inspect(db, stage) {
+    const list = await control('probe', db.directory);
+    const files = rootListing(db.directory, list);
     const firstTerm = (1n << 64n) | 1n;
     assert.ok(files.some(f => f.kind === 'cut' && f.term === firstTerm && f.first === 1n));
-    if (stage !== 'before') {
-      const log = files.find(f => f.key === key);
-      assert.equal(log?.term, firstTerm);
-      assert.equal(log.first, 1n);
-      assert.equal(log.last, 2n);
-    }
+    const log = files.find(f => f.kind === 'small-log' && f.term === firstTerm);
+    assert.equal(log?.first, 1n);
+    assert.equal(log.last, 2n);
     const history = replayOwner(files);
-    b.observe(step('listing', stage), { names: list.map(f => f.key), selected: history.selected,
+    assert.deepEqual(history.selected, [log.key]);
+    assert.equal(history.through, 2n);
+    b.observe(step('listing', db.name + '/' + stage), { names: list.map(f => f.key), selected: history.selected,
       through: history.through, checksum: history.sum, pages: history.pages.length });
+    const path = join(cluster.directory, db.name + '-' + stage + '.sqlite');
+    await writeFile(path, Buffer.concat(history.pages));
+    const sql = new DatabaseSync(path, { readOnly: true });
+    try {
+      assert.equal(sql.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      const rows = sql.prepare('SELECT id, value FROM writes ORDER BY id').all().map(row => ({ ...row }));
+      checkRows(clients(db), 0, rows);
+      assert.deepEqual(rows, db.rows);
+    } finally {
+      sql.close();
+    }
     return history;
   }
 
-  await stopped(step('small-log-before', first.object), () => control('before'), async receipt => {
-    assert.equal(receipt.conditional, true);
-    key = receipt.key;
-    directory = key.slice(0, key.lastIndexOf('/') + 1);
-    assert.ok(directory.endsWith('/objects/' + first.object + '/00000000/'));
-    assert.equal((await inspect('before')).through, 0n);
-  });
-  await control('forward');
-  let image;
-  await stopped(step('small-log-after', first.object), () => control('after'), async receipt => {
-    assert.deepEqual(receipt, { key, status: 200 });
-    image = await inspect('created');
-    assert.deepEqual(image.selected, [key]);
-    assert.deepEqual(await control('finish'), { creates: 1 });
-  }, 'kill');
-
+  // The witness has drained before the other tenant loses its storage reply.
+  await call(other);
+  const witness = await inspect(other, 'before');
+  const event = step('small-log-after', a.object);
+  const gate = b.hold(event);
+  const opening = request(cluster.urls[node], a.route, { timeout: 30_000 })
+    .then(response => ({ response }), error => ({ error }));
+  const pending = b.afterWrite(event, () => control('after'));
+  const receipt = await Promise.race([gate.reached, pending]);
+  assert.equal(receipt.status, 200);
+  assert.equal(receipt.conditional, true);
+  await gate.stop('kill');
+  const image = await inspect(a, 'created');
+  assert.deepEqual(image.selected, [receipt.key]);
+  assert.notEqual(image.sum, witness.sum);
+  assert.deepEqual(await control('finish'), { creates: 1 });
+  gate.release();
+  await pending;
+  await gate.restore();
   const interrupted = await opening;
   assert.equal(interrupted.error?.name, 'TypeError', 'expected a broken connection at reopen');
-  const { DatabaseSync } = await import('node:sqlite');
-  const path = join(cluster.directory, 'replay.sqlite');
-  await writeFile(path, Buffer.concat(image.pages));
-  const db = new DatabaseSync(path, { readOnly: true });
-  try {
-    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
-    assert.deepEqual(db.prepare('SELECT id, value FROM writes ORDER BY id').all().map(r => ({ ...r })), rows);
-  } finally {
-    db.close();
-  }
   const next = await eventually('the original node restarted', async () => {
     const current = await cluster.state(node);
     assert.notEqual(current.server.startedAtUnixMs, state.server.startedAtUnixMs);
@@ -188,17 +163,16 @@ async function run(cluster, b) {
     return current;
   });
   assert.ok(BigInt(next.membership.epoch) > BigInt(state.membership.epoch));
-  const read = await call();
-  checkRows(b.clientResults, 0, read.rows);
-  assert.deepEqual(read, { object: first.object, rows });
-  const reopened = await inspect('reopened');
-  assert.deepEqual(reopened.pages, image.pages);
-  assert.equal(reopened.through, image.through);
-  const retry = await call(rows[1]);
-  result(rows[1], 'confirmed', 2);
-  assert.deepEqual(retry, read);
-  checkRows(b.clientResults, 0, retry.rows);
-  console.log('Owner replay', key, image.pages.length, 'pages, checksum', image.sum.toString(16));
+  await call(a);
+  await call(other);
+  await call(a, a.rows[1], 2);
+  await call(other);
+  for (const [db, prior] of [[a, image], [other, witness]]) {
+    const recovered = await inspect(db, 'reopened');
+    assert.deepEqual(recovered.pages, prior.pages);
+    console.log('Owner replay', db.name, recovered.selected[0], recovered.pages.length,
+      'pages, checksum', recovered.sum.toString(16));
+  }
 }
 
 export default {
