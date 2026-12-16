@@ -14,13 +14,8 @@ export const outboundWorkerOptions = {
 };
 
 async function patchTenant(cluster, tenant, body) {
-  await cluster.api(tenant.path, { method: 'PATCH', body });
-  const { storage: { tenantsRevision: revision } } = await cluster.api('/v1/status');
-  await eventually('all nodes observed the attachment revision', async () => {
-    for (const node of cluster.nodes) {
-      assert.ok(BigInt((await cluster.state(node)).storage.appliedTenantsRevision) >= BigInt(revision));
-    }
-  });
+  const {change} = await cluster.api(tenant.path, { method: 'PATCH', body });
+  await cluster.waitForChange(tenant.path, change);
 }
 
 async function workerLogs(cluster) {
@@ -110,16 +105,10 @@ export async function outboundWorker(cluster) {
   await cluster.deploy(platform, 'helper', `export default {fetch() {return fetch('http://unresolved.invalid/ordinary');}};`);
   const wrangler = {services: [{binding: 'HELPER', service: 'helper'}]};
   await cluster.deploy(platform, 'policy', policySource('v1'), {wrangler});
-  await cluster.api(`${platform.path}/workers/policy`, {
+  const {change} = await cluster.api(`${platform.path}/workers/policy`, {
     token: platform.token, method: 'PATCH', body: {limits: {cpuMs: 100}},
   });
-  await eventually('the policy CPU limit is applied on every node', async () => {
-    const status = await cluster.api('/v1/status');
-    for (const current of cluster.nodes) {
-      assert.equal(String((await cluster.state(current)).storage.appliedTenantsRevision),
-        String(status.storage.tenantsRevision));
-    }
-  });
+  await cluster.waitForChange(platform.path, change);
   await cluster.deploy(first, 'caller', customerSource);
   await cluster.deploy(second, 'caller', customerSource);
   await patchTenant(cluster, platform, {outbound: {worker: `${platform.name}/guard`}});

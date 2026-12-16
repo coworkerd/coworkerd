@@ -6,7 +6,10 @@ import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { cases, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { ingressPlacementDefault } from './ingress-placement.mjs';
-import { Cluster } from './cluster.mjs';
+import { heldSocketDrain } from './held-socket-drain.mjs';
+import { assertReportedPosition } from './node-state-summary.mjs';
+import { outboundWorker } from './outbound-worker.mjs';
+import { Cluster, deploymentPosition } from './cluster.mjs';
 import { main, runSuite } from './run.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
@@ -46,6 +49,120 @@ test('only the two-node project scales down the third member of the cluster prof
       assert.equal(services.secrets.environment.COWORKERD_NODE_IDS, members.join(','));
     }
   }
+});
+
+test('tenant change waits for the exact writer and the full fixture membership', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/example';
+  const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };
+  const complete = { confirmed: 3, unconfirmed: 0, complete: true, confirmedNodes: nodes.toReversed() };
+  const replies = [
+    { ...complete, complete: false },
+    { ...complete, confirmed: 2, unconfirmed: 1 },
+    { ...complete, confirmedNodes: ['node-1', 'node-2', 'other'] },
+    complete,
+  ];
+  const calls = [];
+  cluster.api = async (target, options) => {
+    calls.push([target, options]);
+    return options?.method === 'PATCH' ? { change } : replies.shift();
+  };
+  await cluster.grantPrivateNetwork({ path });
+  assert.deepEqual(calls[0], [path, { method: 'PATCH', body: { egress: { privateNetwork: true } } }]);
+  assert.deepEqual(calls.slice(1), Array(4).fill([path + '/deployment?writer=' + change.writer +
+    '&sequence=' + change.sequence, undefined]));
+  for (const bad of [null, { ...change, writer: 'wrong' }, { ...change, sequence: 1 },
+    { ...change, sequence: '0' }, { ...change, sequence: '18446744073709551616' }]) {
+    await assert.rejects(cluster.waitForChange(path, bad), { code: 'ERR_ASSERTION' });
+  }
+  assert.equal(calls.length, 5);
+});
+
+test('outbound and socket setup wait for each edited tenant using the PATCH receipt', async () => {
+  const cluster = new Cluster(tmpdir());
+  cluster.tenant = async name => ({ name, path: '/v1/tenants/' + name });
+  cluster.deploy = async () => {};
+  const seen = [];
+  const ready = new Error('setup finished before traffic');
+  let last;
+  cluster.api = async (path, { method }) => {
+    assert.equal(method, 'PATCH');
+    assert.equal(last, undefined, 'a second edit started before confirmation');
+    last = { writer: '0123456789abcdef', sequence: String(seen.length + 1) };
+    return { change: last };
+  };
+  cluster.waitForChange = async (path, change) => {
+    assert.ok(last, 'expected an edit before the wait');
+    assert.deepEqual(change, last);
+    last = undefined;
+    seen.push(path);
+    if (path === '/v1/tenants/outbound-second' || path === '/v1/tenants/socket-drain-normal') throw ready;
+  };
+  await assert.rejects(outboundWorker(cluster), error => error === ready);
+  await assert.rejects(heldSocketDrain(cluster, false), error => error === ready);
+  assert.deepEqual(seen, ['outbound-platform', 'outbound-platform', 'outbound-first', 'outbound-second',
+    'socket-drain-normal'].map(name => '/v1/tenants/' + name));
+});
+
+test('log delivery checks the limit receipt before the first request', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/tenant-log-delivery';
+  const change = { writer: '1234567890abcdef', sequence: '7' };
+  cluster.tenant = async name => ({ name, path });
+  cluster.deploy = async () => {};
+  const stop = new Error('stop before the first request');
+  cluster.api = async (target, options) => {
+    assert.equal(target, path + '/workers/worker');
+    assert.equal(options.method, 'PATCH');
+    assert.equal(options.body.limits.cpuMs, 100);
+    return { change };
+  };
+  cluster.waitForChange = async (target, receipt) => {
+    assert.equal(target, path);
+    assert.deepEqual(receipt, change);
+    throw stop;
+  };
+  await assert.rejects(tenantLogDelivery(cluster), error => error === stop);
+});
+
+test('a bounded change wait still requires the whole fixture', async () => {
+  const cluster = new Cluster(tmpdir());
+  cluster.api = async () => ({ complete: true, confirmed: 2, unconfirmed: 0, confirmedNodes: nodes.slice(0, 2) });
+  await assert.rejects(cluster.waitForChange('/v1/tenants/shop',
+    { writer: '1234567890abcdef', sequence: '7' }, { timeout: 0, interval: 0 }), /within 0 ms/);
+});
+
+test('the last known summary must cover this writer even above the safe integer range', () => {
+  const writer = '0123456789abcdef';
+  const sequence = '9007199254740993';
+  const check = through => assertReportedPosition({
+    nodeId: 'node-1', storage: { appliedTenantsRevision: null },
+    deployment: { progress: { coverage: 'loaded', through } },
+  }, writer, sequence);
+  check({ [writer]: sequence });
+  check({ [writer]: '9007199254740994' });
+  assert.throws(() => check({ [writer]: '9007199254740992' }), /behind/);
+  assert.throws(() => check({ fedcba9876543210: sequence }), /missing position/);
+});
+
+test('a no-wait storage deployment retains its writer position without inferring confirmation', () => {
+  assert.deepEqual(deploymentPosition('deployed beta/app v2 (active)\n  published (writer 0123456789abcdef, sequence 9007199254740993)\n'),
+    { writer: '0123456789abcdef', sequence: '9007199254740993' });
+  assert.equal(deploymentPosition('  published (writer 0123456789abcdef, sequence 0)'), undefined);
+  assert.equal(deploymentPosition('  served by 3 nodes (tenant index revision 42)'), undefined);
+});
+
+test('tenant change uses the position confirmed by cowctl deploy', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'deployment-position-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const cluster = new Cluster(directory);
+  const tenant = { name: 'example' };
+  cluster.runCowctl = async () => 'deployed example/app v1 (active)\n' +
+    '  confirmed by 1 node (writer 0123456789abcdef, sequence 42) in 0.2 s';
+  assert.deepEqual(await cluster.deploy(tenant, 'app', 'export default {}'),
+    { writer: '0123456789abcdef', sequence: '42' });
+  cluster.runCowctl = async () => '  deployment unconfirmed after 15 s (the change is made)';
+  assert.equal(await cluster.deploy(tenant, 'app', 'export default {}'), undefined);
 });
 
 // Record the real project selection and callbacks without starting any daemons.

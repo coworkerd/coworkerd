@@ -6,6 +6,7 @@
 #include "opening-image.h"
 #include "node-partners.h"
 #include "../durable-log-port.h"
+#include "../alarm-schedule.h"
 
 namespace coworkerd::data {
 
@@ -72,21 +73,21 @@ struct JoinedOpen {
   kj::ForkedPromise<OpenedDatabase> work;
 };
 
-// Publication precedes OPEN. The candidate has no authority to read
-// alarms or database pages. Losing the term revokes this exact attempt.
-struct CandidateSource final: AlarmSource {
+// Locator publication and hint scans only consult shard authority.
+// Neither can authorize a SQL read or fire an alarm.
+struct HintAuthority final: AlarmSource {
   const TermRecord& proposal;
   std::shared_ptr<NamespaceRevocations> registry;
   catalog::NamespaceDispatch& dispatch;
   std::function<bool()> current;
   std::function<void()> displaced;
 
-  CandidateSource(const TermRecord& proposal, std::shared_ptr<NamespaceRevocations> registry,
+  HintAuthority(const TermRecord& proposal, std::shared_ptr<NamespaceRevocations> registry,
       catalog::NamespaceDispatch& dispatch, std::function<bool()> current, std::function<void()> displaced)
       : proposal(proposal), registry(std::move(registry)), dispatch(dispatch),
         current(std::move(current)), displaced(std::move(displaced)) {}
 
-  kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("alarm read before OPEN"); }
+  kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("hint access cannot read SQL"); }
   bool cutAnswered(const Object&, Term) const override { return false; }
   bool stillOwner(const Shard& shard, Term term) const override {
     return shard == proposal.shard && term == Term{WRITE_GENERATION, proposal.number} &&
@@ -167,7 +168,7 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
     if (observe) co_await observe(clue);
     KJ_REQUIRE(current(), "candidate lost before locator publication");
     auto format = node->peers.bucket().format;
-    CandidateSource source(proposal, registry, node->dispatch, current, displaced);
+    HintAuthority source(proposal, registry, node->dispatch, current, displaced);
     auto locators = makeLocatorStore(objects, current);
     auto hints = makeHintStore(objects, state::formatOnlyBody(format), current, record.shards, registry);
     auto winner = [&](Shard scope, Term term) -> kj::Promise<std::optional<TermOwner>> {
@@ -684,6 +685,26 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
   node->priorWriters.erase({shard.namespaceId, shard.number});
 }
 
+kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
+  if (record.kind != state::NamespaceRegistration::CLASS) co_return;
+  auto held = node->openings.at({shard.namespaceId, shard.number});
+  auto current = [&] {
+    return live() && held->registration == record && held->term == term && held->winner.owner == local &&
+        node->heldTerm(shard) == term.number;
+  };
+  if (!current()) co_return;
+  HintAuthority authority(held->winner, node->revocations, node->dispatch, current, {});
+  auto hints = makeHintStore(objects, state::formatOnlyBody(node->peers.bucket().format),
+      current, record.shards, node->revocations);
+  if (!co_await hints->latestForWake(shard, term, authority)) co_return;
+  ColdAlarms scan(*hints, record, shard, term);
+  auto schedule = [&](const std::string& ns, const std::string& id, uint32_t number,
+                      uint64_t epoch, const std::string& tenant, uint64_t due) {
+    node->alarms.adoptHint(ns, id, number, epoch, tenant, due);
+  };
+  while (current() && !(co_await scan.scan(authority, schedule))) {}
+}
+
 void NodeGrant::release(Term term) {
   auto it = node->openings.find({shard.namespaceId, shard.number});
   if (it != node->openings.end() && it->second->term == term && it->second->winner.owner == local) {
@@ -1026,7 +1047,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     return result;
   };
   if (request.process) {
-    KJ_REQUIRE(!request.facet && !request.peer && held->winner.partners.empty() &&
+    KJ_REQUIRE(!request.facet && !request.peer && (held->winner.partners.empty() || node->lookup) &&
         !staged->physical && node->revocations && !needsLocalSize(db),
         "process requires a settled first root");
     // CONTROL installs the selected image. No callback in this view

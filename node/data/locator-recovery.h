@@ -48,12 +48,21 @@ public:
 
   // Process this clue as it arrives. Neither an empty hint directory
   // nor a pending start says whether a partner holds the first alarm.
-  kj::Promise<void> follow(AlarmLocator clue) {
+  kj::Promise<void> follow(AlarmLocator clue, std::optional<Member> local = {}) {
     auto latest = co_await resolve(clue);
     if (!latest) co_return;
     auto release = co_await terms.release(clue.shard, latest->number);
     if (!(co_await terms.active(clue.shard))) co_return;
-    if (release || hooks.lost(latest->owner)) co_await hooks.consider(std::move(*latest));
+    // A returning owner is still a member. Only that node may try its
+    // normal directory-checked restart while the member is protected.
+    bool returning = local && local->nodeId == latest->owner.nodeId &&
+        local->nodeEpoch > latest->owner.nodeEpoch;
+    // A live successor may itself be waiting for this node's older
+    // OPEN to publish. The route checks the chain and both receipts.
+    bool priorLocal = local && local->nodeId == clue.nodeId && clue.memberEpoch < local->nodeEpoch &&
+        clue.shardEpoch < latest->number && !(co_await terms.start(clue.shard, latest->number));
+    if (release || returning || priorLocal || hooks.lost(latest->owner))
+      co_await hooks.consider(std::move(*latest));
   }
 
   // Supply retirement evidence to the alarm module. The only candidate

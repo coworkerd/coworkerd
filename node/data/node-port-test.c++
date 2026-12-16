@@ -2408,6 +2408,12 @@ static void activeRootTest() {
   auto stored = closure->workers.at("blue/work").pin;
   catalog::WorkerSource source(closure, stored);
   VersionPins pins{{stored.workerId, stored}};
+  catalog::NamespaceOwner owner{source.tenant(),
+      {scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1}, stored.workerId, "Count", stored};
+  auto forwarded = forwardedRootPins(runtime, owner, stored.workerId, "Count");
+  KJ_REQUIRE(forwarded != nullptr && *forwarded == pins);
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, "red/work", "Count"));
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Other"));
   KJ_REQUIRE(matchesObjectCaller(source, pins, source.loaderPin()));
   KJ_REQUIRE(!matchesObjectCaller(source, pins, stored));
   pins.at(stored.workerId).contentHash = source.loaderPin().contentHash;
@@ -2421,8 +2427,47 @@ static void activeRootTest() {
   KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
   auto newer = std::make_shared<catalog::LoadedTenant>(*source.tenant());
   ++newer->manifest.revision;
-  runtime.publish(newer, {});
+  auto objects = std::make_shared<std::vector<state::CodeObject>>(*newer->content);
+  auto child = source.version();
+  child.workerId.clear();
+  child.definitionHash.clear();
+  child.declaredClasses.clear();
+  auto service = state::definition("blue", "service", child);
+  auto& worker = newer->manifest.workers["service"];
+  worker.versions[child.versionId] = {service.key.hash, 2};
+  worker.active = ManifestPointer{child.versionId, service.key.hash, {}};
+  auto parent = source.version();
+  parent.versionId = "v2";
+  parent.definitionHash.clear();
+  parent.bindings = {{"NEXT", "blue/service", ""}};
+  objects->push_back(state::definition("blue", "work", parent));
+  auto& updated = newer->manifest.workers.at("work");
+  updated.versions[parent.versionId] = {objects->back().key.hash, 2};
+  updated.active = ManifestPointer{parent.versionId, objects->back().key.hash, {}};
+  objects->push_back(std::move(service));
+  newer->content = objects;
+  auto& database = newer->manifest.databases["main"];
+  database.id = otherScope.namespaceId;
+  database.shards = 1024;
+  database.status = "active";
+  auto next = runtime.publish(newer, {}).front();
+  auto id = durableObjectIdFromName(database.id, DATABASE_OBJECT_NAME);
+  KJ_REQUIRE(activeDatabaseShards(runtime, "blue", "main", database.id, id) == 1024);
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "red", "main", database.id, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "other", database.id, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", scope.namespaceId, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", database.id, std::string(64, 'f')));
+  KJ_REQUIRE(!bindsDatabase(source, "blue", "main", database.id));
   KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", scope.namespaceId));
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
+  owner.tenant = newer;
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
+  owner.version = versionPin(*next->revision->version("work", parent.versionId));
+  auto selected = forwardedRootPins(runtime, owner, stored.workerId, "Count");
+  KJ_REQUIRE(selected != nullptr && selected->size() == 2);
+  auto admitted = catalog::bindRuntime(next->revision, "work", {}, {}, *selected);
+  KJ_REQUIRE(admitted.workers.at(stored.workerId).pin == *owner.version);
+  KJ_REQUIRE(admitted.workers.at("blue/service").pin == selected->at("blue/service"));
 }
 
 void nodePortTest(std::string_view mode) {

@@ -161,6 +161,7 @@ public:
     co_return true;
   }
 
+  kj::Promise<void> scanAlarmHints(Term term);
   kj::Promise<void> openDatabase(NodeOpen request);
   // Historical evidence of an answered ATTACH, never a fresh route
   // grant or proof that the child has returned any SQL result.

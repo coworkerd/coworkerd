@@ -57,6 +57,13 @@ export async function eventually(description, probe, { timeout = 30000, interval
   throw new Error(`${description} within ${timeout} ms: ${lastError.message}`, { cause: lastError });
 }
 
+// A published position identifies the write even with --no-wait.
+// Use waitForChange for confirmation by this fixture's exact members.
+export function deploymentPosition(report) {
+  const position = /^  (?:confirmed by \d+ nodes?|published) \(writer ([0-9a-f]{16}), sequence ([1-9][0-9]*)\)/m.exec(report);
+  if (position) return { writer: position[1], sequence: position[2] };
+}
+
 export class Cluster {
   constructor(directory, kernel, signal, {
     holdPeerAcks = false, objectDrainGate = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
@@ -461,14 +468,26 @@ export class Cluster {
     return tenant;
   }
 
+  // Ask about the acknowledged writer position, including for a cold
+  // tenant. A partial membership listing cannot confirm every fixture node.
+  async waitForChange(tenantPath, change, options) {
+    const { writer, sequence } = change ?? {};
+    assert.match(writer, /^[0-9a-f]{16}$/, 'expected the publication writer');
+    assert.match(sequence, /^[1-9][0-9]{0,19}$/, 'expected the publication sequence');
+    assert.ok(BigInt(sequence) <= 18446744073709551615n, 'publication sequence out of range');
+    const path = `${tenantPath}/deployment?writer=${writer}&sequence=${sequence}`;
+    await eventually(`every fixture node confirmed ${path}`, async () => {
+      const result = await this.api(path);
+      assert.equal(result.complete, true);
+      assert.equal(result.unconfirmed, 0);
+      assert.equal(result.confirmed, this.nodes.length);
+      assert.deepEqual(result.confirmedNodes.toSorted(), this.nodes.toSorted());
+    }, options);
+  }
+
   async grantPrivateNetwork(tenant) {
-    await this.api(tenant.path, { method: 'PATCH', body: { egress: { privateNetwork: true } } });
-    const revision = BigInt((await this.api('/v1/status')).storage.tenantsRevision);
-    await eventually('every node observed the fixture private-network grant', async () => {
-      for (const node of this.nodes) {
-        assert.ok(BigInt((await this.state(node)).storage.appliedTenantsRevision) >= revision);
-      }
-    });
+    const { change } = await this.api(tenant.path, { method: 'PATCH', body: { egress: { privateNetwork: true } } });
+    await this.waitForChange(tenant.path, change);
   }
 
   async deploy(tenant, name, source, { version = 'v1', wrangler = {}, activate = true, files = {} } = {}) {
@@ -490,7 +509,9 @@ export class Cluster {
     ]);
     const args = ['deploy', '--version', version];
     if (!activate) args.push('--no-activate');
-    console.log(await this.runCowctl(args, { cwd, token: tenant.token }));
+    const report = await this.runCowctl(args, { cwd, token: tenant.token });
+    console.log(report);
+    return deploymentPosition(report);
   }
 
   runCowctl(args, options = {}) {

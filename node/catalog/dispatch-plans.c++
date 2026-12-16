@@ -46,9 +46,6 @@ struct TenantPlan {
     if (it != tenant.workers.end()) worker = &it->second;
   }
 
-  uint64_t generation() const { return tenant.generation; }
-  uint64_t revision() const { return tenant.revision; }
-
   const ManifestNamespace* durableNamespace(const std::string&, const std::string& name) const {
     if (!worker) return nullptr;
     auto it = worker->namespaces.find(name);
@@ -95,11 +92,6 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
   const PlainPlanCache::Key key{version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib};
   const std::string* cached = nullptr;
   if (cache) {
-    if (cache->generation != catalog.generation() || cache->revision != catalog.revision()) {
-      cache->plans.clear();
-      cache->generation = catalog.generation();
-      cache->revision = catalog.revision();
-    }
     const auto found = cache->plans.find(key);
     if (found != cache->plans.end()) cached = &found->second;
   }
@@ -172,8 +164,8 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
     }
   }
   const bool current = isActive(catalog, version);
-  return RootDispatch{std::move(encodedPlan), "{\"kind\":\"plain\",\"dispatchChecked\":true,\"catalogGeneration\":"+
-      std::to_string(catalog.generation())+",\"activePlan\":"+(current ? "true" : "false")+
+  return RootDispatch{std::move(encodedPlan), "{\"kind\":\"plain\",\"dispatchChecked\":true,\"activePlan\":"+
+      std::string(current ? "true" : "false")+
       ",\"serviceVersions\":{"+services.str()+"},\"durableObjectBindings\":{"+objects.str()+"}}"};
 }
 
@@ -225,6 +217,11 @@ std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
 
 RootDispatch preparePlainDispatch(const DeploymentState& catalog, const VersionDefinition& version,
     const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib, PlainPlanCache* cache) {
+  if (cache && (cache->generation != catalog.generation() || cache->revision != catalog.revision())) {
+    cache->plans.clear();
+    cache->generation = catalog.generation();
+    cache->revision = catalog.revision();
+  }
   return plainDispatch(catalog, version, pins, cpuLimitMs, memoryLimitMib, cache);
 }
 

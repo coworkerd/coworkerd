@@ -37,7 +37,7 @@ public:
 
   OwnerRestart(NodeGrant&, BucketMembers&, NodeClaim, NodeFinish, state::NodeDirectory&,
       state::NodeRegistration, const VoluntaryDepartureController&, TermRecord old,
-      TermRecord proposal, Work, PartnerPolicy = {});
+      std::optional<TermRecord> proposal, Work, PartnerPolicy = {});
   KJ_DISALLOW_COPY_AND_MOVE(OwnerRestart);
 
   // A successful release to a successor yields no local acquisition.
@@ -51,7 +51,9 @@ private:
   state::NodeDirectory& directory;
   state::NodeRegistration current;
   const VoluntaryDepartureController& admission;
-  TermRecord old, proposal;
+  TermRecord old;
+  // No local proposal when the successor was already in the bucket.
+  std::optional<TermRecord> proposal;
   Work work;
   PartnerPolicy policy;
   std::weak_ptr<const Member> epoch;

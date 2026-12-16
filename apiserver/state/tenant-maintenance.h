@@ -40,6 +40,25 @@
 //   orphan mark starts.
 namespace coworkerd::control {
 
+// One serial cursor per pruning. Retain a validated page until every
+// removal is confirmed, including across cancellation or a lost reply.
+class RevisionPrune {
+public:
+  RevisionPrune(std::string tenant, uint64_t keep): tenant(std::move(tenant)), keep(keep) {}
+  KJ_DISALLOW_COPY_AND_MOVE(RevisionPrune);
+
+private:
+  friend class TenantMaintenance;
+  const std::string tenant;
+  const uint64_t keep;
+  uint64_t keepFrom = 0, removed = 0;
+  bool attempted = false;
+  ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
+  std::optional<ObjectListingPage> page;
+  size_t index = 0;
+  std::string token;
+};
+
 // The listing guards are ListingProgress from common/object-store.h.
 // - The §5 read lists the revisions above its hint under a bulk guard of
 //   99,999 further pages. Ordinary traffic does not reach it, because

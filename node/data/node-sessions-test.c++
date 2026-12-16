@@ -145,7 +145,7 @@ struct Fixture {
   coworkerd::Member& target() { return table.members.at(other.nodeId); }
   coworkerd::Member& self() { return table.members.at(local.nodeId); }
 
-  explicit Fixture(uint32_t generation = 2) {
+  explicit Fixture(uint32_t generation = INTER_NODE_GENERATION) {
     table.members[local.nodeId] = {"owner", "a", "23", 1, "active", 0, 0, 1, "left", 0, generation};
     table.members[other.nodeId] = {"peer", "b", "41", 2, "active", 0, 0, 1, "right", 0, generation};
     delivered = registrations.update(table);
@@ -193,9 +193,11 @@ void registration(kj::WaitScope& wait) {
   ++wrong.epoch;
   reject(f.peers->connect(wrong), wait);
   reject(f.peers->connect({{local.nodeId, bucket.clusterId, {}}, local.nodeEpoch}), wait);
-  f.target().interNodeGeneration = 3;
+  f.target().interNodeGeneration = 1;
   reject(f.peers->connect(remote), wait);
-  f.target().interNodeGeneration = 2;
+  f.target().interNodeGeneration = INTER_NODE_GENERATION + 1;
+  reject(f.peers->connect(remote), wait);
+  f.target().interNodeGeneration = INTER_NODE_GENERATION;
   f.target().durableProcesses = 0;
   reject(f.peers->connect(remote), wait);
   f.target().durableProcesses = 1;
@@ -394,15 +396,21 @@ void relay(kj::WaitScope& wait) {
   bool fail = false;
   auto retry = kj::newPromiseAndFulfiller<void>();
   auto notified = kj::newPromiseAndFulfiller<void>();
+  auto both = kj::newPromiseAndFulfiller<void>();
+  auto failedNotice = kj::newPromiseAndFulfiller<void>();
   OwnerDelivery delivery(db, owner, bucket, {
     [&](const std::string& name) { KJ_REQUIRE(name == other.nodeId); return resolved; },
     [&](bool admitting) { return serving && (!admitting || accepting); },
     [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
       if (auto append = std::get_if<OwnerTransfer::Append>(&job->message)) {
         copies.push_back(append->record);
+        if (copies.size() == 2) both.fulfiller->fulfill();
       } else {
         notices.push_back(std::get<PartnerPosition>(job->message).through);
-        if (fail) KJ_FAIL_REQUIRE("lost upload notice");
+        if (fail) {
+          failedNotice.fulfiller->fulfill();
+          KJ_FAIL_REQUIRE("lost upload notice");
+        }
       }
       auto result = co_await f.peers->transfer(job, f.gate, [&] { return f.held; });
       if (afterAnswer) afterAnswer();
@@ -437,8 +445,16 @@ void relay(kj::WaitScope& wait) {
   ++wrong.shard;
   reject(delivery.send(other.nodeId, wrong, true), wait);
   KJ_REQUIRE(copies.empty());
+  // A process writer resolves the registered peer on CONTROL. Its
+  // opening must still admit the append when that answer reaches LOG.
+  auto stale = send();
+  accepting = false;
+  reject(kj::mv(stale), wait);
+  KJ_REQUIRE(copies.empty());
+  accepting = true;
   auto first = send();
   auto second = delivery.send(other.nodeId, commit, false);
+  both.promise.wait(wait);
   KJ_REQUIRE(copies.size() == 2 && !copies[0].expired() && copies[0].lock() == copies[1].lock());
   first.wait(wait);
   second.wait(wait);
@@ -475,6 +491,7 @@ void relay(kj::WaitScope& wait) {
   delivery.uploaded(other.nodeId, db, term, 7);
   delivery.uploaded(other.nodeId, db, term, 9);
   delivery.uploaded(other.nodeId, db, term, 8);
+  failedNotice.promise.wait(wait);
   KJ_REQUIRE(notices == std::vector<uint64_t>{7});
   fail = false;
   retry.fulfiller->fulfill();

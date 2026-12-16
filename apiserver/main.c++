@@ -10,6 +10,7 @@
 #include "object-state.h"
 #include "sql-http-cancellation.h"
 #include "state/bucket-removal.h"
+#include "state/periodic-maintenance.h"
 #include "state/control-admission.h"
 #include "state/deployment-input.h"
 #include "state/worker-requests.h"
@@ -395,8 +396,23 @@ public:
       ControlAdmission& admission, TenantWriter& writer, const coworkerd::SecretsKey& secretsKey)
       : settings(settings), storage(storage), timer(timer), network(network), headerTable(headerTable),
         memberDirectory(settings.memberTtlSeconds, settings.memberGraceMs), admission(admission), writer(writer),
+        maintenance(writer, reports, timer, settings.serverTimeoutMs * kj::MILLISECONDS, settings.cleanupGraceMs),
         credentials(writer), inventory(writer, reports, settings.cleanupGraceMs),
         workers(writer, storage, {&secretsKey, 1}, settings.pathRouting) {}
+
+  kj::Promise<void> maintainTenants() {
+    for (;;) {
+      co_await timer.afterDelay(settings.pollIntervalMs * kj::MILLISECONDS);
+      if (!admission.active()) continue;
+      try {
+        co_await maintenance.tick();
+      } catch (const kj::Exception& error) {
+        if (writer.isStopped()) throw;
+        std::cerr << "[control] tenant maintenance interrupted: "
+                  << cleanReason(error.getDescription().cStr()) << std::endl;
+      }
+    }
+  }
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
@@ -508,6 +524,7 @@ private:
       co_return co_await fail(response, 400, "INVALID_REQUEST", "expected a lowercase DNS label as the tenant id");
     if (!caller.mayAct(tenant))
       co_return co_await fail(response, 403, "FORBIDDEN", "a credential of tenant " + caller.tenant + " cannot act on tenant " + tenant);
+    maintenance.observe(tenant);
     if (n == 3) {
       if (is(kj::HttpMethod::GET)) co_return co_await send(response, co_await inventory.summary(caller, tenant, started));
       if (!caller.admin) co_return co_await adminOnly();
@@ -563,6 +580,15 @@ private:
     if (area == "usage" && n == 4) {
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
       co_return co_await usage(caller, tenant, query, response);
+    }
+    if (area == "database-restores" && n == 5) {
+      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+      co_return co_await send(response, co_await coworkerd::control::readRestoreProgress(
+          writer, caller, tenant, segments[4]));
+    }
+    if (area == "databases" && n == 6 && segments[5] == "query") {
+      if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+      co_return co_await sqlQuery(caller, tenant, segments[4], query, body, response);
     }
     if (area == "databases" && n <= 5) {
       if (is(kj::HttpMethod::GET)) {
@@ -658,7 +684,7 @@ private:
       if (auto it = query.find("activate"); it != query.end()) activate = it->second;
       co_return co_await send(response, co_await upload(caller, tenant, segments[4], segments[6], activate, body));
     }
-    if (area == "workers" || area == "databases" || area == "database-restores")
+    if (area == "workers" || area == "databases")
       co_return co_await unavailable(response);
     co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
   }
@@ -868,6 +894,68 @@ private:
       result.error = cleanReason(error.getDescription().cStr());
     }
     co_return result;
+  }
+
+  // Keep one namespace and one deadline across all pre-execution refusals.
+  // An older peer parses the extra path segment as an invalid database name.
+  kj::Promise<void> sqlQuery(Caller caller, const std::string& tenant, const std::string& database,
+      const std::map<std::string, std::string>& query, kj::AsyncInputStream& body, ControlResponse& response) {
+    const auto deadline = timer.now() + coworkerd::SQL_DEADLINE_MS * kj::MILLISECONDS;
+    auto exceeded = [&]() {
+      return fail(response, 503, "SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON);
+    };
+    auto asked = query.find("resultsFormat");
+    std::string format = asked == query.end() ? "ARRAY_OF_OBJECTS" : asked->second;
+    if (format != "ARRAY_OF_OBJECTS" && format != "ROWS_AND_COLUMNS")
+      co_return co_await fail(response, 400, "INVALID_REQUEST", "resultsFormat is ARRAY_OF_OBJECTS or ROWS_AND_COLUMNS");
+    auto target = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, database)
+        .exclusiveJoin(timer.atTime(deadline).then([] { return coworkerd::control::NamespaceAnswer{}; }));
+    if (timer.now() >= deadline) co_return co_await exceeded();
+    if (target.response.status != 200) co_return co_await send(response, std::move(target.response));
+    if (!target.activeId) co_return co_await fail(response, 409, "CONFLICT", "database is not active");
+    auto path = "/__coworkerd/databases/" + tenant + "/" + database + "/" + *target.activeId +
+        "/query?resultsFormat=" + format;
+    auto text = co_await readBody(body, response, 1 << 20, "a statement is at most 1 MiB")
+        .exclusiveJoin(timer.atTime(deadline).then([] { return std::optional<std::string>(); }));
+    if (!text) {
+      if (!response.status) co_await exceeded();
+      co_return;
+    }
+    auto list = co_await members().exclusiveJoin(timer.atTime(deadline).then([] { return std::vector<Member>(); }));
+    std::optional<Fetched> refused;
+    for (const auto& member: list) {
+      if (timer.now() >= deadline) co_return co_await exceeded();
+      if (member.state != "active") continue;
+      auto answer = co_await ask(member.address, path, *text, deadline);
+      if (!answer.ok) {
+        if (answer.connected)
+          co_return co_await fail(response, 503, "RESULT_UNCERTAIN", "the SQL request was sent but its response was lost");
+        continue;
+      }
+      if (answer.status >= 400 && refusedBeforeSql(answer.body)) {
+        refused = std::move(answer);
+        continue;
+      }
+      co_return co_await sendJson(response, answer.status, answer.body);
+    }
+    if (timer.now() >= deadline) co_return co_await exceeded();
+    if (refused) co_return co_await sendJson(response, refused->status, refused->body);
+    co_return co_await fail(response, 503, "STORAGE_UNAVAILABLE", "no active node answered the SQL request");
+  }
+
+  static bool refusedBeforeSql(const std::string& body) {
+    try {
+      capnp::MallocMessageBuilder message;
+      auto value = message.initRoot<capnp::JsonValue>();
+      capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), value);
+      auto code = coworkerd::json::text(value.asReader(), "code");
+      auto reason = coworkerd::json::text(value.asReader(), "reason");
+      return code == "PEER_UNAVAILABLE" || code == "SERVER_DRAINING" ||
+          (code == "DO_UNAVAILABLE" && !reason.empty() && reason != coworkerd::SQL_RESET_REASON) ||
+          code == "DO_OWNER_EXPIRED" || code == "DO_OWNER_DRAINING" || code == "DO_SHARD_EPOCH_MISMATCH";
+    } catch (const kj::Exception&) {
+      return false;
+    }
   }
 
   // A POST whose answer the caller reads (the SQL statements): the status and the body, or why it did not answer.
@@ -1183,6 +1271,7 @@ private:
   ControlAdmission& admission;
   TenantWriter& writer;
   ControlReports reports;
+  coworkerd::control::PeriodicMaintenance<coworkerd::ObjectStore, ControlReports> maintenance;
   coworkerd::control::CredentialRequests<coworkerd::ObjectStore> credentials;
   coworkerd::control::InventoryRequests<coworkerd::ObjectStore, ControlReports> inventory;
   coworkerd::control::WorkerRequests<coworkerd::ObjectStore> workers;
@@ -1433,6 +1522,7 @@ int runControlPlane(const std::vector<std::string>& args) {
   server.listenHttp(*listener).exclusiveJoin(stop.ignoreResult()).exclusiveJoin(runLogClock(timer))
       .exclusiveJoin(renewControlPlaneForever(admission, timer))
       .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
+      .exclusiveJoin(service.maintainTenants())
       .exclusiveJoin(checkBucketForever(writer, timer, settings.pollIntervalMs)).wait(io.waitScope);
   writer.stop();
   try {

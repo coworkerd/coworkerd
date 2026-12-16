@@ -100,7 +100,6 @@ void sendTrial() {
   base.revision = 7;
   base.writer = std::string(16, 'a');
   base.computation.front() = 1;
-  base.generation = 3;
   base.deletion = "null";
   base.status = "active";
   VersionDefinition version;

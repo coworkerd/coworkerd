@@ -170,6 +170,14 @@ public:
     if (callback && started) callback();
     membersCallback = std::move(callback);
   }
+  kj::Promise<void> refreshMembers() override {
+    KJ_REQUIRE(serving && !state.stopping, "membership is not serving");
+    if (!requested) {
+      requested = std::make_unique<Refresh>();
+      if (wakeListing.get()) wakeListing->fulfill();
+    }
+    return requested->done.addBranch();
+  }
   void onEpochChange(std::function<void()> callback) override { epochCallback = std::move(callback); }
 
   void setDurableProcesses(uint32_t count) override { state.durableProcesses = count; }
@@ -361,6 +369,12 @@ private:
   // the epoch expire).
   kj::Maybe<kj::Promise<void>> cadence;
   bool serving = false;
+  struct Refresh {
+    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> done = kj::mv(signal.promise).fork();
+  };
+  std::unique_ptr<Refresh> requested;
+  kj::Own<kj::PromiseFulfiller<void>> wakeListing;
   std::function<void(std::string)> identityCallback;
   std::function<void()> membersCallback, epochCallback;
   SuspectsCallback suspectsCallback;
@@ -1094,11 +1108,21 @@ private:
 
   kj::Promise<void> listings() {
     while (true) {
-      co_await timer.afterDelay(config.listIntervalMs * kj::MILLISECONDS);
+      if (!requested) {
+        auto wake = kj::newPromiseAndFulfiller<void>();
+        wakeListing = kj::mv(wake.fulfiller);
+        co_await timer.afterDelay(config.listIntervalMs * kj::MILLISECONDS).exclusiveJoin(kj::mv(wake.promise));
+        wakeListing = nullptr;
+      }
       if (state.stopping) co_await kj::Promise<void>(kj::NEVER_DONE);
+      // A request arriving during a LIST needs the next one. There is
+      // still only one producer of membership tables, in listing order.
+      auto batch = std::move(requested);
       try {
         co_await listMembers();
+        if (batch) batch->signal.fulfiller->fulfill();
       } catch (const kj::Exception& error) {
+        if (batch) batch->signal.fulfiller->reject(error.clone());
         // Static stability: the last member table and control-plane addresses stay in use.
         ++state.listFailures;
         listFailedSinceOk = true;

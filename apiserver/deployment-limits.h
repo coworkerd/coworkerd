@@ -1,26 +1,30 @@
 #pragma once
 
-#include "tenant-manifest.h"
+#include "state/manifest.h"
 
 namespace coworkerd {
 
-// Pointer and limits are one change to the tenant manifest. A missing object preserves the Worker's
-// current limits; an explicit object replaces both, including fields reset to inheritance.
-void activateWorker(TenantManifest& manifest, const std::string& worker,
-    const VersionPin& pin, std::optional<WorkerLimits> requested);
+// An omitted limit preserves the current pointer's settings. An explicit
+// object replaces both fields and must fit the winning tenant's ceilings.
+inline std::string activateWorker(state::Manifest& manifest, const VersionPin& pin,
+    std::optional<WorkerLimits> requested) {
+  if (requested) {
+    TenantRecord policy;
+    policy.name = manifest.tenantId;
+    policy.quotas = manifest.quotas;
+    auto reason = workerLimitsRefusal(policy, *requested);
+    if (!reason.empty()) return reason;
+  }
+  auto& entry = manifest.workers.at(workerNameOf(pin.workerId));
+  auto limits = requested.value_or(entry.active ? entry.active->limits : WorkerLimits{});
+  entry.active = ManifestPointer{pin.versionId, pin.definitionHash, limits};
+  return {};
+}
 
-// Fully resolve Worker/tenant inheritance before a trial. Zero still selects the node default.
-inline WorkerLimits activationTrialLimits(const TenantManifest& manifest, const std::string& worker) {
-  WorkerLimits limits;
-  if (manifest.record) {
-    limits.cpuMs = manifest.record->defaultLimits.cpuMs;
-    limits.memoryMiB = manifest.record->defaultLimits.memoryMiB;
-  }
-  const auto& active = manifest.workers.at(workerNameOf(worker)).active;
-  if (active) {
-    if (active->limits.cpuMs) limits.cpuMs = active->limits.cpuMs;
-    if (active->limits.memoryMiB) limits.memoryMiB = active->limits.memoryMiB;
-  }
+inline WorkerLimits activationTrialLimits(const state::Manifest& manifest, const std::string& worker) {
+  auto limits = manifest.workers.at(workerNameOf(worker)).active->limits;
+  if (!limits.cpuMs) limits.cpuMs = manifest.defaultLimits.cpuMs;
+  if (!limits.memoryMiB) limits.memoryMiB = manifest.defaultLimits.memoryMiB;
   return limits;
 }
 

@@ -72,15 +72,11 @@ async function stage(count) {
       const index = next++;
       if (index >= count) return;
       const tenant = await cluster.tenant('home-' + index);
-      await cluster.deploy(tenant, 'app', worker, { wrangler: binding });
+      const change = await cluster.deploy(tenant, 'app', worker, { wrangler: binding });
+      await cluster.waitForChange(tenant.path, change);
       tenants[index] = tenant;
     }
   }));
-  const { storage } = await cluster.api('/v1/status');
-  await eventually('the owner has applied the staged catalog', async () => {
-    const state = await cluster.state(owner);
-    assert.ok(BigInt(state.storage.appliedTenantsRevision) >= BigInt(storage.tenantsRevision));
-  });
   return tenants;
 }
 

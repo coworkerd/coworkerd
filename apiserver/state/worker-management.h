@@ -32,6 +32,10 @@ ApiAnswer inspectWorkers(const WorkerSnapshot&, std::span<const SecretsKey>, con
 ApiAnswer inspectSecrets(const state::Manifest&, std::span<const SecretsKey>, std::string worker,
     std::optional<std::string> secret = {}, state::MemberFeatures::Role role = state::MemberFeatures::CONTROL_PLANE);
 
+// Only active definitions are needed. Compare with the previous view
+// when a deployment might invalidate a retained service binding.
+std::map<std::string, std::string> activeWorkerProblems(const WorkerSnapshot&, std::span<const SecretsKey>);
+
 struct WorkerTarget {
   std::string tenant, worker;
   uint64_t nowUnixMs;

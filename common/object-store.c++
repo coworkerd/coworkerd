@@ -70,13 +70,6 @@ std::string encode(const std::string& value) {
   }
   return result;
 }
-bool contentKey(const std::string& key) {
-  return (key.starts_with("bundles/") || key.starts_with("definitions/") ||
-      key.starts_with("modules/") || key.starts_with("packages/")) &&
-      key.find("..") == std::string::npos && std::all_of(key.begin(), key.end(), [](unsigned char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/';
-      });
-}
 bool stateSegment(std::string_view segment) {
   return !segment.empty() && segment != "." && segment != ".." &&
       std::all_of(segment.begin(), segment.end(), [](unsigned char c) {
@@ -134,7 +127,7 @@ bool ObjectStore::stateKey(const std::string& key, bool prefix) {
   }
 }
 bool ObjectStore::safeKey(const std::string& key) {
-  return key.empty() || contentKey(key) || stateKey(key, false);
+  return key.empty() || stateKey(key, false);
 }
 
 namespace {
@@ -393,12 +386,6 @@ bool transientStoreStatus(unsigned status) {
       markWriteOutcomeUnknown(error);
     throw;
   }
-}
-
-bool retryableWrite503(const ObjectResponse& response) {
-  if (response.status != 503) return false;
-  const auto code = errorCode(response.bytes);
-  return code == "SlowDown" || code == "ServiceUnavailable";
 }
 
 kj::Exception operationTimeout() {
@@ -699,17 +686,9 @@ kj::Promise<ObjectResponse> ObjectStore::send(Call call, kj::Maybe<kj::TimePoint
       ++statistics.retries;
       continue;
     }
-    // A DELETE may already have taken effect after any failure, including a lost reply. A replay could remove
-    // a new value at the same key, for example a republished alarm marker or code object.
-    const bool retryable = read ? transientStoreStatus(response.status) : retryableWrite503(response);
-    if (call.method == kj::HttpMethod::DELETE || !retryable) co_return response;
-    if (!read && transientRetries == 0) {
-      // A delayed mutable overwrite could replace a newer value. Replay only when the key commits to these bytes.
-      const auto slash = call.key.find('/');
-      if (call.method != kj::HttpMethod::PUT || !call.sign || call.lane != ObjectStoreLane::SHARED ||
-          !contentKey(call.key) || call.key.size() - slash - 1 != 64 ||
-          std::string_view(call.key).substr(slash + 1) != objectSha256(call.bytes)) co_return response;
-    }
+    // Only reads can be replayed here. Conditional creates reconcile their
+    // own outcome, and the writer decides whether to issue a new write.
+    if (!read || !transientStoreStatus(response.status)) co_return response;
     if (deadline == kj::none) deadline = recoveryDeadline();
     if (!(co_await waitToRetryTransient(transientRetries, KJ_ASSERT_NONNULL(deadline)))) co_return response;
     if (response.status == 503) ++statistics.retries503;

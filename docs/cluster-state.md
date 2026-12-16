@@ -88,8 +88,9 @@ A node therefore cannot change what is deployed, cannot read tenant credentials,
 
 **Inter-node compatibility.** Object-store membership records carry the unsigned integer
 `interNodeGeneration`. A record without the field is generation 0 (versions through 0.6.3);
-generation 1 accompanies the durable log's dedicated peer sessions. Incompatible protocol
-changes must raise `INTER_NODE_GENERATION` in `common/inter-node-generation.h` manually.
+generation 1 introduced the durable log's dedicated peer sessions. Generation 2 uses a
+separate data log sink for each partner send. Incompatible protocol changes must raise
+`INTER_NODE_GENERATION` in `common/inter-node-generation.h` manually.
 An explicitly malformed value is not treated as an old version.
 
 Before writing a registration, the node lists live members and compares their generations.
