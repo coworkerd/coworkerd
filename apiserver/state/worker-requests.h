@@ -162,6 +162,16 @@ public:
     return removeEntry(std::move(target), std::move(name), maxRetries + 1);
   }
 
+  // Read only the definitions that could still bind a removed Worker.
+  // For secret deletion only the Worker's own definition matters.
+  kj::Promise<WorkerSnapshot> removalSnapshot(state::Manifest head, std::set<std::string> names, bool secret) {
+    WorkerSnapshot view{std::move(head), {}};
+    for (const auto& [name, entry]: view.manifest.workers) {
+      if (entry.active && names.contains(name) == secret) co_await fetch(view, entry.active->definitionHash);
+    }
+    co_return std::move(view);
+  }
+
 private:
   kj::Promise<ApiAnswer> writeSecret(WorkerTarget target, std::string name, std::string value,
       std::optional<unsigned> remaining) {
@@ -212,11 +222,7 @@ private:
       for (unsigned attempt = 0; attempt < attempts; ++attempt) {
         auto head = co_await writer.read(target.tenant);
         if (!head) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "no such tenant");
-        WorkerSnapshot view{std::move(*head), {}};
-        for (auto& [name, entry]: view.manifest.workers) {
-          if (!entry.active || (secret ? name != target.worker : name == target.worker)) continue;
-          co_await fetch(view, entry.active->definitionHash);
-        }
+        auto view = co_await removalSnapshot(std::move(*head), {target.worker}, secret.has_value());
         bool changedBase = false;
         auto role = writer.servesApi() ? state::MemberFeatures::CONTROL_PLANE : state::MemberFeatures::TOOL;
         auto edit = secret ? deleteWorkerSecret(target, *secret, view, refusal, changedBase, role)

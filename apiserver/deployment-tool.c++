@@ -97,7 +97,7 @@ TenantManifest currentOf(const ManifestStore& state, const std::string& tenant) 
   return empty;
 }
 
-enum class Operation { APPLY, UPSERT, REMOVE };
+enum class Operation { APPLY, UPSERT };
 
 struct ToolOptions {
   // The tenant whose Workers the change names; the manifest's names are read in it.
@@ -236,17 +236,8 @@ Plan plan(Operation operation, TenantManifest& next, const ManifestStore& state,
   if (options.publishOnly && !desired.limits.empty())
     refuse("an upload without activation takes no limits; name them on an activating upload or :activate");
   auto& removed = result.removed;
-  const char* name = operation == Operation::APPLY ? "apply" : operation == Operation::UPSERT ? "upsert" : "remove";
-  if (operation == Operation::REMOVE) {
-    for (const auto& id : options.workers) {
-      auto found = next.workers.find(workerNameOf(id));
-      if (found == next.workers.end() || (!found->second.active && found->second.routes.empty()))
-        refuse("Worker " + id + " is not deployed");
-      found->second.active.reset();
-      found->second.routes.clear();
-      removed.insert(id);
-    }
-  } else {
+  const char* name = operation == Operation::APPLY ? "apply" : "upsert";
+  {
     // Versions are immutable: a label names one definition for as long as it exists.
     for (const auto& [label, version] : desired.versions) {
       auto& worker = next.workers[workerNameOf(version->workerId)];
@@ -727,7 +718,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   const auto& tenant = options.tenant;
   DeploymentInput desired;
   DeploymentCode code;
-  if (operation != Operation::REMOVE && !options.activation) {
+  if (!options.activation) {
     desired = readDeploymentManifest(options.manifest, tenant);
     code = readDeploymentCode(desired, options.codeRoot.empty() ? options.manifest.parent_path() : options.codeRoot);
     for (const auto& [label, version] : desired.versions) state.rememberDefinition(*version);
@@ -755,7 +746,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     co_return result;
   };
   const char* name = options.activation ? "activate" : options.publishOnly ? "upload"
-      : operation == Operation::APPLY ? "apply" : operation == Operation::UPSERT ? "upsert" : "remove";
+      : operation == Operation::APPLY ? "apply" : "upsert";
   // The dry run: the tenant as the mirror holds it now.
   const auto readStarted = std::chrono::steady_clock::now();
   if (!state.tenant(tenant)) co_await state.reloadTenant(tenant);
@@ -773,8 +764,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   const auto plannedAt = std::chrono::steady_clock::now();
   std::ostringstream report;
   std::map<std::string, std::string> reused;
-  if (operation == Operation::REMOVE) report << ",\"publishedDefinitions\":0";
-  else {
+  {
     // An activated version was published when it was uploaded: its objects are in the store.
     if (!options.activation) co_await publishObjects(*storage, desired, code, options.cleanupGraceMs, report, &reused);
     // Every new version loads on a node before anything flips (before the manifest names it). An upload without
@@ -937,6 +927,56 @@ kj::Promise<kj::Own<ToolWriter>> bindTool(ObjectStore& storage, const std::strin
       [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }});
   co_await writer->check();
   co_return kj::mv(writer);
+}
+
+kj::Promise<void> removeDeployment(ObjectStore& storage, const std::string& bucket, kj::Timer& timer,
+    const ToolOptions& options) {
+  using namespace control;
+  auto writer = co_await bindTool(storage, bucket, state::Access::REWRITE);
+  WorkerRequests requests(*writer, storage, {}, true);
+  WorkerManagement<ObjectStore> management(*writer);
+  std::set<std::string> names;
+  for (const auto& id: options.workers) {
+    KJ_REQUIRE(tenantOf(id) == options.tenant && names.insert(workerNameOf(id)).second,
+        "expected distinct Workers in one tenant");
+  }
+  std::optional<unsigned> remaining = options.maxRetries + 1;
+  bool paused = false;
+  while (*remaining) {
+    auto head = co_await writer->read(options.tenant);
+    if (!head) refuse("no such tenant");
+    auto view = co_await requests.removalSnapshot(std::move(*head), names, false);
+    bool changedBase = false;
+    std::optional<ApiAnswer> refusal;
+    auto edit = removeWorkers(options.tenant, names, nowUnixMs(), state::MemberFeatures::TOOL,
+        view, refusal, changedBase);
+    PublishedTenant published;
+    try {
+      if (options.pauseMs && !paused) {
+        edit(view.manifest);
+        std::cerr << "deployment paused before write; trial-loaded-workers: 0" << std::endl;
+        co_await timer.afterDelay(options.pauseMs * kj::MILLISECONDS);
+        paused = true;
+      }
+      published = co_await management.publish(options.tenant, std::move(edit), remaining);
+    } catch (const kj::Exception&) {
+      if (refusal) refuse(refusal->reason);
+      throw;
+    }
+    if (changedBase) continue;
+    KJ_REQUIRE(published.change.has_value() && published.manifest.tenantId == options.tenant, "missing removal receipt");
+    std::cout << R"({"operation":"remove","tenant":)" << quote(options.tenant)
+              << R"(,"revision":)" << quote(std::to_string(published.manifest.revision))
+              << R"(,"change":)" << published.changeJson() << R"(,"removed":[)";
+    bool first = true;
+    for (const auto& name: names) {
+      std::cout << (first ? "" : ",") << quote(workerFullId(options.tenant, name));
+      first = false;
+    }
+    std::cout << "]}" << std::endl;
+    co_return;
+  }
+  refuse("tenant changed during Worker removal");
 }
 
 kj::Promise<void> inspectDeployment(ObjectStore& storage, const std::string& bucket,
@@ -1335,6 +1375,12 @@ int runDeploymentTool(int argc, char** argv) {
         tenantGiven ? std::optional(options.tenant) : std::nullopt, {}).wait(io.waitScope);
     return 0;
   }
+  if (operation == "remove") {
+    KJ_REQUIRE(!options.workers.empty(), "remove requires --worker");
+    options.maxRetries = maxRetries.value_or(8);
+    removeDeployment(storage, objectConfig.bucket, timer, options).wait(io.waitScope);
+    return 0;
+  }
   ManifestStore state(storage, timer, loadKey(arguments.keyFile), std::cerr);
   options.memberStore = &storage;
   if (operation == "apply" || operation == "upsert") {
@@ -1347,12 +1393,6 @@ int runDeploymentTool(int argc, char** argv) {
     TrialContext trials{io.provider->getNetwork(), *headers, options.token};
     write(operation == "apply" ? Operation::APPLY : Operation::UPSERT, timer, state, &storage, options, trials,
         std::cout).wait(io.waitScope);
-  } else if (operation == "remove") {
-    KJ_REQUIRE(!options.workers.empty(), "remove requires --worker");
-    options.maxRetries = maxRetries.value_or(8);
-    state.load(false, false).wait(io.waitScope);
-    TrialContext trials{io.provider->getNetwork(), *headers, options.token};
-    write(Operation::REMOVE, timer, state, nullptr, options, trials, std::cout).wait(io.waitScope);
   } else KJ_FAIL_REQUIRE("unknown deployment operation", operation.c_str());
   return 0;
 }

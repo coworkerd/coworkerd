@@ -4,6 +4,7 @@
 #include "registration-response.h"
 #include "support.h"
 
+#include <set>
 #include <span>
 
 namespace coworkerd::control {
@@ -40,6 +41,10 @@ struct WorkerTarget {
 // through publish(). On rejection the edit sets refusal and throws. If
 // changedBase is set, re-read the manifest and definitions before rebuilding.
 // A settled no-op leaves both clear. Storage errors propagate.
+// A tool removal may take several interdependent Workers offline in
+// one revision. Only bindings from Workers that stay active block it.
+ConditionalEdit removeWorkers(std::string tenant, std::set<std::string> names, uint64_t now,
+    state::MemberFeatures::Role, const WorkerSnapshot&, std::optional<ApiAnswer>& refusal, bool& changedBase);
 ConditionalEdit removeWorker(WorkerTarget, const WorkerSnapshot&,
     std::optional<ApiAnswer>& refusal, bool& changedBase);
 ConditionalEdit deleteWorkerVersion(WorkerTarget, std::string version, std::optional<ApiAnswer>& refusal);

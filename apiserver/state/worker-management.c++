@@ -145,28 +145,44 @@ void checkQuotas(const Manifest& m, const std::string& worker, const Worker& nex
 
 }  // namespace
 
-ConditionalEdit removeWorker(WorkerTarget target, const WorkerSnapshot& view, Refusal& refusal, bool& changedBase) {
-  return [target = std::move(target), &view, &refusal, &changedBase](const Manifest& m) -> std::optional<Revision> {
+ConditionalEdit removeWorkers(std::string tenant, std::set<std::string> names, uint64_t now,
+    state::MemberFeatures::Role role, const WorkerSnapshot& view, Refusal& refusal, bool& changedBase) {
+  return [tenant = std::move(tenant), names = std::move(names), now, role, &view, &refusal, &changedBase]
+      (const Manifest& m) -> std::optional<Revision> {
     changedBase = false;
-    checkTarget(m, target, refusal);
+    KJ_REQUIRE(!names.empty(), "missing Workers for removal");
+    for (const auto& name: names) checkTarget(m, {tenant, name, now}, refusal, defaults, role);
     if (m != view.manifest) {
       changedBase = true;
       return {};
     }
-    auto next = serving(m, target, refusal);
-    auto id = workerFullId(m.tenantId, target.worker);
+    for (const auto& name: names) {
+      auto w = findWorker(m, name);
+      if (!w || (!w->active && (role != state::MemberFeatures::TOOL || w->routes.empty())))
+        reject(refusal, missingWorker(workerFullId(tenant, name)));
+    }
     for (auto& [name, w]: m.workers) {
-      if (!w.active || name == target.worker) continue;
+      if (!w.active || names.contains(name)) continue;
       auto v = verified(view, name, w.active->versionId);
       for (auto& b: v.bindings) {
-        if (!b.assets && b.workerId == id)
+        if (!b.assets && tenantOf(b.workerId) == tenant && names.contains(workerNameOf(b.workerId)))
           reject(refusal, ApiAnswer::error(422, "DEPLOYMENT_REFUSED", "Worker is bound by " + name));
       }
     }
-    next.active.reset();
-    next.routes.clear();
-    return changed(m, target, std::move(next));
+    Revision edit{m};
+    for (const auto& name: names) {
+      auto& worker = edit.manifest.workers.at(name);
+      worker.active.reset();
+      worker.routes.clear();
+    }
+    edit.manifest.updatedAtUnixMs = std::max(now, m.updatedAtUnixMs);
+    return edit;
   };
+}
+
+ConditionalEdit removeWorker(WorkerTarget target, const WorkerSnapshot& view, Refusal& refusal, bool& changedBase) {
+  return removeWorkers(std::move(target.tenant), {target.worker}, target.nowUnixMs,
+      state::MemberFeatures::CONTROL_PLANE, view, refusal, changedBase);
 }
 
 ConditionalEdit deleteWorkerVersion(WorkerTarget target, std::string version, Refusal& refusal) {

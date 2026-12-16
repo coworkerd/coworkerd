@@ -511,6 +511,16 @@ test('settle competing proposals before control admission and serve only the sco
     assert.equal(metadata.secrets[0].bytes, 12);
     assert.equal((await tool('secret', 'delete', 'app', 'TOKEN', '--tenant', 'a')).revision, '5');
     assert.deepEqual((await request('GET', 'tenants/a/workers/app/secrets', key.credential)).secrets, []);
+    await assert.rejects(tool('remove', '--tenant', 'a', '--worker', 'app', '--worker', 'missing'),
+      e => e.code === 1 && !e.stdout);
+    assert.ok(!objects.has('tenants/a/manifest/00000000000000000006'));
+    const removed = await tool('remove', '--tenant', 'a', '--worker', 'app', '--max-retries', '0');
+    assert.deepEqual(removed.removed, ['a/app']);
+    assert.equal(removed.revision, '6');
+    assert.ok(removed.change.writer && removed.change.sequence);
+    const before = JSON.parse(objects.get('tenants/a/manifest/00000000000000000005')).workers.app;
+    const after = JSON.parse(objects.get('tenants/a/manifest/00000000000000000006')).workers.app;
+    assert.deepEqual(after, { ...before, active: null, routes: [] });
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
     const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));
