@@ -282,7 +282,7 @@ struct Fake final: PartnerIO, TestCodec {
     uint64_t start, end, checksum;
     uint32_t pageSize;
     Term term = old;
-    bool cut = false;
+    File::Kind kind = File::SMALL_LOG;
     std::optional<Term> previousCut = std::nullopt;
   };
   static std::map<std::string, BucketFile> defaultFiles() {
@@ -354,32 +354,53 @@ struct Fake final: PartnerIO, TestCodec {
     co_await verifyGate.pass();
     auto& files = filesOf(pos.database);
     std::vector<const BucketFile*> named;
-    std::map<Term, const BucketFile*> cuts;
+    struct Boundary {
+      const BucketFile* cut = nullptr;
+      uint64_t through = UINT64_MAX;
+    };
+    std::map<Term, Boundary> boundaries;
     for (auto& name : names) {
       auto it = files.find(name);
-      if (it == files.end()) continue;
+      KJ_REQUIRE(it != files.end(), "missing listed file", name.c_str());
       auto& file = it->second;
-      if (file.cut) {
-        KJ_REQUIRE(cuts.emplace(file.term, &file).second, "duplicate cut");
+      if (file.kind == File::CUT) {
+        auto& cut = boundaries[file.term].cut;
+        KJ_REQUIRE(!cut || (cut->start == file.start && cut->previousCut == file.previousCut),
+            "distinct cuts in one term");
+        cut = &file;
       } else {
         named.push_back(&file);
+        if (file.kind == File::SNAPSHOT) {
+          auto& through = boundaries[file.term].through;
+          through = std::min(through, file.end);
+        }
       }
     }
-    // Only the highest cut and its linked predecessors draw lines. A
-    // lower-term file reaching a line cannot even bridge two other files.
+    // A line applies only to lower terms. A snapshot beyond an incoming
+    // line cannot tighten it. The highest surviving cut starts the chain.
+    uint64_t through = UINT64_MAX, required = 0;
     const BucketFile* higher = nullptr;
-    for (auto it = cuts.rbegin(); it != cuts.rend(); ++it) {
-      auto cut = it->second;
-      if (higher && (higher->previousCut != cut->term || cut->start >= higher->start)) continue;
-      std::erase_if(named, [&](auto f) { return f->term < cut->term && f->end >= cut->start; });
-      higher = cut;
+    for (auto it = boundaries.rbegin(); it != boundaries.rend(); ++it) {
+      auto& boundary = it->second;
+      auto cut = boundary.cut;
+      if (cut && cut->start <= through && (!higher || higher->previousCut == cut->term)) {
+        through = cut->start - 1;
+        if (!higher) required = through;
+        higher = cut;
+      }
+      boundary.through = through = std::min(through, boundary.through);
     }
+    std::erase_if(named, [&](auto f) {
+      auto line = boundaries.upper_bound(f->term);
+      return line != boundaries.end() && f->end > line->second.through;
+    });
     std::set<uint64_t> ends{0};
     for (bool grew = true; grew;) {
       grew = false;
       for (auto* f : named)
         if (ends.contains(f->start - 1) && ends.insert(f->end).second) grew = true;
     }
+    KJ_REQUIRE(*ends.rbegin() >= required, "gap before cut");
     for (auto* f : named)
       if (f->end == pos.through && ends.contains(f->start - 1))
         co_return PartnerImage{f->end, f->checksum, f->pageSize};
@@ -3637,7 +3658,7 @@ void suffixAfterSnapshot(kj::WaitScope& wait) {
     second.proven = true;
     confirmed(second.send(log).wait(wait), 2);
     confirmed(Record{3}.send(log).wait(wait), 3);
-    io.files = {{"snapshot", {1, 2, second.post, pageSize}}};
+    io.files = {{"snapshot", {1, 2, second.post, pageSize, old, File::SNAPSHOT}}};
     io.bucket.emplace_back(FileKey{db, {File::SNAPSHOT, 1, 2, old}}, "snapshot");
     auto& trim = reply ? io.trimReply : io.evidence;
     trim.hold = true;
@@ -5337,7 +5358,7 @@ void publishedPastPredecessor(kj::WaitScope& wait) {
         confirmed(next.send(log).wait(wait), 2);
       }
       for (uint64_t n = 1; n <= end; ++n) io.files.erase(std::to_string(n) + "-" + std::to_string(n));
-      io.files["snapshot"] = {1, end, (checksumBit | end) ^ uint64_t(mismatch), pageSize};
+      io.files["snapshot"] = {1, end, (checksumBit | end) ^ uint64_t(mismatch), pageSize, old, File::SNAPSHOT};
       PartnerLog log("peer", io, 30000, io.limit, io);
       if (mismatch && end == 2) {
         fails(log.finish(shard, old, successor, {}, 1), wait, "broken partner chain");
@@ -5920,7 +5941,7 @@ void ineligibleNames(kj::WaitScope& wait) {
     confirmed(next.send(log).wait(wait), 2);
   }
   io.files.erase("1-1");
-  io.files["earlier"] = {1, 5, checksumBit | 5, pageSize, Term{1, 2}};
+  io.files["earlier"] = {1, 5, checksumBit | 5, pageSize, Term{1, 2}, File::SNAPSHOT};
   PartnerLog log("peer", io, 30000, io.limit, io);
   fails(log.finish(shard, old, successor, {}, 1), wait, "unverified partner layout");
   KJ_REQUIRE(io.calls == "LLV" && io.attempts.empty() && io.durable.size() == 1);
@@ -5931,6 +5952,16 @@ void ineligibleNames(kj::WaitScope& wait) {
   KJ_REQUIRE(io.attempts.empty() && io.durable.empty() && io.streams.front().uploadedThrough == 2);
 }
 
+void listLateFiles(Fake& io, const Record& next) {
+  io.files = {
+    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1, 1}}},
+    {"unlinked", {1, 1, 0, 0, Term{1, 2}, File::CUT}},
+    {"cut", {2, 2, 0, 0, successor, File::CUT}},
+    {"late", {2, 2, next.pre, pageSize}},
+    {"spanning", {1, 3, next.post, pageSize}},
+  };
+}
+
 // Durable §§3, 6.5: neither a late predecessor nor a log spanning the
 // cut can authorize publication or prove that the held record is covered.
 void lateFileBeyondCut(kj::WaitScope& wait) {
@@ -5939,13 +5970,7 @@ void lateFileBeyondCut(kj::WaitScope& wait) {
   next.proven = true;
   PartnerLog log("peer", io, 30000, io.limit, io);
   confirmed(next.send(log).wait(wait), 3);
-  io.files = {
-    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1, 1}}},
-    {"unlinked", {1, 1, 0, 0, Term{1, 2}, true}},
-    {"cut", {2, 2, 0, 0, successor, true}},
-    {"late", {2, 2, next.pre, pageSize}},
-    {"spanning", {1, 3, next.post, pageSize}},
-  };
+  listLateFiles(io, next);
   fails(log.finish(shard, old, successor, {}, 1), wait, "unverified partner layout");
   KJ_REQUIRE(io.calls == "LLV" && io.attempts.empty() && io.hints.empty());
   KJ_REQUIRE(io.durable.size() == 1 && io.streams.front().uploadedThrough == 2);
@@ -5956,6 +5981,96 @@ void lateFileBeyondCut(kj::WaitScope& wait) {
   auto page = log.finish(shard, old, successor, {}, 1).wait(wait);
   KJ_REQUIRE(page.databases == std::vector<Database>{db} && io.calls == "LLVLLV");
   KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().file.start == 3 && io.durable.empty());
+}
+
+// Two complete listings agreed on the cut. A snapshot that replaces it
+// during verification is outside those listings and cannot repair them.
+void prunedCutDuringVerification(kj::WaitScope& wait) {
+  Fake io;
+  Record next{3};
+  next.proven = true;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(next.send(log).wait(wait), 3);
+  listLateFiles(io, next);
+  io.verifyGate.hold = true;
+  auto answer = log.finish(shard, old, successor, {}, 1);
+  KJ_REQUIRE(!answer.poll(wait) && io.calls == "LLV" && io.verifyGate.waiting.size() == 1);
+  io.files["snapshot"] = {1, 2, next.pre, pageSize, successor, File::SNAPSHOT};
+  io.files.erase("cut");
+  io.verifyGate.release();
+  fails(kj::mv(answer), wait, "missing listed file");
+  KJ_REQUIRE(io.durable.contains({0, 3}) && io.streams.front().uploadedThrough == 2);
+  KJ_REQUIRE(io.attempts.empty() && io.hints.empty());
+}
+
+// Durable §6.5: a higher snapshot through 2 rules out the cut at 4.
+// The cut at 2 then heads the chain and excludes the earlier log.
+void snapshotBeforeCut(kj::WaitScope& wait) {
+  Fake io;
+  Record next{3};
+  next.proven = true;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(next.send(log).wait(wait), 3);
+  io.files = {
+    {"late", {1, 2, next.pre ^ 1, pageSize, Term{1, 1}}},
+    {"lower", {2, 2, 0, 0, Term{1, 2}, File::CUT}},
+    {"outside", {4, 4, 0, 0, Term{1, 4}, File::CUT}},
+    {"snapshot", {1, 2, next.pre, pageSize, successor, File::SNAPSHOT}},
+  };
+  auto answer = log.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.calls == "LLV");
+  KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().file.start == 3 && io.durable.empty());
+}
+
+// The cut at 4 names the cut at 2. Its replacement covers the history
+// up to 3, but in a different term and with no eligible end at 2.
+void linkedPredecessorCut(kj::WaitScope& wait) {
+  Fake io;
+  Record next{3};
+  next.proven = true;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(next.send(log).wait(wait), 3);
+  io.files = {
+    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1, 1}}},
+    {"late", {2, 2, next.pre, pageSize, Term{1, 1}}},
+    {"replacement", {2, 3, next.post, pageSize, Term{1, 2}}},
+    {"lower", {2, 2, 0, 0, Term{1, 2}, File::CUT}},
+    {"head", {4, 4, 0, 0, Term{1, 4}, File::CUT, Term{1, 2}}},
+  };
+  fails(log.finish(shard, old, successor, {}, 1), wait, "unverified partner layout");
+  KJ_REQUIRE(io.durable.contains({0, 3}) && io.attempts.empty());
+}
+
+void repeatedCut(kj::WaitScope& wait) {
+  Fake io;
+  Record next{2};
+  next.proven = true;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(next.send(log).wait(wait), 2);
+  io.files = {
+    {"prefix", {1, 1, next.pre, pageSize}},
+    {"cut", {2, 2, 0, 0, successor, File::CUT}},
+    {"other", {2, 2, 0, 0, successor, File::CUT, old}},
+  };
+  fails(log.finish(shard, old, successor, {}, 1), wait, "distinct cuts in one term");
+  KJ_REQUIRE(io.attempts.empty() && io.durable.contains({0, 2}));
+  io.listings = {{{"cut", "cut", "prefix"}}, {{"cut"}, {"cut", "prefix"}}};
+  auto page = log.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(page.databases == std::vector<Database>{db} && io.attempts.size() == 1);
+}
+
+void gapBeforeCut(kj::WaitScope& wait) {
+  Fake io;
+  Record next{2};
+  next.proven = true;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(next.send(log).wait(wait), 2);
+  io.files = {
+    {"prefix", {1, 1, next.pre, pageSize}},
+    {"cut", {4, 4, 0, 0, successor, File::CUT}},
+  };
+  fails(log.finish(shard, old, successor, {}, 1), wait, "gap before cut");
+  KJ_REQUIRE(io.calls == "LLV" && io.attempts.empty() && io.durable.contains({0, 2}));
 }
 
 // Bucket §12: a continuation that returns to an earlier page fails the read
@@ -6241,6 +6356,11 @@ int main() {
   closedFacetBeforeFirstPage(wait);
   ineligibleNames(wait);
   lateFileBeyondCut(wait);
+  prunedCutDuringVerification(wait);
+  snapshotBeforeCut(wait);
+  linkedPredecessorCut(wait);
+  repeatedCut(wait);
+  gapBeforeCut(wait);
   cyclingListing(wait);
   deletionDuringClosedCheck(wait);
   admittedAcrossEviction(wait);
