@@ -4968,11 +4968,11 @@ void schedules(kj::WaitScope& wait) {
 // reached the bucket but before its reply. Restart once at every reachable
 // wait, including both sides of settlement persistence, for each scan.
 void facetSchedules(kj::WaitScope& wait) {
-  enum Step { MARK, VERIFY, CREATED, CLOSED, SETTLED };
+  enum Step { MARK, VERIFY, CREATED, NEXT_MARK, CLOSED, SETTLED };
   for (bool scoped : {false, true}) {
     for (auto deletion : {MARK, VERIFY, CREATED}) {
-      for (auto restart : {MARK, VERIFY, CREATED, CLOSED, SETTLED}) {
-        if (restart == CREATED && deletion != CREATED) continue;
+      for (auto restart : {MARK, VERIFY, CREATED, NEXT_MARK, CLOSED, SETTLED}) {
+        if ((restart == CREATED || restart == NEXT_MARK) && deletion != CREATED) continue;
         KJ_CONTEXT(scoped, int(deletion), int(restart));
         Fake io;
         io.limit = 620;
@@ -4984,11 +4984,18 @@ void facetSchedules(kj::WaitScope& wait) {
         confirmed(first.send(*log).wait(wait), 2, facet);
         confirmed(Record{3, facet}.send(*log).wait(wait), 3, facet);
         std::optional<kj::Promise<void>> scan;
-        const std::array gates{&io.markGate, &io.verifyGate, &io.createReply, &io.discardGate, &io.settleReply};
+        const std::array gates{&io.markGate, &io.verifyGate, &io.createReply,
+            &io.markGate, &io.discardGate, &io.settleReply};
         auto start = [&] {
           io.holdMark = io.markReads + 1;
           for (auto gate : gates) gate->hold = true;
-          scan.emplace(scoped ? log->finish(shard, old, successor, {}, 1).ignoreResult() : log->tick(90000));
+          if (scoped) {
+            scan.emplace(log->finish(shard, old, successor, {}, 1).then([](PartnerPage page) {
+              KJ_REQUIRE(page.databases == std::vector<Database>{facet} && page.next.empty());
+            }));
+          } else {
+            scan.emplace(log->tick(90000));
+          }
         };
         start();
         bool restarted = false;
@@ -5015,6 +5022,11 @@ void facetSchedules(kj::WaitScope& wait) {
             start();
             step = MARK;
           } else {
+            if (step == CREATED) {
+              // Hold the read before 3 with 2 trimmed but no closure.
+              io.holdMark = io.markReads + 1;
+              io.markGate.hold = true;
+            }
             gate->release();
             step = step == VERIFY && deletion != CREATED ? CLOSED : step + 1;
           }
@@ -5081,6 +5093,7 @@ void scanSchedules(kj::WaitScope& wait) {
       io.evidence.hold = false;  // Only the two first trims are gated.
       std::array<bool, 2> returned{}, persisted{}, replied{};
       std::array<size_t, 2> reply{};
+      bool completedC = false;
       for (char event : order) {
         KJ_CONTEXT(event);
         if (event == 'F') {
@@ -5112,8 +5125,17 @@ void scanSchedules(kj::WaitScope& wait) {
         }
         KJ_REQUIRE(log.activity().queuedUploads == 1 + unsigned(scopedFirst));
         KJ_REQUIRE(log.activity().slotHandoffs == unsigned(scopedFirst) + unsigned(started));
-        KJ_REQUIRE(!finish || !finish->poll(wait));
-        KJ_REQUIRE(io.durable.contains({2, 1}));
+        // Whenever C takes A's slot ahead of B's second PUT, complete
+        // C immediately. Finish must still wait for B.
+        if (started && !returned[1] && !completedC) {
+          io.create.waiting.at(4)->fulfill();
+          wait.poll();
+          completedC = true;
+        }
+        KJ_REQUIRE(io.durable.contains({2, 1}) == !completedC);
+        if (finish && (!completedC || !returned[1] || !replied[1])) {
+          KJ_REQUIRE(!finish->poll(wait));
+        }
         for (size_t i = 0; i < 2; ++i) {
           // Trim 2 needs both PUT 2 and the reply to trim 1.
           auto through = unsigned(persisted[i]) + unsigned(replied[i] && returned[i]);
@@ -5132,6 +5154,36 @@ void scanSchedules(kj::WaitScope& wait) {
     } while (std::next_permutation(order.begin(), order.end()));
   }
   KJ_REQUIRE(count == 1440);
+}
+
+// A split publication has reached the bucket but only its first trim
+// has reached disk. Recovery must still be able to replay the second WAL.
+void restartDuringSecondTrim(kj::WaitScope& wait) {
+  Fake io;
+  io.limit = 620;
+  Record second{2};
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(Record{1}.send(log).wait(wait), 1);
+    confirmed(second.send(log).wait(wait), 2);
+    io.create.hold = true;
+    auto answer = log.finish(shard, old, successor, {}, 1);
+    KJ_REQUIRE(!answer.poll(wait) && io.create.waiting.size() == 1);
+    io.create.waiting.front()->fulfill();
+    KJ_REQUIRE(!answer.poll(wait) && io.trims == 1 && io.create.waiting.size() == 2);
+    io.evidence.hold = true;
+    io.create.release();
+    KJ_REQUIRE(!answer.poll(wait) && io.bucket.size() == 2 && io.evidence.waiting.size() == 1);
+    KJ_REQUIRE(io.durable.contains({0, 2}) && io.streams.front().uploadedThrough == 1);
+  }
+  io.evidence.release();
+  PartnerLog restarted("peer", io, 30000, io.limit, io);
+  auto page = io.recover({}, {}, 1);
+  KJ_REQUIRE(page.positions.size() == 1 && page.positions.front().uploadedThrough == 1);
+  KJ_REQUIRE(io.readCommit({db, shard.number, old, 2}).payload.frames == second.frames);
+  auto answer = restarted.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(answer.databases == std::vector<Database>{db} && io.bucket.size() == 2);
+  KJ_REQUIRE(io.durable.empty() && io.streams.front().uploadedThrough == 2);
 }
 
 // Frames of one commit with pages of any size. The last frame commits.
@@ -6328,6 +6380,7 @@ int main() {
   schedules(wait);
   facetSchedules(wait);
   scanSchedules(wait);
+  restartDuringSecondTrim(wait);
   deletedFacetOnFinish(wait);
   deletedFacetOnSilence(wait);
   deletedFacetReadFails(wait);
