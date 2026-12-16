@@ -567,7 +567,7 @@ async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candid
     const created = await cluster.api(path, { method: 'POST', token: tenant.token });
     const { database } = created;
     change = created.change;
-    const [owner] = shardOwnerOrder(candidates, database.namespaceId, 0);
+    const [owner] = shardOwnerOrder(candidates, database.namespaceId, databaseShard(database));
     const selected = databases.get(owner);
     if (selected && selected.length < counts.get(owner)) {
       selected.push({ ...database, path, owner });
@@ -615,12 +615,19 @@ function shardOwnerOrder(nodes, namespaceId, shard) {
   return scores.map(([node]) => node);
 }
 
+// The database has one named root in its registered namespace.
+function databaseShard({ namespaceId, shards }) {
+  const root = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('namedatabase').digest();
+  return Number(root.readBigUInt64BE() % BigInt(shards));
+}
+
 async function databaseShardOwner(cluster, db) {
+  const expected = databaseShard(db);
   // The first request can fall back when the preferred node lacks this database's catalog.
   const holders = await Promise.all(cluster.nodes.map(async node => {
     const { durableShards } = await cluster.state(node);
     const namespace = durableShards.held.namespaces[db.namespaceId];
-    return namespace?.shards.some(({ shard }) => shard === 0) ? node : null;
+    return namespace?.shards.some(({ shard }) => shard === expected) ? node : null;
   }));
   const owners = holders.filter(Boolean);
   assert.equal(owners.length, 1, `${db.name} has exactly one shard owner`);
@@ -685,6 +692,11 @@ INSERT INTO books VALUES (1, 'One');
     assert.equal(result.committedOffset, (await stat(join(cwd, file))).size);
   };
   await writeFile(join(cwd, 'seed.sql'), "INSERT INTO books VALUES (2, 'Two; 二')\n");
+  // The migration and the single seed INSERT are separate commits. Sample
+  // the owner's clock after migration so an older published point cannot
+  // satisfy the wait while the seed is still in the replicated log.
+  const sourceOwner = await databaseShardOwner(cluster, source);
+  const afterMigration = (await databaseDispatches(cluster, source, sourceOwner)).at(-1).observedAtUnixMs;
   await importFile(source.name, 'seed.sql');
   const rowsSql = 'SELECT id, title FROM books ORDER BY id';
   const rows = [{ id: 1, title: 'One' }, { id: 2, title: 'Two; 二' }];
@@ -698,18 +710,12 @@ INSERT INTO books VALUES (1, 'One');
   assert.equal(schema.length, 3);
   assert.deepEqual(await execute(source.name, rowsSql), rows);
 
-  const sourceOwner = await databaseShardOwner(cluster, source);
-  const log = async () => (await cluster.state(sourceOwner)).durableLog.log;
-  const publishedPoint = async () => {
-    const throughSeq = BigInt((await log()).nextSeq);
-    assert.ok(throughSeq > 0n);
-    // The write has returned, and the owner's seal advances after manifest publication.
-    await eventually(`${sourceOwner} publishes the source writes through sequence ${throughSeq}`, async () => {
-      assert.ok(BigInt((await log()).sealedSeq) >= throughSeq);
-    });
-    return (await cli('time-travel', 'info', source.name)).point;
-  };
-  const point = await publishedPoint();
+  const publishedPoint = after => eventually(`${sourceOwner} publishes the next database revision`, async () => {
+    const { point } = await cli('time-travel', 'info', source.name);
+    assert.ok(BigInt(point.revision) > after && BigInt(point.writtenAtUnixMs) > BigInt(afterMigration));
+    return point;
+  });
+  const point = await publishedPoint(0n);
   assert.ok(point.bookmark);
 
   const exported = await cli('export', source.name, '--output', 'backup.sql');
@@ -720,8 +726,7 @@ INSERT INTO books VALUES (1, 'One');
   await importFile(backup.name, 'backup.sql');
 
   await execute(source.name, "INSERT INTO books VALUES (3, 'After bookmark')");
-  const latest = await publishedPoint();
-  assert.ok(BigInt(latest.revision) > BigInt(point.revision));
+  await publishedPoint(BigInt(point.revision));
   const restored = await cli('time-travel', 'restore', source.name, '--bookmark', point.bookmark,
     '--to', 'books-restored', '--yes', '--timeout-ms', '45000');
   assert.equal(restored.phase, 'completed');
@@ -729,7 +734,9 @@ INSERT INTO books VALUES (1, 'One');
   assert.equal(restored.point.bookmark, point.bookmark);
   assert.notEqual(restored.namespaceId, source.namespaceId);
   await cluster.waitForChange(tenant.path, restored.change);
-  const historical = { name: restored.database, namespaceId: restored.namespaceId };
+  const { database: historical } = await cluster.api(`${tenant.path}/databases/${restored.database}`,
+    { token: tenant.token });
+  assert.equal(historical.namespaceId, restored.namespaceId);
   for (const db of [backup, historical]) {
     await eventually(`${db.name} serves the restored schema`, async () => {
       assert.deepEqual(await execute(db.name, schemaSql), schema);
@@ -784,7 +791,7 @@ async function threadedDatabaseAlarm(cluster) {
     const path = `${tenant.path}/databases/db-${i}`;
     const created = await cluster.api(path, { method: 'POST', token: tenant.token });
     change = created.change;
-    const [owner] = shardOwnerOrder(cluster.nodes, created.database.namespaceId, 0);
+    const [owner] = shardOwnerOrder(cluster.nodes, created.database.namespaceId, databaseShard(created.database));
     if (!databases.has(owner)) databases.set(owner, { ...created.database, path, owner });
   }
   assert.equal(databases.size, 2, 'two nodes own different databases');
