@@ -154,6 +154,17 @@ struct WakeScanCursor {
   uint64_t pendingMinDueUnixMs = 0;
   bool done = false;
   ContinuationCycleState cycleState;
+  // Until a first-page probe succeeds, retain the token, partial object,
+  // and cycle history. Only lastName crosses into a new pass, as its
+  // temporary stopping boundary. An empty boundary requires a first name.
+  std::string lastName;
+  bool probeFirst = false;
+  std::optional<std::string> resumePast;
+  // A single interrupted catch-up can still pause on the next pass.
+  // On a second interruption, alternating slow and fast probes could
+  // otherwise keep pausing at the same name forever.
+  enum class RetryBudget { NORMAL, INTERRUPTED_ONCE, FINISH_PASS };
+  RetryBudget retryBudget = RetryBudget::NORMAL;
 };
 
 // Result of one bounded-page wakeDuePage pass. Returns BOTH the updated
@@ -213,21 +224,27 @@ kj::Promise<void> markDue(HintStore&, Shard, Term successor, std::vector<Databas
     uint32_t shardCount, std::function<bool()> leaseValid,
     size_t maxInFlight = MARK_DUE_MAX_IN_FLIGHT);
 
-// Resumable bounded-page scan over `alarms/` for one shard (§§11, 12).
-// Processes up to `maxPages` pages per call, returning both the resumable
-// cursor and any saved per-object open/reconcile error so callers can advance
-// past failing objects on the next pass without losing pending objects.
+// Both resumable scans (§§11–12) retain progress even on a failed
+// continuation LIST. Keep the cursor for the next visit. maxPages
+// normally bounds each visit. After a successful probe, do not pause until
+// passing the old pass's last name or reaching the end, even on an object
+// error. After two interrupted catch-ups, scan to the end unless a
+// request fails or authority is lost. A completed pass resets the budget.
+// With a one-page budget and every saved token rejected, N pages
+// can take N(N+1)/2 successful LISTs and N-1 rejected requests.
 kj::Promise<WakePageResult> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
     uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor = {},
     size_t maxPages = DEFAULT_WAKE_SCAN_PAGE_BUDGET);
 
 // The scheduling pass visits each object at its earliest hint, including
 // future wakes. It shares the split-object cursor with wakeDuePage but
-// never opens a database or reconciles hints. On scheduler failure it
-// returns the first error and cursor at the end of that page.
+// never opens a database or reconciles hints. Report the first scheduler
+// failure at the next permitted pause or as context on a failed LIST.
 using ScheduleHint = std::function<void(const Object&, uint64_t)>;
-kj::Promise<WakePageResult> scheduleHintPage(HintStore&, AlarmSource&, Shard, Term,
-    uint32_t shardCount, WakeScanCursor, size_t maxPages, ScheduleHint);
+// Give the scan exclusive access to the cursor until completion or
+// cancellation. Each fully scheduled page advances it in place.
+kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore&, AlarmSource&, Shard, Term,
+    uint32_t shardCount, WakeScanCursor&, size_t maxPages, ScheduleHint);
 
 // Ignore unknown names. Across pages wake on the earliest due time among
 // all hints of an object, independently of the ordering of their positions.
