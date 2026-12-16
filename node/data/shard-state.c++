@@ -1579,8 +1579,11 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   // A partner change that is no longer needed wrote nothing. The old term
   // stays open and keeps serving (terms.h, changePartners).
   if (takeover.status == Takeover::UNCHANGED) return waitingFor(shard);
-  if (takeover.status == Takeover::DRAINING) {
-    // The owner fenced the old term and will propose this candidate again.
+  // Refusal before dispatch says nothing about another attempt at the
+  // same number. Only a partner change names an old term on refusal.
+  if (takeover.status == Takeover::INELIGIBLE && takeover.lastOpen == 0) return waitingFor(shard);
+  if (takeover.status == Takeover::DRAINING || takeover.status == Takeover::INELIGIBLE) {
+    // A partner change may already have fenced the old term before refusal.
     // Close writes and clear through the old term, so a delayed OPEN of it
     // cannot reopen them. Leave the candidate and newer waits for the
     // replacement. A result delayed past that opening is stale.
@@ -1654,7 +1657,7 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     return std::nullopt;
   }
 
-  // SUPERSEDED or INELIGIBLE clears this term's wait and closes writes.
+  // SUPERSEDED clears this term's wait and closes writes.
   if (auto it = pending.find(shard); it != pending.end()) {
     clearedThrough[shard] = std::max(clearedThrough[shard], it->second.candidate);
   }

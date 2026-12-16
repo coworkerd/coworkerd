@@ -401,9 +401,11 @@ public:
   // lastOpen == 0, candidate >= 1) as well as subsequent terms. NAMESPACE_GONE
   // immediately cancels all shards of that namespace regardless of term number.
   // UNCHANGED leaves the shard as it was. DRAINING closes writes on an
-  // opened term below the candidate until that candidate opens. All other
-  // statuses require a positive candidate term number and recovered
-  // admission state.
+  // opened term below the candidate until that candidate opens.
+  // INELIGIBLE leaves the candidate reusable. A refused partner change
+  // still closes writes on its predecessor, which may already be fenced.
+  // All outcomes except NAMESPACE_GONE require a positive candidate
+  // term number and recovered admission state.
   std::optional<WaitingShard> observeTakeover(const TermRecord& previous, const Takeover&);
   // Observe a first-term outcome without a previous open term (e.g. candidate 1, lastOpen 0).
   void observeFirstTerm(const Shard&, const Takeover&);

@@ -158,6 +158,9 @@ struct PartnerPage {
 // Supply the successor's term for its pre-OPEN hints, not the records' term.
 using DatabaseSink = std::function<kj::Promise<void>(Shard, Term successor, std::vector<Database>)>;
 struct Takeover {
+  // INELIGIBLE refuses a proposal before dispatch and consumes no term
+  // number (§6.1). A local fence or an observed release of the candidate
+  // revokes authority and returns SUPERSEDED.
   // UNCHANGED and DRAINING come only from changePartners(); see there.
   enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE, UNCHANGED, DRAINING };
   Status status;

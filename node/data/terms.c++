@@ -611,11 +611,19 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
     PartnerPolicy policy) {
   validate(next);
   Takeover result{Takeover::INELIGIBLE, next.number, 0, 0, 0, {}};
-  if (!eligible(next, members) || store.fenced(next)) co_return result;
+  // A local fence already revokes authority, just as it does in claim().
+  if (store.fenced(next)) {
+    result.status = Takeover::SUPERSEDED;
+    co_return result;
+  }
+  if (!eligible(next, members)) co_return result;
   auto latest = co_await store.latest(next.shard);
   bool retry = latest == next;
   if (retry) {
-    if (co_await released(store, next)) co_return result;
+    if (co_await released(store, next)) {
+      result.status = Takeover::SUPERSEDED;
+      co_return result;
+    }
   } else {
     if (latest ? !follows(next, *latest) : next.previousTerm != 0) {
       result.status = Takeover::SUPERSEDED;
