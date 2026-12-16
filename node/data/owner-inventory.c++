@@ -121,6 +121,9 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     }
   }
 
+  // A stop may leave a journal rename visible before the directory
+  // sync. Finish it before either range pruning or physical trim.
+  if (mode == Scan::STARTUP) directory->sync();
   for (auto& [stem, group]: groups) {
     KJ_REQUIRE(group.journal, "owner record without its recovery journal");
     auto saved = identify(*directory, stem);
@@ -162,12 +165,9 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     visit(*directory, std::move(retained), through);
   }
 
-  // Only startup has exclusive access to all streams. A stop can leave
-  // the journal rename visible before the directory sync, or any subset
-  // of its covered records still on disk. Finish the sync first, then
-  // remove only names found in this scan. Keep the journal for handover.
+  // Only startup has exclusive access to all streams. Remove just
+  // the covered names still present and keep the journal for handover.
   if (mode == Scan::STARTUP) {
-    directory->sync();
     bool removed = false;
     for (auto& [stem, group]: groups) {
       for (auto n: group.numbers) {

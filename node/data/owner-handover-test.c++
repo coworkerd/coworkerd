@@ -254,7 +254,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
     [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
       ++captures;
       if (which == Case::LAST_SLOT) co_return fullPlan(bucket, bucket.reads);
-      if (which == Case::MISMATCH && captures == 2) {
+      if ((which == Case::MISMATCH && captures == 2) || (which == Case::RETRY && captures == 4)) {
         // A self-consistent LTX can still describe another owner image.
         auto& body = bucket.files.at(key(FileKey{db, {File::SMALL_LOG, 2, end, term}}));
         auto original = std::exchange(body, {});
@@ -287,6 +287,9 @@ void recover(kj::AsyncIoContext& io, Case which) {
     bucket.hideUploads = false;
     blocked();
     KJ_REQUIRE(!loseSave && journal.read().published == end, "missed interrupted save");
+    // The journal is ahead of the refund. Even here, a different
+    // replayed image cannot spend the original term's startup charge.
+    blocked();
   }
   if (which == Case::MISMATCH) {
     blocked();

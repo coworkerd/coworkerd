@@ -181,10 +181,14 @@ kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
         (plan.through <= saved.published || plan.through <= saved.exposed),
         "wrong restart replay boundary");
     requireStorage(!uploaded || plan.through == stream.through, "pending recovered upload");
-    if (plan.through > saved.published) {
-      auto reply = co_await local(RetainedCommit{plan.through, false});
-      auto& last = checkRecord(reply, stream, startup, plan.through);
-      auto image = OwnerInventory::Retained::Image::from(last);
+    if (plan.through > credited) {
+      // A lost trim reply can leave no file to read. The immutable
+      // startup position still identifies the image that was owed.
+      if (plan.through > saved.published) {
+        auto reply = co_await local(RetainedCommit{plan.through, false});
+        (void)checkRecord(reply, stream, startup, plan.through);
+      }
+      auto& image = startup.images.at(plan.through - startup.evidence.published - 1);
       KJ_REQUIRE(live() && history.boundary().has_value() && history.boundary()->term == term &&
           image.checksum == history.checksum() && image.pageSize == history.boundary()->pageSize &&
           image.pageCount == history.boundary()->pageCount,
