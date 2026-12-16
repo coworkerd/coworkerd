@@ -74,6 +74,11 @@ struct ProcessWriters::Slot {
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false, unconfirmed = false;
   bool openingFacet = false;
+  struct Reset {
+    kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
+  };
+  std::optional<Reset> reset;
   struct Clear {
     uint64_t ticket;
     FinishClear finish;
@@ -327,6 +332,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       // their socket writes, completed before this command.
       KJ_REQUIRE(reply.empty());
       lane.closed = true;
+      if (slot.reset) slot.reset->done.fulfiller->fulfill();
       checkDrained();
       co_return;
     }
@@ -468,6 +474,21 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
 bool ProcessWriters::available(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   return it != routes.end() && it->second->route == route && !it->second->closed;
+}
+
+kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& route) {
+  if (!ready() || !running || running->ended || running->draining) return kj::none;
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end()) return kj::none;
+  auto& slot = *it->second;
+  if (slot.route != route || !slot.open || slot.unconfirmed) return kj::none;
+  auto lane = running->deliveries.find(slot.open);
+  if (lane != running->deliveries.end() && lane->second.closing) {
+    if (!lane->second.closed) return lane->second.tail.addBranch();
+  } else if (slot.reset && !slot.closed) {
+    return slot.reset->closed.addBranch();
+  }
+  return kj::none;
 }
 
 bool ProcessWriters::detachClosed(const WriterRoute& route) {
@@ -670,7 +691,8 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       }
       KJ_REQUIRE(found != routes.end() && !bindings.contains(binding), "unregistered WAL selection");
       auto& slot = *found->second;
-      KJ_REQUIRE(!slot.binding && route == slot.route, "wrong dispatched database");
+      KJ_REQUIRE(route == slot.route, "wrong dispatched database");
+      KJ_REQUIRE(!slot.binding, "writer selected before its previous binding retired", slot.closed);
       slot.select(out);
       slot.binding = binding;
       slot.last = id;
@@ -853,7 +875,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       auto object = in.text();
       auto code = in.text();
       in.end();
-      if (object == name && slot.reports.reset) slot.reports.reset(code);
+      if (object == name) {
+        if (!slot.reset) slot.reset.emplace(Slot::Reset{});
+        if (slot.reports.reset) slot.reports.reset(code);
+      }
     }
   } else if (type == 13) {
     auto& slot = *bindings.at(id);

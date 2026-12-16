@@ -520,9 +520,19 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveRegistered
     uint64_t generation, std::string definition) {
   auto ask = [&] {
     return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t epoch,
-        std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
-      if (!side.log.holdsDataEpoch(epoch)) return {askedTooLate(), {}};
-      return side.reserveWriter(object, processId, generation, std::move(definition));
+        std::string processId, uint64_t generation, std::string definition) -> kj::Promise<ObjectReservation> {
+      if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
+      // A reset can reach LOG before SQLite releases the old binding. Do
+      // not dispatch another SELECT into that slot or retire a shared child.
+      KJ_IF_SOME(closing, side.writerHost().pendingClose(object, processId, generation)) {
+        try {
+          co_await kj::mv(closing);
+        } catch (const kj::Exception&) {
+          co_return ObjectReservation{{false, 503, "DO_UNAVAILABLE", "the previous writer has not closed"}, {}};
+        }
+        if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
+      }
+      co_return side.reserveWriter(object, processId, generation, std::move(definition));
     }, object, epoch, processId, generation, definition);
   };
   auto answer = co_await ask();

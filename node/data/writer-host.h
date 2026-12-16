@@ -78,6 +78,8 @@ public:
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
   kj::Promise<void> reaped(std::string channel);
   kj::Promise<void> rotate(const std::string& channel);
+  kj::Maybe<kj::Promise<void>> pendingClose(const DurableLog::ObjectIdentity&,
+      const std::string& processId, uint64_t generation);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);

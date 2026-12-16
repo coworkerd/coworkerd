@@ -587,6 +587,20 @@ kj::Promise<void> WriterHost::rotate(const std::string& channel) {
   return child.drained.addBranch();
 }
 
+kj::Maybe<kj::Promise<void>> WriterHost::pendingClose(const DurableLog::ObjectIdentity& object,
+    const std::string& processId, uint64_t generation) {
+  auto it = streams.find(databasePrefix({{object.namespaceId, object.objectId}, 0}));
+  if (it == streams.end()) return kj::none;
+  auto& writer = *it->second;
+  auto child = writer.child.lock();
+  if (!child || child->ending || child->draining || !writer.matches(object) || !writer.leased() ||
+      writer.opening->process.processId != processId || child->generation != generation) return kj::none;
+  KJ_IF_SOME(closing, child->connection->pendingClose(writer.opening->route())) {
+    return timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS, kj::mv(closing));
+  }
+  return kj::none;
+}
+
 DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::ObjectIdentity& object,
     const std::string& processId, uint64_t generation, std::string definition, bool& needsRoot) {
   auto found = children.find(processId + "-" + std::to_string(generation));
