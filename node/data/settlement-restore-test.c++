@@ -4,7 +4,7 @@
 #include "ox-write-probe.h"
 #include "restore-source.h"
 #include "writer-admission.h"
-#include "../durable-log.h"
+#include "../durable-transaction.h"
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -146,7 +146,7 @@ void settlementRestoreTest(kj::WaitScope& wait, ObjectStore& objects, const stat
     KJ_REQUIRE(reaped && original == check);
     auto bytes = dir.openFile(path)->readAllBytes();
     KJ_REQUIRE(bytes.asPtr() == input.asPtr());
-    LogRecord record;
+    ShippedCommitBatch record;
     record.header.assign(bytes.asChars().begin(), 32);
     auto salt = [&](size_t at) {
       uint32_t value = 0;
@@ -159,7 +159,7 @@ void settlementRestoreTest(kj::WaitScope& wait, ObjectStore& objects, const stat
     record.firstFrame = 1;
     record.frames = record.commits = 2;
     record.frameBytes.assign(bytes.asChars().begin() + 32, 2 * STRIDE);
-    DatabaseReplay verify({}, false, true);
+    WalValidator verify;
     std::string error;
     KJ_REQUIRE(verify.apply(record, &error), error.c_str());
     recovered = record.frameBytes.substr(STRIDE);

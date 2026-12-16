@@ -1,52 +1,35 @@
 #pragma once
 
-#include "durable-log.h"
-#include <span>
+#include <cstdint>
+#include <string>
+#include <string_view>
 
 namespace coworkerd {
 
-// Wire kind 5 uses the legacy frames layout with the first owner sequence,
-// part number and final flag before the optional WAL header. The record CRC
-// covers those fields. Use the transaction decoder on paths that also validate
-// boundaries. The legacy decoder refuses kind 5.
-std::string encodeTransactionPart(const LogRecord& record, TransactionPart part);
-uint64_t encodedTransactionPartSize(const LogRecord& record);
-bool isTransactionPart(std::string_view bytes);
-std::optional<TransactionRecord> decodeTransactionRecord(std::string_view bytes, std::string* error = nullptr);
-std::optional<TransactionRecord> decodeTransactionMetadata(std::string_view bytes, std::string* error = nullptr);
-// Both owner and holder journals expand at most this many positions from one
-// exclusion frame. The emitter must also fit the encoded ranges in a control.
-constexpr uint32_t MAX_TRANSACTION_PARTS = 4096;
-bool validTransactionRanges(uint64_t firstSequence, std::span<const std::pair<uint64_t, uint64_t>> ranges);
+// One MSG_FRAMES body from a registered process. Each commit in this
+// batch must also match its settled proposal on the same writer.
+struct ShippedCommitBatch {
+  std::string objectName, storageId, facetName;
+  uint32_t facetId = 0, parentFacetId = 0;
+  uint64_t generation = 0;
+  uint32_t salt1 = 0, salt2 = 0, pageSize = 0, firstFrame = 0, frames = 0, commits = 0;
+  std::string header, frameBytes;
+};
 
-// Validate one facet in replay order after its snapshot cut. A caller keeps
-// this state across input pages and segments. It holds no frame payload and
-// never writes pages. An INCOMPLETE group must stay staged until COMPLETE.
-// INVALID is terminal. Each caller decides whether the end of its input
-// requires COMPLETE or permits dropping an unfinished trailing group.
-class TransactionBoundaryValidator {
+ShippedCommitBatch readShippedCommitBatch(std::string_view message, uint64_t open, uint64_t& request);
+
+// Verify SQLite WAL continuity on one open. Only a verified reopen
+// can supply an initial cursor past the first frame.
+class WalValidator {
 public:
-  enum class Result { COMPLETE, INCOMPLETE, INVALID };
-
-  Result push(const TransactionRecord& entry, std::string* error = nullptr) {
-    return push(entry.record, entry.part, error);
-  }
-  Result push(const LogRecord& record, std::optional<TransactionPart> part, std::string* error = nullptr);
-  bool hasUnfinishedTransaction() const { return pending.has_value(); }
+  bool resumeValidation(std::string_view header, uint32_t width, uint32_t frames, std::string_view end);
+  bool apply(const ShippedCommitBatch& batch, std::string* error);
 
 private:
-  struct Pending {
-    uint64_t nodeEpoch, shardEpoch, dataEpoch, txn, generation, firstSequence, lastSequence;
-    uint32_t shard, nextPart;
-    std::string storageId;
-  };
-
-  DatabaseReplay wal{{}, false, true};
-  std::string objectName;
-  uint32_t facetId = 0;
-  std::optional<Pending> pending;
-  bool haveFacet = false;
-  bool failed = false;
+  bool generationHeader(std::string_view bytes, std::string* error);
+  std::string walHeader;
+  uint32_t magic = 0, pageSize = 0, salt1 = 0, salt2 = 0, cksum1 = 0, cksum2 = 0;
+  uint64_t nextFrame = 0;
 };
 
 }  // namespace coworkerd

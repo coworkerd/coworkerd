@@ -149,6 +149,7 @@ add_library(coworkerd-node OBJECT
   node/membership.c++
   node/durable-shards.c++
   node/durable-log.c++
+  node/durable-transaction.c++
   node/durable-log-peers.c++
   node/durable-log-port.c++
   node/alarm-publication.c++
@@ -234,6 +235,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/tenants.c++
   node/memory-watermark.c++
   node/durable-log.c++
+  node/durable-transaction.c++
   node/durable-log-peers.c++
   node/durable-log-port.c++
   node/alarm-publication.c++

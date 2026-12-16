@@ -2054,12 +2054,11 @@ struct DurableLogChannelTest {
     }
   };
 
-  static std::vector<LogRecord> recoveryWal(const std::string& name,
+  static std::vector<ShippedCommitBatch> recoveryWal(const std::string& name,
       const std::vector<std::pair<std::string_view, bool>>& pages, uint32_t checkpoint = 0) {
     KJ_REQUIRE(!pages.empty());
-    LogRecord record;
+    ShippedCommitBatch record;
     record.objectName = name;
-    record.kind = LogRecordKind::FRAMES;
     record.pageSize = pages.begin()->first.size();
     record.frames = record.firstFrame = record.commits = record.generation = 1;
     auto setWord = [](std::string& bytes, size_t at, uint32_t word) {
@@ -2085,11 +2084,11 @@ struct DurableLogChannelTest {
     checksum(record.header, 0, 24);
     setWord(record.header, 24, first);
     setWord(record.header, 28, second);
-    std::vector<LogRecord> records;
+    std::vector<ShippedCommitBatch> records;
     for (const auto& [page, commit] : pages) {
       KJ_REQUIRE(page.size() == record.pageSize);
       auto next = record;
-      next.nodeSeq = next.firstFrame = records.size() + 1;
+      next.firstFrame = records.size() + 1;
       if (!records.empty()) next.header.clear();
       next.commits = commit;
       next.frameBytes.resize(24);
@@ -2118,7 +2117,7 @@ struct DurableLogChannelTest {
     salt[7] ^= 1;
     checksum[15] ^= 1;
     header[31] ^= 1;
-    DatabaseReplay valid({}, false, true);
+    WalValidator valid;
     KJ_REQUIRE(!valid.resumeValidation(first.header + "x", 512, 1, end));
     KJ_REQUIRE(!valid.resumeValidation(first.header, 512, 1, end + "x"));
     KJ_REQUIRE(!valid.resumeValidation(header, 512, 1, end));
@@ -2127,14 +2126,13 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!valid.resumeValidation(first.header, 512, 0, end));
     KJ_REQUIRE(valid.resumeValidation(first.header, 512, 1, end));
     KJ_REQUIRE(!valid.resumeValidation(first.header, 512, 1, end));
-    KJ_REQUIRE(valid.apply(second, nullptr) && valid.appliedFrames() == 1 &&
-        !valid.apply(second, nullptr));
+    KJ_REQUIRE(valid.apply(second, nullptr) && !valid.apply(second, nullptr));
     // A validated new WAL header permits frame 1 with fresh checksums.
     auto replacement = recoveryWal(first.objectName, {{std::string(512, 'c'), true}}, 1);
-    DatabaseReplay rollover({}, false, true);
+    WalValidator rollover;
     KJ_REQUIRE(rollover.resumeValidation(first.header, 512, 1, end) &&
         rollover.apply(replacement.front(), nullptr));
-    DatabaseReplay lost({}, false, true), gap({}, false, true), duplicate({}, false, true);
+    WalValidator lost, gap, duplicate;
     KJ_REQUIRE(lost.resumeValidation(first.header, 512, 1, checksum) && !lost.apply(second, nullptr));
     KJ_REQUIRE(gap.resumeValidation(first.header, 512, 2, end) && !gap.apply(second, nullptr));
     KJ_REQUIRE(duplicate.resumeValidation(first.header, 512, 1, end) && !duplicate.apply(first, nullptr));

@@ -46,12 +46,6 @@ struct OwnerIndexReply;
 class DurableRootGuard;
 
 namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class GrowthAccount; }
-struct TransactionPart {
-  uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
-  uint32_t number;         // zero-based within the transaction
-  bool final;
-  bool operator==(const TransactionPart&) const = default;
-};
 
 // The id of an object's local storage, as workerd derives it from the namespace's unique key and the name
 // (src/workerd/server/actor-id-impl.c++): HMAC-SHA256 of the key over the name, its first 16 bytes, then the HMAC of
@@ -65,94 +59,6 @@ struct DurableObjectRef {
   uint64_t dataEpoch = 0;
 };
 std::optional<DurableObjectRef> parseDurableHostName(const std::string& name);
-
-// WAL validation and transaction boundary tests share the replay record types.
-enum class LogRecordKind : uint8_t {
-  FRAMES = 1,   // the frames of one or more transactions, whole
-  RESET = 2,    // the object's database was emptied (deleteAll())
-  DELETED = 3,  // a facet's files were removed outside its own transactions
-  SEAL = 4,     // this node's own log file only: everything up to `nodeSeq` is in the segment `segment`
-};
-
-struct LogRecord {
-  LogRecordKind kind = LogRecordKind::FRAMES;
-  uint64_t nodeSeq = 0, nodeEpoch = 0, shardEpoch = 0;
-  uint32_t shard = 0;
-  std::string objectName, storageId, facetName;
-  uint32_t facetId = 0, parentFacetId = 0;
-  uint64_t txn = 0;              // the object's transaction number this record starts at
-  // Which copy of the object's files on the owner's disk the frames came from: the data epoch is part of the name the
-  // object's storage was opened with, but not of the object's history -- a node that takes the shard over writes the same
-  // history into files of its own data epoch.
-  uint64_t dataEpoch = 0;
-  uint64_t sentAtMonotonicNs = 0;
-  // FRAMES: the WAL generation and its frames.
-  uint64_t generation = 0;
-  uint32_t salt1 = 0, salt2 = 0, pageSize = 0, firstFrame = 0, frames = 0, commits = 0;
-  std::string header;            // the generation's 32 byte WAL header, with its first record
-  std::string frameBytes;        // frames x (24 byte frame header + one page)
-  uint64_t segment = 0;          // SEAL
-  // Read-time evidence only; never encoded. The original shard owner put this
-  // record in a normal segment, so another object's old exclusion cannot drop it.
-  bool ownerSealed = false;
-  // The object in the history: "<namespace>/<object>", without the data epoch.
-  std::string key() const { return objectName + "/" + std::to_string(facetId); }
-  // The database as the durable process names it: the namespace/object/data-epoch identity and the facet.
-  std::string shipperKey() const {
-    return objectName + "/" + std::to_string(dataEpoch) + "/" + std::to_string(facetId);
-  }
-};
-
-// The body of an existing MSG_FRAMES message, without its length prefix.
-LogRecord readShippedCommitBatch(std::string_view message, uint64_t open, uint64_t& request);
-
-struct TransactionRecord {
-  LogRecord record;
-  std::optional<TransactionPart> part;  // absent on legacy records
-};
-
-// The record includes a CRC32C. Peers check it when accepting records so a corrupt record is refused
-// before it can reach a rebuild.
-std::string encodeLogRecord(const LogRecord& record);
-std::optional<LogRecord> decodeLogRecord(std::string_view bytes, std::string* error = nullptr);
-// Applies the same checksum and structural checks without copying the WAL bytes.
-std::optional<LogRecord> decodeLogRecordMetadata(std::string_view bytes);
-// Records one after another, each behind its length (UInt32, little endian), as a stream carries them.
-std::string frameRecords(const std::vector<std::string>& encoded);
-std::vector<std::string> splitRecords(std::string_view bytes, std::string* error = nullptr);
-uint32_t crc32c(std::string_view bytes);
-
-// encodeLogRecord(record).size(), without encoding the record.
-uint64_t encodedLogRecordSize(const LogRecord& record);
-
-// ---- Replaying records into database files ----
-// Replay writes WAL frames at their database page offsets and truncates the file to the size in each commit frame,
-// producing the same database bytes as a checkpoint of the owner's WAL.
-class DatabaseReplay {
-public:
-  explicit DatabaseReplay(std::filesystem::path path, bool fromEmpty, bool validateOnly = false);
-  ~DatabaseReplay();
-  // Applies one record; false (with the reason) when its frames do not check out, which ends the replay there.
-  bool apply(const LogRecord& record, std::string* error);
-  // Validation only, once per verified kernel reopen. The next batch
-  // must extend this checksum chain or begin a new WAL generation.
-  bool resumeValidation(std::string_view header, uint32_t width, uint32_t frames, std::string_view end);
-  bool finish();
-  uint64_t appliedRecords() const { return records; }
-  uint64_t appliedFrames() const { return framesApplied; }
-
-private:
-  std::filesystem::path path;
-  int fd = -1;
-  bool validateOnly = false;
-  bool generationHeader(std::string_view bytes, std::string* error);
-  uint64_t records = 0, framesApplied = 0;
-  // The generation being applied: its header's values and the running checksum.
-  bool haveHeader = false;
-  std::string walHeader;
-  uint32_t magic = 0, pageSize = 0, salt1 = 0, salt2 = 0, cksum1 = 0, cksum2 = 0;
-  uint64_t nextFrame = 0;
-};
 
 // What one node's objects hold, by tenant (nodes/<id>/durable-usage, overwritable): every node publishes its own
 // every hour and reads the others' for the durableObjectBytes quota.

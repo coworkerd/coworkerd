@@ -4,7 +4,7 @@
 #include "cached-position.h"
 #include "owner-writes.h"
 #include "facet-registry.h"
-#include "../durable-log.h"
+#include "../durable-transaction.h"
 
 namespace coworkerd::data {
 
@@ -94,7 +94,7 @@ private:
   OwnerWrites& writes;
   OwnerLog& owner;
   Current current, leased;
-  DatabaseReplay wal{{}, false, true};
+  WalValidator wal;
   uint64_t through, lastRequest = 0, generation = 0;
   WalDelivery& delivered;
   bool ready = true;
