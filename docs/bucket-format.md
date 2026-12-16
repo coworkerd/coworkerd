@@ -117,11 +117,18 @@ Product reads and writes build and parse names in one module (`common/state/keys
 Until the format number of 0.7.0 is stamped, names may still change there, for example
 if the fill test shows that a flat directory with millions of entries needs a fan-out level.
 
-The isolated fill benchmark may build names itself. On every change, CI compares
-the benchmark's names with the product builders' output for the same inputs.
+The isolated fill benchmark may build names itself. For each pull request
+that changes code, the [requested CI run](../CONTRIBUTING.md#asking-for-the-hosted-run)
+must compare the benchmark's names with the product builders' output for
+the same inputs on the trial merge of the submitted head with its base.
+An intermediate push does not trigger a run. A later head needs its own
+check before merge.
+
 Check [all six database keys](durable-data-format.md#database-keys-for-the-fill-test),
-complete tenant paths and the deletion marks at indices 9 and 19. A change to a
-product prefix alone must fail this check before any fill runs.
+complete tenant paths and the deletion marks at indices 9 and 19. Before
+any fill, including a manual one, run the comparison on the commit being
+measured. A change to a product prefix alone must stop the fill before
+the first write.
 
 ### 4.1 Tenant manifests and content
 
