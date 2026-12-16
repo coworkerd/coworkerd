@@ -176,6 +176,27 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       }
       KJ_REQUIRE(!b.skipped && bool(b.guard->writes.interrupted()) && !budget->reserve(db, term, 1),
           "exit returned a credit or excluded a sent grant");
+      auto& writes = a.guard->writes;
+      auto blocked = [&](WriteCheck proof, std::function<bool()> exclusive) {
+        auto error = kj::runCatchingExceptions([&] {
+          settleWriterExit(writes, std::move(proof), std::move(exclusive)).wait(wait);
+        });
+        KJ_REQUIRE(error != kj::none && writes.interrupted() == check && !writes.drainable() &&
+            !budget->reserve(db, term, 1), "released an unproven admission");
+      };
+      blocked(b.guard->writes.interrupted(), [] { return true; });
+      if (order == EXIT_TAIL) {
+        unsigned checks = 0;
+        blocked(a.skipped, [&] { return ++checks == 1; });
+        KJ_REQUIRE(checks > 1);
+        settleWriterExit(writes, a.skipped, [] { return true; }).wait(wait);
+        KJ_REQUIRE(writes.fenced() && writes.drainable() && !writes.interrupted() &&
+            !b.guard->writes.drainable() && bool(budget->reserve(db, term, bytes)));
+        settleWriterExit(writes, a.skipped, [] { return true; }).wait(wait);
+        KJ_REQUIRE(!budget->reserve(db, term, bytes + 1), "duplicate exit released another grant");
+      } else {
+        blocked(a.skipped, [] { return true; });
+      }
       continue;
     }
     auto commit = [&](Root& r, uint64_t request) {
