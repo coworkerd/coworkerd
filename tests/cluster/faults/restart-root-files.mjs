@@ -77,3 +77,36 @@ export function history(events, scope, through) {
   }
   return { main: Buffer.concat(result.pages), endpoint: files.at(-1) };
 }
+
+// Member epoch and shard term are separate counters. This project starts
+// with a new shard. Only the owner restart can create its second OPEN.
+export function servingTerm(events, { namespaceId, shard, node }, current, original) {
+  const prefix = 'do/' + namespaceId + '/shards/' + shard + '/epochs/';
+  const created = events.filter(e => e.key.startsWith(prefix) && e.method === 'PUT' && e.status === 200);
+  const restarted = current.instance !== original.instance;
+  assert.equal(created.length, restarted ? 4 : 2, 'unexpected term, start or release');
+  const parse = event => JSON.parse(Buffer.from(event.bytes, 'base64').toString());
+  let previous;
+  for (let i = 0; i < created.length; i += 2) {
+    const owner = i ? current : original;
+    const [record, start] = created.slice(i, i + 2);
+    const number = i / 2 + 1;
+    assert.equal(record.key, prefix + number.toString(16).padStart(16, '0'));
+    assert.equal(start.key, record.key + '.start');
+    assert.equal(record.node, node);
+    assert.equal(start.node, node);
+    assert.ok(record.end < start.begin, 'term did not complete before OPEN');
+    const term = parse(record);
+    assert.equal(parse(start).start, 'open');
+    assert.equal(term.namespaceId, namespaceId);
+    assert.equal(term.shard, shard);
+    assert.equal(term.epoch, String(number));
+    assert.equal(term.nodeId, node);
+    assert.equal(term.nodeEpoch, owner.epoch);
+    assert.equal(term.instance, owner.instance);
+    assert.equal(term.reason, i ? 'restart' : 'first');
+    assert.deepEqual(term.previous, previous);
+    previous = { epoch: term.epoch, nodeId: node, nodeEpoch: term.nodeEpoch };
+  }
+  return previous.epoch;
+}

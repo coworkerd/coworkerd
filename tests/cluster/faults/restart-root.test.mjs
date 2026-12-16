@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { checkMembership } from './restart-root.case.mjs';
-import { applyWal, digest, history, position } from './restart-root-files.mjs';
+import { applyWal, digest, history, position, servingTerm } from './restart-root-files.mjs';
 
 test('a returning owner cannot stand in for either partner’s membership view', () => {
   const epochs = { a: '1', b: '2', c: '1' };
@@ -69,4 +69,25 @@ test('a recomputed digest cannot hide the wrong identity or endpoint', () => {
   const bad = receipt(fields);
   bad[bad.length - 1] ^= 1;
   assert.throws(() => position(bad, expected), /digest/);
+});
+
+test('a node returning at member epoch 9 can open shard term 2', () => {
+  const root = { node: 'a', namespaceId: 'space', shard: 3 };
+  const old = { epoch: '8', instance: 'old' };
+  const current = { epoch: '9', instance: 'new' };
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64');
+  const events = [old, current].flatMap((owner, i) => {
+    const key = 'do/space/shards/3/epochs/' + String(i + 1).padStart(16, '0');
+    const common = { method: 'PUT', status: 200, node: root.node };
+    const record = { namespaceId: 'space', shard: 3, epoch: String(i + 1), nodeId: 'a',
+      nodeEpoch: owner.epoch, instance: owner.instance, reason: i ? 'restart' : 'first',
+      previous: i ? { epoch: '1', nodeId: 'a', nodeEpoch: '8' } : undefined };
+    return [{ ...common, key, end: i * 4 + 2, bytes: encode(record) },
+      { ...common, key: key + '.start', begin: i * 4 + 3, bytes: encode({ start: 'open' }) }];
+  });
+  assert.equal(servingTerm(events, root, current, old), '2');
+  assert.throws(() => servingTerm(events.slice(0, -1), root, current, old), /unexpected term/);
+  assert.throws(() => servingTerm(events, root, { ...current, epoch: '10' }, old));
+  events[3].bytes = encode({ start: 'void' });
+  assert.throws(() => servingTerm(events, root, current, old));
 });

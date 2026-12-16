@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { eventually, json, request } from '../cluster.mjs';
-import { applyWal, digest, history, position } from './restart-root-files.mjs';
+import { applyWal, digest, history, position, servingTerm } from './restart-root-files.mjs';
 
 const worker = [
   "import { DurableObject } from 'cloudflare:workers';",
@@ -30,7 +30,7 @@ async function deploy(cluster) {
   const score = n => createHash('sha256').update(namespaceId + '/' + shard + '\0' + n).digest().readBigUInt64BE();
   const [node] = [...cluster.nodes].sort((a, b) => score(a) > score(b) ? -1 : 1);
   const object = id.toString('hex');
-  return { node, object, scope: 'do/' + namespaceId + '/objects/' + object + '/00000000/' };
+  return { node, object, namespaceId, shard, scope: 'do/' + namespaceId + '/objects/' + object + '/00000000/' };
 }
 
 export function checkMembership(views, epochs) {
@@ -99,7 +99,8 @@ async function capture(cluster, node) {
 }
 
 async function run(cluster, barriers) {
-  const { node, object, scope } = await deploy(cluster);
+  const root = await deploy(cluster);
+  const { node, object, scope } = root;
   const step = (name, stage) => barriers.step(node, name, stage, 1);
   const epochs = Object.fromEntries(await Promise.all(cluster.nodes.map(async n => [n, (await ready(cluster, n)).epoch])));
   async function agree(stage) {
@@ -144,13 +145,14 @@ async function run(cluster, barriers) {
     assert.ok(prior.equals(main), 'local pages before reopen differ from replay');
     assert.ok(after.main.equals(main), 'reopened pages differ from replay');
     assert.equal(after.wal?.length ?? 0, 0, 'unexpected unverified tail');
+    const term = servingTerm(events, root, current, rotated);
     const receipt = position(after.receipt, { boot: before.boot, node, epoch: current.epoch,
-      term: current.epoch, scope, endpoint });
+      term, scope, endpoint });
     identity ??= receipt;
     assert.deepEqual(receipt, identity, 'changed cluster or bucket format');
     const reads = events.slice(offset).filter(e => e.method === 'GET').map(({ bytes, ...entry }) => entry);
     offset = events.length;
-    const evidence = { stage, node, current, through, digest: digest(main), before: before.inode, after: after.inode, reads };
+    const evidence = { stage, node, current, term, through, digest: digest(main), before: before.inode, after: after.inode, reads };
     barriers.observe(step('reopened', stage), evidence);
     console.log(JSON.stringify(evidence));
     return after.main;

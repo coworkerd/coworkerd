@@ -13,7 +13,9 @@ if (process.argv[2] === 'read') {
       const key = decodeURIComponent(url.split('?')[0].replace(/^\/coworkerd\//, ''));
       const event = { node: 'node-' + index, method, key, begin: ++sequence,
         range: headers.range, match: headers['if-match'] };
-      const capture = key.startsWith('do/') && key.endsWith('.ltx');
+      const log = key.startsWith('do/') && key.endsWith('.ltx');
+      const metadata = method === 'PUT' && key.startsWith('do/') && key.includes('/epochs/');
+      const capture = log || metadata;
       if (capture) {
         if (events.length < 128) events.push(event);
         else overflow = true;
