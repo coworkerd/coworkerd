@@ -977,6 +977,11 @@ OwnerLog::OwnerLog(Database database, TermRecord term, RecoveredDatabase recover
 
 OwnerLog::~OwnerLog() = default;
 
+uint64_t OwnerLog::confirmedThrough(const Database& db, Term term) const {
+  KJ_REQUIRE(state->db == db && state->term == term, "unrelated confirmation position");
+  return state->confirmed;
+}
+
 Pending OwnerLog::pending() const {
   return state->ledger->pending(state->io.monotonicMs());
 }

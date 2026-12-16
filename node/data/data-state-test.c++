@@ -42,6 +42,15 @@ void idle() {
   view.progress(term.number, Reason::UPLOAD_FAILED);
   view.membership(std::nullopt);
   emit("failed", std::array{read()}, std::nullopt);
+  view.progress(term.number, Reason::ELIGIBILITY);
+  view.eligibilityChanged();
+  emit("reselect", std::array{read()}, DataAccounting{});
+  for (const auto& [name, reason]: std::array{
+      std::pair{"checking", Reason::CHECKING}, std::pair{"membership", Reason::MEMBERSHIP},
+      std::pair{"policy", Reason::POLICY}, std::pair{"uploading", Reason::UPLOADING}}) {
+    view.progress(term.number, reason);
+    emit(name, std::array{read()}, DataAccounting{});
+  }
   emit("idle", std::array{before}, DataAccounting{});
   opened.previousTerm = opened.number;
   ++opened.number;
@@ -61,7 +70,7 @@ void accounting() {
     SizeHistory history({{object, number}, position, 2, 1, 4096, pages});
     SizeHistory::Change shrink(history, 4096, 1);
     shrink.commit();
-    log.add(history, 1024);
+    log.addRetained(history, 1024, 1);
   };
   add(root, 0, term, 3);
   add(root, 7, term, 1);
@@ -72,14 +81,45 @@ void accounting() {
 
   SizeHistory history({{root, 11}, term, 2, 1, 4096, 2});
   SizeHistory::Change staged(history, 4096, 1);
-  log.add(history, 1024);
+  log.addRetained(history, 1024, 1);
   staged.commit();
   KJ_REQUIRE(history.confirmed({root, 11}, term, 2));
-  log.add(history, 1024);
+  log.addRetained(history, 1024, 1);
   emit("pending", open, log);
   auto changed = open.front();
   ++changed.term.number;
   emit("replaced", std::array{changed}, log);
+  SizeHistory latest({{root, 11}, changed.term, 3, 2, 4096, 3});
+  SizeHistory::Change(latest, 4096, 1).commit();
+  DataAccounting newer;
+  newer.addRetained(latest, 1024, 2);
+  emit("newerLog", open, newer);
+}
+
+void siblings() {
+  SizeHistory one({{root, 0}, term, 2, 1, 4096, 5});
+  SizeHistory two({{root, 7}, term, 2, 1, 4096, 4});
+  SizeHistory::Change(one, 4096, 3).commit();
+  SizeHistory::Change(one, 4096, 1).commit();
+  SizeHistory::Change(two, 4096, 2).commit();
+  auto sample = [&](const char* name, uint64_t first, uint64_t second) {
+    DataAccounting log;
+    log.addRetained(one, 1024, first);
+    log.addRetained(two, 1024, second);
+    emit(name, std::array{OpenDataState{shard, term, {}}}, log);
+  };
+  sample("both", 1, 1);
+  sample("partialAnswer", 2, 1);
+  sample("oneLeft", 3, 1);
+  sample("settled", 3, 2);
+  KJ_REQUIRE(one.writesPending() && two.writesPending(), "inspection changed the histories");
+
+  DataAccounting::PendingWrites total{UINT64_MAX - 1, UINT64_MAX - 1};
+  total.include(1);
+  KJ_REQUIRE(total.databases == UINT64_MAX && total.heldBytes == UINT64_MAX);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { total.include(0); }) != kj::none, "database count overflow");
+  total.databases = 0;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { total.include(1); }) != kj::none, "byte count overflow");
 }
 
 void takeover() {
@@ -92,6 +132,7 @@ void takeover() {
     OpenDataState{other, {WRITE_GENERATION, 1}, PartnerShortfall{other, 1, 1, 2, false, Reason::POLICY}}
   };
   emit("mixed", open, DataAccounting{}, waits);
+  emit("unavailable", {}, std::nullopt, waits);
   auto stale = open.front();
   ++stale.term.number;
   KJ_REQUIRE(kj::runCatchingExceptions([&] {
@@ -103,5 +144,6 @@ void takeover() {
 int main() {
   idle();
   accounting();
+  siblings();
   takeover();
 }

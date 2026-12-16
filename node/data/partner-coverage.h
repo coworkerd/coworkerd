@@ -49,7 +49,7 @@ struct PartnerRefresh {
 // The owner supplies the reason from its actual partner decision or
 // drain. Reading node state never initiates a change.
 enum class PartnerBlocker {
-  CHECKING, MEMBERSHIP, ELIGIBILITY, POLICY, UPLOADING, UPLOAD_FAILED, OPENING
+  CHECKING, MEMBERSHIP, ELIGIBILITY, POLICY, UPLOADING, UPLOAD_FAILED, OPENING, RESELECT
 };
 
 struct PartnerShortfall {
@@ -118,8 +118,13 @@ public:
 
   std::optional<PartnerShortfall> report() const {
     if (!shortfall()) return {};
+    // Once fenced, checkShortfall() no longer runs the growth planner.
+    // A discarded selection needs a new proposal even if a replacement
+    // has already connected. Inspection must not run that proposal.
+    bool stopped = fenced(*opened);
+    auto reason = stopped && blocker == PartnerBlocker::ELIGIBILITY ? PartnerBlocker::RESELECT : blocker;
     return PartnerShortfall{shard, opened->number, static_cast<uint32_t>(opened->partners.size()),
-        *target, opened->confirmations == 0 && !fenced(*opened), blocker};
+        *target, opened->confirmations == 0 && !stopped, reason};
   }
 
   std::optional<OpenDataState> snapshot() const {

@@ -7,9 +7,10 @@
 ## 1. What a database is
 
 One database is **one Durable Object namespace with a single root object called `database`**, and its class is the platform's own SQL
-Worker. It therefore behaves like any other object of this cluster: the node that owns its shard runs it, every
-transaction uses the object confirmation path before its answer goes out and is uploaded in per-database logs, and a node that
-takes the shard over rebuilds it from that history. One database holds at most 10 GiB by default (10,737,418,240 bytes), and counts as
+Worker. The node that owns its shard runs it. A write goes through object confirmation
+before the caller receives success. The owner uploads the changes in per-database logs
+that a new owner can replay. A read such as `SELECT 1` on an initialized database
+creates no log. One database holds at most 10 GiB by default (10,737,418,240 bytes), and counts as
 one of the tenant's 16 namespaces (`durableObjectNamespaces`); what all of a tenant's objects hold together is bounded
 by `durableObjectBytes` (10 GiB by default).
 
@@ -426,7 +427,10 @@ from the source.
   checksum and digest of the ordered page images. It cannot be transferred to another
   database. A bookmark does not pin the history.
 - D1 retains history for seven days by default. Ordinary objects default to no extra retention.
-  The retention clock for a position starts with an eligible replacement in the bucket.
+  The clock for a position starts at the earliest `LastModified` of its eligible
+  replacements in the bucket. For a multipart upload that can be the start of the upload.
+  A merge completed eight days after it started can therefore expire an interior D1
+  point immediately under the default policy.
   An aged merge or snapshot can expire points inside its range even while older files
   remain listed. Its own end can still be eligible. A late file cannot revive an expired point.
 

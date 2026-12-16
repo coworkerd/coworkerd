@@ -394,8 +394,9 @@ no matching conditions were reported in this sample. It says nothing about other
 | `pending` | Counts local databases with commits awaiting confirmation in that exact generation and open term. A reservation alone does not count. Bytes held after shrink are the excess still protected for recovery, separate from log upload debt. An unavailable sample appears as `null`. |
 | `waiting` | Compare the candidate and last open terms, answers received and required, and missing holders. Restore contact with the holders and check their uploads. Once enough answers arrive the candidate can still be waiting for OPEN. |
 
-The blocker describes the partner change. While checking eligibility or membership,
-check peer reachability and the latest complete membership read. A policy blocker calls
+The blocker describes the partner change. Check peer reachability and the latest complete
+membership read if a selection needs revalidation. A stopped term can need a fresh partner
+selection even when a replacement is already eligible. A policy blocker calls
 for checking the confirmation count against eligible partners. During a drain, check
 pending writes and upload progress. After an upload failure, restore access to storage.
 While opening the next term, wait for its verified OPEN before assuming it protects writes.
@@ -422,8 +423,11 @@ not a bound on the amount of data awaiting upload during an outage.
 
 A new owner opens a database on demand. It verifies the selected snapshot and continuous log
 history, then fixes the point where its own history begins with a cut marker. Late files from
-the previous owner cannot extend that prefix. A restart can reuse matching local data after
-verification. The class constructor runs again and volatile fields are lost.
+the previous owner cannot extend that prefix. After a process restart, the node can reuse a
+cached image that matches the recorded term, commit and checksum. It discards any later
+local changes and replays subsequent logs. A mismatch requires rebuilding from the bucket.
+After a machine restart or power loss, the node rebuilds from the bucket even if that same
+image is still on disk. The class constructor runs again and volatile fields are lost.
 
 Upload frequency, merge and snapshot thresholds, cache management and retention are policies.
 The [reading rules](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md)

@@ -9,6 +9,7 @@ const char* blockerName(PartnerBlocker blocker) {
   switch (blocker) {
     case PartnerBlocker::CHECKING: return "checking";
     case PartnerBlocker::MEMBERSHIP: return "membership";
+    case PartnerBlocker::RESELECT: return "reselect";
     case PartnerBlocker::ELIGIBILITY: return "eligibility";
     case PartnerBlocker::POLICY: return "policy";
     case PartnerBlocker::UPLOADING: return "uploading";
@@ -26,17 +27,20 @@ void beginRow(std::ostringstream& out, const OpenDataState& entry) {
 }
 }  // namespace
 
-void DataAccounting::add(const SizeHistory& history, uint32_t shardCount) {
-  if (!history.writesPending()) return;
+void DataAccounting::PendingWrites::include(uint64_t excess) {
+  // Both fields are exact uint64 decimals in node state. Never let a
+  // corrupt or duplicate input wrap a busy shard to an empty one.
+  KJ_REQUIRE(heldBytes <= UINT64_MAX - excess && databases != UINT64_MAX);
+  ++databases;
+  heldBytes += excess;
+}
+
+void DataAccounting::addRetained(const SizeHistory& history, uint32_t shardCount, uint64_t through) {
+  auto excess = history.pendingShrink(through);
+  if (!excess) return;
   const auto& size = history.current();
   const auto& object = size.database.object;
-  auto charge = size.charge();
-  KJ_REQUIRE(charge.has_value(), "unverified local size");
-  auto excess = charge->recoverableBytes - charge->currentBytes;
-  auto& total = byTerm[{object.namespaceId, shardOf(object.objectId, shardCount), size.term}];
-  KJ_REQUIRE(total.heldBytes <= UINT64_MAX - excess && total.databases != UINT64_MAX);
-  ++total.databases;
-  total.heldBytes += excess;
+  byTerm[{object.namespaceId, shardOf(object.objectId, shardCount), size.term}].include(*excess);
 }
 
 DataAccounting::PendingWrites DataAccounting::pending(const Shard& shard, Term term) const {

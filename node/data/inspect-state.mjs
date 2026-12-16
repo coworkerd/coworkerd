@@ -3,7 +3,8 @@ import { parseArgs } from "node:util";
 
 const blockers = new Map([
   ["checking", "checking the partner set"],
-  ["membership", "waiting for current membership"],
+  ["membership", "recheck membership and partner connections"],
+  ["reselect", "old term fenced, waiting for a fresh partner selection"],
   ["eligibility", "no eligible increase"],
   ["policy", "confirmation policy prevents the change"],
   ["uploading", "draining and uploading the old term"],
@@ -20,12 +21,15 @@ const count = value => Number.isInteger(value) && value >= 0 && value <= 0xfffff
 const decimal = value => typeof value === "string" && /^(0|[1-9][0-9]{0,19})$/.test(value)
     && BigInt(value) <= 0xffffffffffffffffn;
 
+const shard = value => count(value) && value < 1024;
+const holder = id => typeof id === "string" && /^[a-zA-Z0-9._-]{1,255}$/.test(id) && id !== "." && id !== "..";
+
 function describe(data, filter) {
   check(Array.isArray(data?.shortfalls) && Array.isArray(data.waiting) &&
       (data.pending === null || Array.isArray(data.pending)));
   const lines = [];
   function row(item, text) {
-    check(namespace(item.namespaceId) && count(item.shard));
+    check(namespace(item.namespaceId) && shard(item.shard));
     if (filter.namespace !== undefined && filter.namespace !== item.namespaceId) return;
     if (filter.shard !== undefined && filter.shard !== String(item.shard)) return;
     lines.push(`${item.namespaceId} shard ${item.shard}  ${text}`);
@@ -47,9 +51,10 @@ function describe(data, filter) {
         `  bytes held after shrink ${debt.heldBytes}`);
   }
   for (const wait of data.waiting) {
-    check(decimal(wait.candidateTerm) && decimal(wait.lastOpenTerm) && count(wait.receivedAnswers) &&
-        count(wait.requiredAnswers) && Array.isArray(wait.missingPartners) &&
-        wait.missingPartners.every(id => typeof id === "string" && /^[a-zA-Z0-9._-]+$/.test(id)));
+    check(decimal(wait.candidateTerm) && decimal(wait.lastOpenTerm) && wait.lastOpenTerm !== "0" &&
+        BigInt(wait.candidateTerm) > BigInt(wait.lastOpenTerm) && count(wait.receivedAnswers) &&
+        count(wait.requiredAnswers) && wait.requiredAnswers > 0 && Array.isArray(wait.missingPartners) &&
+        wait.missingPartners.every(holder) && new Set(wait.missingPartners).size === wait.missingPartners.length);
     const ready = wait.receivedAnswers >= wait.requiredAnswers;
     check(ready || wait.missingPartners.length > 0);
     row(wait, `candidate ${wait.candidateTerm} after open term ${wait.lastOpenTerm}` +
@@ -62,7 +67,7 @@ function describe(data, filter) {
 try {
   const { values } = parseArgs({ options: { namespace: { type: "string" }, shard: { type: "string" } } });
   if ((values.namespace !== undefined && !namespace(values.namespace)) ||
-      (values.shard !== undefined && !/^(0|[1-9][0-9]{0,3})$/.test(values.shard)) || Number(values.shard) >= 1024)
+      (values.shard !== undefined && (!/^(0|[1-9][0-9]{0,3})$/.test(values.shard) || !shard(Number(values.shard)))))
     throw new Error("Usage: node node/data/inspect-state.mjs [--namespace ID] [--shard 0..1023] < state.json");
   let input = "";
   for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;

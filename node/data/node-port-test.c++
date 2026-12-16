@@ -433,6 +433,9 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   IdleDrain idle(grant, *second, [] { return false; });
   auto current = NodePartners::bind(grant, members, {registry, claim.fenced}, links, idle, [](const auto&) {});
   auto report = current->reportFor(db);
+  auto state = current->snapshot();
+  KJ_REQUIRE(!binding->snapshot() && state.has_value() && state->term == next && state->shortfall.has_value(),
+      "only the new OPEN can supply state");
   KJ_REQUIRE(current->active() && report.has_value() && report->openTerm == 2 &&
       report->recorded == 1 && report->defaultPartners == 3 && !report->localFlushAlone &&
       report->blocker == PartnerBlocker::ELIGIBILITY && !idle.stops && !idle.uploads);
@@ -517,6 +520,10 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   // A new eligible choice gets fresh bytes. The stale plan did not
   // transfer ownership or release the stopped term.
   links.connection({self, {"after", 1}, 3, true}, true);
+  auto state = binding->snapshot();
+  KJ_REQUIRE(state.has_value() && state->shortfall.has_value() &&
+      state->shortfall->blocker == PartnerBlocker::RESELECT,
+      "fenced term needs a fresh selection");
   expected = binding->propose(std::string(32, 'f'), 7);
   KJ_REQUIRE(expected.has_value() && expected->number == 3 && expected->nonce != stale->nonce &&
       expected->partners != stale->partners && !reopened.writerCurrent());

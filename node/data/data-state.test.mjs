@@ -41,6 +41,7 @@ test("only matching pending histories count, including a facet with no shrink", 
     { ...position, namespaceId: b, databases: "1", heldBytes: "12288" },
   ]);
   assert.deepEqual(samples.replaced.pending, []);
+  assert.deepEqual(samples.newerLog.pending, []);
   assert.match(output(samples.pending, "--namespace", a), /databases awaiting confirmation 2  bytes held after shrink 8192$/);
   assert.match(output(samples.replaced), /^No matching/);
 });
@@ -51,6 +52,8 @@ test("filters keep exact terms and distinguish missing holders from a pending OP
       `${a} shard 3  generation 1 open term ${position.openTerm}  partners 0/2 default  local flush alone no  opening the next term`);
   assert.match(output(state, "--namespace", b),
       /candidate 18446744073709551615 after open term 18446744073709551613  answers 1\/2  missing holders two, three$/);
+  assert.equal(output(samples.unavailable, "--shard", "4"),
+      `Pending write accounting unavailable\n${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting OPEN`);
   assert.equal(output(state, "--shard", "4"), `${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting OPEN`);
 });
 
@@ -58,6 +61,37 @@ test("missing state, rounded terms and invalid filters cannot produce a clean re
   const bad = structuredClone(samples.idle);
   bad.shortfalls[0].openTerm = Number(position.openTerm);
   for (const result of [inspect(undefined), inspect(bad), inspect(samples.idle, "--shard", "1024")]) {
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+  }
+});
+
+test("each pending database contributes one maximum above its confirmed prefix", () => {
+  for (const [name, databases, heldBytes] of [
+    ["both", "2", "24576"], ["partialAnswer", "2", "16384"], ["oneLeft", "1", "8192"],
+  ]) assert.deepEqual(samples[name].pending, [{ ...position, databases, heldBytes }]);
+  assert.deepEqual(samples.settled.pending, []);
+});
+
+test("a fenced selection can be stale even with an eligible replacement", () => {
+  const prefix = `${a} shard 3  generation 1 open term ${position.openTerm}  partners 0/3 default  local flush alone no  `;
+  for (const [sample, reason] of [
+    ["checking", "checking the partner set"],
+    ["membership", "recheck membership and partner connections"],
+    ["policy", "confirmation policy prevents the change"],
+    ["uploading", "draining and uploading the old term"],
+    ["reselect", "old term fenced, waiting for a fresh partner selection"],
+  ]) assert.equal(output(samples[sample]), prefix + reason);
+});
+
+test("a filter cannot hide an impossible saved row", () => {
+  for (const invalid of [
+    { shard: 1024 }, { candidateTerm: "1", lastOpenTerm: "2" }, { lastOpenTerm: "0" },
+    { missingPartners: [".."] }, { missingPartners: ["x", "x"] }, { requiredAnswers: 0 },
+  ]) {
+    const state = structuredClone(samples.mixed);
+    Object.assign(state.waiting[0], invalid);
+    const result = inspect(state, "--shard", "0");
     assert.equal(result.status, 1);
     assert.equal(result.stdout, "");
   }

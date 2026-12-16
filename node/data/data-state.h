@@ -1,5 +1,6 @@
 #pragma once
 
+#include "owner-log.h"
 #include "partner-coverage.h"
 
 #include <map>
@@ -15,11 +16,19 @@ namespace coworkerd::data {
 // to writers, histories or registrations survive add().
 class DataAccounting {
 public:
-  void add(const SizeHistory&, uint32_t shardCount);
+  void add(const SizeHistory& history, uint32_t shardCount, const OwnerLog& log) {
+    const auto& size = history.current();
+    addRetained(history, shardCount, log.confirmedThrough(size.database, size.term));
+  }
+
+  // If the log is detached, retain its exact cumulative position with
+  // the history. Never reconstruct it from a caller's reply.
+  void addRetained(const SizeHistory&, uint32_t shardCount, uint64_t confirmedThrough);
 
   struct PendingWrites {
     uint64_t databases = 0;
     uint64_t heldBytes = 0;  // excess still recoverable after a shrink
+    void include(uint64_t excess);
   };
   PendingWrites pending(const Shard&, Term) const;
 
