@@ -12,10 +12,10 @@ namespace coworkerd::data {
 VerifiedHistory stageOpening(const OpenBoundary::Directory&, const Database&, OpenBoundary&,
     ObjectStore&, const kj::File& staging, kj::WaitScope&);
 
-// Recovery workers have an owned capture and their own I/O context.
-// The live check reads only lifetime tokens and the shared lease.
-VerifiedHistory stageHistory(const OpenBoundary::Directory&, const Database&, ObjectStore&,
-    const kj::File& staging, kj::WaitScope&, const std::function<void()>& live);
+// A returning holder verifies the capture without staging a database
+// on the stack volume shared with the other writers.
+VerifiedHistory verifyPriorHistory(const OpenBoundary::Directory&, const Database&, ObjectStore&,
+    kj::WaitScope&, const std::function<void()>& live);
 
 // A non-owner supplies the second walk after two complete lists agree
 // on names. Return only an endpoint from the verified chain.

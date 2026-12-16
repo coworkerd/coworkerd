@@ -185,7 +185,11 @@ public:
   // transaction's actual endpoint, including any unlogged tail. A failed
   // hint blocks publication. Replacing published history preserves active
   // alarms without recreating hints retired under §11.
-  kj::Promise<void> upload(FileKey, std::vector<File> inputs);
+  // A retained small log has already been measured. Visit the original
+  // commits in order for chain, resize and hint checks, lending each only
+  // during its callback. Supply the winning pages in ascending order.
+  using RetainedPack = std::function<kj::Promise<ltx::Pages>(std::function<void(const Commit&)>)>;
+  kj::Promise<void> upload(FileKey, std::vector<File> inputs, RetainedPack retained = {});
   // List candidates by page. Before each abort check that the upload is
   // abandoned and the lease still holds. Probe after NoSuchUpload.
   // A rejected continuation fails the pass. Start from the beginning

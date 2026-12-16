@@ -1,4 +1,5 @@
 #include "owner-log.h"
+#include "data-state.h"
 #include "object-store.h"
 
 #include <capnp/message.h>
@@ -3724,6 +3725,42 @@ void termChanges(kj::WaitScope& wait) {
   KJ_REQUIRE(schedules == 140);
 }
 
+// The caller's timeout leaves the writer history untouched. A later
+// partner answer still settles the shrink before any drain or upload.
+void inspectLateConfirmation(kj::WaitScope& wait) {
+  Disk disk;
+  disk.readSize = 4096;
+  disk.recovered = "abc";
+  ltx::Sidecar cache{4096, {}};
+  for (uint32_t n = 1; n <= 3; ++n)
+    cache.checksums.push_back(sums.pageChecksum(n, std::string(4096, disk.recovered[n - 1])));
+  auto before = sums.databaseChecksum(4096, cache.checksums);
+  OwnerLog log(root, record(2), {1, before, 4096, 3}, std::move(cache), limits, disk, sums, *disk.budget);
+  SizeHistory history({root, first, 2, 1, 4096, 3});
+  SizeHistory::Change shrink(history, 4096, 1);
+  shrink.commit();
+  CommitFrames frames{123, 4096, std::string(24, '\0') + std::string(4096, 'x')};
+  put32(frames.frames.data(), 1);
+  put32(frames.frames.data() + 4, 1);
+  auto reply = append(log, std::move(frames), 50);
+  disk.land(0, wait);
+  disk.advance(50);
+  KJ_REQUIRE(reply.wait(wait) == no && log.pending().count == 1);
+  auto sample = [&] {
+    DataAccounting snapshot;
+    snapshot.add(history, 1024, log);
+    return snapshot.pending(record(2).shard, first);
+  };
+  auto pending = sample();
+  KJ_REQUIRE(pending.databases == 1 && pending.heldBytes == 8192);
+  ack(log, "p", 2);
+  auto settled = sample();
+  KJ_REQUIRE(!log.pending().count && !settled.databases && !settled.heldBytes &&
+      history.writesPending() && log.unuploaded(0, 1).size() == 1, "late answer must settle the sample");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { log.confirmedThrough(facet, first); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { log.confirmedThrough(root, nextTerm); }) != kj::none);
+}
+
 void limitsAndTimeouts(kj::WaitScope& wait) {
   for (auto bound : {PendingLimits{2 * recordSize, 10, 1000}, PendingLimits{10 * recordSize, 2, 1000}}) {
     Disk disk;
@@ -3839,6 +3876,7 @@ int main() {
   largerTerms(wait);
   lostReplies(wait);
   uploadDuringSend(wait);
+  inspectLateConfirmation(wait);
   limitsAndTimeouts(wait);
   admissionDuringDrain(wait);
   transportOrders(wait);

@@ -49,7 +49,7 @@ struct PartnerRefresh {
 // The owner supplies the reason from its actual partner decision or
 // drain. Reading node state never initiates a change.
 enum class PartnerBlocker {
-  CHECKING, MEMBERSHIP, ELIGIBILITY, POLICY, UPLOADING, UPLOAD_FAILED, OPENING
+  CHECKING, MEMBERSHIP, ELIGIBILITY, POLICY, UPLOADING, UPLOAD_FAILED, OPENING, RESELECT
 };
 
 struct PartnerShortfall {
@@ -58,6 +58,14 @@ struct PartnerShortfall {
   uint32_t recorded, defaultPartners;
   bool localFlushAlone;
   PartnerBlocker blocker;
+};
+
+// CONTROL copies one entry for each active OPEN, including idle shards
+// with no writer and full terms that may still have pending commits.
+struct OpenDataState {
+  Shard shard;
+  Term term;
+  std::optional<PartnerShortfall> shortfall;
 };
 
 class PartnerCoverage {
@@ -110,8 +118,18 @@ public:
 
   std::optional<PartnerShortfall> report() const {
     if (!shortfall()) return {};
+    // Once fenced, checkShortfall() no longer runs the growth planner.
+    // A discarded selection needs a new proposal even if a replacement
+    // has already connected. Inspection must not run that proposal.
+    bool stopped = fenced(*opened);
+    auto reason = stopped && blocker == PartnerBlocker::ELIGIBILITY ? PartnerBlocker::RESELECT : blocker;
     return PartnerShortfall{shard, opened->number, static_cast<uint32_t>(opened->partners.size()),
-        *target, opened->confirmations == 0 && !fenced(*opened), blocker};
+        *target, opened->confirmations == 0 && !stopped, reason};
+  }
+
+  std::optional<OpenDataState> snapshot() const {
+    if (!opened) return {};
+    return OpenDataState{shard, {WRITE_GENERATION, opened->number}, report()};
   }
 
   // All facets follow the object's placement. No database enumeration,

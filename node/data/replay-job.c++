@@ -149,14 +149,22 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
     auto io = kj::setupAsyncIo();
     ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
     auto prefix = databasePrefix(job.db);
-    auto first = objects.list(prefix).wait(io.waitScope);
-    live();
-    auto listing = objects.list(prefix).wait(io.waitScope);
-    live();
-    requireStorage(std::ranges::equal(first.objects, listing.objects, {}, &ListedObject::key, &ListedObject::key),
-        "owner history changed during restart");
+    // A conditional PUT may have landed after a lost reply, even
+    // behind a page we already passed. Require adjacent complete scans
+    // to agree, and use only the later scan's metadata for replay.
     OpenBoundary::Directory capture;
-    capture.objects = std::move(listing.objects);
+    auto scan = [&] {
+      auto listing = objects.list(prefix).wait(io.waitScope);
+      live();
+      return std::move(listing.objects);
+    };
+    capture.objects = scan();
+    for (;;) {
+      auto next = scan();
+      bool stable = std::ranges::equal(capture.objects, next, {}, &ListedObject::key, &ListedObject::key);
+      capture.objects = std::move(next);
+      if (stable) break;
+    }
     auto planner = bucketReadRules().newPlanner();
     do {
       for (auto& item: capture.objects) {
@@ -174,8 +182,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
         (!selected.snapshot || selected.snapshot->term <= job.term) &&
         std::ranges::all_of(selected.logs, [&](const File& file) { return file.term <= job.term; }),
         "missing or superseded owner cut");
-    auto file = stage({}, directory);
-    auto history = stageHistory(capture, job.db, objects, *file, io.waitScope, live);
+    auto history = verifyPriorHistory(capture, job.db, objects, io.waitScope, live);
     reply->prior = std::make_shared<const PriorHistory>(PriorHistory{std::move(history), std::move(capture.objects)});
     return reply;
   }

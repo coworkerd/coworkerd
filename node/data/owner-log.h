@@ -316,6 +316,9 @@ public:
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
   Pending pending() const;
+  // Cumulative recovery guarantee, including answers after the caller's
+  // deadline. Read on LOG with the corresponding size history.
+  uint64_t confirmedThrough(const Database&, Term) const;
   // Before changing partners (§6.1), fence replies and admission, then
   // finish registration and upload the tail while still leased. An empty
   // upload page alone is insufficient while a local flush is in flight.

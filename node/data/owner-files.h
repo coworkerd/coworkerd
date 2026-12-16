@@ -31,17 +31,41 @@ private:
   kj::Path path(uint64_t number) const;
 };
 
+struct OwnerCoverage {
+  FileKey accepted;
+  uint64_t previous;
+};
+
 // The log worker verifies the records one at a time. Only the stream
-// identity and whole-record charges pass to CONTROL at startup. A
+// identity, image boundaries and charges pass to CONTROL at startup. A
 // possible exposure is not a confirmation or permission to publish.
 struct OwnerInventory {
   struct Retained {
     OwnerEvidence evidence;
     std::optional<uint32_t> shard;
     std::vector<uint64_t> bytes;  // contiguous from published + 1
+    // Same order as bytes, including intermediate sizes before a
+    // shrink. Size accounting must also include the verified base.
+    struct Image {
+      uint32_t pageSize, pageCount;
+      uint64_t checksum;
+      static Image from(const Commit&);
+      bool operator==(const Image&) const = default;
+    };
+    std::vector<Image> images = {};
+
+    // CONTROL alone advances this cursor on the shared startup inventory.
+    // A cancelled file job may already have removed part of its range.
+    // Keep the exact request until the worker acknowledges the final sync.
+    mutable std::optional<OwnerCoverage> pendingTrim = {};
+    mutable uint64_t trimmed = 0;
   };
   std::vector<Retained> streams;
-  static OwnerInventory load(const std::filesystem::path& stack);
+  std::vector<FileKey> credits;
+  // A private range index can return individual credits. The physical
+  // suffix is still required and only contiguous coverage permits trim.
+  using LoadRanges = std::function<std::vector<FileKey>(const kj::Directory&, const OwnerEvidence&)>;
+  static OwnerInventory load(const std::filesystem::path& stack, const LoadRanges& ranges = {});
   void restore(NodeUploadBudget&) const;
 };
 
@@ -49,10 +73,6 @@ class ReplayResult;
 struct OwnerBase {
   File cut;
   std::shared_ptr<const ReplayResult> result;
-};
-struct OwnerCoverage {
-  FileKey accepted;
-  uint64_t previous;
 };
 // Only the returning publisher can ask to expose the next record.
 // The worker reads the same immutable bytes again before persisting.

@@ -590,6 +590,182 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   reject([&] { freeze(); });
 }
 
+void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  for (unsigned step = 0; step < 3; ++step) {
+    Term epoch{term.generation, term.number + step};
+    pid_t pid;
+    KJ_SYSCALL(pid = fork());
+    if (!pid) {
+      try {
+        RecoveryJournal journal(*dir, root, epoch);
+        journal.registered(space);
+        OwnerFiles files(*dir, root, epoch, shard);
+        for (uint64_t n = 1; n <= 3; ++n) {
+          files.append({root, shard, epoch, n, n - 1, n, {0, 512, std::string(536, 'a')}});
+        }
+        if (step == 2) {
+          journal.settle(3, DeletionBasis::NAMESPACE);
+        } else {
+          if (step == 1) files.published({root, {File::SMALL_LOG, 1, 1, epoch}}, 0);
+          journal.published({root, {File::SMALL_LOG, 1, 2, epoch}});
+        }
+        _exit(0);  // Stop before unlinking, with no request to retry.
+      } catch (...) {
+        _exit(1);
+      }
+    }
+    int status = 0;
+    KJ_SYSCALL(waitpid(pid, &status, 0));
+    expect(WIFEXITED(status) && !WEXITSTATUS(status), "owner stop failed");
+    OwnerFiles files(*dir, root, epoch, shard);
+    auto saved = files.evidence();
+    expect(files.read(2) && files.read(3), "stop missed retained files");
+    for (unsigned boot = 0; boot < 2; ++boot) {
+      auto inventory = OwnerInventory::load(path);
+      expect(!files.read(1) && !files.read(2) && bool(files.read(3)) == (step != 2) &&
+          files.evidence() == saved, "restart left covered files or lost the live suffix");
+      auto budget = makeNodeUploadBudget((step == 0 ? 1 : 2) * ownerRecordBytes(536));
+      inventory.restore(*budget);
+      expect(!budget->reserve(facet, term, 1), "lost a retained term's charge");
+      if (step == 2) {
+        budget->covered({root, {File::SMALL_LOG, 3, 3, term}});
+        expect(!budget->reserve(root, epoch, 1) && budget->reserve(facet, term, 1),
+            "lost deletion fence or charged deleted files");
+      }
+    }
+  }
+}
+
+void settledInstall(const kj::Directory& stack, const std::filesystem::path& path, kj::WaitScope& wait) {
+  auto space = Reader{}.record;
+  auto shard = shardOf(facet.object.objectId, space.shards);
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  RecoveryJournal journal(*dir, facet, term);
+  journal.registered(space);
+  journal.published({facet, {File::SMALL_LOG, 1, 4, term}});
+  journal.expose(4);
+  auto stem = databasePrefix(facet);
+  std::replace(stem.begin(), stem.end(), '/', '-');
+  auto name = stem + std::to_string(term.generation) + "-" + std::to_string(term.number) + "-5.commit";
+  pid_t pid;
+  KJ_SYSCALL(pid = fork());
+  if (!pid) {
+    try {
+      std::string frame(536, 0);
+      frame[3] = frame[7] = 1;
+      journal::install(*dir, kj::Path::parse(name.c_str()),
+          {facet, shard, term, 5, 4, 5, {0, 512, frame}}, {}, true);
+      _exit(0);  // Installed, no exposure watermark.
+    } catch (...) {
+      _exit(1);
+    }
+  }
+  int status = 0;
+  KJ_SYSCALL(waitpid(pid, &status, 0));
+  expect(WIFEXITED(status) && !WEXITSTATUS(status), "owner install failed");
+  auto recovered = OwnerInventory::load(path);
+  expect(recovered.streams.at(0).bytes.size() == 1 && journal.read().exposed == 4,
+      "lost unexposed installed record");
+  journal.settle(5, DeletionBasis::FACET);
+  OwnerFiles files(*dir, facet, term, shard);
+  TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
+      std::string(32, 'c'), "restart", 1, {}, 0, {}, 0};
+  auto ticket = std::make_shared<const Member>(Member{"owner", 2});
+  OwnerIndexJob job{*ticket, ticket, space, old, {}};
+  for (unsigned boot = 0; boot < 3; ++boot) {
+    if (boot) {
+      auto inventory = OwnerInventory::load(path);
+      auto saved = inventory.streams.at(0).evidence;
+      expect(!files.read(5) && saved.settled == 5 && saved.published == 4 && saved.exposed == 5 &&
+          saved == journal.read(), "lost installed admission bound during trim");
+    }
+    FrozenOwnerIndex index(path, job);
+    bool deleted = false;
+    Handover verify{space.shards,
+      [&](TermRecord record, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{index.page(record, offset)};
+      },
+      [&](Database, Term) -> kj::Promise<OwnerEvidence> { return journal.read(); },
+      [&](std::string mark) -> kj::Promise<bool> { return deleted && mark == key(FacetKey{facet, true}); }};
+    reject([&] { verify.verify(old).wait(wait); });
+    deleted = true;
+    verify.verify(old).wait(wait);
+    expect(bool(files.read(5)) == !boot && index.page(old, 0).streams.at(0).through == 5,
+        "handover altered or missed installed settlement");
+  }
+}
+
+void retainedSizes(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  RecoveryJournal journal(*dir, root, term);
+  journal.registered(space);
+  journal.published({root, {File::SMALL_LOG, 1, 2, term}});
+  OwnerFiles records(*dir, root, term, shard);
+  auto append = [&](uint64_t number, uint32_t width, uint32_t count) {
+    std::string frames((width + 24) * 2, 0);
+    frames[3] = 1;
+    frames[width + 24 + 3] = 2;
+    for (int i = 0; i < 4; ++i) frames[width + 24 + 7 - i] = char(count >> (8 * i));
+    records.append({root, shard, term, number, number - 1, number, {0, width, std::move(frames)}});
+  };
+  append(3, 4096, 258);
+  append(4, 4096, 2);
+  auto inventory = OwnerInventory::load(path);
+  using Image = OwnerInventory::Retained::Image;
+  expect(inventory.streams.at(0).images == std::vector<Image>{{4096, 258, 3}, {4096, 2, 4}},
+      "lost intermediate retained size before shrink");
+  append(5, 4096, 0);
+  reject([&] { OwnerInventory::load(path); });
+}
+
+void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  RecoveryJournal journal(*dir, root, term);
+  journal.registered(space);
+  OwnerFiles records(*dir, root, term, shard);
+  for (uint64_t n: {1, 2}) {
+    std::string frames(n * 536, 0);
+    for (uint64_t i = 0; i < n; ++i) frames[i * 536 + 3] = char(i + 1);
+    frames[(n - 1) * 536 + 7] = char(n);
+    records.append({root, shard, term, n, n - 1, n, {0, 512, frames}});
+  }
+  auto saved = journal.read();
+  const auto first = ownerRecordBytes(536), second = ownerRecordBytes(1072);
+  FileKey later{root, {File::SMALL_LOG, 2, 2, term}};
+  for (unsigned mode = 0; mode < 7; ++mode) {
+    auto inventory = OwnerInventory::load(path, [&](const kj::Directory& files, const OwnerEvidence& state) {
+      KJ_REQUIRE(state == saved && RecoveryJournal(files, root, term).read() == saved);
+      std::vector<FileKey> keys{later};
+      if (mode == 1) KJ_FAIL_REQUIRE("unreadable range index");
+      if (mode == 2) keys.push_back({facet, later.file});
+      if (mode == 3) keys.push_back({root, {File::SMALL_LOG, 2, 3, term}});
+      if (mode == 4) keys.push_back({root, {File::CUT, 2, 2, term}});
+      if (mode == 5) keys.push_back({root, {File::SMALL_LOG, 2, 2, {term.generation, term.number + 1}}});
+      if (mode == 6) keys.push_back(later);
+      return keys;
+    });
+    auto budget = makeNodeUploadBudget(first + second);
+    inventory.restore(*budget);
+    expect(inventory.streams.size() == 1 && inventory.streams[0].bytes.size() == 2 &&
+        journal.read() == saved && records.read(1) && records.read(2), "range credit trimmed a gap");
+    // Drop each probe before measuring the next one.
+    auto available = [&](uint64_t bytes) { return bool(budget->reserve(facet, term, bytes)); };
+    bool credited = mode == 0 || mode == 6;
+    expect(available(second) == credited, "wrong startup range credit");
+    expect(!available(credited ? second + 1 : 1), "returned extra startup bytes");
+    budget->covered({root, {File::SMALL_LOG, 1, 1, term}});
+    auto free = first + (credited ? second : 0);
+    expect(available(free) && !available(free + 1), "wrong remaining charge");
+  }
+}
+
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto load = [&] { return OwnerInventory::load(path); };
   expect(load().streams.empty(), "new stack owes owner bytes");
@@ -640,7 +816,9 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
     entry.number = n;
     entry.preChecksum = n - 1;
     entry.postChecksum = n;
-    entry.payload.frames.resize(n * 536);
+    entry.payload.frames.assign(n * 536, 0);
+    for (uint64_t i = 0; i < n; ++i) entry.payload.frames[i * 536 + 3] = char(i + 1);
+    entry.payload.frames[(n - 1) * 536 + 7] = char(n);
     records.append(entry);
   }
   auto two = recordName("-2.commit"), three = recordName("-3.commit");
@@ -1035,6 +1213,14 @@ int main() {
   inspections(*dir->openSubdir(kj::Path({"inspections"}), kj::WriteMode::CREATE), wait);
   unwritten(*dir->openSubdir(kj::Path({"unwritten"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "unwritten");
+  stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "trim");
+  settledInstall(*dir->openSubdir(kj::Path({"installed"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "installed", wait);
+  retainedSizes(*dir->openSubdir(kj::Path({"sizes"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "sizes");
+  rangeCredits(*dir->openSubdir(kj::Path({"ranges"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "ranges");
   inventory(*dir, temp);
   frozen(*dir->openSubdir(kj::Path({"frozen"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "frozen", wait);

@@ -433,6 +433,8 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::UPLOAD_FAILED &&
       !shortfall->localFlushAlone && !stream.owner().drained() && !dispatches && !created);
   KJ_REQUIRE(binding->propose(std::string(32, 'f'), 3) == first);
+  KJ_REQUIRE(binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::UPLOAD_FAILED,
+      "retry lost upload failure");
   refused(binding->change(), wait);
   KJ_REQUIRE(worker.uploads == 2 && !dispatches && !created &&
       stream.owner().unuploaded(0, 1).empty() && !stream.owner().drained());
@@ -474,6 +476,8 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   join("after").wait(wait);
   binding->refresh().wait(wait);
   KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
+  KJ_REQUIRE(binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::OPENING,
+      "retry lost opening progress");
   auto attempt = binding->change().fork();
   beforeLocator(wait, objects, grant, locator, attempt, *second);
   KJ_REQUIRE(binding->active() && !initial.writerCurrent() && initial.holder->owns(db, prior));
@@ -487,6 +491,9 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   IdleDrain idle(grant, *second, [] { return false; });
   auto current = NodePartners::bind(grant, members, {registry, claim.fenced}, links, idle, [](const auto&) {});
   auto report = current->reportFor(db);
+  auto state = current->snapshot();
+  KJ_REQUIRE(!binding->snapshot() && state.has_value() && state->term == next && state->shortfall.has_value(),
+      "only the new OPEN can supply state");
   KJ_REQUIRE(current->active() && report.has_value() && report->openTerm == 2 &&
       report->recorded == 1 && report->defaultPartners == 3 && !report->localFlushAlone &&
       report->blocker == PartnerBlocker::ELIGIBILITY && !idle.stops && !idle.uploads);
@@ -528,12 +535,16 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   table.grantedTtlSeconds = 60;
   table.livenessGraceMs = 1000;
   PartnerLinks links(old, table, [] { return 6; }, [] {});
-  NodeClaim claim{registry, [&](const TermRecord& record) { return record.instance != old.instance; }};
-  unsigned dispatches = 0;
   std::optional<TermRecord> expected;
+  auto checking = kj::newPromiseAndFulfiller<void>();
+  NodeClaim claim{registry, [&](const TermRecord& record) {
+    if (expected && record == *expected && checking.fulfiller->isWaiting()) checking.fulfiller->fulfill();
+    return record.instance != old.instance;
+  }};
+  unsigned dispatches = 0;
   claim.waitToDispatch = [&]() -> kj::Promise<void> {
     ++dispatches;
-    KJ_REQUIRE(dispatches == 1 && expected.has_value());
+    KJ_REQUIRE(dispatches == 1 && expected.has_value() && !checking.fulfiller->isWaiting());
     if (voidStart) co_return;
     auto rival = *expected;
     rival.owner = {"later", 1};
@@ -571,10 +582,27 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   // A new eligible choice gets fresh bytes. The stale plan did not
   // transfer ownership or release the stopped term.
   links.connection({self, {"after", 1}, 3, true}, true);
+  auto state = binding->snapshot();
+  KJ_REQUIRE(state.has_value() && state->shortfall.has_value() &&
+      state->shortfall->blocker == PartnerBlocker::RESELECT,
+      "fenced term needs a fresh selection");
   expected = binding->propose(std::string(32, 'f'), 7);
   KJ_REQUIRE(expected.has_value() && expected->number == 3 && expected->nonce != stale->nonce &&
       expected->partners != stale->partners && !reopened.writerCurrent());
+  KJ_REQUIRE(checking.fulfiller->isWaiting() &&
+      binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::CHECKING,
+      "fresh proposal still waiting for selection");
   auto attempt = binding->change().fork();
+  // Replaying an earlier change may yield before the fence check. Inspect
+  // at that check while the first bucket LIST is still outstanding.
+  checking.promise.exclusiveJoin(attempt.addBranch().then([](Takeover) -> void {
+    KJ_FAIL_REQUIRE("change finished without checking the fresh proposal");
+  })).wait(wait);
+  state = binding->snapshot();
+  KJ_REQUIRE(!checking.fulfiller->isWaiting() && !worker.uploads && !dispatches && state.has_value() &&
+      state->shortfall.has_value() && state->shortfall->blocker == PartnerBlocker::CHECKING,
+      "fresh selection is checking the latest term");
+  KJ_REQUIRE(binding->propose(std::string(32, 'a'), 8) == expected);
   if (voidStart) {
     beforeLocator(wait, objects, grant, locator, attempt, *expected);
     KJ_REQUIRE(binding->active());
@@ -1877,7 +1905,7 @@ void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
 kj::Promise<void> awaitIdleLogs(ObjectStore&, kj::Timer&, uint64_t);
 void checkIdleLogs(std::filesystem::path);
-void sendTakeoverHistory(kj::WaitScope&, DurableLogPort&);
+void sendTakeoverHistory(kj::WaitScope&, DurableLogPort&, ObjectStore&, const std::filesystem::path&, bool);
 void checkTakeoverHistory(PartnerFiles&);
 void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
     uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&, DurableLogPort* remote, const std::string& cluster,
@@ -2119,14 +2147,15 @@ void connectHolder(DurableLogPort& port, bool prior = false) {
 // Send the two committed frames through the same delivery path as O5.
 void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const state::Bucket& bucket,
     ObjectStore& objects, catalog::NamespaceDispatch& dispatch, Catalog& catalog, OpenScratch& scratch,
-    const coworkerd::MembershipView& membership, const std::filesystem::path& root) {
+    const coworkerd::MembershipView& membership, bool firstSend) {
+  auto root = std::filesystem::current_path() / "prior";
+  KJ_REQUIRE(firstSend ? std::filesystem::create_directory(root) : std::filesystem::is_directory(root));
   auto& timer = io.provider->getTimer();
   auto& wait = io.waitScope;
   auto lease = std::make_shared<NodeLease>(60000, 5000);
   lease->begin(1);
   KJ_REQUIRE(lease->settled(lease->sent(1, false, 0, 0), true));
   DurableShards shards({"prior"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
-  std::filesystem::create_directories(root);
   AlarmSchedule alarms({"prior", root, {}}, config, io.provider->getNetwork(), timer, membership, {});
   PeerAuth auth({"peer.json", 30000}, "prior", timer);
   xs::SetupStore<ObjectStore> markers(objects);
@@ -2137,7 +2166,11 @@ void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const sta
   }, dispatch, catalog, {*io.lowLevelProvider, scratch}, admittedPeer(bucket, {"peer", "two", 6})});
   port.start(1).wait(wait);
   connectHolder(port, true);
-  sendTakeoverHistory(wait, port);
+  sendTakeoverHistory(wait, port, objects, root, firstSend);
+  if (firstSend) {
+    KJ_REQUIRE(port.stop(0).wait(wait));
+    return;
+  }
   // Notices are node-wide. Use the existing connection in the other
   // role too and verify both wire alternatives on the receiving loop.
   Member sender{"prior", 1};
@@ -2400,9 +2433,18 @@ void nodePortTest(std::string_view mode) {
     std::getline(std::cin, expected.clusterId);
     std::string round;
     std::getline(std::cin, round);
-    KJ_REQUIRE(expected.clusterId.size() == 32 &&
-        (round == "seed" || round == "registration" || round == "disconnect" || round == "admission" ||
-          round == "lost" || round == "retry"));
+    KJ_REQUIRE(expected.clusterId.size() == 32);
+    if (round == "first-send" || round == "resend") {
+      OpenScratch scratch(8u << 20, 4u << 20);
+      coworkerd::MembershipView membership;
+      membership.conditionalPutAtomic = "true";
+      membership.epoch = "1";
+      namespaces.bucket = &objects;
+      seedPeer(io, config, expected, objects, dispatch, catalog, scratch, membership, round == "first-send");
+      return;
+    }
+    KJ_REQUIRE(round == "seed" || round == "registration" || round == "disconnect" || round == "admission" ||
+        round == "lost" || round == "retry");
     runHolder(io, objects, config, expected, namespaces, catalog, registry, dispatch, round);
     return;
   }
@@ -2560,9 +2602,6 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
     takeoverJournal(wait, holderRoot, objects, expected.format, true, true);
     std::cout << expected.clusterId << std::endl;
-    seedPeer(io, config, expected, objects, dispatch, catalog, scratch, membership,
-        std::filesystem::path(root) / "prior");
-    std::cout << "retry" << std::endl;
   }
   PeerAuth auth(remote ? PeerAuthConfig{"peer.json", 30000} : PeerAuthConfig{}, "owner", timer);
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
