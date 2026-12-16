@@ -1,6 +1,7 @@
 #pragma once
 
 #include "bucket-tenant-storage.h"
+#include "deployment-write.h"
 #include "state/bucket-marker.h"
 
 #include <kj/debug.h>
@@ -307,10 +308,16 @@ private:
   }
 
   bool repairRelease = false;
+  std::optional<PublishedTenant>* receipt = nullptr;
 
-  kj::Promise<void> removeExact(Record record, uint64_t started) {
+  kj::Promise<void> removeExact(Record record, uint64_t started,
+      std::optional<PublishedTenant>* result = nullptr) {
     repairRelease = true;
-    KJ_DEFER(repairRelease = false);
+    receipt = result;
+    KJ_DEFER({
+      receipt = nullptr;
+      repairRelease = false;
+    });
     co_await state::deleteNamespace(*this, std::move(record), started);
   }
 
@@ -335,13 +342,28 @@ private:
     } else {
       current = co_await confirm(tenants.removeAfterPurge(record, work.release), work.release);
     }
+    state::ChangeKey position{};
     if (repairRelease && !work.release) {
       // Another stream can lose the hint or the change after committing
       // the release. Republish the verified winner without a second edit.
       requireStorage(current.revision && !mapping(current, record), "namespace release unconfirmed");
       state::Change change;
-      state::ChangeKey position{};
       co_await tenants.publishReceipt(current, change, position);
+    }
+    if (receipt) {
+      // A repaired position belongs to this stream even if the revision
+      // was written by another. The namespace-only notice cannot stand in
+      // for the revision that returned the name and quota.
+      if (work.release) {
+        const auto& revisions = work.release->revision.change.revisions;
+        position = work.release->changeKey;
+        KJ_REQUIRE(work.release->confirmed && position.writer == current.writer &&
+            revisions.contains(record.tenantId) && revisions.at(record.tenantId) == current.revision,
+            "namespace release publication mismatch");
+      }
+      KJ_REQUIRE(position.sequence && current.tenantId == record.tenantId && !mapping(current, record),
+          "incomplete namespace release");
+      receipt->emplace(PublishedTenant{std::move(current), std::move(position)});
     }
     pending.reset();
   }
