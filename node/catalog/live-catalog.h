@@ -488,6 +488,25 @@ public:
     co_return available() ? missing() : unavailable();
   }
 
+  // The native actor mark can outlive its event. Resolve the exact
+  // installed version without searching unrelated live invocations.
+  std::optional<RuntimeRequest> actorRequest(const std::string& worker, const std::string& version) {
+    if (!running() || !workerFullName(worker)) return {};
+    auto ticket = runtime.current(tenantOf(worker));
+    if (!ticket) return {};
+    const auto& view = ticket->revision->view();
+    auto name = workerNameOf(worker);
+    auto it = view->manifest.workers.find(name);
+    if (it == view->manifest.workers.end() || !it->second.active ||
+        it->second.active->versionId != version) return {};
+    auto definition = ticket->revision->version(name, version);
+    if (!definition || std::none_of(it->second.namespaces.begin(), it->second.namespaces.end(),
+        [&](const auto& ns) { return ns.second.status == "active" && definition->declares(ns.first); })) return {};
+    auto pair = dependencies.resident(view);
+    if (!pair) return {};
+    return RuntimeRequest(runtime, {view, name}, std::move(*pair));
+  }
+
   kj::Promise<void> drain() {
     if (!tasks.isEmpty()) co_await tasks.onEmpty();
   }

@@ -1220,6 +1220,10 @@ public:
         (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
     if (workerLoads) {
       if (matches) result.source = lease->workerSource;
+      // A native actor callback may outlive its governing lease. A
+      // mismatched lease must still fail the execution identity check.
+      if (!lease && invocation.actorOwned && invocation.durable && tenantCatalog)
+        result.source = tenantCatalog->actorSource(invocation.execution.worker, invocation.execution.version);
       if (!result.source) {
         result.unavailable = true;
         return result;
@@ -1239,8 +1243,8 @@ public:
     return result;
   }
 
-  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation) {
-    const auto context = outboundContext(invocation);
+  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation,
+      const OutboundContext& context) {
     const bool attached = context.attachment || context.unavailable;
     if (invocation.actorOwned) {
       std::optional<coworkerd::InvocationBudget> rootBudget;
@@ -15577,13 +15581,12 @@ int run(Launch launch) {
         return endpoints;
       },
       [&runtime](const std::string& token) { return runtime.egressSource(token); },
-      [&server](const coworkerd::EgressInvocation& invocation) { return server.chargeEgress(invocation); },
-      // The tenant's hourly usage rows: egressBytes.
-      [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); },
-      runtime.invocationMemoryBudget(), runtime.invocationSocketBudget(),
       [&server, &httpOverCapnpFactory](const coworkerd::EgressInvocation& invocation) {
         const auto context = server.outboundContext(invocation);
         coworkerd::EgressRoute route;
+        route.charge = [&server, context](const coworkerd::EgressInvocation& caller) {
+          return server.chargeEgress(caller, context);
+        };
         route.privateNetwork = context.privateNetwork;
         if (context.role) {
           route.operation = context.role->operation;
@@ -15599,7 +15602,10 @@ int run(Launch launch) {
           };
         }
         return route;
-      });
+      },
+      // The tenant's hourly usage rows: egressBytes.
+      [&tenantUsage](const std::string& tenant, uint64_t bytes) { tenantUsage.egress(tenant, bytes); },
+      runtime.invocationMemoryBudget(), runtime.invocationSocketBudget());
   server.addStateSection("egress", [&egress]() { return egress.json(); });
   server.addStateSection("controlPlane", [&membership]() { return membership->view().controlPlanes.json(monotonicTimeMs()); });
   server.addStateSection("peerAuth", [&peerAuth]() { return peerAuth.json(); });
