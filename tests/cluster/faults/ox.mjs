@@ -426,6 +426,9 @@ export async function oxFirstTerm(binary, keys, {
   const reopen = processWriter?.reopen;
   const split = processWriter?.splitLogs === true;
   const pair = processWriter?.twoTenants === true;
+  const alarm = processWriter?.alarmCommit;
+  if (alarm !== undefined) assert.ok(['alarm', 'alarm-clear'].includes(alarm) &&
+    logWriter && !closeWriter && !reopen && !pair && !split, 'isolate the alarm commit');
   if (split) assert.ok(logWriter && !closeWriter && !reopen && !pair, 'split the live writer alone');
   if (pair) assert.ok(logWriter && !closeWriter && !reopen, 'two tenants share one active generation');
   if (reopen) {
@@ -477,7 +480,7 @@ export async function oxFirstTerm(binary, keys, {
         introduced = true;
         child.stdin.write(reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
           processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' :
-          pair ? 'pair\n' : split ? 'split\n' : 'ready\n');
+          pair ? 'pair\n' : split ? 'split\n' : alarm ? alarm + '\n' : 'ready\n');
         continue;
       }
       if (line.startsWith('ox-second ')) {
@@ -656,6 +659,8 @@ export async function oxFirstTerm(binary, keys, {
         previousCut: { generation: 1, term: '1' } });
     }
     expected.push({ kind: 'cut', ...database, last: '1', previousCut: null });
+    if (alarm) expected.push({ kind: 'hint', ...term, objectId: database.objectId, generation: 1,
+      commit: alarm === 'alarm' ? '2' : '1', dueUnixMs: '1234' });
     if (split) expected.push({ kind: 'small-log', ...database, last: '1' });
     expected.push({ kind: 'small-log', ...database, first: split ? '2' : '1', last: '2' });
   }

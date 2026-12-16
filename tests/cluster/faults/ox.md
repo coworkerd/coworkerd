@@ -551,7 +551,7 @@ The fixture registers a root after opening it on the selected term. It
 rejects an absent registration, a different namespace, storage id, facet
 name or parent, a repeated selection, an early attach and a foreign
 binding. None may consume the real slot. The real child negotiates
-revision 3, receives the empty selection and attaches one shipper.
+revision 4, receives the empty selection and attaches one shipper.
 Creating a table and inserting a row use one admission reply each.
 The settlement precedes FRAMES without waiting for another reply.
 Require two frame confirmations, then a durable WAL receipt and its
@@ -594,7 +594,7 @@ Pass `dispatch` after the descriptor to the fixture child. Give it a
 private stdin pipe and add these callbacks to `writerSockets.process`.
 Use a bounded outer timeout.
 
-- `waitForReady()` consumes the child's `ready` line after revision 3
+- `waitForReady()` consumes the child's `ready` line after revision 4
   negotiation. The node uses the same launch callback as the process
   pool, with the actual pid, generation and inherited socket supplied
   by the fixture. Only after READY does this fixture request service.
@@ -622,6 +622,22 @@ the notifications on their original tenant and epochs, a separate term,
 OPEN, locator and cut per namespace, and only one small log, for blue.
 Release red while blue still holds its grant. Replay blue and check the
 second checksum and SQL row as above.
+
+To check alarm publication use a dedicated active child and set
+`writerSockets.process.alarmCommit` to `alarm` or `alarm-clear`. On dispatch
+write `run-alarm` or `run-alarm-clear` followed by a newline. The first
+case sets the alarm at 1234 ms in commit 2. The second sets it in commit 1
+and clears it in commit 2 before a single delivery. Read the last
+`confirmed 2` checksum and the line `before-alarm-report`. Kill and reap
+that child before returning from `waitForExit()`. Check both owner records
+before drain. Observe the successful hint PUT before the first small-log
+PUT. Expect only the setter's hint and a [1,2] log. After replay check
+`_cf_METADATA` key 1 for 1234000000 nanoseconds or NULL respectively.
+
+The private child binding rejects revision 3 at HELLO. Revision 4 adds a
+one-byte presence flag to PROPOSE, then a little-endian u64 Unix time in
+milliseconds only for an alarm setter. Zero is a valid time. A post-ACK
+live report can be lost and cannot substitute for this commit field.
 
 For the default 68 MiB request limit set `writerSockets.process.splitLogs`
 to true and write `run-split` and a newline on dispatch. Use a fresh stack

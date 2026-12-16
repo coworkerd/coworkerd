@@ -265,7 +265,7 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
   auto encoder = ltxBlockEncoder(ltx::codec().outputFormat(), DEFAULT_ENCODED_SMALL_LOG_LIMIT);
   WriteCheck late;
   for (std::string_view mode: {"before", "after", "rollback", "refused", "revoked", "unknown",
-      "changed", "foreign", "repeat", "early", "truncated", "version"}) {
+      "changed", "foreign", "repeat", "early", "truncated", "version", "alarm", "flag", "absent"}) {
     OwnerWrites ledger(history, sizes, growth, stream.owner, PublicationPolicy(encoder),
         [](uint64_t frames) { return frames + 64; });
     bool current = mode != "refused";
@@ -276,6 +276,9 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
     auto send = [&](Action action, bool shortWrite = false) {
       auto packet = encode(action, offer);
       if (mode == "version") ++packet[0];
+      constexpr size_t alarmFlag = 3 + 16 + 6 * 4;
+      if (mode == "flag") packet[alarmFlag] = 2;
+      if (mode == "absent") packet[alarmFlag + 1] = 1;
       client.write(kj::arrayPtr(packet.data(), packet.size() - shortWrite)).wait(wait);
     };
     auto exchange = [&](Action action, Answer expected = Answer::ACCEPT) {
@@ -290,7 +293,15 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
       expect(server.poll(wait), "invalid packet received an answer");
       reject([&] { server.wait(wait); });
     };
-    if (mode == "version" || mode == "truncated" || mode == "foreign") {
+    if (mode == "alarm") {
+      offer.alarmDueUnixMs = 0;
+      exchange(Action::PROPOSE, Answer::REFUSED);
+      expect(ledger.empty() && !stream.owner.pending().bytes, "admitted a facet alarm on the socket");
+      client.shutdownWrite();
+      server.wait(wait);
+      continue;
+    }
+    if (mode == "version" || mode == "truncated" || mode == "foreign" || mode == "flag" || mode == "absent") {
       if (mode == "foreign") ++offer.database.number;
       send(Action::PROPOSE, mode == "truncated");
       client.shutdownWrite();
@@ -372,6 +383,9 @@ void kernelWrites(kj::WaitScope& wait) {
       [](uint64_t frames) { return frames + 64; });
   KernelWrite offer{db, {19, 1}, 512, 0, 1, 1, 1};
   auto next = [&]() { ++offer.attempt.sequence; return writes.propose(offer); };
+  auto setter = offer;
+  setter.alarmDueUnixMs = 0;
+  expect(writes.propose(setter) == Refusal::TERM_INACTIVE && writes.empty(), "facet reserved an alarm");
   expect(writes.propose(offer) == Refusal::OBJECT_SIZE, "grew before complete verification");
   {
     OwnerWrites fresh(history, sizes, growth, s.owner, PublicationPolicy(encoder),

@@ -67,8 +67,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       timer.timeoutAfter(kj::SECONDS, pipe.ends[0]->read(kj::arrayPtr(data.data(), data.size()).asBytes())).wait(wait);
       KJ_REQUIRE(data.starts_with(prefix));
     };
-    send(le(1, 1) + le(123, 4) + le(11, 8) + le(3, 4) + le(7, 8));
-    read(le(5, 1) + le(3, 4) + le(7, 8));
+    send(le(1, 1) + le(123, 4) + le(11, 8) + le(4, 4) + le(7, 8));
+    read(le(5, 1) + le(4, 4) + le(7, 8));
     uint64_t index = 0;
     auto action = [&](Root& root, uint8_t kind, std::string payload, uint8_t status = 0) {
       auto cmd = le(++index, 8) + le(root.id + 10, 8) + le(kind, 1);
@@ -113,7 +113,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     auto attempt = [&](Root& r, uint64_t n) { return le(r.id, 8) + le(n, 8); };
     auto offer = le(512, 4) + le(0, 4) + le(1, 4) + le(1, 4) + le(1, 4);
     auto commit = [&](Root& r, uint64_t request) {
-      action(r, 5, attempt(r, 1) + offer);
+      auto alarm = &r == &a ? le(1, 1) + le(childFirst ? 0 : 1234, 8) : le(0, 1);
+      action(r, 5, attempt(r, 1) + offer + alarm);
       action(r, 6, attempt(r, 1));
       // SQLite big-endian checksum vector. One committed zero page.
       auto be = [&](uint32_t n) {
@@ -159,11 +160,14 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     KJ_REQUIRE(!running.poll(wait) && channel.ready() && channel.attached(b.route, b.id));
     auto rows = a.stream->owner().unuploaded(0, 2);
     KJ_REQUIRE(rows.size() == 1 && rows.front().number == 1 &&
-        rows.front().payload.frames.size() == bytes && !budget->reserve(db, term, 1));
+        rows.front().payload.frames.size() == bytes && !budget->reserve(db, term, 1) &&
+        rows.front().payload.alarmDueUnixMs == (childFirst ? 0 : 1234));
+    auto other = b.stream->owner().unuploaded(0, 1);
+    KJ_REQUIRE(other.size() == 1 && !other.front().payload.alarmDueUnixMs);
     a.stream->owner().uploaded({db, {File::SMALL_LOG, 1, 1, term}});
     KJ_REQUIRE(!budget->reserve(db, term, bytes + 1) && bool(budget->reserve(db, term, bytes)));
     // New capacity cannot make the failed opening eligible again.
-    action(a, 5, attempt(a, 2) + le(512, 4) + le(1, 4) + le(1, 4) + le(2, 4) + le(1, 4), 1);
+    action(a, 5, attempt(a, 2) + le(512, 4) + le(1, 4) + le(1, 4) + le(2, 4) + le(1, 4) + le(0, 1), 1);
     // The ACK on the socket need not have reached the child's session
     // before its deadline. Only the matching delivery can report a loss.
     lost(b.id, 31, b.route);

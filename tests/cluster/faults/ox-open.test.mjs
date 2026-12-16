@@ -193,6 +193,17 @@ test('two tenants require a single active threaded generation', async () => {
   }
 });
 
+test('the alarm journal case kills only its dedicated active writer', async () => {
+  const active = { fd: 3, pid: 1, alarmCommit: 'alarm', waitForReady() {}, dispatch() {}, waitForExit() {} };
+  for (const process of [{ ...active, alarmCommit: 'unknown' }, { ...active, twoTenants: true },
+    { ...active, alarmCommit: 'alarm-clear', splitLogs: true }, { ...active, reopen: {} }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { process, confirmed() {} },
+    }), { code: 'ERR_ASSERTION', message: 'isolate the alarm commit' });
+  }
+});
+
 test('the split upload uses its own active writer', async () => {
   const base = { fd: 3, pid: 1, splitLogs: true };
   const active = { ...base, waitForReady() {}, dispatch() {}, waitForExit() {} };

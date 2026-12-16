@@ -5,7 +5,7 @@
 
 namespace coworkerd::data {
 namespace {
-constexpr uint32_t REVISION = 3;
+constexpr uint32_t REVISION = 4;
 // ThreadedWalLog distinguishes this from a precommit refusal. A timed
 // out request can still be published by the original owner.
 constexpr uint8_t ACK_TIMEOUT = 255;
@@ -141,6 +141,9 @@ struct ProcessWriters::Slot {
     WriteAttempt attempt{in.id(), in.id()};
     if (action == Action::PROPOSE) {
       KernelWrite offer{database(), attempt, in.word(), in.word(), in.word(), in.word(), in.word()};
+      auto alarm = in.byte();
+      KJ_REQUIRE(alarm <= 1, "invalid proposal alarm flag");
+      if (alarm) offer.alarmDueUnixMs = in.id();
       in.end();
       if (unconfirmed) return status(admission::Answer::REFUSED);
       if (beforeProposal) beforeProposal();

@@ -104,7 +104,8 @@ kj::Promise<WriterFrames::Reply> WriterFrames::deliver(std::string body, uint64_
   size_t at = 0;
   for (auto& [offer, unixMs]: batch) {
     KJ_REQUIRE(offer.database == open.db && leased(), "lost original owner before append");
-    CommitFrames payload{unixMs, offer.pageSize, record.frameBytes.substr(at, offer.bytes())};
+    CommitFrames payload{unixMs, offer.pageSize, record.frameBytes.substr(at, offer.bytes()),
+        offer.alarmDueUnixMs};
     at += offer.bytes();
     auto ticket = writes.take(offer.attempt, offer.firstFrame, offer.pageSize, payload.frames);
     replies.add(owner.append(std::move(ticket), std::move(payload), deadlineMs));
