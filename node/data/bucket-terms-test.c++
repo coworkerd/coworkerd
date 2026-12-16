@@ -697,7 +697,7 @@ enum PartitionEvent { COMMIT, TIMER, UPLOAD, RECONNECT, LATE };
 // arrive late for the first commit sent before the disconnect. It cannot
 // cover the second commit. An upload can cover only the prefix then present.
 void partitionOrder(kj::WaitScope& wait, const MemberTable& timing, bool notice,
-    uint64_t elapsed, std::span<const PartitionEvent> order) {
+    uint64_t elapsed, std::span<const PartitionEvent> order, bool contested = false) {
   const auto cadence = timing.listIntervalMs;
   const auto peer = original.back();
   const Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
@@ -718,6 +718,9 @@ void partitionOrder(kj::WaitScope& wait, const MemberTable& timing, bool notice,
   links.connection({self, peer, 1, true});
   PartnerSwitch owner(worker, links.bind(4, [&](const auto& visit) { visit(history); }),
       [] { return false; }, codec.format);
+  unsigned losses = 0;
+  PartnerDispatch dispatch;
+  std::optional<TermRecord> candidate;
   auto terms = store.terms(codec, self, &owner);
   auto drain = kj::newPromiseAndFulfiller<void>();
   worker.upload = [&] { return kj::mv(drain.promise); };
@@ -778,6 +781,13 @@ void partitionOrder(kj::WaitScope& wait, const MemberTable& timing, bool notice,
       KJ_REQUIRE(bool(p) == required, "wrong partition decision", trace.c_str(), elapsed, cadence, notice);
       if (p) {
         decision = now;
+        if (contested) {
+          candidate = p->next;
+          terms.observeChange({old, *candidate, dispatch, [&] {
+            ++losses;
+            owner.displaced();
+          }});
+        }
         changing.emplace(owner.change(terms, *p));
       }
     }
@@ -787,7 +797,20 @@ void partitionOrder(kj::WaitScope& wait, const MemberTable& timing, bool notice,
     }
     expect(store.bucket == initial && !store.writes, "changed term before drain");
   }
-  if (changing) {
+  if (contested) {
+    // A different proposal won while this owner was flushing its tail.
+    // The old fence must survive and this writer must not publish a start.
+    expect(changing && candidate, "expected a partner change during the outage");
+    auto winner = *candidate;
+    winner.nonce = std::string(32, 'c');
+    store.bucket[name(2)] = codec.encodeTerm(winner);
+    store.listed = 2;
+    const auto disputed = store.bucket;
+    drain.fulfiller->fulfill();
+    expect(changing->wait(wait).status == Takeover::SUPERSEDED && losses == 1 &&
+        terms.fenced(old) && worker.stops == 1 && !store.writes && store.bucket == disputed,
+        "published or resumed after a competing term won the partition");
+  } else if (changing) {
     drain.fulfiller->fulfill();
     expect(changing->wait(wait).status == Takeover::OPEN, "partition did not open the next term");
     TermRecord next{shard, 2, self, old.instance, std::string(32, 'b'), "partners", decision,
@@ -884,6 +907,8 @@ void partitionOrders(kj::WaitScope& wait) {
     MemberTable timing{.grantedTtlSeconds = 4, .livenessGraceMs = 2500, .listIntervalMs = cadence};
     partitionQuorum(timing);
     partitionRejoin(wait, timing);
+    const std::array race{COMMIT, TIMER, LATE, RECONNECT, UPLOAD};
+    partitionOrder(wait, timing, false, partitionWindow + 1, race, true);
     for (bool notice: {false, true}) {
       for (auto elapsed: {partitionWindow - 1, partitionWindow, partitionWindow + 1}) {
         std::array order{COMMIT, TIMER, UPLOAD, RECONNECT, LATE};

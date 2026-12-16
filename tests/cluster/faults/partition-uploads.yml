@@ -1,0 +1,17 @@
+services:
+  partition-uploads:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    command: ["node", "/partition-uploads.mjs"]
+    depends_on:
+      storage: {condition: service_started}
+    volumes:
+      - type: bind
+        source: ../tests/cluster/faults/partition-uploads.mjs
+        target: /partition-uploads.mjs
+        read_only: true
+        bind: {create_host_path: false}
+  init:
+    depends_on:
+      partition-uploads: {condition: service_started}

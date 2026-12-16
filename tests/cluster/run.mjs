@@ -828,7 +828,7 @@ export async function main(args, executeSuite = runSuite) {
   process.env.COWORKERD_TEST_SOCKET_HANDOFF_HOME_PEER ??= '1';
   let suites = defaultSuites();
   const namedOnly = [
-    'first-smoke',
+    'first-smoke', 'partition-idle', 'partition-quorum',
     'fatal-attribution', 'stateless-placement-receipt', 'stateless-owner-handoff', 'stateless-thread-rotation',
     'stateless-cold-wait', 'stateless-cold-cancel', 'websocket-admission-accounting', 'live-request-lease-capacity',
     'outbound-worker-headers', 'outbound-worker-resources', 'outbound-worker-cold-cancel', 'outbound-worker-measure',
@@ -867,6 +867,9 @@ export async function main(args, executeSuite = runSuite) {
   } else if (args.length === 2 && !list && names.includes(selection)) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
+  } else if (args.length === 2 && !list && ['partition-idle', 'partition-quorum'].includes(selection)) {
+    const { partitionOptions, runPartition } = await import('./faults/partition.mjs');
+    suites = [{ selected: [[selection, runPartition]], options: partitionOptions(selection === 'partition-idle') }];
   } else if (args.length === 2 && !list && selection === 'first-smoke') {
     const { firstSmokeOptions, runFirstSmoke } = await import('./faults/first-smoke.mjs');
     suites = [{ selected: [[selection, runFirstSmoke]], options: firstSmokeOptions }];

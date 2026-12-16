@@ -90,3 +90,28 @@ them. No production code calls the fixture.
   up to 50 ms between them. An unobserved stop remains unresolved
   and fails cleanup. A killed node or API service gets a refreshed address
   before further requests, including those made during cancellation.
+
+## Peer partition controls
+
+Build the local native key reader with the same source as the two daemons.
+The named cases use the shared peer relay and a separate, read-only bucket
+probe on the test project's backend. Each invocation owns a new project.
+
+```sh
+cmake --build build --target coworkerd-data-ox-keys
+COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-idle
+COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-quorum
+```
+
+The first case starts two members. The second starts three, so one partner
+can still answer each owner. The fixture deploys a new Worker, selects three
+different shards and sends requests directly to their owners. A third root
+receives no requests during the outage. The case compares each confirmation
+with a fresh routed read of its own key after recovery.
+
+The relay measures its own outage. The exact per-connection decision is
+checked in `data-bucket-terms`, with both 200 ms and 1 s LIST intervals.
+For these controls the initial OPEN must remain the only term. Each check
+uses a complete listing decoded by `coworkerd-data-ox-keys` and independent
+reads of the term and start bodies. A release, another cut or a different
+owner fails the case.
