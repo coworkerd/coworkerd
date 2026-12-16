@@ -1,5 +1,6 @@
 #include "bucket-removal.h"
 #include "bucket-test-support.h"
+#include "restore-reservation.h"
 
 template class coworkerd::control::BucketRemoval<coworkerd::ObjectStore>;
 
@@ -87,6 +88,201 @@ void attemptedRevision(kj::WaitScope& wait) {
   check(isWriteOutcomeUnknown(error) && !tenantWriteAttempt(error) && r.o.count("write " + mark) == 1 &&
       !r.o.count("stop " + db), "assigned a revision to the namespace mark or retried it");
 }
+
+bool announced(const Objects& o, const std::string& id) {
+  for (const auto& [k, v]: o.data) {
+    if (!k.starts_with(changesPrefix())) continue;
+    auto change = decodeChange(v);
+    if (change && change->deletedNamespaces == std::vector{id}) return true;
+  }
+  return false;
+}
+
+void quotaAfterPurge(kj::WaitScope& wait) {
+  for (bool lost: {false, true}) {
+    Removal r(wait);
+    auto& o = r.o;
+    auto full = o.revision(1);
+    full.quotas.durableObjectNamespaces = 2;
+    o.seed(full);
+    const data::Database source{{db, databaseRootId(db)}, 0};
+    const data::Database actor{{cls, other}, 0};
+    const auto bytes = data::key(data::FileKey{actor, {data::File::SNAPSHOT, 1, 3, {1, 1}}});
+    const auto part = data::key(data::FileKey{actor, {data::File::SMALL_LOG, 4, 4, {1, 1}}});
+    o.data[bytes] = "stored";
+    o.uploads[part] = "part";
+    RestoreReservations reservations(r.rig.names.tenants, r.rig.names);
+    unsigned selected = 0;
+    auto reserve = [&] {
+      return reservations.reserve({"a", "copy", "Restore-00000001", source, int64_t(100)},
+          [&](data::Database from, RestorePoint requested) -> kj::Promise<std::optional<data::RestoreRequest>> {
+        ++selected;
+        co_return data::RestoreRequest{db, requested, {from, 2, (uint64_t{1} << 63) | 17, other}};
+      });
+    };
+    failed(wait, reserve());
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    r.stop = [&](Record record) -> kj::Promise<void> {
+      check(record == worker && announced(o, cls), "stop before confirmed class announcement");
+      co_await gate.promise;
+    };
+    auto removal = r.remove.removeNamespace("a", Record::CLASS, cls, 30);
+    check(!removal.poll(wait) && o.count("stop " + cls) == 1 && o.uploads.contains(part) &&
+        o.data.contains(bytes), "purged before local stop");
+    failed(wait, reserve());
+    o.failAbort = true;
+    gate.fulfiller->fulfill();
+    failed(wait, kj::mv(removal));
+    r.stop = {};
+    failed(wait, reserve());
+    o.failAbort = false;
+    o.failDelete = true;
+    failed(wait, r.remove.resumeNamespace(cls));
+    failed(wait, reserve());
+    check(!selected && !o.uploads.contains(part) && o.data.contains(bytes) &&
+        o.revision(2).workers.at("worker").namespaces.at("class").status == "deleting" &&
+        !o.data.contains(key(ManifestKey{"a", 3})), "quota returned before purge");
+
+    o.failDelete = false;
+    if (lost) {
+      o.failHint = 3;
+      auto error = failed(wait, r.remove.resumeNamespace(cls));
+      check(isWriteOutcomeUnknown(error) && decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 2,
+          "expected lost release with stale hint");
+      o.failHint = 0;
+    } else {
+      r.remove.resumeNamespace(cls).wait(wait);
+      auto release = o.revision(3);
+      auto notice = decodeChange(o.data.at(key(ChangeKey{release.writer, 1})));
+      check(notice && notice->revisions == Cursor{{"a", 3}}, "missing step 5 change");
+    }
+    // A separate tenant reader catches up from the hint even after a
+    // lost publication. Only removal of this id frees the occupied slot.
+    auto observed = r.rig.names.tenants.read("a").wait(wait);
+    check(observed && observed->revision == 3 && observed->workers.at("worker").namespaces.empty() &&
+        observed->databases == full.databases && !o.data.contains(bytes) && o.data.contains(prefix + "data"),
+        "release lost a neighbor or left the class charged");
+    auto copy = reserve().wait(wait);
+    check(selected == 1 && !copy.active && copy.reservation.target.object.namespaceId != cls &&
+        o.revision(4).databases.size() == 2, "could not reuse the released quota");
+  }
+}
+
+void scopedRecovery(kj::WaitScope& wait) {
+  Removal r(wait);
+  auto& o = r.o;
+  const auto bare = key(TenantIdKey{"bare", false});
+  o.data[bare] = encodeRegistration(TenantRegistration{"bare", 7});
+  o.add({other, "a", Record::CLASS, 1024, 8});
+  auto unchanged = o.data;
+  r.remove.resumeTenant("bare").wait(wait);
+  r.remove.resumeTenant("a").wait(wait);
+  for (const auto& id: {db, cls, other}) r.remove.resumeNamespace(id).wait(wait);
+  failed(wait, r.remove.removeNamespace("aa", Record::DATABASE, db));
+  failed(wait, r.remove.removeNamespace("a", Record::CLASS, db));
+  check(o.data == unchanged && !o.count("stop " + db) && !o.count("stop " + cls),
+      "resumed a live entry, adopted a reservation or accepted a foreign mapping");
+
+  // A retry after name reuse has authority over the old id alone.
+  r.remove.removeNamespace("a", Record::DATABASE, db).wait(wait);
+  auto replacement = o.revision(3);
+  replacement.revision = 4;
+  const std::string fresh(64, 'f');
+  replacement.databases["db"] = {{fresh, 4, "active", 1024}, {}};
+  o.add({fresh, "a", Record::DATABASE, 1024, 25});
+  o.seed(replacement);
+  r.remove.resumeNamespace(db).wait(wait);
+  check(!o.data.contains(key(NamespaceKey{fresh, true})) && !o.count("stop " + fresh) &&
+      r.api.read("a").wait(wait) == replacement, "retried by name");
+
+  for (auto role: {MemberFeatures::CONTROL_PLANE, MemberFeatures::TOOL}) {
+    Removal system(wait, role, DEFAULT_TENANT);
+    auto& store = system.o;
+    auto before = store.data;
+    auto calls = store.events.size();
+    failed(wait, kj::evalNow([&] { return system.remove.removeTenant(DEFAULT_TENANT); }));
+    failed(wait, kj::evalNow([&] { return system.remove.resumeTenant(DEFAULT_TENANT); }));
+    check(before == store.data && calls == store.events.size(), "touched default tenant");
+    auto close = [&] { return system.remove.removeNamespace(DEFAULT_TENANT, Record::CLASS, cls); };
+    if (role == MemberFeatures::CONTROL_PLANE) {
+      failed(wait, kj::evalNow(close));
+      check(calls == store.events.size() && before == store.data, "API touched system namespace");
+    } else {
+      close().wait(wait);
+      auto head = system.api.read(DEFAULT_TENANT).wait(wait);
+      check(head && head->status == "active" && head->workers.at("worker").namespaces.empty() &&
+          head->databases.at("db").id == db, "tool closed the system tenant");
+    }
+  }
+}
+
+void tenantCleanup(kj::WaitScope& wait) {
+  Removal r(wait);
+  auto& o = r.o;
+  auto credential = credentialsPrefix("a") + "unknown";
+  auto neighbor = credentialsPrefix("aa") + "unknown";
+  auto late = key(ManifestKey{"a", 1});
+  auto original = o.data.at(late);
+  o.data[credential] = o.data[neighbor] = "record";
+  r.stop = [&](Record record) -> kj::Promise<void> {
+    check(announced(o, record.namespaceId) && o.data.contains(credential) && !o.data.contains(dead),
+        "credentials removed before stop or stop before notice");
+    if (record == worker) failStorage("stop interrupted");
+    co_return;
+  };
+  failed(wait, r.remove.removeTenant("a", 60));
+  check(o.revision(3).status == "deleting" && o.revision(3).databases.empty() &&
+      !o.revision(3).workers.at("worker").namespaces.empty() && o.data.contains(credential) &&
+      !o.data.contains(dead), "lost interrupted tenant");
+  r.stop = {};
+  BucketRemoval restarted(r.api);
+  bool closed = false;
+  o.beforeDelete = [&](const auto& k) {
+    if (k != credential) return;
+    auto head = o.revision(4);
+    check(head.databases.empty() && head.workers.at("worker").namespaces.empty() &&
+        !o.data.contains(dead), "credentials removed out of order");
+    closed = true;
+  };
+  restarted.resumeTenant("a").wait(wait);
+  auto first = o.data.at(dead);
+  check(closed && !o.data.contains(credential) && !o.data.contains(late) && !o.data.contains(directory) &&
+      o.data.contains(neighbor) && o.data.contains(key(TenantIdKey{"a", false})), "tenant purge incomplete");
+
+  o.beforeDelete = {};
+  o.data[credential] = "late";
+  o.data[late] = original;
+  o.add({other, "a", Record::DATABASE, 1024, 1});
+  restarted.resumeTenant("a").wait(wait);
+  restarted.resumeNamespace(other).wait(wait);
+  auto orphanMark = key(NamespaceKey{other, true});
+  check(!o.data.contains(orphanMark) && !o.data.contains(credential) && !o.data.contains(late) &&
+      o.data.at(dead) == first && o.data.contains(neighbor), "late cleanup touched an empty orphan or neighbor");
+  o.uploads[dataPrefix(other) + "late"] = "unfinished";
+  restarted.resumeNamespace(other).wait(wait);
+  check(o.data.contains(orphanMark) && o.uploads.empty() && o.count("stop " + other) == 1 &&
+      !o.data.contains(directory), "lost late upload without a live manifest");
+}
+
+void retirement(kj::WaitScope& wait) {
+  Removal r(wait);
+  auto& o = r.o;
+  r.remove.removeNamespace("a", Record::DATABASE, db, 30).wait(wait);
+  auto late = prefix + "late";
+  o.data[late] = "late";
+  auto retire = [&] { return r.remove.retireNamespace({db, 30}, 1000, 1000, 1000); };
+  o.date = 4999;
+  retire().wait(wait);
+  check(o.data.contains(reg) && o.data.contains(mark) && o.data.contains(late), "retired too early");
+  o.date = 5000;
+  o.afterRemoval = ObjectResponse{404, "<Error><Code>NoSuchBucket</Code></Error>"};
+  failed(wait, retire());
+  check(!o.data.contains(reg) && o.data.contains(mark) && !o.data.contains(late),
+      "missing registration proof or late object");
+  o.afterRemoval.reset();
+  retire().wait(wait);
+  check(!o.data.contains(mark) && o.data.contains(key(NamespaceKey{cls, false})), "failed to retire one mark");
+}
 }  // namespace
 
 int main() try {
@@ -94,6 +290,10 @@ int main() try {
   kj::WaitScope wait(loop);
   recoverMapping(wait);
   attemptedRevision(wait);
+  quotaAfterPurge(wait);
+  scopedRecovery(wait);
+  tenantCleanup(wait);
+  retirement(wait);
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
