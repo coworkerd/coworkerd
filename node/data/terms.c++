@@ -287,7 +287,10 @@ void PartnerView::rememberStops(const TermRecord& open) {
   using Notice = Connection::Notice;
   for (auto& link : links) {
     if (!link.announcedStop) {
-      link.notice = Notice::FRESH;
+      // Registration alone cannot end a required change (§6.4).
+      if (link.notice != Notice::REQUIRED || link.reachable || available >= open.confirmations) {
+        link.notice = Notice::FRESH;
+      }
     } else if (std::ranges::find(open.partners, link.nodeId) == open.partners.end()) {
       // An OPEN may already be visible to a new partner while its
       // reply is still pending here. Wait for the winning list.
@@ -327,9 +330,9 @@ PartnerPlan plan(const TermRecord& term, std::span<const Member> members, std::s
     }
     ++unavailable;
     if (incumbent) silent.insert(id);
-    // A remembered decision survives a failed attempt. In every
-    // case the sender stays unavailable while its stop is in effect.
-    if (link != links.end() && link->announcedStop) {
+    // A new epoch can retire the announcement without restoring a
+    // connection. The decision survives that gap before fencing (§6.4).
+    if (link != links.end() && (link->announcedStop || link->notice == Connection::Notice::REQUIRED)) {
       bool alreadyRemoved = fence &&
           std::ranges::find(fence->vacated, id) != fence->vacated.end();
       decisiveStop |= !alreadyRemoved && link->notice != Connection::Notice::DISPENSABLE;
