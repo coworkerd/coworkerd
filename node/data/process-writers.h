@@ -57,6 +57,7 @@ public:
   kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
   kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
   bool failed() const;
+  std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
   // An actor reset starts retirement. Only the ordered CLOSE can end it.
   kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&);

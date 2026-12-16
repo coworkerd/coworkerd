@@ -125,6 +125,9 @@ kj::Promise<void> LogSide::countTurns() {
 
 DurableLog::Hooks LogSide::asking(const Start& start) {
   DurableLog::Hooks hooks;
+  hooks.cutWriterForTest = [this](const std::string& channel) {
+    return writers ? writers->cutForTest(channel) : std::nullopt;
+  };
   if (start.peers.auth) {
     hooks.openStream = [this](std::string node, uint64_t ownerEpoch, uint64_t firstSeq) {
       return peers->openStream(std::move(node), ownerEpoch, firstSeq);

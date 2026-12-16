@@ -911,6 +911,9 @@ void processHello(kj::WaitScope& wait) {
       KJ_REQUIRE(running.poll(wait));
       refused(kj::mv(running), wait);
     } else {
+      KJ_REQUIRE(channel.cutForTest() == 123 && channel.failed());
+      KJ_REQUIRE(!channel.cutForTest());
+      KJ_REQUIRE(pipe.ends[0]->tryRead(reply, 1, 1).wait(wait) == 0);
       pipe.ends[0]->shutdownWrite();
       kj::mv(running).wait(wait);
     }

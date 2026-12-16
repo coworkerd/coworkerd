@@ -376,6 +376,8 @@ public:
         appendPeerJournal;
     // Takes the log's lines. Without it they go to the standard output.
     std::function<void(std::string line)> line;
+    // The existing channel-loss fixture names one exact process generation.
+    std::function<std::optional<uint32_t>(const std::string&)> cutWriterForTest;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, MemberTable membership, Hooks hooks);

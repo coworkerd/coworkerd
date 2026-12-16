@@ -561,6 +561,12 @@ kj::Promise<void> WriterHost::launch(std::string channel, uint64_t generation, u
   return child->reader.addBranch();
 }
 
+std::optional<uint32_t> WriterHost::cutForTest(const std::string& channel) {
+  auto it = children.find(channel);
+  if (it == children.end() || it->second->ending) return std::nullopt;
+  return it->second->connection->cutForTest();
+}
+
 kj::Promise<void> WriterHost::reaped(std::string channel) {
   auto found = children.find(channel);
   if (found == children.end()) co_return;

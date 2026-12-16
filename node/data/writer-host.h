@@ -77,6 +77,7 @@ public:
   kj::Promise<void> install(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
   kj::Promise<void> reaped(std::string channel);
+  std::optional<uint32_t> cutForTest(const std::string& channel);
   kj::Promise<void> rotate(const std::string& channel);
   kj::Maybe<kj::Promise<void>> pendingClose(const DurableLog::ObjectIdentity&,
       const std::string& processId, uint64_t generation);

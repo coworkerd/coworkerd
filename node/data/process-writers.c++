@@ -539,6 +539,15 @@ bool ProcessWriters::close(const WriterRoute& route) {
   return false;
 }
 
+std::optional<uint32_t> ProcessWriters::cutForTest() {
+  if (!running || !ready() || running->ended || running->broken) return std::nullopt;
+  // Give the live child EOF on the reply channel. Keep reading already
+  // sent commands and let the normal process exit settle their grants.
+  running->socket.shutdownWrite();
+  running->broken = true;
+  return pid;
+}
+
 bool ProcessWriters::failed() const {
   return stopped || (running && running->broken);
 }

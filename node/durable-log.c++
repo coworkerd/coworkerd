@@ -3645,6 +3645,7 @@ kj::Promise<void> DurableLog::peerLoop() {
         KJ_IF_SOME(readError, kj::runCatchingExceptions([&] { processId = readFile(cutChannelForTest); })) {
           log("channel-test-trigger-read-failed", "\"reason\":" + quote(readError.getDescription().cStr()));
         }
+        std::optional<uint32_t> pid;
         auto found = channels.find(processId);
         if (found != channels.end() && found->second.open) {
           auto& channel = found->second;
@@ -3652,9 +3653,12 @@ kj::Promise<void> DurableLog::peerLoop() {
           channelEnded(channel, "fixture cut the durable channel");
           channel.writeChain = nullptr;
           channel.stream = nullptr;
-          log("channel-cut-for-test", "\"processId\":" + quote(processId) + ",\"pid\":" +
-              std::to_string(channel.pid));
+          pid = channel.pid;
+        } else if (hooks.cutWriterForTest) {
+          pid = hooks.cutWriterForTest(processId);
         }
+        if (pid) log("channel-cut-for-test", "\"processId\":" + quote(processId) + ",\"pid\":" +
+            std::to_string(*pid));
       }
     }
     drivePeers();
