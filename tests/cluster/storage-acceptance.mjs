@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cases, durableGatedCases, waitForDurableMembership } from './cases.mjs';
-import { assertStatus, Cluster, eventually, json, request } from './cluster.mjs';
+import { assertReportedPosition } from './node-state-summary.mjs';
+import { assertStatus, Cluster, deploymentPosition, eventually, json, request } from './cluster.mjs';
 import { storageCorrectness, summarizeBenchmark } from './storage/benchmark.mjs';
 import { FORMAT_CHECKS, contractFailures, formatFailures, judgeFormatChecks, readFormatChecks } from './storage/format-probe.mjs';
 import { checkNativeProbe, classifyNativeProbe, readNativeProbeOutput, summarizeDirectProbe, summarizeProbeLogs }
@@ -107,18 +108,10 @@ async function serve(cluster, path, expected) {
   }, { timeout: 35000 });
 }
 
-async function commonRevision(cluster, previous = 0n) {
-  return eventually('three active nodes serve the control plane tenant-index revision', async () => {
-    const { nodes, storage } = await cluster.api('/v1/status');
-    const revision = BigInt(storage.tenantsRevision);
-    assert.ok(revision > previous);
-    assert.deepEqual(nodes.map(node => node.nodeId).sort(), cluster.nodes);
-    for (const node of nodes) {
-      assert.equal(node.reachable, true);
-      assert.equal(BigInt(node.deployment.revision), revision);
-    }
-    return revision;
-  });
+async function confirmed(cluster, tenant, output) {
+  const change = deploymentPosition(output);
+  await cluster.waitForChange('/v1/tenants/' + tenant, change);
+  return change;
 }
 
 async function quickstart(cluster) {
@@ -140,31 +133,30 @@ async function quickstart(cluster) {
   const secret = join(cluster.directory, 'worker-secret');
   await writeFile(secret, randomBytes(8).toString('hex').slice(0, 15), { mode: 0o600 });
   await cli(['secret', 'put', 'API_KEY', '--from-file', secret]);
-  await cli(['deploy', '--secret', 'API_KEY']);
+  const acme = await confirmed(cluster, 'acme', await cli(['deploy', '--secret', 'API_KEY']));
   await serve(cluster, hello + '/secret', 'API_KEY has 15 characters');
   await cli(['usage']);
-  const beforeBeta = await commonRevision(cluster);
 
   const betaToken = await cliTenant(cluster, 'beta');
   const beta = await cliProject(cluster, 'hello-world', 'beta', betaToken);
-  await beta.cli(['deploy']);
+  let betaChange = await confirmed(cluster, 'beta', await beta.cli(['deploy']));
   await serve(cluster, '/beta/hello-world', 'Hello from Coworkerd!');
   await serve(cluster, hello, 'Hello again!');
   await serve(cluster, hello + '/secret', 'API_KEY has 15 characters');
   await assert.rejects(cli(['versions', '--tenant', 'beta']), /FORBIDDEN/i);
   const tenants = await cluster.api('/v1/tenants');
-  assert.deepEqual(tenants.tenants.map(tenant => tenant.name).sort(), ['acme', 'beta']);
-  const revision = await commonRevision(cluster, beforeBeta);
-  await recordProductGateways(cluster, revision, initialControlRequests);
+  assert.equal(tenants.cursor, '', 'the three fixture tenants fit on one page');
+  assert.deepEqual(tenants.tenants.map(tenant => tenant.id).sort(), ['acme', 'beta', 'default']);
+  await recordProductGateways(cluster, { acme, beta: betaChange }, initialControlRequests);
   if (measure) {
-    await measureDeployments(cluster, beta);
-    await beta.cli(['rollback', 'v1']);
+    await measureDeployments(cluster, beta, betaChange);
+    betaChange = await confirmed(cluster, 'beta', await beta.cli(['rollback', 'v1']));
     await serve(cluster, '/beta/hello-world', 'Hello from Coworkerd!');
   }
 
   const counter = await cliProject(cluster, 'durable-counter', 'acme', token);
   await counter.cli(['d1', 'create', 'counterdb']);
-  await counter.cli(['deploy']);
+  const counterChange = await confirmed(cluster, 'acme', await counter.cli(['deploy']));
   const path = '/acme/durable-counter';
   await eventually('packaged counter and D1 are ready', async () => {
     assert.deepEqual(json(await request(cluster.urls['node-1'], path + '/rpc'), 200, 'initial RPC/D1'),
@@ -175,47 +167,52 @@ async function quickstart(cluster) {
   assert.match(await counter.cli(['do', 'list']), /Counter/);
   assert.match(await counter.cli(['do', 'inspect', 'Counter']), /Counter/);
   const owner = await eventually('the counter has an owner', () => currentOwner(cluster, token));
-  const { from, to, beforeEpoch, afterEpoch } = await stopAndRecover(cluster, path, token, owner, 1);
+  const { from, to, beforeEpoch, afterEpoch } = await stopAndRecover(cluster, path, token, owner, 1, counterChange);
   evidence.gracefulRecovery = { from, to, beforeEpoch, afterEpoch, confirmedCount: 1 };
   if (measure) {
     for (let count = 2; count <= 6; count++) {
       assert.deepEqual(json(await request(cluster.urls['node-1'], path, { method: 'POST', timeout: 20000 }), 200,
         'one counter increment before takeover'), { count });
       const prior = await currentOwner(cluster, token);
-      evidence.takeovers.push(await stopAndRecover(cluster, path, token, prior, count));
+      evidence.takeovers.push(await stopAndRecover(cluster, path, token, prior, count, counterChange));
     }
   }
-  const beforeRestart = await commonRevision(cluster);
   await cluster.compose(['restart', 'apiserver']);
   await cluster.refreshUrl('apiserver');
-  await commonRevision(cluster, beforeRestart - 1n);
+  // The new control plane has its own writer. Recheck the original positions.
+  await cluster.waitForChange('/v1/tenants/acme', counterChange);
+  await cluster.waitForChange('/v1/tenants/beta', betaChange);
   assert.equal((await cluster.api('/v1/status', { token })).caller.tenant, 'acme');
   assert.equal((await cluster.api('/v1/status', { token: betaToken })).caller.tenant, 'beta');
   await serve(cluster, hello + '/secret', 'API_KEY has 15 characters');
   await serve(cluster, '/beta/hello-world', 'Hello from Coworkerd!');
 }
 
-async function recordProductGateways(cluster, revision, initialControlRequests) {
+async function recordProductGateways(cluster, positions, initialControlRequests) {
   const status = await cluster.api('/v1/status');
   const clients = { apiserver: { endpoint: status.apiserver.storageEndpoint,
-    revision: status.storage.tenantsRevision, requestsDuringQuickstart: status.storage.client.requests - initialControlRequests } };
-  for (const node of cluster.nodes) {
-    const { storage } = await cluster.state(node);
-    clients[node] = { endpoint: storage.endpoint, revision: storage.appliedTenantsRevision,
-      conditionalPutAtomic: storage.conditionalPutAtomic };
+    positions, requestsDuringQuickstart: status.storage.client.requests - initialControlRequests } };
+  assert.deepEqual(status.nodes.map(n => n.nodeId).sort(), cluster.nodes);
+  for (const node of status.nodes) {
+    assert.equal(node.reachable, true);
+    const { storage } = await cluster.state(node.nodeId);
+    const through = {};
+    for (const { writer, sequence } of Object.values(positions)) {
+      assertReportedPosition(node, writer, sequence);
+      through[writer] = node.deployment.progress.through[writer];
+    }
+    clients[node.nodeId] = { endpoint: storage.endpoint, through, conditionalPutAtomic: storage.conditionalPutAtomic };
   }
   evidence.productGateways = clients;
   for (const [service, state] of Object.entries(clients)) {
     const host = backend === 'rustfs' ? productGateways[service] : 'storage';
     assert.equal(state.endpoint, `http://${host}:8333`, service);
-    assert.equal(BigInt(state.revision), revision, service);
     if (service !== 'apiserver') assert.equal(state.conditionalPutAtomic, true, service);
   }
   assert.ok(clients.apiserver.requestsDuringQuickstart > 0, 'the control plane used its storage client during quickstart');
 }
 
-async function measureDeployments(cluster, { cli, cwd }) {
-  let previous = await commonRevision(cluster);
+async function measureDeployments(cluster, { cli, cwd }, previous) {
   for (let round = 1; round <= 5; round++) {
     const expected = `Storage acceptance deployment ${round}`;
     await writeFile(join(cwd, 'src/index.js'),
@@ -227,10 +224,12 @@ async function measureDeployments(cluster, { cli, cwd }) {
     const trial = output.match(/trial load: .*?, (\d+) ms/);
     assert.ok(packageFacts && trial, 'packaged CLI reported build, upload and trial-load timings');
     await serve(cluster, '/beta/hello-world', expected);
-    previous = await commonRevision(cluster, previous);
+    const change = await confirmed(cluster, 'beta', output);
+    if (previous.writer === change.writer) assert.ok(BigInt(change.sequence) > BigInt(previous.sequence));
+    previous = change;
     evidence.deployments.push({ round, files: Number(packageFacts[1]), bytes: Number(packageFacts[2]),
       buildMsRounded: Number(packageFacts[3]) * 1000, deployMsRounded: Number(packageFacts[4]) * 1000,
-      trialMsRounded: Number(trial[1]), cliMs, allIngressesAndRevisionMs: performance.now() - started });
+      trialMsRounded: Number(trial[1]), cliMs, change, allIngressesAndConfirmationMs: performance.now() - started });
   }
 }
 
@@ -243,7 +242,7 @@ async function currentOwner(cluster, token) {
   return owner;
 }
 
-async function stopAndRecover(cluster, path, token, owner, count) {
+async function stopAndRecover(cluster, path, token, owner, count, change) {
   const survivor = cluster.nodes.find(node => node !== owner.nodeId);
   const started = performance.now();
   await cluster.compose(['stop', '--timeout', '45', owner.nodeId], { timeout: 70000 });
@@ -268,7 +267,7 @@ async function stopAndRecover(cluster, path, token, owner, count) {
   const reOwnedMs = performance.now() - started;
   await cluster.compose(['up', '-d', '--no-deps', owner.nodeId]);
   await cluster.refreshUrl(owner.nodeId);
-  await commonRevision(cluster);
+  await cluster.waitForChange('/v1/tenants/acme', change);
   await waitForDurableMembership(cluster);
   return { from: owner.nodeId, to: successor.nodeId, beforeEpoch: owner.epoch, afterEpoch: successor.epoch,
     stoppedMs, firstRecoveredReadMs, reOwnedMs };

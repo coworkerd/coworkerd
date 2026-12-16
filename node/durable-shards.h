@@ -97,6 +97,10 @@ public:
   // pending operations belong to this shard service and end before it.
   kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard);
 
+  // On CONTROL. Only a definite non-owner result before copying is empty.
+  kj::Promise<std::optional<int64_t>> restoreDatabase(catalog::CatalogSource&, data::RestoreWorkers&,
+      std::string tenant, std::string database, std::string destination, std::string operation);
+
   // Where a request to an object of shard `shard` goes, decided at the node where its caller runs. `retry`: the first
   // attempt went to `failedNode` and was refused, or could not be sent -- the shard is read from the store again (its
   // epochs listed) and its owner's liveness checked against the store. `designated`: the first attempt asked
@@ -179,12 +183,14 @@ private:
   struct Routes {
     virtual ~Routes() noexcept(false) = default;
     virtual kj::Promise<ShardRoute> resolve(Key) = 0;
+    virtual kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant>) = 0;
     virtual uint64_t current(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
   };
   struct Registered;
   std::unique_ptr<Routes> routes;
+  std::set<std::string> restoring;
   static std::string termNonce();
   void useDataRoutes();
   kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming);

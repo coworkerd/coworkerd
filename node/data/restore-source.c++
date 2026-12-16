@@ -23,7 +23,7 @@ namespace {
 
 // Four maximum-size SQLite pages per transfer. Both object and file
 // ranges repeat for arbitrarily large inputs.
-constexpr uint64_t WINDOW = 256 * 1024;
+constexpr uint64_t WINDOW = RestoreWorkers::WINDOW_BYTES;
 
 std::string readBytes(const kj::ReadableFile& file, uint64_t at, size_t n) {
   std::string bytes(n, 0);
@@ -100,7 +100,9 @@ struct Lookup {
   RestoreSize reserve;
   std::string changed;
   RestoreImage image{};
+  int64_t unixMs = 0;
   std::shared_ptr<const kj::OwnFd> file;
+  File lastFile = {};
 
   void live() const { KJ_REQUIRE(current(), "restore lookup cancelled"); }
   void drift(const std::string& name) {
@@ -321,6 +323,8 @@ public:
       digest.page(n, bytes);
     }
     job.image = {last.pageSize, last.pageCount, last.through, sum};
+    job.unixMs = parts.back().end.unixMs;
+    job.lastFile = parts.back().file;
     job.file = std::make_shared<const kj::OwnFd>(
         KJ_SYSCALL_FD(fcntl(KJ_ASSERT_NONNULL(file->getFd()), F_DUPFD_CLOEXEC, 0)));
   }
@@ -333,7 +337,7 @@ kj::Promise<RestoreSelection> lookupRestore(RestoreBucket store, const kj::Direc
     std::function<bool()> current, RestoreSize reserve) {
   std::set<std::string> restarted;
   for (;;) {
-    Lookup job{store, dir, db, current, reserve, {}, {}, {}};
+    Lookup job{store, dir, db, current, reserve, {}, {}, 0, {}};
     auto select = nodeRestoreSelector([&](const Database&) { return std::make_unique<Source>(job); },
         retentionMs);
     try {
@@ -343,7 +347,7 @@ kj::Promise<RestoreSelection> lookupRestore(RestoreBucket store, const kj::Direc
       KJ_REQUIRE(bool(job.file) && request->resolved.through == job.image.through &&
           request->resolved.checksum == job.image.checksum);
       co_return std::make_shared<const RestoreSnapshot>(
-          RestoreSnapshot{std::move(*request), job.image, std::move(job.file)});
+          RestoreSnapshot{std::move(*request), job.image, std::move(job.file), job.unixMs, job.lastFile});
     } catch (const kj::Exception&) {
       // Drop both listings and the entire image, even if only the last
       // range changed. A second change of that same key is terminal.
@@ -604,9 +608,16 @@ ScheduleRestore RestoreWorkers::schedule(std::string tenantId) const {
       auto held = std::make_shared<Pool::Retained>(std::move(charge), selected->file);
       auto file = std::shared_ptr<const kj::OwnFd>(held, held->file.get());
       return std::make_shared<const RestoreSnapshot>(
-          RestoreSnapshot{selected->request, image, std::move(file)});
+          RestoreSnapshot{selected->request, image, std::move(file), selected->unixMs, selected->lastFile});
     });
   };
+}
+
+kj::Promise<void> RestoreWorkers::stage(std::function<void()> work) const {
+  return workers->submit<bool>([work = std::move(work)](auto) {
+    work();
+    return true;
+  }).ignoreResult();
 }
 
 RestoreWindow RestoreWorkers::window() const {

@@ -57,11 +57,10 @@ export async function heldSocketDrain(cluster, lost) {
     durable_objects: {bindings: [{name: 'OBJECT', class_name: 'Target'}]},
     migrations: [{tag: 'v1', new_sqlite_classes: ['Target']}],
   }});
-  await cluster.api(tenant.path, {method: 'PATCH', body: {outbound: {worker: `${platform.name}/policy`}}});
-  const {storage: {tenantsRevision}} = await cluster.api('/v1/status');
-  await eventually('the close fixture has its outbound attachment', async () => {
-    assert.ok(BigInt((await cluster.state(node)).storage.appliedTenantsRevision) >= BigInt(tenantsRevision));
+  const {change} = await cluster.api(tenant.path, {
+    method: 'PATCH', body: {outbound: {worker: `${platform.name}/policy`}},
   });
+  await cluster.waitForChange(tenant.path, change);
   const signal = AbortSignal.any([cluster.signal, AbortSignal.timeout(15_000)]);
   const url = new URL(`/${tenant.name}/caller`, cluster.urls[node]);
   url.protocol = 'ws:';

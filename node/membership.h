@@ -303,6 +303,11 @@ public:
   // every table change and admission withdrawal. Runs before the lease,
   // identity or epoch callback that consumes the new view.
   virtual void onMembers(std::function<void()> callback) {}
+  // A shard listing can see a new registration before the periodic
+  // address refresh. Wait for the normal member reader to publish it.
+  virtual kj::Promise<void> refreshMembers() {
+    KJ_FAIL_REQUIRE("member refresh requires object store membership");
+  }
   // objectStore: called when this process adopts a new membership epoch.
   virtual void onEpochChange(std::function<void()> callback) {}
   // objectStore: every live member's suspects object whose ETag changed since this membership last read it, once per

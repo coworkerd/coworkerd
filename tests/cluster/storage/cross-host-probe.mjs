@@ -35,13 +35,13 @@ const ask = (gateway, method, key, body, condition, query) => new Promise((resol
 });
 if (phase === 'product-revisions') {
   const gateways = ports.map((_, index) => index);
-  const prefixes = ['cluster/tenants/', 'tenants/', 'do/'];
-  const expected = /^(cluster\/tenants\/[^/]+|tenants\/.+\/manifest\/[^/]+|do\/.+\/(manifest|epochs)\/[^/]+)$/;
+  const prefixes = ['tenant-ids/', 'tenants/', 'cluster/changes/', 'do/'];
+  const expected = /^(tenant-ids\/[^/]+|tenants\/[^/]+\/manifest\/[0-9]{20}|cluster\/changes\/[0-9a-f]{16}\/[0-9]{20}|do\/.+\/(manifest|epochs)\/[^/]+)$/;
   const sets = await Promise.all(gateways.map(async gateway => {
     const all = new Set();
     for (const prefix of prefixes) {
       const reply = await ask(gateway, 'GET', '', '', undefined, { 'list-type': '2', prefix });
-      if (reply.status !== 200 || reply.listing.includes('<IsTruncated>true</IsTruncated>')) {
+      if (reply.status !== 200 || !reply.listing.includes('<IsTruncated>false</IsTruncated>')) {
         return { gateway: gateway+1, status: reply.status, complete: false };
       }
       for (const [,key] of reply.listing.matchAll(/<Key>([^<]+)<\/Key>/g)) {
@@ -51,7 +51,8 @@ if (phase === 'product-revisions') {
     return { gateway: gateway+1, complete:true, keys:[...all].sort() };
   }));
   const keys = sets[0].keys ?? [];
-  const equalListings = keys.length > 0 &&
+  const equalListings = keys.includes('tenant-ids/cow318') &&
+    keys.some(key => key.startsWith('tenants/cow318/manifest/')) &&
     sets.every(g => g.complete && JSON.stringify(g.keys) === JSON.stringify(keys));
   const records = [];
   for (const key of equalListings ? keys : []) {

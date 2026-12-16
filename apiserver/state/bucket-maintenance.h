@@ -15,11 +15,13 @@ class BucketMaintenance final: public TenantMaintenanceStorage {
   Reports& reports;
   const uint64_t window;
   const state::ManifestContentGraph graph{};
+  const std::function<void(const std::string&)> checkPage;
 
 public:
-  BucketMaintenance(BucketNamespaces<Objects>& names, Reports& reports, uint64_t windowMs)
+  BucketMaintenance(BucketNamespaces<Objects>& names, Reports& reports, uint64_t windowMs,
+      std::function<void(const std::string&)> checkPage = {})
       : names(names), storage(names.io.storage), reports(reports), window(windowMs),
-        jobs(storage, *this, names, graph) {
+        checkPage(std::move(checkPage)), jobs(storage, *this, names, graph) {
     KJ_REQUIRE(window, "invalid namespace sweep window");
   }
   KJ_DISALLOW_COPY_AND_MOVE(BucketMaintenance);
@@ -41,6 +43,9 @@ public:
     MaintenancePage result;
     if (!page.nextToken.empty()) result.continuation = (registrations ? "N" : "T") + page.nextToken;
     else if (!registrations) result.continuation = "N";
+    // A driver keeps its guard across an interrupted page. Reject cycles
+    // before issuing even the candidate registration and age reads.
+    if (checkPage) checkPage(result.continuation);
     for (const auto& entry: page.objects) {
       requireStorage(entry.key.starts_with(prefix), "foreign sweep entry");
       auto key = state::parseKey(entry.key);

@@ -45,7 +45,7 @@ struct Complete final: data::RestoreCopy {
   kj::Promise<bool> stage(const data::Database&, Grant, const data::RestoreImage&, uint32_t,
       std::string_view) override { KJ_UNREACHABLE; }
   kj::Promise<bool> finish(const data::Database&, Grant, const data::RestoreImage&,
-      int64_t) override { KJ_UNREACHABLE; }
+      std::function<int64_t()>) override { KJ_UNREACHABLE; }
 };
 
 void sweepSource(kj::WaitScope& wait, Rig& r, const data::RestoreCall& call, Complete& copy) {

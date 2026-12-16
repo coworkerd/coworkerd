@@ -122,6 +122,55 @@ struct Catalog final: catalog::TenantAccess {
   }
 };
 
+void restoreAdmission(kj::WaitScope& wait) {
+  Reader reader;
+  reader.record.kind = state::NamespaceRegistration::DATABASE;
+  Catalog tenants;
+  auto ticket = std::make_shared<catalog::LoadedTenant>();
+  auto& m = ticket->manifest;
+  m.status = "active";
+  m.tenantId = "blue";
+  m.revision = 3;
+  auto id = scope.namespaceId;
+  auto source = std::string(64, 'f');
+  auto operation = std::string(16, 'b');
+  state::RestoreIntent intent{operation, source, int64_t{90},
+      {state::databaseRootId(source), 0, 1, uint64_t{1} << 63, std::string(64, 'd')}};
+  m.databases["copy"] = {{id, 3, "restoring", 1024}, intent, {}, {}};
+  tenants.loaded = ticket;
+  struct Live final: catalog::CatalogSource {
+    state::Manifest manifest;
+    uint64_t monotonicMs() const override { return 1; }
+    kj::Promise<std::optional<state::Manifest>> read(std::string tenant) override {
+      KJ_REQUIRE(tenant == manifest.tenantId);
+      return std::optional(manifest);
+    }
+    kj::Promise<std::optional<state::Claim>> latest(std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) override { KJ_UNREACHABLE; }
+    bool matchesDefinition(const state::Manifest&, const state::CodeObject&) const override { KJ_UNREACHABLE; }
+    catalog::Tenant selectRoute(std::string_view, std::string_view,
+        std::span<const catalog::Tenant>) const override { KJ_UNREACHABLE; }
+  } live;
+  live.manifest = m;
+  auto grant = RestoreGrant::bind(reader, tenants, live, "blue", "copy", id, operation).wait(wait);
+  unsigned sent = 0;
+  auto send = [&]() -> kj::Promise<bool> { ++sent; co_return true; };
+  KJ_REQUIRE(tenants.pins == 1 && grant->shard().number == shardOf(state::databaseRootId(id), 1024));
+  KJ_REQUIRE(grant->create(send).wait(wait));
+  auto& target = live.manifest.databases.at("copy");
+  target.status = "active";
+  target.restoreReceipt = std::exchange(target.restore, {});
+  target.restoredAtUnixMs = 123;
+  KJ_REQUIRE(!grant->create(send).wait(wait) && sent == 1);
+  auto active = std::make_shared<catalog::LoadedTenant>();
+  active->manifest = live.manifest;
+  tenants.loaded = active;
+  KJ_REQUIRE(!grant->current() && grant->activated({active, reader.record, {}, "copy", {}}));
+  grant.reset();
+  KJ_REQUIRE(!tenants.pins);
+}
+
 struct Exclusive final: xs::SetupExclusion<ObjectStore> {
   const ObjectStore* store = nullptr;
   bool heldFor(const ObjectStore& objects) const override { return store == &objects; }
@@ -1223,6 +1272,19 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
       place.channelMissing, place.notReady, place.generationMustClose);
   auto firstPlace = kj::mv(firstRequest).wait(wait);
   KJ_REQUIRE(firstPlace.ready && grant.live() && !slot->served);
+  // Replacing another namespace changes the tenant revision but leaves
+  // this writer, registration and OPEN untouched.
+  auto refreshed = std::make_shared<catalog::LoadedTenant>(*catalog.loaded);
+  ++refreshed->manifest.revision;
+  refreshed->manifest.databases["other"] = {{std::string(64, 'd'), 1, "deleting", 1024}, {}, {}, {}};
+  catalog.loaded = std::move(refreshed);
+  KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
+  auto survivor = reserve(object);
+  KJ_REQUIRE(survivor.ready);
+  survivor.hold.neverSent();
+  auto foreign = object;
+  foreign.tenant = "red";
+  KJ_REQUIRE(!port.openObject(foreign, 1).wait(wait).ready);
   if (reopen) {
     for (auto suffix: {"", "-wal", "-journal", "-shm"})
       KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
@@ -2408,6 +2470,12 @@ static void activeRootTest() {
   auto stored = closure->workers.at("blue/work").pin;
   catalog::WorkerSource source(closure, stored);
   VersionPins pins{{stored.workerId, stored}};
+  catalog::NamespaceOwner owner{source.tenant(),
+      {scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1}, stored.workerId, "Count", stored};
+  auto forwarded = forwardedRootPins(runtime, owner, stored.workerId, "Count");
+  KJ_REQUIRE(forwarded != nullptr && *forwarded == pins);
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, "red/work", "Count"));
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Other"));
   KJ_REQUIRE(matchesObjectCaller(source, pins, source.loaderPin()));
   KJ_REQUIRE(!matchesObjectCaller(source, pins, stored));
   pins.at(stored.workerId).contentHash = source.loaderPin().contentHash;
@@ -2421,8 +2489,47 @@ static void activeRootTest() {
   KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
   auto newer = std::make_shared<catalog::LoadedTenant>(*source.tenant());
   ++newer->manifest.revision;
-  runtime.publish(newer, {});
+  auto objects = std::make_shared<std::vector<state::CodeObject>>(*newer->content);
+  auto child = source.version();
+  child.workerId.clear();
+  child.definitionHash.clear();
+  child.declaredClasses.clear();
+  auto service = state::definition("blue", "service", child);
+  auto& worker = newer->manifest.workers["service"];
+  worker.versions[child.versionId] = {service.key.hash, 2};
+  worker.active = ManifestPointer{child.versionId, service.key.hash, {}};
+  auto parent = source.version();
+  parent.versionId = "v2";
+  parent.definitionHash.clear();
+  parent.bindings = {{"NEXT", "blue/service", ""}};
+  objects->push_back(state::definition("blue", "work", parent));
+  auto& updated = newer->manifest.workers.at("work");
+  updated.versions[parent.versionId] = {objects->back().key.hash, 2};
+  updated.active = ManifestPointer{parent.versionId, objects->back().key.hash, {}};
+  objects->push_back(std::move(service));
+  newer->content = objects;
+  auto& database = newer->manifest.databases["main"];
+  database.id = otherScope.namespaceId;
+  database.shards = 1024;
+  database.status = "active";
+  auto next = runtime.publish(newer, {}).front();
+  auto id = durableObjectIdFromName(database.id, DATABASE_OBJECT_NAME);
+  KJ_REQUIRE(activeDatabaseShards(runtime, "blue", "main", database.id, id) == 1024);
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "red", "main", database.id, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "other", database.id, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", scope.namespaceId, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", database.id, std::string(64, 'f')));
+  KJ_REQUIRE(!bindsDatabase(source, "blue", "main", database.id));
   KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", scope.namespaceId));
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
+  owner.tenant = newer;
+  KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
+  owner.version = versionPin(*next->revision->version("work", parent.versionId));
+  auto selected = forwardedRootPins(runtime, owner, stored.workerId, "Count");
+  KJ_REQUIRE(selected != nullptr && selected->size() == 2);
+  auto admitted = catalog::bindRuntime(next->revision, "work", {}, {}, *selected);
+  KJ_REQUIRE(admitted.workers.at(stored.workerId).pin == *owner.version);
+  KJ_REQUIRE(admitted.workers.at("blue/service").pin == selected->at("blue/service"));
 }
 
 void nodePortTest(std::string_view mode) {
@@ -2477,6 +2584,7 @@ void nodePortTest(std::string_view mode) {
   }
   ObjectStore objects(config, network, timer);
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
+  if (!bucket) restoreAdmission(wait);
   if (!bucket) probe::writerTimeouts(io, objects, expected);
   Reader namespaces;
   Catalog catalog;

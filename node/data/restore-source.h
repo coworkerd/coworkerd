@@ -32,6 +32,9 @@ struct RestoreSnapshot {
   RestoreRequest request;
   RestoreImage image;
   std::shared_ptr<const kj::OwnFd> file;
+  // Time of the final verified source file, including for a bookmark lookup.
+  int64_t unixMs;
+  File lastFile = {};
   // Read one window on the file worker. Page numbers start at one.
   std::string read(uint32_t first) const;
 };
@@ -69,6 +72,7 @@ OpenRestoreCopy bucketRestoreCopy(ScheduleRestore, RestoreWindow, OpenRestoreTar
 // thread, 256 KiB of input and up to 256 KiB of queued output pages.
 class RestoreWorkers {
 public:
+  static constexpr uint64_t WINDOW_BYTES = 256 * 1024;
   struct Limits {
     uint32_t images, imagesPerTenant;
     uint64_t bytes, bytesPerTenant;
@@ -83,6 +87,8 @@ public:
   // promise asks its worker to stop at the next I/O boundary.
   ScheduleRestore schedule(std::string tenantId) const;
   RestoreWindow window() const;
+  // Run a snapshot encoder or a multipart scratch read off CONTROL.
+  kj::Promise<void> stage(std::function<void()>) const;
 
 private:
   struct Pool;

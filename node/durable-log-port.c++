@@ -531,7 +531,7 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveRegistered
     answer = co_await ask();
   }
   if (answer.ready) {
-    auto current = data::checkRoot(dataControl, object, epoch, true);
+    auto current = co_await data::checkRoot(dataControl, object, epoch, true);
     if (!current.ready) co_return ObjectReservation{std::move(current), {}};
   }
   co_return kj::mv(answer);

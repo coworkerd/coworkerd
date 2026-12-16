@@ -54,7 +54,6 @@ Manifest base() {
   m.tenantId = "org";
   m.status = "active";
   m.revision = 1;
-  m.generation = 9;
   m.createdAtUnixMs = 10;
   m.updatedAtUnixMs = 15;
   m.writer = std::string(16, 'a');
@@ -68,7 +67,7 @@ Manifest base() {
 void fixtures() {
   const std::string revision =
       R"({"format":1,"tenantId":"org","revision":"1","writer":"aaaaaaaaaaaaaaaa",)"
-      R"("computation":"120000000000000000000000000000ab","generation":"9",)"
+      R"("computation":"120000000000000000000000000000ab",)"
       R"("createdAtUnixMs":"10","updatedAtUnixMs":"15","status":"active","note":null,)"
       R"("quotas":{"workers":"100","versionsPerWorker":"50","packageBytes":"167772160",)"
       R"("assetFiles":"20000","assetBytes":"104857600","secrets":"1000","secretBytes":"2097152",)"
@@ -77,6 +76,15 @@ void fixtures() {
       R"("defaultLimits":{"cpuMs":0,"memoryMiB":0,"subrequests":0,"d1Queries":0},)"
       R"("outbound":null,"privateNetwork":false,"deletion":null,"hostnames":{},"workers":{},"databases":{}})";
   check(encodeManifest(base(), {}) == revision && decodeManifest(revision, "org", 1) == base(), "manifest fixture");
+
+  // A reader may inspect an older revision. It cannot drop an unknown
+  // field by republishing that revision under the new field list.
+  auto old = decodeManifest(replace(revision, R"("writer":)", R"("generation":"9","writer":)"), "org", 1);
+  auto expected = base();
+  expected.readOnly = true;
+  check(old == expected && validate(old, {}, [](auto&) { return true; }) == ManifestError::UNKNOWN_FIELD,
+      "generation was not treated as an unknown field");
+  refuses([&] { encodeManifest(old, {}); }, "rewrote a revision containing generation");
 
   auto leaf = module("org", "");
   const std::string directory =

@@ -159,6 +159,8 @@ public:
   }
 
   TenantAccess& tenants() { return catalog; }
+  // Restore must recheck the live reservation even when the tenant is resident.
+  CatalogSource& restoreSource() { return source; }
   NamespaceDispatch& dispatch() { return binding.dispatch; }
   RuntimeConsumers& consumers() { return runtime; }
   const ResidentSecrets& currentSecrets() const { return secrets; }

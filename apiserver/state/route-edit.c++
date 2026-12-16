@@ -9,7 +9,8 @@
 namespace coworkerd::control {
 
 kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter writer, std::string tenantId,
-    std::string defaultHost, bool pathRouting, Edit edit, std::optional<std::string> submittedWorker,
+    std::string defaultHost, bool pathRouting, Edit edit,
+    std::optional<std::set<std::string>> submittedWorkers,
     std::optional<state::RouteError>* rejected) {
   if (rejected) rejected->reset();
   KJ_REQUIRE(state::validTenantId(tenantId), "invalid route tenant");
@@ -33,7 +34,7 @@ kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter
   }
 
   co_return Edit([writer, tenantId = std::move(tenantId), defaultHost = std::move(defaultHost),
-      pathRouting, rejected, submittedWorker = std::move(submittedWorker),
+      pathRouting, rejected, submittedWorkers = std::move(submittedWorkers),
       latest = std::move(latest), edit = std::move(edit)](const state::Manifest& base) {
     if (rejected) rejected->reset();
     // Each computation sees a fresh base after the claim reads. A proof
@@ -50,15 +51,15 @@ kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter
     auto& next = result.manifest;
     KJ_REQUIRE(next.tenantId == tenantId, "route edit changed tenant");
     KJ_REQUIRE(next.status == "active", "cannot delete a tenant through a route edit");
-    // A single Worker update must still reject collisions with stored
+    // A partial update must still reject collisions with stored
     // routes. Recheck any additional change made by the edit, even if
     // the caller didn't identify that Worker as part of the submission.
     auto validate = [&]() -> std::optional<state::RouteError> {
-      if (!submittedWorker) return state::checkRoutes(writer, next, defaultHost, verified, pathRouting);
+      if (!submittedWorkers) return state::checkRoutes(writer, next, defaultHost, verified, pathRouting);
       std::set<std::pair<std::string_view, std::string_view>> slots;
       for (const auto& [name, worker]: next.workers) {
         auto old = base.workers.find(name);
-        bool changed = name == *submittedWorker || old == base.workers.end() ||
+        bool changed = submittedWorkers->contains(name) || old == base.workers.end() ||
             old->second.routes != worker.routes || old->second.active != worker.active;
         for (const auto& route: worker.routes) {
           if (changed) {

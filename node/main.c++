@@ -8,6 +8,8 @@
 #include "catalog/trial-input.h"
 #include "catalog/worker-loads.h"
 #include "data/active-root.h"
+#include "data/restore-point.h"
+#include "data/node-opening.h"
 #include "data/departure-store.h"
 #include "data/lazy-open.h"
 #include "data/writer-channels.h"
@@ -1429,26 +1431,28 @@ public:
   std::string tenantsJson() const {
     struct Summary { size_t workers = 0, valid = 0; std::vector<std::string> limits; };
     std::map<std::string, Summary> summary;
-    for (const auto& [id, worker] : desiredState.state().workers()) {
+    auto add = [&](const std::string& id, const coworkerd::WorkerLimits& own, bool valid) {
       auto& entry = summary[coworkerd::tenantOf(id)];
       ++entry.workers;
-      if (worker.valid) ++entry.valid;
-      const auto* record = tenants ? tenants->tenant(coworkerd::tenantOf(id)) : nullptr;
+      if (valid) ++entry.valid;
+      if (entry.limits.size() >= 256) return;
       const auto named = namedLimits(id);
-      coworkerd::WorkerLimits effective{runtime.cpuLimitMs(), runtime.memoryLimitMiB()};
-      std::string source = "node";
-      if (record && record->defaultLimits.cpuMs) { effective.cpuMs = record->defaultLimits.cpuMs; source = "tenant"; }
-      if (record && record->defaultLimits.memoryMiB) { effective.memoryMiB = record->defaultLimits.memoryMiB; source = "tenant"; }
-      if (worker.limits.cpuMs) { effective.cpuMs = worker.limits.cpuMs; source = "worker"; }
-      if (worker.limits.memoryMiB) { effective.memoryMiB = worker.limits.memoryMiB; source = "worker"; }
-      // `applied` is what the processes run this Worker under, which is what it names: the pool
-      // resolves the same way (ProcessPool::effectiveLimits), and a value neither the Worker nor its tenant
-      // names is this node's.
+      if (!named.cpuMs && !named.memoryMiB) return;
+      const auto source = own.cpuMs || own.memoryMiB ? "worker" : "tenant";
+      const coworkerd::WorkerLimits effective{named.cpuMs ? named.cpuMs : runtime.cpuLimitMs(),
+          named.memoryMiB ? named.memoryMiB : runtime.memoryLimitMiB()};
+      // The pool applies the ordinary CPU ceiling to the installed limits.
       const auto applied = runtime.effectiveLimits(id);
-      if (source != "node" && entry.limits.size() < 256)
-        entry.limits.push_back("{\"workerId\":\"" + jsonEscape(id) + "\",\"named\":" + coworkerd::workerLimitsJson(effective) +
-            ",\"source\":\"" + source + "\",\"applied\":" + coworkerd::workerLimitsJson(applied) +
-            ",\"namedByWorkerOrTenant\":" + coworkerd::workerLimitsJson(named) + "}");
+      entry.limits.push_back(R"({"workerId":")" + jsonEscape(id) + R"(","named":)" + coworkerd::workerLimitsJson(effective) +
+          R"(,"source":")" + source + R"(","applied":)" + coworkerd::workerLimitsJson(applied) +
+          R"(,"namedByWorkerOrTenant":)" + coworkerd::workerLimitsJson(named) + "}");
+    };
+    if (tenantCatalog) {
+      tenantCatalog->installedRuntime().visitActiveWorkers([&](const auto& id, const auto& limits) {
+        add(id, limits, true);
+      });
+    } else {
+      for (const auto& [id, worker]: desiredState.state().workers()) add(id, worker.limits, worker.valid);
     }
     std::string out = "{\"view\":" + (tenants ? tenants->json() : std::string("null")) + ",\"tenants\":{";
     size_t index = 0;
@@ -2137,8 +2141,8 @@ public:
     drain.startedAt = monotonicTimeMs();
     drain.startedAtUnixMs = wallTimeMsForTest();
     drain.inFlightAtStart = inFlightJson(processes);
-    drain.deploymentRevisionAtStart = desiredState.state().revision();
-    drain.deploymentGenerationAtStart = desiredState.state().generation();
+    if (!tenantCatalog) drain.deploymentRevisionAtStart = desiredState.state().revision();
+    drain.deploymentGenerationAtStart = deploymentGeneration();
     // The WebSocket connections end now, with 1001 (going away): the clients reconnect through the platform's front, which
     // no longer sends them here; a connection forwarded here from another ingress ends there with the same code.
     drain.webSocketsIngress = static_cast<uint32_t>(webSocketRegistry.openCount(WebSocketRegistry::Role::INGRESS));
@@ -2183,6 +2187,9 @@ public:
         "\",\"pid\":" + std::to_string(::getpid()) + ",\"startedAtUnixMs\":" + std::to_string(serverStartedAtUnixMs) +
         ",\"drainTimeoutMs\":" + std::to_string(serverConfig.drainTimeoutMs) + "}";
   }
+  uint64_t deploymentGeneration() const {
+    return tenantCatalog ? tenantCatalog->deploymentStatus(false).generation : desiredState.state().generation();
+  }
   std::string drainJson() const {
     const auto& r = drain;
     std::ostringstream out;
@@ -2202,8 +2209,10 @@ public:
     out << "},\"processesClosedAtUnixMs\":" << r.processesClosedAtUnixMs << ",\"close\":" << r.close << ",\"usage\":" << r.usage
         << ",\"revokeStatus\":\"" << jsonEscape(membership.view().revokeStatus) << "\",\"revokedAtUnixMs\":" << membership.view().revokedAtUnixMs
         << ",\"exitAtUnixMs\":" << r.exitAtUnixMs << ",\"exitCode\":" << r.exitCode
-        << ",\"deployment\":{\"revisionAtStart\":" << r.deploymentRevisionAtStart << ",\"generationAtStart\":" << r.deploymentGenerationAtStart
-        << ",\"revisionNow\":" << desiredState.state().revision() << ",\"generationNow\":" << desiredState.state().generation() << "}"
+        << ",\"deployment\":{\"revisionAtStart\":" << (tenantCatalog ? "null" : std::to_string(r.deploymentRevisionAtStart))
+        << ",\"generationAtStart\":" << r.deploymentGenerationAtStart
+        << ",\"revisionNow\":" << (tenantCatalog ? "null" : std::to_string(desiredState.state().revision()))
+        << ",\"generationNow\":" << deploymentGeneration() << "}"
         << ",\"emergency\":";
     if (r.emergency.empty()) out << "null";
     else out << "{\"trigger\":\"" << jsonEscape(r.emergency) << "\",\"atUnixMs\":" << r.emergencyAtUnixMs
@@ -3024,6 +3033,14 @@ public:
     return owner;
   }
   std::optional<coworkerd::DeploymentState::NamespaceOwner> databaseNamespace(const DurableTarget& target) const {
+    if (tenantCatalog) {
+      auto count = coworkerd::data::activeDatabaseShards(tenantCatalog->installedRuntime(),
+          target.tenant, target.database, target.namespaceId, target.objectId);
+      if (!count || target.className != coworkerd::DATABASE_CLASS_NAME) return {};
+      return coworkerd::DeploymentState::NamespaceOwner{target.tenant,
+          coworkerd::workerFullId(target.tenant, coworkerd::DATABASE_WORKER_NAME), target.className,
+          target.database, "active", *count, coworkerd::PlatformClassRef{platformDefinitions.product.name, "SqlDatabase"}};
+    }
     auto owner = namespaceOwner(target.namespaceId);
     if (!owner || !owner->active() || !owner->isDatabase() || owner->tenant != target.tenant ||
         owner->database != target.database || owner->className != target.className ||
@@ -3178,7 +3195,7 @@ public:
   RootPreparation prepareDurableExecution(std::shared_ptr<const VersionDefinition> version, const DurableTarget& target,
       std::optional<ChildAllocation> allocation, std::shared_ptr<AdmissionSlot> slot, PreparedDurable prepared,
       coworkerd::DurableLogPort::ObjectReservation checked, const coworkerd::ProcessCall* retired = nullptr,
-      bool mailbox = false) {
+      bool mailbox = false, SharedVersionPins eventPins = {}) {
     auto& process = prepared.process;
     if (!process->threadedDurableTestRole()) {
       const bool takesCalls = runtime.takesCalls(*process);
@@ -3204,7 +3221,7 @@ public:
         throw DurableDispatchRefused{std::move(checked)};
       }
       slot->objectHold = kj::mv(checked.hold);
-      if (slot->workerSource || prepared.catalog != catalogView()) {
+      if (slot->workerSource || target.isDatabase() || prepared.catalog != catalogView()) {
         auto root = durableRoot(*version, target, *process, slot->workerSource.get());
         if (root.fingerprint != prepared.root.fingerprint)
           throw DurableDispatchRefused{{false, 409, "VERSION_UNAVAILABLE",
@@ -3237,7 +3254,8 @@ public:
     auto tree = retired ? retired->treeId : coworkerd::invocationName(serverConfig.serverId, epoch(), "-tree-", nextTreeSequence++);
     const auto expires = retired ? retired->invocationDeadlineMonotonicMs : nowMonotonicMs + static_cast<double>(
         target.alarmAtUnixMs ? leaseConfig.alarmWallMs : leaseConfig.ttlMs);
-    auto pins = std::make_shared<const VersionPins>(VersionPins{{version->workerId, coworkerd::versionPin(*version)}});
+    auto pins = eventPins ? std::move(eventPins)
+        : std::make_shared<const VersionPins>(VersionPins{{version->workerId, coworkerd::versionPin(*version)}});
     InvocationLeaseState lease{tree, budget, 0, expires, pins, serverConfig.serverId};
     lease.workerSource = slot->workerSource;
     if (target.alarmAtUnixMs) {
@@ -3318,7 +3336,8 @@ public:
       inherited.ingressServerId,
     };
     allocation.requestLease = parent->requestLease;
-    if (kind == SubrequestKind::object) allocation.workerSource = parent->workerSource;
+    if (kind == SubrequestKind::object || kind == SubrequestKind::d1)
+      allocation.workerSource = parent->workerSource;
     return allocation;
   }
 
@@ -3339,6 +3358,7 @@ public:
         static_cast<uint16_t>(parent.depth + 1), parent.childDeadline(now, leaseConfig.ttlMs), nullptr, false,
         parent.ingressServerId};
     allocation.requestLease = parent.requestLease;
+    if (database) allocation.workerSource = parent.workerSource;
     return allocation;
   }
 
@@ -8641,9 +8661,9 @@ private:
 };
 
 // One SQL statement on a tenant's database, defined with the other requests the node makes of an object (below).
-kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCore& server,
+kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, std::string tenant,
-    std::string database, std::string body, std::string resultsFormat, double sqlDeadline);
+    std::string database, std::string namespaceId, std::string body, std::string resultsFormat, double sqlDeadline);
 
 class PeerRpcService final: public kj::HttpService {
 public:
@@ -8722,7 +8742,12 @@ public:
     return response.sendError(404, "Cap'n Proto CONNECT required", headerTable);
   }
 
-  // POST /__coworkerd/databases/<tenant>/<database>/query, with the management token: the statement's body goes to
+  kj::Promise<void> restorePoint(std::string tenant, std::string name, std::string id,
+      std::string input, Response& response);
+  kj::Promise<void> restoreDatabase(std::string tenant, std::string name, std::string id,
+      std::string operation, Response& response);
+
+  // POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query, with the management token: the statement's body goes to
   // the database's object (the control plane has already checked the caller's credential and the tenant).
   kj::Promise<void> sqlQuery(kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) {
@@ -8745,6 +8770,9 @@ public:
     if (auto query = path.find('?'); query != std::string::npos) {
       const auto parameters = path.substr(query + 1);
       path.resize(query);
+      if (!path.ends_with("/query"))
+        co_return co_await sendJson(response, 400, "Bad Request",
+            R"({"code":"INVALID_REQUEST","reason":"unexpected restore parameters"})");
       if (parameters == "resultsFormat=ROWS_AND_COLUMNS") resultsFormat = "ROWS_AND_COLUMNS";
       else if (parameters != "resultsFormat=ARRAY_OF_OBJECTS") {
         co_await sendJson(response, 400, "Bad Request",
@@ -8753,24 +8781,21 @@ public:
       }
     }
     path = path.substr(std::string("/__coworkerd/databases/").size());
-    if (!path.ends_with("/query")) {
+    const auto first = path.find('/');
+    const auto second = first == path.npos ? path.npos : path.find('/', first + 1);
+    const auto third = second == path.npos ? path.npos : path.find('/', second + 1);
+    const auto action = third == path.npos ? std::string() : path.substr(third);
+    const bool point = action == "/restore-point";
+    if (!point && action != "/query" && !action.starts_with("/restore/")) {
       co_await sendJson(response, 404, "Not Found",
-          "{\"code\":\"NOT_FOUND\",\"reason\":\"POST /__coworkerd/databases/<tenant>/<database>/query\"}");
+          "{\"code\":\"NOT_FOUND\",\"reason\":\"POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query\"}");
       co_return;
     }
-    path.resize(path.size() - std::string("/query").size());
-    const auto slash = path.find('/');
-    if (slash == std::string::npos || slash == 0 || slash + 1 == path.size()) {
-      co_await sendJson(response, 400, "Bad Request",
-          "{\"code\":\"INVALID_REQUEST\",\"reason\":\"the path names a tenant and a database\"}");
-      co_return;
-    }
-    const auto tenant = path.substr(0, slash), database = path.substr(slash + 1);
-    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database)) {
-      co_await sendJson(response, 400, "Bad Request",
-          "{\"code\":\"INVALID_REQUEST\",\"reason\":\"a tenant and a database are named [a-z0-9][a-z0-9-]{0,62}\"}");
-      co_return;
-    }
+    const auto tenant = path.substr(0, first), database = path.substr(first + 1, second - first - 1);
+    const auto namespaceId = path.substr(second + 1, third - second - 1);
+    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database) || !validSha256(namespaceId))
+      co_return co_await sendJson(response, 400, "Bad Request",
+          R"({"code":"INVALID_REQUEST","reason":"invalid SQL target"})");
     kj::Maybe<kj::String> text;
     try { text = co_await body.readAllText(LIMIT + 1); } catch (const kj::Exception&) {}
     if (text == kj::none || KJ_ASSERT_NONNULL(text).size() > LIMIT) {
@@ -8778,8 +8803,17 @@ public:
           "{\"code\":\"REQUEST_TOO_LARGE\",\"reason\":\"a statement is at most 1 MiB\"}");
       co_return;
     }
-    auto answer = co_await queryDatabase(durable, server, factory, headerTable, tenant, database,
-        std::string(KJ_ASSERT_NONNULL(text).cStr(), KJ_ASSERT_NONNULL(text).size()), resultsFormat, sqlDeadline);
+    std::string input(KJ_ASSERT_NONNULL(text).cStr(), KJ_ASSERT_NONNULL(text).size());
+    if (point) co_return co_await restorePoint(tenant, database, namespaceId, std::move(input), response);
+    if (action != "/query") {
+      auto operation = coworkerd::data::restoreOperation(action, input);
+      if (!operation)
+        co_return co_await sendJson(response, 400, "Bad Request",
+            R"({"code":"INVALID_REQUEST","reason":"invalid restore copy request"})");
+      co_return co_await restoreDatabase(tenant, database, namespaceId, std::move(*operation), response);
+    }
+    auto answer = co_await queryDatabase(durable, factory, headerTable, tenant, database, namespaceId,
+        std::move(input), resultsFormat, sqlDeadline);
     co_await sendJson(response, answer.status ? answer.status : 503,
         answer.status == 200 ? "OK" : "Error",
         answer.body.empty() ? std::string("{\"code\":\"STORAGE_UNAVAILABLE\",\"reason\":\"the database answered nothing\"}")
@@ -9268,9 +9302,74 @@ public:
   static constexpr double DURABLE_WAIT_MS = 5000;
   DurableDispatch(ServerCore& server, PeerForwarder& peerForwarder, coworkerd::DurableShards& shards,
       coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
-      const kj::HttpHeaderTable& headerTable, kj::Timer& timer)
+      const kj::HttpHeaderTable& headerTable, kj::Timer& timer, coworkerd::catalog::NamespaceDispatch* namespaces,
+      coworkerd::catalog::CatalogSource* restoreSource, std::filesystem::path restoreScratch)
       : server(server), peerForwarder(peerForwarder), shards(shards), logPort(logPort),
-        alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer) {}
+        alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer), namespaces(namespaces),
+        restoreSource(restoreSource), restoreScratch(std::move(restoreScratch)) {}
+
+  // A disconnected peer may have left a conditional upload in flight.
+  // The owner keeps it and the destination exclusion until settlement.
+  kj::Promise<std::optional<int64_t>> copyDatabase(std::string tenant, std::string name,
+      std::string id, std::string operation) {
+    KJ_REQUIRE(namespaces && restoreSource);
+    auto copy = shards.restoreDatabase(*restoreSource, restorePool(), std::move(tenant),
+        std::move(name), std::move(id), std::move(operation)).fork();
+    restoreJobs.add(copy.addBranch().ignoreResult());
+    return copy.addBranch();
+  }
+
+  // A preview and a subsequent copy use the same D1 retention policy
+  // and worker budget. Neither needs to open the live SQLite database.
+  coworkerd::data::RestoreWorkers& restorePool() {
+    namespace data = coworkerd::data;
+    if (!restoreWorkers) {
+      const auto& config = server.placementConfig();
+      // With the default four recovery slots two databases can be
+      // inspected for one tenant while a second tenant is copying.
+      using Workers = data::RestoreWorkers;
+      auto slots = config.durableLog.recoverParallelism;
+      auto perTenant = (slots + 1) / 2;
+      auto bytes = std::min<uint64_t>(config.durableLog.objectBytes, uint64_t(UINT32_MAX) * 65536) +
+          Workers::WINDOW_BYTES;
+      restoreWorkers.emplace(slots, Workers::Limits{slots, perTenant, slots * bytes, perTenant * bytes},
+          config.desiredState.objectStore, restoreScratch, data::D1_RETENTION_MS);
+    }
+    return *restoreWorkers;
+  }
+
+  kj::Promise<coworkerd::data::RestoreSelection> selectRestorePoint(std::string tenant, std::string name,
+      coworkerd::data::Database source, coworkerd::data::RestoreAddress address) {
+    namespace data = coworkerd::data;
+    namespace catalog = coworkerd::catalog;
+    KJ_REQUIRE(namespaces != nullptr);
+    auto& id = source.object.namespaceId;
+    auto binding = [&]() -> kj::Promise<catalog::NamespaceOwner> {
+      auto result = co_await namespaces->resolve(id);
+      auto owner = std::get_if<catalog::NamespaceOwner>(&result);
+      KJ_REQUIRE(owner && owner->database() && owner->registration.tenantId == tenant &&
+          owner->classOrDatabase == name, "inactive restore source");
+      co_return std::move(*owner);
+    };
+    auto owner = co_await binding();
+    auto& space = owner.registration;
+    auto& reader = namespaces->checkedReader();
+    KJ_REQUIRE(co_await reader.confirm(id, tenant, {}, space), "restore source removed");
+    auto first = owner.tenant->manifest.databases.at(name).restoredAtUnixMs;
+    if (data::beforeFirstFile(address, first)) co_return nullptr;
+    auto lookup = restorePool().schedule(tenant);
+    auto selected = co_await lookup(source, address);
+    KJ_REQUIRE(co_await reader.confirm(id, tenant, {}, space), "restore source removed");
+    auto current = co_await binding();
+    KJ_REQUIRE(current.registration == space &&
+        current.tenant->manifest.databases.at(name).restoredAtUnixMs == first, "restore binding changed");
+    if (selected) {
+      auto& request = selected->request;
+      KJ_REQUIRE(request.sourceNamespaceId == id && request.requested == address &&
+          request.resolved.database == source, "wrong restore source");
+    }
+    co_return selected;
+  }
 
   using RemoteOpen = std::function<kj::Promise<InvocationAttempt>(
       std::string, ObjectInvocationData, std::string, double, const VersionDefinition&)>;
@@ -9286,6 +9385,14 @@ public:
     std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
     BindingDispatch::LocalOpen localOpen;
     RemoteOpen remoteOpen;
+    std::optional<coworkerd::catalog::NamespaceOwner> selectedOwner;
+    // Node events start their own tree and have no caller allocation.
+    std::shared_ptr<const WorkerSource> eventSource;
+    SharedVersionPins eventPins;
+
+    const std::shared_ptr<const WorkerSource>& source() const {
+      return allocation ? allocation->workerSource : eventSource;
+    }
   };
 
   // A request from a caller on this node -- a stateless Worker's Binding call, or an object's call. The object's shard
@@ -9305,6 +9412,9 @@ public:
       log(line, request.target, nullptr, refusal.status, refusal.code, started);
       return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, refusal, deadline)};
     };
+    if (request.target.isDatabase() && server.catalogIngress()) {
+      if (auto error = co_await resolveDatabase(request)) co_return refused(*error);
+    }
     std::string code, reason;
     auto version = checked(request, line, code, reason);
     if (!version) co_return refused(server.refusal(code, reason, code == "DO_HOP_LIMIT" ? 508 : code == "DO_NAMESPACE_UNAVAILABLE" ? 409 : 503));
@@ -9398,8 +9508,26 @@ public:
     co_return co_await runHere(std::move(request), std::move(version), line, monotonicTimeMs(), deadline, alarm);
   }
 
+  kj::Promise<coworkerd::AlarmNamespace> resolveAlarm(Request& request, const coworkerd::DurableAlarm& alarm) {
+    KJ_REQUIRE(namespaces != nullptr);
+    auto lookup = co_await namespaces->resolve(alarm.namespaceId);
+    auto space = coworkerd::catalog::alarmNamespace(lookup);
+    if (space.status != coworkerd::AlarmNamespace::Status::ACTIVE) co_return space;
+    auto& owner = std::get<coworkerd::catalog::NamespaceOwner>(lookup);
+    if (!namespaces->alarm(owner, {alarm.namespaceId, alarm.shard},
+        {coworkerd::data::WRITE_GENERATION, alarm.shardEpoch}, {alarm.namespaceId, alarm.objectId}, alarm.tenant))
+      co_return coworkerd::AlarmNamespace{coworkerd::AlarmNamespace::Status::UNKNOWN, {}};
+    request.selectedOwner = std::move(owner);
+    co_return space;
+  }
+
   kj::Promise<BindingDispatch::Dispatched> dispatchLocalAlarm(Request request, const coworkerd::DurableAlarm& alarm) {
     const auto deadline = server.rootDeadline();
+    std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
+    if (request.selectedOwner && !request.target.isDatabase()) {
+      if (auto failure = co_await admitOwner(request, placement, deadline))
+        co_return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, *failure, deadline)};
+    }
     auto ran = co_await prepareLocalEvent(std::move(request), alarm.shard, deadline, &alarm);
     if (ran.refusal)
       co_return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, *ran.refusal, deadline)};
@@ -9453,6 +9581,26 @@ public:
     if (!coworkerd::acceptsForwardedAlarm(request.target.alarmAtUnixMs)) {
       co_return refused(server.refusal("NOT_SUPPORTED", "the threaded durable role only accepts local alarm dispatch", 501));
     }
+    // The sender's tree carries a deadline, not an admitted Worker. Load
+    // the namespace on this owner, even when its tenant is cold.
+    std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
+    if (auto* catalog = server.catalogIngress(); catalog && request.allocation &&
+        !request.target.isDatabase() && request.target.hops <= MAX_DURABLE_HOPS) {
+      KJ_REQUIRE(namespaces != nullptr);
+      auto& caller = *request.allocation;
+      auto lookup = co_await namespaces->resolve(request.target.namespaceId);
+      if (auto error = std::get_if<coworkerd::catalog::LookupError>(&lookup);
+          error && *error != coworkerd::catalog::LookupError::NOT_FOUND)
+        co_return refused(server.refusal("STORAGE_UNAVAILABLE", "cannot verify the object namespace"));
+      if (auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup))
+        request.selectedOwner = std::move(*owner);
+      if (auto failure = co_await admitOwner(request, placement, deadline)) co_return refused(*failure);
+      if (requestLeaseEnded(caller.requestLease))
+        co_return refused(server.refusal("LEASE_EXPIRED", "lease expired during object lookup", 410));
+    }
+    if (request.target.isDatabase() && server.catalogIngress()) {
+      if (auto error = co_await resolveDatabase(request)) co_return refused(*error);
+    }
     std::string code, reason;
     auto version = checked(request, line, code, reason);
     if (!version) co_return refused(server.refusal(code, reason, code == "DO_HOP_LIMIT" ? 508 : code == "DO_NAMESPACE_UNAVAILABLE" ? 409 : 503));
@@ -9475,7 +9623,8 @@ public:
       co_return refused(server.refusal(immediate->code, immediate->reason, immediate->status));
     }
     auto open = [this, request = std::move(request), version = std::move(version), line, started, deadline,
-            pendingRoute = kj::mv(pendingRoute), shard, expectedEpoch, from = std::move(from)]() mutable
+            placement = std::move(placement), pendingRoute = kj::mv(pendingRoute), shard, expectedEpoch,
+            from = std::move(from)]() mutable
             -> kj::Promise<BindingDispatch::Dispatched> {
       auto route = co_await pendingRoute.addBranch().catch_([](kj::Exception&& error) {
         return coworkerd::ShardRoute::refuse(503, "STORAGE_UNAVAILABLE",
@@ -9510,6 +9659,51 @@ private:
     bool retriedOpen = false;
   };
   // The checks before the shard: the hop limit, the version and its class's namespace, the tenant; the object's shard.
+  kj::Promise<std::optional<InvocationRejection>> resolveDatabase(Request& request) {
+    KJ_REQUIRE(namespaces != nullptr);
+    auto& target = request.target;
+    auto lookup = co_await namespaces->resolve(target.namespaceId);
+    if (auto error = std::get_if<coworkerd::catalog::LookupError>(&lookup);
+        error && *error != coworkerd::catalog::LookupError::NOT_FOUND)
+      co_return server.refusal("STORAGE_UNAVAILABLE", "cannot verify the database namespace");
+    auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup);
+    if (!owner || !owner->database() || owner->registration.tenantId != target.tenant ||
+        owner->classOrDatabase != target.database ||
+        (request.source() && !coworkerd::data::bindsDatabase(*request.source(),
+            target.tenant, target.database, target.namespaceId)))
+      co_return server.refusal("DO_NAMESPACE_UNAVAILABLE", "the database binding is unavailable", 409);
+    request.selectedOwner = std::move(*owner);
+    co_return std::nullopt;
+  }
+
+  // Both a forwarded call and a node alarm need the owner's active
+  // version and service bindings. Keep the placement until local admission.
+  kj::Promise<std::optional<InvocationRejection>> admitOwner(Request& request,
+      std::unique_ptr<coworkerd::catalog::PendingPlacement>& placement, double deadline) {
+    auto* catalog = server.catalogIngress();
+    KJ_REQUIRE(catalog != nullptr);
+    auto pins = request.selectedOwner ? coworkerd::data::forwardedRootPins(catalog->installedRuntime(),
+        *request.selectedOwner, request.workerId, request.target.className) : nullptr;
+    if (!pins) co_return server.refusal("DO_NAMESPACE_UNAVAILABLE",
+        "the Worker is not active for this Durable Object namespace", 409);
+    auto prepared = co_await catalog->receiveUntil(request.workerId, pins, timer, deadline);
+    if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared)) {
+      auto failure = server.refusal(error->code, error->reason, error->status);
+      failure.retryable = error->retryable;
+      co_return failure;
+    }
+    auto& admitted = std::get<coworkerd::catalog::ReceivedWorker>(prepared);
+    placement = std::move(admitted.placement);
+    if (request.allocation) {
+      request.allocation->workerSource = std::move(admitted.source);
+      request.allocation->pins = std::move(pins);
+    } else {
+      request.eventSource = std::move(admitted.source);
+      request.eventPins = std::move(pins);
+    }
+    co_return std::nullopt;
+  }
+
   std::shared_ptr<const VersionDefinition> checked(Request& request, Line& line, std::string& code,
       std::string& reason) {
     auto& target = request.target;
@@ -9528,9 +9722,10 @@ private:
         return nullptr;
       }
       target.platformClass = owner->platformClass;
+      shardCount = server.catalogIngress() ? owner->shards : 1;
       version = server.databaseVersion(owner->tenant);
     } else if (auto* catalog = server.catalogIngress()) {
-      auto source = request.allocation ? request.allocation->workerSource : nullptr;
+      auto source = request.source();
       auto count = source ? coworkerd::data::activeRootShards(catalog->installedRuntime(),
           *source, request.workerId, target.className, target.namespaceId) : std::nullopt;
       if (!count) {
@@ -9553,8 +9748,8 @@ private:
       reason = unavailable;
       return nullptr;
     }
-    // A database is one object with one shard; a Worker's namespace has the shards it was made with.
-    target.shard = target.isDatabase() ? 0u : coworkerd::durableShardOf(target.objectId, shardCount);
+    // A database has one root. Its registration determines that root's shard.
+    target.shard = coworkerd::durableShardOf(target.objectId, shardCount);
     return version;
   }
 
@@ -9625,7 +9820,7 @@ private:
     // The admitting daemon serves platform packages directly to the durable kernel.
     if (!target.isDatabase() && !target.platformClass) {
       auto unavailable = co_await (server.catalogIngress()
-          ? server.prepareWorkerCode(*version, deadline, *slot, request.allocation->workerSource)
+          ? server.prepareWorkerCode(*version, deadline, *slot, request.source())
           : server.ensureCode(*version, deadline, true));
       if (!unavailable.empty()) {
         server.rejectVersionUnavailable(unavailable);
@@ -9646,6 +9841,13 @@ private:
       if (alarm && (!held || !alarmSchedule.alarmFireIsCurrent(*alarm)))
         return server.refusal("DO_ALARM_STALE", "the alarm lost its dispatch authority", 409);
       if (!held) return server.refusal("DO_SHARD_EPOCH_MISMATCH", "the object's shard changed before dispatch", 409);
+      if (request.selectedOwner && !namespaces->forwarded(*request.selectedOwner,
+          {target.namespaceId, target.shard}, {coworkerd::data::WRITE_GENERATION, target.shardEpoch},
+          {target.namespaceId, target.objectId},
+          {object.tenant, version->workerId, target.className, target.database, "active",
+              request.selectedOwner->registration.shards, target.platformClass},
+          target.isDatabase() ? nullptr : &slot->workerSource->bound().pin))
+        return server.refusal("DO_NAMESPACE_UNAVAILABLE", "the object binding changed before dispatch", 409);
       if (request.allocation && requestLeaseEnded(request.allocation->requestLease)) {
         server.rejectExpiredLease("lease expired before object execution");
         return server.refusal("LEASE_EXPIRED", "lease expired before object execution", 410);
@@ -9681,7 +9883,7 @@ private:
         if (auto refusal = lost()) co_return refused(*refusal);
       }
       auto preparation = server.prepareDurableExecution(version, target, request.allocation, slot, std::move(prepared), kj::mv(place),
-          retired.get(), bool(request.localOpen));
+          retired.get(), bool(request.localOpen), request.eventPins);
       auto opened = request.localOpen ? co_await request.localOpen(kj::mv(preparation), slot)
           : server.startExecutionPreparation(kj::mv(preparation));
       // A durable HTTP response can return admission before this activity ends.
@@ -9788,7 +9990,52 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
   kj::Timer& timer;
+  coworkerd::catalog::NamespaceDispatch* namespaces;
+  coworkerd::catalog::CatalogSource* restoreSource;
+  std::filesystem::path restoreScratch;
+  std::optional<coworkerd::data::RestoreWorkers> restoreWorkers;
+  struct RestoreErrors final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& e) override { KJ_LOG(WARNING, "database restore incomplete", e); }
+  } restoreErrors;
+  kj::TaskSet restoreJobs{restoreErrors};
 };
+
+kj::Promise<void> PeerRpcService::restoreDatabase(std::string tenant, std::string name,
+    std::string id, std::string operation, Response& response) {
+  std::optional<int64_t> first;
+  bool failed = false;
+  try {
+    first = co_await durable.copyDatabase(std::move(tenant), std::move(name), id, operation);
+  } catch (const kj::Exception&) {
+    failed = true;
+  }
+  if (failed) co_return co_await sendJson(response, 503, "Service Unavailable",
+      R"({"code":"STORAGE_UNAVAILABLE","retryable":true,"reason":"cannot verify restore copy"})");
+  if (!first) co_return co_await sendJson(response, 409, "Conflict", R"({"code":"RESTORE_NOT_OWNER"})");
+  co_await sendJson(response, 200, "OK", R"({"namespaceId":)" + coworkerd::json::quote(id) +
+      R"(,"operationId":)" + coworkerd::json::quote(operation) +
+      R"(,"firstFileUnixMs":)" + coworkerd::json::quote(std::to_string(*first)) + "}");
+}
+
+kj::Promise<void> PeerRpcService::restorePoint(std::string tenant, std::string name,
+    std::string id, std::string input, Response& response) {
+  namespace data = coworkerd::data;
+  data::Database source{{id, coworkerd::state::databaseRootId(id)}, 0};
+  auto address = data::restoreAddress(source, input);
+  data::RestoreSelection selected;
+  bool failed = false;
+  try {
+    selected = co_await durable.selectRestorePoint(std::move(tenant), std::move(name),
+        std::move(source), std::move(address));
+  } catch (const kj::Exception&) {
+    failed = true;
+  }
+  if (failed) co_return co_await sendJson(response, 503, "Service Unavailable",
+      R"({"code":"STORAGE_UNAVAILABLE","retryable":true,"reason":"cannot verify restore source"})");
+  if (!selected) co_return co_await sendJson(response, 404, "Not Found",
+      R"({"code":"RESTORE_POINT_NOT_FOUND"})");
+  co_await sendJson(response, 200, "OK", data::restorePointJson(*selected));
+}
 
 // One request the node makes of an object itself, through the ordinary dispatch: the shard's owner runs it, which
 // may be another node. There is no caller's call tree, so it opens one of its own, as an object's call does.
@@ -9836,13 +10083,15 @@ bool alarmCapacityRefusal(const std::string& code, const std::string& reason) {
 kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, ServerCore& server,
     coworkerd::DurableShards& shards, coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, coworkerd::DurableAlarm alarm) {
-  const auto space = alarmNamespaceStatus(server, alarm.namespaceId);
+  DurableDispatch::Request request;
+  const auto space = server.catalogIngress() ? co_await durable.resolveAlarm(request, alarm)
+      : alarmNamespaceStatus(server, alarm.namespaceId);
   if (space.status != coworkerd::AlarmNamespace::Status::ACTIVE)
     co_return coworkerd::AlarmResult{space.status == coworkerd::AlarmNamespace::Status::DELETED
         ? coworkerd::AlarmOutcome::DELETED : coworkerd::AlarmOutcome::NAMESPACE_WAIT, 0, "alarm namespace is not active yet"};
-  auto owner = server.namespaceOwner(alarm.namespaceId);
+  auto owner = request.selectedOwner ? std::optional(request.selectedOwner->deployment())
+      : server.namespaceOwner(alarm.namespaceId);
   KJ_REQUIRE(owner.has_value());
-  DurableDispatch::Request request;
   request.workerId = owner->isDatabase()
       ? owner->tenant + "/" + coworkerd::DATABASE_WORKER_NAME
       : owner->workerId;
@@ -9970,21 +10219,15 @@ kj::Promise<DurableSocketResult> deliverDurableSocket(
 
 // One SQL statement on a database's object (POST /v1/tenants/{t}/databases/{d}/query, forwarded by the control
 // plane to any node, which sends it on to the shard's owner).
-kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCore& server,
+kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, std::string tenant,
-    std::string database, std::string body, std::string resultsFormat, double sqlDeadline) {
-  CollectedResponse refusal;
-  const auto* space = server.database(tenant, database);
-  if (space == nullptr || space->status != "active") {
-    refusal.status = 404;
-    refusal.body = std::string("{\"code\":\"NOT_FOUND\",\"reason\":\"tenant ") + tenant + " has no database " +
-        database + (space != nullptr ? " (it is being deleted)" : "") + "\"}";
-    co_return kj::mv(refusal);
-  }
+    std::string database, std::string namespaceId, std::string body, std::string resultsFormat, double sqlDeadline) {
+  // The dispatcher checks this exact root against the active tenant and
+  // database. Resolving the name again could redirect a delayed statement.
   DurableDispatch::Request request;
   request.workerId = tenant + "/" + coworkerd::DATABASE_WORKER_NAME;
-  request.target.namespaceId = space->id;
-  request.target.objectId = coworkerd::durableObjectIdFromName(space->id, coworkerd::DATABASE_OBJECT_NAME);
+  request.target.namespaceId = std::move(namespaceId);
+  request.target.objectId = coworkerd::durableObjectIdFromName(request.target.namespaceId, coworkerd::DATABASE_OBJECT_NAME);
   request.target.className = coworkerd::DATABASE_CLASS_NAME;
   request.target.tenant = tenant;
   request.target.database = database;
@@ -10804,9 +11047,11 @@ public:
         KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
                 request.target.className == coworkerd::DATABASE_CLASS_NAME,
             "invalid database call: the database's name or class");
-        const auto* space = server.database(request.target.tenant, request.target.database);
-        KJ_REQUIRE(space != nullptr && space->id == request.target.namespaceId,
-            "invalid database call: the Binding names another namespace");
+        if (!server.catalogIngress()) {
+          const auto* space = server.database(request.target.tenant, request.target.database);
+          KJ_REQUIRE(space != nullptr && space->id == request.target.namespaceId,
+              "invalid database call: the Binding names another namespace");
+        }
       }
       const std::string callerNamespace = call.getCallerNamespaceId().cStr(), callerObject = call.getCallerObjectId().cStr();
       KJ_REQUIRE(coworkerd::workerFullName(workerId) && safeName(versionId) && validSha256(contentHash) && validSha256(definitionHash),
@@ -11710,8 +11955,8 @@ private:
 // use one authenticated service on CONTROL. A file deployment's JSON names a
 // published version, {"workerId","versionId","definitionHash"}, with optional
 // "contentHash" (lets the definition be fetched from the object store),
-// "revision" (the tenant index's revision that published it, which this Server's view
-// must reach first), "timeoutMs" (whole trial, default 5000) and "routed"
+// "revision" (the file deployment revision this Server's view must reach
+// first), "timeoutMs" (whole trial, default 5000) and "routed"
 // (the Worker has routes, so its default export must serve fetch), and "limits"
 // (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.
@@ -15495,7 +15740,8 @@ int run(Launch launch) {
     auto finishTimeout = server.placementConfig().durableLog.confirmTimeoutMs * kj::MILLISECONDS;
     durableChannel = coworkerd::data::bindWriterChannels(shards, logPort, alarmSchedule,
         binding->checked(), deployment->catalog(), {*io.lowLevelProvider, *scratch},
-        revocations, {finishTimeout, {}, {}, admission->directory, departure});
+        revocations, {finishTimeout, {}, {}, admission->directory, departure,
+            [&membership] { return membership->refreshMembers(); }});
   }
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
@@ -15540,12 +15786,19 @@ int run(Launch launch) {
   });
   // A shard taken: the alarms its objects had scheduled are read from their hints, so the node that lost it does not
   // take its objects' alarms with it (node/alarm-schedule.h).
-  shards.onShardTaken([&alarmSchedule, &server](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+  shards.onShardTaken([&alarmSchedule, &server, &deployment](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
                           const std::string& reason) {
-    auto owner = server.namespaceOwner(namespaceId);
-    alarmSchedule.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
+    if (deployment) {
+      alarmSchedule.shardTaken(namespaceId, shard, shardEpoch,
+          deployment->catalog().dispatch().loadedTenant(namespaceId).value_or(""));
+    } else {
+      auto owner = server.namespaceOwner(namespaceId);
+      alarmSchedule.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
+    }
   });
-  DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
+  DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable,
+      timer, deployment ? &deployment->catalog().dispatch() : nullptr,
+      deployment ? &deployment->catalog().restoreSource() : nullptr, stackDirectory);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   BindingDispatch::LocalOpen socketOpen;
@@ -15573,7 +15826,13 @@ int run(Launch launch) {
     const auto owner = server.namespaceOwner(ns);return owner && owner->active() && shard < owner->shards;
   }, [&shards](const std::string& ns, uint32_t shard) { return shards.heldShardEpoch(ns, shard); });
   // Firing an alarm is a request to the object, so it needs the dispatcher.
-  alarmSchedule.setAlarmSchedulingHooks([&server](const std::string& ns) { return alarmNamespaceStatus(server, ns); },
+  alarmSchedule.setAlarmSchedulingHooks([&server, &deployment](const std::string& ns) {
+    if (!deployment) return alarmNamespaceStatus(server, ns);
+    // Queue attribution only. resolveAlarm rechecks the active binding before dispatch.
+    auto tenant = deployment->catalog().dispatch().loadedTenant(ns);
+    using Status = coworkerd::AlarmNamespace::Status;
+    return coworkerd::AlarmNamespace{tenant ? Status::ACTIVE : Status::UNKNOWN, tenant.value_or("")};
+  },
       [&server](const coworkerd::DurableAlarm& alarm) { return server.durableProcessFor(alarm.namespaceId + "/" + alarm.objectId); });
   alarmSchedule.setAlarmHook([&durable, &server, &shards, &logPort, &alarmSchedule, &httpOverCapnpFactory, &headerTable](coworkerd::DurableAlarm alarm) {
     return fireDurableAlarm(durable, server, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, std::move(alarm));

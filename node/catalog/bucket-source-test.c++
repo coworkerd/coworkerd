@@ -2865,6 +2865,9 @@ void deploymentReport(kj::WaitScope& wait) {
   n.tenant.revision = 2;
   n.tenant.computation[0] = 2;
   n.store.publish(n.tenant);
+  auto head = n.live.restoreSource().read("a").wait(wait);
+  check(head && head->revision == 2 && std::get<Tenant>(n.live.tenants().byId("a").wait(wait)) == held,
+      "restore must read the fresh head without replacing the resident view");
   n.source.now = 10;
   n.live.recheckDue().wait(wait);
   auto refreshed = inspect(2, "a:2\ndefault:1\n");
@@ -4064,8 +4067,9 @@ void dispatchPlans() {
   v.assets = true;
   v.assetsNotFoundHandling = "none";
   v.bindings = {{"NEXT", "a/child", "run"}, {"STATIC", "", "", true}};
-  v.declaredClasses = {"Owner"};
-  v.durableObjects = {{"OBJECT", "Owner", ""}, {"DB", DATABASE_CLASS_NAME, "orders"}};
+  v.declaredClasses = {"Owner", "Sibling"};
+  v.durableObjects = {{"OBJECT", "Owner", ""}, {"DB", DATABASE_CLASS_NAME, "orders"},
+      {"SIBLING", "Sibling", ""}};
   v.secrets = {"CONFIG"};
   auto code = definition("a", "site", v);
   auto selected = versionPin(readDefinition(code));
@@ -4075,8 +4079,9 @@ void dispatchPlans() {
   w.secrets["CONFIG"] = {"aaaaaaaaaaaa", {"nonce", "first-sealed-value", 19}};
   std::string ns(64, 'b'), db(64, 'c'), object(64, 'd');
   w.namespaces["Owner"] = {ns, 1};
+  std::string sibling(64, 'e');
+  w.namespaces["Sibling"] = {sibling, 1};
   f.tenant.databases["orders"].id = db;
-  f.tenant.generation = 37;
   auto objects = std::make_shared<const std::vector<CodeObject>>(
       std::vector{directory, f.asset, f.script, code, child});
   auto bind = [&] {
@@ -4107,7 +4112,7 @@ void dispatchPlans() {
   auto selection = json::field(descriptor, "rootSelection");
   auto versions = json::field(selection, "serviceVersions");
   auto spaces = json::field(selection, "durableObjectBindings");
-  check(json::boolean(selection, "activePlan") && json::field(selection, "catalogGeneration").getNumber() == 37 &&
+  check(json::boolean(selection, "activePlan") && !wire.contains("\"catalogGeneration\"") &&
       json::text(json::field(versions, "NEXT"), "definitionHash") == child.key.hash &&
       json::text(json::field(versions, "STATIC"), "contentHash") == selected.contentHash &&
       json::text(json::field(spaces, "OBJECT"), "namespaceId") == ns &&
@@ -4121,10 +4126,19 @@ void dispatchPlans() {
       root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
       "same-time secret change reused a running isolate");
   w.namespaces.at("Owner").status = "deleting";
+  WorkerSource removed(bind(), selected);
+  auto remaining = removed.plainDispatch(7, 128);
+  auto siblingRoot = removed.rootDispatch(7, 128, sibling, object, 12, 0, 0);
+  check(removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
+      !remaining.selection.contains("\"OBJECT\"") && remaining.selection.contains(sibling) &&
+      remaining.selection.contains(db) && siblingRoot && !siblingRoot->plan.contains("\"OBJECT\"") &&
+      siblingRoot->plan.contains(sibling) && siblingRoot->plan.contains(db),
+      "deleted class leaked into the environment or removed a live binding");
   f.tenant.databases.at("orders").status = "restoring";
   WorkerSource closing(bind(), selected);
   auto stale = closing.plainDispatch(7, 128);
   check(closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
+      !stale.plan.contains("\"DB\"") && !stale.selection.contains("\"DB\"") &&
       !stale.selection.contains(db) && !stale.selection.contains(ns), "inactive namespace still bound");
   check(source.plainDispatch(7, 128).descriptor(base) == wire &&
       source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
@@ -4149,6 +4163,19 @@ void dispatchPlans() {
   refuse([&] { describe(version, nullptr, nullptr, "", ""); });
   refuse([&] { describe(version, nullptr, &files, "", ""); });
   files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("file", 19)}}, false, 1);
+  // The old file catalog still invalidates a cached plan on either
+  // counter. Neither counter is part of the dispatch selection.
+  PlainPlanCache cache;
+  auto legacy = [&] { return preparePlainDispatch(files, version, {}, 7, 128, &cache); };
+  auto original = legacy();
+  check(cache.plans.size() == 1 && !original.selection.contains("catalogGeneration"), "legacy selection");
+  for (auto counter: {&cache.generation, &cache.revision}) {
+    cache.plans.begin()->second = "stale";
+    check(legacy().plan == "stale", "legacy cache missed a matching catalog");
+    counter->reset();
+    check(legacy().plan == original.plan && cache.generation == files.generation() &&
+        cache.revision == files.revision(), "legacy cache retained stale plan");
+  }
   describe(version, nullptr, &files, "file", selected.contentHash);
   describe(version, &source, nullptr, "original", source.loaderPin().contentHash);
   describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);

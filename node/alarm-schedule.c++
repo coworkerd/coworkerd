@@ -50,15 +50,7 @@ AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& st
         },
         [this](const std::string& ns, const std::string& object, uint32_t shard, uint64_t epoch,
             const std::string& tenant, uint64_t at) {
-          const auto key = ns + "/" + object + "/0";
-          auto found = alarms.find(key);
-          if (found != alarms.end() && !found->second.fromHint) return;
-          if (found == alarms.end()) ++alarmsAdopted;
-          else unindexAlarm(key, found->second);
-          auto& state = alarms[key];state.namespaceId = ns;state.objectId = object;state.tenant = tenant;
-          state.shard = shard;state.shardEpoch = epoch;state.atUnixMs = at;state.fromHint = true;
-          state.dueObserved = state.local = false;state.objectName.clear();state.dataEpoch = 0;
-          indexAlarm(key, state);
+          adoptHint(ns, object, shard, epoch, tenant, at);
         }, [this](const std::string& event, const std::string& fields) { log(event, fields); });
     const auto pendingDirectory = this->settings.stackDirectory / "alarm-pending";
     alarmPublication->setPendingDirectory(pendingDirectory);
@@ -81,6 +73,61 @@ AlarmSchedule::AlarmSchedule(Settings settingsParam, const ObjectStoreConfig& st
         [this](const std::string& ns, uint32_t shard, uint64_t epoch) { return alarmPublication->hintsReady(ns, shard, epoch); },
         [this](const std::string& ns, uint32_t shard, uint64_t epoch, const std::string& marker) { return alarmPublication->claimRetirement(ns, shard, epoch, marker); });
   }
+}
+
+void AlarmSchedule::useRegisteredAlarms(Discover discover, Scan scan) {
+  KJ_REQUIRE(!running && !this->discover && discover && scan);
+  alarmDiscovery.reset();
+  alarmPublication.reset();
+  this->discover = std::move(discover);
+  this->scan = std::move(scan);
+}
+
+kj::Promise<void> AlarmSchedule::discoverAlarms() {
+  uint64_t lastEpoch = 0;
+  double next = 0;
+  while (!stopped) {
+    if (nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses &&
+        !membership.selfExpired && !membership.identityTaken &&
+        (lastEpoch != nodeEpoch || alarmMonotonicMs() >= next)) {
+      lastEpoch = nodeEpoch;
+      try {
+        co_await discover(settings.config.alarmTakeoverConcurrency);
+        next = alarmMonotonicMs() + settings.config.alarmDiscoveryIntervalMs;
+      } catch (kj::Exception& error) {
+        taskFailed(kj::mv(error));
+        next = alarmMonotonicMs() + 1000;
+      }
+    }
+    co_await timer.afterDelay(200 * kj::MILLISECONDS);
+  }
+}
+
+void AlarmSchedule::adoptHint(const std::string& ns, const std::string& object, uint32_t shard,
+    uint64_t epoch, const std::string& tenant, uint64_t at) {
+  if (stopped || (alarmHeld && alarmHeld(ns, shard) != epoch)) return;
+  const auto key = ns + "/" + object + "/0";
+  auto found = alarms.find(key);
+  if (found != alarms.end()) {
+    if (!found->second.fromHint || found->second.firing) return;
+    unindexAlarm(key, found->second);
+  } else {
+    ++alarmsAdopted;
+  }
+  auto& state = alarms[key];
+  state.namespaceId = ns;
+  state.objectId = object;
+  state.tenant = tenant;
+  state.shard = shard;
+  state.shardEpoch = epoch;
+  // A partner can publish a wake without a time. Ask SQL now. Only
+  // the object's confirmed alarm can authorize the handler.
+  state.atUnixMs = at ? at : alarmWallMs();
+  state.fromHint = true;
+  state.dueObserved = state.local = false;
+  state.objectName.clear();
+  state.dataEpoch = 0;
+  indexAlarm(key, state);
 }
 
 AlarmSchedule::~AlarmSchedule() noexcept(false) {
@@ -107,6 +154,7 @@ kj::Promise<void> AlarmSchedule::run() {
   if (!enabled()) co_await kj::Promise<void>(kj::NEVER_DONE);
   running = true;
   tasks.add(alarmLoop());
+  if (discover) tasks.add(discoverAlarms());
   co_await kj::Promise<void>(kj::NEVER_DONE);
 }
 
@@ -175,8 +223,16 @@ void AlarmSchedule::writeAlarmHint(std::string namespaceId, std::string objectId
 
 kj::Promise<void> AlarmSchedule::readAlarmHints(std::string namespaceId, uint32_t shard, uint64_t shardEpoch,
     std::string tenant) {
-  if (enabled() && alarmPublication) alarmPublication->take(std::move(namespaceId), shard, shardEpoch, std::move(tenant));
-  co_return;
+  if (alarmPublication) alarmPublication->take(std::move(namespaceId), shard, shardEpoch, std::move(tenant));
+  while (scan && !stopped && alarmHeld && alarmHeld(namespaceId, shard) == shardEpoch) {
+    try {
+      co_await scan(namespaceId, shard, shardEpoch);
+      co_return;
+    } catch (kj::Exception& error) {
+      taskFailed(kj::mv(error));
+    }
+    co_await timer.afterDelay(kj::SECONDS);
+  }
 }
 
 namespace {
