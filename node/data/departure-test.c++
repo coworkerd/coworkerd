@@ -5,7 +5,9 @@
 #include "locator-recovery.h"
 
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
+#include <sys/file.h>
 #include <fstream>
 #include <stdexcept>
 #include <unistd.h>
@@ -550,11 +552,25 @@ void persistedDeparture(kj::WaitScope& wait) {
   const auto& id = old.owner.nodeId;
   state::Bucket expected{state::integration::FORMAT, std::string(32, 'a')};
   bool owns = true;
-  auto open = [&] { return makeDepartureStore(path, expected, id, [&] { return owns; }); };
+  auto openDirectory = [&] { return KJ_SYSCALL_FD(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)); };
+  auto open = [&] { return makeDepartureStore(openDirectory(), expected, id, [&] { return owns; }); };
   reject([&] { open(); });
   save("cluster-id", std::string(32, 'b'));
   reject([&] { open(); });
   save("cluster-id", expected.clusterId);
+  {
+    auto registration = openDirectory();
+    KJ_SYSCALL(::flock(registration, LOCK_EX | LOCK_NB));
+    auto duplicate = [&] { return KJ_SYSCALL_FD(::fcntl(registration, F_DUPFD_CLOEXEC, 0)); };
+    {
+      auto disk = makeDepartureStore(duplicate(), expected, id, [&] { return owns; });
+      VoluntaryDepartureController controller(id, *disk);
+      controller.recover().wait(wait);
+      expect(controller.mayOpenOrOwnShard(), "registration and departure did not share the directory");
+    }
+    reject([&] { open(); });
+    reject([&] { makeDepartureStore(duplicate(), expected, id, [] { return false; }); });
+  }
   const std::string record("a\n\0b", 4);
   const Shard other{std::string(64, 'b'), 3};
   VoluntaryDepartureState original{true, true, true, {"write"}, {record, "root"}, {"deleted"},
@@ -627,7 +643,7 @@ void persistedDeparture(kj::WaitScope& wait) {
   // may escape, but the next process must see the extra obligation.
   {
     auto prior = readFile(file);
-    auto disk = makeDepartureStore(path, expected, id, [&] { return readFile(file) == prior; });
+    auto disk = makeDepartureStore(openDirectory(), expected, id, [&] { return readFile(file) == prior; });
     reject([&] { disk->update(id, [](auto& state) { state.pendingLiveUploads.insert("uncertain"); }).wait(wait); });
     original.pendingLiveUploads.insert("uncertain");
   }
@@ -668,11 +684,11 @@ void persistedDeparture(kj::WaitScope& wait) {
     reject([&] { disk->update(id, [](auto& s) { s.pendingLiveUploads.insert("late"); }).wait(wait); });
   }
   auto valid = readFile(file);
-  reject([&] { makeDepartureStore(path, expected, "other", [] { return true; })->load("other").wait(wait); });
+  reject([&] { makeDepartureStore(openDirectory(), expected, "other", [] { return true; })->load("other").wait(wait); });
   auto otherBucket = expected;
   otherBucket.clusterId[0] = 'b';
   save("cluster-id", otherBucket.clusterId);
-  reject([&] { makeDepartureStore(path, otherBucket, id, [] { return true; })->load(id).wait(wait); });
+  reject([&] { makeDepartureStore(openDirectory(), otherBucket, id, [] { return true; })->load(id).wait(wait); });
   save("cluster-id", expected.clusterId);
   // Check the wire-independent private format even for a valid digest.
   auto header = "COWDEP01\n" + expected.clusterId + "\n" + id + "\n";

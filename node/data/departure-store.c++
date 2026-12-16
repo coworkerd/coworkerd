@@ -94,13 +94,15 @@ State decode(const std::string& header, std::string_view input) {
 // the replacement. The directory lock also excludes a second instance.
 class LocalDeparture final: public VoluntaryDepartureStore {
 public:
-  LocalDeparture(const std::filesystem::path& path, state::Bucket bucket,
+  LocalDeparture(kj::AutoCloseFd directory, state::Bucket bucket,
       std::string id, std::function<bool()> owns)
-      : root(kj::newDiskDirectory(KJ_SYSCALL_FD(::open(path.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)))),
+      : root(kj::newDiskDirectory(kj::mv(directory))),
         cluster(std::move(bucket.clusterId)), node(std::move(id)), owns(std::move(owns)),
         header("COWDEP01\n" + cluster + "\n" + node + "\n") {
     KJ_REQUIRE(bucket.format == state::integration::FORMAT && cluster.size() == 32 &&
         cluster.find_first_not_of("0123456789abcdef") == cluster.npos && nodeIdName(node) && this->owns);
+    // The duplicate shares the existing lock. A separate open must fail
+    // here. Close the duplicate on destruction without unlocking the fence.
     KJ_SYSCALL(::flock(fd(), LOCK_EX | LOCK_NB));
     verify();
   }
@@ -193,9 +195,9 @@ private:
 
 }  // namespace
 
-std::unique_ptr<VoluntaryDepartureStore> makeDepartureStore(std::filesystem::path directory,
+std::unique_ptr<VoluntaryDepartureStore> makeDepartureStore(kj::AutoCloseFd directory,
     state::Bucket expected, std::string nodeId, std::function<bool()> owns) {
-  return std::make_unique<LocalDeparture>(directory, std::move(expected), std::move(nodeId), std::move(owns));
+  return std::make_unique<LocalDeparture>(kj::mv(directory), std::move(expected), std::move(nodeId), std::move(owns));
 }
 
 }  // namespace coworkerd::data

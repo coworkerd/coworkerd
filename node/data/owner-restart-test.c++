@@ -9,10 +9,15 @@
 #include "../durable-shards.h"
 #include <iostream>
 
+#include <fcntl.h>
 #include <fstream>
 
 namespace coworkerd::data {
 namespace {
+
+kj::AutoCloseFd openIdentity(const std::filesystem::path& path) {
+  return KJ_SYSCALL_FD(::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+}
 
 // The fixture supplies both local registration receipts. Read the newest
 // registration, retirement, terms, locator, cuts and logs from the bucket.
@@ -305,7 +310,7 @@ std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
               [](const ObjectListing& listing) -> kj::Promise<std::vector<RestartMark>> {
             return readRestartMarks(listing);
           }), directory(objects, members),
-          disk(makeDepartureStore(identity, bucket, "owner", [] { return true; })),
+          disk(makeDepartureStore(openIdentity(identity), bucket, "owner", [] { return true; })),
           admission("owner", *disk) {}
   };
   auto identity = stack / "identity";
@@ -383,7 +388,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
   auto identity = stack / "identity";
   KJ_REQUIRE(std::filesystem::create_directory(identity));
   std::ofstream(identity / "cluster-id") << bucket.clusterId;
-  auto disk = makeDepartureStore(identity, bucket, "owner", [&] { return grant.live(); });
+  auto disk = makeDepartureStore(openIdentity(identity), bucket, "owner", [&] { return grant.live(); });
   VoluntaryDepartureController admission("owner", *disk);
   admission.recover().wait(wait);
   auto store = grant.terms({});
