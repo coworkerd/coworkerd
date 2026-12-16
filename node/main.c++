@@ -15326,8 +15326,8 @@ int run(Launch launch) {
       deployment = state.get();
       desiredState = kj::mv(state);
     } else {
-      desiredState = coworkerd::newDesiredState(settings, manifestPath,
-          io.provider->getNetwork(), timer, *headerTable, serverConfig.processPool.threadedDurableTestStorage);
+      desiredState = coworkerd::newFileDesiredState(settings, manifestPath,
+          serverConfig.processPool.threadedDurableTestStorage);
       tenantView.onQuota(enqueueQuota);
       desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
           uint64_t revision, bool known) {
