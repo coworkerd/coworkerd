@@ -16,12 +16,12 @@ test('settle competing proposals before control admission and serve only the sco
   const dir = await mkdtemp(join(tmpdir(), 'tool-init-'));
   const path = join(dir, 'proposal');
   const competing = join(dir, 'competitor');
-  let replaceAfterRead, unreadable;
+  let replaceAfterRead, unreadable, beforeRead;
   let probeFault;
   const probePrefix = 'members/checker/probe/';
   const objects = new Map();
   const writes = [], requests = [];
-  let delayed;
+  let delayed, trials = 0, rejectTrial = false;
   let failure;
   const server = createServer(async (req, res) => {
     try {
@@ -43,12 +43,37 @@ test('settle competing proposals before control admission and serve only the sco
       if (key === unreadable) return reply(403, '<Error><Code>AccessDenied</Code></Error>');
       if (listing) {
         const prefix = url.searchParams.get('prefix');
+        if (prefix === 'nodes/' && url.searchParams.get('delimiter') === '/')
+          return reply(200, '<ListBucketResult><IsTruncated>false</IsTruncated>' +
+            '<CommonPrefixes><Prefix>nodes/fixture/</Prefix></CommonPrefixes></ListBucketResult>');
         if (prefix === 'members/' && probeFault === 'before-create') objects.set(marker, json(other));
         const after = url.searchParams.get('start-after') ?? '';
-        const entries = [...objects].filter(([k]) => k.startsWith(prefix) && k > after).sort()
+        const all = [...objects].filter(([k]) => k.startsWith(prefix) && k > after).sort();
+        const page = prefix === 'credentials/a/' || prefix === 'tenant-ids/';
+        const token = url.searchParams.get('continuation-token');
+        const offset = token ? Number(token.split(':')[0]) : 0;
+        if (token) assert.equal(token, offset + ':+/&=');
+        const next = page ? Math.min(all.length, offset + 1) : all.length;
+        const more = next < all.length;
+        const tail = more ? '<NextContinuationToken>' + next + ':+/&amp;=</NextContinuationToken>' : '';
+        const entries = all.slice(offset, next)
           .map(([k, v]) => '<Contents><Key>' + k + '</Key><Size>' + v.length + '</Size><LastModified>' +
             new Date().toISOString() + '</LastModified></Contents>').join('');
-        return reply(200, '<ListBucketResult><IsTruncated>false</IsTruncated>' + entries + '</ListBucketResult>');
+        return reply(200, '<ListBucketResult><IsTruncated>' + more + '</IsTruncated>' + tail + entries + '</ListBucketResult>');
+      }
+      if (req.method === 'POST' && req.url === '/__coworkerd/trial-load') {
+        trials++;
+        const [header, edit] = Buffer.concat(chunks).toString().split('\n').map(JSON.parse);
+        assert.equal(header.workerId, 'a/app');
+        const active = edit.workers.app.active;
+        assert.equal(active.versionId, 'v');
+        assert.equal(edit.workers.app.routes[0].pathPrefix, '/a/');
+        assert.ok(!objects.has('tenants/a/manifest/00000000000000000003'));
+        const revision = String(header.revision);
+        assert.equal(revision, '2');
+        return reply(200, JSON.stringify({ nodeId: 'fixture', workerId: header.workerId,
+          versionId: 'v', definitionHash: active.definitionHash, requestedRevision: revision, viewRevision: revision,
+          ok: !rejectTrial, ...(rejectTrial ? { category: 'STARTUP', message: 'bad module', processId: 'private' } : {}) }));
       }
       if (req.method === 'PUT') {
         const value = Buffer.concat(chunks);
@@ -83,6 +108,7 @@ test('settle competing proposals before control admission and serve only the sco
         return reply(200);
       }
       assert.ok(req.method === 'GET' || req.method === 'HEAD');
+      if (req.method === 'GET') beforeRead?.(key);
       if (!objects.has(key)) return reply(404, '<Error><Code>NoSuchKey</Code></Error>');
       const stored = objects.get(key);
       if (key === marker && replaceAfterRead) {
@@ -309,8 +335,137 @@ test('settle competing proposals before control admission and serve only the sco
     await request('GET', 'tenants/a', 'invalid', undefined, 401);
     const listed = await request('GET', 'tenants/a/credentials?limit=1', admin);
     assert.equal(listed.credentials[0].keyId, key.keyId);
+    await writeFile(join(dir, 'cowctl.json'), JSON.stringify({ tenant: 'a', controlPlane: new URL(url).origin }));
+    const invoke = async (token, ...args) => (await run(process.execPath, [process.argv[4], ...args], {
+      cwd: dir, timeout: 5000, env: { COWCTL_TOKEN: token, HOME: dir },
+    })).stdout;
+    const another = await request('POST', 'tenants/a/credentials', admin, { description: 'second' });
+    const expected = [key.keyId, another.keyId].sort();
+    const page = JSON.parse(await invoke(admin, 'credential', 'list', '--json', '--limit', '1'));
+    assert.equal(page.cursor, '1:+/&=');
+    assert.equal(page.tenant, 'a');
+    assert.deepEqual(page.credentials.map(k => k.keyId), expected.slice(0, 1));
+    const next = JSON.parse(await invoke(admin, 'credential', 'list', '--json', '--cursor', page.cursor));
+    assert.equal(next.cursor, '');
+    assert.deepEqual(next.credentials.map(k => k.keyId), expected.slice(1));
+    const all = await invoke(admin, 'credential', 'list');
+    assert.deepEqual(all.trim().split('\n').map(line => line.slice(0, 16)), expected);
+    assert.ok(!all.includes(key.credential) && !all.includes(another.credential));
+    const one = JSON.parse(await invoke(admin, 'tenant', 'list', '--limit', '1', '--json'));
+    assert.equal(one.cursor, '1:+/&=');
+    assert.deepEqual(one.tenants.map(t => t.id), ['a']);
+    const tenants = await invoke(admin, 'tenant', 'list');
+    assert.match(tenants, /^idle\s+active/m);
+    const ownLookup = JSON.parse(await invoke(key.credential, 'tenant', 'get', 'a', '--json'));
+    assert.equal(ownLookup.tenant.id, 'a');
+    await assert.rejects(invoke(key.credential, 'credential', 'list'), e => e.code === 1 && /FORBIDDEN/.test(e.stderr));
+    const now = Date.now();
+    const nodeId = 'fixture', tenantId = 'a';
+    const at = back => new Date(now - back * 3600000).toISOString().slice(0, 13);
+    const share = 'nodes/fixture/usage-rows/a/' + at(2) + '/';
+    const cutoff = 'nodes/fixture/usage-retention/' + at(1);
+    function row(back, revision, requests) {
+      const hour = at(back);
+      const name = 'nodes/fixture/usage-rows/a/' + hour + '/' + String(revision).padStart(20, '0');
+      objects.set(name, Buffer.from(JSON.stringify({ format: 1, nodeId, tenantId, hour,
+        revision: String(revision), requests: String(requests), cpuMs: 0, isolateMs: 0, logLines: '0', egressBytes: '0' })));
+      return name;
+    }
+    const usage = 'tenants/a/usage';
+    row(1, 1, 4);
+    for (const state of ['success', 'missing', 'detail', 'expired']) {
+      for (const name of objects.keys()) if (name.startsWith(share)) objects.delete(name);
+      let revision = 6, highest = row(2, revision, revision);
+      beforeRead = name => {
+        if (!name.startsWith(share)) return;
+        assert.equal(name, highest);
+        if (state === 'success' && revision === 8) return;
+        ++revision;
+        highest = row(2, revision, revision);
+        objects.delete(name);
+        if (state === 'expired' && revision === 9) objects.set(cutoff, json({ format: proposal.format }));
+      };
+      requests.length = 0;
+      const reply = await request('GET', state === 'detail' ? 'tenants/a' : usage,
+        key.credential, undefined, state === 'missing' ? 503 : 200);
+      beforeRead = undefined;
+      assert.equal(requests.filter(k => k === 'LIST ' + share).length, 2);
+      assert.equal(requests.filter(k => k.startsWith('GET ' + share)).length, 3);
+      if (state === 'success') {
+        assert.deepEqual(reply.rows.map(r => r.requests), [8, 4]);
+        assert.equal(reply.total.requests, 12);
+      } else if (state === 'missing') {
+        assert.equal(reply.code, 'STORAGE_UNAVAILABLE');
+        assert.ok(!('rows' in reply || 'total' in reply));
+      } else if (state === 'detail') {
+        assert.equal(reply.usageLast24h, null);
+      } else {
+        assert.deepEqual(reply.rows.map(r => r.requests), [4]);
+        assert.equal(reply.total.requests, 4);
+      }
+    }
+    objects.delete(cutoff);
+    for (const name of objects.keys()) if (name.startsWith('nodes/fixture/usage-rows/')) objects.delete(name);
     const patched = await request('PATCH', 'tenants/a', admin, { hostnames: ['one.test'] });
     assert.equal(patched.revision, '2');
+    const epoch = '00000000000000000001';
+    objects.set('members/fixture/' + epoch, Buffer.from(JSON.stringify({
+      nodeId: 'fixture', address: '127.0.0.1:' + server.address().port, epoch: '1', state: 'active', instance: 'one',
+      startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(), durableProcesses: 0,
+      peerCapabilities: '0', interNodeGeneration: 0,
+    })));
+    const source = 'export default {}';
+    const manifest = { compatibilityDate: '2025-01-01', workers: [{ workerId: 'app', activeVersion: 'v',
+      versions: [{ versionId: 'v', mainModule: 'entry', contentHash: createHash('sha256').update(source).digest('hex') }] }],
+      routes: [{ workerId: 'app', pathPrefix: '/a', host: '*' }] };
+    await mkdir(join(dir, 'app', 'v'), { recursive: true });
+    await writeFile(join(dir, 'app', 'v', 'entry'), source);
+    await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest));
+    await run('tar', ['--format=ustar', '-cf', 'pkg.tar', 'manifest.json', 'app/v/entry'],
+      { cwd: dir, env: { ...process.env, COPYFILE_DISABLE: '1' }, signal: t.signal });
+    const tar = await readFile(join(dir, 'pkg.tar'));
+    const put = async (tenant, query, input, status) => {
+      const res = await fetch(url + 'tenants/' + tenant + '/workers/app/versions/v' + query,
+        { method: 'PUT', headers: { authorization: 'Bearer ' + key.credential }, body: input,
+          signal: AbortSignal.timeout(5000) });
+      const value = await res.json();
+      assert.equal(res.status, status, value.code + ' ' + value.reason);
+      return value;
+    };
+    const startWrites = writes.length;
+    await put('idle', '?activate=true', tar, 403);
+    await put('a', '?activate=other', tar, 400);
+    await put('a', '?activate=true', tar.subarray(0, 200), 400);
+    await put('a', '', tar, 400);
+    assert.equal(trials, 0);
+    assert.equal(writes.length, startWrites);
+    rejectTrial = true;
+    const refused = await put('a', '?activate=true', tar, 422);
+    assert.deepEqual(refused, { code: 'LOAD_FAILED', reason: 'node rejected the proposed Worker',
+      category: 'STARTUP', message: 'bad module' });
+    assert.equal(trials, 1);
+    assert.equal((await request('GET', 'tenants/a', key.credential)).counts.workers, 0);
+    rejectTrial = false;
+    const uploaded = await put('a', '?activate=true', tar, 200);
+    assert.equal(trials, 2);
+    assert.equal(uploaded.revision, '3');
+    assert.equal(uploaded.activated, true);
+    assert.equal(uploaded.files, 2);
+    const checkPosition = ({ change }) => {
+      const notice = objects.get('cluster/changes/' + change.writer + '/' + change.sequence.padStart(20, '0'));
+      assert.deepEqual(JSON.parse(notice).revisions, { a: '3' });
+    };
+    checkPosition(uploaded);
+    assert.equal((await request('GET', 'tenants/a', key.credential)).counts.workers, 1);
+    const activate = 'tenants/a/workers/app/versions/v:activate';
+    await request('POST', activate.replace('/a/', '/idle/'), key.credential, {}, 403);
+    const repaired = await request('POST', activate, key.credential, {});
+    assert.equal(repaired.unchanged, true);
+    assert.equal(repaired.revision, '3');
+    assert.notDeepEqual(repaired.change, uploaded.change);
+    checkPosition(repaired);
+    assert.equal(trials, 2);
+    assert.ok(!objects.has('tenants/a/manifest/00000000000000000004'));
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
     const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));

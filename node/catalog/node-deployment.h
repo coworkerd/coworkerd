@@ -88,9 +88,6 @@ public:
   void onApplied(std::function<void()> callback) override {
     KJ_REQUIRE(!callback, "catalog changes use the runtime update queue");
   }
-  void onTenants(TenantSink callback) override {
-    KJ_REQUIRE(!callback, "no global tenant publication");
-  }
   void reload() override { KJ_FAIL_REQUIRE("reload requires a file deployment"); }
   kj::Promise<void> refresh() override { KJ_FAIL_REQUIRE("catalog trial requires a tenant revision"); }
   std::shared_ptr<const VersionDefinition> find(const VersionPin&, std::string& reason) const override {

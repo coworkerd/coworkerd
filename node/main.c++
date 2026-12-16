@@ -1,7 +1,10 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
 #include "catalog/gateway-ingress.h"
+#include "catalog/node-admission.h"
 #include "catalog/node-deployment.h"
+#include "catalog/registration-fence.h"
+#include "catalog/usage-fence.h"
 #include "catalog/trial-input.h"
 #include "catalog/worker-loads.h"
 #include "data/active-root.h"
@@ -123,6 +126,7 @@
 #include <strings.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <set>
 #include <string>
@@ -15163,6 +15167,31 @@ public:
   ServerCore* server = nullptr;
 };
 
+// Until the data plane supplies its departure controller, admit only a
+// directory with no departure record. Never treat an unreadable record as
+// permission to rejoin or overwrite one on behalf of a leaving node.
+class NoDeparture final: public coworkerd::data::VoluntaryDepartureStore {
+  using State = coworkerd::data::VoluntaryDepartureState;
+public:
+  NoDeparture(const std::filesystem::path& directory, std::string node)
+      : path(directory / "node-departure"), node(std::move(node)) {}
+
+  kj::Promise<std::optional<State>> load(std::string id) override {
+    struct stat info;
+    KJ_REQUIRE(id == node && ::lstat(path.c_str(), &info) < 0 && errno == ENOENT,
+        "cannot exclude a prior departure");
+    co_return std::nullopt;
+  }
+
+  kj::Promise<State> update(std::string, std::function<void(State&)>) override {
+    KJ_FAIL_REQUIRE("departure controller unavailable");
+  }
+
+private:
+  const std::filesystem::path path;
+  const std::string node;
+};
+
 int run(Launch launch) {
   KJ_REQUIRE(shutdownSignals != nullptr);
   auto io = kj::setupAsyncIo();
@@ -15241,6 +15270,14 @@ int run(Launch launch) {
     std::cout << "[server] {\"event\":\"peer-auth\",\"enabled\":false,\"warning\":\"peer connections are not authenticated: "
                  "whoever reaches this Server's peer address can open calls on it; set peerAuth.keyFile (the cluster key)\"}" << std::endl;
   }
+  namespace catalog = coworkerd::catalog;
+  // Membership retains the admission callbacks through its last operation.
+  std::optional<coworkerd::ObjectStore> objects;
+  std::optional<catalog::NodeBinding<coworkerd::ObjectStore>> binding;
+  auto admissionStop = kj::newPromiseAndFulfiller<int>();
+  std::optional<catalog::RegistrationFence> registration;
+  std::unique_ptr<coworkerd::data::VoluntaryDepartureStore> departures;
+  std::optional<catalog::NodeAdmission> admission;
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
       io.provider->getNetwork(), timer, *headerTable, serverConfig.desiredState.objectStore);
@@ -15316,10 +15353,7 @@ int run(Launch launch) {
   std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
       serverConfig.membership.advertisedAddress, serverConfig.desiredState.objectStore.endpoint};
   for (const auto& [peerId, address] : serverConfig.peers) ownEndpoints.push_back(address);
-  namespace catalog = coworkerd::catalog;
   using Deployment = catalog::NodeDeployment<coworkerd::ObjectStore>;
-  std::optional<coworkerd::ObjectStore> objects;
-  std::optional<catalog::NodeBinding<coworkerd::ObjectStore>> binding;
   // The catalog and durable dispatch must observe the very same
   // namespace deletions until both the log and the catalog stop.
   auto revocations = std::make_shared<coworkerd::data::NamespaceRevocations>();
@@ -15328,8 +15362,10 @@ int run(Launch launch) {
   coworkerd::UsageSources sources{[&runtime]() { return runtime.takeCpuUsage(); },
       [&runtime]() { return runtime.residentIsolatesByTenant(); },
       [&io]() { return coworkerd::WorkerdOutput::tenantLines(*io.lowLevelProvider); }};
-  catalog::UsageDriver tenantUsage(serverConfig.membership, serverConfig.usage, std::move(sources),
-      timer, []() { return wallTimeMsForTest(); });
+  using WriterFence = catalog::UsageFence<coworkerd::ObjectStore>;
+  std::optional<WriterFence> usageFence;
+  std::unique_ptr<WriterFence::Ledger> writer;
+  std::optional<catalog::UsageDriver> usage;
   kj::Own<coworkerd::DesiredState> desiredState;
   Deployment* deployment = nullptr;
   bool shuttingDown = false;
@@ -15337,6 +15373,7 @@ int run(Launch launch) {
   std::optional<coworkerd::ObjectStore> rootStore;
   std::optional<coworkerd::DurableRootGuard> rootGuard;
   auto shutdown = shutdownSignals->next(io.unixEventPort)
+      .exclusiveJoin(kj::mv(admissionStop.promise))
       .then([&shuttingDown](int signal) { shuttingDown = true; return signal; }).fork();
   try {
     const auto& settings = serverConfig.desiredState;
@@ -15347,6 +15384,36 @@ int run(Launch launch) {
           .exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
       if (shuttingDown) return 0;
     }
+    auto wallMs = []() { return wallTimeMsForTest(); };
+    if (serverConfig.membership.backend == "objectStore") {
+      const auto& local = binding->member();
+      const auto& bucket = binding->checked();
+      const auto& view = membership->view();
+      // §11 assigns this id to one non-copied directory. The registration
+      // and usage locks exclude other processes there. Setup ends before
+      // admission and no running 0.7 tool can register features.
+      registration.emplace(stackDirectory, bucket, local, view.instance,
+          [&view, instance = view.instance]() { return !view.identityTaken && view.instance == instance; });
+      auto owns = [&registration]() { return registration->owns(); };
+      departures = std::make_unique<NoDeparture>(stackDirectory, local.memberId);
+      admission.emplace(catalog::nodeAdmission(stackDirectory, bucket, local, view.instance,
+          *departures, *registration, owns, [&admissionStop]() {
+        if (admissionStop.fulfiller->isWaiting()) admissionStop.fulfiller->fulfill(int(SIGTERM));
+      }));
+      membership->installEpochAdmission(admission->membership);
+
+      // This format has no legacy hourly totals. The journal still has to
+      // exclude every unsettled mutation before opening the row writer.
+      usageFence.emplace(*objects, stackDirectory, bucket, local.memberId, owns, true);
+      auto open = usageFence->open(wallMs(), serverConfig.usage.retentionHours)
+          .then([&writer](std::unique_ptr<WriterFence::Ledger> ready) { writer = std::move(ready); });
+      open.exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
+      if (shuttingDown) return 0;
+      usage.emplace(*writer, serverConfig.usage, std::move(sources), timer, wallMs);
+    } else {
+      usage.emplace(serverConfig.membership, serverConfig.usage, std::move(sources), timer, wallMs);
+    }
+    auto& tenantUsage = *usage;
     if (settings.backend == "objectStore") {
       auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
           "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
@@ -15357,14 +15424,8 @@ int run(Launch launch) {
       deployment = state.get();
       desiredState = kj::mv(state);
     } else {
-      desiredState = coworkerd::newDesiredState(settings, manifestPath,
-          io.provider->getNetwork(), timer, *headerTable, serverConfig.processPool.threadedDurableTestStorage);
-      tenantView.onQuota(enqueueQuota);
-      desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
-          uint64_t revision, bool known) {
-        tenantView.update(records, revision, known);
-        return tenantView.ingressView();
-      });
+      desiredState = coworkerd::newFileDesiredState(settings, manifestPath,
+          serverConfig.processPool.threadedDurableTestStorage);
     }
     desiredState->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (!shuttingDown && !deployment && serverConfig.membership.backend == "objectStore" &&
