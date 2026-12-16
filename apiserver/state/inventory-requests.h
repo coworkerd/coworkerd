@@ -2,6 +2,7 @@
 
 #include "bucket-maintenance.h"
 #include "bucket-usage.h"
+#include "list-query.h"
 #include "tenant-response.h"
 
 #include <charconv>
@@ -28,27 +29,17 @@ public:
 
   // One administrative page. The consumer retains the continuation
   // history across HTTP calls, including empty intermediate pages.
-  kj::Promise<ApiAnswer> list(Caller caller, Query query) {
+  kj::Promise<ApiAnswer> list(Caller caller, std::string rawQuery) {
     if (!caller.admin) co_return forbidden();
-    std::optional<std::string> limit;
-    std::string cursor;
-    for (auto& [name, value]: query) {
-      if (name == "limit") {
-        uint64_t n;
-        if (!number(value, n) || !n || n > 1000) co_return invalid();
-        limit = std::move(value);
-      } else if (name == "cursor") {
-        cursor = std::move(value);
-      } else {
-        co_return invalid();
-      }
-    }
+    auto query = listQuery(rawQuery);
+    if (!query) co_return invalid();
     try {
       writer.requireReady();
       co_await writer.check();
       Source source(storage, writer.reader.names.tenants, maintenance.jobs);
       TenantInventory inventory(source, 1000);
-      auto body = co_await tenantListJson(inventory, InventoryAdmin{}, std::move(limit), std::move(cursor));
+      auto body = co_await tenantListJson(inventory, InventoryAdmin{}, std::to_string(query->limit),
+          std::move(query->cursor));
       if (writer.isStopped()) co_return unavailable();
       co_return ApiAnswer::ok(std::move(body));
     } catch (const kj::Exception&) {

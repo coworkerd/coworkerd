@@ -88,7 +88,7 @@ void roundTrip(kj::WaitScope& wait) {
   auto revoked = r.authenticate(wait, presented, 13);
   check(!revoked.caller && revoked.refusal.status == 401 && revoked.refusal.reason == missing.refusal.reason,
       "revocation not applied");
-  auto page = r.api.list(admin, "a", 10, {}).wait(wait);
+  auto page = r.api.list(admin, "a", "limit=10").wait(wait);
   check(page.status == 200 && page.body == R"({"tenant":"a","credentials":[{"keyId":)" + json::quote(token.keyId) +
       R"(,"scope":"tenant:a","description":"test","createdAtUnixMs":10,"expiresAtUnixMs":9007199254740993,)"
       R"("revokedAtUnixMs":11}],"cursor":""})", "wrong public credential fields");
@@ -101,10 +101,10 @@ void scope(kj::WaitScope& wait) {
   auto before = o.data;
   o.events.clear();
   check(r.api.create(owner, "a", "", 10).wait(wait).status == 403 &&
-      r.api.list(owner, "a", 1, {}).wait(wait).status == 403 &&
+      r.api.list(owner, "a", "limit=1").wait(wait).status == 403 &&
       r.api.revoke(neighbor, "a", token.keyId, 11).wait(wait).status == 403 &&
       r.api.create(admin, "default", "", 10).wait(wait).status == 403 &&
-      r.api.list(admin, "default", 1, {}).wait(wait).status == 403 &&
+      r.api.list(admin, "default", "limit=1").wait(wait).status == 403 &&
       r.api.revoke(admin, "default", token.keyId, 11).wait(wait).status == 403, "credential scope");
   for (auto body: {"[]", "{", R"({"other":1})", R"({"description":1})", R"({"expiresAtUnixMs":10})",
       R"({"description":"a","description":"b"})", R"({"expiresAtUnixMs":11,"expiresAtUnixMs":12})",
@@ -112,8 +112,8 @@ void scope(kj::WaitScope& wait) {
     check(r.api.create(admin, "a", body, 10).wait(wait).status == 400, "accepted invalid fields");
   check(r.api.create(admin, "a", "{\"description\":\"" + std::string(201, 'a') + "\"}", 10).wait(wait).status == 400 &&
       r.api.create(admin, "a/b", "", 10).wait(wait).status == 400 &&
-      r.api.list(admin, "a", 0, {}).wait(wait).status == 400 &&
-      r.api.list(admin, "a", 1001, {}).wait(wait).status == 400 &&
+      r.api.list(admin, "a", "limit=0").wait(wait).status == 400 &&
+      r.api.list(admin, "a", "limit=1001").wait(wait).status == 400 &&
       r.api.revoke(admin, "a", "x", 11).wait(wait).status == 400 && o.events.empty(), "late input validation");
   check(r.api.create(admin, "absent", "", 10).wait(wait).status == 404 &&
       r.api.revoke(admin, "aa", token.keyId, 11).wait(wait).status == 404 &&
@@ -145,12 +145,14 @@ void pages(kj::WaitScope& wait) {
     }
     return page;
   };
-  auto start = r.api.list(admin, "a", 1, {}).wait(wait);
+  check(r.api.list(admin, "a", "cursor=&cursor=x").wait(wait).status == 400 && o.events.empty(),
+      "duplicate credential cursor");
+  auto start = r.api.list(admin, "a", "limit=1").wait(wait);
   check(start.status == 200 && start.body == R"({"tenant":"a","credentials":[],"cursor":"a +/"})" &&
       !o.count("get " + name), "dropped empty intermediate page");
-  auto bad = r.api.list(admin, "a", 1, "again").wait(wait);
+  auto bad = r.api.list(admin, "a", "limit=1&cursor=again").wait(wait);
   check(bad.status == 503 && bad.body.empty() && !o.count("get " + name), "used repeated credential page");
-  auto end = r.api.list(admin, "a", 1, "a +/").wait(wait);
+  auto end = r.api.list(admin, "a", "limit=1&cursor=a+%2B%2F").wait(wait);
   check(end.status == 200 && end.body.find(token.keyId) != std::string::npos && end.body.ends_with(R"(,"cursor":""})") &&
       o.count("get " + name) == 1, "lost resumed credential page");
 }
@@ -178,7 +180,7 @@ void controlState(kj::WaitScope& wait) {
       current.status = "deleting";
       o.seed(current);
       check(r.api.create(admin, "a", "", 12).wait(wait).status == 409 &&
-          r.api.list(admin, "a", 1, {}).wait(wait).status == 409 &&
+          r.api.list(admin, "a", "limit=1").wait(wait).status == 409 &&
           r.api.revoke(admin, "a", token.keyId, 12).wait(wait).status == 409,
           "credential management accepted a closing tenant");
     } else {
@@ -224,7 +226,7 @@ void interruptions(kj::WaitScope& wait) {
         if (fault == 5) close();
         else r.writer.stop();
       };
-      auto answer = r.api.list(admin, "a", 10, {}).wait(wait);
+      auto answer = r.api.list(admin, "a", "limit=10").wait(wait);
       check(answer.status == (fault == 5 ? 409 : 503) && answer.body.empty(), "listed after closure");
     } else if (fault == 7) {
       o.beforeCreate = [&](auto k) {

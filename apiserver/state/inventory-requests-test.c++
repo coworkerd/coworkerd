@@ -72,8 +72,13 @@ void listing(kj::WaitScope& wait) {
   auto& o = s.objects;
   check(s.api.list(owner, {}).wait(wait).status == 403, "listed tenants without admin");
   for (auto bad: {"", "1x", "+1", "-1", "0", "1001", "18446744073709551616"})
-    check(s.api.list(admin, {{"limit", bad}}).wait(wait).status == 400, "bad tenant limit");
-  check(s.api.list(admin, {{"offset", "2"}}).wait(wait).status == 400 && o.events.empty(), "bad page accessed store");
+    check(s.api.list(admin, std::string("limit=") + bad).wait(wait).status == 400, "bad tenant limit");
+  check(s.api.list(admin, "offset=2").wait(wait).status == 400 && o.events.empty(), "bad page accessed store");
+  for (auto bad: {"limit=2&%6cimit=1", "cursor=&cursor=q", "cursor", "cursor=%", "cursor=bad%0x",
+           "cursor=%00", "cursor=%FF", "limit=1%00", "cursor%00=x"})
+    check(s.api.list(admin, bad).wait(wait).status == 400 && o.events.empty(), "malformed page query");
+  auto parsed = listQuery("&%63ursor=a+%2B%26%3D%252F=%2F&&limit=7&");
+  check(parsed && parsed->limit == 7 && parsed->cursor == "a +&=%2F=/", "changed opaque cursor");
   unsigned calls = 0;
   o.listing = [&](auto prefix, auto limit, auto token) -> std::optional<ObjectListingPage> {
     if (prefix != tenantIdsPrefix()) return {};
@@ -87,12 +92,12 @@ void listing(kj::WaitScope& wait) {
     return ObjectListingPage{{{key(TenantIdKey{"a", false})}}};
   };
   for (int attempt = 0; attempt < 2; ++attempt) {
-    auto first = s.api.list(admin, {{"limit", "1"}}).wait(wait);
+    auto first = s.api.list(admin, "limit=%31").wait(wait);
     check(first.status == 200 && first.body == R"({"tenants":[],"cursor":"a +/"})", "lost empty page");
-    auto next = s.api.list(admin, {{"cursor", "a +/"}}).wait(wait);
+    auto next = s.api.list(admin, "cursor=a%20%2B%2F").wait(wait);
     check(next.status == 200 && next.body.ends_with(R"(],"cursor":""})") &&
         next.body.find(R"("note":"note-a")") != next.body.npos, "incorrect tenant page");
-    auto bad = s.api.list(admin, {{"cursor", "again"}, {"limit", "1000"}}).wait(wait);
+    auto bad = s.api.list(admin, "cursor=again&limit=1000").wait(wait);
     check(bad.status == 503 && bad.body.empty() && !s.touched("get " + key(TenantIdKey{"aa", true})),
         "acted on repeated cursor");
   }

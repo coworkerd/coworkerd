@@ -2,6 +2,7 @@
 
 #include "../control.h"
 #include "bucket-writer.h"
+#include "list-query.h"
 #include "state/number-tokens.h"
 #include "support.h"
 
@@ -89,13 +90,14 @@ public:
     }
   }
 
-  kj::Promise<ApiAnswer> list(Caller caller, std::string id, uint32_t limit, std::string cursor) {
+  kj::Promise<ApiAnswer> list(Caller caller, std::string id, std::string rawQuery) {
     if (!caller.admin || id == DEFAULT_TENANT) co_return forbidden();
-    if (!state::validTenantId(id) || !limit || limit > 1000) co_return invalid();
+    auto query = listQuery(rawQuery);
+    if (!state::validTenantId(id) || !query) co_return invalid();
     try {
       if (auto error = co_await requireActive(id)) co_return std::move(*error);
-      CredentialScan scan(keys, id, std::move(cursor));
-      auto page = co_await scan.next(limit);
+      CredentialScan scan(keys, id, std::move(query->cursor));
+      auto page = co_await scan.next(query->limit);
       if (writer.isStopped()) co_return offline();
       std::string out = R"({"tenant":)" + json::quote(id) + R"(,"credentials":[)";
       for (const auto& record: page.entries) {
