@@ -182,9 +182,8 @@ JSON
   exec coworkerd --config "$config"
 }
 
-apiserver() {
-  load_token
-  load_admin
+# The API and the deployment tool use the same control.pathRouting setting.
+control_config() {
   local config=${COWORKERD_CONFIG:-}
   mkdir -p "$STACK"
   if [[ -z $config ]]; then
@@ -214,7 +213,14 @@ apiserver() {
 JSON
     mv "$config.next" "$config"
   fi
-  exec coworkerd-apiserver --config "$config"
+  export COWORKERD_CONFIG="$config"
+}
+
+apiserver() {
+  load_token
+  load_admin
+  control_config
+  exec coworkerd-apiserver --config "$COWORKERD_CONFIG"
 }
 
 # The credentials of the cluster: see `secrets` in the header. Prints one line per step; never a value.
@@ -484,6 +490,9 @@ tool() {
   # The secrets key: `tool secret put` seals the value with it.
   if [[ -z ${COWORKERD_SECRETS_KEY_FILE:-} && -s $SECRETS/secrets-key.json ]]; then
     export COWORKERD_SECRETS_KEY_FILE=$SECRETS/secrets-key.json
+  fi
+  if [[ ${1:-} == apply || ${1:-} == upsert ]]; then
+    control_config
   fi
   # The desired state and the members (the trial loads go to the live ones) are the object store's.
   exec coworkerd-apiserver tool "$@"

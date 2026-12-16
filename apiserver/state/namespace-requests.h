@@ -106,7 +106,8 @@ kj::Promise<NamespaceAnswer> readTenantNamespaces(BucketWriter<Objects>& writer,
     if (worker) project(head->workers.at(*worker).namespaces);
     else project(head->databases);
     if (!name) co_return NamespaceAnswer{ApiAnswer::ok(std::move(body))};
-    if (!selected) co_return NamespaceAnswer{ApiAnswer::error(404, "NOT_FOUND", "no such namespace")};
+    if (!selected || selected->status == "restoring")
+      co_return NamespaceAnswer{ApiAnswer::error(404, "NOT_FOUND", "no such namespace")};
     std::optional<std::string> active;
     if (!closing && selected->status == "active") {
       auto kind = worker ? Record::CLASS : Record::DATABASE;
@@ -118,6 +119,57 @@ kj::Promise<NamespaceAnswer> readTenantNamespaces(BucketWriter<Objects>& writer,
     co_return NamespaceAnswer{ApiAnswer::ok(body + "}"), std::move(active)};
   } catch (const kj::Exception&) {
     co_return NamespaceAnswer{ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot read tenant namespaces")};
+  }
+}
+
+// D1 fixes the object and database number from the source namespace (§9).
+// A repack of the same image must leave the bookmark unchanged.
+inline std::string databaseBookmark(const std::string& source, const state::RestorePosition& point) {
+  return "cwk2_" + source + "." + std::to_string(point.through) + "." +
+      std::to_string(point.checksum) + "." + point.imageSha256;
+}
+
+// A reservation and its receipt live in the tenant, even after a restart.
+// A receipt survives pruning and deletion of the source. Never open it here.
+template <typename Objects>
+kj::Promise<ApiAnswer> readRestoreProgress(BucketWriter<Objects>& writer, Caller caller,
+    std::string tenant, std::string operation) {
+  if (!writer.servesApi() || !caller.mayAct(tenant))
+    co_return ApiAnswer::error(403, "FORBIDDEN", "cannot read this tenant");
+  if (!state::validTenantId(tenant) || !state::validRestoreOperationId(operation))
+    co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid tenant or restore operation id");
+  try {
+    auto head = co_await writer.read(tenant);
+    if (!head) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "no such tenant");
+    if (head->status != "active") co_return ApiAnswer::error(409, "CONFLICT", "tenant is not active");
+    for (auto& [name, db]: head->databases) {
+      const auto& binding = db.restore ? db.restore : db.restoreReceipt;
+      if (!binding || binding->operationId != operation) continue;
+      requireStorage(co_await writer.activeNamespace(tenant, db, state::NamespaceRegistration::DATABASE),
+          "database registration unavailable");
+      std::string publication;
+      if (db.restoreReceipt) {
+        // Activation can be visible before its change notice. Confirm the
+        // live receipt and announce this revision without editing it.
+        auto result = co_await writer.publishOrAnnounce(tenant, [&](const state::Manifest& current) {
+          auto it = current.databases.find(name);
+          if (current.status != "active" || it == current.databases.end() || it->second.id != db.id ||
+              it->second.restoreReceipt != binding) failConflict("restore receipt no longer current");
+          return Revision{current};
+        });
+        publication = R"(,"revision":)" + json::quote(std::to_string(result.manifest.revision)) +
+            R"(,"change":)" + result.changeJson();
+      }
+      const auto& point = binding->resolved;
+      co_return ApiAnswer::ok(R"({"known":true,"operationId":)" + json::quote(operation) +
+          R"(,"phase":)" + json::quote(db.restoreReceipt ? "completed" : "started") + publication +
+          R"(,"database":)" + json::quote(name) + R"(,"namespaceId":)" + json::quote(db.id) +
+          R"(,"point":{"revision":)" + json::quote(std::to_string(point.through)) +
+          R"(,"bookmark":)" + json::quote(databaseBookmark(binding->sourceNamespaceId, point)) + "}}");
+    }
+    co_return ApiAnswer::ok(R"({"known":false})");
+  } catch (const kj::Exception& error) {
+    co_return tenantRequest::failure(error);
   }
 }
 

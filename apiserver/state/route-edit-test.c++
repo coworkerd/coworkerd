@@ -149,7 +149,8 @@ void pathPolicy(kj::WaitScope& wait, RouteWriter writer) {
   auto& base = *s.tenant;
   base.hostnames[HOST] = {"one", 1};
   auto submit = [&](Edit edit, bool enabled = false, std::string name = "worker") {
-    return prepareRouteEdit(s, writer, "a", DEFAULT_HOST, enabled, std::move(edit), std::move(name)).wait(wait);
+    return prepareRouteEdit(s, writer, "a", DEFAULT_HOST, enabled, std::move(edit),
+        std::set<std::string>{std::move(name)}).wait(wait);
   };
   for (auto host: {"*", DEFAULT_HOST}) {
     auto write = setRoute(host, "/a");

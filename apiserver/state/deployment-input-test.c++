@@ -33,7 +33,6 @@ Manifest tenant(std::string id = "org") {
   m.tenantId = id;
   m.status = "active";
   m.revision = 8;
-  m.generation = 6;
   m.createdAtUnixMs = 10;
   m.updatedAtUnixMs = 15;
   m.writer = std::string(16, 'a');

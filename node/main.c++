@@ -1429,26 +1429,28 @@ public:
   std::string tenantsJson() const {
     struct Summary { size_t workers = 0, valid = 0; std::vector<std::string> limits; };
     std::map<std::string, Summary> summary;
-    for (const auto& [id, worker] : desiredState.state().workers()) {
+    auto add = [&](const std::string& id, const coworkerd::WorkerLimits& own, bool valid) {
       auto& entry = summary[coworkerd::tenantOf(id)];
       ++entry.workers;
-      if (worker.valid) ++entry.valid;
-      const auto* record = tenants ? tenants->tenant(coworkerd::tenantOf(id)) : nullptr;
+      if (valid) ++entry.valid;
+      if (entry.limits.size() >= 256) return;
       const auto named = namedLimits(id);
-      coworkerd::WorkerLimits effective{runtime.cpuLimitMs(), runtime.memoryLimitMiB()};
-      std::string source = "node";
-      if (record && record->defaultLimits.cpuMs) { effective.cpuMs = record->defaultLimits.cpuMs; source = "tenant"; }
-      if (record && record->defaultLimits.memoryMiB) { effective.memoryMiB = record->defaultLimits.memoryMiB; source = "tenant"; }
-      if (worker.limits.cpuMs) { effective.cpuMs = worker.limits.cpuMs; source = "worker"; }
-      if (worker.limits.memoryMiB) { effective.memoryMiB = worker.limits.memoryMiB; source = "worker"; }
-      // `applied` is what the processes run this Worker under, which is what it names: the pool
-      // resolves the same way (ProcessPool::effectiveLimits), and a value neither the Worker nor its tenant
-      // names is this node's.
+      if (!named.cpuMs && !named.memoryMiB) return;
+      const auto source = own.cpuMs || own.memoryMiB ? "worker" : "tenant";
+      const coworkerd::WorkerLimits effective{named.cpuMs ? named.cpuMs : runtime.cpuLimitMs(),
+          named.memoryMiB ? named.memoryMiB : runtime.memoryLimitMiB()};
+      // The pool applies the ordinary CPU ceiling to the installed limits.
       const auto applied = runtime.effectiveLimits(id);
-      if (source != "node" && entry.limits.size() < 256)
-        entry.limits.push_back("{\"workerId\":\"" + jsonEscape(id) + "\",\"named\":" + coworkerd::workerLimitsJson(effective) +
-            ",\"source\":\"" + source + "\",\"applied\":" + coworkerd::workerLimitsJson(applied) +
-            ",\"namedByWorkerOrTenant\":" + coworkerd::workerLimitsJson(named) + "}");
+      entry.limits.push_back(R"({"workerId":")" + jsonEscape(id) + R"(","named":)" + coworkerd::workerLimitsJson(effective) +
+          R"(,"source":")" + source + R"(","applied":)" + coworkerd::workerLimitsJson(applied) +
+          R"(,"namedByWorkerOrTenant":)" + coworkerd::workerLimitsJson(named) + "}");
+    };
+    if (tenantCatalog) {
+      tenantCatalog->installedRuntime().visitActiveWorkers([&](const auto& id, const auto& limits) {
+        add(id, limits, true);
+      });
+    } else {
+      for (const auto& [id, worker]: desiredState.state().workers()) add(id, worker.limits, worker.valid);
     }
     std::string out = "{\"view\":" + (tenants ? tenants->json() : std::string("null")) + ",\"tenants\":{";
     size_t index = 0;
@@ -2137,8 +2139,8 @@ public:
     drain.startedAt = monotonicTimeMs();
     drain.startedAtUnixMs = wallTimeMsForTest();
     drain.inFlightAtStart = inFlightJson(processes);
-    drain.deploymentRevisionAtStart = desiredState.state().revision();
-    drain.deploymentGenerationAtStart = desiredState.state().generation();
+    if (!tenantCatalog) drain.deploymentRevisionAtStart = desiredState.state().revision();
+    drain.deploymentGenerationAtStart = deploymentGeneration();
     // The WebSocket connections end now, with 1001 (going away): the clients reconnect through the platform's front, which
     // no longer sends them here; a connection forwarded here from another ingress ends there with the same code.
     drain.webSocketsIngress = static_cast<uint32_t>(webSocketRegistry.openCount(WebSocketRegistry::Role::INGRESS));
@@ -2183,6 +2185,9 @@ public:
         "\",\"pid\":" + std::to_string(::getpid()) + ",\"startedAtUnixMs\":" + std::to_string(serverStartedAtUnixMs) +
         ",\"drainTimeoutMs\":" + std::to_string(serverConfig.drainTimeoutMs) + "}";
   }
+  uint64_t deploymentGeneration() const {
+    return tenantCatalog ? tenantCatalog->deploymentStatus(false).generation : desiredState.state().generation();
+  }
   std::string drainJson() const {
     const auto& r = drain;
     std::ostringstream out;
@@ -2202,8 +2207,10 @@ public:
     out << "},\"processesClosedAtUnixMs\":" << r.processesClosedAtUnixMs << ",\"close\":" << r.close << ",\"usage\":" << r.usage
         << ",\"revokeStatus\":\"" << jsonEscape(membership.view().revokeStatus) << "\",\"revokedAtUnixMs\":" << membership.view().revokedAtUnixMs
         << ",\"exitAtUnixMs\":" << r.exitAtUnixMs << ",\"exitCode\":" << r.exitCode
-        << ",\"deployment\":{\"revisionAtStart\":" << r.deploymentRevisionAtStart << ",\"generationAtStart\":" << r.deploymentGenerationAtStart
-        << ",\"revisionNow\":" << desiredState.state().revision() << ",\"generationNow\":" << desiredState.state().generation() << "}"
+        << ",\"deployment\":{\"revisionAtStart\":" << (tenantCatalog ? "null" : std::to_string(r.deploymentRevisionAtStart))
+        << ",\"generationAtStart\":" << r.deploymentGenerationAtStart
+        << ",\"revisionNow\":" << (tenantCatalog ? "null" : std::to_string(desiredState.state().revision()))
+        << ",\"generationNow\":" << deploymentGeneration() << "}"
         << ",\"emergency\":";
     if (r.emergency.empty()) out << "null";
     else out << "{\"trigger\":\"" << jsonEscape(r.emergency) << "\",\"atUnixMs\":" << r.emergencyAtUnixMs
@@ -8642,9 +8649,9 @@ private:
 };
 
 // One SQL statement on a tenant's database, defined with the other requests the node makes of an object (below).
-kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCore& server,
+kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, std::string tenant,
-    std::string database, std::string body, std::string resultsFormat, double sqlDeadline);
+    std::string database, std::string namespaceId, std::string body, std::string resultsFormat, double sqlDeadline);
 
 class PeerRpcService final: public kj::HttpService {
 public:
@@ -8723,7 +8730,7 @@ public:
     return response.sendError(404, "Cap'n Proto CONNECT required", headerTable);
   }
 
-  // POST /__coworkerd/databases/<tenant>/<database>/query, with the management token: the statement's body goes to
+  // POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query, with the management token: the statement's body goes to
   // the database's object (the control plane has already checked the caller's credential and the tenant).
   kj::Promise<void> sqlQuery(kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) {
@@ -8756,22 +8763,20 @@ public:
     path = path.substr(std::string("/__coworkerd/databases/").size());
     if (!path.ends_with("/query")) {
       co_await sendJson(response, 404, "Not Found",
-          "{\"code\":\"NOT_FOUND\",\"reason\":\"POST /__coworkerd/databases/<tenant>/<database>/query\"}");
+          "{\"code\":\"NOT_FOUND\",\"reason\":\"POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query\"}");
       co_return;
     }
     path.resize(path.size() - std::string("/query").size());
     const auto slash = path.find('/');
-    if (slash == std::string::npos || slash == 0 || slash + 1 == path.size()) {
-      co_await sendJson(response, 400, "Bad Request",
-          "{\"code\":\"INVALID_REQUEST\",\"reason\":\"the path names a tenant and a database\"}");
-      co_return;
-    }
-    const auto tenant = path.substr(0, slash), database = path.substr(slash + 1);
-    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database)) {
-      co_await sendJson(response, 400, "Bad Request",
-          "{\"code\":\"INVALID_REQUEST\",\"reason\":\"a tenant and a database are named [a-z0-9][a-z0-9-]{0,62}\"}");
-      co_return;
-    }
+    const auto last = path.rfind('/');
+    if (slash == last)
+      co_return co_await sendJson(response, 400, "Bad Request",
+          R"({"code":"INVALID_REQUEST","reason":"expected tenant, database and namespace id"})");
+    const auto tenant = path.substr(0, slash), database = path.substr(slash + 1, last - slash - 1);
+    const auto namespaceId = path.substr(last + 1);
+    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database) || !validSha256(namespaceId))
+      co_return co_await sendJson(response, 400, "Bad Request",
+          R"({"code":"INVALID_REQUEST","reason":"invalid SQL target"})");
     kj::Maybe<kj::String> text;
     try { text = co_await body.readAllText(LIMIT + 1); } catch (const kj::Exception&) {}
     if (text == kj::none || KJ_ASSERT_NONNULL(text).size() > LIMIT) {
@@ -8779,7 +8784,7 @@ public:
           "{\"code\":\"REQUEST_TOO_LARGE\",\"reason\":\"a statement is at most 1 MiB\"}");
       co_return;
     }
-    auto answer = co_await queryDatabase(durable, server, factory, headerTable, tenant, database,
+    auto answer = co_await queryDatabase(durable, factory, headerTable, tenant, database, namespaceId,
         std::string(KJ_ASSERT_NONNULL(text).cStr(), KJ_ASSERT_NONNULL(text).size()), resultsFormat, sqlDeadline);
     co_await sendJson(response, answer.status ? answer.status : 503,
         answer.status == 200 ? "OK" : "Error",
@@ -10052,21 +10057,15 @@ kj::Promise<DurableSocketResult> deliverDurableSocket(
 
 // One SQL statement on a database's object (POST /v1/tenants/{t}/databases/{d}/query, forwarded by the control
 // plane to any node, which sends it on to the shard's owner).
-kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCore& server,
+kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, std::string tenant,
-    std::string database, std::string body, std::string resultsFormat, double sqlDeadline) {
-  CollectedResponse refusal;
-  const auto* space = server.database(tenant, database);
-  if (space == nullptr || space->status != "active") {
-    refusal.status = 404;
-    refusal.body = std::string("{\"code\":\"NOT_FOUND\",\"reason\":\"tenant ") + tenant + " has no database " +
-        database + (space != nullptr ? " (it is being deleted)" : "") + "\"}";
-    co_return kj::mv(refusal);
-  }
+    std::string database, std::string namespaceId, std::string body, std::string resultsFormat, double sqlDeadline) {
+  // The dispatcher checks this exact root against the active tenant and
+  // database. Resolving the name again could redirect a delayed statement.
   DurableDispatch::Request request;
   request.workerId = tenant + "/" + coworkerd::DATABASE_WORKER_NAME;
-  request.target.namespaceId = space->id;
-  request.target.objectId = coworkerd::durableObjectIdFromName(space->id, coworkerd::DATABASE_OBJECT_NAME);
+  request.target.namespaceId = std::move(namespaceId);
+  request.target.objectId = coworkerd::durableObjectIdFromName(request.target.namespaceId, coworkerd::DATABASE_OBJECT_NAME);
   request.target.className = coworkerd::DATABASE_CLASS_NAME;
   request.target.tenant = tenant;
   request.target.database = database;
@@ -11792,8 +11791,8 @@ private:
 // use one authenticated service on CONTROL. A file deployment's JSON names a
 // published version, {"workerId","versionId","definitionHash"}, with optional
 // "contentHash" (lets the definition be fetched from the object store),
-// "revision" (the tenant index's revision that published it, which this Server's view
-// must reach first), "timeoutMs" (whole trial, default 5000) and "routed"
+// "revision" (the file deployment revision this Server's view must reach
+// first), "timeoutMs" (whole trial, default 5000) and "routed"
 // (the Worker has routes, so its default export must serve fetch), and "limits"
 // (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.

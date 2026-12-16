@@ -22,6 +22,8 @@ test('settle competing proposals before control admission and serve only the sco
   const objects = new Map();
   const writes = [], requests = [];
   let delayed, trials = 0, rejectTrial = false;
+  const batchTrials = [];
+  const statements = [];
   let failure;
   const server = createServer(async (req, res) => {
     try {
@@ -61,9 +63,28 @@ test('settle competing proposals before control admission and serve only the sco
             new Date().toISOString() + '</LastModified></Contents>').join('');
         return reply(200, '<ListBucketResult><IsTruncated>' + more + '</IsTruncated>' + tail + entries + '</ListBucketResult>');
       }
+      if (req.method === 'POST' && url.pathname.startsWith('/__coworkerd/databases/')) {
+        const remaining = Number(req.headers['x-coworkerd-sql-remaining-ms']);
+        assert.ok(remaining > 0 && remaining <= 30000);
+        const body = JSON.parse(Buffer.concat(chunks));
+        statements.push({ url: req.url, body });
+        if (body.sql === 'INSERT INTO books VALUES (1)') return req.socket.destroy();
+        return reply(200, JSON.stringify({ success: true, results: [{ value: 17 }] }));
+      }
       if (req.method === 'POST' && req.url === '/__coworkerd/trial-load') {
         trials++;
         const [header, edit] = Buffer.concat(chunks).toString().split('\n').map(JSON.parse);
+        if (header.revision === 6) {
+          assert.equal(req.headers['content-type'], 'application/x-ndjson');
+          assert.ok(!objects.has('tenants/a/manifest/00000000000000000007'));
+          const { app, service } = edit.workers;
+          assert.equal(app.active.versionId, 'v');
+          assert.equal(service.active.versionId, 'v');
+          batchTrials.push(header.workerId);
+          const { definitionHash } = edit.workers[header.workerId.split('/')[1]].active;
+          return reply(200, JSON.stringify({ nodeId: 'fixture', workerId: header.workerId,
+            versionId: 'v', definitionHash, requestedRevision: '6', viewRevision: '6', ok: true }));
+        }
         assert.equal(header.workerId, 'a/app');
         const active = edit.workers.app.active;
         assert.equal(active.versionId, 'v');
@@ -521,6 +542,49 @@ test('settle competing proposals before control admission and serve only the sco
     const before = JSON.parse(objects.get('tenants/a/manifest/00000000000000000005')).workers.app;
     const after = JSON.parse(objects.get('tenants/a/manifest/00000000000000000006')).workers.app;
     assert.deepEqual(after, { ...before, active: null, routes: [] });
+    // Both targets share one file and one trial view. A refused ordinary
+    // path must not reach the trial or create the next tenant revision.
+    const batchFile = join(dir, 'batch.json');
+    const service = { ...manifest.workers[0], workerId: 'service' };
+    await mkdir(join(dir, 'service', 'v'), { recursive: true });
+    await writeFile(join(dir, 'service', 'v', 'entry'), source);
+    await writeFile(batchFile, JSON.stringify({ ...manifest, workers: [...manifest.workers, service] }));
+    const batch = (command, file) => run(process.argv[2], ['tool', command, '--tenant', 'a',
+      '--manifest', batchFile, '--storage-endpoint', storage.endpoint, '--storage-bucket', storage.bucket,
+      '--trial-server', storage.endpoint], { env: { ...env, COWORKERD_CONFIG: file }, timeout: 5000 });
+    const disabled = join(dir, 'disabled.json');
+    await writeFile(disabled, JSON.stringify({ storage, secrets: { keyFile }, control: { pathRouting: false } }));
+    await assert.rejects(batch('upsert', disabled), /path routing disabled/);
+    await assert.rejects(batch('upsert', ''), /path routing disabled/);
+    assert.deepEqual(batchTrials, []);
+    const deployed = JSON.parse((await batch('upsert', config)).stdout);
+    assert.deepEqual(batchTrials, ['a/app', 'a/service']);
+    assert.equal(deployed.revision, '7');
+    assert.ok(deployed.change.writer && deployed.change.sequence);
+    assert.deepEqual(deployed.workers, batchTrials);
+    await assert.rejects(batch('upsert', disabled), /path routing disabled/);
+    await writeFile(batchFile, JSON.stringify(manifest));
+    const applied = JSON.parse((await batch('apply', config)).stdout);
+    assert.equal(applied.revision, '8');
+    assert.deepEqual(applied.removed, ['a/service']);
+    assert.deepEqual(applied.trial.versions, []);
+    const final = JSON.parse(objects.get('tenants/a/manifest/00000000000000000008'));
+    assert.equal(final.workers.app.active.versionId, 'v');
+    assert.equal(final.workers.service.active, null);
+    assert.ok(final.workers.service.versions.v);
+    const bookPath = 'tenants/a/databases/books';
+    const { database } = await request('POST', bookPath, key.credential);
+    const read = { sql: 'SELECT ? AS value', params: [17] };
+    await request('POST', bookPath + '/query?resultsFormat=BAD', key.credential, read, 400);
+    await request('POST', bookPath.replace('/a/', '/idle/') + '/query', key.credential, read, 403);
+    assert.deepEqual(await request('POST', bookPath + '/query', key.credential, read),
+      { success: true, results: [{ value: 17 }] });
+    const target = '/__coworkerd/databases/a/books/' + database.namespaceId + '/query?resultsFormat=';
+    assert.deepEqual(statements, [{ url: target + 'ARRAY_OF_OBJECTS', body: read }]);
+    const insert = { sql: 'INSERT INTO books VALUES (1)' };
+    const uncertain = await request('POST', bookPath + '/query?resultsFormat=ROWS_AND_COLUMNS', key.credential, insert, 503);
+    assert.equal(uncertain.code, 'RESULT_UNCERTAIN');
+    assert.deepEqual(statements.slice(1), [{ url: target + 'ROWS_AND_COLUMNS', body: insert }]);
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
     const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));
@@ -560,7 +624,7 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
       assert.equal(response.status, 200);
       return response.json();
     };
-    await create(url + 'tenants', { id: tenant });
+    await create(url + 'tenants', { id: tenant, defaultLimits: { cpuMs: 700 } });
     const { credential } = await create(base + '/credentials', {});
     const bytes = Buffer.from('file of ' + tenant);
     const prefix = '/' + tenant + '/app';
@@ -589,14 +653,24 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
     assert.equal(result.activated, true);
     assert.equal(result.revision, '2');
     assert.ok(result.change.writer);
+    if (tenant === 'routes') {
+      const patched = await fetch(base + '/workers/app', { method: 'PATCH',
+        headers: { authorization: 'Bearer ' + credential }, body: JSON.stringify({ limits: { cpuMs: 1000 } }),
+        signal: AbortSignal.timeout(5000) });
+      assert.equal(patched.status, 200);
+    }
   }
 
   // Keep the node's Unix socket addresses short even with a long TMPDIR.
   const stack = await mkdtemp('/tmp/catalog-');
   try {
+    const peer = createServer();
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    const peerListenAddress = '127.0.0.1:' + peer.address().port;
     const config = join(stack, 'node.json');
     await writeFile(config, JSON.stringify({
-      nodeId: 'cold', management: { token: admin }, secrets: { keyFile }, storage,
+      nodeId: 'cold', peerListenAddress, management: { token: admin }, secrets: { keyFile }, storage,
       membership: { backend: 'file' }, desiredState: { backend: 'objectStore', pollIntervalMs: 60000 },
       processPool: { count: 1 }, durableObjects: { processes: 0 }, quarantineProcesses: 0,
       sandbox: { mode: 'off', syscalls: { mode: 'off' } }, hostCheck: { intervalMs: 0 },
@@ -606,6 +680,7 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
     await once(reservation, 'listening');
     const address = '127.0.0.1:' + reservation.address().port;
     await new Promise(resolve => reservation.close(resolve));
+    await new Promise(resolve => peer.close(resolve));
     requests.length = 0;
     const node = spawn(process.argv[3], [join(stack, 'workers/manifest.json'), '/usr/bin/false',
       address, 'unused', 'unused', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -627,13 +702,37 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
           headers: { authorization: 'Bearer ' + admin }, signal: AbortSignal.timeout(3000),
         });
         assert.equal(result.status, 200);
-        const { deployment } = await result.json();
+        const { deployment, drain, tenants: { tenants: summaries } } = await result.json();
+        assert.equal(drain.deployment.revisionAtStart, null);
+        assert.equal(drain.deployment.revisionNow, null);
+        assert.equal(drain.deployment.generationNow, deployment.generation);
+        for (const id of tenants) {
+          if (!loaded.includes(id)) {
+            assert.equal(summaries[id], undefined, 'a cold tenant appeared in Worker status');
+            continue;
+          }
+          const { workers, validWorkers, workerLimits } = summaries[id];
+          assert.equal(workers, 1);
+          assert.equal(validWorkers, 1);
+          assert.equal(workerLimits.length, 1);
+          const [row] = workerLimits;
+          assert.equal(row.workerId, id + '/app');
+          assert.equal(row.source, id === 'routes' ? 'worker' : 'tenant');
+          assert.equal(row.applied.cpuMs, id === 'routes' ? 1000 : 700);
+          assert.equal(row.named.cpuMs, row.applied.cpuMs);
+        }
         assert.equal(deployment.coverage, 'loaded');
         assert.deepEqual(deployment.residentTenants.sort(), [...loaded].sort());
       };
       assert.equal(await readFile(join(stack, 'cluster-id'), 'utf8'), proposal.clusterId);
       await state();
       assert.ok(!requests.some(k => / tenants\/(?!default\/)/.test(k)), 'eager ordinary tenant load');
+      const unbound = await fetch('http://' + peerListenAddress + '/__coworkerd/databases/a/books/query', {
+        method: 'POST', body: JSON.stringify({ sql: 'SELECT 1' }),
+        headers: { authorization: 'Bearer ' + admin }, signal: AbortSignal.timeout(3000),
+      });
+      assert.equal(unbound.status, 400, 'the peer must reject a name-only SQL request');
+      assert.equal((await unbound.json()).code, 'INVALID_REQUEST');
       for (const tenant of tenants) {
         requests.length = 0;
         const result = await fetch('http://' + address + '/' + tenant + '/app/file.txt',
@@ -650,6 +749,12 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
       try { assert.deepEqual(await stopped, [0, null]); }
       finally { clearTimeout(kill); }
     }
+    const exit = output.split('\n').find(line => line.startsWith('[server-drain] ') && line.includes('"event":"exit"'));
+    assert.ok(exit, 'missing final drain record');
+    const { deployment } = JSON.parse(exit.slice('[server-drain] '.length)).record;
+    assert.equal(deployment.revisionAtStart, null);
+    assert.equal(deployment.revisionNow, null);
+    assert.ok(deployment.generationAtStart > 0 && deployment.generationNow >= deployment.generationAtStart);
   } finally {
     await rm(stack, { recursive: true, force: true });
   }
