@@ -214,8 +214,10 @@ Writers use compact UTF-8 JSON. The complete manifest allows 72 nested objects o
 the root, leaving 71 for `deletion` and 70 for `outbound.params`. Both objects reject duplicate member
 names and NUL in names. A reader hashes the original definition and directory bytes, so equivalent JSON
 escapes can have different hashes. All fields of these objects must be understood. Directory strings
-exclude NUL. Modules and static files are raw bytes. Upload limits apply when creating a package.
-Lowering an asset limit leaves retained packages readable. Directory counts must round-trip through the
+exclude NUL. Modules and static files are raw bytes. Retained packages stay readable after a limit falls.
+Every upload, including an identical upload to repair missing content, must meet all
+current limits. Count versions after the upload. An identical upload adds no version
+but still fails if the count exceeds the new limit. Directory counts must round-trip through the
 JSON reader's binary64 numbers exactly. The reader rejects a count that would round to a different integer
 and an asset total that would overflow 64 bits.
 
@@ -244,8 +246,9 @@ including creation, retries and tool writes, encode the candidate and
 measure its first `deleting` successor as well. For that measurement,
 use the next revision number, including any extra digit, set the status
 to `deleting`, clear the hostnames and keep the other fields, including
-any existing `deletion` object. Each encoding must fit the write limit.
-An exact fit succeeds. If either exceeds the limit, refuse the edit
+any existing `deletion` object. Apply the write limit to both encodings
+except for the removal after purge below, which uses the read budget.
+An exact fit succeeds. If either exceeds the applicable limit, refuse the edit
 before publication with `413 MANIFEST_TOO_LARGE`. Report the required
 size and the limit. The previous revision stays usable.
 
@@ -261,15 +264,15 @@ an existing manifest at the limit or after a limit reduction.
 
 Publish the first `deleting` successor described above when it fits the
 read budget, even if a lowered write limit would refuse it. Preserve the
-note and all other retained fields. Each subsequent removal of a purged
-namespace under section 9 step 5 uses the same read budget and changes
-only the matching entry and revision identity. These removals shrink
-the manifest. Version and route counts on the mark and these removals
-stay unchanged and may exceed newly reduced aggregate limits.
-Ordinary edits still use the current write and count limits. Keep every
-reader's budget at least as large as each write limit under which
-retained revisions were written. The reservation on each ordinary
-write then guarantees room for its deletion mark.
+note and all other retained fields. After purge, section 9 step 5 uses
+the read budget even in an active tenant. Remove the entry for the verified
+namespace id and update the revision identity. Preserve every other field.
+This shrinks the manifest and leaves room within the read budget for an
+active tenant's first `deleting` successor. Version and route counts on the
+tenant mark and these removals stay unchanged and may exceed reduced limits.
+Step 1 in an active tenant and all other ordinary edits still use the
+current write and count limits. Never lower a reader's budget below any
+past write limit.
 
 If a mark would exceed the read budget, return `413 MANIFEST_TOO_LARGE`
 with its encoded size and the read budget. Keep the previous revision
@@ -318,6 +321,10 @@ refusal with a correctly configured read budget.
    directory when that hint is absent or names a sequence that does not exist, and never by reading one sequence
    after another from the first. Claims are never removed (section 6.2), so a claim that was read is the one
    created under its sequence. The name `current` is not a sequence.
+   Apply the manifest read budget separately to each hostname hint. A valid
+   hint exactly at the limit fits. One byte over means list from the start.
+   If reading the latest claim fails, report a storage failure. That failure
+   cannot establish that the hostname has no owner.
    Observing a new claim also invalidates a cached miss for that hostname
    immediately, even when the claim turns up while loading a tenant by id.
    For example, a request for H is waiting for the path tenant. A load of
@@ -1111,6 +1118,13 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   copy. It comes back with the directory it had, or under a new id after the old one was retired. The check does
   not see a copy made since the node last started, a directory that lost single files, or two directories made
   from one. So a data directory is moved, and never copied or put back from a copy.
+  A verified winner settles the local request but blocks a delayed conditional
+  create only while the key is occupied. Pruning keeps the newest two
+  registrations. After epoch 4 replaces 3 as the newest, a late create can
+  restore the pruned key for 2. Readers still take the highest epoch and a
+  registration without a heartbeat is not live. The next registration cleans
+  up the old key. After retirement a late key may remain, but readers ignore
+  the retired id (section 12).
 - Every program checks the marker at start and periodically while it runs, and stops when the marker is absent,
   changed, of a format it does not know, or when one of the markers of 0.6 (`cluster/format/1`,
   `cluster/format/do-root-1`) appears. In the same rounds it reads the registered features and stops on a
@@ -1213,6 +1227,9 @@ In 0.7.0 the maximum retention period for both forms of hourly usage is
 744 hours and reports the effective period at startup. The configuration reference
 and release notes must explain that zero no longer means unlimited retention.
 Operators who need older data must export it within 31 days.
+Export usage before deleting a tenant because once the permanent mark
+exists, `GET /v1/tenants/{id}/usage` returns 404 and no API guarantees
+access to that tenant's retained hours.
 
 Compute the configured cutoff by subtracting the retention period from the
 current time and rounding down to the start of the UTC hour. At 12:30 UTC
