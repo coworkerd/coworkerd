@@ -63,6 +63,15 @@ inline kj::Promise<bool> reselectRoot(catalog::NamespaceDispatch& dispatch, cata
   co_return true;
 }
 
+// A periodic catalog recheck can replace a tenant while its first
+// database image is being installed. Only an identical binding on the
+// still held term may use the caller's one pre-dispatch retry.
+inline kj::Promise<bool> refreshedOpening(catalog::TenantAccess& tenants, catalog::NamespaceDispatch& dispatch,
+    catalog::NamespaceOwner& original, Shard shard, Term term, Object object) {
+  if (tenants.isCurrent(original.tenant) || !co_await reselectRoot(dispatch, original)) co_return false;
+  co_return dispatch.alarm(original, shard, term, object, original.registration.tenantId);
+}
+
 // The relay and a D1 Binding both carry the original namespace id.
 // A replacement under the same name must never receive a delayed statement.
 inline std::optional<uint32_t> activeDatabaseShards(const catalog::RuntimeConsumers& runtime,

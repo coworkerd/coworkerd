@@ -164,14 +164,15 @@ void databaseReadmission(kj::WaitScope& wait) {
   auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term, [] { return true; }).wait(wait));
   auto target = owner.deployment();
   auto allowed = [&] { return dispatch.forwarded(owner, shard, term, root, target, nullptr); };
-  KJ_REQUIRE(allowed());
+  auto retry = [&] { return refreshedOpening(tenants, dispatch, owner, shard, term, root).wait(wait); };
+  KJ_REQUIRE(allowed() && !retry());
   tenants.replace(std::make_shared<catalog::LoadedTenant>(*loaded));
   KJ_REQUIRE(!allowed());
-  KJ_REQUIRE(reselectRoot(dispatch, owner).wait(wait) && allowed());
+  KJ_REQUIRE(retry() && allowed() && !retry());
   auto changed = std::make_shared<catalog::LoadedTenant>(*loaded);
   ++changed->manifest.revision;
   tenants.replace(changed);
-  KJ_REQUIRE(!reselectRoot(dispatch, owner).wait(wait) && !allowed());
+  KJ_REQUIRE(!retry() && !allowed());
   dispatch.release(shard, term);
 }
 

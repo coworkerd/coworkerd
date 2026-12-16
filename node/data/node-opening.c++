@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "active-root.h"
 #include "restore-destination.h"
 #include "writer-host.h"
 #include "facet-registry-owner.h"
@@ -466,8 +467,8 @@ kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) 
   co_return time;
 }
 
-kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl> node,
-    DurableLog::ObjectIdentity target, uint64_t epoch, bool requireWriter) {
+static kj::Promise<DurableLog::ObjectReady> checkRootSelection(std::shared_ptr<NodeControl> node,
+    DurableLog::ObjectIdentity target, uint64_t epoch, bool requireWriter, catalog::NamespaceOwner* selected) {
   DurableLog::ObjectReady stale{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root is no longer held"};
   // A held registration outlives any one tenant revision. Resolve
   // the binding for this dispatch and check every local fence after
@@ -497,6 +498,11 @@ kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl> node
   }
   auto resolved = co_await node->dispatch.resolve(target.namespaceId);
   auto owner = std::get_if<catalog::NamespaceOwner>(&resolved);
+  // The catalog can replace a resident between lookup and delivery.
+  // Resolve the same binding again before taking any reference to the
+  // opened shard, then check all fences against the current selection.
+  if (owner && !node->tenants.isCurrent(owner->tenant) &&
+      !co_await reselectRoot(node->dispatch, *owner)) co_return stale;
   auto it = node->openings.find({target.namespaceId, target.shard});
   if (it == node->openings.end() || !target.dataEpoch || !node->revocations) co_return stale;
   auto& held = *it->second;
@@ -515,7 +521,13 @@ kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl> node
     bool detached = active.opening->detached->load(std::memory_order_acquire);
     if (detached ? requireWriter : !active.admission) co_return stale;
   }
+  if (selected) *selected = std::move(*owner);
   co_return DurableLog::ObjectReady{};
+}
+
+kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl> node,
+    DurableLog::ObjectIdentity target, uint64_t epoch, bool requireWriter) {
+  return checkRootSelection(std::move(node), std::move(target), epoch, requireWriter, nullptr);
 }
 
 // An alarm may join an open already in progress, never a different
@@ -546,7 +558,8 @@ UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
 // share one cut, one local slot and one set of LOG-side accounts.
 kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> node,
     DurableLog::ObjectIdentity target, uint64_t epoch, std::string processId, uint64_t generation) {
-  auto check = co_await checkRoot(node, target, epoch, false);
+  catalog::NamespaceOwner selected;
+  auto check = co_await checkRootSelection(node, target, epoch, false, &selected);
   if (!check.ready) co_return check;
   auto held = node->openings.at({target.namespaceId, target.shard});
   OpeningKey key{target.objectId, 0};
@@ -580,10 +593,13 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     if (entry != held->routing.end() && route.use_count() == 1 && entry->second.lock() == route)
       held->routing.erase(entry);
   });
-  try {
-    co_await route->opening.addBranch();
-  } catch (kj::Exception&) {
-    co_return DurableLog::ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "cannot install the selected database"};
+  auto installed = co_await route->opening.addBranch().then(
+      [] { return true; }, [](kj::Exception&&) { return false; });
+  if (!installed) {
+    DurableLog::ObjectReady failed{false, 503, "STORAGE_UNAVAILABLE", "cannot install the selected database"};
+    failed.notReady = co_await refreshedOpening(node->tenants, node->dispatch, selected,
+        held->winner.shard, held->term, {target.namespaceId, target.objectId});
+    co_return failed;
   }
   co_return co_await checkRoot(node, target, epoch, true);
 }
