@@ -132,12 +132,14 @@ struct Objects final: MarkerStore, ChangeStore {
   kj::Promise<ObjectListingPage> listPage(std::string p, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string start = {}) {
     ObjectListingPage page;
-    check(delimiter.empty() && limit > 0, "invalid listing");
+    check(limit > 0 && (delimiter.empty() || (delimiter == "/" && p == nodesPrefix() && listing)),
+        "invalid listing");
     events.push_back("list " + p);
     if (listing) {
       auto custom = listing(p, limit, token);
       if (custom) co_return std::move(*custom);
     }
+    check(delimiter.empty(), "missing node discovery page");
     if (p == namespacesPrefix() && cycle) {
       check(++pages <= 4, "continued beyond repeated token");
       page.nextToken = token == "A" ? "B" : "A";

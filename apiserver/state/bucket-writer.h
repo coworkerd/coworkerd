@@ -102,6 +102,7 @@ public:
 
 private:
   template <typename> friend class CredentialRequests;
+  template <typename, typename> friend class InventoryRequests;
   const state::Bucket expected;
   const state::MemberFeatures local;
   const Options options;
@@ -126,7 +127,7 @@ private:
     BucketClaims<Objects> claims;
     BucketNamespaces<Objects> names;
   };
-  // Reads only use the stateless TenantStore::read path. A large list
+  // Reads use the stateless TenantStore::read and list paths. A large list
   // or many simultaneous reads cannot allocate new publication streams.
   Stream reader{*this};
   std::vector<kj::Own<Stream>> idle;
