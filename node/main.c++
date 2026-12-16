@@ -15439,7 +15439,8 @@ int run(Launch launch) {
   KJ_DEFER(notices.server = nullptr);
   if (deployment) {
     tenantIngress.reset(new catalog::HttpIngress<coworkerd::ObjectStore>(deployment->ingress(
-        {runtime.cpuLimitMs(), runtime.memoryLimitMiB()}, server.assetStatistics(), *headerTable)));
+        {runtime.cpuLimitMs(), runtime.memoryLimitMiB(), leaseConfig.defaultSubrequests,
+            coworkerd::DEFAULT_D1_QUERY_LIMIT}, server.assetStatistics(), *headerTable)));
   }
   server.addStateSection("host", [&hostCheck]() { return hostCheck.json(); });
   // The limits each Worker names: the pool reads the limit rows its processes write against them, and
