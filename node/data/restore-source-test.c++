@@ -183,7 +183,7 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
     releaseSecond.release();
     KJ_REQUIRE(observed && cancelled.load());
     auto got = other.wait(wait);
-    KJ_REQUIRE(got->request.resolved == selected->request.resolved &&
+    KJ_REQUIRE(got->unixMs == selected->unixMs && got->request.resolved == selected->request.resolved &&
         got->request.requested == selected->request.requested &&
         got->request.sourceNamespaceId == selected->request.sourceNamespaceId && got->image == selected->image);
     for (uint32_t page = 1; page <= got->image.pageCount; page += 64)
@@ -226,8 +226,8 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
   // attempts and keep the third, later endpoint intact.
   store.objects.begin()->second.changes = 1;
   std::next(store.objects.begin())->second.changes = 1;
-  auto selected = store.lookup(dir, int64_t{200}).wait(wait);
-  KJ_REQUIRE(bool(selected) && store.scans == 6 && selected->image.through == 2 &&
+  auto selected = store.lookup(dir, int64_t{250}).wait(wait);
+  KJ_REQUIRE(bool(selected) && selected->unixMs == 200 && store.scans == 6 && selected->image.through == 2 &&
       selected->image.checksum == checksum && selected->image.pageCount == PAGES - 1, store.scans);
   auto point = selected->request.resolved;
   auto run = [&](Database source, RestoreAddress requested) {
@@ -244,6 +244,7 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
   other.imageSha256[0] = other.imageSha256[0] == '0' ? '1' : '0';
   KJ_REQUIRE(!store.lookup(dir, other).wait(wait));
   selected = store.lookup(dir, point).wait(wait);
+  KJ_REQUIRE(bool(selected) && selected->unixMs == 200);
   workerJobs(wait, selected, saved);
   unsigned reads = 0;
   auto read = [&](RestoreSelection s, uint32_t first) -> kj::Promise<std::string> {
@@ -454,7 +455,7 @@ void retainedCopies(kj::WaitScope& wait, const kj::Directory& dir) {
         KJ_SYSCALL_FD(fcntl(KJ_ASSERT_NONNULL(file->getFd()), F_DUPFD_CLOEXEC, 0)));
     return std::make_shared<const RestoreSnapshot>(RestoreSnapshot{
         {source.object.namespaceId, address, bookmark},
-        {WIDTH, uint32_t(size / WIDTH), bookmark.through, bookmark.checksum}, std::move(fd)});
+        {WIDTH, uint32_t(size / WIDTH), bookmark.through, bookmark.checksum}, std::move(fd), 100});
   };
   struct Destination final: RestorePages {
     uint32_t count = 0;

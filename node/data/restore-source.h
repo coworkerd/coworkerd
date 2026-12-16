@@ -32,6 +32,8 @@ struct RestoreSnapshot {
   RestoreRequest request;
   RestoreImage image;
   std::shared_ptr<const kj::OwnFd> file;
+  // Time of the final verified source file, including for a bookmark lookup.
+  int64_t unixMs;
   // Read one window on the file worker. Page numbers start at one.
   std::string read(uint32_t first) const;
 };
