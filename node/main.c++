@@ -504,6 +504,7 @@ struct DurableTarget {
 struct DurableSocketEvent {
   coworkerd::DurableLog::ObjectIdentity object;
   DurableTarget::SocketEvent socket;
+  std::optional<VersionPin> pin;
 };
 using DurableSocketDispatch = std::function<kj::Promise<DurableSocketResult>(
     coworkerd::ManagedWebSocketDelivery, kj::Own<coworkerd::ManagedWebSocketUpload>)>;
@@ -609,6 +610,7 @@ struct AdmissionSlot {
   struct ObjectActivity { std::string key; uint16_t hops; };
   std::optional<ObjectActivity> objectActivity;
   std::string durableDefinition;
+  std::shared_ptr<const VersionPin> durablePin;
   std::optional<SocketHandoffParent> socketHandoffParent;
   kj::Own<coworkerd::ManagedSocketOutput> socketOutput;
   std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
@@ -3139,7 +3141,11 @@ public:
     if (target.platformClass && !process->threadedDurableRole())
       throw DurableDispatchRefused{{false, 501, "NOT_SUPPORTED", "platform objects require the threaded durable role"}};
     auto root = durableRoot(version, target, *process, slot.workerSource.get(), platformBinding.get());
-    if (process->threadedDurableRole()) slot.durableDefinition = root.fingerprint;
+    if (process->threadedDurableRole()) {
+      slot.durableDefinition = root.fingerprint;
+      const auto& binding = target.platformClass ? platformBinding : slot.workerSource;
+      if (binding) slot.durablePin = std::shared_ptr<const VersionPin>(binding, &binding->bound().pin);
+    }
     if (!process->threadedDurableTestRole()) {
       trackRootNamespace(target.namespaceId);
       if (!target.isDatabase()) {
@@ -5366,7 +5372,7 @@ public:
     if (!managed || frame.id != identity.invocationId || !managed->beginDelivery(frame.owner, frame.position))
       return std::nullopt;
     return DurableSocketEvent{durableObject, {identity.invocationId, frame.position, managedFacet,
-        managed->autoResponseTime(), frame.metadata}};
+        managed->autoResponseTime(), frame.metadata}, managedPin};
   }
   // Issued only for this transport. A delayed request cannot select a
   // similarly named socket after the managed relay has been retired.
@@ -5430,12 +5436,15 @@ public:
         target.dataEpoch == durableObject.dataEpoch && target.shardEpoch == durableObject.shardEpoch;
   }
   std::shared_ptr<ManagedInput> useNodeTransport(
-      uint64_t nodeEpoch, DurableSocketDispatch dispatch, std::string definition, uint32_t facet) {
+      uint64_t nodeEpoch, DurableSocketDispatch dispatch, std::string definition,
+      const VersionPin* pin, uint32_t facet) {
     KJ_REQUIRE(durableLog != nullptr && dispatch);
     managedOwner = {nodeEpoch, durableObject.shardEpoch};
     managed.emplace(managedOwner, ManagedSocket::Home{identity.invocationId, generation});
     dispatchManaged = std::move(dispatch);
     managedDefinition = std::move(definition);
+    // Keep the original pin without retaining the Worker source for the life of the socket.
+    if (pin) managedPin = *pin;
     managedFacet = facet;
     registry.accountReceive(*outer);
     innerBroken = true;
@@ -6245,6 +6254,7 @@ private:
   std::optional<PeerSocketHandoffOffer> peerHandoffOffer;
   kj::PromiseFulfillerPair<void> attached = kj::newPromiseAndFulfiller<void>();
   std::string managedDefinition;
+  std::optional<VersionPin> managedPin;
   kj::Canceler managedCommands;
   struct Errors final: public kj::TaskSet::ErrorHandler { void taskFailed(kj::Exception&&) override {} } errors;
   kj::TaskSet tasks{errors};
@@ -6518,7 +6528,7 @@ private:
       relay->holdObject(*slot->durableLog, slot->durableObject, process->processId, process->generation);
     if (nodeTransport) {
       managedInput = relay->useNodeTransport(std::strtoull(server.epoch().c_str(), nullptr, 10),
-          server.socketDispatch(), slot->durableDefinition, *decision.managedFacet);
+          server.socketDispatch(), slot->durableDefinition, slot->durablePin.get(), *decision.managedFacet);
       managedInput->binding = kj::mv(bindingInput);
       relay->setManagedOutput(kj::mv(slot->socketOutput));
       relay->watchHandoffOffer(std::exchange(handoffOffer, {}));
@@ -9574,6 +9584,40 @@ public:
     co_return kj::mv(ran.dispatched);
   }
 
+  kj::Promise<LocalEventResult> dispatchLocalSocket(DurableSocketEvent event, BindingDispatch::LocalOpen open) {
+    const auto& object = event.object;
+    const auto deadline = server.rootDeadline();
+    Request request;
+    std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
+    if (namespaces) {
+      auto lookup = co_await namespaces->resolve(object.namespaceId);
+      auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup);
+      if (!owner || !event.pin || !namespaces->socket(*owner, {object.namespaceId, object.shard},
+          {coworkerd::data::WRITE_GENERATION, object.shardEpoch}, {object.namespaceId, object.objectId},
+          object.tenant, *event.pin))
+        co_return LocalEventResult{server.refusal("DO_NAMESPACE_UNAVAILABLE", "the socket binding is unavailable", 409)};
+      request.workerId = owner->worker;
+      request.target.className = owner->classOrDatabase;
+      request.selectedOwner = std::move(*owner);
+      if (auto failure = co_await admitOwner(request, placement, deadline))
+        co_return LocalEventResult{std::move(*failure)};
+    } else {
+      auto owner = server.namespaceOwner(object.namespaceId);
+      if (!owner || !owner->active() || owner->isDatabase() || owner->tenant != object.tenant)
+        co_return LocalEventResult{server.refusal("DO_NAMESPACE_UNAVAILABLE", "the socket namespace is unavailable", 409)};
+      request.workerId = owner->workerId;
+      request.target.className = owner->className;
+    }
+    request.target.namespaceId = object.namespaceId;
+    request.target.objectId = object.objectId;
+    request.target.tenant = object.tenant;
+    request.target.dataEpoch = object.dataEpoch;
+    request.target.shardEpoch = object.shardEpoch;
+    request.target.socket = std::move(event.socket);
+    request.localOpen = std::move(open);
+    co_return co_await prepareLocalEvent(std::move(request), object.shard, deadline);
+  }
+
   struct SocketOpen {
     coworkerd::DurableLog::ObjectIdentity object;
     coworkerd::DurableLog::SocketOpenAuthority authority;
@@ -9583,17 +9627,26 @@ public:
     const std::string ns = open.getNamespaceId().cStr();
     const std::string id = open.getObjectId().cStr();
     const auto shardEpoch = open.getShardEpoch();
+    std::optional<coworkerd::catalog::NamespaceOwner> selected;
+    if (namespaces) {
+      auto lookup = co_await namespaces->resolve(ns);
+      auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup);
+      if (!owner || !owner->version || owner->database()) co_return std::nullopt;
+      selected = std::move(*owner);
+    }
     const auto held = [&]() -> std::optional<coworkerd::DurableLog::ObjectIdentity> {
-      const auto owner = server.namespaceOwner(ns);
+      const auto owner = selected ? std::optional{selected->deployment()} : server.namespaceOwner(ns);
       if (!owner || !owner->active() || owner->isDatabase()) return std::nullopt;
       const auto shard = coworkerd::durableShardOf(id, owner->shards);
       if (shards.heldShardEpoch(ns, shard) != shardEpoch) return std::nullopt;
+      if (selected && !namespaces->alarm(*selected, {ns, shard}, {coworkerd::data::WRITE_GENERATION, shardEpoch},
+          {ns, id}, owner->tenant)) return std::nullopt;
       return coworkerd::DurableLog::ObjectIdentity{ns, id, owner->tenant, open.getDataEpoch(), shardEpoch, shard};
     };
     auto object = held();
     if (!object) co_return std::nullopt;
     auto authority = co_await logPort.authorizeSocketOpen(*object, open.getGeneration(), open.getWalOpenId());
-    // The shard can have left in the meantime.
+    // The shard or the selected view can have left in the meantime.
     if (!authority || !held()) co_return std::nullopt;
     co_return SocketOpen{std::move(*object), std::move(*authority)};
   }
@@ -9716,7 +9769,7 @@ private:
     co_return std::nullopt;
   }
 
-  // Both a forwarded call and a node alarm need the owner's active
+  // Forwarded calls, alarms and socket events need the owner's active
   // version and service bindings. Keep the placement until local admission.
   kj::Promise<std::optional<InvocationRejection>> admitOwner(Request& request,
       std::unique_ptr<coworkerd::catalog::PendingPlacement>& placement, double deadline) {
@@ -10233,20 +10286,7 @@ kj::Promise<DurableDispatch::LocalEventResult> prepareDurableSocket(
   }();
   if (!event)
     co_return DurableDispatch::LocalEventResult{server.refusal("DO_UNAVAILABLE", "the socket frame is no longer pending", 409)};
-  auto owner = server.namespaceOwner(event->object.namespaceId);
-  if (!owner || !owner->active() || owner->isDatabase())
-    co_return DurableDispatch::LocalEventResult{server.refusal("DO_NAMESPACE_UNAVAILABLE", "the socket namespace is unavailable", 409)};
-  DurableDispatch::Request request;
-  request.workerId = owner->workerId;
-  request.target.namespaceId = event->object.namespaceId;
-  request.target.objectId = event->object.objectId;
-  request.target.className = owner->className;
-  request.target.tenant = owner->tenant;
-  request.target.dataEpoch = event->object.dataEpoch;
-  request.target.shardEpoch = event->object.shardEpoch;
-  request.target.socket = std::move(event->socket);
-  request.localOpen = std::move(open);
-  co_return co_await durable.prepareLocalEvent(std::move(request), event->object.shard, server.rootDeadline());
+  co_return co_await durable.dispatchLocalSocket(std::move(*event), std::move(open));
 }
 
 kj::Promise<DurableSocketResult> deliverDurableSocket(
