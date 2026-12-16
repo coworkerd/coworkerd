@@ -282,6 +282,8 @@ struct Fake final: PartnerIO, TestCodec {
     uint64_t start, end, checksum;
     uint32_t pageSize;
     Term term = old;
+    bool cut = false;
+    std::optional<Term> previousCut = std::nullopt;
   };
   static std::map<std::string, BucketFile> defaultFiles() {
     std::map<std::string, BucketFile> result;
@@ -351,8 +353,26 @@ struct Fake final: PartnerIO, TestCodec {
     calls += 'V';
     auto& files = filesOf(pos.database);
     std::vector<const BucketFile*> named;
-    for (auto& name : names)
-      if (auto it = files.find(name); it != files.end()) named.push_back(&it->second);
+    std::map<Term, const BucketFile*> cuts;
+    for (auto& name : names) {
+      auto it = files.find(name);
+      if (it == files.end()) continue;
+      auto& file = it->second;
+      if (file.cut) {
+        KJ_REQUIRE(cuts.emplace(file.term, &file).second, "duplicate cut");
+      } else {
+        named.push_back(&file);
+      }
+    }
+    // Only the highest cut and its linked predecessors draw lines. A
+    // lower-term file reaching a line cannot even bridge two other files.
+    const BucketFile* higher = nullptr;
+    for (auto it = cuts.rbegin(); it != cuts.rend(); ++it) {
+      auto cut = it->second;
+      if (higher && (higher->previousCut != cut->term || cut->start >= higher->start)) continue;
+      std::erase_if(named, [&](auto f) { return f->term < cut->term && f->end >= cut->start; });
+      higher = cut;
+    }
     std::set<uint64_t> ends{0};
     for (bool grew = true; grew;) {
       grew = false;
@@ -5737,6 +5757,33 @@ void ineligibleNames(kj::WaitScope& wait) {
   KJ_REQUIRE(io.attempts.empty() && io.durable.empty() && io.streams.front().uploadedThrough == 2);
 }
 
+// Durable §§3, 6.5: neither a late predecessor nor a log spanning the
+// cut can authorize publication or prove that the held record is covered.
+void lateFileBeyondCut(kj::WaitScope& wait) {
+  Fake io;
+  Record next{3};
+  next.proven = true;
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  confirmed(next.send(log).wait(wait), 3);
+  io.files = {
+    {"prefix", {1, 1, checksumBit | 1, pageSize, Term{1, 1}}},
+    {"unlinked", {1, 1, 0, 0, Term{1, 2}, true}},
+    {"cut", {2, 2, 0, 0, successor, true}},
+    {"late", {2, 2, next.pre, pageSize}},
+    {"spanning", {1, 3, next.post, pageSize}},
+  };
+  fails(log.finish(shard, old, successor, {}, 1), wait, "unverified partner layout");
+  KJ_REQUIRE(io.calls == "LLV" && io.attempts.empty() && io.hints.empty());
+  KJ_REQUIRE(io.durable.size() == 1 && io.streams.front().uploadedThrough == 2);
+
+  // The same end in the cutting term is eligible. The unrelated cut at
+  // 1 must not exclude the prefix that joins it to the chain.
+  io.files["replacement"] = {2, 2, next.pre, pageSize, successor};
+  auto page = log.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(page.databases == std::vector<Database>{db} && io.calls == "LLVLLV");
+  KJ_REQUIRE(io.attempts.size() == 1 && io.attempts.front().file.start == 3 && io.durable.empty());
+}
+
 // Bucket §12: a continuation that returns to an earlier page fails the read
 // instead of looping.
 void cyclingListing(kj::WaitScope& wait) {
@@ -6017,6 +6064,7 @@ int main() {
   coveredDuringMarkRead(wait);
   closedFacetBeforeFirstPage(wait);
   ineligibleNames(wait);
+  lateFileBeyondCut(wait);
   cyclingListing(wait);
   deletionDuringClosedCheck(wait);
   admittedAcrossEviction(wait);
