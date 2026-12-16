@@ -21,6 +21,46 @@ const nodes = ['node-1', 'node-2', 'node-3'];
 
 beforeEach(t => { t.mock.method(console, 'log', () => {}); });
 
+test('tenant change waits for the exact writer and the full fixture membership', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/example';
+  const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };
+  const complete = { confirmed: 3, unconfirmed: 0, complete: true, confirmedNodes: nodes.toReversed() };
+  const replies = [
+    { ...complete, complete: false },
+    { ...complete, confirmed: 2, unconfirmed: 1 },
+    { ...complete, confirmedNodes: ['node-1', 'node-2', 'other'] },
+    complete,
+  ];
+  const calls = [];
+  cluster.api = async (target, options) => {
+    calls.push([target, options]);
+    return options?.method === 'PATCH' ? { change } : replies.shift();
+  };
+  await cluster.grantPrivateNetwork({ path });
+  assert.deepEqual(calls[0], [path, { method: 'PATCH', body: { egress: { privateNetwork: true } } }]);
+  assert.deepEqual(calls.slice(1), Array(4).fill([path + '/deployment?writer=' + change.writer +
+    '&sequence=' + change.sequence, undefined]));
+  for (const bad of [null, { ...change, writer: 'wrong' }, { ...change, sequence: 1 },
+    { ...change, sequence: '0' }, { ...change, sequence: '18446744073709551616' }]) {
+    await assert.rejects(cluster.waitForChange(path, bad), { code: 'ERR_ASSERTION' });
+  }
+  assert.equal(calls.length, 5);
+});
+
+test('tenant change uses the position confirmed by cowctl deploy', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'deployment-position-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const cluster = new Cluster(directory);
+  const tenant = { name: 'example' };
+  cluster.runCowctl = async () => 'deployed example/app v1 (active)\n' +
+    '  confirmed by 1 node (writer 0123456789abcdef, sequence 42) in 0.2 s';
+  assert.deepEqual(await cluster.deploy(tenant, 'app', 'export default {}'),
+    { writer: '0123456789abcdef', sequence: '42' });
+  cluster.runCowctl = async () => '  deployment unconfirmed after 15 s (the change is made)';
+  assert.equal(await cluster.deploy(tenant, 'app', 'export default {}'), undefined);
+});
+
 // Record the real project selection and callbacks without starting any daemons.
 // A single shard excludes archive-only repetitions.
 function projects(...args) {
