@@ -107,6 +107,9 @@ kj::Promise<bool> sameListing(const Capture& a, const Capture& b) {
       const auto& x = previous[j].object;
       const auto& y = current[j].object;
       if (x.key != y.key || x.etag != y.etag || x.lastModifiedUnixMs != y.lastModifiedUnixMs) co_return false;
+      if (current[j].file && current[j].file->kind != File::CUT && !x.etag.empty() && x.size && y.size) {
+        requireStorage(x.size == y.size, "inconsistent restore lengths under one validator");
+      }
     }
   }
   co_return true;
@@ -208,9 +211,10 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
         if (filter->unavailable.contains(name) || (bookmark && file.end > bookmark->through)) continue;
         const auto& listed = row.object.etag;
         auto tag = '"' + listed + '"';
-        if (listed.empty() || !ObjectStore::strongETag(tag)) co_return std::nullopt;
+        requireStorage(!listed.empty() && ObjectStore::strongETag(tag) && row.object.size,
+            "incomplete restore listing metadata");
         FileKey key{database, file};
-        row.end = co_await source.inspect(std::move(key), tag);
+        row.end = co_await source.inspect(std::move(key), tag, row.object.size);
         if (target && row.end.unixMs > *target) continue;
         row.replayOnly = filter->replayOnly.contains(name);
         if (!row.replayOnly) lastEligible = std::max(lastEligible, file.end);
@@ -232,7 +236,7 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
   std::map<std::string, size_t> selected;
   auto select = [&](const File& file) {
     selected.emplace(fileName(file), parts.size());
-    parts.push_back({file, {}, {}});
+    parts.push_back({file, {}, 0, {}});
   };
   if (replay->snapshot) select(*replay->snapshot);
   for (const auto& file : replay->logs) select(file);
@@ -244,6 +248,7 @@ kj::Promise<std::optional<RestoreRequest>> resolve(RestoreSource& source, std::u
       if (found == selected.end()) continue;
       auto& part = parts[found->second];
       part.etag = '"' + row.object.etag + '"';
+      part.listedBytes = row.object.size;
       part.end = row.end;
       selected.erase(found);
     }

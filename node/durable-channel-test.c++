@@ -3,6 +3,8 @@
 #include "execution-grant-handoff.h"
 #include "native-start-reports.h"
 #include "durable-log-port.h"
+#include "data/node-sessions.h"
+#include "data/partner-disk.h"
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
 #include "durable-root-guard.h"
@@ -2620,6 +2622,32 @@ struct DurableLogChannelTest {
     }, reinterpret_cast<uintptr_t>(task));
     return result.get();
   }
+  static data::ControlPeers::StopWatch watchStops(DurableLogPort& port, data::Member owner,
+      data::ControlPeers::Stop receive) {
+    return port.dataControl->peers.watchStops(owner, std::move(receive));
+  }
+
+  // Observe the worker's published index. An additional marker read is
+  // no guarantee that an earlier page of discards has reached disk.
+  static bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
+    return onSide(port, [uploaded](LogSide& side) {
+      auto page = side.log.partnerQueue().view->recover({}, {}, 3);
+      if (!page.next.empty() || page.positions.size() != 2) return false;
+      for (auto& row: page.positions) {
+        if (row.uploadedThrough != uploaded || row.notifiedThrough ||
+            row.firstRetained != (uploaded ? 0 : 1)) return false;
+      }
+      return true;
+    });
+  }
+
+  static void selectFixtureGeneration(DurableLogPort& port) {
+    onSide(port, [](LogSide& side) {
+      KJ_REQUIRE(bool(side.dataSessions));
+      side.dataSessions->binding->generation = 2;
+    });
+  }
+
   // For something that needs turns of the log's loop. This one goes on meanwhile.
   static kj::Promise<void> duringSide(DurableLogPort& port, std::function<kj::Promise<void>(LogSide&)> func) {
     auto held = kj::heap(std::move(func));
@@ -5762,7 +5790,7 @@ struct DurableLogChannelTest {
   }
 
   static std::vector<LogRecord> recoveryWal(const std::string& name,
-      const std::vector<std::pair<std::string_view, bool>>& pages) {
+      const std::vector<std::pair<std::string_view, bool>>& pages, uint32_t checkpoint = 0) {
     KJ_REQUIRE(!pages.empty());
     auto record = testRecord(name.substr(0, 64), 7, 1, 1, 1);
     record.objectName = name;
@@ -5788,6 +5816,7 @@ struct DurableLogChannelTest {
     setWord(record.header, 0, 0x377f0683);
     setWord(record.header, 4, 3007000);
     setWord(record.header, 8, record.pageSize);
+    setWord(record.header, 12, checkpoint);
     checksum(record.header, 0, 24);
     setWord(record.header, 24, first);
     setWord(record.header, 28, second);
@@ -5809,6 +5838,41 @@ struct DurableLogChannelTest {
       records.push_back(std::move(next));
     }
     return records;
+  }
+
+  static void continuedWal() {
+    // SQLite resends this generation's header after a process restart.
+    // Frame 2 must extend the checksum at frame 1 exactly once.
+    auto batch = recoveryWal(std::string(64, 'a') + "/obj", {
+        {std::string(512, 'a'), true}, {std::string(512, 'b'), true}});
+    auto& first = batch.front();
+    auto second = batch.back();
+    second.header = first.header;
+    auto end = first.frameBytes.substr(8, 16);
+    auto salt = end, checksum = end, header = first.header;
+    salt[7] ^= 1;
+    checksum[15] ^= 1;
+    header[31] ^= 1;
+    DatabaseReplay valid({}, false, true);
+    KJ_REQUIRE(!valid.resumeValidation(first.header + "x", 512, 1, end));
+    KJ_REQUIRE(!valid.resumeValidation(first.header, 512, 1, end + "x"));
+    KJ_REQUIRE(!valid.resumeValidation(header, 512, 1, end));
+    KJ_REQUIRE(!valid.resumeValidation(first.header, 512, 1, salt));
+    KJ_REQUIRE(!valid.resumeValidation(first.header, 4096, 1, end));
+    KJ_REQUIRE(!valid.resumeValidation(first.header, 512, 0, end));
+    KJ_REQUIRE(valid.resumeValidation(first.header, 512, 1, end));
+    KJ_REQUIRE(!valid.resumeValidation(first.header, 512, 1, end));
+    KJ_REQUIRE(valid.apply(second, nullptr) && valid.appliedFrames() == 1 &&
+        !valid.apply(second, nullptr));
+    // A validated new WAL header permits frame 1 with fresh checksums.
+    auto replacement = recoveryWal(first.objectName, {{std::string(512, 'c'), true}}, 1);
+    DatabaseReplay rollover({}, false, true);
+    KJ_REQUIRE(rollover.resumeValidation(first.header, 512, 1, end) &&
+        rollover.apply(replacement.front(), nullptr));
+    DatabaseReplay lost({}, false, true), gap({}, false, true), duplicate({}, false, true);
+    KJ_REQUIRE(lost.resumeValidation(first.header, 512, 1, checksum) && !lost.apply(second, nullptr));
+    KJ_REQUIRE(gap.resumeValidation(first.header, 512, 2, end) && !gap.apply(second, nullptr));
+    KJ_REQUIRE(duplicate.resumeValidation(first.header, 512, 1, end) && !duplicate.apply(first, nullptr));
   }
 
   static LogRecord recoveryPage(const std::string& name, const std::string& page) {
@@ -8555,6 +8619,22 @@ struct DurableLogChannelTest {
 
 }  // namespace coworkerd
 
+namespace coworkerd::data {
+void nodePortTest(std::string_view mode);
+bool idleJournal(DurableLogPort& port, uint64_t uploaded) {
+  return DurableLogChannelTest::idleJournal(port, uploaded);
+}
+void selectFixtureGeneration(DurableLogPort& port) { DurableLogChannelTest::selectFixtureGeneration(port); }
+ControlPeers::StopWatch watchStops(DurableLogPort& port, Member owner, ControlPeers::Stop receive) {
+  return DurableLogChannelTest::watchStops(port, std::move(owner), std::move(receive));
+}
+
+void withDataListener(kj::AsyncIoContext& io,
+    std::function<void(DurableLogPort::PeerSessions, std::shared_ptr<PeerPurposeRouter>, uint16_t)> serve) {
+  DurableLogChannelTest::PeerNode peer(io, "peer", "peer.json");
+  serve({&peer.auth, 0, peer.sockets}, peer.router, peer.forwarding.peerPort());
+}
+}
 namespace coworkerd { void runDurableTailTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
 namespace coworkerd { void runDurableSegmentCacheTests(); }
@@ -8610,7 +8690,10 @@ int main(int argc, char* argv[]) {
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
   else if (mode == "segment" || mode == "segment-negative") coworkerd::runDurableSegmentTests(mode == "segment-negative");
   else if (mode == "segment-cache") coworkerd::runDurableSegmentCacheTests();
-  else if (mode == "transaction-boundaries") coworkerd::runDurableTransactionTests();
+  else if (mode == "transaction-boundaries") {
+    coworkerd::runDurableTransactionTests();
+    coworkerd::DurableLogChannelTest::continuedWal();
+  }
   else if (mode == "lease-tracker") coworkerd::DurableLogChannelTest::leaseTracker();
   else if (mode == "lease-confirm") coworkerd::DurableLogChannelTest::leaseConfirm(argc == 3 ? argv[2] : "");
   else if (mode == "peer-fence") coworkerd::DurableLogChannelTest::peerFence(argc == 3 ? argv[2] : "");
@@ -8639,6 +8722,15 @@ int main(int argc, char* argv[]) {
   else if (mode == "threaded-alarms") coworkerd::DurableLogChannelTest::threadedAlarms();
   else if (mode == "alarm-hooks") coworkerd::DurableLogChannelTest::alarmHooks();
   else if (mode == "shard-leaves") coworkerd::DurableLogChannelTest::shardLeaves();
+  else if (mode == "data-port" || mode == "data-port-bucket" || mode == "data-port-race" ||
+      mode == "data-port-open" || mode == "data-port-writer" || mode == "data-port-process" || mode == "data-port-log" || mode == "data-port-fenced" ||
+      mode == "data-port-cold" || mode == "data-port-switch" || mode == "data-port-finish" ||
+      mode == "data-port-resume" || mode == "data-port-tail-return" || mode == "data-port-tail-release" ||
+      mode == "data-port-recover" || mode == "data-port-return" || mode == "data-port-release" ||
+      mode == "data-port-remote" || mode == "data-port-holder" ||
+      mode == "data-port-contest" || mode == "data-port-void") {
+    coworkerd::data::nodePortTest(mode);
+  }
   else if (mode == "epoch-command") coworkerd::DurableLogChannelTest::epochCommand();
   else if (mode == "bounded-stop") coworkerd::DurableLogChannelTest::boundedStop();
   else if (mode == "object-news") coworkerd::DurableLogChannelTest::objectNews();

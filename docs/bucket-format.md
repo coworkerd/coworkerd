@@ -1355,6 +1355,36 @@ An incomplete listing blocks registration.
 
 ## 12. What nodes write about themselves
 
+### Planned restarts
+
+Before withdrawing its heartbeat for a planned restart, a node
+conditionally creates an empty marker. The full key is
+`members/<node id>/<epoch>.restarting-<backByUnixMs>`. For example,
+`members/node.2/00000000000000000003.restarting-00000001800000000000`
+protects epoch 3 of node.2 until Unix millisecond 1800000000000.
+
+| Key component | Value |
+| --- | --- |
+| `node id` | The member's node id |
+| `epoch` | Its nonzero membership epoch |
+| `backByUnixMs` | The first Unix millisecond without restart protection |
+
+Both numbers are unsigned 64-bit integers written as 20 decimal digits
+with leading zeros. Fix the deadline before sending and retry the same
+key. After an uncertain create the writer must confirm that key exists.
+
+Use the same complete membership listing for selection and cleanup.
+The names supply all three fields even after the heartbeat disappears.
+Read no bodies. A malformed restart name or missing listing clock
+blocks the decision. Keep the registration for every epoch with any
+mark whose deadline exceeds the first page's date, even across later
+restarts. Remove each expired mark by its own key before collecting
+the registration. A mark keeps the member in the shard election and
+gives it no authority to serve requests. See
+[durable data §6.4](durable-data-format.md).
+
+### Usage
+
 The node samples each tenant's count of accepted Worker console lines
 since the log drainer started. Charge each increase once to the UTC hour
 of the sample, starting from zero for each new drainer. A line

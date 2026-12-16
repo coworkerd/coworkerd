@@ -1,4 +1,5 @@
 #include "owner-log.h"
+#include "data-state.h"
 #include "object-store.h"
 
 #include <capnp/message.h>
@@ -511,6 +512,8 @@ void drain(kj::WaitScope& wait) {
     disk.holdRegistration = true;
     disk.budget = makeNodeUploadBudget(2 * recordSize);
     auto log = makeLog(disk, record(2), facet);
+    std::vector<uint64_t> covered;
+    auto watch = log.observeConfirmed(facet, first, [&](uint64_t n) { covered.push_back(n); });
     auto a = append(log, writePage());
     auto b = append(log, writePage('b'));
     disk.land(0, wait);
@@ -529,6 +532,7 @@ void drain(kj::WaitScope& wait) {
     if (expire) ++disk.membershipEpoch;
     log.uploaded(file(facet, first, 2));
     KJ_REQUIRE(log.drained() == !expire);
+    KJ_REQUIRE((expire ? covered.empty() : covered == std::vector<uint64_t>{2}));
     KJ_REQUIRE(bool(disk.budget->reserve(root, nextTerm, 2 * recordSize)) == !expire);
     KJ_REQUIRE(log.unuploaded(0, 2).empty() == !expire);
   }
@@ -3724,6 +3728,51 @@ void termChanges(kj::WaitScope& wait) {
   KJ_REQUIRE(schedules == 140);
 }
 
+// The caller's timeout leaves the writer history untouched. A later
+// partner answer still settles the shrink before any drain or upload.
+void inspectLateConfirmation(kj::WaitScope& wait) {
+  Disk disk;
+  disk.readSize = 4096;
+  disk.recovered = "abc";
+  ltx::Sidecar cache{4096, {}};
+  for (uint32_t n = 1; n <= 3; ++n)
+    cache.checksums.push_back(sums.pageChecksum(n, std::string(4096, disk.recovered[n - 1])));
+  auto before = sums.databaseChecksum(4096, cache.checksums);
+  OwnerLog log(root, record(2), {1, before, 4096, 3}, std::move(cache), limits, disk, sums, *disk.budget);
+  SizeHistory history({root, first, 2, 1, 4096, 3});
+  SizeHistory::Change shrink(history, 4096, 1);
+  shrink.commit();
+  CommitFrames frames{123, 4096, std::string(24, '\0') + std::string(4096, 'x')};
+  put32(frames.frames.data(), 1);
+  put32(frames.frames.data() + 4, 1);
+  auto reply = append(log, std::move(frames), 50);
+  disk.land(0, wait);
+  disk.advance(50);
+  KJ_REQUIRE(reply.wait(wait) == no && log.pending().count == 1);
+  auto sample = [&] {
+    DataAccounting snapshot;
+    snapshot.add(history, 1024, log);
+    return snapshot.pending(record(2).shard, first);
+  };
+  auto pending = sample();
+  KJ_REQUIRE(pending.databases == 1 && pending.heldBytes == 8192);
+  // An unrelated ledger cannot bind or replace a live observer. Once
+  // detached, it must never be called by the original log's late vote.
+  bool called = false;
+  auto observe = [&](uint64_t) { called = true; };
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)log.observeConfirmed(facet, first, observe); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)log.observeConfirmed(root, nextTerm, observe); }) != kj::none);
+  auto watch = log.observeConfirmed(root, first, observe);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)log.observeConfirmed(root, first, observe); }) != kj::none);
+  watch.reset();
+  ack(log, "p", 2);
+  auto settled = sample();
+  KJ_REQUIRE(!called && !log.pending().count && !settled.databases && !settled.heldBytes &&
+      history.writesPending() && log.unuploaded(0, 1).size() == 1, "late answer must settle the sample");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { log.confirmedThrough(facet, first); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { log.confirmedThrough(root, nextTerm); }) != kj::none);
+}
+
 void limitsAndTimeouts(kj::WaitScope& wait) {
   for (auto bound : {PendingLimits{2 * recordSize, 10, 1000}, PendingLimits{10 * recordSize, 2, 1000}}) {
     Disk disk;
@@ -3839,6 +3888,7 @@ int main() {
   largerTerms(wait);
   lostReplies(wait);
   uploadDuringSend(wait);
+  inspectLateConfirmation(wait);
   limitsAndTimeouts(wait);
   admissionDuringDrain(wait);
   transportOrders(wait);

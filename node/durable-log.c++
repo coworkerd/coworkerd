@@ -1,4 +1,11 @@
 #include "durable-log.h"
+#include "data/replay-job.h"
+#include "data/writer-host.h"
+#include "data/owner-files.h"
+#include "data/owner-handover.h"
+#include "data/partner-disk.h"
+#include "data/local-partner.h"
+#include "data/open-image.h"
 #include "durable-root-guard.h"
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
@@ -829,6 +836,51 @@ DatabaseReplay::~DatabaseReplay() {
   if (fd >= 0) ::close(fd);
 }
 
+bool DatabaseReplay::generationHeader(std::string_view bytes, std::string* error) {
+  const auto refuse = [&](const char* reason) {
+    if (error != nullptr) *error = reason;
+    return false;
+  };
+  if (bytes.size() != 32) return refuse("WAL header length");
+  const auto* header = reinterpret_cast<const unsigned char*>(bytes.data());
+  uint32_t m = beU32(header);
+  if ((m & 0xFFFFFFFE) != 0x377f0682) return refuse("not a WAL header");
+  if (beU32(header + 4) != 3007000) return refuse("WAL header version");
+  const uint32_t size = beU32(header + 8);
+  if (size < 512 || size > 65536 || (size & (size - 1)) != 0) return refuse("WAL header page size");
+  uint32_t s1 = 0, s2 = 0;
+  walChecksum(m & 1, header, 24, s1, s2);
+  if (s1 != beU32(header + 24) || s2 != beU32(header + 28)) return refuse("WAL header checksum");
+  // Reopening an object resends the existing WAL header with its next frames. The shipper's generation counter
+  // is local to that instance; the complete validated header identifies the WAL generation across reopens.
+  // A repeated header must preserve both the frame position and the checksum chain already applied.
+  if (!haveHeader || walHeader != bytes) {
+    magic = m;
+    pageSize = size;
+    salt1 = beU32(header + 16);
+    salt2 = beU32(header + 20);
+    cksum1 = s1;
+    cksum2 = s2;
+    nextFrame = 1;
+    walHeader = bytes;
+    haveHeader = true;
+  }
+  return true;
+}
+
+bool DatabaseReplay::resumeValidation(std::string_view header, uint32_t width, uint32_t frames,
+    std::string_view end) {
+  if (!validateOnly || haveHeader || records || !frames || end.size() != 16 || header.size() != 32 ||
+      header.substr(16, 8) != end.substr(0, 8) ||
+      beU32(reinterpret_cast<const unsigned char*>(header.data() + 8)) != width ||
+      !generationHeader(header, nullptr)) return false;
+  auto tail = reinterpret_cast<const unsigned char*>(end.data());
+  cksum1 = beU32(tail + 8);
+  cksum2 = beU32(tail + 12);
+  nextFrame = uint64_t(frames) + 1;
+  return true;
+}
+
 bool DatabaseReplay::apply(const LogRecord& record, std::string* error) {
   const auto refuse = [&](const char* reason) {
     if (error != nullptr) *error = reason;
@@ -842,32 +894,7 @@ bool DatabaseReplay::apply(const LogRecord& record, std::string* error) {
     return true;
   }
   if (record.kind != LogRecordKind::FRAMES) return true;
-  if (!record.header.empty()) {
-    if (record.header.size() != 32) return refuse("WAL header length");
-    const auto* header = reinterpret_cast<const unsigned char*>(record.header.data());
-    uint32_t m = beU32(header);
-    if ((m & 0xFFFFFFFE) != 0x377f0682) return refuse("not a WAL header");
-    if (beU32(header + 4) != 3007000) return refuse("WAL header version");
-    const uint32_t size = beU32(header + 8);
-    if (size < 512 || size > 65536 || (size & (size - 1)) != 0) return refuse("WAL header page size");
-    uint32_t s1 = 0, s2 = 0;
-    walChecksum(m & 1, header, 24, s1, s2);
-    if (s1 != beU32(header + 24) || s2 != beU32(header + 28)) return refuse("WAL header checksum");
-    // Reopening an object resends the existing WAL header with its next frames. The shipper's generation counter
-    // is local to that instance; the complete validated header identifies the WAL generation across reopens.
-    // A repeated header must preserve both the frame position and the checksum chain already applied.
-    if (!haveHeader || walHeader != record.header) {
-      magic = m;
-      pageSize = size;
-      salt1 = beU32(header + 16);
-      salt2 = beU32(header + 20);
-      cksum1 = s1;
-      cksum2 = s2;
-      nextFrame = 1;
-      walHeader = record.header;
-      haveHeader = true;
-    }
-  }
+  if (!record.header.empty() && !generationHeader(record.header, error)) return false;
   if (!haveHeader) return refuse("frames without their generation's header");
   if (record.pageSize != pageSize || record.salt1 != salt1 || record.salt2 != salt2)
     return refuse("frames of another generation");
@@ -1179,6 +1206,7 @@ class DurableLog::FileWorker {
 public:
   FileWorker(): thread([this] { run(); }) {}
   ~FileWorker() {
+    lifetime.reset();
     {
       std::lock_guard lock(mutex);
       stopping = true;
@@ -1211,7 +1239,40 @@ public:
     return kj::mv(pair.promise);
   }
 
+  // Install both inventories before any peer can use this worker.
+  // A cancelled caller cannot let a second scan overtake disk writes.
+  auto restoreJournals(std::filesystem::path stack) {
+    KJ_REQUIRE(!partnerView, "partner journal already requested");
+    partnerView = std::make_shared<data::PartnerFileIndex>();
+    return submit([this, stack = std::move(stack)](int&) {
+      auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+      auto directory = root->openSubdir(kj::Path({"partner-records"}),
+          kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+      root->sync();
+      auto inventory = std::make_shared<const data::OwnerInventory>(data::OwnerInventory::load(stack));
+      partners = std::make_unique<data::PartnerWorker>(kj::mv(directory), partnerView);
+      return inventory;
+    });
+  }
+
+  data::PartnerQueue partnerQueue() {
+    KJ_REQUIRE(bool(partnerView), "partner journal before startup");
+    (void)partnerView->admissionClosed();  // Require a complete, recovered view.
+    return {partnerView, [this, ticket = std::weak_ptr(lifetime)](data::PartnerMutation mutation) {
+      KJ_REQUIRE(!ticket.expired(), "partner file worker stopped");
+      return submit([this, mutation = std::move(mutation)](int&) mutable {
+        return partners->run(std::move(mutation));
+      });
+    }};
+  }
+
 private:
+  // The queue and ticket belong to LOG. Only the file worker uses the
+  // writable journal, including during startup and shutdown.
+  std::shared_ptr<const uint8_t> lifetime = std::make_shared<const uint8_t>(0);
+  std::shared_ptr<data::PartnerFileIndex> partnerView;
+  std::unique_ptr<data::PartnerWorker> partners;
+
   void run() {
     int fd = -1;
     for (;;) {
@@ -1225,6 +1286,7 @@ private:
       }
       job(fd);
     }
+    partners.reset();
     if (fd >= 0) ::close(fd);
   }
 
@@ -1240,6 +1302,10 @@ private:
 class DurableLog::RebuildFileWorkers {
 public:
   explicit RebuildFileWorkers(size_t concurrency): concurrency(concurrency) {}
+
+  // In-flight page producers can be waiting for a reader on CONTROL.
+  // Do not wait for that loop during shutdown.
+  bool running() const { return !stopping.load(); }
   ~RebuildFileWorkers() {
     stop();
     for (auto& thread : threads) thread.join();
@@ -1322,7 +1388,7 @@ private:
   std::condition_variable ready;
   std::list<Job> jobs;
   std::set<std::string> activeObjects;
-  bool stopping = false;
+  std::atomic<bool> stopping = false;
   std::vector<std::thread> threads;
 };
 
@@ -2444,7 +2510,9 @@ void DurableLog::openChannel(const std::string& processId, uint64_t threadedGene
   auto& channel = channels[processId];
   channel.processId = processId;
   channel.threadedGeneration = threadedGeneration;
-  channel.stream = lowLevel.wrapSocketFd(kj::mv(nodeEnd), kj::LowLevelAsyncIoProvider::ALREADY_CLOEXEC);
+  // An inherited or newly paired socket need not have FD_CLOEXEC yet.
+  // Let the provider set it when taking ownership of the node endpoint.
+  channel.stream = lowLevel.wrapSocketFd(kj::mv(nodeEnd));
   channel.open = true;
   channel.writeChain = kj::READY_NOW;
   channel.reader = readChannel(channel).eagerlyEvaluate([this, processId](kj::Exception&& error) {
@@ -2611,6 +2679,42 @@ void DurableLog::sendToOpenChannels(uint8_t type, const std::string& key, const 
   }
 }
 
+namespace {
+void readShippedFrames(Reader& in, LogRecord& record) {
+  record.objectName = in.text();
+  record.storageId = in.text();
+  record.facetId = in.u32();
+  record.parentFacetId = in.u32();
+  record.facetName = in.text();
+  record.generation = in.u64();
+  record.salt1 = in.u32();
+  record.salt2 = in.u32();
+  record.pageSize = in.u32();
+  record.firstFrame = in.u32();
+  record.frames = in.u32();
+  record.commits = in.u32();
+  in.u64();  // when the commit was read, by the process's monotonic clock
+  in.u64();  // how long reading the frames took
+  record.sentAtMonotonicNs = in.u64();
+  if (in.u8() != 0) record.header = in.block(32);
+  record.frameBytes = in.block(in.bytes.size() - in.at);
+}
+}  // namespace
+
+LogRecord readShippedCommitBatch(std::string_view message, uint64_t open, uint64_t& request) {
+  Reader in{message};
+  KJ_REQUIRE(in.u8() == FROM_FRAMES && open && in.u64() == open, "foreign WAL open");
+  auto id = in.u64();
+  auto key = in.text();
+  LogRecord record;
+  readShippedFrames(in, record);
+  KJ_REQUIRE(in.ok && id && record.key() == key && !frameShapeError(record, record.frameBytes.size()) &&
+      validWalFrameRange(record) && walCommitBoundary(record, record.frameBytes, true),
+      "invalid threaded WAL frame batch");
+  request = id;
+  return record;
+}
+
 void DurableLog::onMessage(Channel& channel, std::string_view message) {
   Reader in{message};
   const auto type = in.u8();
@@ -2650,23 +2754,7 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
         answer(channel, request, ACK_UNAVAILABLE);
         return;
       }
-      record.objectName = in.text();
-      record.storageId = in.text();
-      record.facetId = in.u32();
-      record.parentFacetId = in.u32();
-      record.facetName = in.text();
-      record.generation = in.u64();
-      record.salt1 = in.u32();
-      record.salt2 = in.u32();
-      record.pageSize = in.u32();
-      record.firstFrame = in.u32();
-      record.frames = in.u32();
-      record.commits = in.u32();
-      in.u64();  // when the commit was read, by the process's monotonic clock
-      in.u64();  // how long reading the frames took
-      record.sentAtMonotonicNs = in.u64();
-      if (in.u8() != 0) record.header = in.block(32);
-      record.frameBytes = in.block(message.size() - in.at);
+      readShippedFrames(in, record);
       if (!in.ok || record.key() != key) {
         log("message-refused", "\"processId\":" + quote(channel.processId) + ",\"reason\":\"frames do not read as a message\"");
         answer(channel, request, ACK_UNAVAILABLE);
@@ -6735,6 +6823,107 @@ auto DurableLog::runRebuildFileJob(const std::string& objectName, Function work,
   // Keep the completion gate alive when ownership cancels the caller's branch.
   tasks.add(result.addBranch().ignoreResult().catch_([](kj::Exception&&) {}));
   return result.addBranch();
+}
+
+data::PartnerQueue DurableLog::partnerQueue() {
+  KJ_REQUIRE(!stopped && logWorker, "partner queue outside log lifetime");
+  return logWorker->partnerQueue();
+}
+
+kj::Promise<std::shared_ptr<const data::OwnerInventory>> DurableLog::restoreJournals() {
+  KJ_REQUIRE(!stopped && logWorker, "journal recovery before log startup");
+  return logWorker->restoreJournals(settings.stackDirectory);
+}
+
+// The same serialized file worker orders a stream's flushes, coverage
+// and retries. Cancelling a mailbox question never cancels queued I/O.
+kj::Promise<std::shared_ptr<const data::OwnerFileReply>> DurableLog::ownerFiles(
+    std::shared_ptr<const data::OwnerFileJob> job) {
+  KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
+      job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
+      !stopped && logWorker, "unregistered owner file job");
+  return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory](int&) {
+    KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
+        "lost owner before disk dispatch");
+    return std::make_shared<const data::OwnerFileReply>(job->run(root));
+  });
+}
+
+kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLog::ownerIndex(
+    std::shared_ptr<const data::OwnerIndexJob> job) {
+  KJ_REQUIRE(bool(job) && !job->registration.expired() && job->owner.nodeId == settings.nodeId &&
+      job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled() &&
+      !stopped && logWorker, "unregistered owner inventory");
+  return logWorker->submit([job = std::move(job), lease = lease, root = settings.stackDirectory](int&) {
+    KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
+        "lost owner before inventory dispatch");
+    return std::make_shared<const data::OwnerIndexReply>(data::OwnerIndexReply::run(root, *job));
+  });
+}
+
+kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
+    std::shared_ptr<const data::ReplayJob> job,
+    std::shared_ptr<const data::WriterOpening> publisher) {
+  KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
+      job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
+      "expired or unrelated database recovery");
+  // A term can be revoked within a still live registration. Publication
+  // receipts also check the exact opening on the worker before saving.
+  KJ_REQUIRE(job->publishedCursor.has_value() == bool(publisher) &&
+      (!publisher || (publisher->db() == job->db && publisher->term() == job->term &&
+          publisher->start.local == job->owner && publisher->owns())), "unrelated receipt producer");
+  auto name = data::databasePrefix(job->db);
+  if (!rebuildFileWorkers)
+    rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
+  return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
+      root = settings.stackDirectory, config = workerStoreConfig, publisher = std::move(publisher)]() mutable {
+    return data::replayDatabase(*job, std::move(config), root, [&] {
+      return pool->running() && (!publisher || publisher->owns()) &&
+          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+    });
+  });
+}
+
+// Hold the database's rebuild gate through completion even if CONTROL
+// abandons the request. No later selection may race this installation.
+kj::Promise<void> DurableLog::prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening) {
+  auto& owner = opening->start.local;
+  KJ_REQUIRE(opening->owns() && owner.nodeId == settings.nodeId && owner.nodeEpoch == nodeEpoch &&
+      registeredAt(nodeEpoch) && lease && enabled() && rebuildFileWorkers);
+  auto name = data::databasePrefix(opening->db());
+  return runRebuildFileJob(name, [opening = std::move(opening), lease = lease,
+      pool = rebuildFileWorkers.get(), root = settings.stackDirectory] {
+    opening->installRoot(root, [&] {
+      return pool->running() && lease->judge(opening->start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+    });
+    return true;
+  }).ignoreResult();
+}
+
+// Partner verification uses the same bounded worker pool as first
+// open. Cancellation releases the wait but not the active worker slot.
+kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
+    PartnerPosition pos, std::vector<PartnerListedFile> files) {
+  auto auth = active.at(pos.database.object.namespaceId).authority;
+  KJ_REQUIRE(current(auth) && log.lease && pos.term.generation == WRITE_GENERATION &&
+      pos.shard == shardOf(pos.database.object.objectId, auth.registration.shards));
+  auto tag = "partner/" + databasePrefix(pos.database) + std::to_string(pos.term.number);
+  if (!log.rebuildFileWorkers)
+    log.rebuildFileWorkers = std::make_unique<DurableLog::RebuildFileWorkers>(log.settings.config.rebuildConcurrency);
+  auto result = co_await log.runRebuildFileJob(tag, [auth, lease = log.lease, pool = log.rebuildFileWorkers.get(),
+      pos = std::move(pos), files = std::move(files), config = log.workerStoreConfig,
+      root = log.settings.stackDirectory]() mutable -> std::optional<PartnerImage> {
+    auto live = [&] {
+      KJ_REQUIRE(pool->running() && auth.start.current() &&
+          lease->judge(auth.start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD &&
+          !auth.revocations->isNamespaceDeleted(auth.registration.namespaceId), "lost partner prefix authority");
+    };
+    auto point = readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live);
+    if (!point) return std::nullopt;
+    return PartnerImage{point->image.through, point->checksum, point->image.pageSize};
+  });
+  KJ_REQUIRE(current(auth), "stale partner verification");
+  co_return result;
 }
 
 kj::Promise<void> DurableLog::rebuildAttempt(std::string objectName, std::string reason, RebuildRun& run) {

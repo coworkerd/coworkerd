@@ -971,6 +971,7 @@ struct ProcessGeneration {
   kj::Own<kj::PromiseFulfiller<void>> exited;
   kj::Maybe<kj::ForkedPromise<void>> exitSignal;
   bool logged = false;  // the durable log reads this generation's channel
+  kj::StringPtr expectedWal = "";  // fixed at launch, independent of subsequent pool configuration
   bool storageDrainAsked = false, storageDrained = false;
   ~ProcessGeneration() {
     retireExecution();
@@ -2540,7 +2541,7 @@ public:
     // Not before: a generation that did not start has no channel that anybody would have to end.
     KJ_IF_SOME(channel, durableChannel) {
       if (durableLogFd >= 0) {
-        channel.opened(durableChannelId(*p), p->generation, kj::mv(durableLogNodeEnd));
+        p->expectedWal = channel.launch(durableChannelId(*p), p->generation, p->pid, kj::mv(durableLogNodeEnd));
         p->logged = true;
       }
     }
@@ -2758,9 +2759,9 @@ public:
         KJ_REQUIRE(response.statusCode == 200 && identity == kj::str(p->id.c_str(), ":", p->generation), "wrong process readiness identity");
         std::string observedProtocol;
         uint32_t roleHeaders = 0;
-        uint32_t walHeaders = 0;
+        ProcessPool::DurableChannel::WalProbe wal{p->expectedWal};
         uint32_t sessionHeaders = 0;
-        bool matchesRole = false, matchesWal = false;
+        bool matchesRole = false;
         bool matchesSession = false;
         const auto sessionVersion = kj::str(v1::rpc::NATIVE_EXECUTION_SESSION_PROTOCOL);
         response.headers->forEach([&](kj::StringPtr name, kj::StringPtr value) {
@@ -2770,10 +2771,7 @@ public:
             ++roleHeaders;
             matchesRole = value == (p->durableTestStorage ? "durable-test" : "durable");
           }
-          if (strcasecmp(name.cStr(), "x-coworkerd-wal-protocol") == 0) {
-            ++walHeaders;
-            matchesWal = value == "1";
-          }
+          if (strcasecmp(name.cStr(), "x-coworkerd-wal-protocol") == 0) wal.observe(value);
           if (strcasecmp(name.cStr(), "x-coworkerd-execution-session-protocol") == 0) {
             ++sessionHeaders;
             matchesSession = value == sessionVersion;
@@ -2788,12 +2786,11 @@ public:
           co_return;
         }
         const bool roleNegotiated = p->durable ? roleHeaders == 1 && matchesRole : roleHeaders == 0;
-        const bool walNegotiated = p->durable && !p->durableTestStorage
-            ? walHeaders == 1 && matchesWal : walHeaders == 0;
+        const bool walNegotiated = wal.accepts(p->durable && !p->durableTestStorage);
         KJ_REQUIRE(roleNegotiated,
             "native process role does not match the slot");
         KJ_REQUIRE(walNegotiated,
-            "native process WAL protocol does not match the slot");
+            "native process WAL protocol does not match the slot", p->expectedWal, wal.headers);
         if (sessionHeaders != 1 || !matchesSession) {
           killProcess(*p, "native execution session readiness protocol mismatch", mono() - p->spawnedAt);
           co_return;
@@ -3962,6 +3959,10 @@ kj::Promise<uint32_t> ProcessPool::resetDurableAndWait(const std::string& reason
 }
 
 void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
+  KJ_IF_SOME(endpoint, channel) {
+    KJ_REQUIRE(bool(endpoint.opened) != bool(endpoint.spawned) && endpoint.ended && endpoint.drain,
+        "a durable process needs one channel receiver");
+  }
   impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;
 }

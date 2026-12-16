@@ -189,12 +189,40 @@ public:
   // descriptor 9 and ships its objects' WAL frames over it. The settings the processes read come from the same block.
   struct DurableChannel {
     // A generation was started, and this is the node's end of its socket.
-    std::function<void(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd)> opened;
+    std::function<void(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd)> opened = {};
     // The generation has exited. Resolves when the log has handled everything that it wrote; only then is the exit
     // told to anybody who waits for it.
     std::function<kj::Promise<void>(const std::string& processId)> ended;
     // Asked once for a generation that is to end: resolves when it holds no files any more.
     std::function<kj::Promise<void>(const std::string& processId)> drain;
+    // The registered writer receiver checks the pid from posix_spawn
+    // against HELLO. Only one receiver owns the inherited descriptor.
+    std::function<void(const std::string&, uint64_t, uint32_t, kj::OwnFd)> spawned = {};
+
+    struct WalProbe {
+      kj::StringPtr expected;
+      uint32_t headers = 0;
+      bool matched = false;
+
+      void observe(kj::StringPtr value) {
+        ++headers;
+        matched = expected.size() && value == expected;
+      }
+      bool accepts(bool persistent) const {
+        return persistent ? headers == 1 && matched : headers == 0;
+      }
+    };
+
+    // The selected receiver fixes this generation's readiness header.
+    // A child never chooses its own receiver by advertising a version.
+    kj::StringPtr launch(const std::string& id, uint64_t generation, uint32_t pid, kj::OwnFd socket) const {
+      if (spawned) {
+        spawned(id, generation, pid, kj::mv(socket));
+        return "3";
+      }
+      opened(id, generation, kj::mv(socket));
+      return "1";
+    }
   };
   void setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings);
   // Usage: the CPU nanoseconds of each tenant's executions since the last call (from the `completed` rows),

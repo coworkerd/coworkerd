@@ -7,6 +7,7 @@
 #include "catalog/usage-fence.h"
 #include "catalog/trial-input.h"
 #include "catalog/worker-loads.h"
+#include "data/active-root.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
@@ -3099,15 +3100,19 @@ public:
     }
     if (target.platformClass && !process->threadedDurableRole())
       throw DurableDispatchRefused{{false, 501, "NOT_SUPPORTED", "platform objects require the threaded durable role"}};
-    auto root = durableRoot(version, target, *process);
+    auto root = durableRoot(version, target, *process, slot.workerSource.get());
     if (process->threadedDurableRole()) slot.durableDefinition = root.fingerprint;
     if (!process->threadedDurableTestRole()) {
       trackRootNamespace(target.namespaceId);
       if (!target.isDatabase()) {
         // One installation registers every declared class, including classes never opened here.
-        for (const auto& name : version.declaredClasses)
-          if (const auto* space = desiredState.state().durableNamespace(version.workerId, name);
+        for (const auto& name : version.declaredClasses) {
+          if (slot.workerSource) {
+            auto id = slot.workerSource->namespaceId(name);
+            if (!id.empty()) trackRootNamespace(id);
+          } else if (const auto* space = desiredState.state().durableNamespace(version.workerId, name);
               space != nullptr && space->status == "active") trackRootNamespace(space->id);
+        }
       }
     }
     return {std::move(process), std::move(root), catalogView()};
@@ -3118,7 +3123,7 @@ public:
 
   // What the process runs for the object, if the catalog still allows the request.
   coworkerd::RootDispatch durableRoot(const VersionDefinition& version, const DurableTarget& target,
-      const coworkerd::ProcessCall& process) {
+      const coworkerd::ProcessCall& process, const WorkerSource* source) {
     // These catalog checks must not leave an open marker when no facet will be started.
     if (target.isDatabase()) {
       const auto owner = databaseNamespace(target);
@@ -3131,6 +3136,12 @@ public:
         if (!owner || platformClassFor(owner->workerId, target) != target.platformClass ||
             !durableVersion(owner->workerId, target, code, reason))
           throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE", "the platform namespace changed"}};
+      } else if (tenantCatalog) {
+        if (!source || &source->version() != &version ||
+            !coworkerd::data::activeRootShards(tenantCatalog->installedRuntime(), *source,
+                version.workerId, target.className, target.namespaceId))
+          throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE",
+              "the admitted Worker is no longer active for this Durable Object namespace"}};
       } else if (process.threadedDurableRole()) {
         std::string code, reason;
         const auto active = durableVersion(version.workerId, target, code, reason);
@@ -3139,17 +3150,18 @@ public:
           throw DurableDispatchRefused{{false, 409, "VERSION_UNAVAILABLE",
               "the prepared Durable Object version was superseded"}};
       }
-      if (auto missing = secretRefusal(version, false, true))
+      if (auto missing = secretRefusal(version, false, true, source))
         throw DurableDispatchRefused{{false, missing->status, missing->code, missing->reason}};
     }
-    const auto limits = namedLimits(version.workerId);
+    const auto limits = source ? source->bound().limits : namedLimits(version.workerId);
     auto root = target.platformClass
         ? std::optional{coworkerd::preparePlatformRootDispatch(*target.platformClass, version,
             std::min(limits.cpuMs, 30000u), limits.memoryMiB, target.namespaceId, target.objectId,
             target.dataEpoch, target.alarmAtUnixMs, target.alarmFacetId, target.isDatabase())}
+        : source ? source->rootDispatch(limits.cpuMs, limits.memoryMiB, target.namespaceId,
+            target.objectId, target.dataEpoch, target.alarmAtUnixMs, target.alarmFacetId)
         : coworkerd::prepareRootDispatch(desiredState.state(), version, limits.cpuMs, limits.memoryMiB,
-        target.namespaceId, target.objectId, target.dataEpoch, target.alarmAtUnixMs,
-        target.alarmFacetId);
+            target.namespaceId, target.objectId, target.dataEpoch, target.alarmAtUnixMs, target.alarmFacetId);
     if (!root) throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE",
         "the Durable Object namespace is unavailable or being deleted"}};
     if (process.threadedDurableRole() && !webSocketRegistry.validateSocketDefinition(target, root->fingerprint))
@@ -3189,8 +3201,8 @@ public:
         throw DurableDispatchRefused{std::move(checked)};
       }
       slot->objectHold = kj::mv(checked.hold);
-      if (prepared.catalog != catalogView()) {
-        auto root = durableRoot(*version, target, *process);
+      if (slot->workerSource || prepared.catalog != catalogView()) {
+        auto root = durableRoot(*version, target, *process, slot->workerSource.get());
         if (root.fingerprint != prepared.root.fingerprint)
           throw DurableDispatchRefused{{false, 409, "VERSION_UNAVAILABLE",
               "the prepared Durable Object version was superseded"}};
@@ -3212,6 +3224,7 @@ public:
       InvocationLeaseState lease{allocation->treeId, budget, allocation->depth,
           allocation->expiresAtMonotonicMs, allocation->pins, allocation->ingressServerId};
       lease.requestLease = allocation->requestLease;
+      lease.workerSource = slot->workerSource;
       leases.add(id, std::move(lease));
       return prepareExecution(std::move(version), sequence, std::move(id), allocation->treeId, "durable", allocation->parentInvocationId,
           allocation->callSequence, allocation->orderSequence, budget.subrequestLimit, allocation->depth,
@@ -3223,6 +3236,7 @@ public:
         target.alarmAtUnixMs ? leaseConfig.alarmWallMs : leaseConfig.ttlMs);
     auto pins = std::make_shared<const VersionPins>(VersionPins{{version->workerId, coworkerd::versionPin(*version)}});
     InvocationLeaseState lease{tree, budget, 0, expires, pins, serverConfig.serverId};
+    lease.workerSource = slot->workerSource;
     if (target.alarmAtUnixMs) {
       lease.requestLease = std::make_shared<coworkerd::RequestLease>(timer);
       lease.requestLease->startFixed(leaseConfig.alarmWallMs * kj::MILLISECONDS);
@@ -3301,6 +3315,7 @@ public:
       inherited.ingressServerId,
     };
     allocation.requestLease = parent->requestLease;
+    if (kind == SubrequestKind::object) allocation.workerSource = parent->workerSource;
     return allocation;
   }
 
@@ -9501,6 +9516,7 @@ private:
       return nullptr;
     }
     std::shared_ptr<const VersionDefinition> version;
+    uint32_t shardCount = 0;
     if (target.isDatabase()) {
       const auto owner = server.databaseNamespace(target);
       if (!owner || owner->tenant != coworkerd::tenantOf(request.workerId)) {
@@ -9510,9 +9526,21 @@ private:
       }
       target.platformClass = owner->platformClass;
       version = server.databaseVersion(owner->tenant);
+    } else if (auto* catalog = server.catalogIngress()) {
+      auto source = request.allocation ? request.allocation->workerSource : nullptr;
+      auto count = source ? coworkerd::data::activeRootShards(catalog->installedRuntime(),
+          *source, request.workerId, target.className, target.namespaceId) : std::nullopt;
+      if (!count) {
+        code = "DO_NAMESPACE_UNAVAILABLE";
+        reason = "the admitted Worker is not active for this Durable Object namespace";
+        return nullptr;
+      }
+      shardCount = *count;
+      version = std::shared_ptr<const VersionDefinition>(source, &source->version());
     } else {
       version = server.durableVersion(request.workerId, target, code, reason);
       target.platformClass = server.platformClassFor(request.workerId, target);
+      shardCount = server.durableShardCount(request.workerId, target.className);
     }
     if (!version) return nullptr;
     line.workerId = version->workerId;
@@ -9523,9 +9551,7 @@ private:
       return nullptr;
     }
     // A database is one object with one shard; a Worker's namespace has the shards it was made with.
-    target.shard = target.isDatabase()
-        ? 0u
-        : coworkerd::durableShardOf(target.objectId, server.durableShardCount(request.workerId, target.className));
+    target.shard = target.isDatabase() ? 0u : coworkerd::durableShardOf(target.objectId, shardCount);
     return version;
   }
 
@@ -9595,12 +9621,15 @@ private:
     slot->timing = request.timing;
     // The admitting daemon serves platform packages directly to the durable kernel.
     if (!target.isDatabase() && !target.platformClass) {
-      auto unavailable = co_await server.ensureCode(*version, deadline, true);
+      auto unavailable = co_await (server.catalogIngress()
+          ? server.prepareWorkerCode(*version, deadline, *slot, request.allocation->workerSource)
+          : server.ensureCode(*version, deadline, true));
       if (!unavailable.empty()) {
         server.rejectVersionUnavailable(unavailable);
         co_return refused(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
       }
-      if (auto missing = server.secretRefusal(*version, false, true)) co_return refused(*missing);
+      if (auto missing = server.secretRefusal(*version, false, true, slot->workerSource.get()))
+        co_return refused(*missing);
     }
     // A call another node sent carries no lock table: its lease names the object's version here.
     if (request.allocation && !request.allocation->pins)
@@ -10811,8 +10840,10 @@ public:
               expiresAtMonotonicMs, request.target.isDatabase() ? SubrequestKind::d1 : SubrequestKind::object);
           expiresAtMonotonicMs = allocation.expiresAtMonotonicMs;
           allocation.timing = timing;
-          if (!server.perCallForTest() &&
-              !server.pinMatches(allocation.pins, {workerId, versionId, contentHash, definitionHash})) {
+          const VersionPin caller{workerId, versionId, contentHash, definitionHash};
+          if (!server.perCallForTest() && !(allocation.workerSource
+              ? coworkerd::data::matchesObjectCaller(*allocation.workerSource, *allocation.pins, caller)
+              : server.pinMatches(allocation.pins, caller))) {
             auto reason = "Durable Object call: the calling version disagrees with its lease's version pins";
             server.rejectPinMismatch(reason);
             server.observeLocalRefusal(server.refusal("VERSION_PIN_MISMATCH", reason, 409), "durableObject");

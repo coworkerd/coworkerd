@@ -1,0 +1,92 @@
+#pragma once
+
+#include "control-peers.h"
+#include "retirement-view.h"
+
+#include <set>
+
+namespace kj { class LowLevelAsyncIoProvider; }
+
+namespace coworkerd {
+class DurableShards;
+class DurableLogPort;
+class AlarmSchedule;
+namespace catalog { class NamespaceDispatch; class TenantAccess; }
+
+namespace data {
+
+class NodeGrant;
+class NodeFinishReceiver;
+class NamespaceRevocations;
+class LocalPartner;
+struct LocalFinish;
+struct PartnerAuthority;
+struct OpenedShard;
+struct RouteInputs;
+struct WriterOpening;
+struct TermRecord;
+struct OwnerInventory;
+class NodeUploadBudget;
+class OpenScratch;
+
+// One reserved scratch pool and the CONTROL loop's file descriptor
+// provider. The node keeps both alive until the last open has stopped.
+struct NodeRecovery {
+  kj::LowLevelAsyncIoProvider& io;
+  OpenScratch& scratch;
+};
+
+// A synchronous lookup of an already admitted member on CONTROL.
+// Missing evidence disables peer calls. The shared reader stops the
+// node on a confirmed cluster mismatch.
+using PeerLookup = std::function<std::optional<state::MemberFeatures>(const state::NodeRegistration&)>;
+
+// Install once on CONTROL before the port starts. XW owns the shared
+// marker store, dispatch and tenant catalog until the port has stopped.
+struct DataHooks {
+  state::Bucket expected;
+  std::function<kj::Promise<void>()> checkMarker;
+  catalog::NamespaceDispatch& dispatch;
+  catalog::TenantAccess& tenants;
+  NodeRecovery recovery;
+  PeerLookup lookup = {};
+  // Same deletion notices as dispatch. Required for remote work and journal recovery.
+  std::shared_ptr<NamespaceRevocations> revocations = {};
+  std::shared_ptr<const RouteInputs> routes = {};
+};
+
+struct NodeControl {
+  ControlPeers peers;
+  catalog::NamespaceDispatch& dispatch;
+  catalog::TenantAccess& tenants;
+  AlarmSchedule& alarms;
+  DurableLogPort& port;
+  NodeRecovery recovery;
+  PeerLookup lookup;
+  DurableShards& shards;
+  std::shared_ptr<NamespaceRevocations> revocations;
+  std::shared_ptr<const RouteInputs> routes;
+  // One node account across grants, databases and membership rotations.
+  std::shared_ptr<NodeUploadBudget> uploads = {};
+  std::shared_ptr<const OwnerInventory> retained = {};
+  // A new registration on this daemon retains the budget but must not
+  // use the previous startup scan to certify that its writers are gone.
+  std::weak_ptr<const Member> restoredAt = {};
+  // A released process-backed shard can return in this daemon only
+  // after LOG has accounted for every writer of this exact old term.
+  std::map<std::pair<std::string, uint32_t>, std::shared_ptr<const TermRecord>> priorWriters = {};
+  // A cold sibling lookup never walks another object's inventory.
+  std::set<std::string> pendingSizes = {};
+  RetirementView retirements = {};
+  bool rotate(uint64_t epoch);
+  void ended(uint64_t epoch);
+  void releaseOpenings();
+  uint64_t heldTerm(const Shard&) const;
+  void fenceOpening(const Shard&, uint64_t through);
+  std::map<std::pair<std::string, uint32_t>, std::shared_ptr<OpenedShard>> openings = {};
+};
+
+void bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, DataHooks);
+
+}  // namespace data
+}  // namespace coworkerd

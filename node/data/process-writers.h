@@ -1,0 +1,77 @@
+#pragma once
+
+#include "node-opening.h"
+#include "writer-frames.h"
+#include "writer-admission.h"
+
+namespace coworkerd::data {
+
+// Only a registered dispatch can supply a route and an owner account.
+// The socket, registrations and accounting must live on the log loop.
+// Keep the original account alive beyond disconnect for reconciliation.
+struct WriterRoute {
+  std::string objectName, uniqueKey, storageId;
+  uint32_t facet = 0, parent = 0;
+  std::string name = {};
+  bool operator==(const WriterRoute&) const = default;
+};
+
+// After process exit, the one skipped reply can settle its original
+// ticket without opening the files. Other uncertain writes stay charged.
+kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
+
+class ProcessWriters {
+public:
+  ProcessWriters(uint32_t pid, uint64_t generation);
+  ~ProcessWriters() noexcept;
+  KJ_DISALLOW_COPY_AND_MOVE(ProcessWriters);
+  // The child reports state for an attached root. The registered
+  // opening supplies the tenant and both epochs to the control loop.
+  struct Reports {
+    std::function<void(uint64_t)> alarm;
+    std::function<void(std::string_view)> reset;
+    // Only after actual exit and the last captured command. A started
+    // socket write has an unknown outcome even on a transport error.
+    std::function<void(WriteCheck)> skippedGrant;
+  };
+  void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
+      SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
+      std::function<void()> beforeProposal = {},
+      kj::Own<kj::PromiseFulfiller<void>> attached = {}, Reports reports = {});
+  void discardUnused(const WriterRoute& route);
+
+  // Bodies exclude the length prefix. Do not wait for peer votes or the
+  // file worker on the socket's read loop. Calls for each individual
+  // writer remain in wire order. Retain this table through cancellation.
+  kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
+  kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
+  bool failed() const;
+  bool available(const WriterRoute&) const;
+  bool unconfirmed(const WriterRoute&) const;
+  bool attached(const WriterRoute&, uint64_t openId) const;
+  // Ask just this root to close. A broken channel needs process exit.
+  bool close(const WriterRoute&);
+  bool ready() const { return negotiated && !stopped; }
+  void disconnect() noexcept;
+  // Rotation refuses new selections and asks attached roots to close.
+  // A failed connection cannot prove close. Its process must exit.
+  void drain(std::function<void()> closed);
+  // Called after reaping and an evalLast turn. Consume only the bytes
+  // already in the socket and finish their outstanding file work.
+  void reaped();
+  void reportExit();
+  uint64_t pendingBytes() const;
+  size_t active() const { return bindings.size(); }
+
+private:
+  struct Slot;
+  struct Channel;
+  Channel* running = nullptr;
+  uint32_t pid;
+  uint64_t generation;
+  bool negotiated = false, stopped = false, exited = false, readComplete = false;
+  std::map<std::string, std::unique_ptr<Slot>, std::less<>> routes;
+  std::map<uint64_t, Slot*> bindings, opens;
+};
+
+}  // namespace coworkerd::data

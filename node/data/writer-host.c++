@@ -1,0 +1,754 @@
+#include "writer-host.h"
+#include "node-grant.h"
+#include "shard-state.h"
+#include "../durable-log-port.h"
+#include "../durable-shards.h"
+#include "../root-objects.h"
+
+#include <set>
+
+namespace coworkerd::data {
+
+bool WriterOpening::owns() const {
+  return start.current() && !owner.expired() && !revocations->isRevoked(winner.shard, term());
+}
+
+WriterRoute WriterOpening::route() const {
+  auto& object = db().object;
+  KJ_REQUIRE(process.dataEpoch && !db().number);
+  auto ref = makeRootStorageRef(object.namespaceId, object.objectId, process.dataEpoch);
+  return {durableHostName(ref.namespaceId, ref.objectId, ref.dataEpoch), ref.uniqueKey, ref.storageId};
+}
+
+// Only the owner of a reserved, unpublished slot can replace its files.
+// The source is O8's private verified image. No name from the channel
+// participates in directory or filename selection.
+void WriterOpening::installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const {
+  auto live = [&] {
+    KJ_REQUIRE(held() && owns() && !admission.expired() && !served->load(), "expired root installation");
+  };
+  live();
+  auto target = route();
+  KJ_REQUIRE(isObjectStorageDirectory(target.uniqueKey) && !image->physical);
+  auto fs = kj::newDiskFilesystem();
+  auto path = fs->getCurrentPath().evalNative(stack.string().c_str());
+  auto root = fs->getRoot().openSubdir(path, kj::WriteMode::MODIFY);
+  auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+  auto objects = root->openSubdir(kj::Path({"do"}), mode);
+  auto folder = objects->openSubdir(kj::Path({target.uniqueKey.c_str()}), mode);
+  auto file = [&](const char* suffix) { return kj::Path({kj::str(target.storageId.c_str(), ".sqlite", suffix)}); };
+  // An interrupted K2 write requires exclusive reconciliation with its
+  // original ticket. A successful bucket replay does not release it.
+  KJ_REQUIRE(!folder->exists(file("-wal-pending")), "unsettled root WAL");
+  auto discardTail = [&] {
+    live();
+    for (auto suffix: {"-wal", "-shm", "-journal"}) folder->tryRemove(file(suffix));
+  };
+  auto& base = image->recovered.database;
+  if (base.pageCount) {
+    auto source = image->reader();
+    uint64_t size = uint64_t(base.pageSize) * base.pageCount;
+    KJ_REQUIRE(source->stat().size == size);
+    auto replacement = folder->replaceFile(file(""), mode);
+    auto buffer = kj::heapArray<kj::byte>(256u << 10);
+    for (uint64_t offset = 0; offset < size;) {
+      live();
+      auto part = buffer.first(std::min<uint64_t>(buffer.size(), size - offset));
+      KJ_REQUIRE(source->read(offset, part) == part.size(), "short verified root");
+      replacement->get().write(offset, part);
+      offset += part.size();
+    }
+    replacement->get().sync();
+    discardTail();
+    replacement->commit();
+  } else {
+    discardTail();
+    folder->tryRemove(file(""));
+  }
+  folder->sync();
+  live();
+}
+
+struct WriterHost::Process {
+  uint64_t generation;
+  size_t requests = 0;
+  bool draining = false, asked = false, ending = false;
+  kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
+  kj::ForkedPromise<void> drained = kj::mv(done.promise).fork();
+  std::unique_ptr<ProcessWriters> connection;
+  kj::Own<kj::AsyncIoStream> socket;
+  kj::ForkedPromise<void> reader{nullptr};
+
+  Process(uint64_t generation, uint32_t pid, kj::Own<kj::AsyncIoStream> socket)
+      : generation(generation), connection(std::make_unique<ProcessWriters>(pid, generation)),
+        socket(kj::mv(socket)) {}
+
+  void signal() {
+    if (done.fulfiller->isWaiting()) done.fulfiller->fulfill();
+  }
+  void check() {
+    if (draining && !requests && !ending && !std::exchange(asked, true)) {
+      connection->drain([this] { signal(); });
+    }
+  }
+};
+
+struct WriterHost::Writer final: OwnerIO {
+  WriterHost& host;
+  Opening opening;
+  std::shared_ptr<ShardOpenings> cuts;
+  std::shared_ptr<CheckpointBinding> checkpoint = std::make_shared<CheckpointBinding>();
+  kj::Own<kj::ReadableFile> preimage;
+  std::shared_ptr<OwnerStream> stream;
+  std::unique_ptr<ObjectSize> sizes;
+  std::unique_ptr<OwnerWrites> writes;
+  WriteCheck skippedGrant;
+  kj::PromiseFulfillerPair<void> handshake = kj::newPromiseAndFulfiller<void>();
+  kj::ForkedPromise<void> attached = kj::mv(handshake.promise).fork();
+  std::weak_ptr<Process> child;
+  std::optional<std::string> definition;
+  size_t requests = 0;
+  bool dispatched = false, closing = false;
+  // The relay token cannot keep a dead process alive. Socket control
+  // alone accesses the transition record, which belongs to this OPEN.
+  std::shared_ptr<const uint8_t> relays = std::make_shared<const uint8_t>();
+  std::shared_ptr<DurableLog::SocketTransitions> sockets;
+  bool installing = true, draining = false;
+  std::optional<uint64_t> retired;
+  std::unique_ptr<PublicationReceipts> receipts;
+
+  Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
+    auto& first = *opening;
+    auto& db = first.db();
+    auto term = first.term();
+    KJ_REQUIRE(!db.number && first.winner.partners.empty() && !first.image->physical &&
+        first.cut.start && first.cut.start - 1 <= first.image->history.plan().through &&
+        first.winner.owner == first.start.local && first.space.namespaceId == db.object.namespaceId &&
+        first.process.dataEpoch &&
+        first.process.policy.singleRequestBytes == DEFAULT_ENCODED_SMALL_LOG_LIMIT &&
+        leased(), "ineligible first root writer");
+    cuts = std::make_shared<ShardOpenings>(first.winner.shard, first.space.shards, first.cut.term);
+    cuts->answered({db, first.cut}, first.cut.term);
+    if (first.cut.term != term) cuts->partnersChanged(first.cut.term, term);
+    host.growth.bindNamespace(db.object.namespaceId, first.space.tenantId);
+  }
+
+  ~Writer() noexcept override = default;
+
+  bool leased() const {
+    return opening->owns() && host.log.holdsDataEpoch(opening->start.local.nodeEpoch);
+  }
+  bool matches(const DurableLog::ObjectIdentity& object) const {
+    return object.dataEpoch == opening->process.dataEpoch &&
+        object.shard == opening->winner.shard.number && object.shardEpoch == opening->winner.number &&
+        object.tenant == opening->space.tenantId;
+  }
+  bool accepting() const {
+    if (closing) return false;
+    auto& owners = host.log.catalog.namespaces;
+    if (owners) {
+      auto it = owners->find(opening->space.namespaceId);
+      if (it == owners->end() || !it->second.active() ||
+          it->second.tenant != opening->space.tenantId || it->second.shards != opening->space.shards ||
+          it->second.isDatabase() != (opening->space.kind == state::NamespaceRegistration::DATABASE))
+        return false;
+    }
+    return !opening->admission.expired() && leased() && !draining && !retired &&
+        (installing || opening->served->load(std::memory_order_acquire));
+  }
+  void quota() {
+    auto& tenant = opening->space.tenantId;
+    auto limit = host.log.catalog.quotaBytes(tenant);
+    host.growth.setTenantQuota(tenant, limit);
+    uint64_t total = 0;
+    if (limit) {
+      // Only this tenant's last published number per remote node.
+      // Local reservations and evicted databases are already charged.
+      for (auto& [node, tenants]: host.log.publishedBytes) {
+        if (node == host.log.settings.nodeId) continue;
+        auto it = tenants.find(tenant);
+        if (it != tenants.end()) total += std::min(UINT64_MAX - total, it->second);
+      }
+    }
+    host.growth.setRemoteTenantBytes(tenant, total);
+  }
+  ObjectStore& objects() const { return host.log.store.value(); }
+
+  // OwnerFiles has already verified the immutable commit and synced
+  // both the journal and its record before RegisteredOwner calls flush.
+  uint64_t recordBytes(const CommitFrames& record) const override {
+    return ownerRecordBytes(record.frames.size());
+  }
+  bool openAndLeased(const TermRecord& record) const override {
+    return record == opening->winner && leased();
+  }
+  uint64_t monotonicMs() const override {
+    return (host.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+  }
+  kj::Promise<void> waitUntil(uint64_t until) override {
+    return host.timer.atTime(kj::origin<kj::TimePoint>() + until * kj::MILLISECONDS);
+  }
+  kj::Promise<void> flush(const Commit& entry) override {
+    KJ_REQUIRE(leased() && entry.database == opening->db() && entry.term == opening->term());
+    return kj::READY_NOW;
+  }
+  std::string oldPage(uint64_t through, uint32_t number) override {
+    // Only O5 construction reads this fd. Never use the replaceable
+    // SQLite pathname to establish a checksum slot.
+    auto& base = opening->image->recovered.database;
+    KJ_REQUIRE(preimage.get() && base.through == through && number && number <= base.pageCount);
+    std::string page(base.pageSize, '\0');
+    auto offset = uint64_t(number - 1) * base.pageSize;
+    KJ_REQUIRE(preimage->read(offset, kj::arrayPtr(page.data(), page.size()).asBytes()) == page.size());
+    // Equal damage to two pages can cancel in the database XOR.
+    KJ_REQUIRE(ltx::pageChecksum(number, page) == opening->image->recovered.sidecar.checksums.at(number - 1),
+        "recovered page changed before owner attachment");
+    return page;
+  }
+  kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
+  kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_UNREACHABLE; }
+  void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
+
+  kj::Promise<void> persist(OwnerAction action) {
+    auto& first = *opening;
+    KJ_REQUIRE(leased());
+    auto job = std::make_shared<const OwnerFileJob>(OwnerFileJob{first.start.local, first.start.epoch,
+        first.space, first.db(), first.term(), first.winner.shard.number, std::move(action)});
+    auto answer = co_await host.log.ownerFiles(job);
+    KJ_REQUIRE(leased() && answer, "expired owner file response");
+    job->verify(*answer);
+    if (auto coverage = std::get_if<OwnerCoverage>(&job->action))
+      receipts->published(*coverage, answer->evidence);
+  }
+
+  kj::Promise<void> ensureHint(AlarmHint hint) {
+    auto store = makeHintStore(objects(), state::formatOnlyBody(opening->start.expected.format),
+        [this] { return leased(); }, opening->space.shards, opening->revocations);
+    co_await store->createOnce(std::move(hint));
+  }
+  // Eviction carries the current byte charge into the next opening.
+  // The recoverable maximum can still include a larger pre-clear image.
+  void checkCharge() const {
+    const auto& end = stream->sizes().current();
+    auto charge = end.charge();
+    KJ_REQUIRE(charge.has_value() && end.database == opening->db() &&
+        host.growth.databaseBytes(end.database) == charge->currentBytes,
+        "settled owner size disagrees with its live charge");
+  }
+
+  ObjectSizeHooks accounting() {
+    ObjectSizeHooks h;
+    h.current = [this](const Object& object, Term term, std::string_view tenant) {
+      return object == opening->db().object && term == opening->term() &&
+          tenant == opening->space.tenantId && accepting();
+    };
+    h.facets = [this](Object object) -> kj::Promise<std::vector<Database>> {
+      FacetRegistry<ObjectStore> registry(objects(), object, opening->start.expected, [this] { return accepting(); });
+      auto siblings = co_await registry.unmarked();
+      KJ_REQUIRE(siblings.empty(), "cold siblings need a verified size before first growth");
+      co_return siblings;
+    };
+    h.local = [this](auto&) { return std::vector{stream->sizes().current()}; };
+    h.coldVersion = [this](auto& ns) { return host.growth.coldVersion(ns); };
+    h.install = [this](const Object& object, auto, uint64_t version, auto charges) {
+      auto& base = opening->image->recovered.database;
+      auto bytes = uint64_t(base.pageSize) * base.pageCount;
+      auto previous = host.growth.objectBytes(object);
+      KJ_REQUIRE(charges.size() == 1 && charges.contains(0) && charges.at(0).currentBytes == bytes &&
+          host.growth.coldVersion(object.namespaceId) == version && (!previous || previous == bytes));
+      host.growth.loadVerifiedObject(object, {{0, bytes}});
+      host.growth.reopenEvictedDatabase(opening->db(), bytes);
+    };
+    h.update = [this](auto& db, auto charge) {
+      return opening->db() == db && host.growth.databaseBytes(db) == charge.currentBytes;
+    };
+    return h;
+  }
+
+  kj::Promise<void> prepare() {
+    auto& first = *opening;
+    auto& policy = first.process.policy;
+    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
+        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
+        [this](std::string name) { return objects().listPage(std::move(name), 1); },
+        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
+    PublicationHooks hooks;
+    hooks.latest = [this](Term term) -> kj::Promise<bool> {
+      KJ_REQUIRE(term == opening->term() && leased());
+      if (co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))
+        co_return false;
+      co_return leased() && co_await host.latest(opening);
+    };
+    hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
+    auto& base = first.image->recovered.database;
+    if (base.pageCount) preimage = first.image->reader();
+    stream = std::make_shared<OwnerStream>(first.image->history, first.winner, std::nullopt,
+        *cuts, objects(), first.start.expected, *this, *host.budget,
+        defaultPendingLimits(host.log.settings.config.confirmTimeoutMs), policy,
+        std::move(hooks), first.image->recovered, first.listing,
+        [this] { return leased(); }, [this](OwnerAction data) { return persist(std::move(data)); });
+    preimage = nullptr;
+    checkpoint->stream = stream;
+    sizes = std::make_unique<ObjectSize>(first.db().object, first.term(), first.space.tenantId, accounting());
+    co_await sizes->prepare();
+    KJ_REQUIRE(accepting() && sizes->prepared(first.db()));
+    writes = std::make_unique<OwnerWrites>(stream->sizes(), *sizes, host.growth, stream->owner(),
+        PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
+        [this](uint64_t bytes) { return stream->recordBytes(bytes); },
+        base.through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE);
+  }
+
+  NodeImage binding() {
+    auto& first = *opening;
+    NodeImage result{first.image, cuts, first.cut, first.winner, first.start.expected,
+        [this] { return accepting() && (installing || requests || dispatched); },
+        [this] { return leased(); }};
+    result.ownsWriter = [this](SizeHistory& history, OwnerLog& log) {
+      return &history == &stream->sizes() && &log == &stream->owner();
+    };
+    result.checksumAt = [this](uint64_t through) { return stream->checksumAt(through); };
+    result.recordCursor = [this, delivered = result.delivered, current = result.writerCurrent](WalCursor cursor)
+        -> kj::Promise<void> {
+      auto& start = opening->start;
+      ReplayJob job{opening->db(), opening->term(), start.local, start.epoch, {}};
+      job.position = CachedPosition{start.expected, start.local, opening->term()};
+      co_await recordWal(checkpoint, delivered, current, std::move(job),
+          [this](auto work) { return host.log.stageDatabase(std::move(work)); }, std::move(cursor));
+      auto& end = stream->sizes().current();
+      receipts->recorded(*checkpoint->recorded, {{end.database, end.term, end.through,
+          end.pageSize, end.pageCount}, stream->checksumAt(end.through)});
+    };
+    return result;
+  }
+};
+
+WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest)
+    : log(log), timer(timer), latest(std::move(latest)),
+      growth(GrowthLimits{.objectBytes = log.settings.config.objectBytes}) {}
+WriterHost::~WriterHost() noexcept = default;
+
+kj::Promise<void> WriterHost::install(Opening input) {
+  if (!budget) budget = input->uploads;
+  KJ_REQUIRE(bool(budget) && budget == input->uploads, "different node upload account");
+  auto key = databasePrefix(input->db());
+  auto slot = std::make_unique<Writer>(*this, input);
+  auto& writer = *slot;
+  auto& target = input->process;
+  auto id = target.processId + "-" + std::to_string(target.generation);
+  auto registered = children.at(id);
+  writer.child = registered;
+  auto& child = *registered;
+  KJ_REQUIRE(!child.draining && !child.ending && child.generation == target.generation,
+      "writer generation not active");
+  KJ_REQUIRE(streams.emplace(key, std::move(slot)).second, "database already has an owner");
+  bool installed = false;
+  KJ_DEFER(if (!installed) {
+    streams.erase(key);
+    growth.evictDatabase(input->db());
+  });
+  co_await writer.prepare();
+  KJ_REQUIRE(!child.draining && !child.ending, "process ended during registration");
+  co_await log.prepareWriterRoot(input);
+  KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
+  auto& object = input->db().object;
+  DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
+      target.dataEpoch, input->winner.number, input->winner.shard.number};
+  child.connection->registerWriter(input->route(), writer.binding(), *writer.writes,
+      writer.stream->sizes(), *writer.sizes, writer.stream->owner(), [&writer] { writer.quota(); },
+      kj::mv(writer.handshake.fulfiller), {
+        .alarm = [this, source](uint64_t at) {
+          if (log.alarmReportedHook) log.alarmReportedHook(source, at);
+          if (log.objectLocalHook) log.objectLocalHook(source, true);
+        },
+        .reset = [this, source](std::string_view code) {
+          if (log.actorResetHook) log.actorResetHook(source, code);
+        },
+        .skippedGrant = [&writer](WriteCheck check) { writer.skippedGrant = std::move(check); }});
+  writer.installing = false;
+  installed = true;
+}
+
+kj::Promise<void> WriterHost::launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd fd) {
+  auto suffix = "-" + std::to_string(generation);
+  KJ_REQUIRE(channel.size() > suffix.size() && channel.ends_with(suffix), "wrong process generation");
+  auto& through = generations[channel.substr(0, channel.size() - suffix.size())];
+  KJ_REQUIRE(generation > through, "reused process generation");
+  through = generation;
+  auto child = std::make_shared<Process>(generation, pid, log.lowLevel.wrapSocketFd(kj::mv(fd)));
+  KJ_REQUIRE(children.emplace(std::move(channel), child).second, "duplicate writer process");
+  child->reader = child->connection->run(*child->socket, [this] {
+    auto now = (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+    return now + log.settings.config.confirmTimeoutMs;
+  }).attach(kj::defer([target = child.get()] { target->socket = nullptr; })).fork();
+  return child->reader.addBranch();
+}
+
+kj::Promise<void> WriterHost::reaped(std::string channel) {
+  auto found = children.find(channel);
+  if (found == children.end()) co_return;
+  auto child = found->second;
+  KJ_REQUIRE(!std::exchange(child->ending, true), "duplicate process exit");
+  co_await kj::evalLast([] {});
+  child->connection->reaped();
+  // The log command watching the other branch reports reader errors.
+  // A broken channel retains every unsettled charge for recovery.
+  co_await child->reader.addBranch().catch_([](kj::Exception&&) {});
+  child->connection->reportExit();
+  child->connection.reset();
+  child->socket = nullptr;
+  child->signal();
+  children.erase(channel);
+}
+
+kj::Promise<void> WriterHost::rotate(const std::string& channel) {
+  auto found = children.find(channel);
+  if (found == children.end()) return kj::READY_NOW;
+  auto& child = *found->second;
+  child.draining = true;
+  child.check();
+  return child.drained.addBranch();
+}
+
+DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::ObjectIdentity& object,
+    const std::string& processId, uint64_t generation, std::string definition, bool& needsRoot) {
+  auto found = children.find(processId + "-" + std::to_string(generation));
+  DurableLog::ObjectReady refusal{false, 503, "DO_UNAVAILABLE", "writer generation is unavailable"};
+  if (found == children.end() || found->second->ending || found->second->connection->failed()) {
+    refusal.channelMissing = true;
+    return refusal;
+  }
+  auto& child = *found->second;
+  if (child.draining || !child.connection->ready()) {
+    refusal.notReady = true;
+    return refusal;
+  }
+  auto key = databasePrefix({{object.namespaceId, object.objectId}, 0});
+  auto it = streams.find(key);
+  if (it == streams.end()) {
+    needsRoot = true;
+    refusal.notReady = true;
+    return refusal;
+  }
+  if (it->second->child.lock() != found->second) {
+    auto& previous = *it->second;
+    // EOF alone cannot retire a generation. The process table and
+    // every outstanding request own a reference until reaped/released.
+    if (previous.child.expired() && !previous.installing && !previous.closing &&
+        !previous.requests && previous.relays.use_count() == 1 && previous.matches(object) &&
+        previous.leased() && previous.opening->served->load(std::memory_order_acquire)) {
+      previous.opening->detached->store(true, std::memory_order_release);
+      needsRoot = true;
+    }
+    refusal.notReady = true;
+    return refusal;
+  }
+  if (it->second->installing || !it->second->opening->served->load(std::memory_order_acquire)) {
+    // The owner may already be on LOG while CONTROL still has to
+    // recheck the term. Join that opening before taking the hold.
+    needsRoot = true;
+    refusal.notReady = true;
+    return refusal;
+  }
+  auto& writer = *it->second;
+  auto& opening = *writer.opening;
+  auto stale = [] {
+    return DurableLog::ObjectReady{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root changed before dispatch"};
+  };
+  // An unrelated dispatch must never rotate an entire shared child.
+  if (!writer.matches(object) || !writer.leased()) return stale();
+  if (!child.connection->available(opening.route())) {
+    refusal.generationMustClose = true;
+    return refusal;
+  }
+  // Refuse this open while its old write settles. Rotating the shared
+  // process here would interrupt healthy objects on the same channel.
+  if (child.connection->unconfirmed(opening.route())) {
+    child.connection->close(opening.route());
+    return refusal;
+  }
+  if (!writer.accepting()) return stale();
+  if (writer.definition && *writer.definition != definition) {
+    refusal.generationMustClose = true;
+    return refusal;
+  }
+  writer.definition = std::move(definition);
+  KJ_REQUIRE(requests.emplace(hold, Request{found->second, std::move(key)}).second);
+  ++child.requests;
+  ++writer.requests;
+  return {};
+}
+
+WriterHost::Writer* WriterHost::socketWriter(const DurableLog::ObjectIdentity& object, uint64_t generation) {
+  auto it = streams.find(databasePrefix({{object.namespaceId, object.objectId}, 0}));
+  if (it == streams.end()) return nullptr;
+  auto& writer = *it->second;
+  auto child = writer.child.lock();
+  if (!child || child->ending || child->draining || child->generation != generation ||
+      !child->connection->ready() || child->connection->failed() || writer.installing ||
+      (!writer.requests && !writer.dispatched) || !writer.accepting() || !writer.matches(object))
+    return nullptr;
+  return &writer;
+}
+
+kj::Own<void> WriterHost::holdConnection(const DurableLog::ObjectIdentity& object,
+    const std::string& processId, uint64_t generation) {
+  auto writer = socketWriter(object, generation);
+  if (!writer || writer->opening->process.processId != processId) return {};
+  return kj::heap<decltype(writer->relays)>(writer->relays);
+}
+
+std::optional<DurableLog::SocketOpenAuthority> WriterHost::authorizeSocketOpen(
+    const DurableLog::ObjectIdentity& object, uint64_t generation, uint64_t openId) {
+  auto writer = socketWriter(object, generation);
+  if (!writer || !writer->child.lock()->connection->attached(writer->opening->route(), openId))
+    return std::nullopt;
+  if (!writer->sockets) writer->sockets = std::make_shared<DurableLog::SocketTransitions>();
+  return DurableLog::SocketOpenAuthority{writer->opening->process.processId, writer->sockets};
+}
+
+std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::string>& namespaces) {
+  std::set<std::string> requested(namespaces.begin(), namespaces.end()), pending;
+  for (auto& [_, stream]: streams) {
+    const auto& ns = stream->opening->space.namespaceId;
+    if (!requested.contains(ns)) continue;
+    stream->closing = true;
+    auto child = stream->child.lock();
+    if (!child) continue;
+    // A relay cannot delay the close request. Do not tell maintenance
+    // the root is free while either its open or a live relay remains.
+    if (child->ending || stream->installing || stream->requests ||
+        !child->connection->close(stream->opening->route()) || stream->relays.use_count() > 1)
+      pending.insert(ns);
+  }
+  std::vector<std::string> closed;
+  for (auto& ns: namespaces) if (!pending.contains(ns)) closed.push_back(ns);
+  return closed;
+}
+
+void WriterHost::release(uint64_t hold, bool sent) {
+  auto entry = requests.extract(hold);
+  if (entry.empty()) return;
+  auto& request = entry.mapped();
+  auto it = streams.find(request.key);
+  if (it != streams.end() && it->second->child.lock() == request.child) {
+    auto& writer = *it->second;
+    --writer.requests;
+    writer.dispatched |= sent;
+    if (!writer.requests && !writer.dispatched) writer.definition.reset();
+  }
+  --request.child->requests;
+  request.child->check();
+}
+
+kj::Promise<void> WriterHost::attached(Opening expected) {
+  auto& writer = *streams.at(databasePrefix(expected->db()));
+  KJ_REQUIRE(writer.opening == expected && !writer.installing && writer.accepting());
+  return writer.attached.addBranch();
+}
+
+kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
+  auto key = databasePrefix(expected->db());
+  auto& writer = *streams.at(key);
+  KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
+      writer.child.expired() && !writer.requests && writer.relays.use_count() == 1 &&
+      writer.leased(), "owner still bound or unavailable");
+  if (writer.retired) co_return *writer.retired;
+  writer.draining = true;
+  KJ_DEFER(writer.draining = false);
+  writer.stream->stop();
+  co_await settleWriterExit(*writer.writes, writer.skippedGrant, [&] {
+    return writer.opening == expected && writer.leased() && writer.child.expired() &&
+        !writer.requests && !writer.checkpoint->saving;
+  });
+  KJ_REQUIRE(writer.leased() && !writer.checkpoint->saving, "expired writer settlement");
+  co_await writer.stream->drain();
+  KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
+  co_await writer.receipts->drain();
+  KJ_REQUIRE(writer.leased(), "owner lost during drain");
+  writer.checkCharge();
+  auto through = writer.stream->sizes().current().through;
+  growth.evictDatabase(expected->db());
+  writer.retired = through;
+  co_return through;
+}
+
+// A re-registration cannot drain under the old lease. Reaping joins
+// the socket reader, but outstanding request and relay holds may still
+// refer to the slot. Validate every old writer before detaching any.
+// Confirmed, unuploaded records stay charged on the shared node account.
+// OwnerRestart will read the journal again and prove coverage before OPEN.
+kj::Promise<void> WriterHost::settlePrevious(std::shared_ptr<const TermRecord> previous,
+    std::function<bool()> current) {
+  auto unused = [&](const Writer& writer) {
+    auto& input = *writer.opening;
+    return current() && input.winner == *previous && !input.start.current() && input.owner.expired() &&
+        input.admission.expired() && !writer.installing && writer.child.expired() && !writer.requests &&
+        writer.relays.use_count() == 1 && !writer.checkpoint->saving;
+  };
+  // Pin the entire set before the first wait. A cancelled attempt can
+  // retry a settled prefix, but must never erase a later registration.
+  std::vector<Writer*> previousWriters;
+  for (auto& [_, slot]: streams) {
+    if (slot->opening->winner.shard != previous->shard) continue;
+    KJ_REQUIRE(!slot->draining && unused(*slot), "previous writer still in use");
+    previousWriters.push_back(slot.get());
+  }
+  {
+    for (auto* writer: previousWriters) writer->draining = true;
+    KJ_DEFER(for (auto* writer: previousWriters) writer->draining = false);
+    for (auto* writer: previousWriters) {
+      writer->stream->stop();
+      co_await settleWriterExit(*writer->writes, writer->skippedGrant, [&, writer] { return unused(*writer); });
+      co_await writer->receipts->drain();
+    }
+    KJ_REQUIRE(current(), "previous writer settlement expired");
+    for (auto* writer: previousWriters) {
+      KJ_REQUIRE(unused(*writer) && writer->writes->drainable() && !writer->stream->sizes().writesPending() &&
+          !writer->stream->owner().pending().count, "previous writer needs exclusive reconciliation");
+      if (!writer->retired) writer->checkCharge();
+    }
+  }
+  for (auto* writer: previousWriters) {
+    auto& db = writer->opening->db();
+    if (!writer->retired) growth.evictDatabase(db);
+    streams.erase(databasePrefix(db));
+  }
+}
+
+// Receiving the drain result and dropping an unserved selection are
+// separate events from channel EOF. Only the exact opening may remove
+// its entry. An unanswered drain can be asked again.
+void WriterHost::forget(Opening expected) {
+  auto it = streams.find(databasePrefix(expected->db()));
+  if (it == streams.end() || it->second->opening != expected || it->second->installing ||
+      it->second->draining) return;
+  if (!it->second->retired) {
+    KJ_REQUIRE(expected->owner.expired() && !expected->served->load(), "lost live writer registration");
+    if (auto child = it->second->child.lock(); child && child->connection)
+      child->connection->discardUnused(expected->route());
+    growth.evictDatabase(expected->db());
+  }
+  streams.erase(it);
+}
+
+}  // namespace coworkerd::data
+
+namespace coworkerd {
+
+template <> inline constexpr bool crossesLoops<data::WriterOpening> = plainStruct<data::WriterOpening>;
+
+template <> inline constexpr bool crossesLoops<data::TermRecord> = plainStruct<data::TermRecord>;
+
+kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) const {
+  auto key = std::make_pair(shard.namespaceId, shard.number);
+  auto current = [&] {
+    return live() && previous.shard == shard && previous.owner.nodeId == local.nodeId &&
+        previous.owner.nodeEpoch < local.nodeEpoch && previous.partners.empty() &&
+        !node->openings.contains(key) && node->revocations &&
+        node->revocations->isRevoked(shard, {WRITE_GENERATION, previous.number});
+  };
+  KJ_REQUIRE(current() && node->retained && node->uploads, "missing exclusive owner inventory");
+  if (!node->restoredAt.expired()) co_return;
+  auto prior = node->priorWriters.at(key);
+  KJ_REQUIRE(*prior == previous, "different previous writer term");
+  auto& port = node->port;
+  SessionStart start{node->peers.bucket(), local, node->peers.ticket(local)};
+  co_await port.end.ask<void>(port.shared.toLog, [](DurableLogPort::LogSide& side,
+      SessionStart start, std::shared_ptr<const TermRecord> previous) {
+    auto current = [&side, start] {
+      return side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
+          !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
+          side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers;
+    };
+    KJ_REQUIRE(current(), "expired owner settlement");
+    return side.writers->settlePrevious(std::move(previous), std::move(current));
+  }, start, prior);
+  KJ_REQUIRE(current() && start.current() && node->priorWriters.at(key) == prior,
+      "obsolete owner settlement");
+}
+
+data::WriterHost& DurableLogPort::LogSide::writerHost() {
+  if (!writers) {
+    // Only an upload needs a fresh namespace and term read. Admission,
+    // settlement, file completion and the client ACK never ask CONTROL.
+    writers = std::make_shared<data::WriterHost>(log, timer, [this](data::WriterHost::Opening input) {
+      return end.ask<bool>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening opening)
+          -> kj::Promise<bool> {
+        auto& control = *port.dataControl;
+        auto current = [&] { return opening->owns() && control.peers.owns(opening->start); };
+        if (!current()) co_return false;
+        auto& term = opening->winner;
+        auto grant = co_await control.shards.dataGrant(term.shard);
+        if (!current() || grant->registration() != opening->space) co_return false;
+        auto store = grant->terms({.live = current});
+        if (!co_await store.active(term.shard) ||
+            co_await store.start(term.shard, term.number) != data::Start::OPEN ||
+            co_await store.release(term.shard, term.number)) co_return false;
+        co_return co_await store.latest(term.shard) == term && current();
+      }, std::move(input));
+    });
+  }
+  return *writers;
+}
+
+kj::Promise<void> DurableLogPort::installWriter(std::shared_ptr<const data::WriterOpening> opening) {
+  KJ_REQUIRE(bool(dataControl) && dataControl->uploads == opening->uploads && dataControl->peers.owns(opening->start));
+  return end.ask<void>(shared.toLog, [](LogSide& side, data::WriterHost::Opening input) {
+    auto& start = input->start;
+    KJ_REQUIRE(start.current() && start.expected == side.dataStart.expected && start.local == side.dataStart.local &&
+        !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
+        side.requestedEpoch == start.local.nodeEpoch && side.stopping == kj::none, "stale writer epoch");
+    return side.writerHost().install(std::move(input));
+  }, std::move(opening));
+}
+
+void DurableLogPort::useWriterChannels() {
+  KJ_REQUIRE(bool(dataControl) && !writerChannels, "bind data hooks before installing the writer receiver");
+  dataControl->shards.useDataRoutes();
+  writerChannels = true;
+}
+
+void DurableLogPort::writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd) {
+  KJ_REQUIRE(writerChannels);
+  shared.toLog->send([](LogSide& side, std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd fd) {
+    KJ_REQUIRE(side.stopping == kj::none);
+    side.commands.add(side.writerHost().launch(std::move(channel), generation, pid, kj::mv(fd)));
+  }, std::move(channel), generation, pid, kj::mv(nodeEnd));
+}
+
+DurableLogPort::ObjectReservation DurableLogPort::LogSide::reserveWriter(
+    const DurableLog::ObjectIdentity& object, const std::string& processId, uint64_t generation,
+    std::string definition) {
+  auto number = ++lastObjectHold;
+  bool needsRoot = false;
+  auto status = writerHost().reserve(number, object, processId, generation, std::move(definition), needsRoot);
+  ObjectReservation answer{std::move(status), {}, needsRoot};
+  if (answer.ready) {
+    answer.hold = ObjectHold(LoopHandle<LogSide, bool>(shared.toLog, [](LogSide& side, uint64_t number, bool sent) {
+      side.writers->release(number, sent);
+    }, number, false));
+  }
+  return answer;
+}
+
+kj::Promise<void> DurableLogPort::writerAttached(std::shared_ptr<const data::WriterOpening> opening) {
+  return end.ask<void>(shared.toLog, [](LogSide& side, data::WriterHost::Opening input) {
+    KJ_REQUIRE(bool(side.writers));
+    return side.writers->attached(std::move(input));
+  }, std::move(opening));
+}
+
+kj::Promise<uint64_t> DurableLogPort::drainWriter(std::shared_ptr<const data::WriterOpening> opening) {
+  return end.ask<uint64_t>(shared.toLog, [](LogSide& side, data::WriterHost::Opening input) {
+    KJ_REQUIRE(bool(side.writers));
+    return side.writers->drain(std::move(input));
+  }, std::move(opening));
+}
+
+void DurableLogPort::forgetWriter(std::shared_ptr<const data::WriterOpening> opening) {
+  shared.toLog->send([](LogSide& side, data::WriterHost::Opening input) {
+    if (side.writers) side.writers->forget(std::move(input));
+  }, std::move(opening));
+}
+
+}  // namespace coworkerd

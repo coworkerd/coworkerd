@@ -33,10 +33,11 @@ struct RetiredNodeKey {
 // Existing member and node records (§12). These names also occur during
 // upgrades and maintenance. The 0.7 data writer never emits a node WAL.
 struct MemberKey {
-  enum Kind { REGISTRATION, HEARTBEAT, DRAINING, SUSPECTS, SUMMARY };
+  enum Kind { REGISTRATION, HEARTBEAT, DRAINING, SUSPECTS, SUMMARY, RESTARTING };
   std::string nodeId;
   uint64_t epoch;
   Kind kind;
+  uint64_t backByUnixMs = 0;  // RESTARTING only
   bool operator==(const MemberKey&) const = default;
 };
 // Reserved for participating tools. No 0.7 command publishes this record.

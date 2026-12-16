@@ -927,14 +927,15 @@ struct History final: RestoreSource {
     check(prefix == databasePrefix(source) && token.empty(), "unexpected restore listing");
     ObjectListingPage page;
     page.dateUnixMs = now;
-    page.objects.push_back({key(FileKey{source, original}), 1, "v1"});
+    page.objects.push_back({key(FileKey{source, original}), 1, "v1", 1700});
     if (now == 21) page.objects.push_back({key(FileKey{source, cut}), 10, "v1"});
-    if (now >= 21) page.objects.push_back({key(FileKey{source, replacement}), 20, "v1"});
+    if (now >= 21) page.objects.push_back({key(FileKey{source, replacement}), 20, "v1", 1701});
     std::ranges::sort(page.objects, {}, &ListedObject::key);
     co_return page;
   }
-  kj::Promise<End> inspect(FileKey k, std::string tag) override {
+  kj::Promise<End> inspect(FileKey k, std::string tag, uint64_t listedBytes) override {
     check(k.database == source && tag == "\"v1\"", "wrong snapshot inspection");
+    check(listedBytes == (k.file == original ? 1700 : 1701), "wrong snapshot length");
     if (onInspect) onInspect();
     if (k.file == cut) co_return End{20, 1, 2};
     co_return End{30, 0, first.checksum};

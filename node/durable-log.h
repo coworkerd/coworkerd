@@ -38,11 +38,23 @@
 // reused after a restart of the daemon or a durable process, and thrown away when the machine itself restarted
 // unclean.
 namespace coworkerd {
+
+namespace data {
+struct WriterOpening;
+struct ReplayJob;
+struct ReplayReply;
+struct OwnerFileJob;
+struct OwnerFileReply;
+struct OwnerInventory;
+struct OwnerIndexJob;
+struct OwnerIndexReply;
+}
 class DurableRootGuard;
 
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
+namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; }
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
   uint32_t number;         // zero-based within the transaction
@@ -120,6 +132,9 @@ struct LogRecord {
     return objectName + "/" + std::to_string(dataEpoch) + "/" + std::to_string(facetId);
   }
 };
+
+// The body of an existing MSG_FRAMES message, without its length prefix.
+LogRecord readShippedCommitBatch(std::string_view message, uint64_t open, uint64_t& request);
 
 struct TransactionRecord {
   LogRecord record;
@@ -218,6 +233,9 @@ public:
   ~DatabaseReplay();
   // Applies one record; false (with the reason) when its frames do not check out, which ends the replay there.
   bool apply(const LogRecord& record, std::string* error);
+  // Validation only, once per verified kernel reopen. The next batch
+  // must extend this checksum chain or begin a new WAL generation.
+  bool resumeValidation(std::string_view header, uint32_t width, uint32_t frames, std::string_view end);
   bool finish();
   kj::Promise<bool> finishAsync();
   uint64_t appliedRecords() const { return records; }
@@ -227,6 +245,7 @@ private:
   std::filesystem::path path;
   int fd = -1;
   bool validateOnly = false;
+  bool generationHeader(std::string_view bytes, std::string* error);
   uint64_t records = 0, framesApplied = 0;
   // The generation being applied: its header's values and the running checksum.
   bool haveHeader = false;
@@ -404,6 +423,16 @@ public:
   }
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled();
+  // Stage only. The requesting loop checks the winning term and
+  // namespace again before it can publish the worker's private file.
+  kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
+      std::shared_ptr<const data::ReplayJob> job,
+      std::shared_ptr<const data::WriterOpening> publisher = {});
+  kj::Promise<std::shared_ptr<const data::OwnerInventory>> restoreJournals();
+  bool holdsDataEpoch(uint64_t epoch) const;
+  data::PartnerQueue partnerQueue();
+  kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
+  kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   // Reads this machine's Durable Object directory: the files are reused when the machine did not restart unclean
   // (the boot id beside them, and the marker a clean exit writes), and otherwise thrown away. Then this node's own
   // log files are read and the records no segment covers are replayed into the files they belong to, so that what a
@@ -929,6 +958,9 @@ private:
       uint32_t lastFrame);
 
   // ---- the channel to a durable process ----
+  friend class data::LocalPartner;
+  friend class data::WriterHost;
+  kj::Promise<void> prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening);
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();

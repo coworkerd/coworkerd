@@ -1,6 +1,7 @@
 #pragma once
 
 #include "durable-log.h"
+#include "data/control-peers.h"
 #include "peer-liveness.h"
 #include "peer-purpose-router.h"
 #include "peer-session-pool.h"
@@ -22,6 +23,7 @@
 namespace coworkerd {
 
 class MemoryContainers;
+namespace data { class NodeSessions; }
 
 // How a node answers a peer's CONNECT to its log, as the control loop judged it (PeerAuth::verify).
 struct PeerConnectVerdict {
@@ -48,6 +50,11 @@ public:
       kj::Promise<void> retired = kj::NEVER_DONE;
     };
     virtual kj::Promise<Authorized> authorize(std::vector<std::pair<std::string, std::string>> headers) = 0;
+    // Capture the registrations at CONNECT. A session has no authority
+    // until CONTROL has verified its signature and admitted its sender.
+    virtual kj::Maybe<v1::rpc::PeerServer::Client> dataService(
+        std::shared_ptr<const data::PeerRegistrations::View>, std::weak_ptr<const uint8_t>,
+        std::function<void()>) { return kj::none; }
   };
   struct Config {
     std::string nodeId, instance;
@@ -58,6 +65,12 @@ public:
   DurableLogPeers(Config config, DurableLog& log, Control& control, kj::AsyncIoContext& io);
   ~DurableLogPeers() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(DurableLogPeers);
+
+  // One binding per registered epoch, destroyed before this transport.
+  std::unique_ptr<data::NodeSessions> dataSessions(data::SessionStart start,
+      std::function<void(data::SessionEvent)> observe);
+
+  void membersChanging(data::PeerRegistrations::View next);
 
   // ---- As an owner, and as a node that takes a shard over (DurableLog::Hooks) ----
   // A stream to a member's current epoch. It keeps its session, also when a newer one replaces it for later streams.
@@ -78,6 +91,10 @@ public:
   // The sessions that may wait for this loop in its inbox. A log that stands still holds no more of the node's pending
   // handshakes (PEER_PENDING_HANDSHAKES_MAX) than this; past it a CONNECT is closed, and the peer dials again.
   static constexpr size_t WAITING_SESSIONS = 32;
+
+  // Charge a frame or a pending control check to the existing peer
+  // budgets before retaining any request past a turn.
+  kj::Own<void> holdDataCall(const std::string& id, uint64_t bytes);
 
   // ---- State ----
   // By peer: its session (the one this node opened), and how often a tail page failed on it.
@@ -104,6 +121,8 @@ private:
     std::array<std::shared_ptr<Load>, 2> loads;
   };
   struct PeerState: PeerConnectionReuse<PeerSession> {
+    data::PeerEvents dataEvents;
+    bool dataDial = false;
     kj::Maybe<kj::ForkedPromise<kj::Rc<PeerSession>>> connecting;
     // The attempt in `connecting` has settled. Its fork is released by the next session() or by a cleanup in a later
     // turn, never from the fork's own continuation: when every caller waiting on it was cancelled, that would destroy
@@ -147,6 +166,8 @@ private:
   kj::Promise<DurableLog::AppendResult> holdAckForTest(uint64_t stream, DurableLog::AppendResult result, bool holdsRecord);
   void taskFailed(kj::Exception&& error) override;
 
+  std::shared_ptr<const data::PeerRegistrations::View> registrations =
+      std::make_shared<const data::PeerRegistrations::View>();
   const Config config;
   DurableLog& log;
   Control& control;

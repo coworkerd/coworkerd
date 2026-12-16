@@ -1,6 +1,8 @@
 #pragma once
 
 #include "database-seed.h"
+#include "data/data-hooks.h"
+#include "data/owner-transfer.h"
 #include "durable-log.h"
 #include "durable-log-peers.h"
 #include "durable-tail-rpc.h"
@@ -20,6 +22,9 @@ namespace coworkerd {
 // What a struct of these holds is a value, or nobody changes it any more.
 template <> inline constexpr bool crossesLoops<ObjectResponse> = plainStruct<ObjectResponse>;
 template <> inline constexpr bool crossesLoops<MemberTable> = plainStruct<MemberTable>;
+template <> inline constexpr bool crossesLoops<data::SessionStart> = plainStruct<data::SessionStart>;
+template <> inline constexpr bool crossesLoops<data::SessionEvent> = plainStruct<data::SessionEvent>;
+template <> inline constexpr bool crossesLoops<data::PeerTable> = plainStruct<data::PeerTable>;
 template <> inline constexpr bool crossesLoops<ShardRoute> = plainStruct<ShardRoute>;
 template <> inline constexpr bool crossesLoops<DatabaseSeedInput> = plainStruct<DatabaseSeedInput>;
 template <> inline constexpr bool crossesLoops<DurableTailAsk> = plainStruct<DurableTailAsk>;
@@ -115,7 +120,10 @@ public:
   void setNodeEpoch(uint64_t epoch);
 
   // The members changed (Membership::onMembers).
-  void setMembers(const MemberTable& members) { table.set(members); }
+  void setMembers(const MemberTable& members) {
+    table.set({members, registrations.update(members)});
+    if (dataControl) dataControl->peers.membersChanged();
+  }
 
   // The node has applied another state of the catalog. What is asked after this is judged by it.
   void setCatalog(DurableLog::Catalog applied) { catalog.set(std::move(applied)); }
@@ -133,6 +141,8 @@ public:
   // The sessions that peers open to this node's log, and the ones it opens to them, are on the log's loop
   // (DurableLogPeers). The control loop signs and judges their handshakes.
 
+  std::optional<data::PeerIdentity> dataPeer(const std::string& node) const;
+
   // ---- The objects ----
   // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
   // in that turn what only the node knows; everything else is judged by the log once more when the process opens the
@@ -141,6 +151,14 @@ public:
   // Brings the object's files up to date (DurableLog::openObject). It promises nothing: reserveObject() does.
   kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       bool background = false, bool waitForRebuild = true);
+  kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
+      std::shared_ptr<const data::ReplayJob>);
+  kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
+  kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
+  kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
+  kj::Promise<data::FinishReply> finishPage(std::shared_ptr<const data::FinishTransfer>);
+  kj::Promise<data::PartnerPage> finishLocal(data::LocalFinish);
+  kj::Promise<void> notifyOwner(data::Member local, data::Member owner, std::optional<uint64_t> restartBy);
   kj::Promise<void> waitForAlarmRebuild(DurableLog::ObjectIdentity object);
   struct LogSide;
   // One request's place in the registration of its object (DurableLog::ObjectHold). The log learns at the end of the
@@ -164,7 +182,10 @@ public:
     explicit ObjectHold(LoopHandle<LogSide, bool> place): place(kj::mv(place)) {}
     LoopHandle<LogSide, bool> place;
   };
-  struct ObjectReservation: DurableLog::ObjectReady { ObjectHold hold; };
+  struct ObjectReservation: DurableLog::ObjectReady {
+    ObjectHold hold;
+    bool needsRoot = false;
+  };
   // The check and the registration of one request for this generation of a process (DurableLog::reserveObject).
   kj::Promise<ObjectReservation> reserveObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       std::string processId, uint64_t generation, std::string definition);
@@ -194,6 +215,9 @@ public:
   // The end of the process may be made known when this is answered, and not before.
   kj::Promise<void> processEnded(const std::string& processId);
   kj::Promise<void> drainChannel(const std::string& processId);
+  // Set once by the data entry point before launching a process.
+  void useWriterChannels();
+  void writerStarted(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd nodeEnd);
 
   // A heartbeat of the current epoch settled: confirmations that waited for it are judged again.
   void leaseSettled() { heartbeatSettled.raise(); }
@@ -215,6 +239,13 @@ public:
   kj::Promise<std::string> memoryJson(size_t reportedAlarms, size_t scheduledAlarms);
 
 private:
+  friend class data::NodeFinishReceiver;
+  friend class data::NodeGrant;
+  kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
+  kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
+  kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>);
+  void forgetWriter(std::shared_ptr<const data::WriterOpening>);
+  friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   friend struct DurableLogChannelTest;
   using ObjectKey = std::tuple<std::string, std::string, uint64_t, uint64_t>;  // namespace, object, data and shard epoch
   // What both threads use.
@@ -235,7 +266,7 @@ private:
   struct Start {
     DurableLog::Settings settings;
     ObjectStoreConfig store;
-    MemberTable members;
+    data::PeerTable table;
     std::shared_ptr<NodeLease> lease;
     bool closesObjects;  // the hook that the node has
     PeerSessions peers;
@@ -268,6 +299,12 @@ private:
   const std::string nodeId;
   const DurableLogConfig config;
   const bool logEnabled;
+  const std::shared_ptr<NodeLease> dataLease;
+  std::shared_ptr<data::NodeControl> dataControl;
+  kj::Promise<ObjectReservation> reserveRegistered(DurableLog::ObjectIdentity, uint64_t epoch,
+      std::string processId, uint64_t generation, std::string definition);
+  bool writerChannels = false;
+  bool started = false;
   kj::Timer& timer;
   DurableLog::Hooks hooks;
   Events events;
@@ -288,7 +325,8 @@ private:
   // Why the log cannot go on.
   kj::PromiseFulfillerPair<void> lost = kj::newPromiseAndFulfiller<void>();
   LoopSignal<LogSide> heartbeatSettled;
-  LoopValue<LogSide, MemberTable> table;
+  data::PeerRegistrations registrations;
+  LoopValue<LogSide, data::PeerTable> table;
   LoopValue<LogSide, DurableLog::Catalog> catalog;
   double silent = 0;
   double standsStillAfterMs() const { return std::max<double>(config.confirmTimeoutMs, SILENCE_FLOOR_MS); }
@@ -309,9 +347,12 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> run();
 
   kj::Promise<void> countTurns();
-  kj::Promise<void> start(uint64_t nodeEpoch);
+  kj::Promise<void> start(uint64_t nodeEpoch, std::optional<data::SessionStart> data);
+  kj::Promise<void> rotate(uint64_t epoch, bool checked);
+  kj::Promise<void> restoreOwners(data::SessionStart start);
+  void bindSessions(data::SessionStart start);
   kj::Promise<void> stop(double sealUntilMs);
-  kj::Promise<void> processEnded(const std::string& processId);
+  kj::Promise<void> processEnded(const std::string& processId, bool registered);
 
   const std::string nodeId;
   Shared& shared;
@@ -327,14 +368,28 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Own<DurableLogPeers> peers;  // none: the node has no PeerSessions
   DurableLog log;
   DatabaseSeed seeds;
-  // What the commands started.
-  kj::TaskSet commands;
+  data::SessionStart dataStart{};
+  std::unique_ptr<data::NodeSessions> dataSessions;
+  v1::rpc::PeerServer::Client inbound(std::shared_ptr<const data::PeerRegistrations::View>,
+      std::weak_ptr<const uint8_t>, std::function<void()>);
+  std::unique_ptr<data::LocalPartner> localPartner;
+  std::shared_ptr<data::WriterHost> writers;
+  data::WriterHost& writerHost();
+  ObjectReservation reserveWriter(const DurableLog::ObjectIdentity&, const std::string&, uint64_t, std::string);
+  data::LocalPartner& partner();
+  kj::Promise<void> checkPartner(data::PartnerAuthority);
+  kj::Promise<void> partnerClock();
+  uint64_t requestedEpoch = 0;
+  bool dataBound = false;
   kj::PromiseFulfillerPair<void> started = kj::newPromiseAndFulfiller<void>();
   kj::PromiseFulfillerPair<void> failed = kj::newPromiseAndFulfiller<void>();
   // The processes whose last words are being read, and the stop that waits for them.
   uint32_t ending = 0;
   kj::Maybe<kj::Own<kj::PromiseFulfiller<void>>> allEnded;
   kj::Maybe<kj::ForkedPromise<void>> stopping;
+  // May hold the last branch of a reaped process. Cancel while the
+  // counter and stop waiter above are still alive.
+  kj::TaskSet commands;
   LoopEnd<LogSide> end;
 
 private:
