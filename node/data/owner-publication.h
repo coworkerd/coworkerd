@@ -115,10 +115,14 @@ public:
   void firstOpen(Writer& writer, std::span<const ListedObject> logs, const ReadPlan& plan) {
     auto cut = holder.answeredCut(db);
     KJ_REQUIRE(!opened && leaseValid(term) && cut && through == plan.through, "unverified opening");
-    // Under continuous ownership the remembered cut can have been
-    // pruned. An older head is never a substitute for a new answer.
-    if (cut->term == term || (!plan.cutChain.empty() && plan.cutChain.front().term >= cut->term)) {
-      KJ_REQUIRE(!plan.cutChain.empty() && plan.cutChain.front() == *cut, "wrong opening cut");
+    // Retention can prune the answered cut within the same term. Only a
+    // covering snapshot can replace it, and a conflicting cut still fails.
+    if (!plan.cutChain.empty() && plan.cutChain.front().term >= cut->term) {
+      KJ_REQUIRE(plan.cutChain.front() == *cut, "wrong opening cut");
+    } else {
+      KJ_REQUIRE(plan.snapshot.has_value() && plan.snapshot->term >= cut->term &&
+          plan.snapshot->term <= term && plan.snapshot->end >= cut->start &&
+          plan.snapshot->end <= through, "missing answered cut");
     }
     writer.firstOpen(logs, plan);
     opened = true;
