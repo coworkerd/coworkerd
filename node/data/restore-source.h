@@ -71,6 +71,7 @@ OpenRestoreCopy bucketRestoreCopy(ScheduleRestore, RestoreWindow, OpenRestoreTar
 // thread, 256 KiB of input and up to 256 KiB of queued output pages.
 class RestoreWorkers {
 public:
+  static constexpr uint64_t WINDOW_BYTES = 256 * 1024;
   struct Limits {
     uint32_t images, imagesPerTenant;
     uint64_t bytes, bytesPerTenant;

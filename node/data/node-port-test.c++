@@ -1223,6 +1223,19 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
       place.channelMissing, place.notReady, place.generationMustClose);
   auto firstPlace = kj::mv(firstRequest).wait(wait);
   KJ_REQUIRE(firstPlace.ready && grant.live() && !slot->served);
+  // Replacing another namespace changes the tenant revision but leaves
+  // this writer, registration and OPEN untouched.
+  auto refreshed = std::make_shared<catalog::LoadedTenant>(*catalog.loaded);
+  ++refreshed->manifest.revision;
+  refreshed->manifest.databases["other"] = {{std::string(64, 'd'), 1, "deleting", 1024}, {}, {}, {}};
+  catalog.loaded = std::move(refreshed);
+  KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
+  auto survivor = reserve(object);
+  KJ_REQUIRE(survivor.ready);
+  survivor.hold.neverSent();
+  auto foreign = object;
+  foreign.tenant = "red";
+  KJ_REQUIRE(!port.openObject(foreign, 1).wait(wait).ready);
   if (reopen) {
     for (auto suffix: {"", "-wal", "-journal", "-shm"})
       KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));

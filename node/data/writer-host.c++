@@ -472,17 +472,31 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   // An unrelated dispatch must never rotate an entire shared child.
   if (!writer.matches(object) || !writer.leased()) return stale();
   if (!child.connection->available(opening.route())) {
-    refusal.generationMustClose = true;
+    refusal.reason = "the selected writer binding is closed";
+    if (!writer.accepting() || writer.requests || writer.relays.use_count() != 1) return refusal;
+    if (child.connection->detachClosed(opening.route())) {
+      // SQLite closed this root while the child was idle. Release
+      // only its association, then take the normal drain and verified
+      // reinstall path, even if the process generation hasn't changed.
+      writer.child.reset();
+      opening.detached->store(true, std::memory_order_release);
+      needsRoot = true;
+      refusal.notReady = true;
+    } else {
+      refusal.generationMustClose = true;
+    }
     return refusal;
   }
   // Refuse this open while its old write settles. Rotating the shared
   // process here would interrupt healthy objects on the same channel.
   if (child.connection->unconfirmed(opening.route())) {
+    refusal.reason = "a previous write is still unconfirmed";
     child.connection->close(opening.route());
     return refusal;
   }
   if (!writer.accepting()) return stale();
   if (writer.definition && *writer.definition != definition) {
+    refusal.reason = "the selected writer definition changed";
     refusal.generationMustClose = true;
     return refusal;
   }

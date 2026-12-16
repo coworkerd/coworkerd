@@ -69,6 +69,13 @@ using OpenRestoreTarget = std::function<std::unique_ptr<RestoreTarget>(RestoreCa
 using ReadRestorePoint = std::function<kj::Promise<bool>(Bookmark, RestorePages&)>;
 OpenRestoreCopy nodeRestoreCopy(ReadRestorePoint, OpenRestoreTarget);
 
+// The internal request identifies the reservation, never its source
+// pages or position. Resolve those exclusively from the live manifest.
+// Return the verified first file time to the tenant writer for activation.
+kj::Promise<int64_t> copyReservedDatabase(state::NamespaceReader&, ReadRestoreManifest,
+    std::string tenant, std::string name, std::string destination, std::string operation,
+    OpenRestoreCopy, std::function<int64_t()> wallClockMs);
+
 // Borrow the tenant adapters on their owning event loop through completion.
 // Neither a completed receipt nor an invalid reservation opens a copy.
 kj::Promise<Database> restoreDatabase(RestoreIO&, RestoreActivation&, state::NamespaceReader&,

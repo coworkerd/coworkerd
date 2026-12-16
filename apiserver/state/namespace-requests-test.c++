@@ -116,6 +116,11 @@ void restoreProgress(kj::WaitScope& wait) {
   target.status = "restoring";
   target.restore = restoreIntent;
   o.seed(head);
+  RestoreTarget expected{"db", target.id, restoreIntent};
+  auto completion = [&] {
+    return readRestoreProgress(r.api, owner, "a", restoreIntent.operationId, &expected).wait(wait);
+  };
+  check(completion().status == 503, "answered a copy with only a reservation");
   auto pending = read();
   check(pending.status == 200 && pending.body.contains(R"("phase":"started")") && !pending.body.contains("change") &&
       pending.body.contains(R"("database":"db")") && pending.body.contains(db) &&
@@ -131,6 +136,8 @@ void restoreProgress(kj::WaitScope& wait) {
   o.seed(head);
   auto complete = read();
   r.receipt(complete, 3);
+  expected.id = other;
+  check(completion().status == 409, "a different destination completed this restore");
   check(!o.data.contains(key(ManifestKey{"a", 4})), "progress rewrote the restored database");
   auto bookmark = "cwk2_" + other + ".2.9223372036854775825." + db;
   check(complete.status == 200 && complete.body.contains(R"("phase":"completed")") &&
