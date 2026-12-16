@@ -962,6 +962,10 @@ checksum. Before using cached checksums after recovery, verify each slot against
 the same verified database position, or rebuild from those pages. If that image is unavailable,
 discard the cache and recover the image first.
 
+In the owner's local coverage index, a log name from section 2 takes
+69 bytes including LF. For 65,536 log entries the names and line endings
+take 4,521,984 bytes, excluding the stream line and digest.
+
 ## 8. File contents
 
 Each file uses one SQLite page size. If the size changes, the first commit at the new size
@@ -1006,6 +1010,12 @@ transition whenever they encounter it.
   from byte zero.
   A second change of the same key ends the attempt with empty staging
   and no publication. Never mix versions of a file.
+
+  During takeover, keep the names selected by the two agreeing listings.
+  On a validator change, list the exact name again for its length and
+  validator. Require HEAD to match both before restarting conditional
+  reads at byte zero. If the name is gone, end the attempt. The next
+  attempt starts with two new agreeing listings.
 
   For an optional check of a local receipt, the first validator change
   ends the check as a cache miss. Discard the staged bytes, leave the
@@ -1294,6 +1304,19 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   starting at a saved continuation seeds its history with that token or pair.
   A restart without the earlier history cannot certify the preceding pages
   as part of a complete scan. Check each continuation before using its page.
+
+  For an object listing that keeps a continuation T across visits, report
+  a failed request using T and credit no page. If the store gave no answer,
+  keep T. If it answered with a failure, recheck ownership on the next visit
+  and request the first page of the same listing. If that too fails, keep T.
+  A successful first page establishes that the store rejected T, regardless
+  of error code. It ends the old pass and starts a new one with that page.
+
+  Carry over only the last name processed in the old pass, in memory.
+  Start at the beginning even when that name is known. Do not pause at a
+  page boundary until the scan has passed that name or reached the end.
+  This lets a scan reach later pages even if every saved token is rejected.
+  Check a repeated alarm wake against database zero again (section 11).
 - On a truncated multipart page, pass the returned key marker and upload id
   marker back together as an opaque cursor. Require a fresh, complete pair within the
   prefix. Follow it even on an empty page or when it differs from the last
