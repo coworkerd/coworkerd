@@ -1,6 +1,8 @@
 # Installing and running Coworkerd
 
-> For release 0.6.4.
+> For release 0.6.4. The sections marked **0.7** describe the unreleased tenant storage contract.
+> Its entry points are still being connected. Keep the two versions' buckets and node directories separate.
+> See [fresh setup](#fresh-setup-for-07) and [usage export](#usage-retention-and-export-in-07) before planning a move.
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -105,7 +107,7 @@ The check requires the store to refuse unsigned requests, preserve the first seq
 and return `Date` and `LastModified` on listings. This machine's clock must be within 2 s of the store's. `init` retries failed checks for up to two minutes
 while the store starts and logs the check's result as one line,
 `[init] {"contract":{...}}`, which also reports `conditionalPutAtomic` (whether create-if-absent holds under concurrency) and `policy` (whether the first node's identity is held to its own prefixes).
-Then `coworkerd-apiserver tool init` writes the cluster's marker `cluster/format/1` and empty tenant and credentials indexes into the bucket when they are not there (`[init] {"operation":"init",...,"format":"created",...}`, and `"present"` on a later start);
+In 0.6.4, `coworkerd-apiserver tool init` writes the cluster's marker `cluster/format/1` and empty tenant and credentials indexes into the bucket when they are not there (`[init] {"operation":"init",...,"format":"created",...}`, and `"present"` on a later start);
 nodes and the control plane refuse to start on a bucket without the marker. Every later `up` runs `secrets` and `init` again and leaves existing credentials and state untouched.
 
 On a fresh start, SeaweedFS can log `InvalidAccessKeyId` (`attempted key … not found`) if `init` reaches it before
@@ -539,7 +541,7 @@ A node id must run in one place at a time. Before moving it to another machine, 
 and `control.temporaryDirectory` (default `$TMPDIR`, else `/tmp`: where an upload is unpacked; it must exist). It also needs `COWORKERD_MANAGEMENT_TOKEN` (to call the nodes' trial load and read their state and logs). It refuses to start without the admin credential or the secrets key. The admin credential is the platform's own;
 tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes. More than one writer of the desired state -- several control planes, or the operations tool beside one -- may use the same bucket only when the store's create-if-absent holds under concurrency (`conditionalPutAtomic: true`).
 
-**A new cluster's bucket** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed. Write it once with the operations tool:
+**A new cluster's bucket in 0.6.4** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed. Write it once with the operations tool:
 
 ```bash
 COWORKERD_STORAGE_ENDPOINT=http://10.0.0.6:8333 AWS_ACCESS_KEY_ID=<deploy> AWS_SECRET_ACCESS_KEY=<deploy> /opt/coworkerd/bin/coworkerd-apiserver tool init
@@ -547,6 +549,50 @@ COWORKERD_STORAGE_ENDPOINT=http://10.0.0.6:8333 AWS_ACCESS_KEY_ID=<deploy> AWS_S
 
 It writes `cluster/format/1` and empty tenant and credentials indexes, prints `{"operation":"init",...,"format":"created",...}` (`"present"` when the marker was there) and can run again (this is the step compose's `init` performs).
 From then on, tenants, credentials and deployments go through the control plane (`cowctl`).
+
+### Fresh setup for 0.7
+
+**Reserve a new bucket before running this command.** Choose the endpoint and bucket explicitly.
+Drain outstanding writes and make sure nothing else points at that bucket. Only
+`coworkerd-apiserver tool init` can initialize it. The operator provides the exclusion.
+There is no bucket lock. Keep nodes, the control plane and all other tools stopped until
+`init` reports a definite result and all setup requests have settled. Start services only on success.
+
+Use the deploy identity from the environment. Keep one setup file per bucket on persistent storage
+outside the bucket. With the 0.7 entry point the command takes this form.
+
+```bash
+coworkerd-apiserver tool init --storage-endpoint "$COWORKERD_STORAGE_ENDPOINT" \
+  --storage-bucket "$COWORKERD_STORAGE_BUCKET" --setup-file "$SETUP_FILE"
+```
+
+The setup file preserves the proposed format and random cluster id. The tool saves and syncs
+them before sending anything. It checks that `cluster/` is empty before creating `cluster/bucket`.
+This single marker covers tenant state and object data. Within the same reservation, `init` ensures
+that the system tenant `default` is active. It finishes a bare registration and leaves an active
+revision untouched. Compose uses a file in its persistent init directory and starts nodes and the
+control plane only after successful initialization.
+
+**If setup stops or loses its reply**, keep the bucket reserved. Run the same command with the
+same file against the same bucket. Never copy an id from the bucket into the proposal.
+
+| Saved state | What a retry can do |
+| --- | --- |
+| The file proves no marker request was sent | Try first use again with the original id. |
+| The file records dispatch, even if the process stopped just before sending | Check the marker against the saved format and id. Never send another marker PUT. A match allows setup to finish. |
+| Dispatch is uncertain and the marker is missing, unreadable or different | Keep the reservation. A missing marker cannot rule out a late write. |
+
+Without `--setup-file` the tool prints the proposal before dispatch. Save it outside the bucket.
+A new proposal cannot resolve an unknown outcome. **Finish the same setup or discard the bucket
+and the file together.** Never reuse the file with a different bucket.
+
+Nodes, the control plane and other tool commands require an existing compatible marker.
+Stop and verify the endpoint, bucket and node directory if either 0.6 marker is present, the
+cluster id changes or a required feature is unknown. No command registers features in 0.7.0.
+Move a node's directory with its id only after stopping that node. Never clone or roll back
+the directory or reuse a retired id. See the [marker and node identity rules](../bucket-format.md#11-the-marker-the-cluster-id-features).
+
+### Starting the service
 
 **The systemd unit** `/etc/systemd/system/coworkerd.service`:
 
@@ -634,7 +680,9 @@ The configuration file is a JSON object (unknown fields are refused). The table 
 | `logs.tenantBufferBytes` / `logs.linesPerSecond` | `1048576` / `100` | How much log each tenant keeps on this node and how many lines per second are recorded; `logBufferBytes` and `logLinesPerSecond` of the tenant's quota take precedence |
 | `logs.totalBufferBytes` | `67108864` | Node-wide disk budget for attributed Worker history in `logs/workerd.log.history/`. The drainer keeps the index and one staged record in memory. The existing `COWORKERD_WORKER_LOG_TOTAL_BYTES` override now sets this disk budget. Ordinary traffic reaches this bound when many tenants fill their combined allocation. See [log retention and recovery](../process-isolation.md#10-logs) for accounting, scratch space and full-disk behavior. |
 | `logs.maxLineBytes` | `4096` | Maximum bytes of a message's escaped JSON text, cut at a character boundary |
-| `usage.flushIntervalMs` / `usage.retentionHours` / `usage.sampleIntervalMs` | `60000` / `744` / `1000` | Per-tenant usage: how often the hours whose counts changed are written to the object store (the interval is a scheduling delay, not a hard bound on lost usage; a startup read failure defers that hour's writes until its existing counts can be read), how long the hourly objects are kept (by their node, and by the control plane for every node; `0`: never deleted), the sampling interval of isolate time |
+| `usage.flushIntervalMs` | `60000` | Delay between writes of changed hours to storage. Failed reads or writes can extend the interval and increase the counts at risk on a crash. |
+| `usage.retentionHours` | `744` | In 0.7, `0` and values above `744` mean 744 hours. Export within 31 days or sooner for a shorter period. In 0.6.4 only, zero disables expiry. See [usage retention and export](#usage-retention-and-export-in-07). |
+| `usage.sampleIntervalMs` | `1000` | Sampling interval for resident isolate time. |
 | `egress.mode` | `on` | Outgoing requests of tenant code (section 11): `on` goes through this node's egress service; `off` refuses every outgoing request at the policy point (`EGRESS_DENIED: egress-off`). The environment variable `COWORKERD_EGRESS_MODE` overrides it |
 | `egress.defaultPolicy` / `egress.publicPorts` | `public` / `[80, 443]` | Direct egress without a private-network grant: `public` permits public addresses on these ports; `deny` permits none. The environment variable `COWORKERD_EGRESS_DEFAULT_POLICY` overrides the policy. An attached outbound Worker's physical fetch uses its own tenant's grant |
 | `egress.clusterAddresses` | none | Cluster addresses the node cannot see itself (load balancers, the nodes' other networks): `HOST[:PORT]`, an address or a CIDR; like object storage, the members and the control planes registered in object storage, tenants may not reach them |
@@ -701,6 +749,50 @@ Names ending in `_FOR_TEST` are for tests only.
 `COWORKERD_PEER_KEY_FILE` (by default `cluster-key.json` there, used when present), `COWORKERD_PEER_ADDRESS`, `COWORKERD_LISTEN_ADDRESS`, `COWORKERD_PEER_LISTEN_ADDRESS`,
 `COWORKERD_PROCESS_COUNT`, `COWORKERD_STACK_DIR`, and `COWORKERD_CONTROL_ADDRESS` (the control plane's address, written into `egress.clusterAddresses`, default `apiserver:8940`);
 with `COWORKERD_CONFIG=<file>` set, that file is used directly. Both ways give the same configuration. The secrets directory is `COWORKERD_SECRETS_DIR` (default `/var/lib/coworkerd-secrets`); either way the management token, `COWORKERD_MANAGEMENT_TOKEN` or else the secrets directory's `management-token`, reaches the node through its environment, so it takes precedence over a file's `management.token`.
+
+### Usage retention and export in 0.7
+
+Set `usage.retentionHours` to the number of hours to keep. The default and maximum are
+**744 hours (31 days)** for both the older node totals and the per-tenant rows. Zero no longer
+means unlimited retention. The startup diagnostic should report the effective period.
+
+| Configured hours | Effective hours |
+| --- | --- |
+| 0 | 744 |
+| 24 | 24 |
+| 744 | 744 |
+| 745 | 744 |
+
+Each node subtracts the effective period from the current time and rounds down to the UTC hour.
+At 12:30 UTC on 1 June with 744 hours, the first retained hour is 12:00 UTC on 1 May.
+Keep that hour. The current partial hour brings the maximum span to 745 hourly buckets.
+An hour expires when its end is at or before the cutoff.
+
+The later of that cutoff and the node's greatest confirmed
+`nodes/<node id>/usage-retention/<first retained hour>` marker wins. Once confirmed, the marker
+excludes older hours from history even if cleanup has yet to remove their objects. Keep the latest
+marker even for offline and retired nodes. Restarting, rolling back the clock or raising retention
+cannot reopen a sealed hour. After an increase, history starts at the existing bound and grows
+from there. A late charge for an expired hour is logged and discarded.
+
+**Export within 31 days** or within the shorter period you set. Allow time for retries. For example,
+with the default period, export yesterday's completed UTC hours daily and revisit recent hours for
+late writes. Keep the results outside the cluster. Use aligned Unix millisecond boundaries with an
+exclusive `to`, for example for 1 May 2026 UTC.
+
+```http
+GET /v1/tenants/acme/usage?from=1777593600000&to=1777680000000&by=hour
+```
+
+Use that tenant's credential or an administrator credential. Save the hour, tenant, exact counters
+and flags. Replace a repeated hour in the export instead of summing overlapping replies.
+Check both `rows` and `total` against the [usage reply rules](../control-plane-api.md#07-usage-replies).
+
+- `complete: false` with counters gives only the proven subtotal. With `unavailable: true` there
+  are no proven counters. Recheck before expiry and preserve any gap in the export.
+- An empty range can have `complete: true` with no counters. Only a numeric zero proves zero.
+- On `503 STORAGE_UNAVAILABLE` retry the whole range. If the administrator's `GET /v1/usage`
+  returns `422 USAGE_TENANT_REQUIRED`, request each tenant separately.
 
 ### Forwarding loops
 
@@ -975,7 +1067,7 @@ see the [quickstart](quickstart.md). It talks only to the control plane and need
 writes the object store directly with the deploy identity, which it takes from the environment variables `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (it has no option for them; the image's entry point sets them from `deploy.json`). Under compose it is `docker compose run --rm tool upsert --manifest /work/manifest.json`: it reads a
 manifest (`docker/examples/hello/manifest.json`) and the code directory `<workerId>/<versionId>/<main module>`; `contentHash` is the main module's SHA-256.
 Without `--tenant` it acts on the **`default` tenant** (the Worker names in the manifest are names within the tenant, and the full name is `default/<name>`); the platform's tenants go through `cowctl`.
-It writes the same desired state as the control plane (the same write protocol: each tenant's manifest) and likewise asks a node for a trial load before deploying; it creates the cluster's marker when the bucket has none.
+It writes the same desired state as the control plane (the same write protocol: each tenant's manifest) and likewise asks a node for a trial load before deploying; only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
 
 ## 7. Ports and networks
 
@@ -1019,6 +1111,10 @@ A development node whose configuration says `management.allowWithoutToken: true`
 Changing the token: edit `.env` (or the environment file), then start the nodes and the control plane again one by one with the new value -- each daemon reads the token from its environment only when it starts; the internal tool uses the new token. While a node's token differs from the control plane's, the control plane's trial loads, state and log reads to that node are refused with 401 -- a trial load then moves on to another node, and a deployment fails, with `503 TRIAL_UNAVAILABLE` naming `HTTP 401: the node requires the management token`, only when no node takes it --, so do not leave them apart for long. Changing the admin credential likewise: edit it and restart the control plane; tenant credentials are replaced through `cowctl credential` (issue a new one, revoke the old one), without restarts.
 
 ## 9. Upgrades and draining
+
+**Planning for 0.7.0.** Export any usage you need from the existing cluster first. There is no
+in-place upgrade or conversion of a 0.6 bucket. Use [fresh setup](#fresh-setup-for-07) and new node
+directories. Discard provisional integration buckets before switching to the final format.
 
 **From 0.6.3 to 0.6.4, upgrade the cluster as a whole.** Drain and stop all old nodes before starting
 any 0.6.4 node. The durable log now uses its own peer sessions. A node that logs
@@ -1099,11 +1195,11 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 
 | Symptom | Cause and remedy |
 | --- | --- |
-| `up --wait` reports `init` failed | `docker compose logs init`: object storage did not pass the self-check within two minutes (for example a full disk, or this machine's clock against the store's `Date`), or the cluster's marker could not be written; `down -v` and start again |
+| `up --wait` reports `init` failed | `docker compose logs init`: object storage did not pass the self-check within two minutes (for example a full disk, or this machine's clock against the store's `Date`), or the cluster's marker could not be written. Preserve the volumes while investigating. For 0.7 follow [setup recovery](#fresh-setup-for-07) |
 | The control plane refuses to start with `set control.adminCredential or COWORKERD_ADMIN_CREDENTIAL` | No admin credential: compose's `secrets` step generates it; on bare metal see "The control plane" in section 4 |
 | `cowctl` reports `UNAUTHORIZED` / `FORBIDDEN` | The credential is wrong, revoked or expired / its scope is not enough (a tenant credential acts only on its own tenant; `tenant` (except reading its own record), `credential create` and `credential list`, `node` and `usage --all` need the admin credential), see [error codes](errors.md) |
-| A node or the control plane refuses to start: `the bucket ... holds no cluster/format/1` | The bucket is not a cluster's yet, or it is the wrong bucket: compose's `init` writes the marker; on bare metal `coworkerd-apiserver tool init` ("A new cluster's bucket" in section 4) |
-| A node refuses to start: `no compatible cluster/format/do-root-1` | Run `coworkerd-apiserver tool init` with the deployment identity. It adds the root format marker only when `do/` is empty; a bucket with old Durable Object data requires a new bucket. |
+| In 0.6.4 a node or the control plane refuses to start: `the bucket ... holds no cluster/format/1` | The bucket is not a cluster's yet, or it is the wrong bucket: compose's `init` writes the marker; on bare metal `coworkerd-apiserver tool init` ("A new cluster's bucket" in section 4) |
+| In 0.6.4 a node refuses to start: `no compatible cluster/format/do-root-1` | Run `coworkerd-apiserver tool init` with the deployment identity. It adds the root format marker only when `do/` is empty; a bucket with old Durable Object data requires a new bucket. |
 | A running node drains with `durable-root-changed` and exits with code 3 | Two full reads confirmed a change to a recognized Durable Object format after startup. This check also applies to nodes using store-backed deployment with Durable Objects disabled. Restart with a node release that supports the bucket's current format. Nodes recheck on the membership heartbeat interval and before taking ownership or publishing recovery history. If the marker cannot be read, those operations can be retried after the store recovers. |
 | A node refuses to start: `old-format Durable Object files without a format marker` | Use a new local data directory. An empty `<stack>/do/` is initialized automatically; existing unmarked files are never migrated or removed. |
 | `init`'s contract line or `check storage` reports `"conditionalPutAtomic":false` | The store's create-if-absent does not hold under concurrency (observed on SeaweedFS 3.97). Use a verified store, such as the pinned 4.48. Until then run one desired-state writer only; Durable Objects are unavailable |
