@@ -59,7 +59,7 @@ void roundTrip(const Revision& edit, const VersionPin& pin) {
   std::map<std::string, CodeObject> contents;
   for (const auto& object: edit.content) {
     auto name = key(object.key);
-    check(name.starts_with("tenants/" + m.tenantId + "/") && ObjectStore::stateKey(name, false),
+    check(name.starts_with(tenantPrefix(m.tenantId)) && ObjectStore::stateKey(name, false),
         "unscoped object");
     check(contents.emplace(name, object).second, "duplicate object");
     check(verifyContent(object), "invalid object bytes");
@@ -78,7 +78,7 @@ void roundTrip(const Revision& edit, const VersionPin& pin) {
 
 // Read the same on-disk format as the launchers. The conversion outlives
 // this directory. The other files must never appear in the proposal.
-DeploymentVersion unpack(bool single) {
+DeploymentVersion unpack(bool single, std::string packageName = "first.json") {
   auto pattern = (fs::temp_directory_path() / "deployment-input-XXXXXX").string();
   check(mkdtemp(pattern.data()) != nullptr, "temporary directory");
   fs::path dir(pattern);
@@ -96,9 +96,10 @@ DeploymentVersion unpack(bool single) {
     auto other = deploymentSha256(bytes);
     auto raw = packageJson({{"main.js", "esm", hash, source.size()}, {"data.bin", "data", other, bytes.size()}},
         {{"/logo", other, "image/png", bytes.size()}});
-    std::ofstream(root / "package.json") << raw;
+    std::ofstream(root / packageName) << raw;
     hash = deploymentSha256(raw);
-    extra = R"(,"format":"v2","compatibilityDate":"2025-01-01","assets":{"notFoundHandling":"none"},)"
+    extra = R"(,"packagePath":"app/v1/)" + packageName +
+        R"(","format":"v2","compatibilityDate":"2025-01-01","assets":{"notFoundHandling":"none"},)"
         R"("bindings":[{"name":"FILES","assets":true},{"name":"API","workerId":"backend"}],)"
         R"("secrets":["SIGNING_KEY"],"variables":[{"name":"ENV","type":"text","value":"blue"}])";
   }
@@ -108,6 +109,7 @@ DeploymentVersion unpack(bool single) {
   auto input = readDeploymentManifest(dir / "manifest.json", "org");
   auto files = readDeploymentCode(input, dir);
   auto& original = *input.versions.at("org/app@v1");
+  if (!single) check(original.packagePath == root / packageName, "explicit package path missing");
   files.objects.emplace("modules/" + std::string(64, 'f'), "not reachable");
   auto result = DeploymentVersion::prepare("org", "app", "v1", original, files);
   check(result.pin().contentHash != hash && result.pin().definitionHash != original.definitionHash,
@@ -129,6 +131,8 @@ void fromFiles() {
           package.modules[0].sha256 == deploymentSha256("export default {};") && package.assets.empty(),
           "single file did not become a module");
     } else {
+      auto other = unpack(false, "second.json");
+      check(other.definition().packagePath.empty() && other.pin() == prepared.pin(), "package path affected identity");
       check(v.assets && v.assetsBinding() && v.bindings.at(0).workerId == "org/backend" &&
           v.secrets.at(0) == "SIGNING_KEY" && v.variables.at(0).value == "blue", "definition fields lost");
       check(package.modules.size() == 2 && package.assets.size() == 1 && package.assets.at(0).path == "/logo" &&
@@ -141,10 +145,10 @@ struct Package {
   VersionDefinition source;
   DeploymentCode files;
   PackageContents directory;
-  std::string data = "abc";
+  std::string data;
   std::string digest = deploymentSha256(data);
 
-  Package() {
+  explicit Package(std::string bytes = "abc"): data(std::move(bytes)) {
     source.workerId = "org/app";
     source.versionId = "v1";
     source.format = "v2";
@@ -211,6 +215,72 @@ void assets() {
   check(std::holds_alternative<Revision>(script.propose(base, {})), "tool billed a nonexistent archive");
 }
 
+void settings() {
+  Package p;
+  auto& v = p.source;
+  v.compatibilityFlags = {"nodejs_compat"};
+  v.bindings = {{"API", "org/backend", "fetchApi"}, {"FILES", "", "", true}};
+  v.assetsRunWorkerFirstRules = {"/images/*", "!/images/public/*"};
+  v.durableObjects = {{"CART", "Cart", ""}, {"DB", DATABASE_CLASS_NAME, "orders"}};
+  v.declaredClasses = {"Cart"};
+  v.deletedClasses = {"Archive"};
+  v.renamedClasses = {{"Shop", "Basket"}, {"Basket", "Cart"}};
+  v.subrequestLimit = 17;
+  auto input = p.make();
+  auto edit = stage(input, tenant());
+  auto decoded = readDefinition(edit.content.back());
+  auto expected = v;
+  expected.contentHash = input.pin().contentHash;
+  check(definitionEncoding(decoded) == definitionEncoding(expected) &&
+      definitionEncoding(input.definition()) == definitionEncoding(expected), "stored Worker settings changed");
+}
+
+void labels() {
+  auto prepare = [](std::string worker, std::string label, std::string bytes) {
+    Package p(std::move(bytes));
+    p.source.workerId = "org/" + worker;
+    p.source.versionId = label;
+    p.bind(packageJson(p.directory));
+    return DeploymentVersion::prepare("org", worker, label, p.source, p.files);
+  };
+  auto first = prepare("app", "v1", "abc");
+  auto second = prepare("app", "v2", "abc");
+  auto other = prepare("web", "v1", "abc");
+  check(first.pin().contentHash == second.pin().contentHash && first.pin().contentHash == other.pin().contentHash &&
+      std::set{first.pin().definitionHash, second.pin().definitionHash, other.pin().definitionHash}.size() == 3,
+      "Worker or label missing from definition identity");
+
+  auto base = stage(first, tenant()).manifest;
+  ++base.revision;
+  const auto uploaded = base.revision;
+  auto& app = base.workers.at("app");
+  app.active = ManifestPointer{"v1", first.pin().definitionHash, WorkerLimits{51}};
+  app.routes = {{"*", "/org/"}};
+  app.secrets["TOKEN"] = {std::string(12, 'a'), {std::string(16, 'A'), std::string(24, 'A'), 12}};
+  app.namespaces["Cart"] = {std::string(64, 'c'), uploaded, "active", 1024};
+
+  auto add = [&](const std::string& worker, const std::string& label, const DeploymentVersion& input) {
+    auto proposed = stage(input, base);
+    auto expected = base;
+    expected.workers[worker].versions[label] = {input.pin().definitionHash, base.revision + 1};
+    check(proposed.manifest == expected, "upload changed more than the requested version");
+    auto& next = proposed.manifest;
+    ++next.revision;
+    base = decodeManifest(encodeManifest(next, {}), next.tenantId, next.revision);
+  };
+  add("app", "v2", second);
+  add("web", "v1", other);
+  base.workers.at("app").versions.erase("v2");
+  ++base.revision;
+  auto replacement = prepare("app", "v2", "xyz");
+  check(replacement.pin().contentHash != second.pin().contentHash &&
+      replacement.pin().definitionHash != second.pin().definitionHash, "removed label retained old content");
+  add("app", "v2", replacement);
+  auto retry = stage(first, base);
+  check(retry.manifest == base && retry.manifest.workers.at("app").versions.at("v1").uploadedRevision == uploaded,
+      "later retry moved the first upload");
+}
+
 void identity() {
   Package p;
   auto first = p.make();
@@ -240,6 +310,23 @@ void identity() {
   p.make();
   p.source.subrequestLimit = 42;
   refused([&] { p.prepare(); }, "ignored input definition digest");
+}
+
+void jsonAliases() {
+  // Canonical directory order decides which use of the bytes comes first.
+  for (auto name: {"bad.json", "z.json"}) {
+    Package p;
+    p.directory.modules.push_back({name, "json", p.digest, p.data.size()});
+    refused([&] { p.make(); }, "invalid JSON module aliased to existing bytes");
+
+    Package valid("123");
+    valid.directory.modules.push_back({name, "json", valid.digest, valid.data.size()});
+    auto input = valid.make();
+    auto edit = stage(input, tenant());
+    roundTrip(edit, input.pin());
+    check(edit.content.size() == 3 && readDirectory(edit.content[1]).modules.size() == 2,
+        "valid JSON alias lost or duplicated");
+  }
 }
 
 void corrupt() {
@@ -280,8 +367,6 @@ void corrupt() {
   p.directory.modules[0].type = "cjs";
   auto cjs = p.make();
   roundTrip(stage(cjs, tenant()), cjs.pin());
-  p.directory.modules.push_back({"bad.json", "json", p.digest, 3});
-  refused([&] { p.make(); }, "invalid JSON module aliased to existing bytes");
 
   p.source.format = "v1";
   p.source.assets = false;
@@ -295,6 +380,52 @@ void corrupt() {
   p.source.compatibilityDate = "invalid";
   p.source.definitionHash = deploymentSha256(definitionEncoding(p.source));
   refused([&] { p.prepare(); }, "stored single-file settings unusable");
+}
+
+void singleFileLimit() {
+  constexpr size_t limit = 10 * 1024 * 1024;
+  auto prepare = [](size_t size) {
+    std::string bytes(size, ' ');
+    VersionDefinition source;
+    source.workerId = "org/app";
+    source.versionId = "v1";
+    source.mainModule = "main.js";
+    source.compatibilityDate = "2025-01-01";
+    source.contentHash = deploymentSha256(bytes);
+    source.definitionHash = deploymentSha256(definitionEncoding(source));
+    DeploymentCode files;
+    files.objects.emplace("bundles/" + source.contentHash, std::move(bytes));
+    return DeploymentVersion::prepare("org", "app", "v1", source, files);
+  };
+  check(stage(prepare(limit), tenant()).content.at(0).bytes.size() == limit, "lost exact-limit bundle");
+  try {
+    prepare(limit + 1);
+  } catch (const kj::Exception& error) {
+    check(error.getDescription().contains("single-file code exceeds 10 MiB"), "size checked only at packaging");
+    return;
+  }
+  throw std::runtime_error("accepted oversized bundle");
+}
+
+void emptyModules() {
+  // The tool has no archive length. Each name survives even when the
+  // entire directory accounts for zero uncompressed bytes of code.
+  Package p("");
+  p.source.assets = false;
+  p.source.assetsNotFoundHandling.clear();
+  p.directory.assets.clear();
+  constexpr size_t count = 100000;
+  p.directory.modules.reserve(count);
+  for (size_t i = 1; i < count; ++i)
+    p.directory.modules.push_back({std::to_string(i), "data", p.digest, 0});
+  p.bind(packageJson(std::move(p.directory.modules)));
+  auto input = p.prepare();
+  auto edit = std::get<Revision>(input.propose(tenant(), {}));
+  check(edit.content.size() == 3 && edit.content[0].bytes.empty() && edit.content[0].key.hash == p.digest,
+      "empty modules did not share one leaf");
+  auto stored = readDirectory(edit.content[1]);
+  check(stored.modules.size() == count && packageJson(stored) == p.files.objects.at("packages/" + p.source.contentHash),
+      "large directory changed");
 }
 
 void compete() {
@@ -333,9 +464,11 @@ void compete() {
   recomputed.workers.erase("app");
   check(recomputed == lowered, "lost concurrent changes");
 
-  winner.readOnly = true;
-  refused([&] { stage(input, winner); }, "ignored unknown features");
-  winner.readOnly = false;
+  auto bytes = encodeManifest(winner, {});
+  bytes.insert(1, R"("future":true,)");
+  auto extended = decodeManifest(bytes, winner.tenantId, winner.revision);
+  check(extended.readOnly, "decoder did not record a skipped field");
+  refused([&] { stage(input, extended); }, "rewrote a manifest with a skipped field");
   winner.status = "deleting";
   refused([&] { stage(input, winner); }, "edited deleting tenant", true);
   winner.status = "active";
@@ -350,7 +483,12 @@ void compete() {
 int main() {
   fromFiles();
   assets();
+  settings();
+  labels();
   identity();
+  jsonAliases();
   corrupt();
   compete();
+  singleFileLimit();
+  emptyModules();
 }

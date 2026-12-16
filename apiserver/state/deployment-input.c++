@@ -40,6 +40,8 @@ DeploymentVersion DeploymentVersion::prepare(const std::string& tenant, const st
   PackageContents directory;
   if (source.format == "v1") {
     const auto& bytes = localFile(files, "bundles/", source.contentHash);
+    // Apply readPackage's uncompressed code limit before copying the bundle.
+    KJ_REQUIRE(bytes.size() <= 10 * 1024 * 1024, "single-file code exceeds 10 MiB");
     auto script = state::module(tenant, bytes);
     KJ_REQUIRE(script.key.hash == source.contentHash, "single-file code hash mismatch");
     directory.modules.push_back({source.mainModule, "esm", script.key.hash, bytes.size()});
