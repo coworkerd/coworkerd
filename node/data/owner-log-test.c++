@@ -512,6 +512,8 @@ void drain(kj::WaitScope& wait) {
     disk.holdRegistration = true;
     disk.budget = makeNodeUploadBudget(2 * recordSize);
     auto log = makeLog(disk, record(2), facet);
+    std::vector<uint64_t> covered;
+    auto watch = log.observeConfirmed(facet, first, [&](uint64_t n) { covered.push_back(n); });
     auto a = append(log, writePage());
     auto b = append(log, writePage('b'));
     disk.land(0, wait);
@@ -530,6 +532,7 @@ void drain(kj::WaitScope& wait) {
     if (expire) ++disk.membershipEpoch;
     log.uploaded(file(facet, first, 2));
     KJ_REQUIRE(log.drained() == !expire);
+    KJ_REQUIRE((expire ? covered.empty() : covered == std::vector<uint64_t>{2}));
     KJ_REQUIRE(bool(disk.budget->reserve(root, nextTerm, 2 * recordSize)) == !expire);
     KJ_REQUIRE(log.unuploaded(0, 2).empty() == !expire);
   }
@@ -3753,9 +3756,18 @@ void inspectLateConfirmation(kj::WaitScope& wait) {
   };
   auto pending = sample();
   KJ_REQUIRE(pending.databases == 1 && pending.heldBytes == 8192);
+  // An unrelated ledger cannot bind or replace a live observer. Once
+  // detached, it must never be called by the original log's late vote.
+  bool called = false;
+  auto observe = [&](uint64_t) { called = true; };
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)log.observeConfirmed(facet, first, observe); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)log.observeConfirmed(root, nextTerm, observe); }) != kj::none);
+  auto watch = log.observeConfirmed(root, first, observe);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { (void)log.observeConfirmed(root, first, observe); }) != kj::none);
+  watch.reset();
   ack(log, "p", 2);
   auto settled = sample();
-  KJ_REQUIRE(!log.pending().count && !settled.databases && !settled.heldBytes &&
+  KJ_REQUIRE(!called && !log.pending().count && !settled.databases && !settled.heldBytes &&
       history.writesPending() && log.unuploaded(0, 1).size() == 1, "late answer must settle the sample");
   KJ_REQUIRE(kj::runCatchingExceptions([&] { log.confirmedThrough(facet, first); }) != kj::none);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { log.confirmedThrough(root, nextTerm); }) != kj::none);

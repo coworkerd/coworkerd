@@ -29,8 +29,15 @@ kj::Own<WriterFrames> WriterFrames::bind(NodeImage& image, ShipperOpen open, Own
     KJ_REQUIRE(image.image->reused == p && p.through == base.through &&
         p.checksum == image.image->history.checksum(), "WAL does not cover the opening image");
   }
-  auto receiver = kj::heap<WriterFrames>(std::move(open), writes, history, sizes, owner,
+  auto receiver = kj::heap<WriterFrames>(std::move(open), writes, history, owner,
       image.writerCurrent, image.ownerCurrent, *image.delivered);
+  // A timeout can destroy this receiver before a cumulative partner
+  // answer arrives. Follow the original log for the ledger's lifetime.
+  writes.confirmations = owner.observeConfirmed(db, base.term, [&history, &sizes](uint64_t through) {
+    const auto& end = history.current();
+    KJ_REQUIRE(history.confirmed(end.database, end.term, through), "stale size history");
+    sizes.sizeChanged(history);
+  });
   *image.writerBound = true;
   return receiver;
 }
@@ -119,12 +126,7 @@ kj::Promise<WriterFrames::Reply> WriterFrames::deliver(std::string body, uint64_
     // The owner has already assigned the number and owns the flush.
     // A lost reply cannot release its charge or rewind a following batch.
     ++through;
-    if (status == Confirmation::NOT_CONFIRMED || !current()) {
-      result = Confirmation::NOT_CONFIRMED;
-      continue;
-    }
-    KJ_REQUIRE(history.confirmed(open.db, history.current().term, through), "stale size history");
-    sizes.sizeChanged(history);
+    if (status == Confirmation::NOT_CONFIRMED || !current()) result = Confirmation::NOT_CONFIRMED;
   }
   ready = true;
   if (result == Confirmation::NOT_CONFIRMED) co_return Reply{request, result};
