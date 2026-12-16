@@ -768,11 +768,11 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
     auto mode = retry ? Preparation::RETRY : Preparation::FRESH;
     for (;;) {
       auto start = s.storage.monotonicMs();
-      // During tenant deletion the purge owner can only remove the
-      // verified id. This shrinks the mark even at a revision digit
-      // boundary, without adding versions or routes.
+      // After purge the owner can only remove the verified id. Even
+      // in an active tenant this shrinks the manifest without adding
+      // versions or routes. Encoding still reserves the tenant mark.
       auto readBudget = s.storage.manifestReadBudget();
-      auto attemptLimits = base.status == "deleting" && std::holds_alternative<Registration>(operation)
+      auto attemptLimits = std::holds_alternative<Registration>(operation)
           ? state::ManifestLimits{readBudget}
           : tenantWriteLimits(base, proposal.manifest, s.limits, readBudget);
       auto added = co_await stage(s.storage, s.graph, base, proposal, attemptLimits);

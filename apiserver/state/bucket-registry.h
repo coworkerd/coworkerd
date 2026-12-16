@@ -78,7 +78,7 @@ public:
         auto mark = state::decodeNamespaceDeletion(response.bytes);
         requireStorage(mark && mark->namespaceId == name->namespaceId, "namespace mark mismatch");
         namespaces.noticeDeletion(name->namespaceId);
-        co_await state::sweepNamespace(namespaces, *mark, now, keep);
+        co_await namespaces.retire(*mark, now, keep);
       }
       token = std::move(page.nextToken);
     } while (!token.empty());

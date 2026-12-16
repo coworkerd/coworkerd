@@ -107,24 +107,36 @@ private:
     return nullptr;
   }
 
-  struct Candidate {
-    const std::string& id;
-    bool mismatch = false, deferred = false;
-  };
-  Candidate* candidate = nullptr;
+  bool* deferSystem = nullptr;
 
-  // OrphanSweep owns its immutable id. Validate it on the very first
-  // read, before retaining a recovery binding for a different id.
 public:
   kj::Promise<std::optional<Record>> registration(std::string id) override {
-    if (candidate && candidate->id != id) {
-      candidate->mismatch = true;
-      KJ_FAIL_REQUIRE("wrong orphan candidate");
-    }
-    return Base::registration(std::move(id));
+    return preflight(Base::registration(std::move(id)));
+  }
+
+  kj::Promise<bool> deleted(std::string id) override {
+    return preflight(Base::deleted(std::move(id)));
   }
 
 private:
+  // Retrying deleteNamespace starts at the registration and deletion
+  // checks, before the tenant writer gets a chance to resolve its PUT.
+  template <typename T>
+  kj::Promise<T> preflight(kj::Promise<T> read) {
+    try {
+      co_return co_await read;
+    } catch (kj::Exception& error) {
+      if (pending) {
+        const auto& attempt = (pending->release || pending->marked) ? pending->release : pending->mark;
+        if (attempt) {
+          const auto& m = attempt->revision.manifest;
+          state::markTenantRevisionUnknown(error, {m.tenantId, m.revision});
+        }
+      }
+      throw;
+    }
+  }
+
   kj::Promise<bool> toolPending(const Record& record) {
     if (record.tenantId != "default" || io.role == state::MemberFeatures::TOOL) co_return false;
     auto head = co_await tenants.read(record.tenantId);
@@ -245,8 +257,8 @@ private:
   kj::Promise<void> announceDeletion(Record record) override {
     // The tool could have introduced and marked this id since discovery.
     // Recheck after seeing the mark and before any notice, stop or purge.
-    if (candidate && (co_await toolPending(record))) {
-      candidate->deferred = true;
+    if (deferSystem && (co_await toolPending(record))) {
+      *deferSystem = true;
       failConflict("tool still owns the system mapping");
     }
     auto& work = bind(record);
@@ -288,7 +300,7 @@ private:
 
   kj::Promise<bool> permanentlyDeleted(std::string id) override {
     requireResolved();
-    bool deleted = co_await io.storage.deleted(id);
+    bool deleted = co_await preflight(io.storage.deleted(id));
     if (deleted && pending && pending->record.tenantId == id && pending->step == Step::PURGED)
       pending.reset();  // §6.3 replaces the release, even with no manifest.
     co_return deleted;
@@ -300,6 +312,14 @@ private:
     repairRelease = true;
     KJ_DEFER(repairRelease = false);
     co_await state::deleteNamespace(*this, std::move(record), started);
+  }
+
+  // Retirement removes the last registration from which another writer
+  // could identify the tenant. Finish step 5 publication before that.
+  kj::Promise<void> retire(state::NamespaceDeletion mark, uint64_t now, uint64_t keep) {
+    repairRelease = true;
+    KJ_DEFER(repairRelease = false);
+    co_await state::sweepNamespace(*this, std::move(mark), now, keep);
   }
 
   kj::Promise<void> removeFromManifest(Record record) override {

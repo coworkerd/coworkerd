@@ -77,7 +77,7 @@ public:
         auto record = co_await names.registration(mark.namespaceId);
         if (record && (co_await names.toolPending(*record))) co_return;
       }
-      co_await state::sweepNamespace(names, mark, Writer::nowUnixMs(), keep);
+      co_await names.retire(mark, Writer::nowUnixMs(), keep);
     });
   }
 
@@ -87,18 +87,14 @@ public:
   kj::Promise<bool> runOrphan(std::string id, state::OrphanSweep& sweep, state::OrphanChecks& checks,
       uint64_t ageMs, uint64_t windowMs) {
     KJ_REQUIRE(!pending, "resume the interrupted orphan first");
+    // The release can verify other registrations in the same manifest.
+    // Bind only the sweep's own id, before even the first writer check.
+    KJ_REQUIRE(sweep.namespaceId() == id, "wrong orphan candidate");
     pending.emplace(std::move(id), writer.take());
     busy = true;
     KJ_DEFER(busy = false);
     co_await writer.storage.checkWriter();
-    typename Names::Candidate candidate{pending->id};
-    bool removed;
-    try {
-      removed = co_await sweepCandidate(candidate, sweep, checks, ageMs, windowMs);
-    } catch (const kj::Exception&) {
-      if (candidate.mismatch) pending.reset();
-      throw;
-    }
+    bool removed = co_await sweepCandidate(sweep, checks, ageMs, windowMs);
     writer.requireReady();
     writer.idle.push_back(kj::mv(pending->stream));
     pending.reset();
@@ -162,14 +158,15 @@ private:
     }
   };
 
-  kj::Promise<bool> sweepCandidate(typename Names::Candidate& candidate, state::OrphanSweep& sweep,
-      state::OrphanChecks& checks, uint64_t ageMs, uint64_t windowMs) {
+  kj::Promise<bool> sweepCandidate(state::OrphanSweep& sweep, state::OrphanChecks& checks,
+      uint64_t ageMs, uint64_t windowMs) {
     auto& names = pending->stream->names;
-    names.candidate = &candidate;
+    bool deferred = false;
+    names.deferSystem = &deferred;
     Window window(checks);
     bool expired = false;
     KJ_DEFER({
-      names.candidate = nullptr;
+      names.deferSystem = nullptr;
       names.io.beforeCreate = {};
     });
     names.io.beforeCreate = [&] {
@@ -182,7 +179,7 @@ private:
       try {
         co_return co_await sweep.run(names, window, ageMs, windowMs);
       } catch (const kj::Exception&) {
-        if (candidate.deferred) co_return false;
+        if (deferred) co_return false;
         if (!expired) throw;
       }
     }

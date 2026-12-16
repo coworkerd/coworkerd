@@ -157,6 +157,7 @@ public:
 class OrphanSweep {
 public:
   explicit OrphanSweep(std::string namespaceId): id(std::move(namespaceId)) {}
+  const std::string& namespaceId() const { return id; }
   kj::Promise<bool> run(NamespaceStore&, OrphanChecks&, uint64_t sweepAgeMs, uint64_t windowMs);
 
 private:

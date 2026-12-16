@@ -1,4 +1,5 @@
 #include "bucket-removal.h"
+#include "bucket-maintenance.h"
 #include "bucket-test-support.h"
 #include "restore-reservation.h"
 
@@ -87,19 +88,21 @@ void attemptedRevision(kj::WaitScope& wait) {
     }
   }
 
-  {
+  for (uint64_t revision: {2, 3}) {
     Removal r(wait);
     auto& o = r.o;
-    auto proposal = key(ManifestKey{"a", 2});
+    auto proposal = key(ManifestKey{"a", revision});
     o.beforeCreate = [&](auto k) { if (k == proposal) loseWrite(); };
     failed(wait, deleteNamespace(r.rig.names, database, 30));
-    o.beforeRead = [](auto k) {
-      if (k == key(TenantIdKey{"a", false})) failStorage("registration interrupted");
-    };
-    auto error = failed(wait, deleteNamespace(r.rig.names, database, 30));
-    auto attempt = tenantWriteAttempt(error);
-    check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == "a" &&
-        attempt->revision == 2 && o.count("write " + proposal) == 1, "forgot unresolved attempt");
+    for (const auto& interrupted: {reg, mark, key(TenantIdKey{"a", false})}) {
+      o.beforeRead = [&](auto k) { if (k == interrupted) failStorage("interrupted confirmation"); };
+      auto error = failed(wait, deleteNamespace(r.rig.names, database, 30));
+      auto attempt = tenantWriteAttempt(error);
+      check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == "a" &&
+          attempt->revision == revision && o.count("write " + proposal) == 1,
+          "forgot unresolved attempt on retry");
+    }
+    o.beforeRead = {};
   }
 
   {
@@ -145,7 +148,7 @@ bool announced(const Objects& o, const std::string& id) {
 }
 
 void quotaAfterPurge(kj::WaitScope& wait) {
-  for (unsigned path: {0, 1, 2}) {
+  for (unsigned path: {0, 1, 2, 3}) {
     Removal r(wait);
     auto& o = r.o;
     auto full = o.revision(1);
@@ -196,8 +199,22 @@ void quotaAfterPurge(kj::WaitScope& wait) {
       auto error = failed(wait, r.remove.resumeNamespace(cls));
       check(isWriteOutcomeUnknown(error) && decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 2,
           "expected lost release with stale hint");
+      if (path == 3) {
+        BucketRemoval interrupted(r.api);
+        failed(wait, interrupted.retireNamespace({cls, 30}, 10, 20, 30));
+        check(o.data.contains(key(NamespaceKey{cls, false})) && o.data.contains(key(NamespaceKey{cls, true})),
+            "lost retirement evidence during publication");
+      }
       o.failHint = 0;
-      if (path == 2) {
+      if (path >= 2) {
+        if (path == 3) {
+          BucketRemoval another(r.api);
+          another.retireNamespace({cls, 30}, 10, 20, 30).wait(wait);
+          check(!o.data.contains(key(NamespaceKey{cls, false})) &&
+              !o.data.contains(key(NamespaceKey{cls, true})) &&
+              decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 3,
+              "retired registration before release publication");
+        }
         r.remove.removeNamespace("a", Record::CLASS, cls).wait(wait);
         bool published = false;
         for (auto& [k, v]: o.data) {
@@ -254,17 +271,25 @@ void activeBudget(kj::WaitScope& wait) {
         ManifestLimits{}.encodedBytes, [] { return true; }, [](Record) -> kj::Promise<void> { co_return; }});
     lowered.check().wait(wait);
     BucketRemoval removal(lowered);
-    auto error = failed(wait, removal.removeNamespace("a", Record::DATABASE, db, 30));
-    auto refusal = tenantRefusal(error);
-    check(refusal && refusal->status == 413 && refusal->code == "MANIFEST_TOO_LARGE" &&
-        !o.data.contains(key(ManifestKey{"a", current.revision + 1})) &&
-        o.data.contains(mark) == afterPurge && o.data.contains(dataKey) != afterPurge &&
-        o.uploads.empty() == afterPurge && lowered.read("a").wait(wait) == current,
-        "lowered limit did not preserve the mapping");
-    r.remove.removeNamespace("a", Record::DATABASE, db, 30).wait(wait);
-    check(o.revision(3).databases.empty() && o.revision(3).status == "active" &&
-        o.revision(3).workers == current.workers && o.uploads.empty() &&
-        !o.data.contains(dataKey), "restoring write budget did not release the slot");
+    if (afterPurge) {
+      removal.removeNamespace("a", Record::DATABASE, db, 30).wait(wait);
+    } else {
+      auto error = failed(wait, removal.removeNamespace("a", Record::DATABASE, db, 30));
+      auto refusal = tenantRefusal(error);
+      check(refusal && refusal->status == 413 && refusal->code == "MANIFEST_TOO_LARGE" &&
+          !o.data.contains(key(ManifestKey{"a", 2})) && !o.data.contains(mark) && o.data.contains(dataKey) &&
+          !o.uploads.empty() && lowered.read("a").wait(wait) == current, "relaxed the initial mark");
+      r.remove.removeNamespace("a", Record::DATABASE, db, 30).wait(wait);
+    }
+    auto released = o.revision(3);
+    smaller.revision = 3;
+    smaller.writer = released.writer;
+    smaller.computation = released.computation;
+    check(released == smaller && encodedManifestSize(released) > budget && o.uploads.empty() &&
+        !o.data.contains(dataKey), "release changed unrelated fields or missed the write limit");
+    markTenantDeleting(released);
+    ++released.revision;
+    check(encodedManifestSize(released) <= ManifestLimits{}.encodedBytes, "lost tenant deletion reserve");
   }
 }
 
@@ -405,7 +430,13 @@ void retirement(kj::WaitScope& wait) {
 // store clock and do not depend on how fast the process runs.
 struct Checks final: OrphanChecks {
   Removal& r;
-  explicit Checks(Removal& r): r(r) {}
+  struct Reports {
+    void reportMissing(std::string, std::string, std::string, CodeKey) { KJ_UNREACHABLE; }
+    void reportUnreferenced(CodeKey, uint64_t) { KJ_UNREACHABLE; }
+    void reportDeleted(std::string, std::string) { KJ_UNREACHABLE; }
+  } reports;
+  BucketMaintenance<Objects, Reports> maintenance;
+  explicit Checks(Removal& r): r(r), maintenance(r.rig.names, reports, 10) {}
   uint64_t clock = 10, age = 200;
   uint64_t monotonicMs() const override { return clock; }
   uint64_t nowUnixMs() const override { return 30; }
@@ -419,9 +450,62 @@ struct Checks final: OrphanChecks {
     co_return !(co_await r.rig.names.hasDataOrUploads(id));
   }
   kj::Promise<bool> retainedReferences(std::string id) override {
-    co_return id == db || id == cls;
+    return maintenance.retainedReferences(std::move(id));
   }
 };
+
+void pendingBudget(kj::WaitScope& wait) {
+  for (bool interrupted: {false, true}) {
+    Removal r(wait);
+    Checks checks(r);
+    auto& o = r.o;
+    auto mapped = o.revision(1);
+    auto empty = mapped;
+    empty.databases.clear();
+    o.seed(empty);
+    BucketWriter<Objects> api(o, o.marker, o.local, {"entry.test", {encodedManifestSize(empty) - 1},
+        60000, ManifestLimits{}.encodedBytes, [] { return true; }, [](Record) -> kj::Promise<void> {
+      co_return;
+    }});
+    api.check().wait(wait);
+    BucketRemoval low(api);
+    OrphanSweep x(db);
+    auto sweep = [&] { return low.runOrphan(db, x, checks, 100, 10); };
+    check(!sweep().wait(wait), "missing first observation");
+    if (interrupted) {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      o.checkingFeatures = &gate.promise;
+      auto task = sweep();
+      check(!task.poll(wait) && low.pendingNamespace() == db, "candidate not suspended");
+    }
+
+    // A writer with the original budget wins introduction and gets as
+    // far as the mark. Recovery must verify the neighboring class too.
+    mapped.revision = 2;
+    mapped.databases["db"] = {{db, 2, "active", 1024}, {}};
+    o.seed(mapped);
+    o.failAbort = true;
+    failed(wait, r.remove.removeNamespace("a", Record::DATABASE, db, 30));
+    o.failAbort = false;
+    auto prior = o.count("get " + key(NamespaceKey{cls, false}));
+    if (interrupted) low.resumePending().wait(wait);
+    else check(sweep().wait(wait), "orphan sweep did not finish the mapped deletion");
+    check(!low.pendingNamespace() && o.revision(4).databases.empty() &&
+        o.revision(4).workers == mapped.workers && o.uploads.empty() &&
+        o.count("get " + key(NamespaceKey{cls, false})) > prior, "left a charged or pinned orphan");
+
+    empty.tenantId = "b";
+    empty.workers.clear();
+    o.seed(empty);
+    o.data[key(TenantIdKey{"b", false})] = encodeRegistration(TenantRegistration{"b", 1});
+    o.add({other, "b", Record::DATABASE, 1024, 1});
+    o.data[key(NamespaceKey{other, true})] = encodeDeletion(NamespaceDeletion{other, 10});
+    o.uploads[snapshot(other)] = "part";
+    OrphanSweep y(other);
+    check(low.runOrphan(other, y, checks, 100, 10).wait(wait) && o.uploads.empty(),
+        "active tenant budget blocked another owner");
+  }
+}
 
 void dispatchWindow(kj::WaitScope& wait) {
   for (bool retire: {false, true}) {
@@ -629,33 +713,44 @@ void independentRequests(kj::WaitScope& wait) {
   check(!o.data.contains(mark) && !o.count("stop " + db) && o.revision(1) == m,
       "recovery marked a restoring database");
 
+  const std::string orphan(64, 'e');
   o.add({other, "a", Record::DATABASE, 1024, 1});
-  OrphanSweep sweep(other);
-  auto run = [&] { return r.remove.runOrphan(other, sweep, checks, 100, 10); };
-  failed(wait, r.remove.runOrphan(db, sweep, checks, 100, 10));
+  check(checks.retainedReferences(other).wait(wait), "missed the restore source");
+  o.add({orphan, "a", Record::DATABASE, 1024, 1});
+  OrphanSweep sweep(orphan);
+  auto run = [&] { return r.remove.runOrphan(orphan, sweep, checks, 100, 10); };
+  {
+    auto pause = kj::newPromiseAndFulfiller<void>();
+    o.checkingFeatures = &pause.promise;
+    auto mismatch = r.remove.runOrphan(db, sweep, checks, 100, 10);
+    check(mismatch.poll(wait) && !r.remove.pendingNamespace() && o.checkingFeatures,
+        "bound the wrong orphan before checking its id");
+    failed(wait, kj::mv(mismatch));
+    o.checkingFeatures = nullptr;
+  }
   check(!r.remove.pendingNamespace() && !run().wait(wait), "accepted a mismatched sweep");
   m.revision = 2;
   o.seed(m);
-  auto name = key(NamespaceKey{other, true});
+  auto name = key(NamespaceKey{orphan, true});
   auto gate = kj::newPromiseAndFulfiller<void>();
   o.onUploads = [&] { o.checkingFeatures = &gate.promise; };
   auto pending = run();
   check(!pending.poll(wait) && !o.checkingFeatures, "orphan check did not wait");
   o.onUploads = {};
   r.remove.removeNamespace("a", Record::CLASS, cls).wait(wait);
-  check(!o.data.contains(name) && r.remove.pendingNamespace() == other &&
+  check(!o.data.contains(name) && r.remove.pendingNamespace() == orphan &&
       o.revision(4).workers.at("worker").namespaces.empty(), "independent request blocked");
   o.beforeCreate = [&](auto k) { if (k == name) loseWrite(); };
   gate.fulfiller->fulfill();
   failed(wait, kj::mv(pending));
   o.beforeCreate = {};
   r.remove.resumePending().wait(wait);
-  check(!o.data.contains(name) && !o.count("stop " + other), "retried an uncertain orphan mark");
-  o.data[name] = encodeDeletion(NamespaceDeletion{other, 30});
-  o.uploads[snapshot(other)] = "late";
-  r.remove.resumeNamespace(other).wait(wait);
-  check(o.count("write " + name) == 1 && !o.uploads.contains(snapshot(other)) &&
-      o.count("stop " + other) == 1, "lost late orphan mark");
+  check(!o.data.contains(name) && !o.count("stop " + orphan), "retried an uncertain orphan mark");
+  o.data[name] = encodeDeletion(NamespaceDeletion{orphan, 30});
+  o.uploads[snapshot(orphan)] = "late";
+  r.remove.resumeNamespace(orphan).wait(wait);
+  check(o.count("write " + name) == 1 && !o.uploads.contains(snapshot(orphan)) &&
+      o.count("stop " + orphan) == 1, "lost late orphan mark");
 }
 
 void cancelledOrphan(kj::WaitScope& wait) {
@@ -751,6 +846,7 @@ void pendingSystemMapping(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  pendingBudget(wait);
   dispatchWindow(wait);
   lateOrphanRelease(wait);
   recoverMapping(wait);
