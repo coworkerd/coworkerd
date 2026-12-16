@@ -2,6 +2,7 @@
 
 #include "departure.h"
 #include "leaving.h"
+#include "owner-files.h"
 #include "node-finish.h"
 #include "node-grant.h"
 #include "uploader.h"
@@ -68,7 +69,7 @@ private:
   kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<Takeover> acquire();
   kj::Promise<void> publishRoots();
-  kj::Promise<void> publishRoot(Handover::Stream, bool onlyTerm);
+  kj::Promise<void> publishRoot(Handover::Stream, const OwnerInventory::Retained&, bool onlyTerm);
 
   // Only recoverSoleHolder receives this interface.
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }

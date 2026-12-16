@@ -1,9 +1,11 @@
+#include "owner-handover.h"
 #include "replay-job.h"
 
 #include <kj/compat/http.h>
 #include <kj/thread.h>
 
 #include <map>
+#include <unistd.h>
 
 namespace {
 using namespace coworkerd;
@@ -20,10 +22,12 @@ struct Bucket final: kj::HttpService {
   kj::HttpHeaderTable table;
   std::map<std::string, std::string> files{{key(cut), "cut"}};
   std::vector<bool> visibility;
-  unsigned lists = 0, reads = 0;
+  unsigned lists = 0, reads = 0, puts = 0;
+  bool hideUploads = false;
+  std::vector<uint64_t> hints;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-      kj::AsyncInputStream&, Response& response) override {
+      kj::AsyncInputStream& input, Response& response) override {
     auto path = std::string(url.cStr());
     kj::HttpHeaders out(table);
     if (path.contains("list-type=2")) {
@@ -33,6 +37,7 @@ struct Bucket final: kj::HttpService {
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (auto& [name, value]: files) {
         if (!visible && name == key(first)) continue;
+        if (hideUploads && name != key(first) && name != key(cut)) continue;
         xml += "<Contents><Key>" + name + "</Key><LastModified>2026-03-01T12:34:00.987Z</LastModified>"
             "<Size>" + std::to_string(value.size()) + "</Size><ETag>v1</ETag></Contents>";
       }
@@ -43,6 +48,18 @@ struct Bucket final: kj::HttpService {
     }
     if (auto query = path.find('?'); query != std::string::npos) path.resize(query);
     KJ_REQUIRE(path.starts_with("/unit/"));
+    if (method == kj::HttpMethod::PUT) {
+      auto name = path.substr(6);
+      auto body = co_await input.readAllBytes();
+      auto id = std::get<FileKey>(*parseKey(name));
+      KJ_REQUIRE(!files.contains(name) && id.database == db && id.file.term == term &&
+          id.file.kind == File::SMALL_LOG && !hints.empty() && hints.back() >= id.file.end,
+          "repeated upload or missing hint");
+      ++puts;
+      files.emplace(name, std::string(reinterpret_cast<const char*>(body.begin()), body.size()));
+      response.send(200, "OK", out, uint64_t(0));
+      co_return;
+    }
     const auto& bytes = files.at(path.substr(6));
     out.addPtr("ETag", kj::str("\"v1\""));
     if (method == kj::HttpMethod::HEAD) {
@@ -123,9 +140,165 @@ void movingListing(kj::AsyncIoContext& io) {
       "accepted nonconsecutive owner listings");
 }
 
+uint64_t sumOf(std::string_view page) {
+  auto sum = ltx::pageChecksum(1, page);
+  return ltx::databaseChecksum(page.size(), {&sum, 1});
+}
+
+// Exercise the last free planning slot without making 131,071 HTTP
+// requests. Resolve every selected predecessor with the real planner,
+// checking the actual uploaded LTX against its independent page checksum.
+std::shared_ptr<const PriorHistory> fullPlan(const Bucket& bucket, unsigned& reads) {
+  std::vector<ListedObject> listing{{key(cut), 0, "\"cut\"", 3}};
+  for (uint64_t n = 1; n < MAX_PLANNING_RECORDS; ++n) {
+    listing.push_back({key(FileKey{db, {File::SMALL_LOG, n, n, term}}), 0, "\"old\"", 1});
+  }
+  for (auto& [name, bytes]: bucket.files) {
+    if (name != key(cut)) listing.push_back({name, 0, "\"v1\"", bytes.size()});
+  }
+  auto before = sumOf(std::string(512, 'a'));
+  auto selected = VerifiedHistory::resolve(db, listing, [&](const FileKey& id, const ListedObject& item) {
+    ++reads;
+    if (id.file.end < MAX_PLANNING_RECORDS) {
+      return AppliedFile{{true, id.file.start == 1 ? 0 : before, before, before}, 512, 1, 1};
+    }
+    const auto& bytes = bucket.files.at(item.key);
+    uint64_t actual = 0;
+    auto result = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t size) {
+      return bytes.substr(offset, size);
+    }, [&](uint32_t n, std::string_view page) {
+      KJ_REQUIRE(n == 1);
+      actual = sumOf(page);
+    });
+    KJ_REQUIRE(result.header.first == id.file.start && result.header.last == id.file.end);
+    return AppliedFile{{true, result.header.preChecksum, result.trailer.postChecksum, actual}, 512, 1, 1};
+  });
+  return std::make_shared<const PriorHistory>(PriorHistory{
+      std::get<VerifiedHistory>(std::move(selected)), std::move(listing)});
+}
+
+enum class Case { PACK, SPLIT, WINDOW, RETRY, MISMATCH, LAST_SLOT };
+
+void recover(kj::AsyncIoContext& io, Case which) {
+  Fixture f(io);
+  auto& bucket = f.bucket;
+  auto& wait = io.waitScope;
+  auto temp = (std::filesystem::temp_directory_path() / "owner-handover-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto path = fs->getCurrentPath().evalNative(temp.c_str()).eval("owner-records");
+  auto dir = fs->getRoot().openSubdir(path, kj::WriteMode::CREATE);
+  state::NamespaceRegistration space{db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 1, 1};
+  RecoveryJournal journal(*dir, db, term);
+  OwnerFiles records(*dir, db, term, 0);
+  journal.registered(space);
+  const uint64_t base = which == Case::LAST_SLOT ? MAX_PLANNING_RECORDS - 1 : 1;
+  const uint64_t end = base + (which == Case::LAST_SLOT ? 2 : 4);
+  journal.published({db, {File::SMALL_LOG, 1, base, term}});
+  std::string initial(512, 'a');
+  auto pre = sumOf(initial);
+  auto format = ltx::codec().outputFormat();
+  if (base == 1) {
+    ltx::codec().write({format.version, format.flags, 512, 1, 1, 1, 0, 1000}, pre,
+        [&](const ltx::Page& visit) { visit(1, initial); },
+        [&](auto bytes) { bucket.files[key(first)] += bytes; });
+  }
+  uint64_t total = 0;
+  for (uint64_t n = base + 1; n <= end; ++n) {
+    uint32_t size = which == Case::SPLIT && n > base + 2 ? 1024 : 512;
+    std::string page(size, char('a' + n - base));
+    auto post = sumOf(page);
+    std::string frame(24, 0);
+    frame[3] = frame[7] = 1;
+    frame += page;
+    total += ownerRecordBytes(frame.size());
+    records.append({db, 0, term, n, pre, post, {1000, size, frame, n == end ? 0 : n}});
+    pre = post;
+  }
+
+  auto startup = OwnerInventory::load(temp);
+  auto budget = makeNodeUploadBudget(total);
+  startup.restore(*budget);
+  auto& saved = startup.streams.at(0);
+  TermRecord old{{space.namespaceId, 0}, term.number, {"owner", 1}, "original",
+      std::string(32, 'a'), "restart", 1, {}, 0, {}, 0};
+  OwnerIndexJob index{*f.epoch, f.epoch, space, old, {}};
+  auto roster = OwnerIndexReply::run(temp, index).index;
+  auto stream = roster->page(old, 0).streams.at(0);
+  Handover frozen{1,
+    [&](TermRecord holder, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+      return std::optional{roster->page(holder, offset)};
+    },
+    [&](Database database, Term epoch) -> kj::Promise<OwnerEvidence> {
+      auto job = index;
+      job.read = OwnerIndexJob::Read{roster, database, epoch};
+      return OwnerIndexReply::run(temp, job).evidence.value();
+    }, {}};
+  ObjectStore objects(f.config, io.provider->getNetwork(), io.provider->getTimer());
+  auto store = makeUploadStore(objects, "unit");
+  bool loseSave = which == Case::RETRY, mismatch = which == Case::MISMATCH;
+  unsigned captures = 0;
+  RetainedOwner worker{*budget, *store, {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20},
+    [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+      OwnerFileJob job{*f.epoch, f.epoch, space, db, term, 0, action};
+      if (auto file = std::get_if<OwnerCoverage>(&action); file && loseSave) {
+        journal.published(file->accepted);
+        loseSave = false;
+        KJ_FAIL_REQUIRE("interrupted trim");
+      }
+      auto result = job.run(temp);
+      job.verify(result);
+      if (mismatch && captures == 2 && result.retained) ++result.retained->postChecksum;
+      return std::make_shared<const OwnerFileReply>(std::move(result));
+    },
+    [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
+      ++captures;
+      if (which == Case::LAST_SLOT) co_return fullPlan(bucket, bucket.reads);
+      co_return co_await f.capture();
+    },
+    [&](AlarmHint hint) -> kj::Promise<void> {
+      KJ_REQUIRE(hint.dueUnixMs == (hint.commit == end ? 0 : hint.commit) &&
+          hint.commit == base + bucket.hints.size() + 1, "wrong alarm order");
+      bucket.hints.push_back(hint.commit);
+      return kj::READY_NOW;
+    }, [] { return true; }};
+  if (which == Case::WINDOW) worker.policy.singleRequestBytes = 1024;
+  auto run = [&] { worker.recover(stream, saved, frozen).wait(wait); };
+  auto blocked = [&] {
+    KJ_REQUIRE(kj::runCatchingExceptions(run) != kj::none && records.read(end).has_value() &&
+        !budget->reserve(db, term, 1), "returned credit without durable proof");
+  };
+  if (which == Case::RETRY) {
+    bucket.hideUploads = true;
+    blocked();
+    KJ_REQUIRE(journal.read().published == base && bucket.puts == 1 && loseSave, "trusted PUT reply");
+    bucket.hideUploads = false;
+    blocked();
+    KJ_REQUIRE(!loseSave && journal.read().published == end, "missed interrupted save");
+  }
+  if (which == Case::MISMATCH) {
+    blocked();
+    KJ_REQUIRE(journal.read().published == base && bucket.puts == 1, "trusted another owner image");
+    mismatch = false;
+  }
+  run();
+  frozen.verify(old).wait(wait);
+  KJ_REQUIRE(journal.read().published == end && !records.read(base + 1) && !records.read(end) &&
+      budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
+  auto logs = which == Case::SPLIT || which == Case::WINDOW ? 2u : 1u;
+  KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == end - base, "lost upload batching");
+  if (which != Case::RETRY && which != Case::MISMATCH) {
+    KJ_REQUIRE(captures == 2 && bucket.reads == 2 * base + logs, "replayed prefix per commit");
+  }
+}
+
 }  // namespace
 
 int main() {
   auto io = kj::setupAsyncIo();
   movingListing(io);
+  for (auto which: {Case::PACK, Case::SPLIT, Case::WINDOW, Case::RETRY, Case::MISMATCH, Case::LAST_SLOT}) {
+    recover(io, which);
+  }
 }
