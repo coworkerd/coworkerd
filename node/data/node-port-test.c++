@@ -482,15 +482,15 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   table.livenessGraceMs = 1000;
   PartnerLinks links(old, table, [] { return 6; }, [] {});
   std::optional<TermRecord> expected;
-  bool checking = false;
+  auto checking = kj::newPromiseAndFulfiller<void>();
   NodeClaim claim{registry, [&](const TermRecord& record) {
-    if (expected && record == *expected) checking = true;
+    if (expected && record == *expected && checking.fulfiller->isWaiting()) checking.fulfiller->fulfill();
     return record.instance != old.instance;
   }};
   unsigned dispatches = 0;
   claim.waitToDispatch = [&]() -> kj::Promise<void> {
     ++dispatches;
-    KJ_REQUIRE(dispatches == 1 && expected.has_value());
+    KJ_REQUIRE(dispatches == 1 && expected.has_value() && !checking.fulfiller->isWaiting());
     if (voidStart) co_return;
     auto rival = *expected;
     rival.owner = {"later", 1};
@@ -535,13 +535,17 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   expected = binding->propose(std::string(32, 'f'), 7);
   KJ_REQUIRE(expected.has_value() && expected->number == 3 && expected->nonce != stale->nonce &&
       expected->partners != stale->partners && !reopened.writerCurrent());
-  KJ_REQUIRE(!checking && binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::CHECKING,
+  KJ_REQUIRE(checking.fulfiller->isWaiting() &&
+      binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::CHECKING,
       "fresh proposal still waiting for selection");
   auto attempt = binding->change().fork();
-  // The new proposal passed the fence check. Do not yield this loop to
-  // complete the first bucket LIST until we have inspected the binding.
+  // Replaying an earlier change may yield before the fence check. Inspect
+  // at that check while the first bucket LIST is still outstanding.
+  checking.promise.exclusiveJoin(attempt.addBranch().then([](Takeover) -> void {
+    KJ_FAIL_REQUIRE("change finished without checking the fresh proposal");
+  })).wait(wait);
   state = binding->snapshot();
-  KJ_REQUIRE(checking && !worker.uploads && !dispatches && state.has_value() &&
+  KJ_REQUIRE(!checking.fulfiller->isWaiting() && !worker.uploads && !dispatches && state.has_value() &&
       state->shortfall.has_value() && state->shortfall->blocker == PartnerBlocker::CHECKING,
       "fresh selection is checking the latest term");
   KJ_REQUIRE(binding->propose(std::string(32, 'a'), 8) == expected);
