@@ -149,8 +149,11 @@ ConditionalEdit removeWorker(WorkerTarget target, const WorkerSnapshot& view, Re
       changedBase = true;
       return {};
     }
-    auto next = serving(m, target, refusal);
+    auto prior = findWorker(m, target.worker);
     auto id = workerFullId(m.tenantId, target.worker);
+    if (!prior || (!prior->active && (!prior->versions.empty() ||
+        !prior->secrets.empty() || !prior->namespaces.empty())))
+      reject(refusal, missingWorker(id));
     for (auto& [name, w]: m.workers) {
       if (!w.active || name == target.worker) continue;
       auto v = verified(view, name, w.active->versionId);
@@ -159,6 +162,15 @@ ConditionalEdit removeWorker(WorkerTarget target, const WorkerSnapshot& view, Re
           reject(refusal, ApiAnswer::error(422, "DEPLOYMENT_REFUSED", "Worker is bound by " + name));
       }
     }
+    // Only an explicit DELETE releases a name left empty by cleanup.
+    // An active binder still protects its target, including an empty one.
+    if (!prior->active) {
+      Revision edit{m};
+      edit.manifest.workers.erase(target.worker);
+      edit.manifest.updatedAtUnixMs = std::max(target.nowUnixMs, m.updatedAtUnixMs);
+      return edit;
+    }
+    auto next = *prior;
     next.active.reset();
     next.routes.clear();
     return changed(m, target, std::move(next));
