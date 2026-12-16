@@ -1,5 +1,6 @@
 #include "tenancy.h"
 #include "deployment.h"
+#include "state/keys.h"
 #include "support.h"
 
 #include <capnp/message.h>
@@ -64,7 +65,7 @@ bool apiName(const std::string& value) {
       std::all_of(value.begin(), value.end(), [](unsigned char c) { return lowerAlnum(c) || c == '-'; });
 }
 bool tenantName(const std::string& value) {
-  return apiName(value) && value != "routes" && value != "generation";
+  return state::validTenantId(value);
 }
 bool workerFullName(const std::string& value) {
   const auto slash = value.find('/');

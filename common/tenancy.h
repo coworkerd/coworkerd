@@ -17,9 +17,9 @@ namespace coworkerd {
 // The tenant of the deployment tool's subcommands without --tenant (the tests and the daemon itself).
 inline constexpr const char* DEFAULT_TENANT = "default";
 
-// [a-z0-9][a-z0-9-]{0,62}. A tenant's name is also none of the names deploy/ keeps for its own keys ("routes",
-// "generation"); an API Worker name has the same characters.
+// Tenant ids follow section 8 of the bucket format, including in full Worker names.
 bool tenantName(const std::string& value);
+// Worker and database names follow the API grammar [a-z0-9][a-z0-9-]{0,62}.
 bool apiName(const std::string& value);
 // <tenant>/<worker>: a Worker's full name, the id of every node-side record. The worker part is a deployment safe name
 // (letters, digits, '-', '_', '.'): the API takes the stricter apiName; the deployment tool keeps the older names.

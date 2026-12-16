@@ -1,5 +1,7 @@
 #pragma once
 
+#include "deployment-input.h"
+#include "log-cleaning.h"
 #include "registration-response.h"
 #include "tenant-trial.h"
 #include "state/route-rule.h"
@@ -147,6 +149,38 @@ struct WorkerUpload {
   }
 };
 
+// Expose the verdict fields used by deploy and rollback. The trial record
+// also contains the membership list, addresses and failed attempts.
+inline ApiAnswer trialFailure(const TrialResult& trial) {
+  const auto& refusal = trial.refusal.value();
+  auto answer = ApiAnswer::error(refusal.status, refusal.code, refusal.reason);
+  if (refusal.status == 422 && refusal.code == "LOAD_FAILED" && !trial.category.empty()) {
+    answer.body = R"({"code":"LOAD_FAILED","reason":)" + json::quote(cleanReason(refusal.reason)) +
+        R"(,"category":)" + json::quote(trial.category) +
+        R"(,"message":)" + json::quote(cleanReason(trial.message)) + "}";
+  }
+  return answer;
+}
+
+// One per activating PUT or POST. A competing revision still needs a new
+// trial, but only the caller can accept a change to the budget it tried.
+class ActivationBudget {
+public:
+  template <typename Trial>
+  kj::Promise<TrialResult> run(const state::Manifest& proposal, const std::string& worker, Trial trial) {
+    const auto& limits = proposal.workers.at(worker).active->limits;
+    WorkerLimits effective{limits.cpuMs ? limits.cpuMs : proposal.defaultLimits.cpuMs,
+        limits.memoryMiB ? limits.memoryMiB : proposal.defaultLimits.memoryMiB};
+    if (tried && *tried != effective) failConflict("activation limits changed during trial load");
+    auto verdict = co_await trial();
+    if (verdict.loaded) tried = effective;
+    co_return verdict;
+  }
+
+private:
+  std::optional<WorkerLimits> tried;
+};
+
 // Keep the unpacked version immutable. Rebuild only the edit and its
 // validation from each winner. The injected trial never publishes a revision.
 template <typename Objects, typename Prepared, typename Trial>
@@ -160,6 +194,7 @@ kj::Promise<ApiAnswer> publishUpload(BucketWriter<Objects>& writer, Caller calle
   if (input.definition().hasDurableObjects())
     co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "namespace deployment unavailable");
   std::optional<TenantRefusal> refused;
+  std::optional<ApiAnswer> rejected;
   try {
     auto build = [&](const state::Manifest& base) {
       auto proposed = input.propose(base, request.archiveBytes);
@@ -176,11 +211,13 @@ kj::Promise<ApiAnswer> publishUpload(BucketWriter<Objects>& writer, Caller calle
     };
     PublishedTenant result;
     if (request.activate) {
+      ActivationBudget budget;
       result = co_await writer.activate(request.tenant, request.worker, request.pathRouting, build,
           [&](const state::Manifest& base, const state::Manifest& proposal) -> kj::Promise<void> {
-        auto verdict = co_await trial(base, proposal, input.definition());
+        auto verdict = co_await budget.run(proposal, request.worker,
+            [&] { return trial(base, proposal, input.definition()); });
         if (verdict.refusal) {
-          refused = std::move(verdict.refusal);
+          rejected = trialFailure(verdict);
           failConflict("trial refused");
         }
       });
@@ -190,7 +227,9 @@ kj::Promise<ApiAnswer> publishUpload(BucketWriter<Objects>& writer, Caller calle
     requireStorage(!writer.isStopped(), "control writer stopped during upload");
     co_return request.receipt(result);
   } catch (const kj::Exception& error) {
+    if (rejected) co_return std::move(*rejected);
     if (refused) co_return ApiAnswer::error(refused->status, refused->code, refused->reason);
+    if (isVersionConflict(error)) co_return ApiAnswer::error(409, "VERSION_EXISTS", error.getDescription().cStr());
     co_return tenantRequest::failure(error);
   }
 }

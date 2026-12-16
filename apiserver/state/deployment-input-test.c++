@@ -78,7 +78,7 @@ void roundTrip(const Revision& edit, const VersionPin& pin) {
 
 // Read the same on-disk format as the launchers. The conversion outlives
 // this directory. The other files must never appear in the proposal.
-DeploymentVersion unpack(bool single, std::string packageName = "first.json") {
+DeploymentVersion unpack(bool single, std::string packageName = "first.json", std::string id = "org") {
   auto pattern = (fs::temp_directory_path() / "deployment-input-XXXXXX").string();
   check(mkdtemp(pattern.data()) != nullptr, "temporary directory");
   fs::path dir(pattern);
@@ -106,19 +106,26 @@ DeploymentVersion unpack(bool single, std::string packageName = "first.json") {
   std::ofstream(dir / "manifest.json") <<
       R"({"compatibilityDate":"2025-01-01","workers":[{"workerId":"app","activeVersion":"v1",)"
       R"("versions":[{"versionId":"v1","mainModule":"main.js","contentHash":")" << hash << '"' << extra << "}]}]}";
-  auto input = readDeploymentManifest(dir / "manifest.json", "org");
+  auto input = readDeploymentManifest(dir / "manifest.json", id);
   auto files = readDeploymentCode(input, dir);
-  auto& original = *input.versions.at("org/app@v1");
+  auto& original = *input.versions.at(id + "/app@v1");
   if (!single) check(original.packagePath == (packageName.empty() ? fs::path{} : root / packageName),
       "wrong package path");
   files.objects.emplace("modules/" + std::string(64, 'f'), "not reachable");
-  auto result = DeploymentVersion::prepare("org", "app", "v1", original, files);
+  auto result = DeploymentVersion::prepare(id, "app", "v1", original, files);
   check(result.pin().contentHash != hash && result.pin().definitionHash != original.definitionHash,
       "old digest leaked into stored version");
   return result;
 }
 
 void fromFiles() {
+  for (std::string id: {"routes", "generation"}) {
+    auto input = unpack(true, {}, id);
+    check(workerFullName(input.pin().workerId) && input.pin().workerId == id + "/app", "lost upload tenant");
+    roundTrip(stage(input, tenant(id)), input.pin());
+  }
+  check(!tenantName("a-") && !workerFullName("a-/app") && apiName("a-"), "tenant and API name rules mixed");
+  refused([] { unpack(true, {}, "a-"); }, "invalid upload tenant");
   for (bool single: {true, false}) {
     auto prepared = unpack(single);
     auto edit = stage(prepared, tenant());
@@ -284,7 +291,25 @@ void defaultQuotas() {
 
   auto names = tenant();
   for (unsigned i = 1; i < 100; ++i) names.workers.try_emplace("w" + std::to_string(i));
-  check(stage(input, names).manifest.workers.size() == 100, "refused the 100th Worker");
+  auto atLimit = stage(input, names).manifest;
+  ++atLimit.revision;
+  check(atLimit.workers.size() == 100 && stage(input, atLimit).manifest == atLimit, "refused the 100th Worker");
+  // A tenant can lower the name count without removing any Worker.
+  // A retry still has 100 names, including those with no versions.
+  atLimit.quotas.workers = 99;
+  ++atLimit.revision;
+  auto retained = decodeManifest(encodeManifest(atLimit, {}), atLimit.tenantId, atLimit.revision);
+  auto overLimit = [&] {
+    auto result = input.propose(retained, {});
+    auto* refusal = std::get_if<TenantRefusal>(&result);
+    return refusal && refusal->status == 422 && refusal->code == "QUOTA_EXCEEDED" &&
+        refusal->reason == "workers: attempted 100, limit 99";
+  };
+  check(overLimit(), "duplicate bypassed lowered Worker quota");
+  retained.workers.at("app").versions.clear();
+  check(overLimit(), "existing name bypassed lowered Worker quota");
+  retained.quotas.workers = 100;
+  check(stage(input, retained).manifest.workers.size() == 100, "existing name billed twice");
   names.workers.try_emplace("w100");
   error = std::get<TenantRefusal>(input.propose(names, {}));
   check(error.reason == "workers: attempted 101, limit 100", "default Worker quota");
@@ -525,7 +550,15 @@ void compete() {
   check(winner == duplicate.manifest && duplicate.content.size() == edit.content.size(), "retry changed version");
   p.source.variables.push_back({"TEST", "text", "new"});
   auto different = p.make();
-  refused([&] { stage(different, winner); }, "overwrote a competing version", true);
+  auto collision = kj::runCatchingExceptions([&] { stage(different, winner); });
+  auto& conflict = KJ_REQUIRE_NONNULL(collision);
+  check(isWriteConflict(conflict) && isVersionConflict(conflict), "missing version conflict");
+  auto closing = winner;
+  closing.status = "deleting";
+  auto closed = kj::runCatchingExceptions([&] { stage(different, closing); });
+  check(!isVersionConflict(KJ_REQUIRE_NONNULL(closed)), "new version suggested for a closing tenant");
+  auto capped = std::get<TenantRefusal>(different.propose(winner, winner.quotas.packageBytes + 1));
+  check(capped.status == 422 && capped.code == "QUOTA_EXCEEDED", "version collision hid quota");
 
   auto lowered = winner;
   lowered.workers["app"].versions = {{"older", {std::string(64, 'c'), 4}}};
