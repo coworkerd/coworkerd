@@ -885,7 +885,10 @@ The upload and handover duties in sections 4 and 6 apply while the namespace exi
 Once deletion is proven under section 10, settle the records locally even during
 recovery. Departure need not wait for removal of the registration.
 
-A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record. It keeps admission closed even if the reply is lost.
+A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record.
+It uses its own node identity to create only `cluster/retired-nodes/<its own id>`
+if absent. This requires no permission to overwrite or delete a record or
+to retire another id. It keeps admission closed even if the reply is lost.
 
 When a departing partner notifies an owner, a delayed reply must not
 hold up recovery of a missing predecessor page size (section 6.3).
