@@ -670,6 +670,11 @@ export async function oxFirstTerm(binary, keys, {
   const authority = records.filter(({ parsed }) =>
     !(race && parsed?.namespaceId === term.namespaceId && files.includes(parsed.kind)));
   const expected = [{ kind: 'term', ...term }];
+  // Only a registered route publishes the public namespace owner hint.
+  const ownerHint = (shard, namespaceId = term.namespaceId) => ({ kind: 'owner-hint', namespaceId, shard });
+  if (logWriter || resumed) expected.push(ownerHint(term.shard));
+  if (pair) expected.push(ownerHint(term.shard, 'b'.repeat(64)));
+  if (resumed) expected.push(ownerHint(4), ownerHint(5));
   if (!race || race.adopted) {
     expected.push({ kind: 'start', ...term },
       { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: logWriter ? winner : 'b'.repeat(32) });

@@ -219,6 +219,9 @@ private:
     auto& self = proposal.owner;
     auto& reason = proposal.reason;
     service.held[key] = {proposal.number, proposal.number, self.nodeEpoch, proposal.acquiredAtUnixMs, reason};
+    // The namespace API displays this hint. Route selection still reads
+    // the winning term, its start and release, never the hint.
+    service.writeHint(proposal.shard, proposal.number, self, false);
     ++service.takeovers[reason];
     if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, reason);
     ShardRoute route;

@@ -235,7 +235,7 @@ private:
   kj::Promise<ShardRoute> acquireNow(std::string namespaceId, uint32_t shard, Latest latest, std::string reason, bool repairHint = true);
   kj::Promise<ShardRoute> waitForAtomic();
   void remember(const Key& key, const Latest& latest);
-  void writeHint(const std::string& namespaceId, uint32_t shard, const ShardEpoch& record, bool released);
+  void writeHint(const data::Shard& shard, uint64_t epoch, const data::Member& owner, bool released);
   ShardRoute forwardTo(const ShardEpoch& record, const std::string& source);
   kj::Promise<void> refreshRestartForward(std::string namespaceId, uint32_t shard, std::string nodeId, uint64_t nodeEpoch);
   void log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields);
