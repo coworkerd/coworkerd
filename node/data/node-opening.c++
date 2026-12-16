@@ -1,6 +1,7 @@
 #include "node-opening.h"
 #include "restore-destination.h"
 #include "writer-host.h"
+#include "facet-registry-owner.h"
 #include "owner-handover.h"
 #include "node-finish.h"
 #include "local-partner.h"
@@ -356,6 +357,21 @@ struct FirstRoot final: LocalDatabase {
   void evict() override { saved = served = false; }
 };
 
+kj::Promise<void> installProcess(NodeGrant& grant, std::shared_ptr<OpenedShard> held, Database db,
+    Term term, std::shared_ptr<const WriterDispatch> target) {
+  auto slot = std::make_shared<FirstRoot>(held, db);
+  auto binding = target->facet ? target->facet->binding : std::nullopt;
+  NodeOpen open{db, term, 4096, slot, std::move(binding), [slot](NodeImage image, auto) -> kj::Promise<void> {
+    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor &&
+        image.image->history.database() == slot->db, "expected an unbound database image");
+    slot->selected = verifiedPosition(image.image->history);
+    return kj::READY_NOW;
+  }};
+  open.process = std::move(target);
+  co_await grant.openDatabase(std::move(open));
+  KJ_REQUIRE(slot->served);
+}
+
 kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr<OpenedShard> held,
     Database db, Term term, std::shared_ptr<const WriterDispatch> target,
     std::shared_ptr<ProcessPin> previous) {
@@ -371,19 +387,18 @@ kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr
     // exactly this pin for a retry, including any interrupted write.
     KJ_REQUIRE(held->writers.at({db.object.objectId, 0}) == previous &&
         previous->opening->detached->load(std::memory_order_acquire));
+    // The old generation owns one stream per database. Keep the root
+    // charged and pinned until every numbered stream has settled.
+    for (;;) {
+      auto it = held->writers.upper_bound({db.object.objectId, 0});
+      if (it == held->writers.end() || it->first.first != db.object.objectId) break;
+      co_await grant->drainWriter({db.object, it->first.second}, term);
+      KJ_REQUIRE(current(), "lost facet during writer replacement");
+    }
     co_await grant->drainWriter(db, term);
     KJ_REQUIRE(current(), "lost root during writer replacement");
   }
-  auto slot = std::make_shared<FirstRoot>(held, db);
-  NodeOpen open{db, term, 4096, slot, {}, [slot](NodeImage image, auto) -> kj::Promise<void> {
-    KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor &&
-        image.image->history.database() == slot->db, "expected an unbound first root");
-    slot->selected = verifiedPosition(image.image->history);
-    return kj::READY_NOW;
-  }};
-  open.process = std::move(target);
-  co_await grant->openDatabase(std::move(open));
-  KJ_REQUIRE(slot->served);
+  co_await installProcess(*grant, held, db, term, std::move(target));
 }
 }  // namespace
 
@@ -841,6 +856,37 @@ ObjectSizeHooks NodeGrant::sizeHooks(const NodeImage& source, ObjectSizeHooks ho
 
 // Remain on CONTROL for the registration, deletion decision and cut.
 // The LOG loop receives only the verified charge inputs for this slot.
+// The process names a local slot, never a durable number. Use the
+// installed parent's bucket number even when its local slot differs.
+kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> parent,
+    uint32_t slot, std::string name) {
+  auto held = node->openings.at({shard.namespaceId, shard.number});
+  auto& db = parent->db();
+  auto term = parent->term();
+  auto current = [&] {
+    auto it = held->writers.find({db.object.objectId, db.number});
+    return live() && node->heldTerm(shard) == term.number && held->winner == parent->winner &&
+        parent->owns() && !parent->admission.expired() && !parent->detached->load() &&
+        parent->served->load() && record == parent->space && held->cuts.answeredCut(db) == parent->cut &&
+        it != held->writers.end() && it->second->opening == parent && it->second->current();
+  };
+  KJ_REQUIRE(slot && record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
+  auto store = terms({.live = current});
+  co_await store.checkMarker();
+  KJ_REQUIRE(co_await store.active(shard) && co_await store.start(shard, term.number) == Start::OPEN &&
+      !co_await store.release(shard, term.number) && co_await store.latest(shard) == held->winner &&
+      current(), "expired facet owner");
+  FacetName wanted{db.number, std::move(name)};
+  FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), current);
+  auto number = co_await registry.resolve(wanted, FacetAccess::CREATE);
+  KJ_REQUIRE(number.has_value() && current(), "missing facet registration");
+  auto target = std::make_shared<WriterDispatch>(parent->process);
+  target->facet = std::make_shared<FacetHandle>(FacetHandle{
+      *number, term, slot, parent->route().facet, std::move(wanted)});
+  co_await installProcess(*this, held, *number, term, std::move(target));
+  KJ_REQUIRE(current(), "lost facet parent during first open");
+}
+
 kj::Promise<DatabaseSize> NodeGrant::measureSibling(
     std::shared_ptr<const WriterOpening> root, Database db) {
   auto held = node->openings.at({shard.namespaceId, shard.number});
@@ -1176,9 +1222,11 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     return result;
   };
   if (request.process) {
-    KJ_REQUIRE(!request.facet && !request.peer && (held->winner.partners.empty() || node->lookup) &&
-        !staged->physical && node->revocations && !needsLocalSize(db),
-        "process requires a settled first root");
+    auto& handle = request.process->facet;
+    KJ_REQUIRE((handle ? handle->database == db && handle->term == term && handle->binding == request.facet
+                       : !request.facet) &&
+        !request.peer && (held->winner.partners.empty() || node->lookup) && !staged->physical &&
+        node->revocations && !needsLocalSize(db), "process requires a settled database selection");
     // CONTROL installs the selected image. No callback in this view
     // may attach a second stream or bind a writer on the wrong loop.
     image.attachOwner = {};

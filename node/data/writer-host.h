@@ -67,7 +67,8 @@ public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OwnerDelivery::Lookup, OwnerDelivery::Submit);
+  using OpenFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, OwnerDelivery::Lookup, OwnerDelivery::Submit);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
@@ -100,10 +101,11 @@ private:
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
   Measure measure;
+  OpenFacet openFacet;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   GrowthAccount growth;
-  std::map<std::string, std::unique_ptr<Writer>> streams;
+  std::map<std::string, std::shared_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from
   // any older generation must never reach a replacement.
   std::map<std::string, uint64_t> generations;
