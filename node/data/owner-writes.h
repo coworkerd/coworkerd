@@ -73,7 +73,8 @@ public:
   using RecordSize = std::function<uint64_t(uint64_t frameBytes)>;
 
   // The clock must outlive this ledger and provide a nonthrowing reading
-  // in the synchronous settlement path.
+  // in the synchronous settlement path. KJ uses signed nanoseconds,
+  // up to 2262-04-11 23:47:16.854 UTC at whole millisecond precision.
   OwnerWrites(SizeHistory& history, ObjectSize& sizes, GrowthAccount& account,
       PendingAdmission& owner, PublicationPolicy policy, RecordSize measure,
       Image image = Image::RECORDED, const kj::Clock& clock = kj::systemPreciseCalendarClock())

@@ -430,12 +430,21 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   hole = absent;
   hole.evidence.database = facet;
   inconsistent(hole);
+  hole = absent;
+  ++hole.evidence.term.number;
+  inconsistent(hole);
+  hole = absent;
+  hole.evidence.deletion = DeletionBasis::NAMESPACE;
+  inconsistent(hole);
+  Commit entry{root, shard, term, 1, 0, 7, {1000, 512, std::string(536, 'a')}};
+  hole = absent;
+  hole.retained = entry;
+  inconsistent(hole);
 
   reject([&] { run(read).wait(wait); });
   expect(retirement.fences == 1 && retirement.probes == 1, "local absence bypassed the suffix proof");
   charged();
 
-  Commit entry{root, shard, term, 1, 0, 7, {1000, 512, std::string(536, 'a')}};
   disk.append(entry);
   auto alive = inspect(check);
   job.verify(alive);

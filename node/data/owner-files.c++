@@ -142,7 +142,8 @@ void verifyInspection(const FlushCheck& check, const OwnerFileReply& answer) {
   auto& receipt = answer.evidence;
   receipt.requireStream(check->database, check->term);
   KJ_REQUIRE(answer.checked == check && !answer.retained &&
-      receipt.registered && !receipt.settled && check->number > receipt.published &&
+      receipt.registered && !receipt.settled && receipt.deletion == DeletionBasis::NONE &&
+      check->number > receipt.published &&
       (answer.bytes ? *answer.bytes == check->recordBytes : check->number > receipt.exposed),
       "different owner inspection");
 }

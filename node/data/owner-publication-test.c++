@@ -38,7 +38,8 @@ struct Disk final: OwnerIO {
   uint64_t recordBytes(const CommitFrames& c) const override { return c.frames.size() + 64; }
   bool openAndLeased(const TermRecord& r) const override { return live && r.number == record.number; }
   std::string oldPage(uint64_t, uint32_t) override { KJ_FAIL_REQUIRE("unverified recovery"); }
-  uint64_t monotonicMs() const override { return 1; }
+  uint64_t nowMs = 1;
+  uint64_t monotonicMs() const override { return nowMs; }
   std::function<kj::Promise<void>()> retry;
   kj::Promise<void> waitUntil(uint64_t deadline) override {
     if (retry && deadline == 1001) return retry();
@@ -419,14 +420,14 @@ struct Restart {
   WriterRestart callbacks() {
     return {
       [&](WriteCheck original) -> kj::Promise<WriterExit> {
-        expect(original == check, "waited for another process");
         ++exits;
+        expect(original == check, "waited for another process");
         if (reaping) co_await *std::exchange(reaping, nullptr);
         co_return receipt;
       },
       [&](WriteCheck original) -> kj::Promise<WriterRecovery::Result> {
-        expect(original == check, "inspected another attempt");
         ++inspections;
+        expect(original == check, "inspected another attempt");
         if (reopening) co_await *std::exchange(reopening, nullptr);
         co_return image;
       },
@@ -484,6 +485,8 @@ void staleExit(kj::WaitScope& wait) {
   expect(!r.exits, "reconstructed attempt reached the exit barrier");
   r.receipt = {copy, r.offer.attempt};
   reject([&] { r.run().wait(wait); });
+  r.receipt = {r.check, WriteAttempt{r.offer.attempt.open + 1, r.offer.attempt.sequence}};
+  reject([&] { r.run().wait(wait); });
   r.receipt = {r.check, WriteAttempt{r.offer.attempt.open, 2}};
   reject([&] { r.run().wait(wait); });
   r.receipt = {r.check};
@@ -505,8 +508,34 @@ void staleExit(kj::WaitScope& wait) {
       r.writes.drainable() && !r.clock.samples, "lost answer did not need exclusive inspection");
 }
 
+void cancelledExit(kj::WaitScope& wait) {
+  Restart r(wait);
+  r.interrupt();
+  auto exit = kj::newPromiseAndFulfiller<void>();
+  r.reaping = &exit.promise;
+  {
+    auto first = r.run();
+    expect(!first.poll(wait) && r.exits == 1 && !r.inspections, "did not wait for exit");
+  }
+  r.retained();
+  auto reopen = kj::newPromiseAndFulfiller<void>();
+  r.reopening = &reopen.promise;
+  auto retry = r.run();
+  expect(!retry.poll(wait) && r.exits == 2 && r.inspections == 1, "retry missed the inspection");
+  exit.fulfiller->fulfill();
+  expect(!retry.poll(wait) && r.inspections == 1, "cancelled exit overtook retry");
+  r.retained();
+  reopen.fulfiller->reject(KJ_EXCEPTION(DISCONNECTED, "exclusive inspection failed"));
+  reject([&] { retry.wait(wait); });
+  r.retained();
+  r.image.outcome = Resolution::EXCLUDED;
+  expect(r.run().wait(wait) == Resolution::EXCLUDED && r.writes.drainable(),
+      "failed inspection prevented retry");
+}
+
 void uncertainImage(kj::WaitScope& wait) {
   Restart r(wait);
+  r.stream.disk.nowMs = 10;
   r.interrupt(false);
   r.receipt.unsent = r.offer.attempt;
   reject([&] { r.run().wait(wait); });
@@ -537,13 +566,21 @@ void uncertainImage(kj::WaitScope& wait) {
     r.retained();
   }
   r.bound = true;
+  r.stream.disk.nowMs = 80;
+  r.clock.ms = 900;
   expect(r.run().wait(wait) == Resolution::ADOPTED && !r.writes.drainable() &&
       !r.writes.interrupted() && r.writes.committedBytes() == 536 && r.history.current().through == 1 &&
       r.growth.localTenantBytes("tenant") == 512 && !r.growth.reservedTenantBytes("tenant") &&
-      r.stream.owner.pending().bytes == 600 && r.stream.disk.flushes.empty(),
+      r.stream.owner.pending().bytes == 600 && r.stream.owner.pending().oldestAgeMs == 70 &&
+      r.stream.disk.flushes.empty() && r.clock.samples == 1,
       "adoption did not transfer just the original reservation");
   reject([&] { r.run().wait(wait); });
   auto payload = Stream::payload(1);
+  r.clock.ms = 950;
+  auto batch = r.writes.deliveries(1, 1, 1, 512, payload.frames);
+  expect(batch.size() == 1 && batch[0].unixMs == 900 && r.clock.samples == 1,
+      "explicit recovery lost its adoption time");
+  payload.unixMs = batch[0].unixMs;
   auto ticket = r.writes.take(r.offer.attempt, 1, 512, payload.frames);
   auto reply = r.stream.owner.append(std::move(ticket), std::move(payload), 1000);
   expect(r.writes.drainable() && !reply.poll(wait), "adoption bypassed owner confirmation");
@@ -588,20 +625,34 @@ void settlementClock(kj::WaitScope& wait) {
   }
 }
 
+void clockHorizon(kj::WaitScope& wait) {
+  Restart r(wait);
+  r.grant();
+  constexpr int64_t lastMs = INT64_MAX / 1000000;
+  r.clock.ms = lastMs;
+  r.gate.answer(admission::Action::COMMITTED, r.offer.attempt, true);
+  auto batch = r.writes.deliveries(1, 1, 1, 512, Stream::payload(1).frames);
+  expect(batch.size() == 1 && batch[0].unixMs == lastMs, "lost last whole clock millisecond");
+}
+
 void committedPrefix(kj::WaitScope& wait) {
   Restart r(wait);
+  r.stream.disk.nowMs = 10;
   r.grant();
   auto first = r.offer.attempt;
   r.gate.answer(admission::Action::COMMITTED, first, true);
   ++r.offer.attempt.sequence;
   ++r.offer.firstFrame;
   r.offer.previousPageCount = 1;
+  r.stream.disk.nowMs = 30;
   r.interrupt();
   r.receipt.unsent = r.offer.attempt;
+  r.stream.disk.nowMs = 50;
   expect(r.check->before == 1 && r.stream.owner.pending().bytes == 1200 &&
       r.run().wait(wait) == Resolution::EXCLUDED && !r.writes.drainable() &&
       r.stream.owner.pending().bytes == 600 && r.writes.committedBytes() == 536 &&
-      r.history.current().through == 1, "tail settlement consumed a committed predecessor");
+      r.history.current().through == 1 && r.stream.owner.pending().oldestAgeMs == 40,
+      "tail settlement consumed a committed predecessor");
   auto data = Stream::payload(1);
   auto ticket = r.writes.take(first, 1, 512, data.frames);
   expect(ticket && r.writes.drainable() && r.writes.fenced(), "lost the original delivery order");
@@ -1046,8 +1097,10 @@ int main() {
   drainAuthority(wait);
   unsentTail(wait);
   staleExit(wait);
+  cancelledExit(wait);
   uncertainImage(wait);
   settlementClock(wait);
+  clockHorizon(wait);
   committedPrefix(wait);
   kernelWrites(wait);
 }

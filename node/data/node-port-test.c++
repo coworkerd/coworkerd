@@ -1471,19 +1471,42 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
     auto reservation = stream->owner().reserve(bytes);
     KJ_REQUIRE(std::holds_alternative<Ticket>(reservation));
     probe::UnknownSuffix retirement;
-    auto invalid = std::make_shared<const UploadRecord>(db, term, 3, bytes);
-    refused(reopened->reconcileFlush(invalid, retirement), wait);
-    KJ_REQUIRE(!retirement.fences && !retirement.probes);
+    auto refusedBeforeSubmit = [&](const FlushCheck& check) {
+      KJ_REQUIRE(bool(check) && budget->interrupted(db, term, 3) == check);
+      auto failure = kj::runCatchingExceptions([&] { reopened->reconcileFlush(check, retirement).wait(wait); });
+      // Require the guard before submit(), not a stale ticket, a worker
+      // error or the second stopped() check after the worker replies.
+      KJ_REQUIRE(KJ_ASSERT_NONNULL(failure).getDescription().contains("active or unrelated owner flush") &&
+          budget->interrupted(db, term, 3) == check && !retirement.fences && !retirement.probes,
+          "did not reject before owner file submission");
+    };
+    // Interrupt a budget hold without writing a file. The slot and
+    // its original stream are both live. Remove only this fixture debit
+    // before the real queued write at the same position.
+    auto hold = budget->reserve(db, term, bytes);
+    KJ_REQUIRE(bool(hold) && stream->accepting() && reopened->ownerCurrent());
+    hold->commit(3);
+    hold.reset();
+    auto live = budget->interrupted(db, term, 3);
+    refusedBeforeSubmit(live);
+    budget->covered({db, {File::SMALL_LOG, 3, 3, term}});
     auto pending = stream->owner().append(std::move(std::get<Ticket>(reservation)),
         {3000, 4096, std::string(frames.asChars().begin(), frames.size()),
             retained ? std::optional<uint64_t>(0) : std::nullopt}, 1000);
     stream->stop();
     stream.reset();
     auto check = budget->interrupted(db, term, 3);
-    KJ_REQUIRE(bool(check) && *check == *invalid && check != invalid && !reopened->writerCurrent());
+    KJ_REQUIRE(bool(check) && *check == *live && check != live && !reopened->writerCurrent());
     // The previous slot had the same database and term. It must not
     // inspect the replacement's interrupted ticket.
     refused(initial->reconcileFlush(check, retirement), wait);
+    // With the stream gone, revoke the fixture slot's lease while the
+    // real check is still outstanding. Restore it for the positive case.
+    slot->term = {};
+    KJ_REQUIRE(!reopened->ownerCurrent());
+    refusedBeforeSubmit(check);
+    slot->term = term;
+    KJ_REQUIRE(reopened->ownerCurrent());
     auto reconciliation = reopened->reconcileFlush(check, retirement);
     KJ_REQUIRE(kj::mv(pending).wait(wait) == Confirmation::NOT_CONFIRMED);
     kj::mv(reconciliation).wait(wait);
@@ -1506,7 +1529,7 @@ void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& sha
       return;
     }
     dispatch.noticeDeletion(scope.namespaceId);
-    refused(reopened->reconcileFlush(check, retirement), wait);
+    KJ_REQUIRE(!reopened->ownerCurrent());
     grant.release(serving);
     return;
   }
