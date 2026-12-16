@@ -283,6 +283,124 @@ void retirement(kj::WaitScope& wait) {
   retire().wait(wait);
   check(!o.data.contains(mark) && o.data.contains(key(NamespaceKey{cls, false})), "failed to retire one mark");
 }
+
+// The two candidates are outside all revisions. The fixture advances
+// each owner once after the first observation. Age checks use a fixed
+// store clock and do not depend on how fast the process runs.
+struct Checks final: OrphanChecks {
+  Removal& r;
+  explicit Checks(Removal& r): r(r) {}
+  uint64_t monotonicMs() const override { return 10; }
+  uint64_t nowUnixMs() const override { return 30; }
+  kj::Promise<NamespaceBase> current(std::string tenant) override {
+    auto head = co_await r.api.read(tenant);
+    check(head.has_value(), "missing orphan owner");
+    co_return NamespaceBase{head->revision, false};
+  }
+  kj::Promise<uint64_t> ageMs(std::string) override { return uint64_t{200}; }
+  kj::Promise<bool> dataEmpty(std::string id) override {
+    co_return !(co_await r.rig.names.hasDataOrUploads(id));
+  }
+  kj::Promise<bool> retainedReferences(std::string id) override {
+    co_return id == db || id == cls;
+  }
+};
+
+void interruptedOrphan(kj::WaitScope& wait) {
+  for (bool retired: {false, true}) {
+    Removal r(wait);
+    auto& o = r.o;
+    Checks checks(r);
+    const std::string second(64, 'f');
+    const auto firstKey = key(NamespaceKey{other, false});
+    const auto firstMark = key(NamespaceKey{other, true});
+    o.add({other, "a", Record::DATABASE, 1024, 1});
+    o.add({second, "b", Record::CLASS, 1024, 1});
+    auto a = o.revision(1), b = a;
+    b.tenantId = "b";
+    b.databases.clear();
+    b.workers.clear();
+    o.data[key(TenantIdKey{"b", false})] = encodeRegistration(TenantRegistration{"b", 1});
+    o.seed(b);
+    OrphanSweep x(other), y(second);
+    auto run = [&](std::string id, OrphanSweep& sweep) {
+      return r.remove.runOrphan(id, sweep, checks, 100, 10);
+    };
+    check(!run(other, x).wait(wait) && !run(second, y).wait(wait), "marked on first sight");
+    a.revision = b.revision = 2;
+    o.seed(a);
+    o.seed(b);
+
+    std::string notice;
+    o.afterCreate = [&](auto k) {
+      if (k.starts_with(changesPrefix())) {
+        notice = k;
+        loseWrite();
+      }
+    };
+    o.beforeRead = [&](auto k) { if (k == notice) failStorage("lost notice read-back"); };
+    auto error = failed(wait, run(other, x));
+    check(isWriteOutcomeUnknown(error) && !notice.empty() && o.data.contains(firstMark) &&
+        !o.count("stop " + other) && r.remove.pendingNamespace() == other, "lost interrupted orphan");
+    o.afterCreate = {};
+    o.beforeRead = {};
+    if (retired) {
+      BucketRemoval another(r.api);
+      another.retireNamespace({other, 30}, 10, 20, 30).wait(wait);
+      check(!o.data.contains(firstKey) && !o.data.contains(firstMark), "external retirement failed");
+    }
+
+    o.beforeRead = [&](auto k) { if (k == firstKey) failStorage("inconclusive registration"); };
+    failed(wait, r.remove.resumePending());
+    failed(wait, run(second, y));
+    check(r.remove.pendingNamespace() == other && !o.data.contains(key(NamespaceKey{second, true})),
+        "lost pending id on incomplete read or admitted another orphan");
+    o.beforeRead = {};
+    auto reads = o.count("get " + firstKey);
+    r.remove.resumePending().wait(wait);
+    check(!r.remove.pendingNamespace() && o.count("get " + firstKey) > reads &&
+        o.count("write " + notice) == (retired ? 1 : 2) && o.count("stop " + other) == 1 &&
+        o.data.contains(firstKey) == !retired && o.data.contains(firstMark) == !retired,
+        "failed to settle the original binding or repeated an expired notice");
+    check(run(second, y).wait(wait) && o.count("stop " + second) == 1 && announced(o, second) &&
+        o.data.contains(key(NamespaceKey{second, false})) && o.data.contains(key(NamespaceKey{second, true})),
+        "blocked the next owner or lost its observation");
+  }
+}
+
+void cancelledOrphan(kj::WaitScope& wait) {
+  for (bool beforeMark: {false, true}) {
+    Removal r(wait);
+    auto& o = r.o;
+    Checks checks(r);
+    o.add({other, "a", Record::DATABASE, 1024, 1});
+    auto name = key(NamespaceKey{other, true});
+    OrphanSweep sweep(other);
+    auto run = [&] { return r.remove.runOrphan(other, sweep, checks, 100, 10); };
+    check(!run().wait(wait), "no first observation");
+    auto head = o.revision(1);
+    head.revision = 2;
+    o.seed(head);
+    if (beforeMark) {
+      o.beforeCreate = [&](auto k) { if (k == name) loseWrite(); };
+      failed(wait, run());
+      o.beforeCreate = {};
+    } else {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      o.publishing = &gate.promise;
+      auto purge = run();
+      check(!purge.poll(wait) && !o.publishing && r.remove.pendingNamespace() == other &&
+          !o.count("stop " + other), "notice did not suspend");
+      failed(wait, r.remove.resumePending());
+      // Drop the only waiter without resolving the change write.
+    }
+    check(r.remove.pendingNamespace() == other, "forgot the orphan on interruption");
+    r.remove.resumePending().wait(wait);
+    check(!r.remove.pendingNamespace() && o.count("write " + name) == 1 &&
+        o.data.contains(name) == !beforeMark && o.count("stop " + other) == !beforeMark,
+        "retried an unproven orphan mark or skipped a confirmed one");
+  }
+}
 }  // namespace
 
 int main() try {
@@ -294,6 +412,8 @@ int main() try {
   scopedRecovery(wait);
   tenantCleanup(wait);
   retirement(wait);
+  interruptedOrphan(wait);
+  cancelledOrphan(wait);
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
