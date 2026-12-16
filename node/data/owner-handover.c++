@@ -18,9 +18,11 @@ const Commit& checkRecord(const Record& reply, const Handover::Stream& stream,
   checkJournal(stream, reply->evidence);
   const auto& entry = *reply->retained;
   KJ_REQUIRE(entry.database == stream.database && entry.term == stream.term && entry.shard == startup.shard &&
-      entry.number == number && number > startup.evidence.published && number <= stream.through &&
-      ownerRecordBytes(entry.payload.frames.size()) == startup.bytes.at(number - startup.evidence.published - 1),
+      entry.number == number && number > startup.evidence.published && number <= stream.through,
       "different startup record");
+  auto i = number - startup.evidence.published - 1;
+  KJ_REQUIRE(ownerRecordBytes(entry.payload.frames.size()) == startup.bytes.at(i) &&
+      OwnerInventory::Retained::Image::from(entry) == startup.images.at(i), "changed retained image");
   return entry;
 }
 
@@ -41,8 +43,9 @@ public:
         ltx::codec(), bucketReadRules(), ltx::checksums());
     writer.firstOpen(prefix.listing, prefix.history.plan());
     while (sent < stream.through) {
-      // Bound the borrowed frames by one request plus the record
-      // crossing it. A single admitted commit is always tried whole.
+      // Size the window by frame bytes. Owner journal framing is
+      // absent from LTX. Always try the next pair together, even if
+      // rewriting one page compresses two large WALs into one PUT.
       uint64_t bytes = 0;
       auto end = sent;
       do {
@@ -51,12 +54,12 @@ public:
         KJ_REQUIRE(owner.live() && entry.preChecksum == chainChecksum(db, end - 1),
             "unrelated predecessor of recovered write");
         auto size = ownerRecordBytes(entry.payload.frames.size());
-        KJ_REQUIRE(size <= UINT64_MAX - bytes);
-        bytes += size;
+        KJ_REQUIRE(entry.payload.frames.size() <= UINT64_MAX - bytes);
+        bytes += entry.payload.frames.size();
         window.push_back(std::move(next));
         UploadRecord charge{db, term, end, size};
         KJ_REQUIRE(co_await owner.budget.prepareExposure(charge, *this), "recovered record unavailable");
-      } while (end < stream.through && bytes < owner.policy.singleRequestBytes);
+      } while (end < stream.through && (window.size() < 2 || bytes < owner.policy.singleRequestBytes));
       FileKey range{db, {File::SMALL_LOG, sent + 1, end, term}};
       co_await writer.upload(range, {});
       KJ_REQUIRE(sent == end && owner.live(), "unanswered retained upload");
@@ -158,7 +161,8 @@ kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
   checkJournal(stream, startup.evidence);
   auto credited = startup.evidence.published;
   KJ_REQUIRE(live() && !db.number && startup.shard.has_value() && policy.singleRequestBytes &&
-      !startup.bytes.empty() && stream.through - credited == startup.bytes.size(),
+      !startup.bytes.empty() && stream.through - credited == startup.bytes.size() &&
+      startup.images.size() == startup.bytes.size(),
       "retained root boundary changed");
 
   // Reconcile a previous attempt first, including a lost file-worker
@@ -180,8 +184,10 @@ kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
     if (plan.through > saved.published) {
       auto reply = co_await local(RetainedCommit{plan.through, false});
       auto& last = checkRecord(reply, stream, startup, plan.through);
+      auto image = OwnerInventory::Retained::Image::from(last);
       KJ_REQUIRE(live() && history.boundary().has_value() && history.boundary()->term == term &&
-          last.postChecksum == history.checksum() && last.payload.pageSize == history.boundary()->pageSize,
+          image.checksum == history.checksum() && image.pageSize == history.boundary()->pageSize &&
+          image.pageCount == history.boundary()->pageCount,
           "different uploaded owner suffix");
     }
 

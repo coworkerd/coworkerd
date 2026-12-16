@@ -32,21 +32,30 @@ private:
 };
 
 // The log worker verifies the records one at a time. Only the stream
-// identity and whole-record charges pass to CONTROL at startup. A
+// identity, image boundaries and charges pass to CONTROL at startup. A
 // possible exposure is not a confirmation or permission to publish.
 struct OwnerInventory {
   struct Retained {
     OwnerEvidence evidence;
     std::optional<uint32_t> shard;
     std::vector<uint64_t> bytes;  // contiguous from published + 1
+    // Same order as bytes, including intermediate sizes before a
+    // shrink. Size accounting must also include the verified base.
+    struct Image {
+      uint32_t pageSize, pageCount;
+      uint64_t checksum;
+      static Image from(const Commit&);
+      bool operator==(const Image&) const = default;
+    };
+    std::vector<Image> images = {};
   };
   std::vector<Retained> streams;
+  std::vector<FileKey> credits;
   // A private range index can return individual credits. The physical
   // suffix is still required and only contiguous coverage permits trim.
   using LoadRanges = std::function<std::vector<FileKey>(const kj::Directory&, const OwnerEvidence&)>;
   static OwnerInventory load(const std::filesystem::path& stack, const LoadRanges& ranges = {});
   void restore(NodeUploadBudget&) const;
-  std::vector<FileKey> credits;
 };
 
 class ReplayResult;

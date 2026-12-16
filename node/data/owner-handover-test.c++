@@ -237,7 +237,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
     }, {}};
   ObjectStore objects(f.config, io.provider->getNetwork(), io.provider->getTimer());
   auto store = makeUploadStore(objects, "unit");
-  bool loseSave = which == Case::RETRY, mismatch = which == Case::MISMATCH;
+  bool loseSave = which == Case::RETRY;
   unsigned captures = 0;
   RetainedOwner worker{*budget, *store, {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20},
     [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
@@ -249,12 +249,22 @@ void recover(kj::AsyncIoContext& io, Case which) {
       }
       auto result = job.run(temp);
       job.verify(result);
-      if (mismatch && captures == 2 && result.retained) ++result.retained->postChecksum;
       return std::make_shared<const OwnerFileReply>(std::move(result));
     },
     [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
       ++captures;
       if (which == Case::LAST_SLOT) co_return fullPlan(bucket, bucket.reads);
+      if (which == Case::MISMATCH && captures == 2) {
+        // A self-consistent LTX can still describe another owner image.
+        auto& body = bucket.files.at(key(FileKey{db, {File::SMALL_LOG, 2, end, term}}));
+        auto original = std::exchange(body, {});
+        KJ_DEFER(body = std::move(original));
+        std::string other(512, 'z');
+        ltx::codec().write({format.version, format.flags, 512, 1, 2, end, sumOf(initial), 1000},
+            sumOf(other), [&](const ltx::Page& visit) { visit(1, other); },
+            [&](auto bytes) { body += bytes; });
+        co_return co_await f.capture();
+      }
       co_return co_await f.capture();
     },
     [&](AlarmHint hint) -> kj::Promise<void> {
@@ -264,6 +274,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
       return kj::READY_NOW;
     }, [] { return true; }};
   if (which == Case::WINDOW) worker.policy.singleRequestBytes = 1024;
+  if (which == Case::LAST_SLOT) worker.policy.singleRequestBytes = 696;
   auto run = [&] { worker.recover(stream, saved, frozen).wait(wait); };
   auto blocked = [&] {
     KJ_REQUIRE(kj::runCatchingExceptions(run) != kj::none && records.read(end).has_value() &&
@@ -280,7 +291,6 @@ void recover(kj::AsyncIoContext& io, Case which) {
   if (which == Case::MISMATCH) {
     blocked();
     KJ_REQUIRE(journal.read().published == base && bucket.puts == 1, "trusted another owner image");
-    mismatch = false;
   }
   run();
   frozen.verify(old).wait(wait);

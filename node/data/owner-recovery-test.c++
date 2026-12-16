@@ -552,6 +552,31 @@ void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) 
   }
 }
 
+void retainedSizes(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  RecoveryJournal journal(*dir, root, term);
+  journal.registered(space);
+  journal.published({root, {File::SMALL_LOG, 1, 2, term}});
+  OwnerFiles records(*dir, root, term, shard);
+  auto append = [&](uint64_t number, uint32_t width, uint32_t count) {
+    std::string frames((width + 24) * 2, 0);
+    frames[3] = 1;
+    frames[width + 24 + 3] = 2;
+    for (int i = 0; i < 4; ++i) frames[width + 24 + 7 - i] = char(count >> (8 * i));
+    records.append({root, shard, term, number, number - 1, number, {0, width, std::move(frames)}});
+  };
+  append(3, 4096, 258);
+  append(4, 4096, 2);
+  auto inventory = OwnerInventory::load(path);
+  using Image = OwnerInventory::Retained::Image;
+  expect(inventory.streams.at(0).images == std::vector<Image>{{4096, 258, 3}, {4096, 2, 4}},
+      "lost intermediate retained size before shrink");
+  append(5, 4096, 0);
+  reject([&] { OwnerInventory::load(path); });
+}
+
 void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path) {
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   auto space = Reader{}.record;
@@ -634,7 +659,9 @@ void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
     entry.number = n;
     entry.preChecksum = n - 1;
     entry.postChecksum = n;
-    entry.payload.frames.resize(n * 536);
+    entry.payload.frames.assign(n * 536, 0);
+    for (uint64_t i = 0; i < n; ++i) entry.payload.frames[i * 536 + 3] = char(i + 1);
+    entry.payload.frames[(n - 1) * 536 + 7] = char(n);
     records.append(entry);
   }
   auto two = recordName("-2.commit"), three = recordName("-3.commit");
@@ -1031,6 +1058,8 @@ int main() {
       std::filesystem::path(temp) / "unwritten");
   stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "trim");
+  retainedSizes(*dir->openSubdir(kj::Path({"sizes"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "sizes");
   rangeCredits(*dir->openSubdir(kj::Path({"ranges"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "ranges");
   inventory(*dir, temp);

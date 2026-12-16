@@ -154,6 +154,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       KJ_REQUIRE(entry.has_value() && (!prior || *prior == entry->preChecksum),
           "broken local owner chain");
       retained.bytes.push_back(ownerRecordBytes(entry->payload.frames.size()));
+      if (mode == Scan::STARTUP) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
       prior = entry->postChecksum;
       through = n;
     }
@@ -181,6 +182,19 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
 }
 
 }  // namespace
+
+OwnerInventory::Retained::Image OwnerInventory::Retained::Image::from(const Commit& entry) {
+  // The journal checks framing and the record digest. The database
+  // page count is the big-endian commit marker of the last WAL frame.
+  const auto& payload = entry.payload;
+  auto stride = size_t{24} + payload.pageSize;
+  auto& frames = payload.frames;
+  KJ_REQUIRE(!frames.empty() && frames.size() % stride == 0);
+  auto marker = reinterpret_cast<const unsigned char*>(frames.data() + frames.size() - stride + 4);
+  auto count = uint32_t(marker[0]) << 24 | uint32_t(marker[1]) << 16 | uint32_t(marker[2]) << 8 | marker[3];
+  KJ_REQUIRE(count, "missing retained commit marker");
+  return {payload.pageSize, count, entry.postChecksum};
+}
 
 OwnerInventory OwnerInventory::load(const std::filesystem::path& stack, const LoadRanges& ranges) {
   OwnerInventory result;
