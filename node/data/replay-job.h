@@ -46,7 +46,7 @@ struct ReplayJob {
   };
   std::optional<Seed> seed = {};
 
-  // For a newly published owner log only. Require the already synced
+  // For a newly published owner file only. Require the already synced
   // physical receipt and verify the exact listed file on the worker
   // before replacing the logical receipt. Never write a cursor here.
   std::optional<WalCursor> publishedCursor = {};

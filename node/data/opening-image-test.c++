@@ -34,6 +34,7 @@ struct Inputs final: kj::HttpService {
   unsigned scans = 0;
   bool changeBeforeHead = false, forbidden = false, wrongSize = false, weak = false;
   bool quote = false, denyHead = false;
+  std::function<void()> onRange;
 
   bool returning;
   std::string firstImage;
@@ -109,6 +110,7 @@ struct Inputs final: kj::HttpService {
     auto end = std::stoull(range.substr(range.find('-') + 1));
     KJ_REQUIRE(range.starts_with("bytes=") && end >= start && end < file.bytes.size());
     if (!start) ++file.starts;
+    if (onRange) std::exchange(onRange, {})();
     if (start && (file.changes || forbidden)) {
       if (!forbidden) {
         --file.changes;
@@ -347,9 +349,41 @@ void published(kj::AsyncIoContext& io) {
   record.cursor(*stack, db, boot, [] {}, wrong.publishedCursor);
   run(wrong);
   record.cursor(*stack, db, boot, [] {}, wal);
+  // The worker already selected the original WAL. Finish its backfill
+  // while the pinned range request is waiting for the HTTP response.
+  auto backfill = wal;
+  backfill.tip.frames = 0;
+  backfill.tip.end = {};
+  t.source.onRange = [&] { record.cursor(*stack, db, boot, [] {}, backfill); };
+  auto late = t.submit(std::make_shared<const ReplayJob>(base)).wait(io.waitScope);
+  KJ_REQUIRE(!late->candidate && !t.source.onRange &&
+      record.cursor(*stack, db, boot, [] {}) == backfill &&
+      record.run(*stack, db, boot, [] {})->position.through == 1);
+  base.publishedCursor = backfill;
   run(base, 2);
-  KJ_REQUIRE(!first.heads && last.starts == 5 && substituted.starts == 1 && longer.starts == 1,
+  KJ_REQUIRE(!first.heads && last.starts == 6 && substituted.starts == 1 && longer.starts == 1,
       first.heads, last.starts, substituted.starts, longer.starts);
+
+  for (auto kind: {File::MERGED_LOG, File::SNAPSHOT}) {
+    auto file = FileKey{db, {kind, 1, 2, old}};
+    auto& object = t.source.files[key(file)];
+    auto format = ltx::codec().outputFormat();
+    ltx::codec().write({format.version, format.flags, 4096, 100, 1, 2, 0, 1000}, sum,
+        [&](const ltx::Page& page) {
+      for (uint32_t i = 1; i <= 100; ++i)
+        page(i, std::string_view(t.source.expected).substr((i - 1) * 4096, 4096));
+    }, [&](auto bytes) { object.bytes += bytes; });
+    auto job = base;
+    job.position->save->endpoint = VerifiedEndpoint{file, object.tag(), object.bytes.size(), sum, 4096, 99};
+    auto bad = t.submit(std::make_shared<const ReplayJob>(job)).wait(io.waitScope);
+    KJ_REQUIRE(!bad->candidate && record.run(*stack, db, boot, [] {})->endpoint->key != file);
+    job.position->save->endpoint->pageCount = 100;
+    auto ok = t.submit(std::make_shared<const ReplayJob>(job)).wait(io.waitScope);
+    auto saved = record.run(*stack, db, boot, [] {});
+    KJ_REQUIRE(ok->candidate.has_value() && ok->candidate->endpoint->key == file &&
+        saved && saved->endpoint->key == file && saved->position == ok->candidate->position &&
+        record.cursor(*stack, db, boot, [] {}) == backfill);
+  }
 }
 void testReturn(kj::AsyncIoContext& io, std::string_view check) {
   auto name = (std::filesystem::temp_directory_path() / "opening-image-XXXXXX").string();

@@ -123,7 +123,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
       const auto& save = *request.save;
       const auto& endpoint = save.endpoint.value();
       const auto& file = endpoint.key.file;
-      KJ_REQUIRE(endpoint.key.database == job.db && file.term == job.term && file.kind == File::SMALL_LOG);
+      KJ_REQUIRE(endpoint.key.database == job.db && file.term == job.term && file.kind != File::CUT);
       if (request.cursor(*stack, job.db, boot, live) != cursor || cursor.tip.through != file.end ||
           cursor.tip.pageSize != endpoint.pageSize || cursor.checksum != endpoint.checksum) return reply;
       auto io = kj::setupAsyncIo();
@@ -134,7 +134,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
           meta->header.pageSize != endpoint.pageSize || meta->header.pageCount != endpoint.pageCount ||
           meta->trailer.postChecksum != endpoint.checksum) return reply;
       live();
-      request.run(*stack, job.db, boot, live);
+      reply->candidate = request.run(*stack, job.db, boot, live, job.publishedCursor);
     } else if (job.storeCursor) {
       reply->cursor = request.cursor(*stack, job.db, boot, live, job.storeCursor);
     } else {
