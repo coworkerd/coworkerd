@@ -1,0 +1,168 @@
+// Run explicitly with the development build's coworkerd-data-ox-keys.
+// node tests/cluster/faults/takeover-live.mjs <kernel> both|missing
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { eventually, json, request } from '../cluster.mjs';
+import { withBarriers } from './barriers.mjs';
+import { fixtureProcesses } from './register.mjs';
+import { oxKeys } from './ox.mjs';
+import { checkPublishedRoot } from './takeover-publish.mjs';
+import { readTerms } from './takeover-terms.mjs';
+
+const source = `import { DurableObject } from 'cloudflare:workers';
+export class Root extends DurableObject {
+  async fetch(req) {
+    const store = this.ctx.storage;
+    if (req.method === 'POST') await store.put('value', await req.json());
+    return Response.json({ id: this.ctx.id.toString(), value: await store.get('value') });
+  }
+}
+export default { fetch(req, env) { return env.DB.getByName('sole').fetch(req); } };`;
+
+async function place(cluster) {
+  const tenant = await cluster.tenant('takeover');
+  await cluster.deploy(tenant, 'probe', source, { wrangler: {
+    durable_objects: { bindings: [{ name: 'DB', class_name: 'Root' }] },
+    migrations: [{ tag: 'v1', new_sqlite_classes: ['Root'] }],
+  } });
+  const { namespaceId, shards } = await cluster.api(tenant.path + '/workers/probe/namespaces/Root',
+    { token: tenant.token });
+  assert.match(namespaceId, /^[a-f0-9]{64}$/);
+  const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('namesole').digest();
+  const shard = Number(id.readBigUInt64BE() % BigInt(shards));
+  const score = node => createHash('sha256').update(namespaceId + '/' + shard + '\0' + node).digest().readBigUInt64BE();
+  const order = [...cluster.nodes].sort((a, b) => score(a) > score(b) ? -1 :
+    score(a) < score(b) ? 1 : a.localeCompare(b));
+  return { order, namespaceId, shard, object: id.toString('hex') };
+}
+
+async function stop(barriers, node, operation, position, detail) {
+  const step = barriers.step(node, operation, position, 1);
+  const gate = barriers.hold(step);
+  const reach = barriers.reach(step, detail);
+  await gate.reached;
+  try {
+    await gate.stop('kill');
+  } finally {
+    gate.release();
+    await reach;
+  }
+  return gate;
+}
+
+async function active(cluster, node, expected) {
+  return eventually('active members on ' + node, async () => {
+    const { membership } = await cluster.state(node);
+    assert.equal(membership.selfExpired, false);
+    assert.equal(membership.leaseStatus, 'active');
+    const members = membership.members.filter(m => m.state === 'active' && m.durableProcesses > 0);
+    assert.deepEqual(members.map(m => m.nodeId).sort(), [...expected].sort());
+    const self = members.find(m => m.nodeId === node);
+    assert.equal(self.epoch, membership.epoch);
+    return { nodeId: node, epoch: self.epoch };
+  }, { timeout: 50000, interval: 500 });
+}
+
+async function fence(cluster, node, term) {
+  const name = [term.namespaceId, term.shard, 1, term.number].join('-') + '.fence';
+  const text = 'COWPAR01\n' + name + '\n';
+  const expected = Buffer.concat([Buffer.from(text), createHash('sha256').update(text).digest()]);
+  const bytes = await cluster.compose(['exec', '-T', node, 'base64', '-w0',
+    '/var/lib/coworkerd/partner-records/' + name]);
+  return { node, fenced: Buffer.from(bytes, 'base64').equals(expected) };
+}
+
+async function run(cluster, barriers, missing) {
+  const { order, namespaceId, shard, object } = await place(cluster);
+  const [first, next, other] = order;
+  const position = namespaceId + '/' + shard + '/1';
+  async function call(node, action, body, attempt = 1) {
+    const result = await request(cluster.urls[node], '/takeover/probe', {
+      ...(body !== undefined && { method: 'POST', body }), timeout: 20000,
+    });
+    barriers.clientResult(barriers.step(node, action, position, attempt), result);
+    return result;
+  }
+  async function snapshot(label) {
+    const snap = JSON.parse(await cluster.compose(['exec', '-T', 'takeover-store', 'node',
+      '/takeover-store.mjs', 'snapshot']));
+    const terms = readTerms(snap.entries);
+    barriers.observe(barriers.step('storage', label, position, 1), { terms, keys: snap.keys });
+    return snap;
+  }
+
+  const owner = await active(cluster, first, order);
+  const value = randomUUID();
+  const confirmed = await call(first, 'confirmed', value);
+  assert.deepEqual(json(confirmed, 200, 'original write'), { id: object, value });
+  const before = await snapshot('before-loss');
+  const [old] = readTerms(before.entries);
+  assert.equal(old.shard, shard);
+  assert.equal(old.namespaceId, namespaceId);
+  assert.deepEqual([...old.partners].sort(), [next, other].sort());
+  await stop(barriers, first, 'after-confirmation', position, { owner, old });
+  const gate = missing && await stop(barriers, other, 'before-takeover', position, { old });
+  const successor = await active(cluster, next, missing ? [next] : [next, other]);
+  let pending;
+  if (gate) {
+    const rejected = await call(next, 'blocked-write', randomUUID());
+    const waiting = await snapshot('blocked');
+    const history = readTerms(waiting.entries);
+    assert.equal(history.length, 2);
+    assert.deepEqual(history[0], old);
+    assert.equal(history[1].owner, next);
+    assert.equal(history[1].nodeEpoch, successor.epoch);
+    assert.equal(history[1].start, undefined);
+    assert.equal(history[1].released, false);
+    assert.equal(json(rejected, 503, 'blocked write').code, 'DO_SHARD_WAITING');
+    const read = await call(next, 'blocked-read');
+    assert.equal(json(read, 503, 'blocked read').code, 'DO_SHARD_WAITING');
+    pending = (await snapshot('before-return')).entries;
+    assert.deepEqual(pending, waiting.entries, 'changed the pending term on retry');
+    await gate.restore();
+    await active(cluster, other, [next, other]);
+    assert.deepEqual(await active(cluster, next, [next, other]), successor);
+  } else {
+    await active(cluster, other, [next, other]);
+  }
+  let recovered = await call(next, 'successor-read');
+  if (gate) {
+    // Mutual membership can precede a usable data session. Only retry
+    // a named wait on this read. Never retry either write.
+    for (let attempt = 2; recovered.status === 503 && attempt <= 31; ++attempt) {
+      assert.equal(json(recovered, 503, 'pending finish').code, 'DO_SHARD_WAITING');
+      await delay(1000, undefined, { signal: barriers.signal });
+      recovered = await call(next, 'successor-read', undefined, attempt);
+    }
+  }
+  const after = await snapshot('after-read');
+  if (pending) {
+    const start = pending.find(row => row.key.endsWith('/0000000000000002')).key + '.start';
+    assert.deepEqual(after.entries.filter(row => row.key !== start), pending, 'replaced the waiting proposal');
+  }
+  const journals = await Promise.all(old.partners.map(node => fence(cluster, node, old)));
+  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
+  const parsed = await oxKeys(parser, after.keys, { signal: barriers.signal });
+  checkPublishedRoot({ before, after, parsed, owner, successor, confirmed, recovered, journals });
+  console.log('Takeover', { shard, owner, successor, journals });
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const { runSuite } = await import('../run.mjs');
+  const [kernel, mode] = process.argv.slice(2);
+  assert.ok(kernel && ['both', 'missing'].includes(mode), 'expected kernel directory and both or missing');
+  const name = 'takeover-' + mode;
+  const probe = cluster => withBarriers(name, b => run(cluster, b, mode === 'missing'),
+    { signal: cluster.signal, processes: fixtureProcesses(cluster) });
+  const options = {
+    nodeComposeResources: { cpus: 2 },
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    composeOverlay: fileURLToPath(new URL('./takeover-store.yml', import.meta.url)),
+    configureNode: node => ({ storage: { endpoint: 'http://takeover-store:' + (8334 + Number(node.at(-1))),
+      credentialsFile: '/var/lib/coworkerd-secrets/server.json' } }),
+  };
+  process.exitCode = await runSuite([[name, probe]], kernel, new AbortController().signal, options);
+}
