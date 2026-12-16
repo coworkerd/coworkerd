@@ -577,10 +577,14 @@ private:
       auto [listing, sample] = co_await timedList(memberPrefix(serverId));
       if (starting || state.clockChecks == 0) noteClock(sample, starting);
       auto nodes = readMemberListing(listing);
-      const auto& self = nodes[serverId];
+      auto& self = nodes[serverId];
+      // A replay only settled the old request. A new listing must
+      // choose a fresh epoch, without waiting on our own inert create.
+      const bool replayed = admission && admission->replayed && admission->replayed(self.latest()) &&
+          !self.epochs.at(self.latest()).heartbeat;
       // Only the gate can recover a gated candidate. Recognizing this
       // instance distinguishes a collision but cannot authorize adoption.
-      if (gatedCandidate && self.latest() > epoch && self.latest() == gatedCandidate->epoch) {
+      if (!replayed && gatedCandidate && self.latest() > epoch && self.latest() == gatedCandidate->epoch) {
         auto back = co_await bounded(store.get(memberRegistrationKey(serverId, self.latest())));
         requireStorage(back.status == 200, "unconfirmed gated registration");
         auto read = parseMemberRecord(back.bytes);
@@ -601,9 +605,10 @@ private:
           co_return;
         }
       }
-      if (!starting && epoch && self.latest() > epoch) {
+      if (!replayed && !starting && epoch && self.latest() > epoch) {
         conflict(false, "epoch " + std::to_string(self.latest()) + " of this id was registered by another process");
       }
+      if (replayed) self.epochs.at(self.latest()).registered = false;
       auto use = identityUse(self, listing.dateUnixMs, config.ttlSeconds);
       if (use.inUse) {
         co_await waitForIdentity(use, starting);

@@ -1214,6 +1214,47 @@ holder can restart repeatedly before returning to an old term and still
 prove the original identity by exact lookup. One restart per day adds
 at most 365 such entries in an ordinary year without other epoch changes.
 
+Two more local files protect one outstanding conditional create. They
+add no bucket keys.
+
+| File | Contents |
+| --- | --- |
+| `node-registration.request` | Exact bytes of the proposed registration object, including the fields of the process that prepared it |
+| `node-registration.pending` | Exclusive hard link to the flushed `node-registration` snapshot whose last row names the request |
+
+Before sending, flush the request file and its directory, create the link
+without replacing an existing entry and flush the directory again. The
+link commits the reservation. Never replace its snapshot or request while
+the link exists. A request without a link is ignored. A pending link to
+another file, an unreadable or malformed request, or a request that does
+not match the snapshot's cluster, node, instance and epoch stops startup.
+The request must fit the object client's 64 MiB read limit. Only one is
+kept per node. An ordinary record with an address and a few feature names
+uses hundreds of bytes.
+
+A successful create settles the request. After a lost reply, only a
+successful read of the exact key or a successful create settles it. A
+different winner also prevents a late conditional create and does not
+prove this directory's identity. Remove the link and flush the directory
+before removing the request file. A crash, cancellation, timeout or
+negative read cannot settle the request.
+
+At the ordinary registration retry interval, run the complete gate again
+under this process's ownership and exclusion. Check directory continuity,
+replacement, departure, retirement and current bucket admission. The only
+permitted write while pending is the same conditional create at the same
+key with the stored bytes. Never regenerate them from the new address,
+clock, capabilities or feature set. After a conditional refusal read the
+key to establish its winner. A replay sends no heartbeat and grants no
+service under that epoch. List again and propose a fresh epoch with the
+live process's instance, retaining the verified winner as the previous
+registration.
+
+When a create already succeeded and only the read-back failed, the same
+process may verify the original candidate again through the complete gate.
+Require byte equality and current authority before activation. Do not
+resend that confirmed create or adopt it just because its instance matches.
+
 The newest registration check reads all pages under this node's
 `epochs/` prefix, keeping one page and the continuation history.
 With full 1,000-key pages the incremental listing guard would need

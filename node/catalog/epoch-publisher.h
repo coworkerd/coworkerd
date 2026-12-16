@@ -19,6 +19,12 @@ template <typename Objects>
 class RegistrationWindow {
 public:
   virtual ~RegistrationWindow() = default;
+  // Called by nodeAdmission under the history lock, before preparing
+  // another candidate. A durable window may instead select the last
+  // flushed tuple and return its original request for a fresh gate pass.
+  virtual std::optional<std::string> prepare(const Objects&, int, const state::Bucket&,
+      const state::MemberFeatures&, const MemberRecord&,
+      std::span<const state::NodeRegistration>) { return {}; }
   virtual bool heldFor(const Objects&, const state::Bucket&, const state::MemberFeatures&,
       const state::NodeRegistration&) const = 0;
   virtual bool begin() = 0;
@@ -31,12 +37,13 @@ public:
 template <typename Objects>
 class EpochPublisher final: public data::EpochPublisher, private state::MemberAdmission {
 public:
-  enum class Mode { CREATE, VERIFY };
+  enum class Mode { CREATE, VERIFY, REPLAY };
   EpochPublisher(Objects& objects, RegistrationWindow<Objects>& window, state::Bucket expected,
       state::MemberFeatures local, const MemberRecord& record, kj::Timer& timer, uint32_t settleMs,
-      std::function<void()> stop, Mode mode = Mode::CREATE)
+      std::function<void()> stop, Mode mode = Mode::CREATE, std::string replay = {})
       : objects(objects), window(window), expected(std::move(expected)), local(std::move(local)),
-        identity{record.nodeId, record.instance, record.epoch}, bytes(state::encodeNodeRegistration(record, this->local)),
+        identity{record.nodeId, record.instance, record.epoch},
+        bytes(mode == Mode::REPLAY ? std::move(replay) : state::encodeNodeRegistration(record, this->local)),
         timer(timer), settleMs(settleMs), stop(std::move(stop)), markers(objects), mode(mode) {
     KJ_REQUIRE(this->expected.format == state::integration::FORMAT &&
         state::sameCluster(this->expected, this->local) && bool(this->stop), "unbound node publication");
@@ -99,7 +106,7 @@ private:
     }
     if (!window.begin()) co_return;
     if (!fenceHeld(identity)) {
-      window.settled();
+      if (mode != Mode::REPLAY) window.settled();
       co_return;
     }
     std::exception_ptr uncertain;
@@ -109,12 +116,13 @@ private:
       created = (co_await objects.createOnce(name, bytes)).created;
     } catch (const kj::Exception& error) {
       if (!isWriteOutcomeUnknown(error)) {
-        window.settled();
+        // A refused replay says nothing about the original request.
+        if (mode != Mode::REPLAY) window.settled();
         throw;
       }
       uncertain = std::current_exception();
     }
-    if (!uncertain) {
+    if (!uncertain && (created || mode != Mode::REPLAY)) {
       window.settled();
       if (!created) co_return;
     }
@@ -126,14 +134,15 @@ private:
       if (uncertain) std::rethrow_exception(uncertain);
       throw;
     }
-    if (uncertain) {
-      if (reply.status != 200) std::rethrow_exception(uncertain);
+    if (uncertain && reply.status != 200) std::rethrow_exception(uncertain);
+    requireStorage(reply.status == 200, "unconfirmed node registration");
+    if (uncertain || (mode == Mode::REPLAY && !created)) {
       // A winner now occupies this create-only key, including when
       // another process won. A late conditional create cannot replace it.
       window.settled();
     }
-    requireStorage(reply.status == 200, "unconfirmed node registration");
     won = reply.bytes == bytes;
+    KJ_REQUIRE(mode != Mode::REPLAY || won, "another registration won the pending epoch");
   }
 };
 
