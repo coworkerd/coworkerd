@@ -273,6 +273,8 @@ public:
   struct EpochAdmission {
     std::function<kj::Promise<bool>(ObjectStore&, MemberRecord, kj::Timer&, uint32_t settleMs)> activate;
     std::function<bool(const MemberRecord&)> current;
+    // A settled replay has no heartbeat and is never a service epoch.
+    std::function<bool(uint64_t)> replayed = {};
   };
   virtual void installEpochAdmission(EpochAdmission) {
     KJ_FAIL_REQUIRE("epoch admission requires object store membership");
