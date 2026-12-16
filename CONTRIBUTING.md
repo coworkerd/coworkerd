@@ -228,14 +228,14 @@ built and tested on its author's machine, and what is asked for there is small o
 Asked for:
 
 - **Before a push**: the targets the change touches build, and their unit and component tests pass.
-- **A new cluster case** passes ten times in a row, run by its name
-  (`node tests/cluster/run.mjs "$kernel" <case>`; the runner gives each node its two-CPU quota).
-- **A change to an existing cluster case, or to the code a case is there for**: ten runs of the cases it touches.
-- **A new unit or component test** has one mutation check: break the line the test is there for, see the test fail,
-  restore the line.
+- **A new or changed cluster case** passes when run by its name
+  (`node tests/cluster/run.mjs "$kernel" <case>`; the runner gives each node its two-CPU quota). A case that reads
+  logs or depends on timing is run three times.
 - **New state that more than one thread reads or writes**: its tests join the ThreadSanitizer set
   (`scripts/check-routing-tsan.sh`).
-- **A test that failed once and passed on a repeat** is a finding. Name it in the pull request or open an issue; it is
+- **A test of bytes that are stored in the bucket** has one mutation check: break the line the test is there for,
+  see the test fail, restore the line. A stored format cannot be corrected after a release; everything else can.
+- **A test that failed once and passed on a repeat** is named in the pull request. The review says whether it is
   settled before the merge.
 
 The pull request says what was run and what came out, in a few lines. The output of a failing run goes into the pull
@@ -244,7 +244,9 @@ request or the issue.
 Not asked for:
 
 - A local run of the whole cluster suite. The hosted shards do that in parallel in the run before the merge.
-- More than ten repeats, repeats of cases the change does not touch, or a mutation check for every step of a change.
+- Repeat runs beyond the above, or a mutation check for any other test.
+- Cases for several faults at once, for every order of events or for every timing of one fault. A change brings the
+  case that shows its behavior; a wider fault set is written when its issue asks for it, usually before a release.
 - Records of the host, hashes of the source or of built files, or archives of test output.
 - Measurements, unless the issue asks for one. A reading an issue asks for is taken once, with its commands beside it.
 
