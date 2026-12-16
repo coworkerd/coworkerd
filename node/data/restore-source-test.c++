@@ -139,7 +139,7 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
   ScheduleRestore schedule;
   RestoreWindow read;
   {
-    RestoreWorkers workers(2, {3, 2, 2 << 20, 2 << 20}, [&](Database source, RestoreAddress address,
+    RestoreWorkers workers(2, {2, 2, 2 << 20, 2 << 20}, [&](Database source, RestoreAddress address,
         std::function<bool()> current, RestoreSize) {
       KJ_REQUIRE(caller != std::this_thread::get_id() && source == db && current());
       if (address == RestoreAddress(int64_t{10})) {
@@ -176,8 +176,6 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
       KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED);
     };
     check(schedule(db, point));
-    auto red = workers.schedule("red");
-    check(red(db, point));  // Has a reservation but both workers are busy.
     check(read(selected, 1));
     releaseFirst.release();
     // Observe loss of the caller independently of pool shutdown.
@@ -185,8 +183,6 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
     releaseSecond.release();
     KJ_REQUIRE(observed && cancelled.load());
     auto got = other.wait(wait);
-    auto available = red(db, point).wait(wait);
-    KJ_REQUIRE(bool(available), "busy dispatch leaked its reservation");
     KJ_REQUIRE(got->request.resolved == selected->request.resolved &&
         got->request.requested == selected->request.requested &&
         got->request.sourceNamespaceId == selected->request.sourceNamespaceId && got->image == selected->image);
@@ -195,6 +191,28 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
   }
   refused(schedule(db, point), wait);
   refused(read(selected, 1), wait);
+
+  // With a single worker, the loser can reserve its sole image slot
+  // but cannot dispatch. It needs that exact slot on its next attempt.
+  auto busy = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::binary_semaphore release(0);
+  RestoreWorkers single(1, {2, 1, 2 << 20, 2 << 20}, [&](Database, RestoreAddress address,
+      std::function<bool()>, RestoreSize) {
+    if (address == RestoreAddress(int64_t{10})) {
+      busy.fulfiller->fulfill();
+      KJ_REQUIRE(release.try_acquire_for(5s));
+    }
+    return selected;
+  });
+  auto a = single.schedule("blue")(db, int64_t{10});
+  busy.promise.wait(wait);
+  auto red = single.schedule("red");
+  auto rejected = red(db, point);
+  release.release();
+  auto x = a.wait(wait);
+  auto error = kj::runCatchingExceptions([&] { rejected.wait(wait); });
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED);
+  KJ_REQUIRE(bool(red(db, point).wait(wait)), "busy dispatch leaked its reservation");
 }
 
 void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
