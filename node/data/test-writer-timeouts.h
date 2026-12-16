@@ -100,6 +100,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       if (kind != 6) read(le(9, 1) + cmd + le(status, 1), kind == 1 ? 176 : 0);
     };
     auto selection = kj::newPromiseAndFulfiller<void>();
+    unsigned started = 0;
     auto attach = [&](Root& root, uint64_t id, Database base, std::string tenant) {
       root.id = id;
       auto& obj = base.object;
@@ -149,15 +150,19 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         .openFacet = [&](uint32_t slot, std::string name) {
           KJ_REQUIRE(slot == 7 && name == "page");
           return kj::mv(selection.promise);
-        }
+        },
+        .beginMaintenance = [&] { ++started; }
       });
       auto name = text(route.objectName);
       auto storage = text(route.storageId) + le(0, 8) + text("");
+      auto before = started;
       action(root, 1, name + text(route.uniqueKey) + storage);
       action(root, 3, {});
       send(le(3, 1) + le(id, 8) + text(route.objectName + "/0") + name + storage + std::string(44, 0));
       read(le(7, 1) + le(id, 8) + le(0, 1));
+      KJ_REQUIRE(started == before, "timer before verified attachment");
       action(root, 4, le(id, 8) + le(0, 4));
+      KJ_REQUIRE(started == before + 1, "missing stream maintenance");
     };
     attach(a, 21, db, "blue");
     if (order == IDLE_CLOSE) {
@@ -168,7 +173,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id) && selection.fulfiller->isWaiting());
       selection.fulfiller->reject(KJ_EXCEPTION(FAILED, "no verified image"));
       read(le(9, 1) + cmd + le(1, 1));
-      KJ_REQUIRE(channel.active() == 2 && !channel.detachClosed(a.route));
+      KJ_REQUIRE(channel.active() == 2 && started == 2 && !channel.detachClosed(a.route));
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
       auto wrong = a.route;

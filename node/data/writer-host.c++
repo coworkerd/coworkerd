@@ -117,6 +117,7 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<ShardOpenings> cuts;
   std::shared_ptr<CheckpointBinding> checkpoint = std::make_shared<CheckpointBinding>();
   kj::Own<kj::ReadableFile> preimage;
+  std::unique_ptr<PublicationReceipts> receipts;
   std::shared_ptr<OwnerStream> stream;
   // Child streams borrow their root's inventory and callbacks. A parent
   // can leave the dispatch map before the last child finishes draining.
@@ -137,7 +138,6 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<DurableLog::SocketTransitions> sockets;
   bool installing = true, draining = false;
   std::optional<uint64_t> retired;
-  std::unique_ptr<PublicationReceipts> receipts;
 
   Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
     auto& first = *opening;
@@ -433,6 +433,11 @@ kj::Promise<void> WriterHost::install(Opening input) {
         .skippedGrant = [&writer](WriteCheck check) { writer.skippedGrant = std::move(check); },
         .openFacet = [&writer](uint32_t local, std::string name) {
           return writer.selectFacet(local, std::move(name));
+        },
+        .beginMaintenance = [this, &writer] {
+          // Only a verified ATTACH starts a clock. The stream remains
+          // responsible for its prefix even after the child disconnects.
+          writer.stream->startMaintenance(timer, [this](kj::Exception&& e) { log.taskFailed(kj::mv(e)); });
         }});
   writer.installing = false;
   installed = true;
@@ -683,6 +688,7 @@ kj::Promise<void> WriterHost::settlePrevious(std::shared_ptr<const TermRecord> p
     for (auto* writer: previousWriters) {
       writer->stream->stop();
       co_await settleWriterExit(*writer->writes, writer->skippedGrant, [&, writer] { return unused(*writer); });
+      co_await writer->stream->joinMaintenance();
       co_await writer->receipts->drain();
     }
     KJ_REQUIRE(current(), "previous writer settlement expired");

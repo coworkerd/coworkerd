@@ -135,6 +135,7 @@ struct ProcessWriters::Slot {
     }
     in.end();
     receiver = WriterFrames::bind(image, std::move(input), writes, history, sizes, owner);
+    if (reports.beginMaintenance) reports.beginMaintenance();
   }
 
   uint8_t admit(Action action, Input& in) {

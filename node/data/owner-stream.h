@@ -86,6 +86,10 @@ public:
     log.stopConfirming();
   }
 
+  // An expired owner cannot run a final upload. Wait for the existing
+  // publication jobs before settling its receipts and releasing the slot.
+  kj::Promise<void> joinMaintenance() { return maintenance.join(); }
+
   // One scheduled small-log range. The uploader may split between
   // commits. Observe completion only after contiguous coverage reaches
   // this range's end, even when an earlier PUT reply was lost.

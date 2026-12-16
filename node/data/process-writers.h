@@ -35,6 +35,7 @@ public:
     std::function<void(WriteCheck)> skippedGrant;
     // The selected parent, never the child, supplies the durable identity.
     std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
+    std::function<void()> beginMaintenance;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
