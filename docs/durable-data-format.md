@@ -832,8 +832,25 @@ its own interval. A partner the membership has dropped is excluded at once, even
 while its connection is still up. A duplicate notice cannot start a change. A fresh notice that
 leaves too few reachable partners to confirm triggers the change at once, even when idle.
 For silence, sample pending writes and eligibility just before fencing, without
-an intervening wait. For an announced stop keep the decision across a failed
-attempt before fencing while the decisive stop and shortage persist. Retrying it does not require another notice.
+an intervening wait. For a decisive stop keep the decision across a failed
+attempt before fencing. Retrying it does not require another notice.
+
+A higher membership epoch of the sender retires its announcement. The
+decision to replace partners survives until the change reaches its fence,
+the sender is reachable again in its current epoch, or enough other partners
+can confirm again. A connection from an older epoch cannot confirm in the
+new one. The epoch change preserves uninterrupted silence. A later outage
+follows section 6.3 and a stop in the new epoch is a fresh notice. A later
+loss cannot revive an ended decision. No return reopens a fenced term.
+
+For example, A needs two confirmations from B, C and D. C leaves membership
+with its link still up. B announces a stop in epoch 1. A's release read
+fails before fencing and B disconnects. A sees B listed in epoch 2 and
+learns that B is unreachable in that epoch, in either order. With only D
+available, retry the change immediately, even while idle. If B reconnects
+in epoch 2 before the fence, end that decision even if D has since gone
+silent. If B had stopped while C and D could still confirm, C's later
+departure alone would leave the idle term in place.
 
 Before giving up shards, stop confirmations and new acquisitions, then settle or
 fence outstanding changes of ownership and partners. Include every term that gained
