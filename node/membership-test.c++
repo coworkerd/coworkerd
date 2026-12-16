@@ -26,6 +26,8 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace coworkerd {
@@ -933,6 +935,14 @@ void testRegistrationOwnership() {
       "registration and membership disagree on epoch keys");
   PublicationSite s;
   s.open(s.first.instance);
+  {
+    auto shared = s.fence->duplicateDirectory();
+    int flags;
+    KJ_SYSCALL(flags = ::fcntl(shared, F_GETFD));
+    KJ_REQUIRE(flags & FD_CLOEXEC, "registration directory escaped across exec");
+    // A duplicate shares the current lock. An independent open fails.
+    KJ_SYSCALL(::flock(shared, LOCK_EX | LOCK_NB));
+  }
   bool blocked = false;
   try { catalog::RegistrationFence duplicate(s.path, s.bucket, s.local, s.first.instance, [] { return true; }); }
   catch (const kj::Exception&) { blocked = true; }
@@ -947,6 +957,8 @@ void testRegistrationOwnership() {
       !s.fence->begin(), "unbound or reused authority");
   s.exclusive = false;
   KJ_REQUIRE(!s.fence->owns() && !s.admission.membership.current(s.first), "continued after ownership loss");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { s.fence->duplicateDirectory(); }) != kj::none,
+      "duplicated a lost registration grant");
   s.exclusive = true;
   KJ_REQUIRE(!s.fence->owns() && !s.activate(s.first) && s.stops == 1, "restored lost authority");
 }

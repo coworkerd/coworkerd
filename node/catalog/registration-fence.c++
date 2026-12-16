@@ -2,8 +2,6 @@
 #include "peer-capabilities.h"
 #include "state/record-json.h"
 
-#include <kj/io.h>
-
 #include <fcntl.h>
 #include <set>
 #include <sys/file.h>
@@ -165,6 +163,13 @@ RegistrationFence::~RegistrationFence() = default;
 bool RegistrationFence::owns() const {
   if (!lost && !exclusive()) lost = true;
   return !lost;
+}
+
+kj::AutoCloseFd RegistrationFence::duplicateDirectory() const {
+  KJ_REQUIRE(owns(), "registration directory no longer held");
+  int fd;
+  KJ_SYSCALL(fd = ::fcntl(files->root, F_DUPFD_CLOEXEC, 0));
+  return kj::AutoCloseFd(fd);
 }
 
 std::optional<std::string> RegistrationFence::prepare(const ObjectStore& client, int directory,

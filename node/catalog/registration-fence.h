@@ -2,6 +2,8 @@
 
 #include "epoch-publisher.h"
 
+#include <kj/io.h>
+
 #include <filesystem>
 
 namespace coworkerd::catalog {
@@ -19,6 +21,9 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(RegistrationFence);
 
   bool owns() const;
+  // Share this open file description with the departure store. Close the
+  // duplicate normally: unlocking it would release the registration lock.
+  kj::AutoCloseFd duplicateDirectory() const;
   std::optional<std::string> prepare(const ObjectStore&, int directory,
       const state::Bucket&, const state::MemberFeatures&, const MemberRecord&,
       std::span<const state::NodeRegistration>) override;
