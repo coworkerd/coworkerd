@@ -44,6 +44,8 @@ jobs:
     # A pull request that changes only modules of 0.7 that nothing calls yet (and documents) runs the builds and the
     # unit tests and skips the cluster: its own tests decide. Each cut-over pull request of 0.7 removes the
     # directories it wires in from the "modules" case below, so that from then on they run the cluster again.
+    # A part of a larger pull request (its base is that pull request's branch, not main) runs the Linux build and the
+    # unit tests only. The cluster and the macOS build run for the pull request it belongs to, before that reaches main.
     name: Changed paths
     # Every other job needs this one, so a run that another label started does nothing.
     if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
@@ -59,6 +61,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          BASE_REF: ${{ github.base_ref }}
           REQUESTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           # Every job of the run checks out one commit: the merge of the requested head into its base as the base was
@@ -84,6 +87,9 @@ jobs:
                 esac
               done
             done <<< "$files"
+          fi
+          if [[ "${{ github.event_name }}" == pull_request && "$BASE_REF" != main && "$code" == true ]]; then
+            code=modules
           fi
           echo "code=$code" >> "$GITHUB_OUTPUT"
 
@@ -284,7 +290,7 @@ jobs:
   macos-build-and-unit-tests:
     name: Build and unit tests (macos-arm64)
     needs: changes
-    if: needs.changes.outputs.code != 'false'
+    if: needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || github.base_ref == 'main')
     runs-on: macos-26
     timeout-minutes: 55
     env:
@@ -382,7 +388,7 @@ jobs:
         run: |
           printf 'Linux build and unit tests: %s\nCluster integration tests: %s\n' "$UNIT_RESULT" "$CLUSTER_RESULT"
           test "$UNIT_RESULT" = success && test "$CLUSTER_RESULT" = success
-      - name: Require a successful Linux build with unit tests for modules nothing calls yet
+      - name: Require a successful Linux build with unit tests where the cluster does not run
         if: needs.changes.outputs.code == 'modules'
         env:
           UNIT_RESULT: ${{ needs.linux-build-and-unit-tests.result }}
