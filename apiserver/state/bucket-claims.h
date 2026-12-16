@@ -14,7 +14,9 @@ class BucketClaims final: public state::ClaimStore {
 public:
   BucketClaims(BucketTenantStorage<Objects>& storage, std::string defaultHost)
       : storage(storage), directory(storage.objects), defaultHost(std::move(defaultHost)) {
-    KJ_REQUIRE(hostnameValid(this->defaultHost), "expected canonical default hostname");
+    // The default route reserves no DNS name. Accept its sentinel only
+    // here, never in a tenant's hostname claims.
+    KJ_REQUIRE(this->defaultHost == "*" || hostnameValid(this->defaultHost), "invalid default host");
     KJ_REQUIRE(storage.local.role == state::MemberFeatures::CONTROL_PLANE ||
         storage.local.role == state::MemberFeatures::TOOL, "expected a control writer");
   }

@@ -170,6 +170,36 @@ void refusedRegistration(kj::WaitScope& wait) {
   }
 }
 
+void defaultRoute(kj::WaitScope& wait) {
+  Rig r;
+  auto& o = r.o;
+  auto config = options(o);
+  for (auto host: {"", "*.test", "bad host"}) {
+    config.defaultHost = host;
+    check(kj::runCatchingExceptions([&] { Writer invalid(o, o.marker, o.local, config); }) != kj::none &&
+        kj::runCatchingExceptions([&] { BucketClaims invalid(r.storage, host); }) != kj::none,
+        "noncanonical default host");
+  }
+  config.defaultHost = "*";
+  BucketClaims claims(r.storage, config.defaultHost);
+  check(claims.isDefaultHostname("*") && !claims.isDefaultHostname("entry.test") &&
+      !resolveHostname(claims, "*").wait(wait) && o.events.empty(), "sentinel entered claim resolution");
+
+  o.data[markerName] = encodeBucket(o.marker);
+  Writer api(o, o.marker, o.local, config);
+  api.check().wait(wait);
+  TenantRegistrationRequest request;
+  request.identity.id = "a";
+  request.hostnames = {"*"};
+  auto before = o.data;
+  failed(wait, api.create(request));
+  check(before == o.data && api.defaultHostname() == "*", "reserved the default route");
+  request.hostnames = {"entry.test"};
+  auto result = std::get<PublishedTenant>(api.create(request).wait(wait));
+  check(result.manifest.hostnames.contains("entry.test") && o.data.contains(key(HostnameKey{"entry.test", 1})),
+      "reserved a concrete DNS name for the default route");
+}
+
 void policy(kj::WaitScope& wait) {
   for (int fault: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
     Objects o(MemberFeatures::CONTROL_PLANE);
@@ -716,6 +746,7 @@ int main() try {
   registration(wait);
   registrationRace(wait);
   refusedRegistration(wait);
+  defaultRoute(wait);
   policy(wait);
   post(wait);
   refusedPost(wait);
