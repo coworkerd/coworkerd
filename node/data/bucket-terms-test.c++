@@ -900,6 +900,8 @@ void liveLinks(kj::WaitScope& wait) {
   auto later = original;
   ++later[1].nodeEpoch;
   links.membership(later);
+  expect(!current().announcedStop && current().notice == Connection::Notice::REQUIRED &&
+      action(false) == PartnerChange::REPLACE, "registration alone ended a required stop");
   links.stopping(peer, {});
   links.connection({self, later[1], 3, true}, true);
   links.connection({self, peer, 2, false});
@@ -921,6 +923,35 @@ void liveLinks(kj::WaitScope& wait) {
   expect(expired && links.bind(4, {}).sample().links[0].announcedStop, "reused an old OPEN");
   links.membership({self});
   expect(links.bind(4, {}).sample().links[0].vacated, "forgot removed member");
+
+  // The other partner dropped from membership with its socket still
+  // up. A stop on the remaining link now breaks quorum, even while idle.
+  auto pair = next;
+  pair.previousOwner = old.owner;
+  pair.previousTerm = old.number;
+  pair.nonce = nonce;
+  pair.partners.push_back("other");
+  for (bool beforeAdoption: {false, true}) {
+    auto members = later;
+    Member other{"other", 71};
+    members.push_back(other);
+    PartnerLinks dropped(old, timing, [&] { return now; }, [] {});
+    dropped.membership(members);
+    dropped.connection({self, later[1], 1, true});
+    dropped.connection({self, other, 1, true});
+    if (beforeAdoption) dropped.membership({self, other});
+    dropped.adopted(pair);
+    auto held = dropped.bind(4, [](auto&) {});
+    if (!beforeAdoption) dropped.membership({self, other});
+    dropped.stopping(other, {});
+    ++other.nodeEpoch;
+    dropped.membership({self, other});
+    expect(planPartners(pair, held.sample()).change == PartnerChange::REPLACE,
+        "lost the last partner's stop across a membership change");
+    dropped.connection({self, other, 2, true});
+    expect(planPartners(pair, held.sample()).change == PartnerChange::KEEP,
+        "a real connection did not restore quorum");
+  }
 
   // The decision callback sees the new eligibility before returning to
   // the log. A queued proposal is rechecked against the same live input.

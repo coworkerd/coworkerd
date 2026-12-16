@@ -293,6 +293,14 @@ export async function oxTakeover(binary, keys, {
         assert.equal(frames.readUInt32BE(0), 1);
         assert.equal(frames.readUInt32BE(4), 1);
         await writeFile(resolve(cwd, id + '.frames'), frames);
+        if (remote && id === 'b') {
+          db.exec('PRAGMA user_version=30');
+          const wal = await readFile(path + '-wal');
+          assert.equal(wal.length, 32 + 2 * 4120);
+          assert.equal(wal.readUInt32BE(32 + 24 + 60), 0);
+          assert.equal(wal.readUInt32BE(32 + 4120 + 24 + 60), 30);
+          await writeFile(resolve(cwd, 'clock.wal'), wal);
+        }
       } finally {
         db.close();
       }
@@ -301,6 +309,16 @@ export async function oxTakeover(binary, keys, {
     const settings = [port, bucket, accessKey, secretKey, ''].join('\n');
     if (remote) {
       await remoteTakeover(binary, cwd, settings, signal);
+      for (const [at, version] of [[20, 0], [30, 30]]) {
+        const db = new DatabaseSync(resolve(cwd, 'at-' + at + '.sqlite'), { readOnly: true });
+        try {
+          assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+          assert.equal(db.prepare('PRAGMA user_version').get().user_version, version);
+          assert.equal(db.prepare('SELECT value FROM proof').get().value, 42);
+        } finally {
+          db.close();
+        }
+      }
     } else {
       const child = spawn(resolve(binary), [autonomous ? 'data-port-recover' : 'data-port-finish'], {
         cwd, signal, env: { PATH: process.env.PATH }, stdio: ['pipe', 'ignore', 'inherit'],
@@ -353,6 +371,17 @@ export async function oxTakeover(binary, keys, {
       { kind: 'cut', ...db, ...next, first: '3', last: '3', previousCut: old },
       { kind: 'hint', ...shard, objectId, ...old, commit: '2', dueUnixMs: '0' },
       { kind: 'hint', ...shard, objectId, ...next, commit: '0', dueUnixMs: '0' });
+  }
+  if (remote) {
+    const { createHash } = await import('node:crypto');
+    const namespaceId = 'e'.repeat(64);
+    const objectId = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('namedatabase').digest('hex');
+    const db = { namespaceId, objectId, number: 0 };
+    expected.push(
+      { kind: 'cut', ...db, ...old, first: '1', last: '1', previousCut: null },
+      { kind: 'small-log', ...db, ...old, first: '1', last: '1' },
+      { kind: 'small-log', ...db, ...old, first: '2', last: '2' },
+      { kind: 'hint', namespaceId, shard: 0, objectId, ...old, commit: '2', dueUnixMs: '1234' });
   }
   assert.equal(records.length, expected.length, 'unexpected takeover key count');
   for (const entry of expected) {

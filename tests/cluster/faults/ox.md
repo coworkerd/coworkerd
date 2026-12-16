@@ -108,6 +108,17 @@ the bucket for each page. The candidate records both hints before the
 locator and OPEN. The same first-open, SQL, integrity and complete
 bucket listing checks apply in both cases.
 
+After both ports stop, the remote case uses a separate database root
+with a fixed test owner in the same disposable bucket. The first commit
+reaches its own small log at time 9. A child writes the second SQLite
+frame at 10 and exits without reporting settlement. Only after reaping
+that child and verifying the complete WAL does the test set the recovery
+clock to 30. Delivery at 40 must preserve that earlier time and the
+alarm grant. The restore reader must select the first image at 9, 20
+and 29 and the second at 30. Independent SQLite connections check the
+view, user version and integrity of the images from 20 and 30. The final
+listing includes the additional cut, two small logs and one alarm hint.
+
 ## First open on a disposable bucket
 
 Build `coworkerd-data-ox-open`. Run [oxOpen](ox-open.mjs) from a fixture

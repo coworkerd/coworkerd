@@ -168,6 +168,10 @@ private:
       peer.up = peer.first = false;
       tracker.onReachability(id, false, time, peer.epoch);
     }
+    // Both adoption and a complete membership update pass here before
+    // another stop can arrive. Classify against the actual OPEN slots
+    // and epochs, including a dropped partner whose socket is still up.
+    tracker.onMembership(open, view.members);
     tracker.pruneDepartedPeers(view.members, open.partners);
     // The predecessor records ids, not epochs. A partner already absent at
     // adoption has no trustworthy epoch to feed to the tracker yet.
@@ -186,10 +190,6 @@ private:
       auto& peer = peers.at(link.nodeId);
       link.newToShard = peer.first;
       link.vacated = peer.vacated;
-      if (link.announcedStop) {
-        auto old = std::ranges::find(view.links, link.nodeId, &Connection::nodeId);
-        if (old != view.links.end() && old->announcedStop) link.notice = old->notice;
-      }
     }
     for (auto& [id, since]: missing)
       links.push_back({id, false, false, time > since ? time - since : 0, false, true});

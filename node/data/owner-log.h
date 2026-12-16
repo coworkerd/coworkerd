@@ -9,6 +9,7 @@
 #include <kj/async.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -303,6 +304,8 @@ public:
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
 };
 
+struct ConfirmationWatch;
+
 class OwnerLog final: public PendingAdmission {
 public:
   // An aggregate cannot verify individual slots. On recovery initialize
@@ -319,6 +322,11 @@ public:
   // Cumulative recovery guarantee, including answers after the caller's
   // deadline. Read on LOG with the corresponding size history.
   uint64_t confirmedThrough(const Database&, Term) const;
+  // Observe each advance on LOG, independently of the client's deadline.
+  // Keep the returned subscription on the issuing ledger through channel
+  // loss. The observer must be synchronous and must not reenter the log.
+  [[nodiscard]] std::shared_ptr<const ConfirmationWatch> observeConfirmed(
+      const Database&, Term, std::function<void(uint64_t)>);
   // Before changing partners (§6.1), fence replies and admission, then
   // finish registration and upload the tail while still leased. An empty
   // upload page alone is insufficient while a local flush is in flight.
