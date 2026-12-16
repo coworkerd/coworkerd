@@ -1,0 +1,5 @@
+target_sources(coworkerd-control PRIVATE apiserver/state/tool-init.c++)
+add_executable(coworkerd-tool-init-test EXCLUDE_FROM_ALL apiserver/state/tool-init-test.c++)
+target_link_libraries(coworkerd-tool-init-test PRIVATE coworkerd-control)
+add_test(NAME state-tool-init COMMAND coworkerd-tool-init-test)
+add_dependencies(check coworkerd-tool-init-test)

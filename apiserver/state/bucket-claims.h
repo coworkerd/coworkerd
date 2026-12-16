@@ -14,7 +14,9 @@ class BucketClaims final: public state::ClaimStore {
 public:
   BucketClaims(BucketTenantStorage<Objects>& storage, std::string defaultHost)
       : storage(storage), directory(storage.objects), defaultHost(std::move(defaultHost)) {
-    KJ_REQUIRE(hostnameValid(this->defaultHost), "expected canonical default hostname");
+    // The default route reserves no DNS name. Accept its sentinel only
+    // here, never in a tenant's hostname claims.
+    KJ_REQUIRE(this->defaultHost == "*" || hostnameValid(this->defaultHost), "invalid default host");
     KJ_REQUIRE(storage.local.role == state::MemberFeatures::CONTROL_PLANE ||
         storage.local.role == state::MemberFeatures::TOOL, "expected a control writer");
   }
@@ -48,7 +50,20 @@ public:
     KJ_REQUIRE(pending.has_value() && !busy && !uncertain, "no resumable hostname edit");
     busy = true;
     KJ_DEFER(busy = false);
-    auto result = co_await tenants->changePair(pending->edit, pending->attempt);
+    auto& attempt = pending->attempt;
+    bool retry = attempt.has_value();
+    std::variant<bool, LateRevision> result;
+    try {
+      result = co_await tenants->changePair(pending->edit, attempt);
+    } catch (kj::Exception& error) {
+      // Hostname repair can fail before its caller even has a proposal.
+      // Only the pair writer knows the key it actually tried.
+      if (attempt && (retry || attempt->confirmed || isWriteOutcomeUnknown(error))) {
+        const auto& m = attempt->revision.manifest;
+        state::markTenantRevisionUnknown(error, {m.tenantId, m.revision});
+      }
+      throw;
+    }
     if (auto late = std::get_if<LateRevision>(&result)) {
       uncertain = true;
       try {

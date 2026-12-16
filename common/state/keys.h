@@ -39,6 +39,11 @@ struct MemberKey {
   Kind kind;
   bool operator==(const MemberKey&) const = default;
 };
+// Reserved for participating tools. No 0.7 command publishes this record.
+struct ToolKey {
+  std::string id;
+  bool operator==(const ToolKey&) const = default;
+};
 struct ControlPlaneKey {
   std::string id;
   bool operator==(const ControlPlaneKey&) const = default;
@@ -106,7 +111,7 @@ struct NamespaceKey {
 
 using Key = std::variant<Marker, FeatureKey, ChangeKey, CleanupKey, RetiredNodeKey, DurableUsageKey,
     MemberKey, ControlPlaneKey, ProbeKey, HourlyUsageKey, UsageRowKey, UsageProofKey,
-    TenantIdKey, HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey, UsageRetentionKey>;
+    TenantIdKey, HostnameKey, ManifestKey, CodeKey, CredentialKey, NamespaceKey, UsageRetentionKey, ToolKey>;
 std::string key(const Key&);
 std::optional<Key> parseKey(std::string_view);
 
@@ -124,6 +129,7 @@ std::string memberPrefix(const std::string& nodeId);
 std::string memberEpochsPrefix(const std::string& nodeId);
 std::string memberProbePrefix(const std::string& nodeId);
 std::string controlPlanePrefix();
+std::string toolPrefix();
 std::string nodesPrefix();
 std::string nodePrefix(const std::string& nodeId);
 std::optional<std::string> parseNodePrefix(std::string_view prefix);

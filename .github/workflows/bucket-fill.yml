@@ -1,5 +1,5 @@
 name: Bucket fill
-run-name: Bucket fill (${{ inputs.store }}, ${{ inputs.series }}, ${{ inputs.layout }})
+run-name: Bucket fill (${{ inputs.store }}, ${{ inputs.series }})
 
 on:
   workflow_dispatch:
@@ -14,11 +14,6 @@ on:
         type: choice
         options: [databases, tenants]
         default: databases
-      layout:
-        description: Layout of a database's files (the tenants series has no database files)
-        type: choice
-        options: [subdirs, prefixed]
-        default: subdirs
       sizes:
         description: Comma-separated sizes in place of the series' own, for a short check of the workflow
         type: string
@@ -91,12 +86,11 @@ jobs:
         env:
           STORE: ${{ inputs.store }}
           SERIES: ${{ inputs.series }}
-          LAYOUT: ${{ inputs.layout }}
           SIZES: ${{ inputs.sizes }}
           CONCURRENCY: ${{ inputs.concurrency }}
         run: |
           # The fill stops at 300 minutes so that the last size is measured and the report kept within the job.
-          args=(--store "$STORE" --series "$SERIES" --layout "$LAYOUT" --out build/bucket-fill --data "$FILL_DATA"
+          args=(--store "$STORE" --series "$SERIES" --out build/bucket-fill --data "$FILL_DATA"
             --concurrency "$CONCURRENCY" --deadline-minutes 300)
           if test -n "$SIZES"; then args+=(--sizes "$SIZES"); fi
           node tests/cluster/bucket-fill.mjs "${args[@]}" 2>&1 | tee build/bucket-fill/fill.log
@@ -109,6 +103,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bucket-fill-${{ inputs.store }}-${{ inputs.series }}-${{ inputs.layout }}-${{ github.run_attempt }}
+          name: bucket-fill-${{ inputs.store }}-${{ inputs.series }}-${{ github.run_attempt }}
           path: build/bucket-fill/
           if-no-files-found: error

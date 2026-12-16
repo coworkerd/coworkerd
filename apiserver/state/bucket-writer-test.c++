@@ -1,13 +1,14 @@
 #include "bucket-writer.h"
 #include "bucket-test-support.h"
 #include "registration-response.h"
+#include "../../node/catalog/bucket-reader.h"
 
 template class coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
 template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::getTenant(
     coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string,
     coworkerd::control::TenantDay);
 template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::registerTenant(
-    coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string);
+    coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string, uint64_t);
 
 namespace {
 using namespace coworkerd;
@@ -169,6 +170,36 @@ void refusedRegistration(kj::WaitScope& wait) {
   }
 }
 
+void defaultRoute(kj::WaitScope& wait) {
+  Rig r;
+  auto& o = r.o;
+  auto config = options(o);
+  for (auto host: {"", "*.test", "bad host"}) {
+    config.defaultHost = host;
+    check(kj::runCatchingExceptions([&] { Writer invalid(o, o.marker, o.local, config); }) != kj::none &&
+        kj::runCatchingExceptions([&] { BucketClaims invalid(r.storage, host); }) != kj::none,
+        "noncanonical default host");
+  }
+  config.defaultHost = "*";
+  BucketClaims claims(r.storage, config.defaultHost);
+  check(claims.isDefaultHostname("*") && !claims.isDefaultHostname("entry.test") &&
+      !resolveHostname(claims, "*").wait(wait) && o.events.empty(), "sentinel entered claim resolution");
+
+  o.data[markerName] = encodeBucket(o.marker);
+  Writer api(o, o.marker, o.local, config);
+  api.check().wait(wait);
+  TenantRegistrationRequest request;
+  request.identity.id = "a";
+  request.hostnames = {"*"};
+  auto before = o.data;
+  failed(wait, api.create(request));
+  check(before == o.data && api.defaultHostname() == "*", "reserved the default route");
+  request.hostnames = {"entry.test"};
+  auto result = std::get<PublishedTenant>(api.create(request).wait(wait));
+  check(result.manifest.hostnames.contains("entry.test") && o.data.contains(key(HostnameKey{"entry.test", 1})),
+      "reserved a concrete DNS name for the default route");
+}
+
 void policy(kj::WaitScope& wait) {
   for (int fault: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
     Objects o(MemberFeatures::CONTROL_PLANE);
@@ -229,6 +260,21 @@ void policy(kj::WaitScope& wait) {
           "reserved before validating the current policy");
     }
   }
+}
+
+void startTime(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  o.data[markerName] = encodeBucket(o.marker);
+  Writer api(o, o.marker, o.local, options(o));
+  api.check().wait(wait);
+  uint64_t clock = 1000;
+  o.beforeRead = [&](const auto& name) {
+    if (name == key(TenantIdKey{"p", false})) clock = 6000;
+  };
+  auto answer = registerTenant(api, Caller{true}, R"({"id":"a","outbound":{"worker":"p/policy"}})", clock).wait(wait);
+  check(answer.status == 200 && clock == 6000 &&
+      decodeTenantRegistration(o.data.at(key(TenantIdKey{"a", false})))->createdUnixMs == 1000 &&
+      o.revision(1).createdAtUnixMs == 1000, "reservation used time after policy read");
 }
 
 void post(kj::WaitScope& wait) {
@@ -385,7 +431,7 @@ void summary(kj::WaitScope& wait) {
   check(own.status == 200 && own.body.find(R"("outbound":{"attached":true})") != std::string::npos &&
       own.body.find("provider/inspect") == std::string::npos && own.body.find("zone") == std::string::npos &&
       own.body.find(R"("privateNetwork":true)") != std::string::npos &&
-      own.body.find(R"("counts":{"workers":2,"versions":3,"secrets":1})") != std::string::npos &&
+      own.body.find(R"("counts":{"workers":3,"versions":3,"secrets":1})") != std::string::npos &&
       own.body.ends_with(R"("usageLast24h":{"bytes":9007199254740993}})"), "wrong scoped summary");
   auto ownAdmin = getTenant(api, admin, "a", usage).wait(wait);
   check(ownAdmin.status == 200 && ownAdmin.body.find("provider/inspect") != std::string::npos &&
@@ -397,6 +443,7 @@ void summary(kj::WaitScope& wait) {
   o.data.erase(dead);
   auto config = options(o);
   config.readBudget = o.data.at(key(ManifestKey{"a", 1})).size() - 1;
+  config.limits.encodedBytes = config.readBudget;
   Writer small(o, o.marker, o.local, std::move(config));
   small.check().wait(wait);
   auto large = getTenant(small, admin, "a", usage).wait(wait);
@@ -593,10 +640,99 @@ void recheck(kj::WaitScope& wait) {
   }
 }
 
+void systemSetup(kj::WaitScope& wait) {
+  struct Reservation final: integration::SetupExclusion<Objects> {
+    explicit Reservation(Objects& owner): owner(owner) {}
+    Objects& owner;
+    bool heldFor(const Objects& target) const override { return &owner == &target; }
+  };
+  const auto id = key(TenantIdKey{"default", false});
+  const auto first = key(ManifestKey{"default", 1});
+  const auto hint = key(ManifestKey{"default", {}});
+  for (const std::string mode: {"fresh", "resume", "lost", "absent", "unreadable", "failed", "api", "marker",
+      "fence", "taken", "marked", "confirmed", "interrupt", "postcheck"}) {
+    Objects o(MemberFeatures::TOOL);
+    Reservation reserved(o);
+    integration::SetupStore<Objects> setup(o, reserved);
+    check(!integration::setup(setup, o.local).wait(wait) && o.data.size() == 1 && o.data.contains(markerName),
+        "setup must write only the marker");
+    auto member = o.local;
+    if (mode == "api") member.role = MemberFeatures::CONTROL_PLANE;
+    Writer init(o, o.marker, member, options(o));
+    init.check().wait(wait);
+    if (mode == "resume") o.data[id] = encodeRegistration(TenantRegistration{"default", 37});
+    if (mode == "marked") o.data[key(TenantIdKey{"default", true})] =
+        encodeDeletion(TenantDeletion{"default", 50});
+    if (mode == "marker") o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
+    o.afterCreate = [&](auto k) {
+      if (k == id) {
+        if (mode == "fence") o.writerAllowed = false;
+        if (mode == "absent") o.data.erase(k);
+        if (mode == "unreadable") o.beforeRead = [](auto) { failStorage("cannot inspect reservation"); };
+        if (mode == "lost" || mode == "absent" || mode == "unreadable" || mode == "failed") {
+          auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("reservation failed"));
+          if (mode != "failed") markWriteOutcomeUnknown(error);
+          kj::throwFatalException(kj::mv(error));
+        }
+      }
+      if (k == first && (mode == "confirmed" || mode == "interrupt")) {
+        if (mode == "interrupt") o.beforeRead = [](auto) { failStorage("interrupted confirmation"); };
+        failStorage("lost after first manifest");
+      }
+      if (k.starts_with(changesPrefix()) && mode == "postcheck")
+        o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
+    };
+    o.beforeCreate = [&](auto k) {
+      if (mode == "taken" && k == first) seed(o, "default");
+    };
+    if (mode == "fresh" || mode == "resume" || mode == "lost" || mode == "confirmed") {
+      init.initializeSystemTenant().wait(wait);
+      auto head = catalog::BucketReader<Objects>(o, ManifestLimits{}.encodedBytes).read("default").wait(wait);
+      auto registration = decodeTenantRegistration(o.data.at(id));
+      check(head && registration && head->revision == 1 && head->status == "active" &&
+          head->createdAtUnixMs == registration->createdUnixMs && head->updatedAtUnixMs &&
+          head->deletion == "null" && head->workers.empty() && head->hostnames.empty() &&
+          !head->outbound && !head->privateNetwork && head->databases.empty(), "invalid system tenant");
+      auto notice = key(ChangeKey{head->writer, 1});
+      auto published = decodeChange(o.data.at(notice));
+      check(o.data.size() == 5 && o.data.contains(first) && decodeCurrentHint(CurrentHint::TENANT, o.data.at(hint)) == 1 &&
+          published && published->revisions == Cursor{{"default", 1}}, "missing system publication");
+      check(o.count("write " + id) == (mode == "resume" ? 0 : 1) && o.count("write " + first) == 1,
+          "repeated reservation or first manifest");
+      auto edit = init.publish("default", update).wait(wait);
+      auto saved = o.data;
+      Writer restart(o, o.marker, member, options(o));
+      restart.check().wait(wait);
+      restart.initializeSystemTenant().wait(wait);
+      check(o.data == saved && edit.manifest.note == "updated" && o.count("write " + id) <= 1,
+          "setup changed a deployed system tenant");
+      continue;
+    }
+    auto failure = kj::runCatchingExceptions([&] { init.initializeSystemTenant().wait(wait); });
+    KJ_REQUIRE(failure != kj::none, "expected system setup failure", mode.c_str());
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    if (mode == "interrupt") {
+      auto attempt = tenantWriteAttempt(error);
+      check(attempt && attempt->tenantId == "default" && attempt->revision == 1 && isWriteOutcomeUnknown(error),
+          "lost first revision identity");
+    }
+    if (mode == "absent" || mode == "unreadable")
+      check(isWriteOutcomeUnknown(error), "lost reservation uncertainty");
+    if (mode == "taken" || mode == "interrupt" || mode == "postcheck") {
+      check(o.data.contains(first) && o.count("write " + first) == 1 &&
+          !o.data.contains(key(ManifestKey{"default", 2})), "rewrote the winner");
+      if (mode != "postcheck") check(!o.data.contains(hint), "announced unconfirmed initialization");
+    } else {
+      check(!o.data.contains(first), "unverified system tenant");
+      if (mode == "api" || mode == "marker" || mode == "marked") check(!o.data.contains(id), "unauthorized reservation");
+    }
+  }
+}
+
 void admission(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   seed(o, "default");
-  for (int fault: {0, 1, 2, 3, 4}) {
+  for (int fault: {0, 1, 2, 3, 4, 5, 6}) {
     auto local = o.local;
     auto config = options(o);
     if (fault == 0) local.role = MemberFeatures::NODE;
@@ -604,9 +740,12 @@ void admission(kj::WaitScope& wait) {
     if (fault == 2) local.clusterId = newBucket(integration::FORMAT).clusterId;
     if (fault == 3) config.canWrite = {};
     if (fault == 4) config.stopNamespace = {};
+    if (fault == 5) config.readBudget = 2048;
+    if (fault == 6) ++config.limits.encodedBytes;
     auto error = kj::runCatchingExceptions([&] { Writer invalid(o, o.marker, local, config); });
     check(error != kj::none, "invalid writer configuration");
   }
+  check(o.events.empty(), "invalid configuration reached the bucket");
   Writer api(o, o.marker, o.local, options(o));
   api.check().wait(wait);
   failed(wait, api.publish("default", update));
@@ -626,7 +765,9 @@ int main() try {
   registration(wait);
   registrationRace(wait);
   refusedRegistration(wait);
+  defaultRoute(wait);
   policy(wait);
+  startTime(wait);
   post(wait);
   refusedPost(wait);
   competingPost(wait);
@@ -639,6 +780,7 @@ int main() try {
   interruptions(wait);
   recheck(wait);
   admission(wait);
+  systemSetup(wait);
   return 0;
 } catch (const kj::Exception& e) {
   std::cerr << e.getDescription().cStr() << '\n';

@@ -1,5 +1,6 @@
 #include "keys.h"
 #include "object-store.h"
+#include "object-state.h"
 
 #include <stdexcept>
 
@@ -54,6 +55,24 @@ int main() {
   roundTrip(MemberKey{node, 3, MemberKey::SUMMARY}, "members/node.2/" + epoch + ".summary");
   roundTrip(MemberKey{"control-plane-a", 3, MemberKey::HEARTBEAT}, "members/control-plane-a/" + epoch);
   roundTrip(ControlPlaneKey{"a_1"}, "members/control-plane-a_1");
+  roundTrip(ToolKey{"a_1"}, "members/tool-a_1");
+  roundTrip(ToolKey{"control-plane-a"}, "members/tool-control-plane-a");
+  roundTrip(ControlPlaneKey{"tool-a"}, "members/control-plane-tool-a");
+  roundTrip(MemberKey{"tool-a", 3, MemberKey::HEARTBEAT}, "members/tool-a/" + epoch);
+  const std::string toolId(128, 'a');
+  roundTrip(ToolKey{toolId}, "members/tool-" + toolId);
+  for (const auto& bad: {std::string(), std::string("."), std::string(".."), std::string("a?"), toolId + "a"}) {
+    invalid(ToolKey{bad});
+    check(!parseKey("members/tool-" + bad), "invalid tool id");
+  }
+  coworkerd::ObjectListing mixed{{{"members/tool-a"}, {"members/control-plane-a"},
+      {"members/a/" + epoch}, {"members/tool-a/" + epoch}, {"members/tool-.."}}};
+  uint64_t ignored = 0;
+  auto members = coworkerd::readMemberListing(mixed, &ignored);
+  auto planes = coworkerd::readControlPlaneListing(mixed);
+  check(ignored == 1 && members.size() == 2 && members.at("a").epochs.at(3).heartbeat &&
+      members.at("tool-a").epochs.at(3).heartbeat, "mixed membership roles");
+  check(planes.size() == 1 && planes.front().id == "a", "tool entered address discovery");
   roundTrip(ProbeKey{node, ProbeKey::MEMBER, "abcd01234567-0"}, "members/node.2/probe/abcd01234567-0");
   roundTrip(ProbeKey{node, ProbeKey::MEMBER, "check-910-7"}, "members/node.2/probe/check-910-7");
   roundTrip(ProbeKey{node, ProbeKey::NODE, "check-910-7"}, "nodes/node.2/check-910-7");
@@ -105,6 +124,7 @@ int main() {
   prefix(memberEpochsPrefix(node), "members/node.2/epochs/");
   prefix(memberProbePrefix(node), "members/node.2/probe/");
   prefix(controlPlanePrefix(), "members/control-plane-");
+  prefix(toolPrefix(), "members/tool-");
   prefix(nodesPrefix(), "nodes/");
   prefix(nodePrefix(node), "nodes/node.2/");
   for (const auto& id: {node, std::string("A_0-z"), std::string(255, 'a')})

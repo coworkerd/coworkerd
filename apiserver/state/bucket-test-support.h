@@ -55,9 +55,10 @@ struct Objects final: MarkerStore, ChangeStore {
   uint64_t date = 5000, failHint = 0;
   bool loseRevision = false;
   kj::Promise<void>* publishing = nullptr;
+  kj::Promise<void>* checkingFeatures = nullptr;
   unsigned pages = 0;
   std::optional<ObjectResponse> afterRemoval;
-  std::function<void(std::string)> afterCreate, beforeDelete, beforeRead;
+  std::function<void(std::string)> afterCreate, beforeDelete, beforeRead, beforeHead;
   std::function<void()> onList, onUploads;
   std::function<std::optional<ObjectListingPage>(std::string, uint32_t, std::string)> listing;
   std::optional<ObjectResponse> removeReply;
@@ -127,6 +128,7 @@ struct Objects final: MarkerStore, ChangeStore {
   kj::Promise<std::optional<ListedObject>> headObject(std::string k) {
     if (confirming) co_await *std::exchange(confirming, nullptr);
     events.push_back("head " + k);
+    if (beforeHead) beforeHead(k);
     if (!data.contains(k)) co_return std::nullopt;
     co_return ListedObject{k, 1000, "etag", data.at(k).size(), date};
   }
@@ -140,6 +142,7 @@ struct Objects final: MarkerStore, ChangeStore {
     check(limit > 0 && (delimiter.empty() || (delimiter == "/" && p == nodesPrefix() && listing)),
         "invalid listing");
     events.push_back("list " + p);
+    if (p == featuresPrefix() && checkingFeatures) co_await *std::exchange(checkingFeatures, nullptr);
     if (listing) {
       auto custom = listing(p, limit, token);
       if (custom) co_return std::move(*custom);

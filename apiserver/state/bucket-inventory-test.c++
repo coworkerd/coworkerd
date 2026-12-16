@@ -510,12 +510,15 @@ void usage(kj::WaitScope& wait) {
 struct UsageObjects {
   std::map<std::string, std::string> data;
   std::vector<std::string> reads, listings, repeated;
-  std::string broken, missing, cycle, wrong, sealAfter;
+  std::map<std::string, unsigned> starts;
+  std::function<void(const std::string&)> beforeGet;
+  std::string broken, missing, cycle, wrong, sealAfter, ambiguous;
   bool reverse = false;
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter = {}) {
     listings.push_back(prefix);
+    if (token.empty()) ++starts[prefix];
     if (prefix == cycle) {
       repeated.push_back(token);
       check(repeated.size() <= 3, "usage scan followed a cycle");
@@ -548,6 +551,8 @@ struct UsageObjects {
   }
   kj::Promise<ObjectResponse> get(std::string name) {
     reads.push_back(name);
+    if (beforeGet) beforeGet(name);
+    if (name == ambiguous) co_return ObjectResponse{404, {}};
     if (!sealAfter.empty() && name == missing) data[sealAfter] = "{}";
     if (name == broken) co_return ObjectResponse{503, {}};
     if (name == missing || !data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
@@ -565,6 +570,7 @@ void objectHistory(kj::WaitScope& wait) {
   auto read = [&](bool all = false, int limit = 1) {
     objects.reads.clear();
     objects.listings.clear();
+    objects.starts.clear();
     objects.repeated.clear();
     BucketInventory source(storage, rig.names.tenants, reports);
     auto access = all ? InventoryAccess(InventoryAdmin{}) : InventoryAccess(TenantScope{"x"});
@@ -579,44 +585,42 @@ void objectHistory(kj::WaitScope& wait) {
   };
   auto unavailable = [&] {
     auto reply = read(false, 10);
-    check(reply.status == 503 && reply.body.empty(), "incomplete object scan leaked a total");
+    check(reply.status == 503 && reply.code == "STORAGE_UNAVAILABLE" && reply.body.empty(),
+        "incomplete object scan leaked a total");
   };
   UsageRowKey one{"a", "x", hour, 1}, two{"a", "x", hour, 2}, other{"a", "y", hour, 1};
-  UsageProofKey proof{"departed", "x", hour};
-  auto legacy = key(HourlyUsageKey{"departed", hour});
-  auto outside = key(HourlyUsageKey{"a", later});
+  UsageRowKey retired{"departed", "x", hour, 1};
+  auto outside = key(UsageRowKey{"departed", "x", later, 1});
+  auto share = usageRevisionsPrefix("a", "x", hour);
   auto& data = objects.data;
   data[key(one)] = encodeUsageRecord(one, {5});
   data[key(two)] = encodeUsageRecord(two, {7});
   data[key(other)] = encodeUsageRecord(other, {11});
-  data[legacy] = nodeUsageHourJson({"departed", hour, 1, {{"x", {4}}}});
+  data[key(retired)] = encodeUsageRecord(retired, {4});
   data[outside] = "outside requested range";
-  data[key(proof)] = encodeUsageRecord(proof, {4});
   for (bool reverse: {false, true}) {
     objects.reverse = reverse;
     verify(11, true);
-    check(std::count(objects.listings.begin(), objects.listings.end(), usageRowsPrefix("a", "x")) > 1 &&
-        std::find(objects.reads.begin(), objects.reads.end(), key(other)) == objects.reads.end() &&
-        std::find(objects.reads.begin(), objects.reads.end(), outside) == objects.reads.end(),
-        "read another scope or ignored range");
+    check(objects.reads == std::vector{key(two), key(retired)} &&
+        std::count(objects.listings.begin(), objects.listings.end(), usageRowsPrefix("a", "x")) > 1,
+        "read a superseded, out-of-scope or out-of-range row");
     verify(22, true, true);
   }
-  data.erase(key(proof));
-  verify(7, false);
-  data[key(proof)] = encodeUsageRecord(proof, {3});
-  verify(7, false);
-  data[key(proof)] = encodeUsageRecord(UsageProofKey{"a", "x", hour}, {4});
-  unavailable();
-  data[key(proof)] = encodeUsageRecord(proof, {4});
   data[key(UsageRetentionKey{"sealed", later})] = "{}";
   verify(11, false);
   data.erase(key(UsageRetentionKey{"sealed", later}));
-  for (const auto& name: {key(one), key(two), legacy, key(proof)}) {
-    objects.broken = name;
+  for (const auto& id: {two, retired}) {
+    objects.broken = key(id);
     unavailable();
+    check(!objects.starts[usageRevisionsPrefix(id.nodeId, id.tenantId, id.hour)],
+        "retried a failed GET");
   }
   objects.broken.clear();
-  for (const auto& name: {key(two), legacy}) {
+  objects.ambiguous = key(two);
+  unavailable();
+  check(!objects.starts[share], "retried an unconfirmed miss");
+  objects.ambiguous.clear();
+  for (const auto& name: {key(two), key(retired)}) {
     objects.missing = name;
     unavailable();
   }
@@ -632,7 +636,7 @@ void objectHistory(kj::WaitScope& wait) {
     unavailable();
   }
   objects.missing.clear();
-  for (const auto& prefix: {nodesPrefix(), usagePrefix("departed"), usageRowsPrefix("a", "x")}) {
+  for (const auto& prefix: {nodesPrefix(), usageRowsPrefix("departed", "x"), usageRowsPrefix("a", "x")}) {
     objects.cycle = prefix;
     unavailable();
     check(objects.repeated == std::vector<std::string>{"", "A", "B"}, "did not stop on first repeated page");
@@ -643,6 +647,7 @@ void objectHistory(kj::WaitScope& wait) {
   objects.wrong.clear();
   data[key(two)] = data[key(one)];
   unavailable();
+  check(!objects.starts[share], "retried a corrupt row");
   data[key(two)] = encodeUsageRecord(two, {7});
   data[key(UsageRowKey{"a", "x", later, 1})] = "outside requested range";
   auto reply = read(false, 10);
@@ -650,6 +655,133 @@ void objectHistory(kj::WaitScope& wait) {
       "read a replacement outside the range");
   data.erase(key(UsageRowKey{"a", "x", later, 1}));
   verify(11, true);
+}
+
+// Force each prune between the listing and its GET. The earlier node's
+// result has already reached the visitor when the second node races.
+void prunedRows(kj::WaitScope& wait) {
+  const std::string hour = "2026-01-01T05", next = "2026-01-01T06";
+  const std::string earlier = "2026-01-01T04";
+  const auto from = usageHourStartMs(earlier);
+  const auto prefix = usageRevisionsPrefix("departed", "x", hour);
+  const auto seal = key(UsageRetentionKey{"departed", next});
+  UsageRowKey peer{"a", "x", earlier, 1};
+  auto row = [&](uint64_t revision) { return UsageRowKey{"departed", "x", hour, revision}; };
+  fixture::Rig rig;
+  Store reports;
+  UsageObjects objects;
+  auto& data = objects.data;
+  auto publish = [&](uint64_t revision) {
+    data[key(row(revision))] = encodeUsageRecord(row(revision), {revision});
+  };
+  auto reset = [&] {
+    objects = {};
+    data[key(peer)] = encodeUsageRecord(peer, {4});
+    publish(6);
+  };
+  auto read = [&] {
+    BucketInventoryStorage storage(objects, rig.storage, reports);
+    BucketInventory source(storage, rig.names.tenants, reports);
+    return source.usageAnswer(TenantScope{"x"}, "x", from, usageHourStartMs(next), {}, 1).wait(wait);
+  };
+  auto failed = [](const ApiAnswer& answer) {
+    check(answer.status == 503 && answer.code == "STORAGE_UNAVAILABLE" && answer.body.empty(),
+        "returned an earlier hour or subtotal on unresolved usage");
+  };
+  auto delivered = [&](const ApiAnswer& answer, uint64_t first, uint64_t latest = 0) {
+    check(answer.status == 200, "lost retained usage");
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(answer.body.data(), answer.body.size()), root);
+    auto rows = json::field(root, "rows").getArray();
+    check(rows.size() == (latest ? 2 : 1) && json::text(rows[0], "hour") == earlier &&
+        json::field(rows[0], "requests").getNumber() == first, "lost the independent hour");
+    if (latest) check(json::text(rows[1], "hour") == hour && json::field(rows[1], "requests").getNumber() == latest,
+        "counted a stale revision");
+    check(json::field(json::field(root, "total"), "requests").getNumber() == first + latest,
+        "summed the wrong revisions");
+  };
+  for (bool expired: {false, true}) {
+    for (unsigned misses: {1, 2, 3}) {
+      reset();
+      uint64_t revision = 6;
+      objects.beforeGet = [&](const auto& name) {
+        if (name == key(peer)) return;
+        check(name == key(row(revision)), "read a lower revision");
+        if (revision == 6 + misses) return;
+        publish(++revision);
+        data.erase(name);
+        if (expired && revision == 6 + misses) data[seal] = "{}";
+      };
+      auto answer = read();
+      check(objects.starts[prefix] == std::min(misses, 2u) && objects.reads.size() == 2 + std::min(misses, 2u) &&
+          objects.starts[usageRetentionPrefix("departed")] == 1, "wrong retry budget or missing final seal");
+      if (expired) delivered(answer, 4);
+      else if (misses == 3) failed(answer);
+      else delivered(answer, 4, 6 + misses);
+    }
+  }
+
+  for (bool reverse: {false, true}) {
+    reset();
+    objects.reverse = reverse;
+    publish(5);
+    objects.beforeGet = [&](const auto& name) {
+      if (name == key(row(6))) {
+        publish(10);
+        data.erase(name);
+      }
+    };
+    delivered(read(), 4, 10);
+    check(objects.starts[prefix] == 1 && std::count(objects.listings.begin(), objects.listings.end(), prefix) == 2 &&
+        objects.reads == std::vector{key(peer), key(row(6)), key(row(10))}, "ignored a fresh revision page");
+  }
+  // Each share can race twice, even on the same request. In particular
+  // the first batch must not spend any of the deferred share's budget.
+  reset();
+  objects.beforeGet = [&](const auto& name) {
+    auto parsed = std::get<UsageRowKey>(*parseKey(name));
+    if (parsed.nodeId == peer.nodeId && parsed.revision < 3) {
+      ++parsed.revision;
+      data[key(parsed)] = encodeUsageRecord(parsed, {3 + parsed.revision});
+      data.erase(name);
+    } else if (parsed.nodeId == "departed" && parsed.revision < 8) {
+      publish(parsed.revision + 1);
+      data.erase(name);
+    }
+  };
+  delivered(read(), 6, 8);
+  check(objects.starts[usageRevisionsPrefix("a", "x", earlier)] == 2 && objects.starts[prefix] == 2,
+      "shared a retry budget across shares");
+
+  for (bool lower: {false, true}) {
+    reset();
+    objects.beforeGet = [&](const auto& name) {
+      if (name == key(row(6))) {
+        data.erase(name);
+        if (lower) publish(5);
+      }
+    };
+    failed(read());
+    check(objects.starts[prefix] == 1 && objects.reads == std::vector{key(peer), key(row(6))},
+        "an empty or regressing listing allowed a fallback");
+  }
+  reset();
+  objects.beforeGet = [&](const auto& name) {
+    if (name == key(row(6))) {
+      data.erase(name);
+      data[seal] = "{}";
+    }
+  };
+  delivered(read(), 4);
+  check(objects.starts[prefix] == 1, "empty listing skipped the final seal");
+
+  reset();
+  objects.missing = key(row(6));
+  objects.cycle = prefix;
+  objects.sealAfter = seal;
+  failed(read());
+  check(objects.repeated == std::vector<std::string>{"", "A", "B"}, "continued a cyclic fresh listing");
 }
 
 void exactUsage(kj::WaitScope& wait) {
@@ -1228,6 +1360,7 @@ int main() {
   usage(wait);
   exactUsage(wait);
   objectHistory(wait);
+  prunedRows(wait);
   rangeResponse(wait);
   retention(wait);
   usageBudget(wait);

@@ -1,5 +1,6 @@
 #include "object-state.h"
 #include "state/deployment-status.h"
+#include "state/keys.h"
 #include "json.h"
 #include "log-cleaning.h"
 #include "tenancy.h"
@@ -179,10 +180,12 @@ std::optional<std::string> parseControlPlaneKey(std::string_view key) {
 std::map<std::string, ListedNode> readMemberListing(const ObjectListing& listing, uint64_t* ignored) {
   std::map<std::string, ListedNode> nodes;
   const std::string_view root(MEMBERS_PREFIX);
+  const auto tools = state::toolPrefix();
   for (const auto& object : listing.objects) {
     const std::string_view key(object.key);
     if (parseControlPlaneKey(key).has_value()) continue;
     const auto slash = key.find('/', root.size());
+    if (slash == key.npos && key.starts_with(tools) && state::parseKey(key)) continue;
     const bool rooted = key.starts_with(root) && slash != std::string_view::npos;
     const std::string id(rooted ? key.substr(root.size(), slash - root.size()) : std::string_view());
     const auto rest = rooted ? key.substr(slash + 1) : std::string_view();

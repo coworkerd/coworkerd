@@ -23,18 +23,19 @@ inline std::optional<Revision> editTenant(const state::Manifest& base,
     }
     std::erase_if(next.hostnames, [&](const auto& pair) { return !wanted.contains(pair.first); });
     for (const auto& host: wanted) {
-      if (next.hostnames.contains(host)) continue;
-      auto number = state::freshClaimNumber();
-      next.hostnames.emplace(host, state::HostnamePair{number, 0});
-      edit.claims.push_back({host, base.tenantId, std::move(number), 0});
+      auto [it, added] = next.hostnames.try_emplace(host);
+      if (added) it->second.number = state::freshClaimNumber();
+      // A retry can find the immutable pair but no hint or notice.
+      // Ask TenantStore to verify it and finish publication in either case.
+      edit.claims.push_back({host, base.tenantId, it->second.number, it->second.sequence});
     }
   }
-  if (auto error = tenantRequest::checkLimits(next)) {
+  if (auto error = tenantRequest::checkLimits(next, fields.hostnames.has_value())) {
     refusal = std::move(*error);
     failConflict("tenant quota exceeded");
   }
-  if (next == base) return {};
-  next.updatedAtUnixMs = std::max(base.updatedAtUnixMs, now);
+  if (next == base && edit.claims.empty()) return {};
+  if (next != base) next.updatedAtUnixMs = std::max(base.updatedAtUnixMs, now);
   return edit;
 }
 
@@ -59,16 +60,22 @@ kj::Promise<ApiAnswer> patchTenant(BucketWriter<Objects>& writer, Caller caller,
   }
   std::optional<ApiAnswer> refusal;
   try {
-    {
+    for (;;) {
       auto target = co_await writer.read(id);
       if (!target) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "there is no tenant " + id);
       if (target->status != "active") failConflict("tenant is closing");
+      const auto checked = target->revision;
+      target.reset();
+      if (fields.outbound) co_await writer.checkOutbound(*fields.outbound);
+      // Only a proven new base can restart policy validation. In particular
+      // a concurrent activation in this tenant can add a binding collision.
+      auto published = co_await writer.publish(id, [&](const state::Manifest& base) -> std::optional<Revision> {
+        if (fields.outbound && base.revision != checked) return {};
+        return editTenant(base, fields, now, refusal);
+      });
+      if (fields.outbound && !published.change && published.manifest.revision != checked) continue;
+      co_return tenantRequest::receipt(published);
     }
-    if (fields.outbound) co_await writer.checkOutbound(*fields.outbound);
-    auto published = co_await writer.publish(id, [&](const state::Manifest& base) {
-      return editTenant(base, fields, now, refusal);
-    });
-    co_return tenantRequest::receipt(published);
   } catch (const kj::Exception& e) {
     if (refusal) co_return std::move(*refusal);
     co_return tenantRequest::failure(e);

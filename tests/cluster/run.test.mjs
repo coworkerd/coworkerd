@@ -37,6 +37,18 @@ async function recordProjects(args) {
   return starts;
 }
 
+test('first-smoke runs only by name in its own single-node project with observed trial and storage', async () => {
+  assert.ok(!(await projects()).some(p => p.names.includes('first-smoke')));
+  const named = await projects('first-smoke');
+  assert.deepEqual(named.map(p => p.names), [['first-smoke']]);
+  const { options } = named[0];
+  assert.equal(options.singleNode, true);
+  assert.match(options.composeOverlay, /first-smoke\.yml$/);
+  const config = options.configureNode('node-1');
+  assert.equal(config.advertisedAddress, 'smoke-relay:8934');
+  assert.equal(config.storage.endpoint, 'http://smoke-relay:8335');
+});
+
 test('the regular project checks the database release before other SQL work and kills the owner last', async () => {
   const release = 'durable-threaded-database-release';
   const expected = [

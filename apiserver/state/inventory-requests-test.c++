@@ -104,6 +104,70 @@ void listing(kj::WaitScope& wait) {
   check(calls == 6 && !s.touched("list " + nodesPrefix()), "listed beyond page");
 }
 
+void workerNames(kj::WaitScope& wait) {
+  Service s(wait);
+  s.rows();
+  auto view = s.objects.revision(1);
+  auto expect = [&](int workers, int secrets) {
+    ++view.revision;
+    s.objects.seed(view);
+    auto reply = s.api.summary(owner, "a", now).wait(wait);
+    auto counts = R"("counts":{"workers":)" + std::to_string(workers) +
+        R"(,"versions":0,"secrets":)" + std::to_string(secrets) + "}";
+    check(reply.status == 200 && reply.body.find(counts) != reply.body.npos, "wrong named Worker count");
+  };
+  auto& w = view.workers["w"];
+  expect(1, 0);
+  w.secrets["NAME"] = {std::string(12, 'a'),
+      {json::base64(std::string(12, 'n')), json::base64(std::string(16, 't')), 1}};
+  expect(1, 1);
+  w.secrets.clear();
+  expect(1, 0);
+  view.workers.erase("w");
+  expect(0, 0);
+}
+
+void counterRange(kj::WaitScope& wait) {
+  for (bool sameHour: {true, false}) {
+    Service s(wait);
+    s.objects.listing = [](auto prefix, auto, auto) -> std::optional<ObjectListingPage> {
+      if (prefix != nodesPrefix()) return {};
+      return ObjectListingPage{{}, {nodePrefix("a"), nodePrefix("b"), nodePrefix("sealed")}};
+    };
+    auto previous = usageHour(now - 3600000);
+    UsageRowKey first{"a", "a", sameHour ? hour : previous, 1}, second{sameHour ? "b" : "a", "a", hour, 1};
+    // A departed node's seal makes the result incomplete. It cannot hide overflow.
+    s.objects.data[key(UsageRetentionKey{"sealed", usageHour(now + 3600000)})] = "{}";
+    for (auto field: {&UsageCounts::requests, &UsageCounts::logLines, &UsageCounts::egressBytes}) {
+      for (bool reverse: {false, true}) {
+        for (uint64_t extra: {0, 1}) {
+          UsageCounts large, small;
+          large.*field = UINT64_MAX;
+          small.*field = extra;
+          auto& data = s.objects.data;
+          data[key(first)] = encodeUsageRecord(first, reverse ? small : large);
+          data[key(second)] = encodeUsageRecord(second, reverse ? large : small);
+          auto range = s.api.usage(owner, "a", {}, now + 1, {}).wait(wait);
+          auto detail = s.api.summary(owner, "a", now).wait(wait);
+          if (extra) {
+            check(range.status == 503 && range.body.empty(), "range returned an overflowing total");
+            check(detail.status == 503 && detail.body.empty(), "tenant GET hid a proven overflow");
+          } else {
+            const std::string max = "18446744073709551615";
+            auto total = R"({"requests":)" + (large.requests ? max : "0") +
+                R"(,"cpuMs":0,"egressBytes":)" + (large.egressBytes ? max : "0") +
+                R"(,"logLines":)" + (large.logLines ? max : "0") + R"(,"isolateMs":0,"complete":false,)";
+            check(range.status == 200 && range.body.find(R"("total":)" + total) != range.body.npos,
+                "range lost the exact maximum");
+            check(detail.status == 200 && detail.body.find(R"("usageLast24h":)" + total) != detail.body.npos,
+                "tenant GET lost the exact maximum");
+          }
+        }
+      }
+    }
+  }
+}
+
 void counts(kj::WaitScope& wait) {
   Service s(wait);
   s.rows();
@@ -131,7 +195,8 @@ void counts(kj::WaitScope& wait) {
   check(empty.status == 200 && empty.body.find(R"("from":0,"to":1,)") != empty.body.npos, "day underflow");
   auto previous = o.listing;
   o.listing = [previous](auto p, auto n, auto t) {
-    if (p == usageRowsPrefix("retired", "a")) failStorage("lost hour page");
+    // The same words in an I/O error cannot establish arithmetic overflow.
+    if (p == usageRowsPrefix("retired", "a")) failStorage("usage total exceeds the counter range");
     return previous(p, n, t);
   };
   auto failed = s.api.usage(admin, "a", {}, now, {}).wait(wait);
@@ -198,6 +263,8 @@ int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   listing(wait);
+  workerNames(wait);
+  counterRange(wait);
   counts(wait);
   scope(wait);
   fencing(wait);

@@ -1,5 +1,9 @@
 #include "maintenance-driver.h"
 #include "bucket-test-support.h"
+#include "bucket-removal.h"
+
+#include <chrono>
+#include <thread>
 
 namespace {
 using namespace coworkerd;
@@ -591,6 +595,48 @@ void retirement(kj::WaitScope& wait) {
       w.recovery.namespaces.size() == 3, "did not finish interrupted retirement");
 }
 
+void dispatch(kj::WaitScope& wait) {
+  World w(wait);
+  auto& o = w.o;
+  BucketRemoval<Objects> removal(w.api);
+  MaintenanceDriver<Objects, BucketRemoval<Objects>, Reports> driver(
+      w.api, removal, w.reports, w.timer, 30 * kj::SECONDS, 100);
+  w.seed("a");
+  o.add(database);
+  driver.startInventory();
+  for (unsigned n = 0; n < 30 && !driver.finished(); ++n) driver.step().wait(wait);
+  check(driver.finished() && !o.data.contains(mark), "missing first orphan observation");
+
+  w.seed("a", 2);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  unsigned probes = 0;
+  bool armed = false;
+  o.onUploads = [&] { ++probes; };
+  o.listing = [&](auto p, auto, auto) -> std::optional<ObjectListingPage> {
+    // After the emptiness probe and retained-revision listing, hold
+    // the writer check in the actual publication stream.
+    if (probes && p == manifestsPrefix("a") && !std::exchange(armed, true))
+      o.checkingFeatures = &gate.promise;
+    return {};
+  };
+  o.beforeCreate = [&](auto name) { check(name != mark, "expired observation dispatched a mark"); };
+  auto late = prefix + "late";
+  driver.startInventory();
+  for (unsigned n = 0; n < 30 && !driver.finished(); ++n) {
+    auto step = driver.step();
+    if (!step.poll(wait)) {
+      check(armed && !o.checkingFeatures && probes == 1, "wrong dispatch suspension");
+      // The storage adapter measures the 100 ms window on steady_clock.
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      o.uploads[late] = "upload";
+      gate.fulfiller->fulfill();
+    }
+    step.wait(wait);
+  }
+  check(driver.finished() && probes == 2 && o.uploads.contains(late) &&
+      !o.data.contains(mark) && !o.count("write " + mark), "did not repeat the expired emptiness check");
+}
+
 void interrupted(kj::WaitScope& wait) {
   for (auto mode: {0, 1, 2}) {
     World w(wait);
@@ -911,5 +957,6 @@ int main(int argc, char** argv) {
   cancellation(wait);
   deletedOwners(wait);
   retirement(wait);
+  dispatch(wait);
   interrupted(wait);
 }

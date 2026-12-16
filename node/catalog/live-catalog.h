@@ -5,6 +5,7 @@
 #include "bucket-source.h"
 #include "deployment-handoff.h"
 #include "json.h"
+#include "node-binding.h"
 #include "resident-secrets.h"
 #include "runtime-consumers.h"
 #include "worker-source.h"
@@ -65,16 +66,38 @@ public:
     auto markers = kj::heap<state::integration::SetupStore<Objects>>(objects);
     auto bucket = kj::heap<state::integration::NodeBucket>(
         *markers, std::move(expected), std::move(local), std::move(directory));
-    auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
-    auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
-    auto heads = co_await checkedHeads(*bucket, *changes);
-    auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock);
-    auto live = kj::heap<LiveCatalog>(*bucket, *source, limits, std::move(defaultHost),
-        *changes, std::move(heads), revoked, cache, ledger, std::move(updates), std::move(quotas));
-    co_await live->start();
-    co_return live.attach(kj::mv(source), kj::mv(changes), kj::mv(listing), kj::mv(bucket), kj::mv(markers));
+    auto live = co_await openOn(objects, *bucket, readBudget, limits, std::move(defaultHost),
+        revoked, cache, ledger, std::move(updates), std::move(quotas), clock);
+    co_return live.attach(kj::mv(bucket), kj::mv(markers));
   }
 
+  // Membership and the accounting writer already have this binding.
+  // Recheck it before taking change heads and retain its stop state.
+  static kj::Promise<kj::Own<LiveCatalog>> open(NodeBinding<Objects>& node, uint64_t readBudget,
+      CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
+      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas,
+      const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock()) {
+    node.checked();
+    return openOn(node.objects, *node.bucket, readBudget, limits, std::move(defaultHost),
+        revoked, cache, ledger, std::move(updates), std::move(quotas), clock);
+  }
+
+private:
+  static kj::Promise<kj::Own<LiveCatalog>> openOn(Objects& objects, state::integration::NodeBucket& bucket,
+      uint64_t readBudget, CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
+      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas,
+      const kj::MonotonicClock& clock) {
+    auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
+    auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
+    auto heads = co_await checkedHeads(bucket, *changes);
+    auto source = kj::heap<BucketSource<Objects>>(defaultHost, objects, readBudget, clock);
+    auto live = kj::heap<LiveCatalog>(bucket, *source, limits, std::move(defaultHost),
+        *changes, std::move(heads), revoked, cache, ledger, std::move(updates), std::move(quotas));
+    co_await live->start();
+    co_return live.attach(kj::mv(source), kj::mv(changes), kj::mv(listing));
+  }
+
+public:
   static kj::Promise<state::Cursor> checkedHeads(state::integration::NodeBucket& bucket,
       state::ChangeStore& changes) {
     co_await bucket.checkMarker();
@@ -117,6 +140,7 @@ public:
   void observeMembers(const std::string& self, const MembershipView& view) {
     nodes.observe(self, view, tasks);
   }
+  void forgetMembers() noexcept { nodes.clear(); }
   std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& id) const {
     return nodes.lookup(id);
   }
