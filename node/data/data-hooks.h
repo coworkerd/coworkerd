@@ -30,6 +30,7 @@ struct WriterOpening;
 struct TermRecord;
 struct OwnerInventory;
 class NodeUploadBudget;
+class WriterQuotas;
 class ShardWaitTracker;
 class OpenScratch;
 
@@ -83,6 +84,7 @@ struct NodeControl {
   std::set<std::string> pendingSizes = {};
   RetirementView retirements = {};
   std::shared_ptr<ShardWaitTracker> waits = {};
+  std::shared_ptr<WriterQuotas> quotas = {};
   void beginTakeover(const Member&);
   DataState dataState() const;
   bool rotate(uint64_t epoch);

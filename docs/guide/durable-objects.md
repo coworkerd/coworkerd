@@ -271,9 +271,15 @@ An ordinary class exception leaves the instance available; fetch returns `500 EX
 
 The first growing write may wait for the sizes of all live databases of that object.
 A shrink frees space for another facet only once takeover can no longer recover the larger
-size. Growth over the object or tenant cap is refused before commit with
-`413 DO_OBJECT_TOO_LARGE` or `422 QUOTA_EXCEEDED`. The remote part of the tenant total is
-an estimate. The cap alone allows reads and writes that leave size unchanged or shrink it.
+size. A growing transaction over the object or tenant cap is refused before commit
+with `DO_OBJECT_TOO_LARGE` or `QUOTA_EXCEEDED`. A change to the tenant limit applies to
+the next proposal after the owner loads that revision, including on an open connection.
+The node counts local reservations and uses the last reported totals from other nodes.
+The cap alone allows reads and writes that leave size unchanged or shrink it.
+
+A refused transaction leaves earlier commits intact. If the exception escapes the Worker,
+the outer HTTP request can still return `503 RESULT_UNCERTAIN`. Check the result of any
+earlier work before retrying the request.
 See [write outcomes](errors.md#8-durable-confirmation-is-not-a-rollback-guarantee).
 
 ### Threaded object admission

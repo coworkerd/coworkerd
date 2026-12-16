@@ -9,6 +9,7 @@
 #include "writer-admission.h"
 #include "writer-frames.h"
 #include "writer-host.h"
+#include "writer-quota.h"
 #include "facet-registry-owner.h"
 #include "writer-channels.h"
 #include "shard-routes.h"
@@ -143,6 +144,37 @@ void facetDispatch() {
       child.storageId == root.storageId && child.facet == 3 && child.parent == 2 && child.name == "page");
   KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route({object, 3}, term); }) != kj::none);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route(db, {WRITE_GENERATION, 5}); }) != kj::none);
+}
+
+void writerQuotas() {
+  Catalog catalog;
+  WriterQuotas quotas(catalog);
+  auto original = catalog.loaded;
+  auto limit = quotas.bind(original, "blue");
+  KJ_REQUIRE(limit->load() == original->manifest.quotas.durableObjectBytes && limit->load());
+  auto next = std::make_shared<catalog::LoadedTenant>(*original);
+  ++next->manifest.revision;
+  next->manifest.quotas.durableObjectBytes = 4096;
+  catalog.replace(next);
+  KJ_REQUIRE(limit->load() == 4096 && quotas.bind(next, "blue") == limit);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { quotas.bind(original, "blue"); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { quotas.bind(next, "red"); }) != kj::none);
+  KJ_REQUIRE(limit->load() == 4096);
+}
+
+void reportTenantBytes() {
+  Database db{{scope.namespaceId, std::string(64, '1')}, 0};
+  GrowthAccount account;
+  account.bindNamespace(scope.namespaceId, "blue");
+  account.setTenantQuota("blue", 16384);
+  account.setDatabaseBytes(db, 4096);
+  account.setDatabaseBytes({db.object, 1}, 4096);
+  account.evictDatabase({db.object, 1});
+  account.setRemoteTenantBytes("blue", 4096);
+  auto hold = account.hold(db, 4096);
+  KJ_REQUIRE(account.reservedTenantBytes("blue") == 4096 && !account.available(db).tenantBytesFree);
+  auto row = account.tenantUsage().at("blue");
+  KJ_REQUIRE(row.localBytes == 8192 && row.quotaBytes == 16384);
 }
 
 void databaseReadmission(kj::WaitScope& wait) {
@@ -2734,6 +2766,8 @@ void nodePortTest(std::string_view mode) {
   if (!bucket) {
     sessionDemand(wait, expected);
     facetDispatch();
+    writerQuotas();
+    reportTenantBytes();
     databaseReadmission(wait);
     restoreAdmission(wait);
     idleShardListing(wait);

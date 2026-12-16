@@ -44,6 +44,8 @@ public:
     // Child I/O measurements only. Neither report establishes a recoverable position.
     std::function<void(uint64_t elapsedNs)> opened;
     std::function<void(uint64_t elapsedNs, uint64_t walBytes)> checkpointed;
+    // The local gate decides this before any grant leaves LOG.
+    std::function<void()> quotaRefused;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,

@@ -407,6 +407,9 @@ struct TenantSlot {
   uint64_t absorbedCold = 0;
   uint64_t reserved = 0;
   uint64_t activeHolds = 0;
+  uint64_t localBytes() const noexcept {
+    return saturatingAdd(saturatingAdd(committed, evicted), absorbedCold);
+  }
   bool empty() const noexcept {
     return quota == 0 && remote == 0 && committed == 0 && evicted == 0 &&
            absorbedCold == 0 && reserved == 0 && activeHolds == 0;
@@ -1883,13 +1886,19 @@ uint64_t GrowthAccount::reservedObjectBytes(const Object& object) const {
   return it == state->objects.end() ? 0 : it->second.reserved;
 }
 
+std::map<std::string, GrowthAccount::TenantUsage> GrowthAccount::tenantUsage() const {
+  std::map<std::string, TenantUsage> result;
+  std::lock_guard guard(state->mutex);
+  for (const auto& [tenant, slot]: state->tenants)
+    result.emplace(tenant, TenantUsage{slot.localBytes(), slot.quota});
+  return result;
+}
+
 uint64_t GrowthAccount::localTenantBytes(const std::string& tenant) const {
   std::lock_guard guard(state->mutex);
   const auto it = state->tenants.find(tenant);
   if (it == state->tenants.end()) return 0;
-  return saturatingAdd(
-      saturatingAdd(it->second.committed, it->second.evicted),
-      it->second.absorbedCold);
+  return it->second.localBytes();
 }
 
 uint64_t GrowthAccount::absorbedColdTenantBytes(const std::string& tenant) const {

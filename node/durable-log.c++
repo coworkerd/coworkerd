@@ -6,6 +6,7 @@
 #include "data/partner-disk.h"
 #include "data/local-partner.h"
 #include "data/open-image.h"
+#include "state/keys.h"
 #include "durable-root-guard.h"
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
@@ -348,7 +349,7 @@ std::string objectSnapshotPartKey(const std::string& namespaceId, const std::str
     uint32_t facetId, uint64_t part) {
   return objectSnapshotPrefix(namespaceId, objectId, sequence) + wide(facetId) + "-" + wide(part);
 }
-std::string nodeDurableUsageKey(const std::string& nodeId) { return "nodes/" + nodeId + "/durable-usage"; }
+std::string nodeDurableUsageKey(const std::string& nodeId) { return state::key(state::DurableUsageKey{nodeId}); }
 
 std::string durableHostId(const std::string& uniqueKey, const std::string& name) {
   const auto key = sha256Bytes(uniqueKey);
@@ -1400,6 +1401,7 @@ DurableLog::DurableLog(Settings settingsParam, const ObjectStoreConfig& storeCon
       timer(timerParam),
       lowLevel(lowLevelParam),
       membership(std::move(membershipParam)),
+      growth(std::make_unique<data::GrowthAccount>(data::GrowthLimits{.objectBytes = settings.config.objectBytes})),
       hooks(std::move(hooksParam)) {
   settings.config.validate();
   if (const auto* v = std::getenv("COWORKERD_SLOW_FLUSH_FOR_TEST"); v != nullptr && *v != '\0') slowFlushForTest = v;
@@ -9283,13 +9285,7 @@ uint64_t DurableLog::Catalog::quotaBytes(const std::string& tenant) const {
 }
 
 uint64_t DurableLog::tenantBytesHere(const std::string& tenant) const {
-  uint64_t bytes = 0;
-  for (const auto& [name, object] : objects) {
-    if (object.tenant != tenant || object.state == ObjectState::GONE) continue;
-    if (!catalog.active(object.namespaceId)) continue;
-    bytes += object.bytes;
-  }
-  return bytes;
+  return growth->localTenantBytes(tenant);
 }
 
 uint64_t DurableLog::tenantBytes(const std::string& tenant) const {
@@ -9297,7 +9293,7 @@ uint64_t DurableLog::tenantBytes(const std::string& tenant) const {
   for (const auto& [nodeId, tenants] : publishedBytes) {
     if (nodeId == settings.nodeId) continue;
     const auto found = tenants.find(tenant);
-    if (found != tenants.end()) bytes += found->second;
+    if (found != tenants.end()) bytes += std::min(UINT64_MAX - bytes, found->second);
   }
   return bytes;
 }
@@ -9318,12 +9314,10 @@ kj::Promise<void> DurableLog::publishUsage() {
   if (!enabled()) co_return;
   eventLoopTrace::Span build(eventLoopTrace::USAGE_BUILD);
   std::map<std::string, uint64_t> mine;
-  for (const auto& [name, object] : objects) {
-    if (object.tenant.empty() || object.state == ObjectState::GONE) continue;
-    if (!catalog.active(object.namespaceId)) continue;
-    mine[object.tenant] += object.bytes;
+  for (const auto& [tenant, usage]: growth->tenantUsage()) {
+    if (usage.localBytes) mine.emplace(tenant, usage.localBytes);
   }
-  build.finish(objects.size());
+  build.finish(mine.size());
   std::ostringstream out;
   out << "{\"nodeId\":" << quote(settings.nodeId) << ",\"atUnixMs\":" << realClockUnixMs() << ",\"tenants\":{";
   bool first = true;
@@ -11025,10 +11019,9 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << ",\"tenants\":[";
   first = true;
   {
+    auto usage = growth->tenantUsage();
     std::set<std::string> names;
-    for (const auto& [name, object] : objects) {
-      if (!object.tenant.empty()) names.insert(object.tenant);
-    }
+    for (const auto& [tenant, row]: usage) names.insert(tenant);
     for (const auto& [nodeId, tenants] : publishedBytes) {
       for (const auto& [tenant, bytes] : tenants) names.insert(tenant);
     }
@@ -11037,7 +11030,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       first = false;
       out << "{\"tenant\":" << quote(tenant) << ",\"bytesHere\":\"" << tenantBytesHere(tenant)
           << "\",\"bytes\":\"" << tenantBytes(tenant) << "\",\"quotaBytes\":\""
-          << catalog.quotaBytes(tenant) << "\"}";
+          << (usage.contains(tenant) ? usage.at(tenant).quotaBytes : catalog.quotaBytes(tenant)) << "\"}";
     }
   }
   out << "]},\"settings\":{\"confirmTimeoutMs\":" << settings.config.confirmTimeoutMs << ",\"recoverTimeoutMs\":"

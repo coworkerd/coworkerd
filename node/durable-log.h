@@ -55,7 +55,7 @@ class DurableRootGuard;
 struct SegmentReadStats;  // node/recovery-history.h
 class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
-namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; }
+namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class GrowthAccount; }
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
   uint32_t number;         // zero-based within the transaction
@@ -1336,6 +1336,7 @@ private:
   kj::LowLevelAsyncIoProvider& lowLevel;
   MemberTable membership;
   Catalog catalog;
+  std::unique_ptr<data::GrowthAccount> growth;
   Hooks hooks;
 
   // The epoch the log writes under, and the newest one it was told of, which it is changing to when they differ.

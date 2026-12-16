@@ -155,7 +155,7 @@ struct WriterHost::Writer final: OwnerIO {
     KJ_REQUIRE(bool(db.number) == bool(first.process.facet) && !first.image->physical &&
         first.cut.start && first.cut.start - 1 <= first.image->history.plan().through &&
         first.winner.owner == first.start.local && first.space.namespaceId == db.object.namespaceId &&
-        first.process.dataEpoch &&
+        first.process.dataEpoch && first.tenantQuota &&
         first.process.policy.singleRequestBytes == DEFAULT_ENCODED_SMALL_LOG_LIMIT &&
         leased(), "ineligible first writer");
     if (auto& handle = first.process.facet) {
@@ -173,6 +173,7 @@ struct WriterHost::Writer final: OwnerIO {
     cuts->answered({db, first.cut}, first.cut.term);
     if (first.cut.term != term) cuts->partnersChanged(first.cut.term, term);
     host.growth.bindNamespace(db.object.namespaceId, first.space.tenantId);
+    quota();
   }
 
   ~Writer() noexcept override = default;
@@ -336,7 +337,7 @@ struct WriterHost::Writer final: OwnerIO {
   }
   void quota() {
     auto& tenant = opening->space.tenantId;
-    auto limit = host.log.catalog.quotaBytes(tenant);
+    auto limit = opening->tenantQuota->load();
     host.growth.setTenantQuota(tenant, limit);
     uint64_t total = 0;
     if (limit) {
@@ -532,7 +533,7 @@ WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure
     std::function<void(Opening)> reconsider)
     : log(log), timer(timer), latest(std::move(latest)), measure(std::move(measure)), openFacet(std::move(openFacet)),
       stopFacet(std::move(stopFacet)), lookup(std::move(lookup)), submit(std::move(submit)),
-      reconsider(std::move(reconsider)), growth(GrowthLimits{.objectBytes = log.settings.config.objectBytes}) {}
+      reconsider(std::move(reconsider)), growth(*log.growth) {}
 WriterHost::~WriterHost() noexcept = default;
 
 kj::Promise<void> WriterHost::install(Opening input) {
@@ -592,7 +593,8 @@ kj::Promise<void> WriterHost::install(Opening input) {
           ++log.threadedHomeCheckpointSamples;
           log.threadedHomeCheckpointMaxNs = std::max(log.threadedHomeCheckpointMaxNs, ns);
           log.threadedHomeCheckpointMaxWalBytes = std::max(log.threadedHomeCheckpointMaxWalBytes, bytes);
-        }});
+        },
+        .quotaRefused = [this] { ++log.quotaRefusals; }});
   writer.installing = false;
   installed = true;
 }

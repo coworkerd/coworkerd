@@ -714,11 +714,15 @@ of a 90,672-byte WAL took 0.250 ms.
   reads is served. Transactions whose commit page count does not exceed the current database size are permitted even over the limit, so rows can be deleted. The refused transaction reaches no peer, no segment and no manifest, so it is not part of the
   object's history. The node immediately marks the object for repair; the next request waits for its files to be
   rebuilt from confirmed history before serving, so the refused transaction cannot be read by that request.
-- **The tenant's storage.** What all of a tenant's objects hold is bounded by the tenant's `durableObjectBytes` quota
-  (10 GiB by default): past it a growing write is refused with `422 QUOTA_EXCEEDED`, while reads and transactions that do not grow their database go on. Every node publishes what
-  its own objects of each tenant hold to `nodes/<id>/durable-usage` every `durableObjects.usagePublishMs` (an hour) and
-  reads the other members', so enforcement uses a lagging estimate, not an exact distributed byte counter; the objects of a namespace or a database
-  that is being deleted stop counting.
+- **The tenant's storage.** Before a growing transaction commits, the owner checks
+  `durableObjectBytes` (10 GiB by default) from the current tenant manifest. It charges
+  resident and evicted databases, outstanding local growth and the latest estimates from
+  the other nodes. Reads and non-growing transactions remain possible over the limit.
+  Each node publishes its local bytes to `nodes/<id>/durable-usage` and reads the other
+  members' reports every `durableObjects.usagePublishMs` (one hour by default).
+  A report excludes reservations and bytes learned from other nodes. The tenant total
+  can lag remote commits. Check `durableLog.storage` on the owner for its local bytes,
+  estimated total, last applied quota and refusal count.
 - **Alarms.** An object's alarm time is in its own database, so it is replicated and recovered with everything else.
   The shard's owner keeps the schedule and fires the alarm as an event of the object's Worker, and a hint beside the
   shard's epochs (`do/<namespace>/shards/<shard>/alarms/<object>/0`) names each object's next alarm so that the shard's

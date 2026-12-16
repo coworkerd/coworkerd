@@ -1,4 +1,5 @@
 #include "data-hooks.h"
+#include "writer-quota.h"
 #include "node-grant.h"
 #include "node-sessions.h"
 #include "node-inbound.h"
@@ -174,6 +175,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
     hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
     shards, std::move(hooks.revocations), std::move(hooks.routes)
   });
+  port.dataControl->quotas = std::make_shared<WriterQuotas>(hooks.tenants);
   shards.dataControl = port.dataControl;
 }
 

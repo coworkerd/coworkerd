@@ -2,6 +2,7 @@
 #include "active-root.h"
 #include "restore-destination.h"
 #include "writer-host.h"
+#include "writer-quota.h"
 #include "facet-registry-owner.h"
 #include "owner-handover.h"
 #include "node-finish.h"
@@ -1361,7 +1362,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     pin->opening = std::make_shared<const WriterOpening>(WriterOpening{
         {node->peers.bucket(), local, node->peers.ticket(local)}, record, held->winner, *cut, staged,
         {window->begin(), window->end()}, *request.process, node->revocations, node->uploads,
-        pin->owner, pin->admission, pin->served});
+        pin->owner, pin->admission, pin->served, node->quotas->bind(owner->tenant, record.tenantId)});
     pin->drain = [&port = node->port, input = pin->opening] { return port.drainWriter(input); };
     pin->forget = [&port = node->port, input = pin->opening] { port.forgetWriter(input); };
     KJ_REQUIRE(held->writers.emplace(key, pin).second, "duplicate process writer");
