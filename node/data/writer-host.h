@@ -16,6 +16,8 @@ DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>&, const Dur
 kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
     uint64_t nodeEpoch, std::string processId, uint64_t generation);
 
+kj::Promise<void> waitForRoot(const NodeControl&, const DurableLog::ObjectIdentity&);
+
 // Supplied by the process registration, never decoded from the child.
 struct WriterDispatch {
   std::string processId;
@@ -66,6 +68,10 @@ public:
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);
+  kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
+  std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
+      const DurableLog::ObjectIdentity&, uint64_t generation, uint64_t openId);
+  std::vector<std::string> closeNamespaces(const std::vector<std::string>&);
   kj::Promise<void> attached(Opening);
   kj::Promise<uint64_t> drain(Opening);
   void forget(Opening);
@@ -73,6 +79,7 @@ public:
 private:
   struct Writer;
   struct Process;
+  Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);
   struct Request {
     std::shared_ptr<Process> child;
     std::string key;

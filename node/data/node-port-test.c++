@@ -35,10 +35,12 @@ const Member self{"owner", 1};
 struct Reader final: state::NamespaceReader {
   bool marked = false;
   FinishProbe probe;
+  std::function<kj::Promise<void>()> beforeRegistration;
   ObjectStore* bucket = nullptr;
   state::NamespaceRegistration record{scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
     KJ_REQUIRE(id == scope.namespaceId);
+    if (auto pause = std::exchange(beforeRegistration, {})) co_await pause();
     if (!bucket) co_return record;
     auto response = co_await bucket->get(state::key(state::NamespaceKey{id, false}));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
@@ -889,7 +891,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
 // threaded child uses LOG. The caller answers only after child exit.
 // No event on the control loop can help a grant, flush, ACK or RECORD.
 void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, NodeGrant& grant,
-    const ProcessPool::DurableChannel& channel,
+    const ProcessPool::DurableChannel& channel, Reader& namespaces,
     const state::Bucket& bucket, const std::string& stack) {
   std::string line;
   std::getline(std::cin, line);
@@ -902,7 +904,8 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   channel.launch("durable-7", 7, pid, kj::OwnFd(3));
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
-  KJ_REQUIRE(line == "ready" || line == "retry");
+  bool maintenance = line == "namespace";
+  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance);
   auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{"durable", 7, 1,
       {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}});
   auto request = NodeOpen{db, term, 4096, slot, {},
@@ -937,8 +940,30 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   KJ_REQUIRE(!port.openObject(object, 2).wait(wait).ready);
   KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
   KJ_REQUIRE(reserve(object, 6).channelMissing);
+  Hold installing;
+  namespaces.beforeRegistration = [&]() -> kj::Promise<void> {
+    installing.entered.fulfiller->fulfill();
+    return kj::mv(installing.gate.promise);
+  };
   auto firstRequest = port.reserveObject(object, 1, "durable", 7, "v1");
-  auto place = reserve(object);
+  installing.entered.promise.wait(wait);
+  auto alarm = port.waitForAlarmRebuild(object);
+  // Order a LOG reply behind any earlier question. Only the suspended
+  // root installation can still hold this alarm on CONTROL.
+  KJ_REQUIRE(!port.authorizeSocketOpen(object, 7, 1).wait(wait));
+  KJ_REQUIRE(!alarm.poll(wait));
+  for (auto change: {0, 1, 2}) {
+    auto stale = object;
+    if (!change) ++stale.shardEpoch;
+    if (change == 1) ++stale.dataEpoch;
+    if (change == 2) stale.tenant = "other";
+    KJ_REQUIRE(port.waitForAlarmRebuild(stale).poll(wait));
+  }
+  auto secondRequest = port.reserveObject(object, 1, "durable", 7, "v1");
+  KJ_REQUIRE(!secondRequest.poll(wait));
+  installing.gate.fulfiller->fulfill();
+  auto place = kj::mv(secondRequest).wait(wait);
+  kj::mv(alarm).wait(wait);
   KJ_REQUIRE(place.ready, place.code.c_str(), place.reason.c_str(),
       place.channelMissing, place.notReady, place.generationMustClose);
   auto firstPlace = kj::mv(firstRequest).wait(wait);
@@ -963,17 +988,60 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     KJ_REQUIRE(!stale.ready && stale.status == 409 && !stale.generationMustClose);
   }
   place.hold.sent();
-  auto rotating = channel.drain("durable-7");
-  KJ_REQUIRE(!rotating.poll(wait) && reserve(object, 7, "v2").notReady);
+  kj::Promise<void> rotating = kj::READY_NOW;
+  if (!maintenance) {
+    rotating = channel.drain("durable-7");
+    KJ_REQUIRE(!rotating.poll(wait) && reserve(object, 7, "v2").notReady);
+  }
   std::cout << "ox-control-held" << std::endl;
   std::getline(std::cin, line);
   bool graceful = line == "checkpointed";
   kj::mv(attached).wait(wait);
   place.hold.finish();
+  auto fs = kj::newDiskFilesystem();
+  auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
+  CachedPosition receipt{bucket, self, term};
+  if (maintenance) {
+    KJ_REQUIRE(graceful);
+    auto cursor = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
+    KJ_REQUIRE(cursor.has_value() && cursor->tip.openId);
+    auto open = cursor->tip.openId;
+    auto authorize = [&] { return port.authorizeSocketOpen(object, 7, open).wait(wait); };
+    auto first = authorize();
+    KJ_REQUIRE(first.has_value() && first->process == "durable");
+    first->transitions->park = {2, true};
+    auto again = authorize();
+    KJ_REQUIRE(again.has_value() && again->transitions == first->transitions && again->transitions->park.accepted);
+    auto other = object;
+    ++other.shardEpoch;
+    KJ_REQUIRE(!port.authorizeSocketOpen(other, 7, open).wait(wait) &&
+        !port.authorizeSocketOpen(object, 8, open).wait(wait) &&
+        !port.authorizeSocketOpen(object, 7, open + 1).wait(wait));
+    std::vector<std::string> otherNamespace{std::string(64, 'c')};
+    KJ_REQUIRE(port.closeNamespaces(otherNamespace).wait(wait) == otherNamespace);
+    auto active = reserve(object, 7, "v2");
+    KJ_REQUIRE(active.ready);
+    auto stale = port.holdConnection(object, "elsewhere", 7);
+    auto relay = port.holdConnection(object, "durable", 7);
+    auto close = [&] { return port.closeNamespaces({object.namespaceId}).wait(wait); };
+    KJ_REQUIRE(close().empty() && !authorize() && !reserve(object, 7, "v2").ready);
+    active.hold.neverSent();
+    KJ_REQUIRE(close().empty());
+    timer.timeoutAfter(10 * kj::SECONDS, channel.drain("durable-7")).wait(wait);
+    // CLOSED alone cannot release a root while its real relay is live.
+    // A stray relay for another process must not keep it busy.
+    KJ_REQUIRE(close().empty() && !authorize());
+    relay = nullptr;
+    KJ_REQUIRE(close() == std::vector{object.namespaceId});
+  }
   if (graceful) {
     // Drain must finish while the process is alive, after the actual
     // SQLite close. It cannot use EOF as a substitute for CLOSED.
-    timer.timeoutAfter(10 * kj::SECONDS, kj::mv(rotating)).wait(wait);
+    if (!maintenance) {
+      auto cursor = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
+      KJ_REQUIRE(cursor.has_value() && !port.authorizeSocketOpen(object, 7, cursor->tip.openId).wait(wait));
+      timer.timeoutAfter(10 * kj::SECONDS, kj::mv(rotating)).wait(wait);
+    }
     KJ_REQUIRE(reserve(object, 7, "v2").notReady);
     std::cout << "ox-writer-closed" << std::endl;
     std::getline(std::cin, line);
@@ -984,8 +1052,6 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   KJ_REQUIRE(reserve(object).channelMissing);
   std::cout << "ox-writer-attached" << std::endl;
 
-  auto fs = kj::newDiskFilesystem();
-  auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
   auto records = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
   OwnerFiles disk(*records, db, term, scope.number);
   auto first = disk.read(1), second = disk.read(2);
@@ -999,7 +1065,6 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   auto room = (4ull << 30) - charge;
   KJ_REQUIRE(!budget->reserve(db, term, room + 1));
   KJ_REQUIRE(bool(budget->reserve(db, term, room)));
-  CachedPosition receipt{bucket, self, term};
   auto saved = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
   KJ_REQUIRE(saved.has_value() && !saved->tip.frames && saved->tip.through == 2 &&
       saved->checksum == second->postChecksum, "missing checkpoint receipt");
@@ -2259,7 +2324,7 @@ void nodePortTest(std::string_view mode) {
     if (channel) {
       routeWriter(wait, objects, shards, *grant, routeProbe, membership, expected.format);
       KJ_REQUIRE(catalog.pins == 1);
-      logWriter(wait, timer, port, *grant, *channel, expected, root);
+      logWriter(wait, timer, port, *grant, *channel, namespaces, expected, root);
       shards.fenceOwner(scope.namespaceId, scope.number, 1);
       KJ_REQUIRE(!catalog.pins && registry->isRevoked(scope, term) && !shards.heldCount() &&
           !shards.heldShardEpoch(scope.namespaceId, scope.number) &&

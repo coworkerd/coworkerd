@@ -377,6 +377,21 @@ DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>& node,
   return {};
 }
 
+// An alarm may join an open already in progress, never a different
+// activation of the same object. Admission checks the result afresh.
+kj::Promise<void> waitForRoot(const NodeControl& node, const DurableLog::ObjectIdentity& target) {
+  auto it = node.openings.find({target.namespaceId, target.shard});
+  if (it == node.openings.end()) return kj::READY_NOW;
+  auto& held = *it->second;
+  if (held.term.number != target.shardEpoch || held.registration.tenantId != target.tenant)
+    return kj::READY_NOW;
+  auto entry = held.routing.find({target.objectId, 0});
+  if (entry == held.routing.end()) return kj::READY_NOW;
+  auto route = entry->second.lock();
+  if (!route || route->target->dataEpoch != target.dataEpoch) return kj::READY_NOW;
+  return route->opening.addBranch().attach(std::move(route));
+}
+
 // The process is chosen after openObject(). Only the selected, ready
 // generation can request this installation. Concurrent reservations
 // share one cut, one local slot and one set of LOG-side accounts.

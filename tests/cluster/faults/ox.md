@@ -615,8 +615,21 @@ SQLite, send CLOSED and keep running. Only after the node reports
 drain does `releaseExit()` write `exit` and a newline to the child.
 Here `waitForExit()` only needs to collect the exit status.
 
-Both runs use the daemon's `openObject` and `reserveObject` calls.
+For a separate maintenance case set `writerSockets.process.namespaceClose`
+to true with the same checkpoint and exit callbacks. This time rotate
+only after the checkpoint. Use the WAL open id in the synced receipt
+to ask for socket authority. Only the matching generation, object and
+open may share the record of park and adoption attempts. Ask to close
+the namespace with a relay hold still live. Refuse further dispatches
+and socket authority. Even after CLOSED, the namespace must stay busy
+until the matching hold returns. A hold for another process cannot
+delay maintenance. This checks the node side of the relay contract.
+It does not run a WebSocket client.
+
+All three runs use the daemon's `openObject` and `reserveObject` calls.
 Two concurrent first reservations share a root slot, cut and account.
+An alarm waiter for the same activation joins that opening. An alarm
+from a different term, data epoch or tenant must return immediately.
 Return both holds unsent before changing the code identity. The
 subsequent dispatch keeps that identity until it exits. A missing
 generation, stale epoch, wrong tenant or different shard must fail.

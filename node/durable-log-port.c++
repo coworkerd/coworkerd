@@ -489,6 +489,7 @@ kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::Obje
 }
 
 kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity object) {
+  if (writerChannels) return data::waitForRoot(*dataControl, object);
   return end.ask<void>(shared.toLog, [](LogSide& side, DurableLog::ObjectIdentity object) {
     return side.log.waitForAlarmRebuild(object);
   }, std::move(object));
@@ -540,9 +541,11 @@ kj::Own<void> DurableLogPort::holdConnection(DurableLog::ObjectIdentity object, 
   auto held = kj::heap<LoopHandle<LogSide>>(shared.toLog,
       [](LogSide& side, uint64_t number) { side.connectionHolds.erase(number); }, ++lastConnectionHold);
   shared.toLog->send([](LogSide& side, uint64_t number, DurableLog::ObjectIdentity object, std::string processId,
-      uint64_t generation) {
-    side.connectionHolds.emplace(number, side.log.holdConnection(object, processId, generation));
-  }, held->number(), std::move(object), std::move(processId), generation);
+      uint64_t generation, bool registered) {
+    auto hold = registered ? side.writerHost().holdConnection(object, processId, generation)
+                           : side.log.holdConnection(object, processId, generation);
+    if (hold.get()) side.connectionHolds.emplace(number, kj::mv(hold));
+  }, held->number(), std::move(object), std::move(processId), generation, writerChannels);
   return held;
 }
 
@@ -550,6 +553,7 @@ void DurableLogPort::objectFailed(std::string namespaceId, std::string objectId,
     std::string reason) {
   shared.toLog->send([](LogSide& side, std::string namespaceId, std::string objectId, uint64_t shardEpoch,
       std::string kind, std::string reason) {
+    // Diagnostics only. A failed HTTP response cannot settle a WAL grant.
     side.log.objectFailed(namespaceId, objectId, shardEpoch, kind, reason);
   }, std::move(namespaceId), std::move(objectId), shardEpoch, std::move(kind), std::move(reason));
 }
@@ -557,15 +561,17 @@ void DurableLogPort::objectFailed(std::string namespaceId, std::string objectId,
 kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> DurableLogPort::authorizeSocketOpen(
     DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId) {
   return end.ask<std::optional<DurableLog::SocketOpenAuthority>>(shared.toLog,
-      [](LogSide& side, DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId) {
+      [](LogSide& side, DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId, bool registered) {
+    if (registered) return side.writerHost().authorizeSocketOpen(object, generation, openId);
     return side.log.authorizeSocketOpen(object, generation, openId);
-  }, std::move(object), generation, openId);
+  }, std::move(object), generation, openId, writerChannels);
 }
 
 kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vector<std::string> namespaces) {
-  return end.ask<std::vector<std::string>>(shared.toLog, [](LogSide& side, std::vector<std::string> namespaces) {
+  return end.ask<std::vector<std::string>>(shared.toLog, [](LogSide& side, std::vector<std::string> namespaces, bool registered) {
+    if (registered) return side.writerHost().closeNamespaces(namespaces);
     return side.log.drainThreadedNamespaces(namespaces);
-  }, std::move(namespaces));
+  }, std::move(namespaces), writerChannels);
 }
 
 kj::Promise<std::string> DurableLogPort::startSeed(DatabaseSeedInput input, ShardRoute owner) {

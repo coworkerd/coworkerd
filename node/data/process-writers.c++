@@ -231,13 +231,15 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       signal();
       return;
     }
-    for (auto& [id, slot]: process.opens) {
-      if (slot->route.facet || !slot->receiver.get() || !asked.insert(id).second) continue;
-      Output request;
-      request.byte(6);  // MSG_CLOSE_ASKED
-      request.id(id);
-      tasks.add(send(nullptr, std::move(request.bytes)));
-    }
+    for (auto& [id, slot]: process.opens) askClose(*slot);
+  }
+
+  void askClose(Slot& slot) {
+    if (slot.route.facet || !slot.receiver.get() || !asked.insert(slot.open).second) return;
+    Output request;
+    request.byte(6);  // MSG_CLOSE_ASKED
+    request.id(slot.open);
+    tasks.add(send(nullptr, std::move(request.bytes)));
   }
 
   void taskFailed(kj::Exception&& error) override {
@@ -395,6 +397,24 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
 bool ProcessWriters::available(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   return it != routes.end() && it->second->route == route && !it->second->closed;
+}
+
+bool ProcessWriters::attached(const WriterRoute& route, uint64_t openId) const {
+  if (!ready() || failed() || !running || running->ended || running->draining ||
+      running->asked.contains(openId)) return false;
+  auto it = opens.find(openId);
+  if (it == opens.end()) return false;
+  auto& slot = *it->second;
+  return slot.route == route && !slot.closed && slot.receiver.get() && slot.image.writerCurrent();
+}
+
+bool ProcessWriters::close(const WriterRoute& route) {
+  if (!ready() || failed() || !running || running->ended) return false;
+  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  KJ_REQUIRE(slot.route == route);
+  if (slot.closed || !slot.binding) return true;
+  running->askClose(slot);
+  return false;
 }
 
 bool ProcessWriters::failed() const {

@@ -5,6 +5,8 @@
 #include "../durable-shards.h"
 #include "../root-objects.h"
 
+#include <set>
+
 namespace coworkerd::data {
 
 bool WriterOpening::owns() const {
@@ -55,7 +57,11 @@ struct WriterHost::Writer final: OwnerIO {
   std::weak_ptr<Process> child;
   std::optional<std::string> definition;
   size_t requests = 0;
-  bool dispatched = false;
+  bool dispatched = false, closing = false;
+  // The relay token cannot keep a dead process alive. Socket control
+  // alone accesses the transition record, which belongs to this OPEN.
+  std::shared_ptr<const uint8_t> relays = std::make_shared<const uint8_t>();
+  std::shared_ptr<DurableLog::SocketTransitions> sockets;
   bool installing = true, draining = false;
   std::optional<uint64_t> retired;
   std::optional<FileKey> published;
@@ -81,7 +87,13 @@ struct WriterHost::Writer final: OwnerIO {
   bool leased() const {
     return opening->owns() && host.log.holdsDataEpoch(opening->start.local.nodeEpoch);
   }
+  bool matches(const DurableLog::ObjectIdentity& object) const {
+    return object.dataEpoch == opening->process.dataEpoch &&
+        object.shard == opening->winner.shard.number && object.shardEpoch == opening->winner.number &&
+        object.tenant == opening->space.tenantId;
+  }
   bool accepting() const {
+    if (closing) return false;
     auto& owners = host.log.catalog.namespaces;
     if (owners) {
       auto it = owners->find(opening->space.namespaceId);
@@ -355,9 +367,7 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
     refusal.generationMustClose = true;
     return refusal;
   }
-  if (!writer.accepting() || object.dataEpoch != opening.process.dataEpoch ||
-      object.shard != opening.winner.shard.number || object.shardEpoch != opening.winner.number ||
-      object.tenant != opening.space.tenantId)
+  if (!writer.accepting() || !writer.matches(object))
     return {false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root changed before dispatch"};
   if (writer.definition && *writer.definition != definition) {
     refusal.generationMustClose = true;
@@ -368,6 +378,53 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   ++child.requests;
   ++writer.requests;
   return {};
+}
+
+WriterHost::Writer* WriterHost::socketWriter(const DurableLog::ObjectIdentity& object, uint64_t generation) {
+  auto it = streams.find(databasePrefix({{object.namespaceId, object.objectId}, 0}));
+  if (it == streams.end()) return nullptr;
+  auto& writer = *it->second;
+  auto child = writer.child.lock();
+  if (!child || child->ending || child->draining || child->generation != generation ||
+      !child->connection->ready() || child->connection->failed() || writer.installing ||
+      (!writer.requests && !writer.dispatched) || !writer.accepting() || !writer.matches(object))
+    return nullptr;
+  return &writer;
+}
+
+kj::Own<void> WriterHost::holdConnection(const DurableLog::ObjectIdentity& object,
+    const std::string& processId, uint64_t generation) {
+  auto writer = socketWriter(object, generation);
+  if (!writer || writer->opening->process.processId != processId) return {};
+  return kj::heap<decltype(writer->relays)>(writer->relays);
+}
+
+std::optional<DurableLog::SocketOpenAuthority> WriterHost::authorizeSocketOpen(
+    const DurableLog::ObjectIdentity& object, uint64_t generation, uint64_t openId) {
+  auto writer = socketWriter(object, generation);
+  if (!writer || !writer->child.lock()->connection->attached(writer->opening->route(), openId))
+    return std::nullopt;
+  if (!writer->sockets) writer->sockets = std::make_shared<DurableLog::SocketTransitions>();
+  return DurableLog::SocketOpenAuthority{writer->opening->process.processId, writer->sockets};
+}
+
+std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::string>& namespaces) {
+  std::set<std::string> requested(namespaces.begin(), namespaces.end()), pending;
+  for (auto& [_, stream]: streams) {
+    const auto& ns = stream->opening->space.namespaceId;
+    if (!requested.contains(ns)) continue;
+    stream->closing = true;
+    auto child = stream->child.lock();
+    if (!child) continue;
+    // A relay cannot delay the close request. Do not tell maintenance
+    // the root is free while either its open or a live relay remains.
+    if (child->ending || stream->installing || stream->requests ||
+        !child->connection->close(stream->opening->route()) || stream->relays.use_count() > 1)
+      pending.insert(ns);
+  }
+  std::vector<std::string> closed;
+  for (auto& ns: namespaces) if (!pending.contains(ns)) closed.push_back(ns);
+  return closed;
 }
 
 void WriterHost::release(uint64_t hold, bool sent) {

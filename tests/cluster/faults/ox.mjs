@@ -422,6 +422,7 @@ export async function oxFirstTerm(binary, keys, {
   }
   const closeWriter = logWriter && typeof processWriter.waitForCheckpoint === 'function';
   if (closeWriter) assert.equal(typeof processWriter.releaseExit, 'function');
+  if (processWriter?.namespaceClose) assert.ok(closeWriter);
   const mode = logWriter ? 'data-port-log' : processWriter ? 'data-port-process' : resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
     returning === 'release' ? (retained ? 'data-port-tail-release' : 'data-port-release') :
     rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
@@ -456,7 +457,7 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(logWriter && !introduced);
         await processWriter.waitForReady();
         introduced = true;
-        child.stdin.write(closeWriter ? 'retry\n' : 'ready\n');
+        child.stdin.write(processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' : 'ready\n');
         continue;
       }
       if (line === 'ox-control-held') {
