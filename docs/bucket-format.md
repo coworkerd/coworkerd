@@ -195,6 +195,12 @@ with the same definition hash. A definition belongs to a single Worker and label
 secret names in a definition are distinct across all three groups, including Durable Object bindings.
 Variable, secret and Durable Object binding names match `[A-Za-z_$][A-Za-z_$0-9]*`.
 
+Tenant details report the number of names in `workers` as `counts.workers`,
+the same set the Worker quota counts ([control plane API](control-plane-api.md),
+section 5). With only W named and its entry empty, the count is 1. Add a
+secret, remove it while keeping W, then remove W itself. The successive
+counts are 1, 1 and 0.
+
 Writers use compact UTF-8 JSON. The complete manifest allows 72 nested objects or arrays including
 the root, leaving 71 for `deletion` and 70 for `outbound.params`. Both objects reject duplicate member
 names and NUL in names. A reader hashes the original definition and directory bytes, so equivalent JSON
@@ -322,6 +328,12 @@ refusal with a correctly configured read budget.
    The reserved field `operationId` is an exception to the unknown-field
    rule and is rejected outside Restore in defined manifest records (4.1).
    The stricter rule for hash-addressed objects still applies (4.1).
+
+   For example, commit revision 8, then let a delayed writer set `current`
+   to `{"format":1,"revision":"7"}`. Listing after 7 finds 8. If the hint
+   instead has an unknown version, list from the start and still find 8.
+   The same applies to hostname claims with `"sequence":"7"`. If revision
+   or claim 8 itself has an unknown format, stop. Never fall back to 7.
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
@@ -435,6 +447,10 @@ its monotonic clock it repeats the checks. It sends the mark once and follows se
 references to missing, mismatched or marked registrations and to missing content. Nodes name affected
 versions and do not run them.
 
+Count `restore` as a source reference and `restoreReceipt` only as the
+identity of a completed operation (section 9), valid on retry without
+reading the source even after the sweep marks or removes its registration.
+
 A program that rewrites whole objects (the control plane, the internal tool) refuses to write when the bucket
 has a registered feature it does not know, because it would drop that feature's fields. In objects that are
 addressed by hash, every new field is must-understand.
@@ -486,6 +502,14 @@ The hostname and sequence come from the key. The claim body has these JSON field
    extra announcement even if the previous add finished both writes. A new
    publication takes a new position under section 7.1. A retry of an outstanding
    publication keeps its position.
+
+   A PATCH that supplies the same set of hostnames repeats the add for
+   each name in the set. For example, let the claim for H succeed, then
+   stop before writing its hint or after writing it but before announcing H.
+   On the identical PATCH, verify the pair and finish publication in either
+   case. An unchanged manifest alone cannot establish success. A PATCH that
+   omits the hostname field makes no such request.
+
    The default hostname itself cannot be claimed.
 
 Ownership follows section 5, rule 3. A delayed claim whose pair has been removed grants no ownership.
@@ -1415,6 +1439,14 @@ In tenant details, `usageLast24h` is the `total` for that tenant over the
 last 24 hours. Given the same observations for that range, return the same
 counters and flags in both replies. Preserve integer counts exactly.
 
+If any required integer sum exceeds 2^64 − 1, fail the request and return
+no total. Apply this to an hour across nodes, a range across hours and
+tenant details alike. Never wrap, round, saturate or change a proof flag
+to hide overflow. In either order, adding zero to 18446744073709551615
+returns that exact count and adding one fails. Ordinary usage stays well
+below this limit. Even 1 TiB of egress per node per hour on 1,000 nodes
+for 24 hours totals 24,000 TiB.
+
 | Hours returned after a successful read | Total |
 | --- | --- |
 | All complete, at least one returned | `complete: true` with counters |
@@ -1439,6 +1471,15 @@ by nodes and kept for a limited time. A node's membership record is written by t
 a later registration of the same node replaces it or its id is retired (rule 2 below; section 11). They are not
 part of the fixed format; when their form changes, readers accept both forms for the retention time (at most 31
 days, for usage). Keep the greatest usage retention marker readable indefinitely.
+
+The membership registration at `members/<node id>/epochs/<epoch>` and the
+state summary at `members/<node id>/<epoch>.summary` have no `format` field.
+This is an exception to section 4. Use their required fields,
+registered features and the overlap rule above. Never infer a peer
+identity from a registration missing a required field (section 11).
+Records that specify a `format` field keep it, including the permanent
+retirement record below.
+
 Alarm locators are another exception. Keep reading each locator
 until it can be retired under durable-data-format.md section 11, even after that
 compatibility window. Three rules hold:
