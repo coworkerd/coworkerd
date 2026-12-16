@@ -2,8 +2,37 @@
 
 The helpers in [ox.mjs](ox.mjs) run with the [shared barriers](README.md).
 The isolated native worker exercises first open and a single-owner write.
-The running daemon still needs the service and partner hooks. Results from
-this worker alone cannot establish takeover or recovery after a host restart.
+Results from this worker alone cannot establish takeover or recovery after
+a host restart.
+
+## Cold facet deletion and clear in the daemon
+
+Deploy `coldFacetWorker` from [ox-facets.mjs](ox-facets.mjs) on a fresh
+single storage node with one durable process. Bind `NOTES` to the SQLite
+class `Note`. Keep `Page` as an exported class for the two child facets.
+Wait for this deployment's writer and sequence, then read the namespace
+id of `Note` from the tenant API. The node and the threaded kernel must
+both speak private WAL revision 5.
+
+Call `checkColdFacets({ url, namespaceId, admin, restart, getObject })`
+with the public Worker URL without a trailing slash. Supply three
+operations from the isolated fixture.
+
+- `admin(path, method)` returns the parsed management response for the
+  path under `/__coworkerd/`, defaulting to GET.
+- `restart()` stops the node cleanly, waits for exit, then starts the
+  same node on its original directory and addresses.
+- `getObject(key)` reads the exact bucket key independently and returns
+  the HTTP response, including its body on a missing key.
+
+Both roots write their own value and two different child values. After
+process rotation, the first root deletes just the left name and the
+second clears its storage. Neither opens a child before the operation.
+The helper checks the permanent marks after each response and before
+the restart. In the new node epoch the first root and its right child
+must retain their values. The second root and all deleted children must
+read empty. Each empty child writes its first new value only after that
+read, so the helper can verify a higher registration number.
 
 ## Takeover from the local partner journal
 
