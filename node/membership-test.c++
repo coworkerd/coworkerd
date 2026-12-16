@@ -1,6 +1,7 @@
 // Unit tests for ObjectStoreMembership's control-plane registration ordering and startup retry rules.
 #include "membership.h"
 #include "catalog/node-admission.h"
+#include "catalog/registration-fence.h"
 #include "state/node-bucket.h"
 #include "object-state.h"
 #include "support.h"
@@ -120,6 +121,9 @@ public:
 
   std::string missing;
   bool holdPutReply = false;
+  uint createStatus = 0;
+  unsigned conflicts = 0;
+  std::function<void(const std::string&, const std::string&)> onCreate;
   std::function<std::string(const std::string& prefix)> onList;
   // Optional hook invoked on GET for a specific key; returning non-zero overrides the HTTP status, or hold() blocks.
   std::function<kj::Promise<std::optional<uint>>(const std::string& key)> onGet;
@@ -191,9 +195,14 @@ public:
       headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
         if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") ifNoneMatch = true;
       });
-      if (ifNoneMatch && objects.contains(key)) co_return co_await send(412, "Precondition Failed", "");
+      if (ifNoneMatch && onCreate) onCreate(key, body);
+      if (ifNoneMatch && objects.contains(key)) {
+        ++conflicts;
+        co_return co_await send(412, "Precondition Failed", "");
+      }
       put(key, body);
       if (onPut) onPut(key);
+      if (ifNoneMatch && createStatus) co_return co_await send(createStatus, "Unavailable", "");
       if (holdPutReply) co_await kj::Promise<void>(kj::NEVER_DONE);
       co_return co_await send(200, "OK", "", objects.at(key).etag);
     }
@@ -589,6 +598,282 @@ void testRegistrationDirectory() {
   ++next.epoch;
   KJ_REQUIRE(authority.pending && !activate(last, next) && authority.loads == loads &&
       !store.objects.contains(memberRegistrationKey("west", 8)), "forgot an outstanding request");
+}
+
+// The loopback server observes every conditional attempt, including a
+// failed condition. The admission client and directory are real.
+struct PublicationSite final: data::VoluntaryDepartureStore {
+  kj::AsyncIoContext io = kj::setupAsyncIo();
+  kj::Own<kj::HttpHeaderTable> headers = kj::HttpHeaderTable::Builder().build();
+  kj::Timer& timer = io.provider->getTimer();
+  MockS3 store{io, *headers};
+  ObjectStore client{store.storeConfig(), io.provider->getNetwork(), timer};
+  state::Bucket bucket = state::newBucket(state::integration::FORMAT);
+  state::MemberFeatures local{"west", bucket.clusterId, {"old"}};
+  MemberRecord first{"west", "old:12", "active", std::string(32, 'a'), 1, 456, 789};
+  MemberRecord second{"west", "new:34", "active", std::string(32, 'b'), 2, 987, 1234};
+  const std::string one = memberRegistrationKey("west", 1), two = memberRegistrationKey("west", 2);
+  std::filesystem::path path, file, pending, request;
+  std::vector<std::pair<std::string, std::string>> creates;
+  bool exclusive = true, leaving = false, interrupt = false;
+  unsigned loads = 0, stops = 0;
+  std::unique_ptr<catalog::RegistrationFence> fence;
+  catalog::NodeAdmission admission;
+
+  PublicationSite() {
+    auto name = (std::filesystem::temp_directory_path() / "node-publication-XXXXXX").string();
+    KJ_REQUIRE(::mkdtemp(name.data()) != nullptr, "cannot create publication directory");
+    path = name;
+    file = path / "node-registration";
+    pending = path / "node-registration.pending";
+    request = path / "node-registration.request";
+    store.missing = "<Error><Code>NoSuchKey</Code></Error>";
+    store.put(state::key(state::Marker::BUCKET), state::encodeBucket(bucket));
+    state::integration::SetupStore markers(client);
+    state::integration::NodeBucket node(markers, bucket, local, path);
+    node.checkMarker().wait(io.waitScope);
+    store.onCreate = [&](const std::string& key, const std::string& body) {
+      if (key.starts_with(state::memberEpochsPrefix("west"))) {
+        KJ_REQUIRE(std::filesystem::equivalent(pending, file) && readFile(request) == body,
+            "sent before reserving exact request");
+        creates.emplace_back(key, body);
+      }
+    };
+  }
+  ~PublicationSite() noexcept override {
+    close();
+    std::error_code error;
+    std::filesystem::remove_all(path, error);
+  }
+
+  void close() {
+    admission = {};
+    fence.reset();
+  }
+  void open(const std::string& instance) {
+    fence = std::make_unique<catalog::RegistrationFence>(path, bucket, local, instance,
+        [&] { return exclusive && !(interrupt && std::filesystem::exists(pending)); });
+    admission = catalog::nodeAdmission(path, bucket, local, instance, *this, *fence,
+        [&] { return fence->owns(); }, [&] { ++stops; });
+  }
+  kj::Promise<std::optional<data::VoluntaryDepartureState>> load(std::string node) override {
+    KJ_REQUIRE(node == "west", "wrong departure check");
+    ++loads;
+    if (!leaving) co_return std::nullopt;
+    data::VoluntaryDepartureState result;
+    result.retirementDispatched = true;
+    co_return result;
+  }
+  kj::Promise<data::VoluntaryDepartureState> update(std::string,
+      std::function<void(data::VoluntaryDepartureState&)>) override { KJ_UNREACHABLE; }
+
+  bool activate(const MemberRecord& record) {
+    return admission.membership.activate(client, record, timer, 0).wait(io.waitScope);
+  }
+  void rejected(const MemberRecord& record, bool uncertain = false) {
+    try { activate(record); }
+    catch (const kj::Exception& error) {
+      KJ_REQUIRE(isWriteOutcomeUnknown(error) == uncertain, "lost the write outcome", error);
+      return;
+    }
+    KJ_FAIL_REQUIRE("did not reject the failed registration");
+  }
+  void beforeSend() {
+    // End the first session on the last ownership check, after begin()
+    // has flushed the link but before the conditional request is sent.
+    interrupt = true;
+    open(first.instance);
+    rejected(first);
+    KJ_REQUIRE(stops == 1 && creates.empty() && std::filesystem::equivalent(pending, file) &&
+        readFile(request) == state::encodeNodeRegistration(first, local), "lost the pre-send reservation");
+    close();
+    interrupt = false;
+    stops = 0;
+  }
+  auto membership() {
+    auto config = testMembershipConfig("127.0.0.1:19601");
+    config.heartbeatIntervalMs = 150;
+    config.createSettleMs = 5;
+    auto result = newMembership(config, "west", config.advertisedAddress, {},
+        io.provider->getNetwork(), timer, *headers, store.storeConfig());
+    open(result->view().instance);
+    result->installEpochAdmission(admission.membership);
+    return result;
+  }
+};
+
+void testRegistrationRestart() {
+  PublicationSite s;
+  s.beforeSend();
+  auto original = readFile(s.request);
+  s.local.known = {"new"};
+  auto live = s.membership();
+  std::vector<std::string> epochs;
+  live->onEpochChange([&] { epochs.push_back(live->view().epoch); });
+  live->start().wait(s.io.waitScope);
+  KJ_REQUIRE(s.creates.size() == 2 && s.creates[0].first == s.one && s.creates[0].second == original &&
+      s.creates[1].first == s.two && s.store.objects.at(s.one).bytes == original &&
+      !s.store.objects.contains(memberHeartbeatKey("west", 1)) &&
+      s.store.objects.contains(memberHeartbeatKey("west", 2)) && epochs == std::vector<std::string>{"2"} &&
+      live->view().heldEpochs == std::set<std::string>{"2"} && !s.stops, "served a replay or regenerated its bytes");
+  KJ_REQUIRE(readFile(s.file) == s.bucket.clusterId + "\nwest\n1 " + s.first.instance +
+      "\n2 " + live->view().instance + "\n" && !std::filesystem::exists(s.pending) &&
+      !std::filesystem::exists(s.request), "did not retain the old winner");
+  live->stop().wait(s.io.waitScope);
+}
+
+void testRegistrationLostReply() {
+  PublicationSite s;
+  s.open(s.first.instance);
+  s.store.createStatus = 503;
+  unsigned reads = 0;
+  s.store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == s.one && ++reads == 1) co_return 404u;
+    co_return std::nullopt;
+  };
+  s.rejected(s.first, true);
+  KJ_REQUIRE(std::filesystem::exists(s.pending) && s.store.objects.contains(s.one) && reads == 1,
+      "negative read settled a lost create");
+  s.close();
+  s.open(s.second.instance);
+  s.store.createStatus = 0;
+  KJ_REQUIRE(!s.activate(s.second) && !s.admission.membership.current(s.first) &&
+      !s.admission.membership.current(s.second) && !std::filesystem::exists(s.pending) &&
+      s.creates.size() == 2 && s.creates[0] == s.creates[1] && s.store.conflicts == 1 &&
+      reads >= 3 && !s.stops, "failed to settle a conditional replay");
+  KJ_REQUIRE(s.activate(s.second) && s.creates.size() == 3 && s.creates.back().first == s.two,
+      "could not advance after a lost reply");
+}
+
+void testRegistrationCompetition() {
+  PublicationSite s;
+  s.beforeSend();
+  s.open(s.second.instance);
+  auto competing = s.first;
+  competing.instance.assign(32, 'c');
+  auto winner = state::encodeNodeRegistration(competing, s.local);
+  s.store.put(s.one, winner);
+  s.rejected(s.second);
+  KJ_REQUIRE(s.stops == 1 && !std::filesystem::exists(s.pending) && s.creates.empty() &&
+      s.store.objects.at(s.one).bytes == winner && !s.admission.membership.current(s.second) &&
+      !s.activate(s.second), "replaced a competitor or kept the settled reservation");
+}
+
+void testRegistrationDamage() {
+  PublicationSite s;
+  s.beforeSend();
+  auto request = readFile(s.request);
+  for (unsigned step = 0; step < 6; ++step) {
+    if (step == 0) std::filesystem::remove(s.request);
+    if (step == 1) std::ofstream(s.request) << "{";
+    if (step == 2) std::ofstream(s.request) << state::encodeNodeRegistration(s.second, s.local);
+    if (step == 3) {
+      auto foreign = s.local;
+      foreign.clusterId = state::newBucket(s.bucket.format).clusterId;
+      std::ofstream(s.request) << state::encodeNodeRegistration(s.first, foreign);
+    }
+    if (step == 4) {
+      std::ofstream(s.request) << request;
+      std::filesystem::remove(s.pending);
+      std::ofstream(s.pending) << readFile(s.file);
+    }
+    if (step == 5) {
+      std::filesystem::remove(s.pending);
+      std::filesystem::create_symlink(s.file, s.pending);
+    }
+    s.open(s.second.instance);
+    s.rejected(s.second);
+    KJ_REQUIRE(s.creates.empty() && s.stops == step + 1 && !s.activate(s.second) &&
+        std::filesystem::exists(s.pending), "damaged directory admitted a successor", step);
+    s.close();
+  }
+  std::filesystem::remove(s.pending);
+  std::ofstream(s.request) << "{";
+  s.open(s.second.instance);
+  auto fresh = s.second;
+  fresh.epoch = 1;
+  KJ_REQUIRE(s.activate(fresh) && !std::filesystem::exists(s.request), "orphan request blocked startup");
+}
+
+void testRegistrationCancellation() {
+  PublicationSite s;
+  s.open(s.first.instance);
+  s.store.holdPutReply = true;
+  {
+    auto held = s.admission.membership.activate(s.client, s.first, s.timer, 0).eagerlyEvaluate(nullptr);
+    pumpUntil(s.io, [&] { return !s.creates.empty(); }, 2000, "outstanding create");
+    KJ_REQUIRE(!s.activate(s.first) && s.creates.size() == 1, "overlapping registration");
+  }
+  s.store.holdPutReply = false;
+  s.store.objects.erase(s.one);
+  auto candidate = s.first;
+  candidate.epoch = 2;
+  s.store.createStatus = 503;
+  s.store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == s.one) co_return 404u;
+    co_return std::nullopt;
+  };
+  s.rejected(candidate, true);
+  KJ_REQUIRE(std::filesystem::exists(s.pending) && s.creates.size() == 2 &&
+      s.creates[1] == s.creates[0] && !s.store.objects.contains(s.two), "overwrote an unresolved predecessor");
+  s.store.createStatus = 0;
+  s.store.onGet = {};
+  s.leaving = true;
+  KJ_REQUIRE(!s.activate(candidate) && s.stops == 1 && s.creates.size() == 2 &&
+      std::filesystem::exists(s.pending), "replay bypassed departure");
+  s.close();
+  s.leaving = false;
+  s.open(s.second.instance);
+  s.store.put(state::key(state::RetiredNodeKey{"west"}),
+      data::encodeRetirement({"west", "done", "operator", 1}, s.bucket.format));
+  KJ_REQUIRE(!s.activate(s.second) && s.stops == 2 && s.creates.size() == 2 &&
+      std::filesystem::exists(s.pending), "replay bypassed retirement");
+}
+
+void testRegistrationOwnership() {
+  PublicationSite s;
+  s.open(s.first.instance);
+  bool blocked = false;
+  try { catalog::RegistrationFence duplicate(s.path, s.bucket, s.local, s.first.instance, [] { return true; }); }
+  catch (const kj::Exception&) { blocked = true; }
+  KJ_REQUIRE(blocked && s.activate(s.first) && s.fence->owns(), "two owners in one directory");
+  auto other = ObjectStore(s.store.storeConfig(), s.io.provider->getNetwork(), s.timer);
+  state::NodeRegistration id{"west", s.first.instance, 1};
+  auto changed = s.local;
+  changed.known.clear();
+  KJ_REQUIRE(s.fence->heldFor(s.client, s.bucket, s.local, id) &&
+      !s.fence->heldFor(other, s.bucket, s.local, id) && !s.fence->heldFor(s.client, s.bucket, changed, id) &&
+      !s.fence->heldFor(s.client, s.bucket, s.local, {"west", s.first.instance, 2}) &&
+      !s.fence->begin(), "unbound or reused authority");
+  s.exclusive = false;
+  KJ_REQUIRE(!s.fence->owns() && !s.admission.membership.current(s.first), "continued after ownership loss");
+  s.exclusive = true;
+  KJ_REQUIRE(!s.fence->owns() && !s.activate(s.first) && s.stops == 1, "restored lost authority");
+}
+
+void testGatedReadBack() {
+  PublicationSite s;
+  auto live = s.membership();
+  live->start().wait(s.io.waitScope);
+  unsigned reads = 0, markerChecks = 0;
+  s.store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == s.two && ++reads == 1) co_return 503u;
+    if (reads && key == state::key(state::Marker::BUCKET)) ++markerChecks;
+    co_return std::nullopt;
+  };
+  for (const auto& key: {s.one, memberHeartbeatKey("west", 1)})
+    s.store.objects.at(key).lastModified = "2000-01-01T00:00:00Z";
+  live->lease()->close(1, "end test epoch");
+  live->leaseEnded(1);
+  const auto loads = s.loads;
+  auto running = live->run().eagerlyEvaluate(nullptr);
+  const auto& view = live->view();
+  pumpUntil(s.io, [&] { return view.identityTaken || (view.epoch == "2" && !view.selfExpired); },
+      5000, "gated read-back retry");
+  KJ_REQUIRE(!view.identityTaken && reads >= 3 && s.creates.size() == 2 && !s.stops && markerChecks >= 2 &&
+      s.loads >= loads + 5 && s.store.objects.contains(memberHeartbeatKey("west", 2)),
+      "lost gated epoch or skipped admission", reads, markerChecks, s.loads);
+  live->stop().wait(s.io.waitScope);
 }
 
 void testVerifiedEpoch() {
@@ -1094,6 +1379,13 @@ int main(int argc, char** argv) {
     KJ_REQUIRE(argc == 2, "select a membership test case");
     const std::string_view label = argv[1];
     if (label == "directory") testRegistrationDirectory();
+    else if (label == "registration-restart") testRegistrationRestart();
+    else if (label == "registration-lost-reply") testRegistrationLostReply();
+    else if (label == "registration-competition") testRegistrationCompetition();
+    else if (label == "registration-damage") testRegistrationDamage();
+    else if (label == "registration-cancellation") testRegistrationCancellation();
+    else if (label == "registration-ownership") testRegistrationOwnership();
+    else if (label == "gated-read-back") testGatedReadBack();
     else if (label == "verified-epoch") testVerifiedEpoch();
     else if (label == "control-plane-member-order") testMemberTablePublishedBeforeControlPlaneGets();
     else if (label == "control-plane-startup-retry") testStartupRetriesFailedControlPlaneGet();
