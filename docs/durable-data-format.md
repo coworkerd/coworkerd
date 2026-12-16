@@ -16,7 +16,8 @@ Three policies write these files (the numbers are defaults):
 - **Merge**: when replay selects at least 64 small logs or at least 32 MiB of them, the owner combines them
   into one merged log unless a snapshot is also due. In that case publish the snapshot first and check
   the thresholds again using only the remaining replay inputs (section 4.2).
-- **Snapshot**: when the logs a reader needs besides the snapshot reach max(database size, 4 MiB), a new snapshot is written.
+- **Snapshot**: write a snapshot when the selected logs ending at or before the pinned position
+  reach max(database size at that position, 4 MiB) in encoded bytes (section 4.2).
 
 Four things keep the format stable:
 
@@ -293,7 +294,7 @@ database of this object. The check needs no scan of other objects.
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
 | Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
-| Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
+| Snapshot | At the final check for position P, selected logs ending at or before P reach max(database size at P, 4 MiB) in encoded bytes | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
   Verify it before publication. After publishing it, recompute what is
@@ -326,12 +327,26 @@ database of this object. The check needs no scan of other objects.
   their encoded bytes. If they total less than 32 MiB, neither threshold
   is met. The tie gives no permission to delete either file (sections 5
   and 10).
-- The snapshot threshold measures replay bytes. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
+- The snapshot threshold measures eligible replay bytes at the pinned position. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
 - The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
-- The snapshot rule bounds the total upload: when a snapshot is written, at least as many bytes of logs as the database is large were uploaded since the last one.
+- The snapshot rule bounds the total upload. For a snapshot through P,
+  count each selected log ending at or before P at its full encoded size.
+  A log ending after P contributes nothing at P, even if it starts at or
+  before P. It counts from its end position onward while selected, until
+  a snapshot covers it. The logs counted for each snapshot must total at
+  least the size of the database at P. No log counts toward two published
+  snapshots. After deferring a snapshot, do not prepare it again while
+  nothing has changed.
+- For example, 4 MiB of logs through 2 trigger preparation for a 4 MiB
+  database. The read transaction pins position 3 at 8 MiB. An 8 MiB log
+  [3,4] arrives just before or just after the final check. In either order
+  defer the snapshot at 3. At 4, with the database still 8 MiB, the log
+  counts in full and the owner writes one snapshot. A selected log ending
+  exactly at 3 would already count at 3. Merge thresholds still count
+  each selected input at its full size even when replay uses only a suffix.
 - After a database goes idle, the owner merges the remaining logs or writes
   a snapshot so that a cold read normally needs one or two data files.
   Count the files used for replay under section 3. For example, after a
