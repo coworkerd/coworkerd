@@ -3,6 +3,10 @@
 #include "owner-writes.h"
 #include "writer-admission.h"
 
+#include "support.h"
+
+#include <sys/wait.h>
+#include <unistd.h>
 #include <random>
 #include <stdexcept>
 
@@ -1095,6 +1099,373 @@ void drainAuthority(kj::WaitScope& wait) {
   expect(!s.writer.uploads && !s.owner.drained(), "sent a stopped owner's log under a newer term");
 }
 
+// The replayed prefix belongs to the selected file's term. The first
+// subsequent publication must be for this open and its own physical WAL.
+struct Receipts {
+  std::shared_ptr<const Member> epoch = std::make_shared<const Member>(record.owner);
+  state::Bucket bucket{1, std::string(32, 'b')};
+  bool live = true, wrongName = false;
+  unsigned lists = 0;
+  std::vector<std::shared_ptr<const ReplayJob>> jobs;
+  std::vector<kj::Own<kj::PromiseFulfiller<void>>> replies;
+  kj::PromiseFulfillerPair<void> listing = kj::newPromiseAndFulfiller<void>();
+
+  VerifiedHistory history() {
+    Term prior{WRITE_GENERATION, term.number - 1};
+    std::vector<ListedObject> names{
+      {key(FileKey{db, {File::CUT, 1, 1, prior}})},
+      {key(FileKey{db, {File::CUT, 2, 2, term, prior}})},
+      {key(FileKey{db, {File::SMALL_LOG, 1, 1, prior}}), 0, "\"one\"", 800}};
+    std::ranges::sort(names, {}, &ListedObject::key);
+    return std::get<VerifiedHistory>(VerifiedHistory::resolve(db, names, [](const FileKey& file, auto&) {
+      expect(file.file.term < term && file.file.end == 1, "wrong replay input");
+      return AppliedFile{{true, 0, 42, 42}, 512, 1, 1};
+    }));
+  }
+  PublicationReceipts bind() {
+    return {history(), term, bucket, *epoch, epoch, [&] { return live; },
+      [&](std::string name) -> kj::Promise<ObjectListingPage> {
+        if (!lists++) co_await listing.promise;
+        ObjectListingPage page;
+        page.objects.push_back({wrongName ? name + "x" : name, 0, "tag", 900});
+        co_return page;
+      },
+      [&](auto job) -> kj::Promise<std::shared_ptr<const ReplayReply>> {
+        jobs.push_back(job);
+        auto gate = kj::newPromiseAndFulfiller<void>();
+        replies.push_back(kj::mv(gate.fulfiller));
+        co_await gate.promise;
+        co_return std::make_shared<const ReplayReply>();
+      }};
+  }
+  static WalCursor wal(uint64_t n) {
+    return {{std::string(64, 'a'), 7, n, 512, 9, {1, 2}}, 40 + n};
+  }
+  static PublicationPoint point(uint64_t n) { return {{db, term, n, 512, uint32_t(n)}, 40 + n}; }
+  static OwnerEvidence evidence(uint64_t n) { return {db, term, true, n, n}; }
+};
+
+void afterReplay(kj::WaitScope& wait) {
+  for (bool uploadFirst: {false, true}) {
+    Receipts f;
+    auto pair = f.bind();
+    auto physical = [&] { pair.recorded(f.wal(2), f.point(2)); };
+    auto proof = [&] { pair.published({two, 1}, f.evidence(2)); };
+    if (uploadFirst) proof(); else physical();
+    expect(!f.lists, "read without both receipts");
+    auto wrong = f.point(2);
+    wrong.checksum++;
+    pair.recorded(f.wal(2), wrong);
+    pair.published({two, 1}, f.evidence(1));
+    expect(!f.lists, "unverified position started a lookup");
+    if (uploadFirst) physical(); else proof();
+    auto drain = pair.drain();
+    expect(!drain.poll(wait) && f.lists == 1 && f.jobs.empty(), "drained before exact lookup");
+    f.listing.fulfiller->fulfill();
+    expect(!drain.poll(wait) && f.jobs.size() == 1, "drained before conditional verification");
+    auto& job = *f.jobs.front();
+    expect(job.current() && job.owner == *f.epoch && job.db == db && job.term == term &&
+        job.publishedCursor == f.wal(2) && !job.storeCursor && !job.prior &&
+        job.position && job.position->bucket == f.bucket && job.position->save,
+        "lost the post-replay binding");
+    auto& saved = *job.position->save;
+    auto& end = saved.endpoint.value();
+    expect(saved.position == LocalPosition{term, 2, 42} && end.key == two && end.etag == "tag" &&
+        end.bytes == 900 && end.pageSize == 512 && end.pageCount == 2 && end.checksum == 42,
+        "reused the inherited endpoint");
+    f.replies.front()->fulfill();
+    drain.wait(wait);
+    expect(!job.current(), "completed attempt remained usable");
+  }
+}
+
+void supersededReceipt(kj::WaitScope& wait) {
+  Receipts f;
+  auto pair = f.bind();
+  pair.recorded(f.wal(2), f.point(2));
+  pair.published({two, 1}, f.evidence(2));
+  f.listing.fulfiller->fulfill();
+  wait.poll();
+  expect(f.jobs.size() == 1 && f.jobs.front()->current(), "missing active receipt");
+  auto full = f.wal(2);
+  full.tip.frames = 0;
+  full.tip.end = {};
+  pair.recorded(full, f.point(2));
+  expect(!f.jobs.front()->current() && f.jobs.size() == 1, "backfill left old verification live");
+  {
+    auto cancelled = pair.drain();
+    expect(!cancelled.poll(wait), "drain skipped outstanding attempt");
+  }
+  f.replies.front()->fulfill();
+  auto retry = pair.drain();
+  expect(!retry.poll(wait) && f.jobs.size() == 2 && f.jobs.back()->publishedCursor == full,
+      "lost replacement during cancelled drain");
+  f.replies.back()->fulfill();
+  retry.wait(wait);
+}
+
+void obsoleteLookup(kj::WaitScope& wait) {
+  for (auto change: {0, 1, 2, 3}) {
+    Receipts f;
+    {
+      auto pair = f.bind();
+      pair.recorded(f.wal(2), f.point(2));
+      pair.published({two, 1}, f.evidence(2));
+      if (change == 0) f.live = false;
+      if (change == 1) f.wrongName = true;
+      if (change == 2) pair.recorded(f.wal(3), f.point(3));
+      f.listing.fulfiller->fulfill();
+      if (change != 3) {
+        auto drain = pair.drain();
+        expect(drain.poll(wait) && f.jobs.empty(), "stale lookup reached the worker");
+        drain.wait(wait);
+      } else {
+        wait.poll();
+        expect(f.jobs.size() == 1 && f.jobs.front()->current(), "missing cancellable attempt");
+      }
+    }
+    expect(f.jobs.empty() || !f.jobs.front()->current(), "forgotten open kept a live attempt");
+  }
+}
+
+const state::NamespaceRegistration space{db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 4, 1};
+const FileKey three{db, {File::SMALL_LOG, 3, 3, term}};
+
+struct NoDeletion final: state::NamespaceReader {
+  kj::Promise<bool> deleted(std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override { KJ_UNREACHABLE; }
+};
+
+// Forward real journal and index operations, with a single failure at
+// one persistence boundary. A rename can be visible but not durable.
+struct FaultDirectory final: kj::Directory {
+  using Path = kj::PathPtr;
+  using Mode = kj::WriteMode;
+  template<class T> using Own = kj::Own<T>;
+  template<class T> using Maybe = kj::Maybe<T>;
+  Own<kj::Directory> disk = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  enum Step { NONE, FILE_SYNC, RENAME, DIR_SYNC };
+  mutable Step fail = NONE;
+  mutable unsigned skip = 0;
+  mutable std::vector<Step> steps;
+  void hit(Step step) const {
+    steps.push_back(step);
+    if (fail == step) {
+      if (skip) { --skip; return; }
+      fail = NONE;
+      KJ_FAIL_REQUIRE("injected persistence failure", unsigned(step));
+    }
+  }
+  struct Replacement final: Replacer<kj::File>, kj::File {
+    const FaultDirectory& dir;
+    Own<Replacer<kj::File>> next;
+    const kj::File& file;
+    Replacement(Mode mode, const FaultDirectory& dir, Own<Replacer<kj::File>> next)
+        : Replacer(mode), dir(dir), next(kj::mv(next)), file(this->next->get()) {}
+    const kj::File& get() override { return *this; }
+    bool tryCommit() override { dir.hit(RENAME); return next->tryCommit(); }
+    void write(uint64_t at, kj::ArrayPtr<const kj::byte> bytes) const override { file.write(at, bytes); }
+    void truncate(uint64_t size) const override { file.truncate(size); }
+    void sync() const override { dir.hit(FILE_SYNC); file.sync(); }
+    void datasync() const override { KJ_UNREACHABLE; }
+    Metadata stat() const override { return file.stat(); }
+    Own<const FsNode> cloneFsNode() const override { KJ_UNREACHABLE; }
+    size_t read(uint64_t, kj::ArrayPtr<kj::byte>) const override { KJ_UNREACHABLE; }
+    kj::Array<const kj::byte> mmap(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+    kj::Array<kj::byte> mmapPrivate(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+    Own<const kj::WritableFileMapping> mmapWritable(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+    void zero(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+  };
+  Own<Replacer<kj::File>> replaceFile(Path path, Mode mode) const override {
+    return kj::heap<Replacement>(mode, *this, disk->replaceFile(path, mode));
+  }
+  void sync() const override { hit(DIR_SYNC); disk->sync(); }
+  bool exists(Path path) const override { return disk->exists(path); }
+  bool tryRemove(Path path) const override { return disk->tryRemove(path); }
+  Maybe<Own<const kj::ReadableFile>> tryOpenFile(Path path) const override { return disk->tryOpenFile(path); }
+  Maybe<Own<const kj::File>> tryOpenFile(Path, Mode) const override { KJ_UNREACHABLE; }
+  Maybe<Own<const kj::ReadableDirectory>> tryOpenSubdir(Path) const override { KJ_UNREACHABLE; }
+  Maybe<Own<const Directory>> tryOpenSubdir(Path, Mode) const override { KJ_UNREACHABLE; }
+  Maybe<Own<kj::AppendableFile>> tryAppendFile(Path, Mode) const override { KJ_UNREACHABLE; }
+  Own<Replacer<Directory>> replaceSubdir(Path, Mode) const override { KJ_UNREACHABLE; }
+  Own<const kj::File> createTemporary() const override { KJ_UNREACHABLE; }
+  bool trySymlink(Path, kj::StringPtr, Mode) const override { KJ_UNREACHABLE; }
+  Maybe<kj::String> tryReadlink(Path) const override { KJ_UNREACHABLE; }
+  kj::Array<kj::String> listNames() const override { return disk->listNames(); }
+  kj::Array<Entry> listEntries() const override { KJ_UNREACHABLE; }
+  Maybe<Metadata> tryLstat(Path) const override { KJ_UNREACHABLE; }
+  Metadata stat() const override { KJ_UNREACHABLE; }
+  void datasync() const override { KJ_UNREACHABLE; }
+  Own<const FsNode> cloneFsNode() const override { KJ_UNREACHABLE; }
+};
+
+void failedPrune() {
+  using D = FaultDirectory;
+  const FileKey four{db, {File::SMALL_LOG, 4, 4, term}}, five{db, {File::SMALL_LOG, 5, 5, term}};
+  Database tenant{{std::string(64, 'e'), db.object.objectId}, 1};
+  for (auto step: {D::FILE_SYNC, D::RENAME, D::DIR_SYNC}) {
+    D dir;
+    RecoveryJournal journal(dir, db, term);
+    journal.registered(space);
+    journal.expose(5);
+    PublicationRanges ranges(dir, db, term);
+    ranges.record(two);
+    ranges.record(four);
+    journal.published({db, {File::SMALL_LOG, 1, 2, term}});
+    dir.fail = step;
+    dir.skip = step == D::DIR_SYNC;  // Fail after the range rename.
+    reject([&] { ranges.record(five); });
+    expect(dir.fail == D::NONE, "missed persistence boundary");
+    dir.steps.clear();
+    ranges.record(five);
+    std::vector<D::Step> order{D::FILE_SYNC, D::RENAME, D::DIR_SYNC};
+    if (step != D::DIR_SYNC) order.insert(order.begin(), D::DIR_SYNC);
+    expect(dir.steps == order,
+        "bad journal and replacement order");
+    auto budget = makeNodeUploadBudget(30);
+    for (unsigned i: {3, 4, 5}) budget->recover(db, term, i, 10, false);
+    dir.steps.clear();
+    auto restored = PublicationRanges(dir, db, term).restore();
+    expect(dir.steps.empty() && restored == std::vector{four, five}, "prune lost a durable credit");
+    for (auto& file: restored) budget->covered(file);
+    expect(!budget->reserve(tenant, term, 21) && budget->reserve(tenant, term, 20),
+        "lost another tenant's headroom");
+  }
+}
+
+void visibleJournal(kj::WaitScope& wait) {
+  FaultDirectory dir;
+  RecoveryJournal journal(dir, db, term);
+  journal.registered(space);
+  journal.expose(1);
+  auto path = kj::Path::parse(dir.listNames()[0]);
+  auto durable = dir.openFile(path)->readAllText();
+  dir.fail = FaultDirectory::DIR_SYNC;
+  reject([&] { journal.published(one); });
+  expect(journal.read().published == 1, "failed rename was not visible");
+  auto budget = makeNodeUploadBudget(10);
+  budget->recover(db, term, 1, 10, false);
+  PublicationRanges ranges(dir, db, term);
+  SettlementHooks hooks;
+  hooks.recordCoverage = [&](FileKey file) -> kj::Promise<void> { ranges.record(file); co_return; };
+  RecordBorrows borrows;
+  NoDeletion reader;
+  OwnerSettlement<DeletionRecovery, DeletedStream, DeletionProof, NamespaceDeletion>
+      settlement(db, term, reader, borrows, std::move(hooks));
+  dir.fail = FaultDirectory::DIR_SYNC;
+  reject([&] { settlement.covered(*budget, one).wait(wait); });
+  // A power loss can retain the last durable journal after both failures.
+  dir.disk->openFile(path, kj::WriteMode::MODIFY)->writeAll(durable.asBytes());
+  Database other{db.object, 8};
+  expect(journal.read().published == 0 && ranges.restore().empty() && !budget->reserve(other, term, 1),
+      "returned credit for an unsynced journal");
+  journal.published(one);
+  settlement.covered(*budget, one).wait(wait);
+  expect(bool(budget->reserve(other, term, 10)), "lost durable credit");
+}
+
+void individualCredit(kj::WaitScope& wait) {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered(space);
+  journal.expose(2);
+  PublicationRanges ranges(*dir, db, term);
+  auto budget = makeNodeUploadBudget(30);
+  budget->recover(db, term, 1, 10, false);
+  budget->recover(db, term, 2, 20, false);
+  RecordBorrows borrows;
+  NoDeletion reader;
+  SettlementHooks hooks;
+  auto reply = kj::newPromiseAndFulfiller<void>();
+  hooks.recordCoverage = [&](FileKey file) -> kj::Promise<void> {
+    ranges.record(file);
+    co_await reply.promise;
+  };
+  using Settlement = OwnerSettlement<DeletionRecovery, DeletedStream, DeletionProof, NamespaceDeletion>;
+  Settlement settlement(db, term, reader, borrows, std::move(hooks));
+  auto credit = settlement.covered(*budget, two);
+  Database other{db.object, 8};
+  expect(!credit.poll(wait) && !budget->reserve(other, term, 1), "credited an unanswered save");
+  reply.fulfiller->fulfill();
+  credit.wait(wait);
+  expect(!budget->reserve(other, term, 21) && budget->reserve(other, term, 20),
+      "log two did not release exactly its own bytes");
+  ranges.record(two);
+  expect(journal.read().published == 0 && ranges.restore() == std::vector{two},
+      "out-of-order credit lost or mistaken for a prefix");
+  reject([&] { ranges.record({other, two.file}); });
+  reject([&] { ranges.record(three); });
+  reject([&] { ranges.record({db, cut}); });
+  journal.published(one);
+  expect(ranges.restore() == std::vector{two} && journal.read().published == 1,
+      "range index advanced the verified prefix");
+  journal.published(two);
+  expect(ranges.restore().empty() && dir->listNames().size() == 1, "closed gap left an index");
+}
+
+void interruptedCleanup() {
+  auto temp = (std::filesystem::temp_directory_path() / "coverage-XXXXXX").string();
+  KJ_REQUIRE(mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
+  pid_t pid;
+  KJ_SYSCALL(pid = fork());
+  if (!pid) {
+    try {
+      RecoveryJournal journal(*dir, db, term);
+      journal.registered(space);
+      journal.expose(3);
+      PublicationRanges ranges(*dir, db, term);
+      ranges.record(three);
+      ranges.record(two);
+      journal.published({db, {File::SMALL_LOG, 1, 2, term}});
+      _exit(0);  // No range cleanup or destructors after the journal sync.
+    } catch (...) { _exit(1); }
+  }
+  int status;
+  KJ_SYSCALL(waitpid(pid, &status, 0));
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0 && dir->listNames().size() == 2,
+      "missing interrupted coverage");
+  PublicationRanges reopened(*dir, db, term);
+  RecoveryJournal journal(*dir, db, term);
+  expect(reopened.restore() == std::vector{three} && journal.read().published == 2,
+      "restart repeated a covered range or dropped a later credit");
+  journal.settle(3, DeletionBasis::FACET);
+  expect(reopened.restore().empty() && dir->listNames().size() == 1, "settled stream retained credit");
+}
+
+void rangeCapacity() {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered(space);
+  journal.expose(MAX_PLANNING_RECORDS + 2);
+  PublicationRanges ranges(*dir, db, term);
+  ranges.record(two);
+  for (auto& name: dir->listNames()) {
+    if (!std::string_view(name.begin(), name.size()).ends_with(".ranges")) continue;
+    auto file = dir->openFile(kj::Path::parse(name), kj::WriteMode::MODIFY);
+    std::string data = std::string(name.cStr()) + "\n";
+    for (uint64_t n = 2; n <= MAX_PLANNING_RECORDS + 1; ++n)
+      data += fileName({File::SMALL_LOG, n, n, term}) + "\n";
+    data += sha256Hex(data);
+    file->writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
+    auto n = MAX_PLANNING_RECORDS + 2;
+    reject([&] { ranges.record({db, {File::SMALL_LOG, n, n, term}}); });
+    expect(ranges.restore().size() == MAX_PLANNING_RECORDS && file->readAllText() == data.c_str(),
+        "capacity displaced a prior credit");
+    data.back() ^= 1;
+    file->writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
+    expect(ranges.restore().empty(), "damaged index granted credit");
+    reject([&] { ranges.record(three); });
+    expect(file->readAllText() == data.c_str(), "overwrote an unreadable index");
+    ranges.remove();
+    expect(dir->listNames().size() == 1, "superseded term left its index");
+    return;
+  }
+  throw std::runtime_error("missing coverage file");
+}
+
 void pendingFlush(kj::WaitScope& wait) {
   Stream s;
   Answers answers;
@@ -1163,6 +1534,14 @@ void splitPredecessor(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  failedPrune();
+  visibleJournal(wait);
+  individualCredit(wait);
+  interruptedCleanup();
+  rangeCapacity();
+  afterReplay(wait);
+  supersededReceipt(wait);
+  obsoleteLookup(wait);
   reopen();
   survivingCut();
   released(wait);

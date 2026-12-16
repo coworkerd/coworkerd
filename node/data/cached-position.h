@@ -50,8 +50,12 @@ struct CachedPosition {
   std::optional<WalCursor> cursor(const kj::Directory&, const Database&, std::string_view boot,
       const std::function<void()>& live, const std::optional<WalCursor>& store = {}) const;
   static std::string boot();
+  // After a conditional read the writer may already have recorded a new
+  // WAL or its full backfill. Check again just before replacing the hint.
+  // A published save returns the checkpoint only after directory sync.
   std::optional<LocalCheckpoint> run(const kj::Directory& stack, const Database& db,
-      std::string_view currentBoot, const std::function<void()>& live) const;
+      std::string_view currentBoot, const std::function<void()>& live,
+      const std::optional<WalCursor>& published = {}) const;
 
 private:
   std::string scope(const Database&, std::string_view currentBoot) const;
