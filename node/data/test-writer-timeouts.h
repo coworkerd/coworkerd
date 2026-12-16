@@ -208,7 +208,11 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       selection.fulfiller->reject(KJ_EXCEPTION(FAILED, "no verified image"));
       read(le(9, 1) + cmd + le(1, 1));
       KJ_REQUIRE(channel.active() == 2 && started == 2 && !channel.detachClosed(a.route));
+      KJ_REQUIRE(channel.pendingClose(a.route, b.id) == kj::none);
+      auto parked = KJ_ASSERT_NONNULL(channel.pendingClose(a.route, a.id));
+      KJ_REQUIRE(!parked.poll(wait) && channel.attached(b.route, b.id));
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
+      kj::mv(parked).wait(wait);
       KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
       auto wrong = a.route;
       wrong.storageId = b.route.storageId;
