@@ -283,9 +283,19 @@ kj::Promise<void> WriterHost::install(Opening input) {
   KJ_DEFER(if (!installed) streams.erase(key));
   co_await writer.prepare();
   KJ_REQUIRE(!child.draining && !child.ending, "process ended during registration");
+  auto& object = input->db().object;
+  DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
+      target.dataEpoch, input->winner.number, input->winner.shard.number};
   child.connection->registerWriter(input->route(), writer.binding(), *writer.writes,
       writer.stream->sizes(), *writer.sizes, writer.stream->owner(), [&writer] { writer.quota(); },
-      kj::mv(writer.handshake.fulfiller));
+      kj::mv(writer.handshake.fulfiller), {
+        .alarm = [this, source](uint64_t at) {
+          if (log.alarmReportedHook) log.alarmReportedHook(source, at);
+          if (log.objectLocalHook) log.objectLocalHook(source, true);
+        },
+        .reset = [this, source](std::string_view code) {
+          if (log.actorResetHook) log.actorResetHook(source, code);
+        }});
   writer.installing = false;
   installed = true;
 }

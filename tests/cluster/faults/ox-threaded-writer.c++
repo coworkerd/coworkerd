@@ -51,6 +51,9 @@ int main(int argc, char** argv) {
   auto writer = reserved.open(storage, unique, {.objectName = kj::mv(name), .storageId = kj::str(id)},
       SqliteObserver::DEFAULT, timer, *home, 0, 64u << 20, kj::maxValue, {});
   auto& shipper = *writer.shipper;
+  // makeDurableActor reports the stored alarm on every root open,
+  // including a new database without an alarm.
+  shipper.reportAlarm(readDurableAlarm(*writer.database));
   home->waitForOpen(shipper.getOpenId(), timer).wait(io.waitScope);
   KJ_REQUIRE(writer.database->hasWalAdmission() && shipper.position().through == 0);
   auto publish = [&](uint64_t number) {
@@ -67,6 +70,7 @@ int main(int argc, char** argv) {
   shipper.onCheckpointAsked();
   KJ_REQUIRE(!shipper.position().frames && shipper.position().through == 2);
   if (drain) {
+    shipper.reportActorReset("DO_CODE_UPDATED"_kj);
     std::cout << "checkpointed" << std::endl;
     auto id = timer.timeoutAfter(10 * kj::SECONDS, kj::mv(close.promise)).wait(io.waitScope);
     KJ_REQUIRE(id == shipper.getOpenId());

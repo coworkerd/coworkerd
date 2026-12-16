@@ -643,6 +643,10 @@ The graceful case also withdraws a provisional registration at
 `writerSockets.process.attached` for
 evidence that the child passed verification and OPEN and the node
 wrote the ATTACH reply. The callback runs after the control thread resumes.
+The threaded fixture reports the stored alarm even when a new root has
+none. Both writes must still reach confirmation. On a graceful close
+it also sends a root reset. Check both notifications on the control loop
+against the registered tenant, object, shard and epochs.
 Neither observation establishes a successful SQL read or client result.
 
 Before draining, read the two owner records, the exposure watermark

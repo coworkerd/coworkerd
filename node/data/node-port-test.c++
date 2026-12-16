@@ -967,6 +967,24 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     request.observe = {};
   }
   DurableLog::ObjectIdentity object{scope.namespaceId, db.object.objectId, "blue", 1, 1, scope.number};
+  bool reported = false, reset = false;
+  auto resetEvent = kj::newPromiseAndFulfiller<void>();
+  port.listen({.objectChanged = [&](const DurableLogPort::ObjectNews& news) {
+    auto& source = news.object;
+    KJ_REQUIRE(source.namespaceId == object.namespaceId && source.objectId == object.objectId &&
+        source.tenant == object.tenant && source.dataEpoch == object.dataEpoch &&
+        source.shardEpoch == object.shardEpoch && source.shard == object.shard);
+    if (news.alarmAtUnixMs) {
+      KJ_REQUIRE(*news.alarmAtUnixMs == 0);
+      reported = true;
+    }
+    if (news.reset) {
+      KJ_REQUIRE(!reset && *news.reset == "DO_CODE_UPDATED");
+      reset = true;
+      resetEvent.fulfiller->fulfill();
+    }
+  }});
+  KJ_DEFER(port.listen({}));
   auto reserve = [&](DurableLog::ObjectIdentity target, uint64_t generation = 7, std::string code = "v1") {
     return port.reserveObject(std::move(target), 1, "durable", generation, std::move(code)).wait(wait);
   };
@@ -1030,6 +1048,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   std::getline(std::cin, line);
   bool graceful = line == "checkpointed";
   kj::mv(attached).wait(wait);
+  if (graceful) timer.timeoutAfter(5 * kj::SECONDS, kj::mv(resetEvent.promise)).wait(wait);
   place.hold.finish();
   auto fs = kj::newDiskFilesystem();
   auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
@@ -1083,6 +1102,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   channel.ended("durable-7").wait(wait);
   if (!graceful) kj::mv(rotating).wait(wait);
   KJ_REQUIRE(reserve(object).channelMissing);
+  KJ_REQUIRE(reported && reset == graceful);
   std::cout << "ox-writer-attached" << std::endl;
 
   auto records = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);

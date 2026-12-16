@@ -61,6 +61,7 @@ struct ProcessWriters::Slot {
   WriterAdmission gate;
   std::function<void()> beforeProposal;
   kj::Own<kj::PromiseFulfiller<void>> attached;
+  Reports reports;
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false;
@@ -68,10 +69,10 @@ struct ProcessWriters::Slot {
 
   Slot(WriterRoute route, NodeImage image, OwnerWrites& writes, SizeHistory& history,
       ObjectSize& sizes, OwnerLog& owner, std::function<void()> beforeProposal,
-      kj::Own<kj::PromiseFulfiller<void>> attached)
+      kj::Own<kj::PromiseFulfiller<void>> attached, Reports reports)
       : route(std::move(route)), image(std::move(image)), writes(writes), history(history),
         sizes(sizes), owner(owner), gate(writes), beforeProposal(std::move(beforeProposal)),
-        attached(kj::mv(attached)) {}
+        attached(kj::mv(attached)), reports(std::move(reports)) {}
 
   const Database& database() const { return image.image->history.database(); }
 
@@ -440,7 +441,7 @@ ProcessWriters::~ProcessWriters() noexcept { disconnect(); }
 
 void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
     SizeHistory& history, ObjectSize& sizes, OwnerLog& owner, std::function<void()> beforeProposal,
-    kj::Own<kj::PromiseFulfiller<void>> attached) {
+    kj::Own<kj::PromiseFulfiller<void>> attached, Reports reports) {
   auto& db = image.image->history.database();
   KJ_REQUIRE(!stopped && !route.objectName.empty() && !route.uniqueKey.empty() &&
       db.object.namespaceId.size() == 64 && db.object.objectId.size() == 64 &&
@@ -451,7 +452,7 @@ void ProcessWriters::registerWriter(WriterRoute route, NodeImage image, OwnerWri
   auto key = route.objectName + "/" + std::to_string(route.facet);
   KJ_REQUIRE(!routes.contains(key));
   routes.emplace(std::move(key), std::make_unique<Slot>(std::move(route), std::move(image),
-      writes, history, sizes, owner, std::move(beforeProposal), kj::mv(attached)));
+      writes, history, sizes, owner, std::move(beforeProposal), kj::mv(attached), std::move(reports)));
 }
 
 void ProcessWriters::discardUnused(const WriterRoute& route) {
@@ -581,6 +582,31 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     in.take(48);
     in.text();
     in.id();
+  } else if (type == 9 || type == 11) {
+    // Notifications are not evidence for a commit. A late callback
+    // from a closed open cannot update its successor's alarm or relay.
+    auto found = opens.find(id);
+    if (found == opens.end()) co_return std::string{};
+    auto& slot = *found->second;
+    if (!slot.receiver.get() || slot.closed || slot.route.facet || !slot.image.writerCurrent())
+      co_return std::string{};
+    auto& name = slot.route.objectName;
+    if (type == 9) {
+      auto key = in.text();
+      auto object = in.text();
+      auto facet = in.word();
+      auto set = in.byte();
+      auto time = in.id();
+      in.id();  // Kernel monotonic time.
+      in.end();
+      if (object == name && key == name + "/0" && !facet && set <= 1 && (set || !time) &&
+          slot.reports.alarm) slot.reports.alarm(time);
+    } else {
+      auto object = in.text();
+      auto code = in.text();
+      in.end();
+      if (object == name && slot.reports.reset) slot.reports.reset(code);
+    }
   } else if (type == 13) {
     auto& slot = *bindings.at(id);
     KJ_REQUIRE(slot.receiver.get() == nullptr);
