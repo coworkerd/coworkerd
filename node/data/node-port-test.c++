@@ -635,7 +635,22 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
     int fd[2];
     KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
     auto caller = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[1]));
-    channel.launch(name, generation, 123, kj::OwnFd(fd[0]));
+    auto version = channel.launch(name, generation, 123, kj::OwnFd(fd[0]));
+    using Probe = ProcessPool::DurableChannel::WalProbe;
+    Probe probe{version};
+    KJ_REQUIRE(!probe.accepts(true) && probe.accepts(false));
+    probe.observe("3");
+    KJ_REQUIRE(probe.accepts(true) && !probe.accepts(false));
+    probe.observe("3");
+    KJ_REQUIRE(!probe.accepts(true));
+    for (auto value: {"", "1", "2", "03", "3x"}) {
+      Probe wrong{version};
+      wrong.observe(value);
+      KJ_REQUIRE(!wrong.accepts(true));
+    }
+    Probe noReceiver{""};
+    noReceiver.observe("");
+    KJ_REQUIRE(!noReceiver.accepts(true));
     auto place = [&] { return port.reserveObject(object, 1, "slot", generation, "v").wait(wait); };
     auto pending = place();
     KJ_REQUIRE(!pending.ready && pending.notReady && !pending.channelMissing);
@@ -919,7 +934,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
   KJ_REQUIRE(!channel.opened && channel.spawned);
-  channel.launch("durable-7", 7, pid, kj::OwnFd(3));
+  KJ_REQUIRE(channel.launch("durable-7", 7, pid, kj::OwnFd(3)) == "3");
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
   bool maintenance = line == "namespace";
