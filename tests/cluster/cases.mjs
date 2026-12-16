@@ -5041,6 +5041,7 @@ async function threadedAlarmTakeover(cluster) {
     assert.fail(`no ${label} object maps to shard ${shard}`);
   };
   const unconfirmed = sameShard('unconfirmed');
+  const untouched = sameShard('untouched');
   const rescheduled = sameShard('rescheduled');
   const ownerOfShard = async () => (await namespace()).owners.find(owner => owner.shard === shard && !owner.released);
   const call = (node, object, options) => workerCall(cluster, node, tenant, `alarms?object=${object}`, options);
@@ -5073,8 +5074,8 @@ async function threadedAlarmTakeover(cluster) {
   }, { timeout: 45000, interval: 500 });
 
   const at = Date.now() + 65000;
-  await eventually('both original schedules are confirmed under the same shard owner', async () => {
-    for (const object of [confirmed, unconfirmed, rescheduled]) {
+  await eventually('all four schedules are confirmed under the same shard owner', async () => {
+    for (const object of [confirmed, unconfirmed, rescheduled, untouched]) {
       assert.equal(json(await call(entry, object, { method: 'POST', body: at }), 200, object), at);
     }
   });
@@ -5122,19 +5123,31 @@ async function threadedAlarmTakeover(cluster) {
       200, 'replace the inherited schedule'), newTime);
   });
   assert.ok(Date.now() < at, 'the successor replaces the alarm before its former due time');
-  await eventually('the surviving owner delivers the alarm whose clear was unconfirmed', async () => {
-    assert.deepEqual(json(await call(survivor, unconfirmed), 200, 'unconfirmed clear recovery'),
+  // The partners flushed the clear before the old owner lost the shard.
+  // Finish publishes their records even when the client never got success.
+  assert.deepEqual(json(await call(survivor, unconfirmed), 200, 'clear with replies held'),
+    { at: null, fired: 0 });
+  // Leave this object cold until the successor actually delivers its alarm.
+  const untilDue = Math.max(0, at - Date.now());
+  await delay(untilDue);
+  await eventually('the successor fires only the untouched alarm', async () => {
+    assert.equal((await alarmEvents(untouched, ...peers)).filter(row => row.event === 'alarm-fired').length, 1);
+    assert.deepEqual(json(await call(survivor, untouched), 200, 'untouched schedule'),
       { at: null, fired: 1 });
+    assert.deepEqual(json(await call(survivor, unconfirmed), 200, 'clear after the old due time'),
+      { at: null, fired: 0 });
     assert.deepEqual(json(await call(survivor, confirmed), 200, 'confirmed clear recovery'),
       { at: null, fired: 0 });
     assert.deepEqual(json(await call(survivor, rescheduled), 200, 'superseded alarm hint'),
       { at: newTime, fired: 0 }, 'the previous due time cannot fire the replacement schedule');
-  }, { timeout: 85000, interval: 250 });
+  }, { timeout: 85000 - untilDue, interval: 250 });
   const previouslyConfirmed = (await alarmEvents(confirmed, ...peers)).length;
   assert.ok(Date.now() >= at, 'observe across the previous scheduled time');
   await delay(2500);
   assert.equal((await alarmEvents(confirmed, ...peers)).length, previouslyConfirmed,
     'the successor stops dispatching for the confirmed clear');
+  assert.deepEqual(json(await call(survivor, untouched), 200, 'the untouched alarm fired exactly once'),
+    { at: null, fired: 1 });
   assert.deepEqual(json(await call(survivor, rescheduled), 200, 'replacement after previous due time'),
     { at: newTime, fired: 0 });
 }
