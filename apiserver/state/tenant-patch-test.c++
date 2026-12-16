@@ -183,6 +183,49 @@ void interruptedClaim(kj::WaitScope& wait) {
   throw std::runtime_error("missing repeated claim announcement");
 }
 
+void interruptedPair(kj::WaitScope& wait, bool afterHint) {
+  Service s(wait);
+  auto& o = s.o;
+  const auto first = key(HostnameKey{"h.test", 1}), second = key(HostnameKey{"j.test", 1});
+  const auto h = key(HostnameKey{"h.test", {}}), j = key(HostnameKey{"j.test", {}});
+  o.afterCreate = [&](auto name) {
+    if (!afterHint && name == second) o.writerAllowed = false;
+  };
+  o.afterPut = [&](auto name) {
+    if (afterHint && name == j) o.writerAllowed = false;
+  };
+  auto stopped = s.patch(wait, R"({"hostnames":["h.test","j.test"]})");
+  check(stopped.status == 503 && o.data.contains(first) && o.data.contains(h) &&
+      o.data.contains(second) && o.data.contains(j) == afterHint, "did not stop at the second hint");
+  o.writerAllowed = true;
+  o.afterCreate = {};
+  auto base = o.revision(2);
+  auto before = o.data;
+  std::set<std::string> hints;
+  o.afterPut = [&](auto name) { hints.insert(name); };
+  check(s.patch(wait, R"({"egress":{}})").status == 200 && o.data == before && hints.empty(),
+      "omitted hostnames requested publication");
+
+  // Hold the second notice reply. Even though both hints and both
+  // immutable pairs exist, the reversed retry must still be pending.
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  std::set<std::string> announced;
+  o.afterCreate = [&](const auto& name) {
+    if (!name.starts_with(changesPrefix()) || before.contains(name)) return;
+    auto notice = decodeChange(o.data.at(name));
+    check(notice && notice->revisions.empty(), "reversed retry published a revision");
+    announced.insert(notice->claimedHostnames.begin(), notice->claimedHostnames.end());
+    if (announced.size() == 2) o.publishing = &gate.promise;
+  };
+  auto retry = patchTenant(s.api, admin, "a", R"({"hostnames":["j.test","h.test"]})", now);
+  check(!retry.poll(wait) && hints == std::set{h, j} && announced == std::set<std::string>{"h.test", "j.test"} &&
+      decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(h)) == 1 &&
+      decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(j)) == 1, "retry did not await both publications");
+  gate.fulfiller->fulfill();
+  check(retry.wait(wait).status == 200 && o.revision(2) == base && !o.data.contains(key(ManifestKey{"a", 3})) &&
+      o.count("write " + first) == 1 && o.count("write " + second) == 1, "retry replaced an original pair");
+}
+
 void activationRace(kj::WaitScope& wait) {
   for (int activation: {0, 2, 3}) {
     Service s(wait);
@@ -302,6 +345,8 @@ int main() try {
   refused(wait);
   race(wait);
   interruptedClaim(wait);
+  interruptedPair(wait, false);
+  interruptedPair(wait, true);
   activationRace(wait);
   publicationLimit(wait);
   policy(wait);

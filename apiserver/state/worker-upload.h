@@ -185,11 +185,7 @@ kj::Promise<ApiAnswer> publishUpload(BucketWriter<Objects>& writer, Caller calle
         }
       });
     } else {
-      result = co_await writer.publish(request.tenant, [&](const auto& base) -> std::optional<Revision> {
-        auto edit = build(base);
-        if (edit.manifest == base) return {};
-        return edit;
-      });
+      result = co_await writer.stageVersion(request.tenant, build);
     }
     requireStorage(!writer.isStopped(), "control writer stopped during upload");
     co_return request.receipt(result);

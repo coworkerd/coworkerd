@@ -26,7 +26,7 @@ struct UploadPolicy {
 };
 struct UploadState {
   uint64_t databaseBytes, smallCount, smallBytes, selectedLogBytes;
-  uint64_t mergedCount, mergedBytes;  // log/1/ still beyond the snapshot
+  uint64_t mergedCount, mergedBytes;  // merged logs beyond the snapshot
   uint64_t sinceUploadMs, idleMs;
   bool dirty, mergeOrSnapshotActive;
 };
@@ -151,7 +151,7 @@ public:
   // Include late partner files by listing again after a merge or snapshot.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
   // Use the monotonic clock, the last write and the maintained log window.
-  // A second merge combines accumulated merged logs within log/1/.
+  // A second merge combines accumulated merged logs under the log1- prefix.
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs);
   // Publish small logs in commit order, awaiting each create or proof of

@@ -174,6 +174,19 @@ void reception(kj::WaitScope& wait) {
   check(error(std::move(stopped)).status == 503 && body.reads == 1, "read another chunk after stop");
 }
 
+ChangeKey receipt(const Objects& o, const ApiAnswer& answer, uint64_t revision) {
+  for (const auto& [name, bytes]: o.data) {
+    if (!name.starts_with(changesPrefix())) continue;
+    auto change = decodeChange(bytes);
+    if (!change || !change->revisions.contains("a") || change->revisions.at("a") != revision) continue;
+    auto position = std::get<ChangeKey>(parseKey(name).value());
+    auto expected = std::string(R"("change":{"writer":")") + position.writer +
+        R"(","sequence":")" + std::to_string(position.sequence) + R"("})";
+    if (answer.body.find(expected) != std::string::npos) return position;
+  }
+  throw std::runtime_error("receipt without a matching change record");
+}
+
 void upload(kj::WaitScope& wait) {
   Fixture f(wait);
   auto activated = f.request();
@@ -182,9 +195,15 @@ void upload(kj::WaitScope& wait) {
   auto first = f.send(wait, f.request(false));
   check(first.status == 200 && first.body.find(R"("atActivation":true)") != std::string::npos &&
       !f.trials && !f.o.revision(2).workers.at("app").active, "staged version was activated");
+  f.o.data.erase(key(f.version.leaf.key));
+  f.o.data.erase(key(f.version.dir.key));
+  f.o.data.erase(key(f.version.root.key));
   auto again = f.send(wait, f.request(false));
-  check(again.status == 200 && again.body.find(R"("change":null)") != std::string::npos &&
-      !f.o.data.contains(key(ManifestKey{"a", 3})), "staged duplicate published");
+  for (const auto* object: {&f.version.leaf, &f.version.dir, &f.version.root})
+    check(f.o.data.contains(key(object->key)) && f.o.data.at(key(object->key)) == object->bytes,
+        "duplicate stage did not restore missing content");
+  check(again.status == 200 && receipt(f.o, again, 2) != receipt(f.o, first, 2) &&
+      !f.o.data.contains(key(ManifestKey{"a", 3})) && !f.trials, "staged duplicate changed the manifest");
   auto answer = f.send(wait, activated);
   auto active = f.o.revision(3);
   check(answer.status == 200 && f.trials == 1 && active.workers.at("app").active->limits.cpuMs == 36 &&
@@ -192,21 +211,89 @@ void upload(kj::WaitScope& wait) {
   check(answer.body.starts_with(R"({"tenant":"a","worker":"app","workerId":"a/app","versionId":"v","activated":true,"files":3,"revision":"3","change":{"writer":")") &&
       answer.body.find(R"("sequence":")") != std::string::npos &&
       answer.body.find("private") == std::string::npos, "unconfirmed or unsafe receipt");
-  bool matched = false;
-  for (const auto& [name, bytes]: f.o.data) {
-    if (!name.starts_with(changesPrefix())) continue;
-    auto change = decodeChange(bytes);
-    if (!change || !change->revisions.contains("a") || change->revisions.at("a") != 3) continue;
-    auto position = std::get<ChangeKey>(parseKey(name).value());
-    auto expected = std::string(R"("change":{"writer":")") + position.writer +
-        R"(","sequence":")" + std::to_string(position.sequence) + R"("})";
-    check(answer.body.find(expected) != std::string::npos, "returned a different writer position");
-    matched = true;
-  }
-  check(matched, "receipt without a change record");
+  receipt(f.o, answer, 3);
   auto kept = f.send(wait, f.request());
-  check(kept.status == 200 && kept.body.find(R"("change":null)") != std::string::npos &&
+  check(kept.status == 200 && receipt(f.o, kept, 3) != receipt(f.o, answer, 3) &&
       !f.o.data.contains(key(ManifestKey{"a", 4})), "lost current limits or routes");
+}
+
+void repair(kj::WaitScope& wait) {
+  for (bool activate: {false, true}) {
+    Fixture f(wait);
+    if (!activate) {
+      f.input.limits.clear();
+      f.input.routes.clear();
+    }
+    auto request = f.request(activate);
+    f.o.failHint = 2;
+    auto lost = f.send(wait, request);
+    check(lost.code == "DEPLOYMENT_OUTCOME_UNKNOWN" && f.o.revision(2).revision == 2,
+        "missing original manifest attempt");
+    auto bytes = f.o.data.at(key(ManifestKey{"a", 2}));
+    auto interrupted = f.send(wait, request);
+    check(interrupted.status == 503 && interrupted.code == "STORAGE_UNAVAILABLE" &&
+        interrupted.body.find("attemptedRevision") == std::string::npos, "retry invented a manifest attempt");
+    f.o.failHint = 0;
+    unsigned hints = 0;
+    std::optional<ChangeKey> denied;
+    f.o.afterPut = [&](auto name) { if (name == directory) ++hints; };
+    f.o.beforeCreate = [&](auto name) {
+      if (name.starts_with(changesPrefix())) {
+        check(hints == 1, "notice before hint");
+        denied = std::get<ChangeKey>(parseKey(name).value());
+        failStorage("notice refused");
+      }
+    };
+    auto incomplete = f.send(wait, request);
+    check(incomplete.status == 503 && incomplete.code == "STORAGE_UNAVAILABLE" &&
+        incomplete.body.find("attemptedRevision") == std::string::npos, "lost notice accepted");
+    f.o.beforeCreate = {};
+    auto done = f.send(wait, request);
+    check(done.status == 200 && hints == 2 &&
+        decodeCurrentHint(CurrentHint::TENANT, f.o.data.at(directory)) == 2, "retry skipped hint");
+    auto position = receipt(f.o, done, 2);
+    auto next = receipt(f.o, f.send(wait, request), 2);
+    check(denied && position.writer != denied->writer && position.writer == next.writer &&
+        position.sequence + 1 == next.sequence &&
+        f.o.data.at(key(ManifestKey{"a", 2})) == bytes && !f.o.data.contains(key(ManifestKey{"a", 3})),
+        "retry rewrote a revision or failed to advance the notice stream");
+  }
+  for (std::string kind: {"foreign", "digest", "competing", "deleted", "fenced", "quota"}) {
+    Fixture f(wait);
+    f.input.limits.clear();
+    f.input.routes.clear();
+    auto request = f.request(false);
+    auto first = f.send(wait, request);
+    check(first.status == 200, "initial stage failed");
+    auto missing = key(f.version.leaf.key);
+    f.o.data.erase(missing);
+    auto newer = f.o.revision(2);
+    newer.revision = 3;
+    newer.quotas.packageBytes = 200;
+    if (kind == "quota") f.o.seed(newer);
+    if (kind == "digest") f.version.root.bytes.push_back(' ');
+    if (kind == "foreign") f.version.leaf = module("aa", "foreign content");
+    unsigned hints = 0;
+    f.o.afterPut = [&](auto name) {
+      if (name == missing && kind == "competing") f.o.seed(newer);
+      if (name == missing && kind == "deleted") f.o.data[dead] = encodeDeletion(TenantDeletion{"a", 10});
+      if (name == directory) {
+        ++hints;
+        if (kind == "fenced") f.o.writerAllowed = false;
+      }
+    };
+    const auto start = f.o.events.size();
+    auto answer = f.send(wait, request);
+    bool changed = kind == "competing" || kind == "deleted";
+    check(answer.status == (changed ? 409 : kind == "quota" ? 422 : 503),
+        "accepted an invalid or stale repair");
+    check(hints == (kind == "fenced") && !f.o.data.contains(key(ManifestKey{"a", 4})) &&
+        !f.o.data.contains(key(module("aa", "foreign content").key)), "repair wrote outside the verified base");
+    if (kind != "fenced" && !changed)
+      check(!f.o.data.contains(missing), "repair began before validation");
+    for (auto i = start; i < f.o.events.size(); ++i)
+      check(!f.o.events[i].starts_with("write " + changesPrefix()), "announced an unconfirmed repair");
+  }
 }
 
 void failure(kj::WaitScope& wait) {
@@ -275,5 +362,6 @@ int main() {
   reception(wait);
   input(wait);
   upload(wait);
+  repair(wait);
   failure(wait);
 }
