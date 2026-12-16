@@ -4,7 +4,9 @@ import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
 import { dirname, join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -24,6 +26,18 @@ export async function request(base, path, { method = 'GET', token, body, timeout
   });
   const text = await response.text();
   return { status: response.status, text };
+}
+
+// Reach the published IPv4 port using a single-label authority. A numeric
+// Host can need a fresh hostname-claim lookup during a storage outage.
+export function getDefaultHost(base, path, signal) {
+  return new Promise((resolve, reject) => {
+    get(new URL(path, base), { headers: { host: 'localhost' }, signal }, response => {
+      text(response).then(body => resolve({
+        status: response.statusCode, text: body, retryAfter: response.headers['retry-after'],
+      }), reject);
+    }).on('error', reject);
+  });
 }
 
 export function assertStatus(response, status, description) {

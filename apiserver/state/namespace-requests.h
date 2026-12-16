@@ -129,11 +129,16 @@ inline std::string databaseBookmark(const std::string& source, const state::Rest
       std::to_string(point.checksum) + "." + point.imageSha256;
 }
 
+struct RestoreTarget {
+  std::string name, id;
+  state::RestoreIntent intent;
+};
+
 // A reservation and its receipt live in the tenant, even after a restart.
 // A receipt survives pruning and deletion of the source. Never open it here.
 template <typename Objects>
 kj::Promise<ApiAnswer> readRestoreProgress(BucketWriter<Objects>& writer, Caller caller,
-    std::string tenant, std::string operation) {
+    std::string tenant, std::string operation, const RestoreTarget* expected = nullptr) {
   if (!writer.servesApi() || !caller.mayAct(tenant))
     co_return ApiAnswer::error(403, "FORBIDDEN", "cannot read this tenant");
   if (!state::validTenantId(tenant) || !state::validRestoreOperationId(operation))
@@ -145,6 +150,14 @@ kj::Promise<ApiAnswer> readRestoreProgress(BucketWriter<Objects>& writer, Caller
     for (auto& [name, db]: head->databases) {
       const auto& binding = db.restore ? db.restore : db.restoreReceipt;
       if (!binding || binding->operationId != operation) continue;
+      // POST may have lost the reply to a copy or activation. Never
+      // complete it from a later reuse of the same operation id.
+      if (expected) {
+        if (name != expected->name || db.id != expected->id || *binding != expected->intent)
+          failConflict("restore binding changed");
+        if (!db.restoreReceipt)
+          co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "retry the same restore operation");
+      }
       requireStorage(co_await writer.activeNamespace(tenant, db, state::NamespaceRegistration::DATABASE),
           "database registration unavailable");
       std::string publication;
@@ -167,6 +180,7 @@ kj::Promise<ApiAnswer> readRestoreProgress(BucketWriter<Objects>& writer, Caller
           R"(,"point":{"revision":)" + json::quote(std::to_string(point.through)) +
           R"(,"bookmark":)" + json::quote(databaseBookmark(binding->sourceNamespaceId, point)) + "}}");
     }
+    if (expected) failConflict("restore binding released");
     co_return ApiAnswer::ok(R"({"known":false})");
   } catch (const kj::Exception& error) {
     co_return tenantRequest::failure(error);
