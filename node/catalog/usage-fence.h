@@ -1,0 +1,238 @@
+#pragma once
+
+#include "node-usage.h"
+
+#include <filesystem>
+#include <functional>
+
+namespace coworkerd::catalog {
+
+// Local evidence for §12. An absent total in a supplied entry means a
+// positively established empty history, never an unsuccessful lookup.
+// The authority supplies final totals independently of the legacy GET.
+struct UsageBaseline {
+  state::UsageProofKey id;
+  std::optional<UsageCounts> total;
+};
+
+struct UsageOrigin {
+  state::Bucket bucket;
+  std::string node;
+  enum Kind { IMPORTED, FRESH } kind = IMPORTED;
+  std::vector<UsageBaseline> evidence;
+};
+
+// Distinguish successive attempts on the same key, even across crashes.
+struct UsageIntent {
+  std::string attempt;
+  bool deleting;
+  std::string key;
+  bool operator==(const UsageIntent&) const = default;
+};
+
+template <typename Objects>
+struct UsageAuthority {
+  // Same lifetime and permanent process exclusion as node admission.
+  // Bind to this exact client and verified node directory. The launcher
+  // must keep the authority and the fixed client alive through shutdown.
+  std::function<bool(const Objects&, const state::Bucket&, const std::string&)> owns;
+
+  // Only for initial provisioning, after excluding all prior producers
+  // and settling their PUTs AND DELETEs. FRESH means this identity could
+  // never have had legacy charges. Missing local state cannot imply FRESH.
+  // Ordinary restarts leave this callback empty.
+  std::function<kj::Promise<UsageOrigin>()> provision;
+
+  // Optional external positive evidence that THIS outstanding operation
+  // cannot still land. Silence, timeout, election and GET are insufficient.
+  // Without such evidence a dirty restart must refuse the writer.
+  std::function<kj::Promise<UsageIntent>(UsageIntent)> exclude;
+};
+
+namespace usage {
+
+class Journal {
+public:
+  Journal(const std::filesystem::path& directory, state::Bucket bucket, std::string node);
+  ~Journal() noexcept(false);
+  KJ_DISALLOW_COPY_AND_MOVE(Journal);
+  const state::Bucket bucket;
+  const std::string node;
+  bool provisioned() const;
+  void provision(UsageOrigin);
+  std::optional<UsageBaseline> lookup(const state::UsageProofKey&) const;
+  const std::optional<UsageIntent>& pending() const;
+  void begin(bool deleting, const std::string& name, const std::string& cutoff);
+  void settle();
+private:
+  struct Files;
+  std::unique_ptr<Files> files;
+};
+
+}  // namespace usage
+
+// One CONTROL-loop instance per node. Use the same instance for the
+// ledger and all sweeps. Cancel both before destroying it. Only usage
+// mutations go through this client. Single flight bounds the crash log
+// and makes a concurrent flush retryable without losing its dirty row.
+template <typename Objects>
+class UsageFence {
+public:
+  using Ledger = NodeUsage<UsageFence, UsageFence>;
+
+  UsageFence(Objects& objects, const std::filesystem::path& directory,
+      state::Bucket expected, std::string node, UsageAuthority<Objects> authority)
+      : objects(objects), journal(directory, std::move(expected), std::move(node)),
+        authority(std::move(authority)) {}
+  // The launcher uses this overload. Only an exclusively provisioned
+  // first start may assert freshHistory. Passing true again is never a
+  // recovery mechanism. Neither a directory nor a missing key is proof.
+  UsageFence(Objects& objects, const std::filesystem::path& directory,
+      state::Bucket expected, std::string node, std::function<bool()> owns, bool freshHistory = false)
+      : UsageFence(objects, directory, expected, node,
+            launcher(objects, expected, node, std::move(owns), freshHistory)) {}
+  KJ_DISALLOW_COPY_AND_MOVE(UsageFence);
+
+  kj::Promise<std::unique_ptr<Ledger>> open(uint64_t nowMs, uint32_t retentionHours) {
+    return Ledger::open(*this, *this, journal.node, nowMs, retentionHours);
+  }
+
+  const state::Bucket& bucket() const { return journal.bucket; }
+
+  kj::Promise<void> excludePrior(std::string node) {
+    requireStorage(node == journal.node && !std::exchange(started, true) && owned(),
+        "cannot acquire usage directory");
+    if (!journal.provisioned()) {
+      requireStorage(bool(authority.provision), "missing usage origin");
+      auto origin = co_await authority.provision();
+      requireStorage(owned(), "lost usage directory during provisioning");
+      journal.provision(std::move(origin));
+    }
+    if (journal.pending()) {
+      requireStorage(bool(authority.exclude), "unsettled prior usage mutation");
+      auto excluded = co_await authority.exclude(*journal.pending());
+      requireStorage(owned() && excluded == *journal.pending(), "wrong usage settlement");
+      journal.settle();
+    }
+    requireStorage(owned(), "lost usage directory at startup");
+    ready = true;
+  }
+
+  bool held(const std::string& node) const {
+    return node == journal.node && ready && owned();
+  }
+
+  kj::Promise<void> excludeBefore(std::string node, std::string target) {
+    state::key(state::UsageRetentionKey{node, target});
+    requireStorage(held(node) && !sealing, "cannot seal usage history");
+    // Stop admission before waiting. Even a cancelled seal cannot allow
+    // another late create if its marker has already been dispatched.
+    sealing = true;
+    KJ_DEFER(sealing = false);
+    cutoff = std::max(cutoff, target);
+    if (busy) {
+      auto pair = kj::newPromiseAndFulfiller<void>();
+      drained = kj::mv(pair.fulfiller);
+      KJ_DEFER(drained = nullptr);
+      co_await pair.promise;
+    }
+    requireStorage(held(node) && !journal.pending(), "usage mutation did not settle");
+  }
+
+  std::optional<UsageCounts> acknowledged(const state::UsageProofKey& id) const {
+    if (!held(id.nodeId) || id.hour < cutoff) return {};
+    auto evidence = journal.lookup(id);
+    return evidence ? evidence->total : std::nullopt;
+  }
+
+  bool confirmsEmpty(const state::UsageProofKey& id) const {
+    if (!held(id.nodeId) || id.hour < cutoff) return false;
+    auto evidence = journal.lookup(id);
+    return evidence && !evidence->total;
+  }
+
+  auto listPage(std::string prefix, uint32_t limit, std::string token, std::string delimiter = {}) {
+    requireStorage(held(journal.node), "unfenced usage list");
+    return objects.listPage(std::move(prefix), limit, std::move(token), std::move(delimiter));
+  }
+  auto get(std::string name) {
+    requireStorage(held(journal.node), "unfenced usage read");
+    return objects.get(std::move(name));
+  }
+
+  kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
+    begin(false, name);
+    KJ_DEFER(finish());
+    auto reply = co_await objects.createOnce(std::move(name), std::move(bytes));
+    requireStorage(!reply.readBack && !reply.retries &&
+        ((reply.created && reply.status == 200) || (!reply.created && reply.status == 412)),
+        "unsettled usage create");
+    settle();
+    co_return reply;
+  }
+
+  kj::Promise<ObjectResponse> remove(std::string name) {
+    begin(true, name);
+    KJ_DEFER(finish());
+    auto reply = co_await objects.remove(std::move(name));
+    requireStorage(((reply.status == 200 || reply.status == 204) && reply.bytes.empty()) ||
+        (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey"), "unsettled usage delete");
+    settle();
+    co_return reply;
+  }
+
+private:
+  Objects& objects;
+  usage::Journal journal;
+  UsageAuthority<Objects> authority;
+  bool started = false, ready = false, busy = false, sealing = false;
+  mutable bool stopped = false;
+  std::string cutoff;
+  kj::Own<kj::PromiseFulfiller<void>> drained;
+
+  static UsageAuthority<Objects> launcher(Objects& objects, state::Bucket expected, std::string node,
+      std::function<bool()> owns, bool freshHistory) {
+    UsageAuthority<Objects> result;
+    result.owns = [&objects, expected, node, owns = std::move(owns)](
+        const Objects& client, const state::Bucket& bucket, const std::string& id) {
+      return &client == &objects && expected == bucket && node == id && owns && owns();
+    };
+    if (freshHistory) {
+      result.provision = [expected, node]() -> kj::Promise<UsageOrigin> {
+        co_return UsageOrigin{expected, node, UsageOrigin::FRESH, {}};
+      };
+    }
+    return result;
+  }
+
+  bool owned() const {
+    if (!stopped) {
+      stopped = true;
+      if (authority.owns && authority.owns(objects, bucket(), journal.node)) stopped = false;
+    }
+    return !stopped;
+  }
+
+  void begin(bool deleting, const std::string& name) {
+    requireStorage(held(journal.node) && !busy && !sealing, "usage writer busy or stopped");
+    // A failed local update might already have replaced the file.
+    ready = false;
+    journal.begin(deleting, name, cutoff);
+    requireStorage(owned(), "lost usage writer before dispatch");
+    busy = ready = true;
+  }
+  void settle() {
+    requireStorage(held(journal.node), "lost usage writer during mutation");
+    journal.settle();
+    requireStorage(owned(), "lost usage writer after settlement");
+  }
+  void finish() {
+    // Never clear the disk intent on cancellation, a transport failure,
+    // ambiguous reply or a failed local sync. An identical GET is no help.
+    if (journal.pending()) stopped = true;
+    busy = false;
+    if (drained.get() != nullptr) drained->fulfill();
+  }
+};
+
+}  // namespace coworkerd::catalog
