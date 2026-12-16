@@ -826,6 +826,13 @@ private:
         auto files = unpackPackage(archive.bytes.asPtr(), directory, worker, version);
         archive.bytes = nullptr;
         auto input = coworkerd::readDeploymentManifest(directory / "manifest.json", tenant);
+        if (!input.limits.empty()) {
+          if (!archive.activate) co_return ApiAnswer::error(400, "INVALID_REQUEST",
+              "an upload without activation takes no limits");
+          const auto id = coworkerd::workerFullId(tenant, worker);
+          if (input.limits.size() != 1 || !input.limits.contains(id))
+            co_return ApiAnswer::error(400, "INVALID_REQUEST", "the package's limits may only name Worker " + id);
+        }
         request = WorkerUpload::parse(input, tenant, worker, version, archive.activate, settings.pathRouting, size, files);
         auto code = coworkerd::readDeploymentCode(input, directory);
         prepared = DeploymentVersion::prepare(tenant, worker, version, *input.versions.begin()->second, code);

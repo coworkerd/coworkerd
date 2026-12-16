@@ -457,10 +457,14 @@ test('settle competing proposals before control admission and serve only the sco
       routes: [{ workerId: 'app', pathPrefix: '/a', host: '*' }] };
     await mkdir(join(dir, 'app', 'v'), { recursive: true });
     await writeFile(join(dir, 'app', 'v', 'entry'), source);
-    await writeFile(join(dir, 'manifest.json'), JSON.stringify(manifest));
-    await run('tar', ['--format=ustar', '-cf', 'pkg.tar', 'manifest.json', 'app/v/entry'],
-      { cwd: dir, env: { ...process.env, COPYFILE_DISABLE: '1' }, signal: t.signal });
-    const tar = await readFile(join(dir, 'pkg.tar'));
+    const pack = async input => {
+      await writeFile(join(dir, 'manifest.json'), JSON.stringify(input));
+      await run('tar', ['--format=ustar', '-cf', 'pkg.tar', 'manifest.json', 'app/v/entry'],
+        { cwd: dir, env: { ...process.env, COPYFILE_DISABLE: '1' }, signal: t.signal });
+      return readFile(join(dir, 'pkg.tar'));
+    };
+    const extra = await pack({ ...manifest, workers: [...manifest.workers, { workerId: 'other', limits: { cpuMs: 100 } }] });
+    const tar = await pack(manifest);
     const put = async (tenant, query, input, status) => {
       const res = await fetch(url + 'tenants/' + tenant + '/workers/app/versions/v' + query,
         { method: 'PUT', headers: { authorization: 'Bearer ' + key.credential }, body: input,
@@ -474,6 +478,9 @@ test('settle competing proposals before control admission and serve only the sco
     await put('a', '?activate=other', tar, 400);
     await put('a', '?activate=true', tar.subarray(0, 200), 400);
     await put('a', '', tar, 400);
+    assert.deepEqual(await put('a', '?activate=true', extra, 400),
+      { code: 'INVALID_REQUEST', reason: "the package's limits may only name Worker a/app" });
+    assert.match((await put('a', '', extra, 400)).reason, /upload without activation takes no limits/);
     assert.equal(trials, 0);
     assert.equal(writes.length, startWrites);
     rejectTrial = true;
