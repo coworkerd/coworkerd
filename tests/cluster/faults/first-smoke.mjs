@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { request } from 'node:http';
 import { join } from 'node:path';
-import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { eventually, json } from '../cluster.mjs';
+import { keys, route, upload } from './first-smoke-relay.mjs';
 import { hash } from '../storage/s3-request.mjs';
 
 export const firstSmokeOptions = {
@@ -19,8 +18,6 @@ export const firstSmokeOptions = {
 };
 
 const tenant = '/v1/tenants/smoke';
-const upload = tenant + '/workers/hello/versions/v1?activate=true';
-const route = '/smoke/hello';
 const expected = 'smoke/hello@v1';
 const source = `export default { fetch() { return new Response("${expected}"); } };\n`;
 
@@ -46,17 +43,6 @@ async function archive(cluster) {
   return readFile(join(dir, 'smoke.tar'));
 }
 
-function once(url, signal, headers, body) {
-  return new Promise((resolve, reject) => {
-    request(url, {
-      method: body ? 'PUT' : 'GET', headers, agent: false,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-    }, response => {
-      text(response).then(text => resolve({ status: response.statusCode, text }), reject);
-    }).on('error', reject).end(body);
-  });
-}
-
 function publication(reply) {
   const { tenant, worker, workerId, versionId, activated, files, revision, change, record } = reply;
   assert.deepEqual({ tenant, worker, workerId, versionId, activated, files }, {
@@ -67,8 +53,8 @@ function publication(reply) {
   assert.match(change.sequence, /^[1-9][0-9]{0,19}$/);
   assert.ok(BigInt(change.sequence) < 2n ** 64n, 'writer sequence overflow');
   assert.equal(record.revision, revision);
-  assert.equal(record.trial.enabled, true);
-  assert.ok(!Object.hasOwn(record.trial, 'versions'), 'private trial report in tenant reply');
+  assert.ok(record.trial?.enabled === true && Object.keys(record.trial).length === 1,
+    'private trial report in tenant reply');
   return { revision, writer: change.writer, sequence: change.sequence };
 }
 
@@ -93,63 +79,148 @@ async function waitForChange(cluster, token, { writer, sequence }, now, sleep) {
   }
 }
 
-async function snapshot(cluster) {
-  return JSON.parse(await cluster.compose(['exec', '-T', 'smoke-relay', 'node', '/first-smoke-relay.mjs', 'read']));
+async function relay(cluster, operation, token, body) {
+  const vars = body ? ['-e', 'SMOKE_TAR', '-e', 'COWCTL_TOKEN'] : [];
+  const result = JSON.parse(await cluster.compose([
+    'exec', '-T', ...vars, 'smoke-relay', 'node', '/first-smoke-relay.mjs', operation,
+  ], body && { token, env: { SMOKE_TAR: body.toString('base64') } }));
+  assert.ok(!result.overflow, 'smoke relay trace overflow');
+  return result;
 }
 
-function checkScope(events) {
+function checkScope(events, keyId) {
+  const credential = keys.credential(keyId);
+  const marker = events.filter(e => e.method === 'PUT' && e.key === keys.marker);
+  assert.equal(marker.length, 1, 'expected a single fresh marker');
   for (const { client, method, key } of events) {
-    if (client === 'init' || client === 'trial') continue;
+    if (client !== 'api' && client !== 'node') continue;
     const access = `${client} ${method} ${key}`;
     assert.ok(key && !/^(cluster\/(tenants|credentials)|definitions|modules|packages|bundles)(\/|$)/.test(key),
       'unscoped storage access ' + access);
-    // The permanent default tenant can be refreshed by a background poll.
     if (/^(tenant-ids|tenants|credentials)(\/|$)/.test(key)) {
       assert.match(key, /^(tenant-ids\/(smoke|default)(\.deleted)?$|tenants\/(smoke|default)\/|credentials\/smoke\/)/,
         'unrelated tenant access ' + access);
       if (method === 'LIST') assert.ok(key.startsWith('tenants/'), 'unexpected listing ' + access);
-      if (key.startsWith('credentials/')) assert.equal(client, 'api', 'node consulted credentials');
+      if (key.startsWith('credentials/')) {
+        assert.ok(client === 'api' && (key === credential || key === credential + '.revoked'),
+          'unexpected credential access');
+      }
+      if (/^(tenant-ids|tenants)\/default[./]/.test(key) || key === 'tenant-ids/default') {
+        assert.ok(['GET', 'HEAD', 'LIST'].includes(method), 'system tenant write ' + access);
+      }
+    }
+    const usage = /^nodes\/[^/]+\/usage-(?:proof|rows)\/(.*)$/.exec(key);
+    // Retention can list a node's directory. A named row must belong to this project.
+    if (usage && (usage[1] || method !== 'LIST')) {
+      assert.match(usage[1], /^(smoke|default)\//, 'unrelated tenant usage ' + access);
     }
   }
 }
 
 function requireEvent(events, client, method, key, statuses = [200]) {
   const event = events.find(e => e.client === client && e.method === method &&
-    e.key === key && statuses.includes(e.status));
+    e.key === key && statuses.includes(e.status) && e.end > e.start);
   assert.ok(event, `missing ${client} ${method} ${key} (${statuses})`);
   return event;
 }
 
-function checkPublication(events, start, keyId, { writer, sequence, revision }) {
-  checkScope(events);
-  const marker = events.filter(e => e.method === 'PUT' && e.key === 'cluster/bucket');
-  assert.equal(marker.length, 1, 'expected a single fresh marker');
-  const setup = requireEvent(marker, 'init', 'PUT', 'cluster/bucket');
-  const system = requireEvent(events, 'init', 'PUT', 'tenants/default/manifest/00000000000000000001');
-  assert.ok(setup.end < system.start && system.end < start, 'default must follow setup');
-  requireEvent(events, 'api', 'PUT', 'tenant-ids/smoke');
-  requireEvent(events, 'api', 'PUT', 'tenants/smoke/manifest/00000000000000000001');
-  const credential = 'credentials/smoke/' + keyId;
-  requireEvent(events, 'api', 'PUT', credential);
-  const deployment = events.filter(e => e.start > start);
-  requireEvent(deployment, 'api', 'GET', credential);
-  requireEvent(deployment, 'api', 'GET', credential + '.revoked', [404]);
-  const trial = requireEvent(deployment, 'trial', 'POST', '/__coworkerd/trial-load');
+function within(events, client, method, path) {
+  assert.equal(events.filter(e => e.client === client).length, 1, 'expected one ' + client);
+  const request = requireEvent(events, client, method, path);
+  return { request, inside: events.filter(e => request.start < e.start && e.end < request.end) };
+}
+
+function absent(events, client, key) {
+  const read = requireEvent(events, client, 'GET', key, [404]);
+  assert.ok(read.missing, 'expected NoSuchKey for ' + key);
+  return read;
+}
+
+// One fresh project has no concurrent edits or paginated history. Read the
+// named revision, list strictly after it, then rule out permanent deletion.
+function confirmed(events, client, revision, read, allowed = 0) {
+  const page = requireEvent(events.filter(e => e.start > read.end), client, 'LIST', keys.manifests);
+  assert.ok(page.after === keys.manifest(revision) && Number.isInteger(page.successors) && page.successors <= allowed,
+    'unconfirmed successor listing');
+  return absent(events.filter(e => e.start > page.end), client, keys.deleted);
+}
+
+function active(events, client, revision) {
+  const registration = requireEvent(events, client, 'GET', keys.registration);
+  const manifest = requireEvent(events, client, 'GET', keys.manifest(revision), [200, 206]);
+  assert.ok(registration.registered && registration.end < manifest.start && manifest.active,
+    'expected registered active tenant');
+  return confirmed(events, client, revision, manifest);
+}
+
+function authenticated(events, credential, staging) {
+  const checks = events.filter(e => e.key.startsWith('credentials/'));
+  assert.equal(checks.length, 2, 'unexpected credential access');
+  const record = requireEvent(checks, 'api', 'GET', credential);
+  const mark = absent(checks, 'api', credential + '.revoked');
+  assert.ok(record.end < mark.start && mark.end < staging, 'credential checks must precede staging');
+  active(events.filter(e => mark.end < e.start && e.end < staging), 'api', '1');
+}
+
+function created(events, client, key) {
+  const write = requireEvent(events, client, 'PUT', key);
+  assert.ok(write.conditional, 'unconditional create ' + key);
+  return write;
+}
+
+export function checkPublication(events, keyId, { writer, sequence, revision }) {
+  checkScope(events, keyId);
+  const { request, inside } = within(events, 'upload', 'PUT', upload);
+  const setup = created(events, 'init', keys.marker);
+  const systemId = created(events, 'init', keys.system);
+  const system = created(events, 'init', keys.manifest('1', 'default'));
+  const registered = created(events, 'api', keys.registration);
+  const initial = created(events, 'api', keys.manifest('1'));
+  const credential = keys.credential(keyId);
+  const issued = created(events, 'api', credential);
+  assert.ok(setup.end < systemId.start && systemId.end < system.start, 'expected setup before default');
+  assert.ok(system.end < registered.start && registered.end < initial.start &&
+    initial.end < issued.start && issued.end < request.start,
+    'expected setup, registration, revision one and credential');
+
+  const trial = requireEvent(inside, 'trial', 'POST', '/__coworkerd/trial-load');
   assert.ok(trial.definition, 'missing matching trial verdict');
-  const manifest = 'tenants/smoke/manifest/' + revision.padStart(20, '0');
-  const position = 'cluster/changes/' + writer + '/' + sequence.padStart(20, '0');
-  const commit = requireEvent(deployment, 'api', 'PUT', manifest);
-  const change = requireEvent(deployment, 'api', 'PUT', position);
-  assert.ok(trial.end < commit.start && commit.end < change.start, 'expected trial, manifest, then writer position');
-  const pkg = deployment.find(e => e.client === 'api' && e.method === 'PUT' && e.status === 200 &&
-    /^tenants\/smoke\/packages\/[0-9a-f]{64}$/.test(e.key));
+  const pkg = inside.find(e => e.client === 'api' && e.method === 'PUT' && e.status === 200 &&
+    e.key.startsWith(keys.packages) && /^[0-9a-f]{64}$/.test(e.key.slice(keys.packages.length)));
   assert.ok(pkg, 'missing tenant package');
-  const code = ['tenants/smoke/definitions/' + trial.definition, pkg.key, 'tenants/smoke/modules/' + hash(source)];
+  const code = [keys.definitions + trial.definition, pkg.key, keys.modules + hash(source)];
   for (const key of code) {
-    const written = requireEvent(deployment, 'api', 'PUT', key);
+    const written = requireEvent(inside, 'api', 'PUT', key);
     assert.ok(written.end < trial.start, 'trial started before staging ' + key);
   }
-  return { manifest, position, code };
+  const staging = inside.filter(e => e.client === 'api' && e.method === 'PUT' &&
+    [keys.definitions, keys.packages, keys.modules].some(prefix => e.key.startsWith(prefix)));
+  authenticated(inside, credential, Math.min(...staging.map(e => e.start)));
+
+  const manifest = keys.manifest(revision);
+  const position = keys.position(writer, sequence);
+  const commit = requireEvent(inside, 'api', 'PUT', manifest, [200, 0]);
+  assert.ok(commit.conditional && trial.end < commit.start, 'expected trial before conditional commit');
+  let proof = commit;
+  if (commit.status === 0) {
+    proof = requireEvent(inside.filter(e => e.start > commit.end), 'api', 'GET', manifest, [200, 206]);
+    assert.ok(commit.digest && proof.digest === commit.digest, 'unconfirmed manifest read-back');
+  }
+  const verified = confirmed(inside, 'api', revision, proof, 1);
+  const current = requireEvent(inside, 'api', 'PUT', keys.current);
+  const change = created(inside, 'api', position);
+  assert.ok(verified.end < current.start && current.end < change.start, 'expected verified commit, current, change');
+  assert.ok(current.revision === revision && change.revision === revision, 'unrelated published revision');
+  return { manifest, position, code, request };
+}
+
+export function checkCold(events, code, revision, keyId) {
+  checkScope(events, keyId);
+  const { request, inside } = within(events, 'ingress', 'GET', route);
+  const reads = inside.filter(e => e.client === 'node');
+  active(reads, 'node', revision);
+  for (const key of code) requireEvent(reads, 'node', 'GET', key, [200, 206]);
+  return { request, reads };
 }
 
 function residency({ deployment }, loaded) {
@@ -172,12 +243,9 @@ export async function firstSmoke(cluster, { now = () => performance.now(), sleep
   assert.match(keyId, /^[0-9a-f]{16}$/);
   assert.ok(typeof credential === 'string' && credential.length > 0, 'missing tenant credential');
 
-  const start = await snapshot(cluster);
-  const response = await once(cluster.urls.apiserver + upload, cluster.signal, {
-    authorization: 'Bearer ' + credential, 'content-type': 'application/x-tar', 'content-length': body.length,
-  }, body);
+  const response = await relay(cluster, 'upload', credential, body);
   const receipt = publication(json(response, 200, 'Worker upload'));
-  const keys = checkPublication((await snapshot(cluster)).events, start.order, keyId, receipt);
+  const { request, ...published } = checkPublication((await relay(cluster, 'read')).events, keyId, receipt);
   const applied = await waitForChange(cluster, credential, receipt, now, sleep);
 
   // A trial may have loaded the base. Keep the setup, bucket and node disk.
@@ -192,22 +260,18 @@ export async function firstSmoke(cluster, { now = () => performance.now(), sleep
     return state;
   });
   const initial = residency(before, false);
-  const coldStart = await snapshot(cluster);
-  const cold = await once(cluster.urls[node] + route, cluster.signal, { host: 'localhost' });
+  const cold = await relay(cluster, 'ingress');
   assert.equal(cold.status, 200, 'first cold request failed');
   assert.equal(cold.text, expected);
-  const { events } = await snapshot(cluster);
-  checkScope(events);
-  const reads = events.filter(e => e.start > coldStart.order && e.client === 'node');
-  requireEvent(reads, 'node', 'GET', 'tenant-ids/smoke');
-  for (const key of [keys.manifest, ...keys.code]) requireEvent(reads, 'node', 'GET', key, [200, 206]);
+  const trace = checkCold((await relay(cluster, 'read')).events, published.code, receipt.revision, keyId);
   const after = await cluster.state(node);
   assert.equal(after.server.startedAtUnixMs, before.server.startedAtUnixMs, 'node restarted during cold request');
   const final = residency(after, true);
   return {
-    request: { method: 'PUT', path: upload, bytes: body.length, sha256: hash(body), status: response.status },
-    receipt, applied, keys, trial: 'POST /__coworkerd/trial-load 200',
-    cold: { host: 'localhost', path: route, ...cold, before: initial, after: final, reads },
+    request: { method: 'PUT', path: upload, start: request.start, end: request.end,
+      bytes: body.length, sha256: hash(body), status: response.status },
+    receipt, applied, keys: published, trial: 'POST /__coworkerd/trial-load 200',
+    cold: { host: 'localhost', path: route, ...cold, before: initial, after: final, ...trace },
   };
 }
 

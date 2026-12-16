@@ -46,11 +46,21 @@ node tests/cluster/run.mjs --help
 Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
 This named-only case uses one fresh project, the packaged init command and one node. It creates
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
-A private relay observes storage requests and the trial without fetching any keys itself. After
-the tenant deployment query confirms the returned writer and sequence, the case restarts only
-the node, keeps its directory and checks the full resident list before and after the first request.
-The `First smoke` JSON line records the upload digest, position, scoped keys and cold response.
-It contains no credentials. Each repetition starts a new project.
+The private relay puts upload, trial, ingress and storage on one event clock. It checks the
+credential and active tenant before staging. Both the current hint and the change naming
+revision two must finish before the upload response. After one node confirms the returned
+position the case restarts only that node, preserving its directory. The full resident list
+must gain `smoke` on the first GET. Only reads completed between that GET and its response
+headers count. The `First smoke` JSON line records the upload digest, position, scoped keys,
+event boundaries and cold response without credentials. Each repetition starts a new project.
+
+One node with the runner's two CPUs makes one confirmation and one cold process sufficient.
+A stalled upload or GET fails after 30 seconds. A lagging change gets 15 seconds including
+200 ms polling intervals. Compose has 90 seconds to restart the node, then the usual
+30-second readiness wait covers the new process and watch. The small fixture records fit
+the trial client's 1 MiB inspection budget. Larger records cannot establish evidence.
+Excess polling or retries that exceed 2,048 events, or an encoded event target over 1 KiB,
+fail the trace before the runner's 4 MiB output limit.
 
 ### Running shards
 
