@@ -10,6 +10,7 @@ import { heldSocketDrain } from './held-socket-drain.mjs';
 import { assertReportedPosition } from './node-state-summary.mjs';
 import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster, deploymentPosition } from './cluster.mjs';
+import { directTrial } from './direct-trial.mjs';
 import { main, runSuite } from './run.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
@@ -23,6 +24,40 @@ const homePeer = prefix + 'home-peer';
 const nodes = ['node-1', 'node-2', 'node-3'];
 
 beforeEach(t => { t.mock.method(console, 'log', () => {}); });
+
+test('direct trial proposes the selected version against one exact tenant revision', async t => {
+  const revision = '9007199254740993';
+  const definitionHash = 'a'.repeat(64);
+  const contentHash = 'b'.repeat(64);
+  const tenant = { name: 'shop', path: '/v1/tenants/shop' };
+  const limits = { cpuMs: 100, memoryMiB: 128, subrequests: 0, d1Queries: 0 };
+  const app = { active: null, versions: { v1: { definitionHash } } };
+  const base = { tenantId: 'shop', revision, computation: 'a'.repeat(32), workers: { app } };
+  const cluster = {
+    urls: { threaded: 'http://threaded' },
+    async api(path) {
+      assert.equal(path, tenant.path + '/workers');
+      return { revision, workers: [{ workerId: 'shop/app', versions: [{ versionId: 'v1', definitionHash, contentHash }] }] };
+    },
+    async command(program, args) {
+      assert.deepEqual(args.slice(-2), ['shop', revision]);
+      return JSON.stringify(base);
+    },
+  };
+  t.mock.method(globalThis, 'fetch', async (url, { body, method, headers }) => {
+    assert.equal(url, 'http://threaded/__coworkerd/trial-load');
+    assert.equal(method, 'POST');
+    assert.equal(headers['content-type'], 'application/x-ndjson');
+    const active = { versionId: 'v1', definitionHash, limits };
+    assert.equal(body, `{"workerId":"shop/app","contentHash":"${contentHash}","revision":9007199254740993,"timeoutMs":5000}\n` +
+      JSON.stringify({ ...base, revision: '9007199254740994', workers: { app: { ...app, active } } }));
+    return new Response('{}');
+  });
+  const send = await directTrial(cluster, 'threaded', tenant, 'app', 'v1');
+  assert.equal((await send(limits)).status, 200);
+  app.versions.v1.definitionHash = 'c'.repeat(64);
+  await assert.rejects(directTrial(cluster, 'threaded', tenant, 'app', 'v1'), assert.AssertionError);
+});
 
 test('tenant change waits for the exact writer and the full fixture membership', async () => {
   const cluster = new Cluster(tmpdir());

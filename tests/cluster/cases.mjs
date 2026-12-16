@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
+import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 import { nodeModuleGuide } from './node-module-guide.mjs';
@@ -5351,12 +5352,8 @@ async function durableRotationRecovery(cluster) {
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
   };
   for (const name of ['writer', 'reader']) await cluster.deploy(tenant, name, worker, { wrangler });
-  const { workerId, versions: [{ versionId, definitionHash, contentHash }] } =
-    await cluster.api(`${tenant.path}/workers/writer`, { token: tenant.token });
-  const trial = json(await request(cluster.urls[threaded], '/__coworkerd/trial-load', {
-    method: 'POST', token: cluster.management, timeout: 10000,
-    body: { workerId, versionId, definitionHash, contentHash, routed: true },
-  }), 200, 'trial load on a threaded node');
+  const send = await directTrial(cluster, threaded, tenant, 'writer');
+  const trial = json(await send(), 200, 'trial load on a threaded node');
   assert.equal(trial.ok, true, trial.message);
   assert.equal(trial.dispatched, true);
   assert.match(trial.processId, /^q\d+$/);
