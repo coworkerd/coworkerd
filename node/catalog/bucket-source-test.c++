@@ -21,6 +21,7 @@
 #include <thread>
 
 template class coworkerd::catalog::BucketSource<coworkerd::ObjectStore>;
+template class coworkerd::catalog::NodeBinding<coworkerd::ObjectStore>;
 template class coworkerd::catalog::LiveCatalog<coworkerd::ObjectStore>;
 template class coworkerd::catalog::HttpIngress<coworkerd::ObjectStore>;
 
@@ -1649,6 +1650,123 @@ void stopOnMismatch(kj::WaitScope& wait) {
   }
 }
 
+void bindBeforeAdmission(kj::WaitScope& wait) {
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto advance = [&](unsigned ms) { timer.advanceTo(timer.now() + ms * kj::MILLISECONDS); };
+  const auto marker = key(Marker::BUCKET);
+  const auto system = key(TenantIdKey{"default", false});
+  for (bool cancel: {false, true}) {
+    Store objects;
+    Stack stack(objects, wait);
+    objects.reads.clear();
+    refusedBucket([&] { NodeBinding invalid(objects, "bad/node", stack.directory); });
+    NodeBinding node(objects, "node", stack.directory);
+    refusedBucket([&] { node.member(); });
+    refusedBucket([&] { node.bind(timer, 0, 100).wait(wait); });
+    refusedBucket([&] { node.bind(timer, 10, 0).wait(wait); });
+    check(objects.reads.empty(), "invalid timing reached the bucket");
+    auto candidate = objects.data.extract(marker);
+    auto missing = node.bind(timer, 10, 100);
+    check(missing.poll(wait), "retried a missing marker");
+    refusedBucket([&] { missing.wait(wait); });
+    check(!objects.data.contains(marker) && stack.savedId().empty(), "initialized a missing bucket");
+    objects.data.insert(std::move(candidate));
+
+    // Suspend the independent verification, after reading the candidate.
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    unsigned reads = 0;
+    objects.beforeGet = [&](auto name) {
+      if (name == marker && ++reads == 2) {
+        objects.delay = marker;
+        objects.gate = &gate.promise;
+      }
+    };
+    {
+      auto checking = node.bind(timer, 10, 100);
+      check(!checking.poll(wait) && !objects.gate && stack.savedId().empty(), "early cluster binding");
+      refusedBucket([&] { node.member(); });
+      refusedBucket([&] { node.bind(timer, 10, 100).wait(wait); });
+      if (!cancel) {
+        objects.errors[marker] = {503, {}};
+        gate.fulfiller->fulfill();
+        check(!checking.poll(wait), "transport failure terminated startup");
+        objects.errors.clear();
+        objects.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+        advance(9);
+        check(!checking.poll(wait) && reads == 2, "retried before the configured delay");
+        advance(1);
+        check(checking.poll(wait), "did not detect a changed marker on retry");
+        refusedBucket([&] { checking.wait(wait); });
+      }
+    }
+    objects.beforeGet = {};
+    objects.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+    refusedBucket([&] { node.bind(timer, 10, 100).wait(wait); });
+    refusedBucket([&] { node.member(); });
+    check(stack.savedId().empty(), "replaced a candidate after an interruption");
+  }
+
+  {
+    Store objects;
+    Stack stack(objects, wait);
+    NodeBinding node(objects, "node", stack.directory);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    objects.delay = marker;
+    objects.gate = &gate.promise;
+    auto stalled = node.bind(timer, 10, 100);
+    check(!stalled.poll(wait) && !objects.gate, "missing initial read");
+    advance(99);
+    check(!stalled.poll(wait), "shortened startup timeout");
+    advance(1);
+    check(stalled.poll(wait), "hung binding exceeded startup timeout");
+    refusedBucket([&] { stalled.wait(wait); });
+    check(!gate.fulfiller->isWaiting() && stack.savedId().empty(), "startup timeout left a reader");
+    objects.errors[marker] = {503, {}};
+    auto retry = node.bind(timer, 10, 100);
+    check(!retry.poll(wait), "failed to retry the initial read");
+    objects.errors.clear();
+    advance(10);
+    check(retry.poll(wait), "initial read did not recover");
+    retry.wait(wait);
+    check(node.checked() == stack.proposal, "retry lost the cluster id");
+  }
+
+  for (bool replace: {true, false}) {
+    Store objects;
+    Stack stack(objects, wait);
+    Feed cache;
+    data::NamespaceRevocations revoked;
+    objects.publish(active("default"));
+    objects.publish(active("other"));
+    NodeBinding node(objects, "node", stack.directory);
+    auto open = [&] {
+      return LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, defaultCatalogLimits(60000),
+          "*", revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}});
+    };
+    refusedBucket([&] { open().wait(wait); });
+    objects.directories.clear();
+    node.bind(timer, 10, 100).wait(wait);
+    check(node.member() == stack.local && node.checked() == stack.proposal &&
+        stack.savedId() == stack.proposal.clusterId && !objects.reads.contains(system) &&
+        objects.directories == std::vector<std::string>{featuresPrefix()}, "incorrect membership binding");
+    objects.directories.clear();
+    if (replace) {
+      objects.data[marker] = encodeBucket(newBucket(integration::FORMAT));
+      refusedBucket([&] { open().wait(wait); });
+      check(objects.directories.empty() && !objects.reads.contains(system), "read after cluster replacement");
+    } else {
+      auto live = open().wait(wait);
+      check(live->deployment().resident("default") && !objects.reads.contains(key(TenantIdKey{"other", false})) &&
+          objects.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
+              manifestsPrefix("default"), manifestsPrefix("default")}, "bound catalog startup order");
+      live->invalidBucket();
+    }
+    refusedBucket([&] { node.member(); });
+    refusedBucket([&] { node.checked(); });
+    check(stack.savedId() == stack.proposal.clusterId, "replaced the durable cluster binding");
+  }
+}
+
 void openCatalog(kj::WaitScope& wait) {
   Fixture f;
   auto& store = f.store;
@@ -1953,11 +2071,15 @@ void restartBurst(int argc, char** argv) {
     data::NamespaceRevocations revoked;
     store.reads.clear();
     store.directories.clear();
-    auto opened = LiveCatalog<Store>::open(store, stack.proposal, stack.local, stack.directory,
-        ManifestLimits{}.encodedBytes, limits, "entry.test", revoked, cache, stack.ledger, [](auto) {},
+    NodeBinding node(store, "node", stack.directory);
+    node.bind(clock, 250, 15000).wait(wait);
+    check(node.checked() == stack.proposal && node.member() == stack.local &&
+        stack.savedId() == stack.proposal.clusterId, "wrong cluster before admission");
+    auto opened = LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, limits, "entry.test",
+        revoked, cache, stack.ledger, [](auto) {},
         {1 << 20, [](auto, auto, auto) {}}, clock).wait(wait);
     auto& live = *opened;
-    check(store.directories == std::vector<std::string>{featuresPrefix(), changesPrefix(),
+    check(store.directories == std::vector<std::string>{featuresPrefix(), featuresPrefix(), changesPrefix(),
         manifestsPrefix("default"), manifestsPrefix("default")}, "eager or unchecked restart");
     RestartGateway gateway(*io.provider, live, ports);
     auto gate = kj::newPromiseAndFulfiller<void>();
@@ -3874,6 +3996,7 @@ int main(int argc, char** argv) {
   registrationFields();
   memberAdmission(wait);
   stopOnMismatch(wait);
+  bindBeforeAdmission(wait);
   openCatalog(wait);
   interruptedFallback(wait);
   gatewayHandoff(wait);
