@@ -1,4 +1,5 @@
 #include "node-opening.h"
+#include "restore-destination.h"
 #include "writer-host.h"
 #include "owner-handover.h"
 #include "node-finish.h"
@@ -228,6 +229,8 @@ struct OpenedShard {
   Term term;
   ShardOpenings cuts;
   std::weak_ptr<NodePartners> partners;
+  std::shared_ptr<RestoreGrant> restore;
+  std::shared_ptr<RestoreDestination> destination;
   bool draining = false;
   std::optional<uint64_t> returningFrom;
   std::map<OpeningKey, std::weak_ptr<JoinedOpen>> pending;
@@ -384,13 +387,94 @@ kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr
 }
 }  // namespace
 
+kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) {
+  auto held = node->openings.at({shard.namespaceId, shard.number});
+  KJ_REQUIRE(bool(restore) && held->restore && restore->seed == held->restore->seed &&
+      held->registration == record && held->term == term && held->winner.owner == local &&
+      held->writers.empty() && held->owners.empty(), "foreign or serving restore term");
+  const auto& seed = restore->seed;
+  Database db{{seed.destination, state::databaseRootId(seed.destination)}, 0};
+  auto current = [&] {
+    return live() && !held->draining && held->restore && held->restore->seed == seed &&
+        held->cuts.owns(db, term) && node->heldTerm(shard) == term.number;
+  };
+  KJ_REQUIRE(current() && co_await restore->confirm() && current(), "inactive restore reservation");
+  held->restore = restore;
+  // A cold open runs the ordinary directory selection, cut and replay.
+  // It cannot install a writer or hand a database to a process.
+  auto slot = std::make_shared<FirstRoot>(held, db);
+  auto measured = co_await measureDatabase({db, term, 4096, slot, {}, {}});
+  auto admitted = [&] { return current() && held->cuts.answeredCut(db) == measured.cut; };
+  auto store = terms({.live = admitted});
+  auto confirm = [&]() -> kj::Promise<void> {
+    KJ_REQUIRE(admitted() && !co_await store.declaredLost(local.nodeId) &&
+        co_await store.start(shard, term.number) == Start::OPEN &&
+        !(co_await store.release(shard, term.number)) &&
+        co_await store.latest(shard) == held->winner && co_await restore->confirm() && admitted(),
+        "restore term or reservation changed");
+  };
+  auto release = [&]() -> kj::Promise<void> {
+    // The copy settled its multipart ID. No ordinary write has been
+    // admitted under this grant. Fence before sending the release.
+    co_await confirm();
+    KJ_REQUIRE(admitted() && held->writers.empty() && held->owners.empty());
+    auto name = key(EpochKey{shard, term.number, EpochKey::RELEASED});
+    auto bytes = encodeRelease({shard, term.number, local}, node->peers.bucket().format);
+    node->fenceOpening(shard, term.number);
+    KJ_REQUIRE(live(), "lost owner before restore release");
+    try {
+      auto result = co_await objects.createOnce(name, bytes);
+      requireStorage(result.created || result.status == 409 || result.status == 412,
+          "restore release refused");
+    } catch (const kj::Exception& e) {
+      if (!isWriteOutcomeUnknown(e)) throw;
+    }
+    auto result = co_await objects.get(name);
+    requireStorage(result.status == 200 && result.bytes == bytes, "restore release unconfirmed");
+  };
+  std::shared_ptr<RestoreDestination> destination;
+  auto open = [&](RestoreCall call, RestoreIO::Reservation reservation) {
+    KJ_REQUIRE(admitted() && reservation.target == db && call.operationId == seed.operation,
+        "wrong restore destination");
+    if (!held->destination) {
+      held->destination = std::make_shared<RestoreDestination>(call, reservation, term, local.nodeEpoch,
+          makeUploadStore(objects, state::formatOnlyBody(node->peers.bucket().format)));
+    }
+    destination = held->destination;
+    return destination->open(call, reservation, workers, {measured.position, admitted, confirm, release});
+  };
+  auto time = co_await copyReservedDatabase(reader(), [this](std::string tenant) {
+    return restore->read(std::move(tenant));
+  }, seed.tenant, seed.database, seed.destination, seed.operation, open, [] { return realClockUnixMs(); });
+  co_await confirm();
+  KJ_REQUIRE(admitted() && time > 0);
+  co_return time;
+}
+
 kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl> node,
     DurableLog::ObjectIdentity target, uint64_t epoch, bool requireWriter) {
   DurableLog::ObjectReady stale{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root is no longer held"};
   // A held registration outlives any one tenant revision. Resolve
   // the binding for this dispatch and check every local fence after
   // the lookup, including on the final return from LOG.
-  if (!node->heldTerm({target.namespaceId, target.shard})) co_return stale;
+  Shard shard{target.namespaceId, target.shard};
+  if (!node->heldTerm(shard)) co_return stale;
+  auto pending = node->openings.at({shard.namespaceId, shard.number});
+  if (auto grant = pending->restore) {
+    auto active = co_await node->dispatch.resolve(target.namespaceId);
+    auto candidate = std::get_if<catalog::NamespaceOwner>(&active);
+    if (!candidate || !grant->activated(*candidate)) co_return stale;
+    auto live = [&] {
+      return pending->restore == grant && grant->activated(*candidate) &&
+          !pending->draining && node->heldTerm(shard) == pending->term.number &&
+          target.shardEpoch == pending->term.number && pending->winner.owner.nodeEpoch == epoch;
+    };
+    auto serving = co_await node->dispatch.adopt(shard, pending->term, live);
+    auto owner = std::get_if<catalog::NamespaceOwner>(&serving);
+    if (!owner || !grant->activated(*owner) || !live()) co_return stale;
+    pending->restore.reset();
+    pending->destination.reset();
+  }
   auto resolved = co_await node->dispatch.resolve(target.namespaceId);
   auto owner = std::get_if<catalog::NamespaceOwner>(&resolved);
   auto it = node->openings.find({target.namespaceId, target.shard});
@@ -691,6 +775,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
     return;
   }
   held = std::make_shared<OpenedShard>(proposal, record);
+  held->restore = restore;
   held->returningFrom = returningFrom;
   node->priorWriters.erase({shard.namespaceId, shard.number});
 }
@@ -828,6 +913,7 @@ kj::Promise<OpenedDatabase> NodeGrant::joinOpening(NodeOpen request) {
     // A second grant may outlive this caller. Keep the original eligibility
     // predicate and registration until all joined callers have left.
     auto copy = std::unique_ptr<NodeGrant>(new NodeGrant(node, shard, local, objects, eligible, record));
+    copy->restore = restore;
     opening = std::make_shared<JoinedOpen>(JoinedOpen{request.slot.get(), request.facet, request.emptyPageSize,
         bool(request.prepare), request.process, copy->recover(held, std::move(request)).attach(std::move(copy)).fork()});
     pending = opening;
@@ -860,8 +946,14 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     return live() && !held->draining && held->cuts.owns(db, term) && request.slot->openAndLeased(term);
   };
   auto termsStore = terms({.live = alive});
+  if (restore) {
+    KJ_REQUIRE(!request.prepare && !request.process && !request.facet && !db.number &&
+        held->restore && restore->seed == held->restore->seed &&
+        db.object.objectId == state::databaseRootId(record.namespaceId), "invalid restore measurement");
+  }
   std::optional<catalog::NamespaceOwner> owner;
   auto admitted = [&] {
+    if (restore) return alive() && held->restore && node->heldTerm(shard) == term.number;
     return alive() && owner && owner->registration == record &&
         node->dispatch.alarm(*owner, shard, term, db.object, record.tenantId);
   };
@@ -871,6 +963,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     if (co_await termsStore.start(shard, term.number) != Start::OPEN ||
         co_await termsStore.release(shard, term.number) ||
         co_await termsStore.latest(shard) != held->winner) co_return false;
+    if (restore) co_return co_await restore->confirm() && admitted();
     auto resolved = co_await node->dispatch.resolve(shard.namespaceId);
     auto current = std::get_if<catalog::NamespaceOwner>(&resolved);
     if (!current) co_return false;

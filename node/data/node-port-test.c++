@@ -122,6 +122,55 @@ struct Catalog final: catalog::TenantAccess {
   }
 };
 
+void restoreAdmission(kj::WaitScope& wait) {
+  Reader reader;
+  reader.record.kind = state::NamespaceRegistration::DATABASE;
+  Catalog tenants;
+  auto ticket = std::make_shared<catalog::LoadedTenant>();
+  auto& m = ticket->manifest;
+  m.status = "active";
+  m.tenantId = "blue";
+  m.revision = 3;
+  auto id = scope.namespaceId;
+  auto source = std::string(64, 'f');
+  auto operation = std::string(16, 'b');
+  state::RestoreIntent intent{operation, source, int64_t{90},
+      {state::databaseRootId(source), 0, 1, uint64_t{1} << 63, std::string(64, 'd')}};
+  m.databases["copy"] = {{id, 3, "restoring", 1024}, intent, {}, {}};
+  tenants.loaded = ticket;
+  struct Live final: catalog::CatalogSource {
+    state::Manifest manifest;
+    uint64_t monotonicMs() const override { return 1; }
+    kj::Promise<std::optional<state::Manifest>> read(std::string tenant) override {
+      KJ_REQUIRE(tenant == manifest.tenantId);
+      return std::optional(manifest);
+    }
+    kj::Promise<std::optional<state::Claim>> latest(std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override { KJ_UNREACHABLE; }
+    kj::Promise<std::vector<state::CodeObject>> content(const state::Manifest&) override { KJ_UNREACHABLE; }
+    bool matchesDefinition(const state::Manifest&, const state::CodeObject&) const override { KJ_UNREACHABLE; }
+    catalog::Tenant selectRoute(std::string_view, std::string_view,
+        std::span<const catalog::Tenant>) const override { KJ_UNREACHABLE; }
+  } live;
+  live.manifest = m;
+  auto grant = RestoreGrant::bind(reader, tenants, live, "blue", "copy", id, operation).wait(wait);
+  unsigned sent = 0;
+  auto send = [&]() -> kj::Promise<bool> { ++sent; co_return true; };
+  KJ_REQUIRE(tenants.pins == 1 && grant->shard().number == shardOf(state::databaseRootId(id), 1024));
+  KJ_REQUIRE(grant->create(send).wait(wait));
+  auto& target = live.manifest.databases.at("copy");
+  target.status = "active";
+  target.restoreReceipt = std::exchange(target.restore, {});
+  target.restoredAtUnixMs = 123;
+  KJ_REQUIRE(!grant->create(send).wait(wait) && sent == 1);
+  auto active = std::make_shared<catalog::LoadedTenant>();
+  active->manifest = live.manifest;
+  tenants.loaded = active;
+  KJ_REQUIRE(!grant->current() && grant->activated({active, reader.record, {}, "copy", {}}));
+  grant.reset();
+  KJ_REQUIRE(!tenants.pins);
+}
+
 struct Exclusive final: xs::SetupExclusion<ObjectStore> {
   const ObjectStore* store = nullptr;
   bool heldFor(const ObjectStore& objects) const override { return store == &objects; }
@@ -2535,6 +2584,7 @@ void nodePortTest(std::string_view mode) {
   }
   ObjectStore objects(config, network, timer);
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
+  if (!bucket) restoreAdmission(wait);
   if (!bucket) probe::writerTimeouts(io, objects, expected);
   Reader namespaces;
   Catalog catalog;
