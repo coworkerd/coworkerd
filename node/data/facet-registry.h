@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -47,6 +48,57 @@ public:
     std::vector<Database> result;
     result.reserve(scan.parents.size());
     for (auto& entry: scan.parents) result.push_back({object, entry.first});
+    co_return result;
+  }
+
+  // Parents are always allocated before their children. Build the
+  // transitive closure in number order, including cold databases with
+  // no local handle. Completing in reverse order leaves a live path to
+  // each unfinished child if a pass stops between permanent marks.
+  kj::Promise<std::vector<Database>> descendants(uint32_t parent,
+      std::optional<std::string> missingName = {}, bool sealed = false) {
+    auto scan = co_await list();
+    std::set<uint32_t> below;
+    if (!missingName) below.insert(parent);
+    std::map<uint32_t, uint32_t> bridges;
+    std::vector<Database> result;
+    for (auto& [number, ancestor]: scan.parents) {
+      auto entry = decodeFacet(co_await read(number), format);
+      requireStorage(entry.has_value() && entry->parent < number, "invalid facet registration");
+      ancestor = entry->parent;
+      // An opener can settle a parent's older request first. Its
+      // registration remains permanent. Follow only missing links
+      // needed by unmarked descendants, memoizing the live ancestor.
+      auto at = ancestor;
+      std::vector<uint32_t> path;
+      while (at && !below.contains(at) && !scan.parents.contains(at)) {
+        if (auto known = bridges.find(at); known != bridges.end()) {
+          at = known->second;
+          break;
+        }
+        auto link = decodeFacet(co_await read(at), format);
+        requireStorage(link.has_value() && link->parent < at, "invalid deleted facet registration");
+        // Retrying a delete by name after the parent mark landed can
+        // still find unmarked children through its original registration.
+        if (missingName && link->parent == parent && link->name == *missingName) {
+          auto mark = key(FacetKey{{object, at}, true});
+          requireStorage(co_await facetMarkerPresent(objects, std::move(mark)), "missing parent mark");
+          checkLive();
+          below.insert(at);
+          break;
+        }
+        path.push_back(at);
+        at = link->parent;
+      }
+      for (auto n: path) bridges.emplace(n, at);
+      if (below.contains(at)) {
+        below.insert(number);
+        result.push_back({object, number});
+      }
+    }
+    // A first-open settlement has already verified the exact mark.
+    if (!sealed) co_await checkPath(scan, parent);
+    checkLive();
     co_return result;
   }
 
