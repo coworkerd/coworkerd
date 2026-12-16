@@ -1560,7 +1560,7 @@ public:
     co_return co_await desiredState.resolve(std::move(pin), deadline - monotonicTimeMs(), reason);
   }
 
-  // Called in the same CONTROL turn as livePins or allocateChild.
+  // Called in the same CONTROL turn as liveAssetPin or allocateChild.
   std::optional<coworkerd::catalog::BoundTarget> bindingTarget(
       const std::string& parentId, const VersionPin& pin, bool assetsOnly) const {
     auto* parent = leases.find(parentId);
@@ -1750,26 +1750,28 @@ public:
   kj::Promise<std::shared_ptr<const VersionDefinition>> resolveVersion(VersionPin pin, double deadline, std::string& reason) {
     return desiredState.resolve(std::move(pin), deadline - monotonicTimeMs(), reason);
   }
-  // The version pins of a live parent lease. An ASSETS Binding call runs no child
-  // invocation: it takes no subrequest budget, but the lease it was granted under
-  // must still be live, as for any Binding call.
-  // `deadline`: a fresh preparation bound, within the live caller's remaining time.
-  SharedVersionPins livePins(const std::string& treeId, const std::string& parentInvocationId,
-      double presentedExpiresAtMonotonicMs, double* deadline = nullptr) {
+  // ASSETS runs no child invocation and takes no subrequest budget. Check the
+  // presented deadline before bounding preparation by the live caller's remaining time.
+  std::optional<VersionPin> liveAssetPin(const std::string& treeId, const std::string& parentInvocationId,
+      const VersionPin& caller, double& deadline) {
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
     auto* parent = leases.find(parentInvocationId);
-    if (!parent || parent->treeId != treeId || !parent->live(nowMonotonicMs) ||
-        !parent->presents(presentedExpiresAtMonotonicMs)) {
+    if (!coworkerd::validBindingParent(parent, treeId, deadline, nowMonotonicMs)) {
       ++expiredLeaseRejections;
       lastRejection = "lease expired before execution for parent=" + parentInvocationId + " tree=" + treeId +
           " (ASSETS Binding) nowMonotonicMs=" + std::to_string(nowMonotonicMs) +
-          " presentedExpiresAtMonotonicMs=" + std::to_string(presentedExpiresAtMonotonicMs);
+          " presentedExpiresAtMonotonicMs=" + std::to_string(deadline);
       std::cerr << "[server] reject " << cleanReason(lastRejection) << std::endl;
       KJ_FAIL_REQUIRE(lastRejection.c_str());
     }
-    if (deadline) *deadline = parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs);
-    return parent->pins;
+    deadline = parent->childDeadline(nowMonotonicMs, leaseConfig.ttlMs);
+    if (catalogIngress()) {
+      if (!parent->workerSource || !parent->pins) return {};
+      return parent->workerSource->assetPin(caller, *parent->pins);
+    }
+    if (!perCallForTest() && !pinMatches(parent->pins, caller)) return {};
+    return caller;
   }
   double rootDeadline() const { return monotonicTimeMs() + leaseConfig.ttlMs; }
 
@@ -11266,9 +11268,9 @@ public:
     try {
       if (assetsCall) {
         KJ_REQUIRE(entrypoint.empty(), "an ASSETS Binding call names no entrypoint");
-        auto pins = server.livePins(treeId, parentInvocationId, expiresAtMonotonicMs, &expiresAtMonotonicMs);
-        VersionPin pin{workerId, versionId, contentHash, definitionHash};
-        if (!server.perCallForTest() && !server.pinMatches(pins, pin)) {
+        auto pin = server.liveAssetPin(treeId, parentInvocationId,
+            {workerId, versionId, contentHash, definitionHash}, expiresAtMonotonicMs);
+        if (!pin) {
           auto reason = "ASSETS Binding version fields disagree with parent lease version pins";
           server.rejectPinMismatch(reason);
           server.observeLocalRefusal(server.refusal("VERSION_PIN_MISMATCH", reason, 409), "localBinding");
@@ -11280,14 +11282,14 @@ public:
         std::shared_ptr<const VersionDefinition> version;
         std::shared_ptr<coworkerd::AssetReader> reader;
         if (server.catalogIngress()) {
-          if (auto target = server.bindingTarget(parentInvocationId, pin, true)) {
+          if (auto target = server.bindingTarget(parentInvocationId, *pin, true)) {
             version = std::move(target->version);
             reader = std::move(target->assets);
           } else {
             unavailable = "missing admitted ASSETS Binding";
           }
         } else {
-          version = co_await server.resolveVersion(pin, expiresAtMonotonicMs, unavailable);
+          version = co_await server.resolveVersion(*pin, expiresAtMonotonicMs, unavailable);
         }
         if (version != nullptr && !(version->assets && version->assetsBinding())) {
           version = nullptr;
