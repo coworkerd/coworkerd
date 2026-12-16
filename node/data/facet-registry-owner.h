@@ -163,6 +163,15 @@ public:
   // delivery only reconciliation of that very transaction can resolve
   // the hold. A stale answer must never settle the next clear.
   using Attempt = std::shared_ptr<const FacetBatch>;
+  // The child needs a preflight answer before it can submit the ordinary
+  // WAL proposal. Keep exactly this hold until that proposal settles.
+  kj::Promise<Attempt> beginClear(FacetRef selected) {
+    co_await erase(std::move(selected), {}, {});
+    auto attempt = clearing();
+    KJ_REQUIRE(bool(attempt), "missing clear hold");
+    co_return attempt;
+  }
+
   Attempt clearing() const {
     auto batch = holder.pendingFacets(object, term);
     return batch && batch->awaitingClear ? batch : nullptr;
@@ -267,6 +276,7 @@ private:
     co_await stop(victims);
     check();
     holder.holdFacets(closing, term);
+    if (!name && !write) co_return;  // Split preflight. Only reconcile can release it.
     auto result = ClearResult::CONFIRMED;
     if (write) result = co_await write();
     check();

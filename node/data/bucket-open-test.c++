@@ -977,7 +977,10 @@ void refusedClear(kj::WaitScope& wait) {
   // The selected database is already empty, the only data is cold.
   f.tree.evict(original);
   f.growth.evictDatabase(original->database);
-  f.tree.clear(root, []() -> kj::Promise<ClearResult> { return ClearResult::CONFIRMED; }).wait(wait);
+  auto held = f.tree.beginClear(root).wait(wait);
+  expect(held && held == f.tree.clearing() && store.sends.empty(), "preflight marked before a write");
+  reject(f.tree.bind(root, 3, "child", FacetAccess::CREATE), wait);
+  f.tree.reconcile(held, ClearResult::CONFIRMED).wait(wait);
   expect(f.marked(child) && !f.stored(child), "empty root skipped a stored descendant");
 }
 
