@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 import test from 'node:test';
 import { withBarriers } from './barriers.mjs';
-import { latePartner } from './combined-partner.mjs';
+import { latePartner, requireTenantDeleted } from './combined-partner.mjs';
 import { partnerRelay } from './combined-partner-relay.mjs';
 import { deployBook, firstOwner, requireDeleted } from './combined-root.mjs';
 
@@ -59,6 +59,7 @@ test('the partner file already in flight may land after deletion, a new one may 
   const held = await command('held');
   await put(api, registration + '.deleted', 'mark');
   assert.deepEqual(writes, ['registered', 'locator', 'start', 'hint', 'mark']);
+  await put(api, 'tenant-ids/smoke.deleted', 'tenant');
   const release = await command('release');
   assert.deepEqual(release.held, [held]);
   await upload;
@@ -72,8 +73,16 @@ test('the partner file already in flight may land after deletion, a new one may 
     [file]: { kind: 'small-log', ...position, number: 0, first: '1', last: '1' },
   };
   const events = (await command('trace')).events.map(e => ({ ...e, parsed: keys[e.key] }));
-  const check = rows => latePartner(rows, release, expected);
-  assert.equal(check(events).files[0].partner, peers[0]);
+  const check = rows => latePartner(rows, release, { ...expected, wholeTenant: true });
+  const permanent = events.find(e => e.key === 'tenant-ids/smoke.deleted');
+  const justClass = events.filter(e => e !== permanent);
+  assert.equal(latePartner(justClass, release, expected).files[0].partner, peers[0]);
+  assert.equal(check(events).tenantDeleted, permanent.end);
+  const tenant = fields => check([...justClass, { ...permanent, ...fields }]);
+  for (const changed of [{ client: node }, { start: 0 }, { end: release.boundary + 1 },
+    { status: 412 }, { conditional: false }, { key: 'tenant-ids/other.deleted' }]) {
+    assert.throws(() => tenant(changed), /tenant deletion/);
+  }
   for (const row of events) assert.throws(() => check(events.filter(e => e !== row)));
   assert.throws(() => check(events.map(e => e.key === 'hint'
     ? { ...e, parsed: { ...e.parsed, dueUnixMs: '1' } } : e)), /due-now/);
@@ -102,6 +111,16 @@ test('a lost response, generic failure or successful fetch cannot establish dele
     assert.throws(() => requireDeleted({ status, code: 'RESULT_UNCERTAIN' }));
   }
   assert.throws(() => requireDeleted({ status: 503, code: 'STORAGE_UNAVAILABLE' }));
+});
+
+test('the missing tenant route must refuse the first call before dispatch', () => {
+  const missing = { status: 404, code: 'ROUTE_NOT_FOUND', dispatched: false, retryable: false };
+  requireTenantDeleted(missing);
+  assert.throws(() => requireDeleted(missing));
+  for (const fields of [{ status: 503 }, { code: 'TENANT_NOT_FOUND' }, { dispatched: true },
+    { retryable: true }, { dispatched: undefined }, { retryable: undefined }]) {
+    assert.throws(() => requireTenantDeleted({ ...missing, ...fields }));
+  }
 });
 
 test('one non-owner receives both calls while ownership stays on the predicted shard', async t => {

@@ -2,17 +2,26 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { eventually } from '../cluster.mjs';
 import { deployBook, requireCold, requireDeleted, restartCold, runProbe } from './combined-root.mjs';
+import { keys as bucket } from './first-smoke-relay.mjs';
 import { oxKeys } from './ox.mjs';
 import { peerLink, peerLinkOptions } from './peer-link.mjs';
 
 const put = e => e.method === 'PUT' && e.status === 200;
 
-export function latePartner(events, { held, boundary, denied }, { node, namespaceId, shard, id, epoch, peers }) {
+export function latePartner(events, { held, boundary, denied }, expected) {
+  const { node, namespaceId, shard, id, epoch, peers, wholeTenant } = expected;
   assert.ok(Number.isSafeInteger(boundary) && held.length, 'no release boundary');
   const registered = 'namespaces/' + namespaceId;
   const registration = events.find(e => e.client === 'api' && e.key === registered && e.conditional && put(e));
   const mark = events.find(e => e.client === 'api' && e.key === registered + '.deleted' && e.conditional && put(e));
   assert.ok(registration && mark && mark.end <= boundary, 'missing permanent namespace mark');
+  let tenantDeleted;
+  if (wholeTenant) {
+    const permanent = events.find(e => e.client === 'api' && e.key === bucket.deleted && e.conditional && put(e));
+    assert.ok(permanent && mark.end < permanent.start && permanent.end <= boundary,
+      'tenant deletion must follow namespace deletion before release');
+    tenantDeleted = permanent.end;
+  }
   assert.ok(denied.every(order => order < mark.end), 'owner still uploading after deletion');
   const writes = events.filter(e => put(e) && e.parsed?.namespaceId === namespaceId);
   const owner = kind => writes.find(e => e.client === node && e.parsed.kind === kind &&
@@ -49,10 +58,16 @@ export function latePartner(events, { held, boundary, denied }, { node, namespac
   }
   assert.ok(files.some(f => f.status === 200), 'late upload did not land');
   assert.equal(late.length, 0, 'new write after namespace deletion');
-  return { node, shard, epoch, start: start.end, deleted: mark.end, boundary, files };
+  return { node, shard, epoch, start: start.end, deleted: mark.end, tenantDeleted, boundary, files };
 }
 
-async function run(cluster, barriers, parser, forwarded) {
+export function requireTenantDeleted(outcome) {
+  assert.deepEqual(outcome, { status: 404, code: 'ROUTE_NOT_FOUND', dispatched: false, retryable: false });
+}
+
+async function run(cluster, barriers, parser, mode) {
+  const wholeTenant = mode === '--tenant';
+  const forwarded = wholeTenant || mode === '--forwarded';
   const command = async (operation, cleanup = false) => JSON.parse(await cluster.compose([
     'exec', '-T', 'partner-relay', 'node', '/combined-partner-relay.mjs', operation,
   ], { cleanup, timeout: 20000 }));
@@ -100,7 +115,8 @@ async function run(cluster, barriers, parser, forwarded) {
   const request = await gate.reached;
   assert.ok(peers.includes(request.node));
   let release;
-  const refused = await book.remove(async () => {
+  const remove = wholeTenant ? book.removeTenant : book.remove;
+  const refused = await remove(async () => {
     gate.release();
     await waiting;
     release = await command('release');
@@ -111,16 +127,18 @@ async function run(cluster, barriers, parser, forwarded) {
   assert.ok(!trace.overflow);
   const keys = await oxKeys(parser, trace.events.map(e => e.key), { signal: barriers.signal });
   const evidence = latePartner(trace.events.map((e, i) => ({ ...e, parsed: keys[i].parsed })),
-    release, { ...book, epoch, peers });
+    release, { ...book, epoch, peers, wholeTenant });
   barriers.observe(step, evidence);
   console.log('Late partner upload', { refused, ...evidence });
-  requireDeleted(refused);
+  if (wholeTenant) requireTenantDeleted(refused);
+  else requireDeleted(refused);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const forwarded = process.argv[3] === '--forwarded';
-  assert.ok(process.argv.length === (forwarded ? 4 : 3), 'expected kernel directory and optional --forwarded');
-  const name = forwarded ? 'combined-forwarded' : 'combined-partner';
+  const mode = process.argv[3];
+  const names = new Map([[undefined, 'combined-partner'], ['--forwarded', 'combined-forwarded'],
+    ['--tenant', 'combined-tenant']]);
+  assert.ok(names.has(mode) && process.argv.length <= 4, 'expected --forwarded, --tenant or no option');
   const peer = peerLinkOptions();
   const options = {
     ...peer, composeOverlay: fileURLToPath(new URL('./combined-partner.yml', import.meta.url)),
@@ -132,5 +150,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       durableObjects: { segmentIntervalMs: 1000 },
     }),
   };
-  await runProbe(name, options, (cluster, barriers, parser) => run(cluster, barriers, parser, forwarded));
+  await runProbe(names.get(mode), options, (cluster, barriers, parser) => run(cluster, barriers, parser, mode));
 }

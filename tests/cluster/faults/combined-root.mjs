@@ -65,6 +65,13 @@ export async function deployBook(cluster, tenant, barriers, { forwarded = false 
     barriers.clientResult(step, { status: reply.status });
     return reply;
   };
+  const afterDeletion = async scope => {
+    const reply = await send('after-deletion');
+    const { code, dispatched, retryable } = json(reply, reply.status, 'request after ' + scope + ' deletion');
+    const outcome = { status: reply.status, code, dispatched, retryable };
+    console.log('Deleted ' + scope + ' response', outcome);
+    return outcome;
+  };
   return {
     path, namespaceId, value, node, ingress, id, shard,
     async write(due = null) {
@@ -92,11 +99,24 @@ export async function deployBook(cluster, tenant, barriers, { forwarded = false 
         assert.equal(confirmation.unconfirmed, 0);
       });
       assert.equal((await cluster.api(path, { status: 404 })).code, 'NOT_FOUND');
-      const reply = await send('after-deletion');
-      const { code, dispatched, retryable } = json(reply, reply.status, 'request after class deletion');
-      const outcome = { status: reply.status, code, dispatched, retryable };
-      console.log('Deleted class response', outcome);
-      return outcome;
+      return afterDeletion('class');
+    },
+    async removeTenant(afterMark) {
+      const result = await cluster.api(tenant.path, { method: 'DELETE' });
+      assert.equal(result.tenant, tenant.name);
+      assert.equal(result.deleted, true);
+      await afterMark();
+      // A tenant removal has no writer receipt. Wait for the installed
+      // views to disappear without warming any of them by probing a route.
+      await eventually('tenant withdrawn on every node', async () => {
+        for (const name of cluster.nodes) {
+          const state = await cluster.state(name);
+          assert.equal(state.deployment.watchConnected, true);
+          requireCold(state, [tenant.name]);
+        }
+      });
+      assert.equal((await cluster.api(tenant.path, { status: 404 })).code, 'TENANT_NOT_FOUND');
+      return afterDeletion('tenant');
     },
   };
 }

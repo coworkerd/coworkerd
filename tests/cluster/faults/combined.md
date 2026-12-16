@@ -40,6 +40,7 @@ node tests/cluster/faults/combined-alarm.mjs "$kernel" --publish-only
 node tests/cluster/faults/combined-alarm.mjs "$kernel" --published
 node tests/cluster/faults/combined-partner.mjs "$kernel"
 node tests/cluster/faults/combined-partner.mjs "$kernel" --forwarded
+node tests/cluster/faults/combined-partner.mjs "$kernel" --tenant
 ```
 
 * The alarm probe checks the owner's locator before the start and the
@@ -55,11 +56,15 @@ node tests/cluster/faults/combined-partner.mjs "$kernel" --forwarded
   default run enters at the owner. With `--forwarded` it restarts the
   destination and waits for both peers to see the new epoch. The write
   and read enter at the same non-owner. The destination must start cold
-  and load the tenant. Both modes require the locator and start at the
-  predicted owner. The peer fixture checks both other nodes' bucket
-  reads, heartbeats and membership. Separate listeners
-  identify the issuer of each PUT. The proxy refuses owner small logs
-  for the chosen root and holds partner small logs before forwarding. At least one of those files must land
+  and load the tenant. The `--tenant` case uses the same forwarded
+  setup and deletes the entire tenant. It requires the namespace mark
+  followed by the permanent tenant mark before release, withdrawal on
+  every node, then a definitive route miss without dispatch or retry.
+  All modes require the locator and start at the predicted owner. The
+  peer fixture checks both other nodes' bucket reads, heartbeats and
+  membership. Separate listeners identify the issuer of each PUT. The
+  proxy refuses owner small logs for the chosen root and holds partner
+  small logs before forwarding. At least one of those files must land
   after the namespace mark. A conflict alone cannot prove this. New
   publication under the deleted namespace fails the check. The observation
   ends after the post-deletion client response and a fresh peer sample.
