@@ -1,5 +1,8 @@
+target_sources(coworkerd-node PRIVATE node/data/owner-publication.c++)
+target_sources(coworkerd-durable-channel-test PRIVATE node/data/owner-publication.c++)
+
 add_executable(coworkerd-data-owner-publication-test EXCLUDE_FROM_ALL
-  node/data/owner-publication-test.c++ node/data/facet-registry.c++
+  node/data/owner-publication-test.c++ node/data/owner-publication.c++ node/data/facet-registry.c++
   node/data/writer-admission.c++ node/data/owner-log.c++ node/data/commit-guard.c++
   node/data/uploader.c++ node/data/upload-pruning.c++
   "${GENERATED_DIR}/peer-messages.capnp.h")

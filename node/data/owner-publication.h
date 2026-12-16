@@ -3,6 +3,7 @@
 #include "bucket-history.h"
 #include "bucket-open.h"
 #include "facet-registry.h"
+#include "replay-job.h"
 
 namespace coworkerd::data {
 
@@ -20,6 +21,44 @@ struct LiveFacet {
 struct PublicationPoint {
   PageBoundary image;
   uint64_t checksum;
+};
+
+struct OwnerCoverage;
+struct OwnerEvidence;
+
+// One per open on LOG. Feed only verified file-worker replies and
+// successful RECORD completions. Neither producer waits for a cache hit.
+class PublicationReceipts final: private kj::TaskSet::ErrorHandler {
+public:
+  using Lookup = std::function<kj::Promise<ObjectListingPage>(std::string)>;
+  PublicationReceipts(const VerifiedHistory&, Term serving, state::Bucket, Member,
+      std::weak_ptr<const Member> epoch, std::function<bool()> current, Lookup, RunReplay);
+  KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
+
+  void published(const OwnerCoverage&, const OwnerEvidence&);
+  void recorded(WalCursor, PublicationPoint);
+  // Stop both producers first. Losing the drain waiter does not abandon
+  // the worker. A retry joins it, and destruction revokes its attempt.
+  kj::Promise<void> drain();
+
+private:
+  Database db;
+  CachedPosition scope;
+  std::weak_ptr<const Member> epoch;
+  std::function<bool()> current;
+  Lookup lookup;
+  RunReplay run;
+  uint64_t base;
+  std::optional<FileKey> accepted;
+  std::optional<WalCursor> cursor;
+  uint32_t pages = 0;
+  bool closing = false, running = false;
+  kj::TaskSet tasks{*this};
+  std::shared_ptr<const Database> attempt;
+
+  void changed();
+  kj::Promise<void> verify();
+  void taskFailed(kj::Exception&&) override;
 };
 
 struct PublicationHooks {
