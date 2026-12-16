@@ -81,7 +81,8 @@ after GitHub creates the draft, inspect the draft before retrying.
 
 ## CI and local unit tests
 
-The `CI` workflow runs on every pull request and on pushes to `main`, on GitHub-hosted Ubuntu 24.04 x86_64
+The `CI` workflow runs on pushes to `main` and, for a pull request, when a run is asked for with the `run-ci` label
+([Asking for the hosted run](#asking-for-the-hosted-run)), on GitHub-hosted Ubuntu 24.04 x86_64
 and macOS 26 arm64 runners. The required **`Build and unit tests (linux-x86_64)`** check waits for
 the Linux build, unit tests and every [cluster integration shard](tests/cluster/README.md). The shards start when
 a build job of their own has uploaded the daemons; they do not wait for the unit tests.
@@ -213,11 +214,14 @@ runner to check all cases, one case or a shard on Linux.
 
 ## What to test before a review
 
-Every pull request gets the full run from the hosted checks: the build, the unit and component tests and all cluster
-shards, on its merge with `main`. What an author is asked to add to that is small on purpose.
+The hosted checks are the build, the unit and component tests and all cluster shards, on the pull request's merge
+with its base branch. They run on request, not on a push: one run when the pull request is about to merge
+([Asking for the hosted run](#asking-for-the-hosted-run)). A review does not wait for them. Until then a change is
+built and tested on its author's machine, and what is asked for there is small on purpose.
 
 Asked for:
 
+- **Before a push**: the targets the change touches build, and their unit and component tests pass.
 - **A new cluster case** passes ten times in a row, run by its name
   (`node tests/cluster/run.mjs "$kernel" <case>`; the runner gives each node its two-CPU quota).
 - **A change to an existing cluster case, or to the code a case is there for**: ten runs of the cases it touches.
@@ -233,13 +237,30 @@ request or the issue.
 
 Not asked for:
 
-- A local run of the whole cluster suite. The hosted shards do that in parallel on every push.
+- A local run of the whole cluster suite. The hosted shards do that in parallel in the run before the merge.
 - More than ten repeats, repeats of cases the change does not touch, or a mutation check for every step of a change.
 - Records of the host, hashes of the source or of built files, or archives of test output.
 - Measurements, unless the issue asks for one. A reading an issue asks for is taken once, with its commands beside it.
 
 Open the pull request as a draft as soon as there is something to read. A question is settled sooner on a draft than
 after a long local run.
+
+### Asking for the hosted run
+
+Adding the `run-ci` label to a pull request starts one run on its current head, and the run takes the label off
+again:
+
+```sh
+gh pr edit <number> --add-label run-ci
+```
+
+- A maintainer adds it when a review says the pull request can merge, and merges on a green run of that head. A push
+  after that needs a new run.
+- An author adds it when the work cannot go on without the Linux or cluster result, for example when a unit of a long
+  draft is settled. Say in the pull request what the run is for. Do not ask for one after each push: all pull requests
+  share the hosted machines, and a full run takes about three hours of them.
+- For a pull request from a fork a maintainer adds the label. The run cannot take it off there, so the maintainer
+  removes it before asking again.
 
 ## Taking an issue
 

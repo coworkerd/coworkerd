@@ -923,6 +923,9 @@ void survivingCut() {
   reject([&] { s.source.firstOpen(s.writer, {}, plan); });
   // A pruned cut does not transfer its authority to the older visible head.
   plan.cutChain = {{File::CUT, 1, 1, first}};
+  auto uncovered = plan;
+  uncovered.snapshot.reset();
+  reject([&] { s.source.firstOpen(s.writer, {}, uncovered); });
   s.source.firstOpen(s.writer, {}, plan);
   expect(s.source.cutAnswered(db, term) && s.source.cutAnswered(db, prior) &&
       !s.source.cutAnswered(db, first), "replaced the answered cut with the visible head");
@@ -1759,6 +1762,86 @@ void pendingFlush(kj::WaitScope& wait) {
   switchWriter(s, writer, answers, wait);
 }
 
+// Evict the publisher but keep the same shard grant. The snapshot
+// replaces the listed cut, never the holder's original answer.
+void prunedOpening(kj::WaitScope& wait) {
+  const Term prior{WRITE_GENERATION, 2};
+  const File answered{File::CUT, 4, 4, term, prior};
+  const File snapshot{File::SNAPSHOT, 1, 8, term};
+  {
+    Stream boundary(4, answered);
+    ReadPlan exact{};
+    exact.through = 4;
+    exact.snapshot = File{File::SNAPSHOT, 1, 4, term};
+    boundary.source.firstOpen(boundary.writer, {}, exact);
+    expect(boundary.source.cutAnswered(db, term), "snapshot ending at the cut did not cover it");
+  }
+  Stream s(8, answered);
+  auto recovered = [&](bool before) {
+    std::vector<ListedObject> capture{{key(FileKey{db, snapshot}), 0, "\"snapshot\"", 800}};
+    if (before) capture.push_back({key(FileKey{db, answered})});
+    std::ranges::sort(capture, {}, &ListedObject::key);
+    return std::get<VerifiedHistory>(VerifiedHistory::resolve(db, capture, [&](const FileKey& file, auto&) {
+      expect(file.file == snapshot, "unexpected reopened file");
+      auto sum = s.recovered.checksum;
+      return AppliedFile{{true, 0, sum, sum}, 512, 0, 0};
+    }));
+  };
+  {
+    auto original = recovered(true);
+    OwnerPublication first{db, record, binding, s.recovered, s.holder, s.owner, s.disk, s.disk.hooks()};
+    first.firstOpen(s.writer, {}, original.plan());
+    expect(s.writer.cuts == std::vector{answered}, "missing original answer");
+  }
+  auto image = recovered(false);
+  const auto& plan = image.plan();
+  expect(plan.cutChain.empty() && plan.snapshot == snapshot && plan.through == 8, "cut still listed");
+  auto hooks = s.disk.hooks();
+  hooks.point = {};
+  OwnerPublication source{db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks};
+  Answers answers;
+  ConditionalStore store(answers);
+  UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 696};
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  auto invalid = [&](ReadPlan candidate) {
+    reject([&] { source.firstOpen(writer, {}, candidate); });
+    expect(!source.cutAnswered(db, term), "invalid plan opened the publisher");
+  };
+  auto candidate = plan;
+  candidate.snapshot.reset();
+  invalid(candidate);
+  candidate.snapshot = snapshot;
+  candidate.snapshot->term = prior;
+  invalid(candidate);
+  candidate.snapshot->term = {WRITE_GENERATION, 4};
+  invalid(candidate);
+  candidate.snapshot = snapshot;
+  candidate.snapshot->end = 3;
+  invalid(candidate);
+  candidate.snapshot->end = 9;
+  invalid(candidate);
+  candidate.snapshot = snapshot;
+  candidate.cutChain = {{File::CUT, 5, 5, term, prior}};
+  invalid(candidate);
+  candidate.cutChain = {{File::CUT, 9, 9, {WRITE_GENERATION, 4}, term}};
+  invalid(candidate);
+  source.firstOpen(writer, {}, plan);
+  expect(source.cutAnswered(db, term) && s.holder.answeredCut(db) == answered &&
+      !source.prefixInBucket(db, term, 8), "snapshot changed the answer or bypassed registration");
+  auto next = s.append(1);
+  s.disk.flushes.at(0)->fulfill();
+  expect(next.wait(wait) == Confirmation::CONFIRMED && source.chainChecksum(db, 8) == s.recovered.checksum,
+      "missing snapshot predecessor");
+  s.owner.stopConfirming();
+  auto drain = source.drain(writer, 9);
+  FileKey ninth{db, {File::SMALL_LOG, 9, 9, term}};
+  expect(!drain.poll(wait) && answers.sent == std::vector{ninth}, "reopen republished the prefix");
+  answers.first.fulfiller->fulfill();
+  drain.wait(wait);
+  expect(s.owner.drained() && source.prefixInBucket(db, term, 9) && s.holder.answeredCut(db) == answered,
+      "commit after snapshot did not drain");
+}
+
 // Like the live writer, supply no historical index. A split must use
 // the accepted first log's endpoint after the owner retires that row.
 void splitPredecessor(kj::WaitScope& wait) {
@@ -1829,6 +1912,7 @@ int main() {
   obsoleteLookup(wait);
   reopen();
   survivingCut();
+  prunedOpening(wait);
   released(wait);
   listedSnapshot(wait);
   liveUploads(wait);
