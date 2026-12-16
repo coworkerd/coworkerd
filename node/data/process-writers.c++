@@ -5,14 +5,18 @@
 
 namespace coworkerd::data {
 namespace {
-constexpr uint32_t REVISION = 4;
+constexpr uint32_t REVISION = 5;
 // ThreadedWalLog distinguishes this from a precommit refusal. A timed
 // out request can still be published by the original owner.
 constexpr uint8_t ACK_TIMEOUT = 255;
 enum class Action: uint8_t {
   SELECT = 1, PAGES, VERIFIED, ATTACH, PROPOSE, COMMITTED, ROLLED_BACK,
-  RECOVERY_REQUIRED, RECORD
+  RECOVERY_REQUIRED, RECORD, DELETE_FACET, BEGIN_CLEAR, PROPOSE_CLEAR, CANCEL_CLEAR
 };
+
+bool proposalAction(Action op) {
+  return op == Action::PROPOSE || op == Action::PROPOSE_CLEAR;
+}
 
 struct Input {
   std::string_view rest;
@@ -70,6 +74,13 @@ struct ProcessWriters::Slot {
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false, unconfirmed = false;
   bool openingFacet = false;
+  struct Clear {
+    uint64_t ticket;
+    FinishClear finish;
+    std::optional<WriteAttempt> attempt;
+    uint64_t through = 0;
+  };
+  std::optional<Clear> clear;
   kj::Own<WriterFrames> receiver;
 
   Slot(WriterRoute route, NodeImage image, OwnerWrites& writes, SizeHistory& history,
@@ -142,11 +153,16 @@ struct ProcessWriters::Slot {
     using Result = admission::Action;
     KJ_REQUIRE(receiver.get() && !closed);
     WriteAttempt attempt{in.id(), in.id()};
-    if (action == Action::PROPOSE) {
+    if (proposalAction(action)) {
       KernelWrite offer{database(), attempt, in.word(), in.word(), in.word(), in.word(), in.word()};
       auto alarm = in.byte();
       KJ_REQUIRE(alarm <= 1, "invalid proposal alarm flag");
       if (alarm) offer.alarmDueUnixMs = in.id();
+      if (action == Action::PROPOSE_CLEAR) {
+        KJ_REQUIRE(clear.has_value() && !clear->attempt && in.id() == clear->ticket, "foreign clear proposal");
+      } else {
+        KJ_REQUIRE(!clear || clear->attempt, "clear proposal missing its ticket");
+      }
       in.end();
       if (unconfirmed) return status(admission::Answer::REFUSED);
       if (beforeProposal) beforeProposal();
@@ -156,12 +172,19 @@ struct ProcessWriters::Slot {
       // the same log-loop turn, before emitting the only grant.
       result = gate.answer(Result::LIVE, attempt, image.writerCurrent());
       if (result != admission::Answer::ACCEPT) gate.answer(Result::ROLLED_BACK, attempt, false);
+      else if (action == Action::PROPOSE_CLEAR) clear->attempt = attempt;
       return status(result);
     }
     in.end();
     queuedGrant.reset();  // An explicit settlement never proves a skipped reply.
     switch (action) {
-      case Action::COMMITTED: return status(gate.answer(Result::COMMITTED, attempt, false));
+      case Action::COMMITTED: {
+        auto result = gate.answer(Result::COMMITTED, attempt, false);
+        // Settlement advances the size history in this turn. Keep the
+        // exact position even if later proposals share the frames batch.
+        if (clear && clear->attempt == attempt) clear->through = history.current().through;
+        return status(result);
+      }
       case Action::ROLLED_BACK: return status(gate.answer(Result::ROLLED_BACK, attempt, false));
       case Action::RECOVERY_REQUIRED: return status(gate.answer(Result::RECOVERY_REQUIRED, attempt, false));
       default: KJ_FAIL_REQUIRE("unknown WAL action");
@@ -275,7 +298,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     }
     // The grant is no longer provably unsent from this line on. Even
     // synchronous failure of write() cannot put it back in the queue.
-    if (authority && reply[0] == 9 && reply[17] == char(Action::PROPOSE))
+    if (authority && reply[0] == 9 && proposalAction(static_cast<Action>(reply[17])))
       authority->queuedGrant.reset();
     try {
       co_await io.wrap(socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes()));
@@ -387,7 +410,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           Input action{std::string_view(body).substr(9)};
           binding = action.id();
           auto op = static_cast<Action>(action.byte());
-          if (op == Action::PROPOSE) proposal = WriteAttempt{action.id(), action.id()};
+          if (proposalAction(op)) proposal = WriteAttempt{action.id(), action.id()};
           if (op == Action::SELECT) {
             if (ended || broken) continue;
             KJ_REQUIRE(!draining, "writer channel is closing");
@@ -398,7 +421,9 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
             if (slot.open) {
               auto& lane = deliveries[slot.open];
               KJ_REQUIRE(!lane.closing && !lane.recording, "outstanding writer barrier");
-              if (op == Action::RECORD) {
+              // A descendant may be finishing its own CLOSE on this
+              // connection. Only serialize the requesting parent's lane.
+              if (op == Action::RECORD || op == Action::DELETE_FACET || op == Action::BEGIN_CLEAR) {
                 lane.recording = true;
                 lane.tail = deliver(lane.tail.addBranch(), lane, slot, 0, std::move(body), deadline()).fork();
                 tasks.add(lane.tail.addBranch());
@@ -643,6 +668,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     } else {
       auto& slot = *bindings.at(binding);
       KJ_REQUIRE(!slot.closed && id > slot.last, "replayed WAL binding action");
+      auto previous = slot.last;
       slot.last = id;
       switch (action) {
         case Action::PAGES: slot.verifyPages(in); break;
@@ -668,7 +694,56 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           KJ_REQUIRE(ready() && slot.image.writerCurrent());
           break;
         }
-        case Action::PROPOSE: out.bytes.back() = char(slot.admit(action, in)); break;
+        case Action::DELETE_FACET:
+        case Action::BEGIN_CLEAR: {
+          KJ_REQUIRE(slot.receiver.get() && !slot.gate.pending(), "unattached facet operation");
+          std::string name;
+          uint64_t ticket = 0;
+          if (action == Action::DELETE_FACET) name = in.text();
+          else {
+            ticket = in.id();
+            KJ_REQUIRE(ticket > previous && ticket < id, "invalid clear ticket");
+          }
+          in.end();
+          if (slot.openingFacet || slot.clear || slot.unconfirmed || !slot.image.writerCurrent()) {
+            out.bytes.back() = 1;
+            break;
+          }
+          slot.openingFacet = true;
+          KJ_DEFER(slot.openingFacet = false);
+          try {
+            if (ticket) {
+              KJ_REQUIRE(bool(slot.reports.beginClear));
+              auto finish = co_await slot.reports.beginClear();
+              KJ_REQUIRE(bool(finish));
+              slot.clear.emplace(Slot::Clear{ticket, std::move(finish), {}});
+            } else {
+              KJ_REQUIRE(bool(slot.reports.deleteFacet));
+              co_await slot.reports.deleteFacet(std::move(name));
+            }
+            KJ_REQUIRE(ready() && !slot.closed && !slot.unconfirmed && slot.image.writerCurrent());
+          } catch (const kj::Exception&) {
+            out.bytes.back() = 1;
+          }
+          break;
+        }
+        case Action::CANCEL_CLEAR:
+          KJ_REQUIRE(slot.clear.has_value() && !slot.clear->attempt && in.id() == slot.clear->ticket);
+          in.end();
+          co_await slot.clear->finish(false);
+          slot.clear.reset();
+          out.bytes.clear();
+          break;
+        case Action::PROPOSE:
+        case Action::PROPOSE_CLEAR: out.bytes.back() = char(slot.admit(action, in)); break;
+        case Action::ROLLED_BACK:
+          slot.admit(action, in);
+          if (slot.clear && slot.clear->attempt && !slot.clear->through) {
+            co_await slot.clear->finish(false);
+            slot.clear.reset();
+          }
+          out.bytes.clear();
+          break;
         default:
           // Settlement is ordered before any following FRAMES and
           // carries no reply. A lost connection keeps the original hold.
@@ -701,8 +776,20 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
   } else if (type == 2) {
     auto& slot = *opens.at(id);
     KJ_REQUIRE(slot.receiver.get() && !slot.closed);
+    auto before = slot.receiver->position();
     auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
     if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) slot.unconfirmed = true;
+    if (!slot.unconfirmed && slot.clear && slot.clear->through > before &&
+        slot.clear->through <= slot.receiver->position()) {
+      // A clear is an ordinary confirmed commit. Only this delivery may
+      // finish its saved subtree, before this or a later ACK can escape.
+      try {
+        co_await slot.clear->finish(true);
+        slot.clear.reset();
+      } catch (const kj::Exception&) {
+        slot.unconfirmed = true;
+      }
+    }
     out.byte(1);
     out.id(request);
     out.byte(slot.unconfirmed ? ACK_TIMEOUT : 0);

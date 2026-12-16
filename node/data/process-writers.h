@@ -27,6 +27,9 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(ProcessWriters);
   // The child reports state for an attached root. The registered
   // opening supplies the tenant and both epochs to the control loop.
+  // A single operation captured by the verified parent. False returns
+  // a definitely unused hold. True waits for every permanent mark.
+  using FinishClear = std::function<kj::Promise<void>(bool)>;
   struct Reports {
     std::function<void(uint64_t)> alarm;
     std::function<void(std::string_view)> reset;
@@ -36,6 +39,8 @@ public:
     // The selected parent, never the child, supplies the durable identity.
     std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
     std::function<void()> beginMaintenance;
+    std::function<kj::Promise<void>(std::string)> deleteFacet;
+    std::function<kj::Promise<FinishClear>()> beginClear;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,

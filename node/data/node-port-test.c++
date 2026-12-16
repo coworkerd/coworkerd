@@ -752,7 +752,7 @@ std::string little(uint64_t value, size_t width) {
 void processExit(kj::AsyncIoContext& io) {
   auto& wait = io.waitScope;
   auto& timer = io.provider->getTimer();
-  auto header = little(25, 4) + little(1, 1) + little(123, 4) + little(11, 8) + little(4, 4) + little(7, 8);
+  auto header = little(25, 4) + little(1, 1) + little(123, 4) + little(11, 8) + little(5, 4) + little(7, 8);
   for (size_t split: {0, 5, 13, 20, 28}) {
     int fd[2];
     KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
@@ -815,14 +815,14 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
     channel.ended(previous).wait(wait);
     channel.drain(previous).wait(wait);
     auto greeting = little(25, 4) + little(1, 1) + little(generation == 3 ? 122 : 123, 4) +
-        little(11, 8) + little(4, 4) + little(generation == 4 ? 3 : generation, 8);
+        little(11, 8) + little(5, 4) + little(generation == 4 ? 3 : generation, 8);
     caller->write(kj::arrayPtr(greeting.data(), greeting.size()).asBytes()).wait(wait);
     char reply[17];
     auto read = caller->tryRead(reply, sizeof(reply), sizeof(reply));
     if (generation == 5) {
       KJ_REQUIRE(timer.timeoutAfter(kj::SECONDS, kj::mv(read)).wait(wait) == sizeof(reply) &&
           std::string_view(reply, sizeof(reply)) ==
-          little(13, 4) + little(5, 1) + little(4, 4) + little(generation, 8));
+          little(13, 4) + little(5, 1) + little(5, 4) + little(generation, 8));
       auto drained = channel.drain(name);
       timer.timeoutAfter(kj::SECONDS, kj::mv(drained)).wait(wait);
       KJ_REQUIRE(place().notReady);
@@ -853,7 +853,7 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
 }
 
 void processHello(kj::WaitScope& wait) {
-  auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(4, 4) + little(7, 8);
+  auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(5, 4) + little(7, 8);
   for (auto index: {0, 1, 13, 17, 24, 25}) {
     ProcessWriters process(123, 7);
     auto wrong = hello;
@@ -872,7 +872,7 @@ void processHello(kj::WaitScope& wait) {
     char reply[17];
     pipe.ends[0]->read(kj::arrayPtr(reply, sizeof(reply)).asBytes()).wait(wait);
     KJ_REQUIRE(std::string_view(reply, sizeof(reply)) ==
-        little(13, 4) + little(5, 1) + little(4, 4) + little(7, 8));
+        little(13, 4) + little(5, 1) + little(5, 4) + little(7, 8));
     if (!valid) {
       // A length or unknown open must fail on the header alone, even
       // if the peer never closes its end or supplies the body.
@@ -891,11 +891,11 @@ void processHello(kj::WaitScope& wait) {
   exchange(4 * (2 + UINT16_MAX) + 129, 12, false);
   exchange(1024, 2, false);
   ProcessWriters previous(123, 7);
-  auto old = little(1, 1) + little(123, 4) + little(11, 8) + little(3, 4) + little(7, 8);
+  auto old = little(1, 1) + little(123, 4) + little(11, 8) + little(4, 4) + little(7, 8);
   refused(previous.receive(old, 10).ignoreResult(), wait);
   KJ_REQUIRE(!previous.ready());
   ProcessWriters process(123, 7);
-  KJ_REQUIRE(process.receive(hello, 10).wait(wait) == little(5, 1) + little(4, 4) + little(7, 8));
+  KJ_REQUIRE(process.receive(hello, 10).wait(wait) == little(5, 1) + little(5, 4) + little(7, 8));
   KJ_REQUIRE(process.ready());
   KJ_REQUIRE(kj::runCatchingExceptions([&] { process.receive(hello, 10).wait(wait); }) != kj::none);
   KJ_REQUIRE(!process.ready());
@@ -909,7 +909,7 @@ void wrongDispatch(kj::WaitScope& wait, const WriterRoute& route, NodeImage& ima
     std::string_view test = change;
     if (test != "missing") process.registerWriter(route, image, guard.writes,
         guard.history, guard.sizes, owner.owner());
-    auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(4, 4) + little(7, 8);
+    auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(5, 4) + little(7, 8);
     KJ_REQUIRE(process.receive(hello, 10).wait(wait).size() == 13);
     auto registration = little(12, 1) + little(2, 8) + little(1, 8) + little(1, 1) +
         text(route.objectName) + text(test == "namespace" ? "foreign" : route.uniqueKey) +
@@ -971,12 +971,12 @@ struct EmptyWriter {
     peer = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[1]));
     KJ_REQUIRE(channel.launch("empty-" + std::to_string(generation), generation, 123, kj::OwnFd(fd[0])) == "3");
     auto hello = little(25, 4) + little(1, 1) + little(123, 4) + little(11, 8) +
-        little(4, 4) + little(generation, 8);
+        little(5, 4) + little(generation, 8);
     peer->write(kj::arrayPtr(hello.data(), hello.size()).asBytes()).wait(io.waitScope);
     char reply[17];
     peer->read(kj::arrayPtr(reply, sizeof(reply)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(std::string_view(reply, sizeof(reply)) ==
-        little(13, 4) + little(5, 1) + little(4, 4) + little(generation, 8));
+        little(13, 4) + little(5, 1) + little(5, 4) + little(generation, 8));
   }
 
   // Finish the empty open. Stop reading before the ATTACH reply, leaving

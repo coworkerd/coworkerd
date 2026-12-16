@@ -563,7 +563,7 @@ The fixture registers a root after opening it on the selected term. It
 rejects an absent registration, a different namespace, storage id, facet
 name or parent, a repeated selection, an early attach and a foreign
 binding. None may consume the real slot. The real child negotiates
-revision 4, receives the empty selection and attaches one shipper.
+revision 5, receives the empty selection and attaches one shipper.
 Creating a table and inserting a row use one admission reply each.
 The settlement precedes FRAMES without waiting for another reply.
 Require two frame confirmations, then a durable WAL receipt and its
@@ -606,7 +606,7 @@ Pass `dispatch` after the descriptor to the fixture child. Give it a
 private stdin pipe and add these callbacks to `writerSockets.process`.
 Use a bounded outer timeout.
 
-- `waitForReady()` consumes the child's `ready` line after revision 4
+- `waitForReady()` consumes the child's `ready` line after revision 5
   negotiation. The node uses the same launch callback as the process
   pool, with the actual pid, generation and inherited socket supplied
   by the fixture. Only after READY does this fixture request service.
@@ -648,7 +648,15 @@ before drain. Observe the successful hint PUT before the first small-log
 PUT. Expect only the setter's hint and a [1,2] log. After replay check
 `_cf_METADATA` key 1 for 1234000000 nanoseconds or NULL respectively.
 
-The private child binding rejects revision 3 at HELLO. Revision 4 adds a
+The private child binding rejects revision 4 at HELLO. Revision 5 sends
+DELETE_FACET (10) with the exact child name on the attached parent.
+BEGIN_CLEAR (11) holds the subtree before SQLite mutates it. Its little-endian
+u64 ticket follows the ordinary proposal fields on PROPOSE_CLEAR (12).
+CANCEL_CLEAR (13) returns an unused ticket without a reply. After admission
+the matching SQLite attempt settles it. The FRAMES reply waits for both
+the original commit and all required permanent marks.
+
+Both proposal kinds carry the revision 4 alarm fields. There is a
 one-byte presence flag to PROPOSE, then a little-endian u64 Unix time in
 milliseconds only for an alarm setter. Zero is a valid time. A post-ACK
 live report can be lost and cannot substitute for this commit field.
