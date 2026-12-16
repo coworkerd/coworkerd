@@ -1509,6 +1509,13 @@ underscores, excluding `.` and `..`. A generated control-plane id uses
 32 lowercase hexadecimal digits. Ordinary starts stay below the limit.
 A descriptive id made from a long host and process name can reach it.
 
+The control plane keeps the address reader's limits of 16 KiB for the
+complete record, 128 bytes for the instance and 64 addresses of up to
+255 bytes each. A host with many network interfaces can fill the address
+list. A long host name followed by the process id can fill the instance
+field. Numeric IP addresses and an empty feature list normally leave
+most of the record budget free.
+
 ## 13. What is policy
 
 These can change without touching existing objects: how often a node reads the change list and rechecks its
