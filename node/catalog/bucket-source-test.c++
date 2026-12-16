@@ -3733,8 +3733,7 @@ void policySources(kj::WaitScope& wait) {
     bool trialCurrent(const PendingPlacement&) const override { KJ_UNREACHABLE; }
     kj::Promise<bool> verifyTrial(const PendingPlacement&) override { KJ_UNREACHABLE; }
     kj::Promise<Received> receive(std::string, SharedVersionPins) override { KJ_UNREACHABLE; }
-    kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
-        kj::HttpService::Response&, double) override { KJ_UNREACHABLE; }
+    kj::Promise<Resolution> resolve(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&, double) override { KJ_UNREACHABLE; }
   } probe;
   probe.parent = std::make_shared<RequestLease>(nested.timer);
   auto run = [&](auto caller) {
