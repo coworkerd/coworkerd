@@ -201,6 +201,18 @@ Lowering an asset limit leaves retained packages readable. Directory counts must
 JSON reader's binary64 numbers exactly. The reader rejects a count that would round to a different integer
 and an asset total that would overflow 64 bits.
 
+The key of a `current` hint supplies the tenant or hostname. The API, tool and catalog use one codec.
+
+| Hint | Fields |
+| --- | --- |
+| `tenants/<tenant id>/current` | Numeric `format` 1, `revision` as a positive decimal string without padding, below 2^64 |
+| `hostnames/<hostname>/current` | Numeric `format` 1, `sequence` as a positive decimal string without padding, below 2^64 |
+
+Compare the version by exact decimal value. Both `1.0` and `1e0` equal 1. Readers ignore unknown
+fields even when repeated. A repeated known field, an unknown version or the old numeric `rev`
+shape makes the hint unusable. As with a missing or oversized hint, list the whole directory
+for that tenant or hostname under section 5. An unknown hint version never stops that read.
+
 The sealed byte quota counts nonce, ciphertext and tag before base64. Each decoded text field holds
 at most 536,870,910 bytes. The base64 encoder has a signed 32-bit length. Its output must also fit one
 text field. With a 16-byte tag and four characters per group of up to three bytes, this allows at most
@@ -297,7 +309,8 @@ refusal with a correctly configured read budget.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
-6. A reader that meets a `format` number it does not know, or a registered must-understand feature it does not
+6. Except for the `current` hints in section 4.1, a reader that meets an unknown `format` number
+   or a registered must-understand feature it does not
    know, stops (section 11). A change-list entry has its own version and follows section 7.1.
    Read-only clients ignore unknown fields, even when repeated. A second
    occurrence of a known field is invalid. For example, repeating an unknown
@@ -306,6 +319,12 @@ refusal with a correctly configured read budget.
    The reserved field `operationId` is an exception to the unknown-field
    rule and is rejected outside Restore in defined manifest records (4.1).
    The stricter rule for hash-addressed objects still applies (4.1).
+
+   For example, commit revision 8, then let a delayed writer set `current`
+   to `{"format":1,"revision":"7"}`. Listing after 7 finds 8. If the hint
+   instead has an unknown version, list from the start and still find 8.
+   The same applies to hostname claims with `"sequence":"7"`. If revision
+   or claim 8 itself has an unknown format, stop. Never fall back to 7.
 7. The periodic sweep of unregistered namespaces lists both objects and unfinished multipart uploads
    under `do/`, including prefixes visible only in the upload listing. It checks each item's age using
    its own listing page's store time and its modification or upload initiation time. Only after the
@@ -470,6 +489,14 @@ The hostname and sequence come from the key. The claim body has these JSON field
    extra announcement even if the previous add finished both writes. A new
    publication takes a new position under section 7.1. A retry of an outstanding
    publication keeps its position.
+
+   A PATCH that supplies the same set of hostnames repeats the add for
+   each name in the set. For example, let the claim for H succeed, then
+   stop before writing its hint or after writing it but before announcing H.
+   On the identical PATCH, verify the pair and finish publication in either
+   case. An unchanged manifest alone cannot establish success. A PATCH that
+   omits the hostname field makes no such request.
+
    The default hostname itself cannot be claimed.
 
 Ownership follows section 5, rule 3. A delayed claim whose pair has been removed grants no ownership.
