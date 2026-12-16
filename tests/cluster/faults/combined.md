@@ -44,8 +44,12 @@ node tests/cluster/faults/combined-partner.mjs "$kernel" --tenant
 ```
 
 * The alarm probe checks the owner's locator before the start and the
-  exact alarm hint before every file covering its commit. After restart
-  only process state, logs and the relay are observed. The first routed
+  exact alarm hint before every file covering its commit. The relay
+  records a boundary while the node is stopped, so an upload during
+  recovery is distinguishable from a hint published before shutdown.
+  The same node must open the original shard with a new member epoch
+  and higher term. After restart only process state, logs and the relay
+  are observed. The first routed
   read occurs after the matching alarm fires and must return the written
   value and the effect of firing it. The default run restarts directly.
   The `--publish-only` control rotates the durable process and performs

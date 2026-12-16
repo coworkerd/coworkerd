@@ -137,9 +137,15 @@ export function requireCold(state, tenants) {
   for (const tenant of tenants) assert.ok(!residents.includes(tenant), 'already resident ' + tenant);
 }
 
-export async function restartCold(cluster, barriers, tenants, node = cluster.nodes[0]) {
+export async function restartCold(cluster, barriers, tenants, node = cluster.nodes[0], whileStopped) {
   const before = await cluster.state(node);
-  await cluster.compose(['restart', '-t', '45', node], { timeout: 90000 });
+  if (whileStopped) {
+    await cluster.compose(['stop', '-t', '45', node], { timeout: 90000 });
+    await whileStopped();
+    await cluster.compose(['start', node], { timeout: 90000 });
+  } else {
+    await cluster.compose(['restart', '-t', '45', node], { timeout: 90000 });
+  }
   await cluster.refreshUrl(node);
   const state = await eventually('fresh node and connected watch', async () => {
     const current = await cluster.state(node);
