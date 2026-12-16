@@ -1167,9 +1167,6 @@ private:
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
       std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr,
       const SealPublication* publication = nullptr);
-  kj::Promise<void> snapshotIfDue(std::string objectName);
-  kj::Promise<void> uploadSnapshotPart(std::string namespaceId, std::string objectId, uint64_t sequence,
-      uint32_t facetId, uint64_t part, std::string bytes);
   kj::Promise<void> housekeeping();
   kj::Promise<void> forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before);
   void scheduleIdleCheckpoint(Object& object);
@@ -1293,8 +1290,8 @@ private:
       double startedMs, RebuildRun&, kj::Own<kj::PromiseFulfiller<bool>> localPreparation = {});
   void noteLateTail(const std::string& objectName, const LogRecord& record, uint64_t cutEpoch);
   kj::Promise<void> publishRecovery(std::string objectName, const std::vector<LogRecord>& records);
-  kj::Promise<void> forceRecoverySnapshot(std::string objectName, bool healing = false, bool local = false,
-      std::string staging = {}, std::function<void()> validate = {});
+  kj::Promise<void> forceRecoverySnapshot(std::string objectName, std::string staging = {},
+      std::function<void()> validate = {});
   kj::Promise<void> healLoop();
   kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest, bool reportReadFailure = false);
   class ReplayState;

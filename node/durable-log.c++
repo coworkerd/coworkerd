@@ -2912,7 +2912,6 @@ void DurableLog::onMessage(Channel& channel, std::string_view message) {
       if (facet.loggedNodeEpoch != nodeEpoch || facet.loggedSeq <= appendedSeq) writePosition(*object);
       log("checkpoint", "\"object\":" + quote(objectName) + ",\"facet\":" + std::to_string(facetId) + ",\"frames\":" +
               std::to_string(frames) + ",\"databaseBytes\":\"" + std::to_string(databaseBytes) + "\"");
-      tasks.add(snapshotIfDue(objectName));
       return;
     }
     case FROM_RESET: {
@@ -5442,50 +5441,6 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
         std::to_string(manifest.revision) + "\",\"attempt\":" + std::to_string(attempt ? attempt : MAX_PROOF_ATTEMPTS) +
         ",\"records\":" + std::to_string(held.size() - released.size()));
   checked = proofRead;
-}
-
-// A snapshot: after a checkpoint the database file holds every transaction of the generations before it, so the
-// file is uploaded in parts and the manifest then names it -- the segments it covers are no longer needed.
-kj::Promise<void> DurableLog::snapshotIfDue(std::string objectName) {
-  auto* object = objectOf(objectName);
-  if (object == nullptr || !enabled() || object->state != ObjectState::LOCAL || object->snapshotting ||
-      object->facets.empty()) co_return;
-  const auto now = realClockUnixMs();
-  const bool bySize = object->sinceSnapshotBytes > settings.config.snapshotBytes;
-  const bool byTime = object->snapshotAtUnixMs != 0 && now > object->snapshotAtUnixMs + settings.config.snapshotIntervalMs;
-  if (!bySize && !byTime) co_return;
-  for (const auto& [sequence, flight] : inFlight) {
-    auto record = parsed.find(sequence);
-    if (record != parsed.end() && hostNameOf(record->second) == objectName) co_return;
-  }
-  try {
-    co_await forceRecoverySnapshot(objectName, false, true);
-  } catch (const kj::Exception& error) {
-    ++snapshotFailures;
-    log("snapshot-abandoned", "\"object\":" + quote(objectName) + ",\"error\":" +
-        quote(std::string(error.getDescription().cStr())));
-  }
-}
-
-kj::Promise<void> DurableLog::uploadSnapshotPart(std::string namespaceId, std::string objectId, uint64_t sequence,
-    uint32_t facetId, uint64_t part, std::string bytes) {
-  const auto key = objectSnapshotPartKey(namespaceId, objectId, sequence, facetId, part);
-  auto wait = settings.config.uploadRetryMs;
-  for (uint32_t attempt = 1;; ++attempt) {
-    auto failure = co_await store->create(key, bytes).then([](CreateResult) { return std::string(); })
-                       .catch_([](kj::Exception&& error) { return std::string(error.getDescription().cStr()); });
-    if (failure.empty()) {
-      ++uploads;
-      co_return;
-    }
-    ++uploadFailures;
-    ++snapshotFailures;
-    lastUploadError = failure;
-    KJ_REQUIRE(attempt < 8, "a part of a Durable Object's snapshot could not be uploaded", key.c_str(),
-        failure.c_str());
-    co_await timer.afterDelay(wait * kj::MILLISECONDS);
-    wait = std::min(wait * 2, settings.config.uploadRetryMaxMs);
-  }
 }
 
 // Once a second: the objects nothing has asked for in a while are checkpointed (so their WAL does not stay large),
@@ -8381,13 +8336,14 @@ kj::Promise<void> DurableLog::publishRecovery(std::string objectName, const std:
 
 // A bounded recovery fixes the exact history the object will serve. The
 // existing snapshot shard epoch is its durable cut; no recovery field is added.
-kj::Promise<void> DurableLog::forceRecoverySnapshot(std::string objectName, bool healing, bool local, std::string staging, std::function<void()> validate) {
+kj::Promise<void> DurableLog::forceRecoverySnapshot(std::string objectName, std::string staging,
+    std::function<void()> validate) {
   auto* object = objectOf(objectName);
-  const auto state = local ? ObjectState::LOCAL : ObjectState::REBUILDING;
+  constexpr auto state = ObjectState::REBUILDING;
   KJ_REQUIRE(object != nullptr && object->state == state && !object->snapshotting,
-      "a snapshot requires an object at the expected state");
-  const auto expectedRevision = local ? std::optional<uint64_t>() :
-      std::optional<uint64_t>(object->recoveryManifestRevision.value_or(object->manifestRevision));
+      "a recovery snapshot requires an exclusive rebuild");
+  KJ_ON_SCOPE_FAILURE(++snapshotFailures);
+  const auto expectedRevision = object->recoveryManifestRevision.value_or(object->manifestRevision);
   const auto targetEpoch = object->shardEpoch;
   const auto dataEpoch = object->dataEpoch, version = object->snapshotVersion;
   const auto publishingEpoch = nodeEpoch;
@@ -8519,7 +8475,7 @@ kj::Promise<void> DurableLog::forceRecoverySnapshot(std::string objectName, bool
     check();
     ++snapshots;
     snapshotBytesWritten += total;
-    log(local ? "snapshot" : "recovery-snapshot", "\"object\":" + quote(objectName) + ",\"sequence\":\"" +
+    log("recovery-snapshot", "\"object\":" + quote(objectName) + ",\"sequence\":\"" +
         std::to_string(sequence) + "\",\"shardEpoch\":\"" + std::to_string(targetEpoch) +
         "\",\"facets\":" + std::to_string(selected.size()) + ",\"bytes\":\"" + std::to_string(total) + "\"");
     co_return;
@@ -9071,7 +9027,7 @@ kj::Promise<void> DurableLog::publishSeed(const RootStorageRef& destination, std
     if (found != objects.end() && !hasLiveHolders(found->second) && !hasLiveOpenFacets(found->second) &&
         found->second.state != ObjectState::LOCAL) objects.erase(found);
   });
-  co_await forceRecoverySnapshot(objectName, false, false, std::move(staging), std::move(check));
+  co_await forceRecoverySnapshot(objectName, std::move(staging), std::move(check));
 }
 
 bool DurableLog::hasLiveOpenFacets(const Object& object) const {
