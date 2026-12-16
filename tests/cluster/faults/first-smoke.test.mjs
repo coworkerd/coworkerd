@@ -52,18 +52,35 @@ const writer = '0123456789abcdef';
 const sequence = '9007199254740993';
 const keyId = 'a'.repeat(16);
 const definitionHash = 'd'.repeat(64);
-const trial = {
-  workerId: 'smoke/hello', versionId: 'v1', definitionHash,
-  verdict: { ok: true, definitionHash, requestedRevision: '1', viewRevision: '1' },
+const verdict = {
+  nodeId: 'node-1', workerId: 'smoke/hello', versionId: 'v1', definitionHash,
+  ok: true, requestedRevision: '1', viewRevision: '1',
 };
 const receipt = {
   tenant: 'smoke', worker: 'hello', workerId: 'smoke/hello', versionId: 'v1', activated: true, files: 3,
-  revision: '2', change: { writer, sequence }, record: { trial: { enabled: true, versions: [trial] } },
+  revision: '2', change: { writer, sequence }, record: { revision: '2', trial: { enabled: true } },
 };
 const path = '/v1/tenants/smoke';
 const query = path + '/deployment?writer=' + writer + '&sequence=' + sequence;
 const put = path + '/workers/hello/versions/v1?activate=true';
 const response = { confirmed: 1, unconfirmed: 0, complete: true };
+
+test('only the successful trial for the requested base supplies a definition, without diagnostics', async t => {
+  const port = await listen(t, createServer(async (req, res) => {
+    const result = { ...verdict, message: 'private diagnostic', ...JSON.parse(await text(req)) };
+    res.end(JSON.stringify(result));
+  }));
+  const { relay, snapshot } = observer();
+  const proxy = await listen(t, relay('trial', '127.0.0.1', port));
+  for (const edit of [{}, { ok: false }, { viewRevision: '2' }, { nodeId: 'other' }, { versionId: 'v2' }]) {
+    const response = await fetch('http://127.0.0.1:' + proxy + '/__coworkerd/trial-load', {
+      method: 'POST', body: JSON.stringify(edit),
+    });
+    assert.equal((await response.json()).message, 'private diagnostic');
+  }
+  assert.deepEqual(snapshot().events.map(e => e.definition), [definitionHash, undefined, undefined, undefined, undefined]);
+  assert.doesNotMatch(JSON.stringify(snapshot()), /private diagnostic/);
+});
 
 // Exercise the real HTTP client and tar input. The scripted API and trace
 // separate setup, upload, restart and cold reads without starting daemons.
@@ -114,9 +131,13 @@ async function exercise(t, fault) {
       for (const key of code) event('api', 'PUT', key);
       if (fault === 'early') event('api', 'PUT', manifest);
       event('trial', 'POST', '/__coworkerd/trial-load', fault === 'trial' ? 503 : 200);
+      if (fault !== 'refused') events.at(-1).definition = definitionHash;
       if (fault !== 'early') event('api', 'PUT', manifest);
       event('api', 'PUT', 'cluster/changes/' + writer + '/00009007199254740993');
       if (fault === 'partial') return res.writeHead(503).end('{}');
+      if (fault === 'leaked') return reply({ ...receipt, record: {
+        revision: '2', trial: { enabled: true, versions: [verdict] },
+      } });
       if (fault === 'numeric') return reply({ ...receipt, change: { writer, sequence: 1 } });
       return reply(receipt);
     }
@@ -181,7 +202,8 @@ test('one authenticated upload confirms the exact writer position before a singl
 test('reject a repeated setup, failed trial, early commit or ambiguous response before polling', async t => {
   for (const [fault, error] of [
     ['repeat-init', /single fresh marker/], ['trial', /missing trial POST/], ['early', /expected trial/],
-    ['partial', /HTTP 503/], ['numeric', /string/],
+    ['partial', /HTTP 503/], ['numeric', /string/], ['refused', /missing matching trial verdict/],
+    ['leaked', /private trial report/],
   ]) {
     const { run, calls } = await exercise(t, fault);
     await assert.rejects(run, error);

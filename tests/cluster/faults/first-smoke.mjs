@@ -66,17 +66,10 @@ function publication(reply) {
   assert.match(change.writer, /^[0-9a-f]{16}$/);
   assert.match(change.sequence, /^[1-9][0-9]{0,19}$/);
   assert.ok(BigInt(change.sequence) < 2n ** 64n, 'writer sequence overflow');
+  assert.equal(record.revision, revision);
   assert.equal(record.trial.enabled, true);
-  assert.equal(record.trial.versions.length, 1);
-  const [trial] = record.trial.versions;
-  assert.equal(trial.workerId, workerId);
-  assert.equal(trial.versionId, versionId);
-  assert.equal(trial.verdict.ok, true, 'trial refused the Worker');
-  assert.match(trial.definitionHash, /^[0-9a-f]{64}$/);
-  assert.equal(trial.verdict.definitionHash, trial.definitionHash);
-  assert.equal(trial.verdict.requestedRevision, '1');
-  assert.equal(trial.verdict.viewRevision, '1');
-  return { revision, writer: change.writer, sequence: change.sequence, definition: trial.definitionHash };
+  assert.ok(!Object.hasOwn(record.trial, 'versions'), 'private trial report in tenant reply');
+  return { revision, writer: change.writer, sequence: change.sequence };
 }
 
 // Only a valid pending observation may be polled. An empty membership,
@@ -127,7 +120,7 @@ function requireEvent(events, client, method, key, statuses = [200]) {
   return event;
 }
 
-function checkPublication(events, start, keyId, { writer, sequence, revision, definition }) {
+function checkPublication(events, start, keyId, { writer, sequence, revision }) {
   checkScope(events);
   const marker = events.filter(e => e.method === 'PUT' && e.key === 'cluster/bucket');
   assert.equal(marker.length, 1, 'expected a single fresh marker');
@@ -142,6 +135,7 @@ function checkPublication(events, start, keyId, { writer, sequence, revision, de
   requireEvent(deployment, 'api', 'GET', credential);
   requireEvent(deployment, 'api', 'GET', credential + '.revoked', [404]);
   const trial = requireEvent(deployment, 'trial', 'POST', '/__coworkerd/trial-load');
+  assert.ok(trial.definition, 'missing matching trial verdict');
   const manifest = 'tenants/smoke/manifest/' + revision.padStart(20, '0');
   const position = 'cluster/changes/' + writer + '/' + sequence.padStart(20, '0');
   const commit = requireEvent(deployment, 'api', 'PUT', manifest);
@@ -150,7 +144,7 @@ function checkPublication(events, start, keyId, { writer, sequence, revision, de
   const pkg = deployment.find(e => e.client === 'api' && e.method === 'PUT' && e.status === 200 &&
     /^tenants\/smoke\/packages\/[0-9a-f]{64}$/.test(e.key));
   assert.ok(pkg, 'missing tenant package');
-  const code = ['tenants/smoke/definitions/' + definition, pkg.key, 'tenants/smoke/modules/' + hash(source)];
+  const code = ['tenants/smoke/definitions/' + trial.definition, pkg.key, 'tenants/smoke/modules/' + hash(source)];
   for (const key of code) {
     const written = requireEvent(deployment, 'api', 'PUT', key);
     assert.ok(written.end < trial.start, 'trial started before staging ' + key);

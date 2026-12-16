@@ -12,6 +12,32 @@ function target(client, method, url) {
   return { method, key: decodeURIComponent(pathname.replace(/^\/coworkerd\//, '')) };
 }
 
+// The upload receipt omits the operator's trial report. Keep only a
+// successful definition hash from the trial peer, never its diagnostics.
+function observeTrial(response, event) {
+  const chunks = [];
+  let bytes = 0;
+  const limit = 1 << 20; // Same response budget as exchangeTrial.
+  response.on('data', chunk => {
+    bytes += chunk.length;
+    if (bytes <= limit) chunks.push(chunk);
+  });
+  response.on('end', () => {
+    if (bytes > limit) return;
+    let verdict;
+    try {
+      verdict = JSON.parse(Buffer.concat(chunks).toString());
+    } catch {
+      return;
+    }
+    if (verdict?.ok === true && verdict.nodeId === 'node-1' && verdict.workerId === 'smoke/hello' &&
+        verdict.versionId === 'v1' && verdict.requestedRevision === '1' && verdict.viewRevision === '1' &&
+        typeof verdict.definitionHash === 'string' && /^[0-9a-f]{64}$/.test(verdict.definitionHash)) {
+      event.definition = verdict.definitionHash;
+    }
+  });
+}
+
 export function observer() {
   const events = [];
   let order = 0;
@@ -21,6 +47,7 @@ export function observer() {
       const event = { client, ...target(client, method, url), start: ++order };
       events.push(event);
       const upstream = request({ host, port, method, path: url, headers }, response => {
+        if (client === 'trial' && response.statusCode === 200) observeTrial(response, event);
         response.on('error', () => outgoing.destroy());
         response.on('end', () => {
           event.status = response.statusCode;
