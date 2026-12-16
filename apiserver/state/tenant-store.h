@@ -278,8 +278,15 @@ public:
       OrphanRunner run = {});
   // Release the pass graph and guard independently of orphan evidence.
   void endSweep(const std::string& tenantId);
-  // Preserve a pre-mark observation when interruption preceded the PUT.
-  kj::Promise<void> reconcileOrphan(std::string namespaceId);
+  size_t openSweeps() const;
+  // A driver can admit one registration from the same listing at a
+  // time, keeping a slow page from consuming the whole step budget.
+  kj::Promise<void> sweepRegistration(std::string tenantId, std::string namespaceId, OrphanRunner);
+  // Reconciliation never owns more ids than the observation table.
+  // Retry one exact read per step. False means another read is due.
+  bool noteInterruption(const std::string& namespaceId);
+  std::vector<std::string> interruptedOrphans() const;
+  kj::Promise<bool> reconcileOrphan(std::string namespaceId);
 
 private:
   struct State;

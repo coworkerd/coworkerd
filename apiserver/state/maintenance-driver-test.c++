@@ -36,13 +36,17 @@ struct Recovery {
 
   kj::Promise<void> resumeTenant(std::string id) {
     tenants.push_back(id);
-    co_return;
+    if (co_await rig.registry.deleted(id)) co_await deleteTenant(rig.registry, id, 1);
   }
 
   kj::Promise<void> resumeNamespace(std::string id) {
     if (gate) co_await *std::exchange(gate, nullptr);
     if (reject) failStorage("interrupted namespace cleanup");
     namespaces.push_back(id);
+    if (auto record = co_await rig.names.registration(id)) {
+      if (!(co_await rig.names.deleted(id)))
+        co_await revisitDeletedNamespace(rig.names, record->tenantId, id, 1);
+    }
   }
 
   kj::Promise<void> retireNamespace(NamespaceDeletion record, uint64_t recheck, uint64_t wait, uint64_t lease) {
@@ -89,8 +93,8 @@ struct World {
   Driver driver;
   kj::WaitScope& wait;
 
-  explicit World(kj::WaitScope& wait, uint32_t limit = 100)
-      : driver(api, recovery, reports, timer, 30 * kj::SECONDS, 10000, limit), wait(wait) {
+  explicit World(kj::WaitScope& wait, uint32_t limit = 100, kj::Duration budget = 30 * kj::SECONDS)
+      : driver(api, recovery, reports, timer, budget, 10000, limit), wait(wait) {
     o.date = 101000;
     o.data[key(Marker::BUCKET)] = encodeBucket(o.marker);
     api.check().wait(wait);
@@ -106,6 +110,11 @@ struct World {
     m.revision = n;
     o.seed(m);
     return m;
+  }
+
+  void permanent(std::string id) {
+    o.data[key(TenantIdKey{id, false})] = encodeRegistration(TenantRegistration{id, 1});
+    o.data[key(TenantIdKey{id, true})] = encodeDeletion(TenantDeletion{id, 2});
   }
 
   bool step() { return driver.step().wait(wait); }
@@ -207,8 +216,23 @@ void admission(kj::WaitScope& wait) {
     }
     check(rejected, "accepted oversized page or zero limit");
   }
+  bool zero = false;
+  try {
+    Driver invalid(w.api, w.recovery, w.reports, w.timer, 0 * kj::SECONDS, 1000);
+  } catch (const kj::Exception&) {
+    zero = true;
+  }
+  check(zero, "accepted a zero step budget");
   Driver driver(w.api, w.recovery, w.reports, w.timer, 30 * kj::SECONDS, 1000, 1000);
   driver.startInventory();
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  w.o.readDelay = [&](const auto&) -> kj::Promise<void> { co_await gate.promise; };
+  auto blocked = driver.step();
+  check(!blocked.poll(wait), "writer admission did not suspend");
+  w.timer.advanceTo(w.timer.now() + 31 * kj::SECONDS);
+  check(blocked.poll(wait) && failed(wait, kj::mv(blocked)).getType() == kj::Exception::Type::OVERLOADED,
+      "unbounded writer admission");
+  w.o.readDelay = {};
   w.o.writerAllowed = false;
   failed(wait, driver.step());
   check(!driver.finished() && !w.o.count("list " + tenantIdsPrefix()), "lost fence admitted inventory");
@@ -299,6 +323,148 @@ void deadline(kj::WaitScope& wait) {
   check(w.recovery.namespaces == std::vector<std::string>{db}, "deferred tenant not reconsidered");
 }
 
+void pendingTimeout(kj::WaitScope& wait, bool cancel, bool blockSettlement = false) {
+  World w(wait, 100, kj::SECONDS);
+  auto& o = w.o;
+  auto& d = w.driver;
+  w.seed("a");
+  o.add(database);
+  d.startInventory();
+  w.finish();
+  w.seed("a", 2);
+  auto b = w.seed("b");
+  markTenantDeleting(b);
+  o.seed(b);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  o.listingUploads = &gate.promise;
+  d.startInventory();
+  for (unsigned n = 0; n < 20; ++n) {
+    auto p = d.step();
+    if (p.poll(wait)) {
+      check(!p.wait(wait), "skipped eligible orphan");
+      continue;
+    }
+    check(!o.listingUploads && w.recovery.pending == db, "did not reach multipart listing");
+    if (cancel) {
+      d.cancel();
+      failed(wait, kj::mv(p));
+      d.reset();
+      d.startInventory();
+    } else {
+      w.timer.advanceTo(w.timer.now() + 2 * kj::SECONDS);
+      check(p.poll(wait) && !p.wait(wait), "pending timeout blocked inventory");
+    }
+    break;
+  }
+  check(w.recovery.pending == db && !o.data.contains(mark), "lost pre-mark interruption");
+  if (blockSettlement) {
+    auto stalled = kj::newPromiseAndFulfiller<void>();
+    o.readDelay = [&](const auto& name) -> kj::Promise<void> {
+      if (name == reg) co_await stalled.promise;
+    };
+    auto p = d.step();
+    check(!p.poll(wait), "settlement did not suspend");
+    w.timer.advanceTo(w.timer.now() + 2 * kj::SECONDS);
+    check(p.poll(wait) && !p.wait(wait) && w.recovery.pending == db, "lost stalled publisher");
+    o.readDelay = {};
+  } else {
+    check(!w.step() && !w.recovery.pending, "unsettled pre-mark interruption");
+  }
+  if (cancel) {
+    unsigned reads = 0;
+    o.readDelay = [&](const auto& name) -> kj::Promise<void> {
+      if (name == reg || name == mark) {
+        ++reads;
+        w.timer.advanceTo(w.timer.now() + 600 * kj::MILLISECONDS);
+        co_await kj::evalLater([]() {});
+      }
+    };
+    check(!w.step() && reads == 1, "combined slow reconciliation reads");
+    d.reset();
+    d.startTenant("b");
+    w.finish();
+    check(reads == 1 && w.recovery.tenants == std::vector<std::string>{"b"},
+        "reconciliation blocked an unrelated exact visit");
+    d.startInventory();
+    check(!w.step() && reads == 2, "lost reconciliation across reset");
+    o.readDelay = {};
+  } else {
+    bool surfaced = false;
+    try {
+      w.finish();
+    } catch (const kj::Exception& error) {
+      surfaced = d.finished() && error.getType() == kj::Exception::Type::OVERLOADED;
+    }
+    check(surfaced && w.recovery.tenants == std::vector<std::string>{"b"} && !o.data.contains(mark),
+        "retried A before B or hid its timeout");
+    d.startInventory();
+  }
+  w.finish();
+  check(o.data.contains(mark), "discarded an interrupted pre-mark observation");
+}
+
+void markTimeout(kj::WaitScope& wait) {
+  World w(wait, 100, 10 * kj::SECONDS);
+  auto& o = w.o;
+  o.data[mark] = encodeDeletion(NamespaceDeletion{db, 1});
+  w.permanent("b");
+  o.add(Record{cls, "b", Record::CLASS, 1024, 1});
+  o.data[key(NamespaceKey{other, true})] = encodeDeletion(NamespaceDeletion{other, 2});
+  auto late = dataPrefix(cls) + "late";
+  o.uploads[late] = "upload";
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  w.recovery.gate = &gate.promise;
+  w.driver.startNamespaceMarks();
+  auto blocked = w.driver.step();
+  check(!blocked.poll(wait) && !w.recovery.gate, "missing slow mark");
+  w.timer.advanceTo(w.timer.now() + 20000 * kj::MILLISECONDS);
+  check(blocked.poll(wait) && !blocked.wait(wait), "slow mark blocked its neighbor");
+  check(!w.step() && !o.uploads.contains(late) && o.count("abort " + late) == 1, "missed B's late upload");
+  w.recovery.reject = true;
+  check(!w.step(), "later failure finished early");
+  auto error = failed(wait, w.driver.step());
+  check(w.driver.finished() && error.getType() == kj::Exception::Type::OVERLOADED, "lost mark timeout");
+}
+
+void slowPage(kj::WaitScope& wait) {
+  World w(wait, 1000);
+  auto& o = w.o;
+  o.data[key(TenantIdKey{"a", false})] = encodeRegistration(TenantRegistration{"a", 1});
+  w.permanent("b");
+  ObjectListingPage first;
+  for (unsigned n = 0; n < 1000; ++n) {
+    auto id = std::string(60, '0') + std::to_string(1000 + n);
+    o.add(Record{id, "a", Record::CLASS, 1024, 1});
+    first.objects.push_back({key(NamespaceKey{id, false})});
+  }
+  first.nextToken = "later";
+  o.add(Record{cls, "b", Record::CLASS, 1024, 1});
+  unsigned pages = 0, reads = 0;
+  o.listing = [&](auto p, auto, auto token) -> std::optional<ObjectListingPage> {
+    if (p == featuresPrefix()) return ObjectListingPage{};
+    if (p != namespacesPrefix()) return {};
+    ++pages;
+    if (token.empty()) return first;
+    check(token == "later", "wrong registration continuation");
+    return ObjectListingPage{{{key(NamespaceKey{cls, false})}}, {}, {}};
+  };
+  o.readDelay = [&](const auto& name) -> kj::Promise<void> {
+    if (name.starts_with(namespacesPrefix() + "0")) {
+      ++reads;
+      w.timer.advanceTo(w.timer.now() + 31 * kj::MILLISECONDS);
+      co_await kj::evalLater([]() {});
+    }
+  };
+  w.driver.startInventory();
+  for (unsigned n = 0; n < 1100 && !w.driver.finished(); ++n) {
+    auto before = reads;
+    w.step();
+    check(reads <= before + 1, "unbounded registration reads per step");
+  }
+  check(w.driver.finished() && reads == 1000 && pages == 2 && o.data.contains(key(NamespaceKey{cls, true})),
+      "slow foreign registrations stalled the later orphan");
+}
+
 void inventory(kj::WaitScope& wait) {
   World w(wait);
   auto a = w.seed("a");
@@ -308,14 +474,14 @@ void inventory(kj::WaitScope& wait) {
   auto b = w.seed("b");
   markTenantDeleting(b);
   w.o.seed(b);
-  w.o.data[key(TenantIdKey{"gone", true})] = encodeDeletion(TenantDeletion{"gone", 2});
+  w.permanent("gone");
   const auto ids = tenantIdsPrefix();
   w.o.listing = [&](auto p, auto, auto after) -> std::optional<ObjectListingPage> {
     if (p != ids) return {};
     if (after.empty()) return ObjectListingPage{{}, {}, "a/b"};
     check(after == "a/b", "lost inventory continuation");
     return ObjectListingPage{{{key(TenantIdKey{"a", false})}, {key(TenantIdKey{"b", false})},
-        {key(TenantIdKey{"gone", true})}}, {}, {}};
+        {key(TenantIdKey{"gone", false})}, {key(TenantIdKey{"gone", true})}}, {}, {}};
   };
   w.driver.startInventory();
   check(!w.step() && !w.driver.finished() && w.o.count("list " + ids) == 1, "empty inventory ended pass");
@@ -371,10 +537,10 @@ void cancellation(kj::WaitScope& wait) {
   check(!d.finished() && w.recovery.namespaces.empty(), "cancelled cleanup acknowledged");
   check(!w.step() && w.recovery.namespaces == std::vector<std::string>{db}, "lost first candidate");
   w.recovery.reject = true;
+  check(!w.step(), "failed mark finished early");
   failed(wait, d.step());
   w.recovery.reject = false;
-  w.finish();
-  check(w.recovery.namespaces == std::vector<std::string>{db, cls} &&
+  check(d.finished() && w.recovery.namespaces == std::vector<std::string>{db} &&
       w.o.count("list " + namespacesPrefix()) == 1, "replayed a completed id or lost failed id");
 }
 
@@ -384,7 +550,7 @@ void deletedOwners(kj::WaitScope& wait) {
   o.add(database);
   o.add(worker);
   o.add(Record{other, "b", Record::CLASS, 1024, 1});
-  o.data[dead] = encodeDeletion(TenantDeletion{"a", 1});
+  w.permanent("a");
   o.data[mark] = encodeDeletion(NamespaceDeletion{db, 2});
   w.driver.startNamespaceMarks();
   w.finish();
@@ -409,10 +575,11 @@ void retirement(kj::WaitScope& wait) {
   check(w.recovery.namespaces == std::vector<std::string>{db, db, db} &&
       o.data.contains(mark) && !o.count("remove " + reg), "early retirement or skipped resumption");
   o.add(database);
-  o.data[dead] = encodeDeletion(TenantDeletion{"a", 1});
+  w.permanent("a");
   d.startNamespaceMarks(Driver::Retirement{30000, 48999, 20000});
   check(!w.step(), "missed marked registration");
   o.afterRemoval = ObjectResponse{500, {}};
+  check(!w.step(), "failed retirement finished early");
   failed(wait, d.step());
   check(!o.data.contains(reg) && o.count("remove " + reg) == 1 &&
       o.data.contains(mark) && !o.count("remove " + mark), "retired on an inconclusive registration read");
@@ -492,7 +659,66 @@ void interrupted(kj::WaitScope& wait) {
         "duplicated the lost announcement or retired early");
   }
 }
-void fullTable(kj::WaitScope& wait) {
+
+void largeGraph(World& w, Manifest& m) {
+  PackageContents packageContents;
+  auto main = module(m.tenantId, "export default {}");
+  w.o.data[key(main.key)] = main.bytes;
+  packageContents.modules.push_back({"main.js", "esm", main.key.hash, main.bytes.size()});
+  for (int i = 0; i < 20000; ++i) {
+    auto name = std::to_string(i);
+    auto leaf = module(m.tenantId, name);
+    w.o.data[key(leaf.key)] = leaf.bytes;
+    packageContents.assets.push_back({"/" + name, leaf.key.hash, "text/plain", leaf.bytes.size()});
+    packageContents.assetBytes += leaf.bytes.size();
+  }
+  auto contents = package(m.tenantId, packageContents);
+  w.o.data[key(contents.key)] = contents.bytes;
+  VersionDefinition v;
+  v.contentHash = contents.key.hash;
+  v.assets = true;
+  v.assetsNotFoundHandling = "none";
+  v.compatibilityDate = "2025-01-01";
+  v.versionId = "one";
+  v.mainModule = "main.js";
+  auto def = definition(m.tenantId, "site", v);
+  w.o.data[key(def.key)] = def.bytes;
+  m.workers["site"].versions["one"] = {def.key.hash, 1};
+  w.o.seed(m);
+}
+
+void graphs(kj::WaitScope& wait) {
+  World w(wait, 1000);
+  auto& o = w.o;
+  const auto empty = o.data;
+  for (unsigned n = 0; n < MAINTENANCE_OPEN_SCANS; ++n) {
+    auto id = "t" + std::to_string(n);
+    auto m = w.seed(id);
+    largeGraph(w, m);
+    o.listing = [&](auto p, auto size, auto token) -> std::optional<ObjectListingPage> {
+      if (p == featuresPrefix()) return ObjectListingPage{};
+      if (p != tenantPrefix(id)) return {};
+      ObjectListingPage page;
+      auto it = token.empty() ? o.data.lower_bound(p) : o.data.upper_bound(token);
+      for (; it != o.data.end() && it->first.starts_with(p); ++it) {
+        if (page.objects.size() == size) {
+          page.nextToken = page.objects.back().key;
+          break;
+        }
+        page.objects.push_back({it->first});
+      }
+      return page;
+    };
+    w.driver.startTenant(id);
+    w.finish();
+    check(w.reports.missing.empty() && o.count("list " + tenantPrefix(id)) == 21 &&
+        !w.driver.openSweeps(), "completed visit retained the asset graph");
+    o.data = empty;
+    o.events.clear();
+  }
+}
+
+void fullTable(kj::WaitScope& wait, bool duringCheck) {
   World w(wait);
   auto& o = w.o;
   auto& d = w.driver;
@@ -522,14 +748,27 @@ void fullTable(kj::WaitScope& wait) {
   }
   check(w.recovery.pending == db && !o.failReadBack && o.data.contains(mark), "lost full-table interruption");
   auto deleted = decodeNamespaceDeletion(o.data.at(mark));
-  sweepNamespace(w.rig.names, *deleted, 200000, 1000).wait(wait);
-  check(!o.data.contains(reg) && !o.data.contains(mark), "other writer did not retire X");
+  if (!duringCheck) {
+    sweepNamespace(w.rig.names, *deleted, 200000, 1000).wait(wait);
+    check(!o.data.contains(reg) && !o.data.contains(mark), "other writer did not retire X");
+  }
   d.reset();
   w.seed("b");
   o.add(Record{cls, "b", Record::CLASS, 1024, 1});
   d.startInventory();
   check(!w.step() && !w.recovery.pending, "did not resolve X before B");
+  if (duringCheck) {
+    check(o.data.contains(reg) && o.data.contains(mark), "recovery retired X prematurely");
+    o.beforeRead = [&](auto name) {
+      if (name == mark) {
+        o.data.erase(reg);  // Another writer finishes step 6 before the mark GET.
+        o.data.erase(mark);
+      }
+    };
+  }
   w.finish();
+  o.beforeRead = {};
+  check(!o.data.contains(reg) && !o.data.contains(mark), "missed concurrent retirement");
   auto second = key(NamespaceKey{cls, true});
   check(!o.data.contains(second), "marked B without observing it first");
   w.seed("b", 2);
@@ -545,16 +784,22 @@ void exhausted(kj::WaitScope& wait) {
   auto& d = w.driver;
   w.seed("a");
   const auto gone = key(TenantIdKey{"b", true});
-  w.o.data[gone] = encodeDeletion(TenantDeletion{"b", 2});
+  w.permanent("b");
+  auto late = key(CredentialKey{"b", writer, false});
+  auto neighbor = key(CredentialKey{"bb", writer, false});
+  auto delayed = encodeCredential({"b", writer, "tenant:b", db, {}, 1, 0});
+  w.o.data[late] = delayed;
+  w.o.data[neighbor] = encodeCredential({"bb", writer, "tenant:bb", cls, {}, 1, 0});
   unsigned pages = 0, count = 131073;
   w.o.listing = [&](auto p, auto, auto token) -> std::optional<ObjectListingPage> {
     if (p == tenantIdsPrefix()) {
       if (token.empty()) return ObjectListingPage{{{key(TenantIdKey{"a", false})}}, {}, "b"};
+      if (token == "b") return ObjectListingPage{{{key(TenantIdKey{"b", false})}}, {}, "mark"};
       return ObjectListingPage{{{gone}}, {}, {}};
     }
     if (p != tenantPrefix("a")) return {};
     ++pages;
-    auto name = pages == 1 ? directory : pages == 2 ? key(ManifestKey{"a", 1}) : p + std::to_string(pages);
+    auto name = pages == 1 ? directory : pages == 2 ? key(ManifestKey{"a", 1}) : p + "z/" + std::to_string(1000000 + pages);
     return ObjectListingPage{{{name}}, {}, pages == count ? "" : std::to_string(pages)};
   };
   d.startInventory();
@@ -569,10 +814,13 @@ void exhausted(kj::WaitScope& wait) {
   }
   check(failedAtEnd && pages == 131073 && w.recovery.tenants == std::vector<std::string>{"b"},
       "exhausted sweep hid failure or blocked later permanent cleanup");
+  check(!w.o.data.contains(late) && w.o.data.contains(neighbor), "missed B's late credential");
+  w.o.data[late] = delayed;
   d.reset();
   d.startTenant("b");
   w.finish();
-  check(w.recovery.tenants == std::vector<std::string>{"b", "b"}, "exact visit skipped permanent cleanup");
+  check(w.recovery.tenants == std::vector<std::string>{"b", "b"} &&
+      !w.o.data.contains(late) && w.o.data.contains(neighbor), "exact visit skipped permanent cleanup");
 
   // Fill every guard slot, ending the exact visit at N. A permanently
   // deleted A next enters the namespace directory at the same token.
@@ -585,19 +833,23 @@ void exhausted(kj::WaitScope& wait) {
   }
   check(d.finished() && pages == count, "failed exact visit at guard capacity");
   d.reset();
-  w.o.data.erase(key(TenantIdKey{"a", false}));
   w.o.data.erase(key(ManifestKey{"a", 1}));
   w.o.data.erase(directory);
-  w.o.data[dead] = encodeDeletion(TenantDeletion{"a", 3});
+  w.permanent("a");
   w.o.listing = [](auto p, auto, auto token) -> std::optional<ObjectListingPage> {
-    if (p == tenantIdsPrefix()) return ObjectListingPage{{{dead}}, {}, {}};
+    if (p == tenantIdsPrefix()) {
+      if (token.empty()) return ObjectListingPage{{{key(TenantIdKey{"a", false})}}, {}, "mark"};
+      if (token == "mark") return ObjectListingPage{{{dead}}, {}, "b"};
+      if (token == "b") return ObjectListingPage{{{key(TenantIdKey{"b", false})}}, {}, "b-mark"};
+      return ObjectListingPage{{{key(TenantIdKey{"b", true})}}, {}, {}};
+    }
     if (p == namespacesPrefix() && token.empty()) return ObjectListingPage{{}, {}, "next"};
     if (p == namespacesPrefix()) return ObjectListingPage{};
     return {};
   };
   d.startInventory();
   w.finish();
-  check(w.o.count("list " + namespacesPrefix()) == 2, "completed sweep retained its guard");
+  check(w.o.count("list " + namespacesPrefix()) == 4, "completed sweep retained its guard");
 }
 
 void directoryBounds(kj::WaitScope& wait) {
@@ -611,7 +863,7 @@ void directoryBounds(kj::WaitScope& wait) {
       keys -= std::min<uint64_t>(size, keys);
       // The guard counts tokens. Model full pages by their last key
       // without materializing 131 million ignored names.
-      return ObjectListingPage{{{prefix + "unknown/" + std::to_string(keys)}}, {},
+      return ObjectListingPage{{{prefix + "unknown/" + std::to_string(1000000000 - keys)}}, {},
           keys ? std::to_string(keys) : ""};
     };
     if (limit == 1) w.driver.startInventory();
@@ -631,8 +883,13 @@ void directoryBounds(kj::WaitScope& wait) {
 int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  if (argc == 2 && std::string_view(argv[1]) == "--graphs") {
+    graphs(wait);
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--capacity") {
-    fullTable(wait);
+    fullTable(wait, false);
+    fullTable(wait, true);
     exhausted(wait);
     directoryBounds(wait);
     return 0;
@@ -644,6 +901,11 @@ int main(int argc, char** argv) {
   unconfirmed(wait);
   confirmDelete(wait);
   deadline(wait);
+  pendingTimeout(wait, false);
+  pendingTimeout(wait, true);
+  pendingTimeout(wait, false, true);
+  markTimeout(wait);
+  slowPage(wait);
   inventory(wait);
   cycles(wait);
   cancellation(wait);

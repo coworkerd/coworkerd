@@ -36,7 +36,10 @@ public:
   // Explicit administrative passes only. Inventory uses the existing
   // orphan walk, including for permanent marks with no manifest. The
   // independent mark pass also sees ids without surviving registrations.
-  void startInventory() { begin(Pass::INVENTORY); }
+  void startInventory() {
+    begin(Pass::INVENTORY);
+    directory->checks = binding.jobs.interruptedOrphans();
+  }
 
   // Supply conservative bounds for all nodes that could still have
   // missed the mark. Omission defers retirement, including after a
@@ -50,14 +53,15 @@ public:
   }
 
   bool finished() const { return pass == Pass::IDLE; }
+  size_t openSweeps() const { return binding.jobs.openSweeps(); }
 
   // True means the pass ended. A step admits one listing page, one
   // maintenance page or one recovery operation. The §5 read, graph walk
   // and §9 operation have their own inner bounds. A caller can yield
   // between steps, cancel an outstanding promise and retry with step().
-  // Inventory defers a failed tenant to the next pass and throws its
-  // first such failure with finished() true. Other errors leave the
-  // current step open, including an interrupted orphan publication.
+  // Explicit passes defer failed candidates and throw the first
+  // failure with finished() true. Directory errors leave the step
+  // open. Only inventory can admit or resume an orphan publication.
   kj::Promise<bool> step() & {
     KJ_REQUIRE(!finished() && !busy, "no idle maintenance step");
     return canceler.wrap(advance());
@@ -88,7 +92,15 @@ private:
     std::optional<ObjectListingPage> page;
     std::optional<Retirement> retirement;
     std::optional<kj::Exception> failure;
+    std::vector<std::string> checks;
+    bool recoveryBlocked = false;
     size_t index = 0;
+
+    void defer(kj::Exception& error, const std::string& id) {
+      if (failure) return;
+      error.wrapContext(__FILE__, __LINE__, kj::str("maintenance of ", id.c_str()));
+      failure.emplace(kj::mv(error));
+    }
   };
 
   struct Visit {
@@ -100,6 +112,8 @@ private:
     ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
     std::string token;
     std::optional<std::string> offered;
+    std::optional<ObjectListingPage> registrations;
+    size_t index = 0;
 
     void checkPage(const std::string& next) {
       // Only a successful job acknowledges the continuation. A failed
@@ -118,7 +132,6 @@ private:
   Pass pass = Pass::IDLE;
   std::optional<Directory> directory;
   std::optional<Visit> visit;
-  std::optional<std::string> interrupted;
   bool busy = false;
   kj::Canceler canceler;
 
@@ -140,32 +153,49 @@ private:
     writer.requireReady();
     auto deadline = timer.now() + budget;
     co_await timer.timeoutAt(deadline, writer.storage.checkWriter());
-    if (auto pending = removal.pendingNamespace()) {
-      interrupted = std::move(*pending);
-      co_await timer.timeoutAt(deadline, removal.resumePending());
-      requireStorage(!removal.pendingNamespace(), "namespace purge still pending");
-    }
-    // A reset or a cancellation between settlement and this exact
-    // read must not strand the observation of an already retired id.
-    if (interrupted) {
-      co_await timer.timeoutAt(deadline, binding.jobs.reconcileOrphan(*interrupted));
-      interrupted.reset();
-      co_return false;
+    if (pass == Pass::INVENTORY && !directory->recoveryBlocked) {
+      auto& checks = directory->checks;
+      if (auto pending = removal.pendingNamespace()) {
+        if (binding.jobs.noteInterruption(*pending)) checks.push_back(*pending);
+        try {
+          co_await timer.timeoutAt(deadline, removal.resumePending());
+        } catch (kj::Exception& error) {
+          if (writer.isStopped() || error.getType() != kj::Exception::Type::OVERLOADED) throw;
+          // Never overlap orphan publishers. A blocked publisher does
+          // not own the independent tenant and namespace request streams.
+          directory->defer(error, *pending);
+          directory->recoveryBlocked = true;
+          co_return false;
+        }
+        requireStorage(!removal.pendingNamespace(), "namespace purge still pending");
+        co_return false;
+      }
+      // The publisher has settled. A failed read keeps its observation
+      // for a later inventory, without blocking unrelated work.
+      if (!checks.empty()) {
+        auto& id = checks.back();
+        try {
+          if (!(co_await timer.timeoutAt(deadline, binding.jobs.reconcileOrphan(id)))) co_return false;
+        } catch (kj::Exception& error) {
+          if (writer.isStopped()) throw;
+          directory->defer(error, id);
+        }
+        checks.pop_back();
+        co_return false;
+      }
     }
     if (visit) {
       try {
         if (!(co_await timer.timeoutAt(deadline, maintain(*visit)))) co_return false;
       } catch (kj::Exception& error) {
-        if (pass != Pass::INVENTORY || removal.pendingNamespace() || writer.isStopped()) throw;
-        if (!directory->failure) {
-          error.wrapContext(__FILE__, __LINE__, kj::str("maintenance of ", visit->id.c_str()));
-          directory->failure.emplace(kj::mv(error));
-        }
+        if (pass != Pass::INVENTORY || writer.isStopped()) throw;
+        if (removal.pendingNamespace() && error.getType() != kj::Exception::Type::OVERLOADED) throw;
+        directory->defer(error, visit->id);
       }
       endVisit();
       if (pass == Pass::TENANT) pass = Pass::IDLE;
       else ++directory->index;
-    } else if (co_await timer.timeoutAt(deadline, discover(*directory))) {
+    } else if (co_await discover(*directory, deadline)) {
       auto failure = std::move(directory->failure);
       directory.reset();
       pass = Pass::IDLE;
@@ -174,14 +204,19 @@ private:
     co_return finished();
   }
 
-  kj::Promise<bool> discover(Directory& scan) {
+  kj::Promise<ObjectListingPage> list(std::string prefix, std::string token) {
+    auto page = co_await writer.transport.objects.listPage(prefix, limit, token);
+    requireStorage(page.commonPrefixes.empty() && page.objects.size() <= limit, "invalid maintenance listing");
+    for (const auto& entry: page.objects)
+      requireStorage(entry.key.starts_with(prefix), "foreign maintenance key");
+    co_return page;
+  }
+
+  kj::Promise<bool> discover(Directory& scan, kj::TimePoint deadline) {
     bool marks = pass == Pass::MARKS;
     if (!scan.page) {
       auto prefix = marks ? state::namespacesPrefix() : state::tenantIdsPrefix();
-      auto page = co_await writer.transport.objects.listPage(prefix, limit, scan.token);
-      requireStorage(page.commonPrefixes.empty() && page.objects.size() <= limit, "invalid maintenance listing");
-      for (const auto& entry: page.objects)
-        requireStorage(entry.key.starts_with(prefix), "foreign maintenance key");
+      auto page = co_await timer.timeoutAt(deadline, list(prefix, scan.token));
       scan.progress.advance(page.nextToken);
       scan.page.emplace(std::move(page));
       scan.index = 0;
@@ -193,19 +228,11 @@ private:
       if (marks) {
         auto name = std::get_if<state::NamespaceKey>(&*parsed);
         if (!name) continue;
-        if (name->deleted) {
-          co_await marked(name->namespaceId, scan.retirement);
-        } else {
-          // §6.3 late data or an unfinished upload can arrive without
-          // either a namespace mark or a surviving tenant manifest.
-          // Let the mark entry handle marked ids, including retirement.
-          auto& names = writer.reader.names;
-          auto record = co_await names.registration(name->namespaceId);
-          if (record && record->tenantId != DEFAULT_TENANT &&
-              (co_await writer.storage.deleted(record->tenantId)) &&
-              !(co_await names.deleted(name->namespaceId))) {
-            co_await removal.resumeNamespace(name->namespaceId);
-          }
+        try {
+          co_await timer.timeoutAt(deadline, recover(*name, scan.retirement));
+        } catch (kj::Exception& error) {
+          if (writer.isStopped()) throw;
+          scan.defer(error, name->namespaceId);
         }
         ++scan.index;
         co_return false;
@@ -221,7 +248,18 @@ private:
     co_return scan.token.empty();
   }
 
-  kj::Promise<void> marked(std::string id, std::optional<Retirement> bounds) {
+  kj::Promise<void> recover(state::NamespaceKey name, std::optional<Retirement> bounds) {
+    auto& id = name.namespaceId;
+    if (!name.deleted) {
+      // §6.3 late data may arrive without a mark or tenant manifest.
+      auto& names = writer.reader.names;
+      auto record = co_await names.registration(id);
+      if (record && record->tenantId != DEFAULT_TENANT &&
+          (co_await writer.storage.deleted(record->tenantId)) && !(co_await names.deleted(id))) {
+        co_await removal.resumeNamespace(id);
+      }
+      co_return;
+    }
     if (bounds) {
       const auto [recheck, wait, lease] = *bounds;
       auto keep = state::namespaceKeepMs(recheck, wait, lease);
@@ -242,13 +280,43 @@ private:
     co_await removal.resumeNamespace(std::move(id));
   }
 
+  // Same explicit namespace walk. Hold one validated page and admit
+  // one registration per step. Foreign GETs cannot collectively exhaust
+  // every attempt at this page. Only the listing advances the guard.
+  kj::Promise<bool> registrations(Visit& v) {
+    if (!v.registrations) {
+      auto page = co_await list(state::namespacesPrefix(), v.token.substr(1));
+      v.checkPage(page.nextToken.empty() ? "" : "N" + page.nextToken);
+      v.registrations.emplace(std::move(page));
+      v.index = 0;
+    }
+    auto& page = *v.registrations;
+    for (; v.index < page.objects.size(); ++v.index) {
+      auto parsed = state::parseKey(page.objects[v.index].key);
+      auto ns = parsed ? std::get_if<state::NamespaceKey>(&*parsed) : nullptr;
+      if (!ns || ns->deleted) continue;
+      co_await binding.jobs.sweepRegistration(v.id, ns->namespaceId,
+          [this](std::string id, state::OrphanSweep& sweep, state::OrphanChecks& checks,
+              uint64_t age, uint64_t window) {
+            return removal.runOrphan(std::move(id), sweep, checks, age, window);
+          });
+      ++v.index;
+      co_return false;
+    }
+    if (page.nextToken.empty()) co_return true;
+    v.token = "N" + page.nextToken;
+    v.offered.reset();
+    v.registrations.reset();
+    co_return false;
+  }
+
   kj::Promise<bool> maintain(Visit& v) {
     auto& jobs = binding.jobs;
     switch (v.phase) {
       case Phase::CHECK: {
         auto head = co_await writer.read(v.id);
         if (!head) {
-          if (v.id != DEFAULT_TENANT && (co_await writer.storage.deleted(v.id)))
+          if (pass == Pass::TENANT && v.id != DEFAULT_TENANT && (co_await writer.storage.deleted(v.id)))
             co_await removal.resumeTenant(v.id);
           co_return true;
         }
@@ -293,11 +361,12 @@ private:
         v.progress.advance(v.token);
         break;
       case Phase::SWEEP: {
-        auto next = co_await jobs.sweep(v.id, v.token, limit,
-            [this](std::string id, state::OrphanSweep& sweep, state::OrphanChecks& checks,
-                uint64_t age, uint64_t window) {
-              return removal.runOrphan(std::move(id), sweep, checks, age, window);
-            });
+        if (v.token.starts_with('N')) {
+          if (directory->recoveryBlocked) co_return true;
+          co_return co_await registrations(v);
+        }
+        auto next = co_await jobs.sweep(v.id, v.token, limit);
+        if (pass == Pass::INVENTORY && next.starts_with('N')) jobs.endSweep(v.id);
         if (next.empty() || (pass == Pass::TENANT && next.starts_with('N'))) co_return true;
         v.token = std::move(next);
         v.offered.reset();

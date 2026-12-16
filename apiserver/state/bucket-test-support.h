@@ -62,6 +62,8 @@ struct Objects final: MarkerStore, ChangeStore {
   std::function<std::optional<ObjectListingPage>(std::string, uint32_t, std::string)> listing;
   std::optional<ObjectResponse> removeReply;
   kj::Promise<void>* confirming = nullptr;
+  kj::Promise<void>* listingUploads = nullptr;
+  std::function<kj::Promise<void>(const std::string&)> readDelay;
 
   kj::Promise<std::optional<Bucket>> read() override { co_return marker; }
   kj::Promise<bool> exists(Marker) override { return false; }
@@ -115,6 +117,7 @@ struct Objects final: MarkerStore, ChangeStore {
   kj::Promise<Cursor> firstKept() override { KJ_UNREACHABLE; }
 
   kj::Promise<ObjectResponse> get(std::string k) {
+    if (readDelay) co_await readDelay(k);
     if (beforeRead) beforeRead(k);
     events.push_back("get " + k);
     if (k == reg && afterRemoval && !data.contains(k)) co_return *afterRemoval;
@@ -156,6 +159,7 @@ struct Objects final: MarkerStore, ChangeStore {
   }
   kj::Promise<MultipartPage> listMultipartPage(std::string p, std::string, std::string) {
     MultipartPage page;
+    if (listingUploads) co_await *std::exchange(listingUploads, nullptr);
     if (onUploads) onUploads();
     for (const auto& [k, upload]: uploads)
       if (k.starts_with(p)) page.uploads.push_back({k, upload, 50});

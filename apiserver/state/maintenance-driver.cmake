@@ -2,4 +2,5 @@ add_executable(coworkerd-maintenance-driver-test EXCLUDE_FROM_ALL apiserver/stat
 target_link_libraries(coworkerd-maintenance-driver-test PRIVATE coworkerd-control)
 add_test(NAME state-maintenance-driver COMMAND coworkerd-maintenance-driver-test)
 add_test(NAME state-maintenance-capacity COMMAND coworkerd-maintenance-driver-test --capacity)
+add_test(NAME state-maintenance-graphs COMMAND coworkerd-maintenance-driver-test --graphs)
 add_dependencies(check coworkerd-maintenance-driver-test)

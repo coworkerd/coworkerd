@@ -169,6 +169,7 @@ struct Candidate {
   uint64_t used = 0;
   unsigned visits = 0;
   std::shared_ptr<OrphanSweep> sweep;
+  enum Recheck { NONE, MARK, REGISTRATION } recheck = NONE;
 };
 
 class Checks final: public OrphanChecks {
@@ -407,10 +408,50 @@ void TenantMaintenance::endSweep(const std::string& id) {
   state->scans.erase(id);
 }
 
-kj::Promise<void> TenantMaintenance::reconcileOrphan(std::string id) {
-  if (!state->orphans.contains(id)) co_return;
+size_t TenantMaintenance::openSweeps() const { return state->scans.size(); }
+
+kj::Promise<void> TenantMaintenance::sweepRegistration(std::string id, std::string ns, OrphanRunner run) {
+  auto& s = *state;
+  auto record = co_await s.namespaces.registration(ns);
+  if (!record || record->tenantId != id) co_return;
+  auto tenant = co_await check(s.storage, id);
+  if (tenant.status != Tenant::LIVE && tenant.status != Tenant::DELETED) co_return;
+  co_await s.storage.checkWriter();
+  co_await s.orphan(id, ns, tenant, run);
+}
+
+bool TenantMaintenance::noteInterruption(const std::string& id) {
+  auto it = state->orphans.find(id);
+  if (it == state->orphans.end() || it->second.recheck != Candidate::NONE) return false;
+  it->second.recheck = Candidate::MARK;
+  return true;
+}
+
+std::vector<std::string> TenantMaintenance::interruptedOrphans() const {
+  std::vector<std::string> result;
+  for (auto& [id, candidate]: state->orphans)
+    if (candidate.recheck != Candidate::NONE) result.push_back(id);
+  return result;
+}
+
+kj::Promise<bool> TenantMaintenance::reconcileOrphan(std::string id) {
+  auto it = state->orphans.find(id);
+  if (it == state->orphans.end()) co_return true;
   auto& names = state->namespaces;
-  if (!(co_await names.registration(id)) || (co_await names.deleted(id))) state->forget(id);
+  auto& stage = it->second.recheck;
+  // §9 deletes the registration first. A missing mark must be
+  // followed by a fresh registration read, even after settlement.
+  if (stage == Candidate::MARK) {
+    if (!(co_await names.deleted(id))) {
+      stage = Candidate::REGISTRATION;
+      co_return false;
+    }
+  } else if (co_await names.registration(id)) {
+    stage = Candidate::NONE;  // Interrupted before the PUT. Keep the observation.
+    co_return true;
+  }
+  state->forget(id);
+  co_return true;
 }
 
 kj::Promise<void> TenantMaintenance::prune(std::string id, uint64_t keep) {
