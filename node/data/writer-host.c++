@@ -115,7 +115,7 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<DurableLog::SocketTransitions> sockets;
   bool installing = true, draining = false;
   std::optional<uint64_t> retired;
-  std::optional<FileKey> published;
+  std::unique_ptr<PublicationReceipts> receipts;
 
   Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
     auto& first = *opening;
@@ -218,35 +218,9 @@ struct WriterHost::Writer final: OwnerIO {
     KJ_REQUIRE(leased() && answer, "expired owner file response");
     job->verify(*answer);
     if (auto coverage = std::get_if<OwnerCoverage>(&job->action))
-      published = coverage->accepted;
+      receipts->published(*coverage, answer->evidence);
   }
 
-  // Never wait for a cache hint on a commit or a physical RECORD.
-  // Only an idle, fully drained writer with no live child can promote
-  // its last synced cursor. A missing hint costs a replay on restart.
-  kj::Promise<void> rememberPublished() {
-    const auto& end = stream->sizes().current();
-    if (!published || !checkpoint->recorded || checkpoint->saving ||
-        published->database != end.database || published->file.term != end.term ||
-        published->file.kind != File::SMALL_LOG || published->file.end != end.through) co_return;
-    auto& cursor = *checkpoint->recorded;
-    if (cursor.tip.through != end.through || cursor.tip.pageSize != end.pageSize ||
-        cursor.checksum != stream->checksumAt(end.through)) co_return;
-    auto name = key(*published);
-    // This is an exact lookup. Any longer key sorts after this name.
-    auto page = co_await objects().listPage(name, 1);
-    if (!leased() || page.objects.empty() || page.objects.front().key != name) co_return;
-    auto& item = page.objects.front();
-    if (!item.size || item.etag.empty()) co_return;
-    auto& start = opening->start;
-    auto attempt = std::make_shared<const Database>(end.database);
-    ReplayJob job{end.database, end.term, start.local, start.epoch, attempt};
-    LocalCheckpoint mark{{end.term, end.through, cursor.checksum},
-        VerifiedEndpoint{*published, std::move(item.etag), item.size, cursor.checksum, end.pageSize, end.pageCount}};
-    job.position = CachedPosition{start.expected, start.local, end.term, std::move(mark)};
-    job.publishedCursor = cursor;
-    co_await host.log.stageDatabase(std::make_shared<const ReplayJob>(std::move(job)));
-  }
   kj::Promise<void> ensureHint(AlarmHint hint) {
     auto store = makeHintStore(objects(), state::formatOnlyBody(opening->start.expected.format),
         [this] { return leased(); }, opening->space.shards, opening->revocations);
@@ -284,6 +258,10 @@ struct WriterHost::Writer final: OwnerIO {
   kj::Promise<void> prepare() {
     auto& first = *opening;
     auto& policy = first.process.policy;
+    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
+        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
+        [this](std::string name) { return objects().listPage(std::move(name), 1); },
+        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     PublicationHooks hooks;
     hooks.latest = [this](Term term) -> kj::Promise<bool> {
       KJ_REQUIRE(term == opening->term() && leased());
@@ -319,12 +297,16 @@ struct WriterHost::Writer final: OwnerIO {
       return &history == &stream->sizes() && &log == &stream->owner();
     };
     result.checksumAt = [this](uint64_t through) { return stream->checksumAt(through); };
-    result.recordCursor = [this, delivered = result.delivered, current = result.writerCurrent](WalCursor cursor) {
+    result.recordCursor = [this, delivered = result.delivered, current = result.writerCurrent](WalCursor cursor)
+        -> kj::Promise<void> {
       auto& start = opening->start;
       ReplayJob job{opening->db(), opening->term(), start.local, start.epoch, {}};
       job.position = CachedPosition{start.expected, start.local, opening->term()};
-      return recordWal(checkpoint, delivered, current, std::move(job),
+      co_await recordWal(checkpoint, delivered, current, std::move(job),
           [this](auto work) { return host.log.stageDatabase(std::move(work)); }, std::move(cursor));
+      auto& end = stream->sizes().current();
+      receipts->recorded(*checkpoint->recorded, {{end.database, end.term, end.through,
+          end.pageSize, end.pageCount}, stream->checksumAt(end.through)});
     };
     return result;
   }
@@ -567,12 +549,7 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
       "writer needs exclusive reconciliation");
   co_await writer.stream->drain();
   KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
-  try {
-    co_await writer.rememberPublished();
-  } catch (const kj::Exception&) {
-    // No authority, publication or upload credit depends on a cache hit.
-    KJ_LOG(WARNING, "skipping cache receipt after owner drain");
-  }
+  co_await writer.receipts->drain();
   KJ_REQUIRE(writer.leased(), "owner lost during drain");
   auto through = writer.stream->sizes().current().through;
   growth.evictDatabase(expected->db());

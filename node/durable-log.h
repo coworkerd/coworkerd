@@ -426,7 +426,8 @@ public:
   // Stage only. The requesting loop checks the winning term and
   // namespace again before it can publish the worker's private file.
   kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
-      std::shared_ptr<const data::ReplayJob> job);
+      std::shared_ptr<const data::ReplayJob> job,
+      std::shared_ptr<const data::WriterOpening> publisher = {});
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> restoreJournals();
   bool holdsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();

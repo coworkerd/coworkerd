@@ -6862,17 +6862,24 @@ kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLog::ownerIndex
 }
 
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
-    std::shared_ptr<const data::ReplayJob> job) {
+    std::shared_ptr<const data::ReplayJob> job,
+    std::shared_ptr<const data::WriterOpening> publisher) {
   KJ_REQUIRE(bool(job) && job->current() && job->owner.nodeId == settings.nodeId &&
       job->owner.nodeEpoch == nodeEpoch && registeredAt(nodeEpoch) && lease && enabled(),
       "expired or unrelated database recovery");
+  // A term can be revoked within a still live registration. Publication
+  // receipts also check the exact opening on the worker before saving.
+  KJ_REQUIRE(job->publishedCursor.has_value() == bool(publisher) &&
+      (!publisher || (publisher->db() == job->db && publisher->term() == job->term &&
+          publisher->start.local == job->owner && publisher->owns())), "unrelated receipt producer");
   auto name = data::databasePrefix(job->db);
   if (!rebuildFileWorkers)
     rebuildFileWorkers = std::make_unique<RebuildFileWorkers>(settings.config.rebuildConcurrency);
   return runRebuildFileJob(name, [job = std::move(job), lease = lease, pool = rebuildFileWorkers.get(),
-      root = settings.stackDirectory, config = workerStoreConfig]() mutable {
+      root = settings.stackDirectory, config = workerStoreConfig, publisher = std::move(publisher)]() mutable {
     return data::replayDatabase(*job, std::move(config), root, [&] {
-      return pool->running() && lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+      return pool->running() && (!publisher || publisher->owns()) &&
+          lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
     });
   });
 }
