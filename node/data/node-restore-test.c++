@@ -65,11 +65,11 @@ struct History final: RestoreSource {
     co_await kj::evalLater([] {});
     ObjectListingPage page;
     page.dateUnixMs = 100;
-    page.objects.push_back({key(FileKey{r.call.source, file}), 80, "etag"});
+    page.objects.push_back({key(FileKey{r.call.source, file}), 80, "etag", 640});
     co_return page;
   }
-  kj::Promise<End> inspect(FileKey k, std::string etag) override {
-    KJ_REQUIRE(scans == 2 && k.database == r.call.source && k.file == file && etag == "\"etag\"");
+  kj::Promise<End> inspect(FileKey k, std::string etag, uint64_t listedBytes) override {
+    KJ_REQUIRE(listedBytes == 640 && scans == 2 && k.database == r.call.source && k.file == file && etag == "\"etag\"");
     return End{80, 0, r.image.checksum};
   }
   kj::Promise<void> streamImage(const Database& db, std::span<const Part> parts,
