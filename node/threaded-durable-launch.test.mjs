@@ -37,7 +37,7 @@ It does not send JavaScript RPC calls.
 The disposable role defaults to four home loops, capped by the startup thread limit, and 64 roots per
 copy. Cold placement closes at 64 MiB or 3000 ms busy time in a four-second window. The per-object
 waiting mailbox defaults to 512 events/2 MiB. Reservations keep 256 descriptors for process control and charge five per
-created home, then charge 16 KiB/four descriptors per root and 4 KiB/one descriptor per event plus
+created home, then charge 16 KiB/seven descriptors per root and 4 KiB/one descriptor per event plus
 declared waiting bytes. Facets reserve their own metadata and descriptors. The capacity, queue,
 pressure and overlap measurements in PR #43 cover these reservation costs. Actual body execution
 remains subject to the copy/process memory limits.
@@ -107,6 +107,11 @@ const measure = scenario === 'measure';
 const httpLifecycle = scenario === 'http';
 const homeReservation = scenario === 'home-reservation';
 const homeResource = scenario === 'home-resource';
+// DurableStorage::TREE_DESCRIPTORS includes the writer and pinned reader
+// (main file and WAL each), shared SHM, WAL shipping and the facet index.
+const treeDescriptors = 7;
+// Leave room for the seventh tree and event, but not its five-descriptor home.
+const homeResourceBudget = 6 * (5 + treeDescriptors + 1) + treeDescriptors + 1;
 const warmCopies = scenario === 'warm-copies';
 const events = scenario === 'events';
 const rpcCpu = scenario === 'rpc-cpu-events';
@@ -182,7 +187,7 @@ const env = {
   ...(coldPlacement ? { COWORKERD_DO_TEST_TREES_PER_COPY: '2' } : {}),
   ...(sharedRegistration ? { COWORKERD_NATIVE_SHARED_HOLD_REGISTRATION_FOR_TEST: sharedRegistrationGate } : {}),
   ...(outputGate ? { COWORKERD_DO_TEST_COMMIT_DELAY_MS: '300' } : {}),
-  ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: '447' } : {}),
+  ...(homeResource ? { COWORKERD_DO_TEST_FD_HEADROOM: String(512 - homeResourceBudget) } : {}),
   ...(registrationCapacity ? { COWORKERD_DO_TEST_FD_HEADROOM: '506' } : {}),
   ...(groupRefusal ? { COWORKERD_DO_TEST_REFUSE_GROUP: '1' } : {}),
   ...(openRefusals ? { COWORKERD_DO_TEST_LIFECYCLE_DIR: join(scratch, 'lifecycle') } : {}),
@@ -2165,7 +2170,7 @@ fixtureRun: try {
       assert.equal(bounded.lastHomeRefusal, homeResource ? 'home-descriptors' : 'home-ceiling');
       if (homeResource) {
         assert.equal(bounded.maxHomes, empty.maxHomes);
-        assert.equal(bounded.descriptorBudget, 65);
+        assert.equal(bounded.descriptorBudget, homeResourceBudget);
       }
     } finally {
       for (const socket of keep) socket.destroy();
@@ -2593,7 +2598,7 @@ fixtureRun: try {
     assert.equal(drained.running, 0);
     const drainedSessions = await additionalSessionReservations(drained);
     assert.equal(drained.reservedBytes, quiet.reservedBytes + drainedSessions * bytesPerSession + 16 * 1024);
-    assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + drainedSessions + 4);
+    assert.equal(drained.reservedDescriptors, quiet.reservedDescriptors + drainedSessions + treeDescriptors);
     assert.equal(drained.actorResets, 0);
     assert.equal(drained.isolateResets, 0);
     const current = await fetch(`http://127.0.0.1:${port}/__coworkerd/state`, {
@@ -2819,7 +2824,7 @@ fixtureRun: try {
       assert.equal(reserved.trees, Math.ceil(accepted / 4));
       assert.equal(reserved.waiting, accepted);
       assert.equal(reserved.waitingBytes, accepted * 16384);
-      assert.equal(reserved.reservedDescriptors, reserved.trees * 4 + accepted);
+      assert.equal(reserved.reservedDescriptors, reserved.trees * treeDescriptors + accepted);
       assert.equal(reserved.reservedBytes, reserved.trees * 16384 + accepted * 20480);
       full = await readProcessResources(processInfo.pid);
       if (queueLimit) {
@@ -2830,7 +2835,7 @@ fixtureRun: try {
         assert.equal(maxFiles, 512);
         assert.equal(Number(hard), 512);
         const remaining = maxFiles - 256 - reserved.homeReservedDescriptors - reserved.reservedDescriptors;
-        assert.ok(remaining >= 0 && remaining < (accepted % 4 === 0 ? 5 : 1));
+        assert.ok(remaining >= 0 && remaining < (accepted % 4 === 0 ? treeDescriptors + 1 : 1));
         assert.ok(full.descriptors <= maxFiles - 256, 'fixed descriptor headroom consumed');
       } else if (queueMemory) {
         assert.ok(refused, 'memory reservation ceiling was not reached');
