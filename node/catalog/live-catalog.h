@@ -492,9 +492,12 @@ public:
   // installed version without searching unrelated live invocations.
   std::optional<RuntimeRequest> actorRequest(const std::string& worker, const std::string& version) {
     if (!running() || !workerFullName(worker)) return {};
-    auto ticket = runtime.current(tenantOf(worker));
-    if (!ticket) return {};
-    const auto& view = ticket->revision->view();
+    // A periodic recheck replaces the catalog view even when it can
+    // reuse the same immutable runtime index. Check the fresh slot.
+    auto id = tenantOf(worker);
+    auto view = catalog.resident(id);
+    auto ticket = runtime.current(id);
+    if (!view || !ticket || runtime.retain(view) != ticket->revision) return {};
     auto name = workerNameOf(worker);
     auto it = view->manifest.workers.find(name);
     if (it == view->manifest.workers.end() || !it->second.active ||

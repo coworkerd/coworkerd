@@ -3580,7 +3580,11 @@ void detachedActorSource(kj::WaitScope& wait) {
     Gateway gateway(n);
     auto source = [&] { return gateway.ingress.actorSource("a/actor", "live"); };
     check(!source(), "cold actor borrowed an unrelated tenant");
-    n.route(wait);
+    auto initial = std::get<RuntimeRequest>(n.route(wait)).views().source;
+    n.source.now = 10;
+    n.live.recheckDue().wait(wait);
+    n.live.drain().wait(wait);
+    check(!n.live.tenants().isCurrent(initial), "missed resident recheck");
     auto reads = n.store.reads;
     auto selected = source();
     check(selected && selected->tenant()->manifest.privateNetwork && !selected->needsPolicy() &&

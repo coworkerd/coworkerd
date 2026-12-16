@@ -1035,10 +1035,14 @@ uint64_t TenantCatalog::missRetryAfterMs() const {
   return state->misses.remainingMs(state->source.monotonicMs(), state->limits);
 }
 
+Tenant TenantCatalog::resident(const std::string& id) const {
+  auto it = state->residents.find(id);
+  if (it == state->residents.end() || it->second.unavailable) return {};
+  return it->second.tenant;
+}
+
 bool TenantCatalog::isCurrent(const Tenant& tenant) const {
-  if (!tenant) return false;
-  auto it = state->residents.find(tenant->manifest.tenantId);
-  return it != state->residents.end() && !it->second.unavailable && it->second.tenant == tenant;
+  return tenant && resident(tenant->manifest.tenantId) == tenant;
 }
 
 void TenantCatalog::pin(const Tenant& tenant) {
