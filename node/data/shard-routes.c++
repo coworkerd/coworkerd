@@ -233,7 +233,9 @@ private:
           }
           if (*active != self.nodeEpoch || previous.nodeEpoch >= self.nodeEpoch ||
               start != data::Start::OPEN || !latest->partners.empty() ||
-              !inputs.directory || !inputs.departure || control->restoredAt.expired())
+              !inputs.directory || !inputs.departure ||
+              (control->restoredAt.expired() && (!control->priorWriters.contains(key) ||
+                  *control->priorWriters.at(key) != *latest)))
             co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "owner recovery is pending");
           restart = true;
           selected = self;
@@ -267,21 +269,16 @@ private:
     data::NodeFinish finish{service.timer, inputs.finishTimeout,
       [control](const std::string& id) { return control->port.dataPeer(id); }};
     if (restart) {
-      // Only the first registration following the exclusive stack scan
-      // can certify that no previous LOG writer can still reach disk.
       // During a live epoch change the old budget and writers survive.
+      // Settle the original LOG slots before freezing the file inventory.
       data::OwnerRestart::Work work;
       work.stop = [control, live, key](const data::TermRecord& prior) {
-        KJ_REQUIRE(live() && !control->restoredAt.expired() && !control->openings.contains(key),
+        KJ_REQUIRE(live() && !control->openings.contains(key),
             "previous writer is still active");
         control->revocations->revokeTerm(prior.shard, {data::WRITE_GENERATION, prior.number});
       };
-      work.settle = [control, live, key](data::TermRecord prior) -> kj::Promise<void> {
-        KJ_REQUIRE(live() && control->retained && control->uploads && !control->restoredAt.expired() &&
-            !control->openings.contains(key) &&
-            control->revocations->isRevoked(prior.shard, {data::WRITE_GENERATION, prior.number}),
-            "missing exclusive startup inventory");
-        co_return;
+      work.settle = [owner = grant.get()](data::TermRecord prior) {
+        return owner->settlePreviousWriters(std::move(prior));
       };
       work.policy = data::writerPolicy(grant->registration());
       auto attempt = std::make_shared<Return>(proposal, std::move(grant), std::move(members));

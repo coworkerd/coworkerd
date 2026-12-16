@@ -414,7 +414,7 @@ export async function oxFirstTerm(binary, keys, {
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
-  let winner, second, returned;
+  let winner, second, returned, rotated;
   const logWriter = typeof processWriter?.waitForExit === 'function';
   if (logWriter) {
     assert.equal(typeof processWriter.waitForReady, 'function');
@@ -463,6 +463,12 @@ export async function oxFirstTerm(binary, keys, {
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {
+      if (line.startsWith('ox-rotated ')) {
+        assert.ok(resumed && returned && !rotated);
+        rotated = /^ox-rotated ([a-f0-9]{32}) ([a-f0-9]{32})$/.exec(line);
+        assert.ok(rotated);
+        continue;
+      }
       if (line.startsWith('ox-return ')) {
         assert.ok(resumed && !returned);
         [, returned] = /^ox-return ([a-f0-9]{32})$/.exec(line);
@@ -589,7 +595,7 @@ export async function oxFirstTerm(binary, keys, {
     if (reopen) assert.ok(restarted);
     if (writerSockets) assert.ok(replayed);
     else if (imageDirectory) assert.equal(turn, 8);
-    if (resumed) assert.ok(returned, 'missing registered return proposal');
+    if (resumed) assert.ok(returned && rotated, 'missing registered return or same-daemon rotation');
     assert.ok(!race || operations.length === 0, 'missing term event');
   } finally {
     close();
@@ -652,7 +658,17 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'small-log', ...database, first: '3', last: '3' },
         { kind: 'hint', ...term, objectId: database.objectId, generation: 1, commit: '3', dueUnixMs: '0' });
     }
-    if (resumed) expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
+    if (resumed) {
+      expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
+      for (const number of [1, 2]) {
+        const root = { ...term, shard: 4, term: String(number) };
+        expected.push({ kind: 'term', ...root }, { kind: 'start', ...root },
+          { kind: 'locator', ...root, nodeId: 'owner', memberEpoch: String(number + 1), presence: rotated[number] },
+          { kind: 'cut', ...database, objectId: '0000000000000004' + 'b'.repeat(48), last: '1',
+            // Both cuts start at 1. The higher term excludes the older cut.
+            term: root.term, previousCut: null });
+      }
+    }
     if (returning === 'reopen') {
       const start = retained ? '4' : '3';
       expected.push({ kind: 'cut', ...database, term: '2', first: start, last: start,
@@ -668,7 +684,8 @@ export async function oxFirstTerm(binary, keys, {
   for (const entry of expected) {
     assert.deepEqual(authority.find(row =>
       row.parsed?.kind === entry.kind && row.parsed.namespaceId === entry.namespaceId &&
-      row.parsed.term === entry.term && row.parsed.objectId === entry.objectId && row.parsed.number === entry.number &&
+      row.parsed.shard === entry.shard && row.parsed.term === entry.term &&
+      row.parsed.objectId === entry.objectId && row.parsed.number === entry.number &&
       row.parsed.first === entry.first)?.parsed, entry);
   }
   return records;
