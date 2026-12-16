@@ -73,7 +73,7 @@ public:
     std::string host = "localhost";
     KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { host = value.cStr(); }
     auto path = requestPath(url);
-    auto prepared = co_await live.prepare(std::move(host), path);
+    auto prepared = co_await live.prepare(host, path);
     if (auto error = std::get_if<Refusal>(&prepared)) {
       co_return refuse(*error, method, deadline);
     }
@@ -94,8 +94,9 @@ public:
         {}, id, {}, version, std::move(pins)};
     AdmittedIngress admission{std::move(selected), std::move(request), std::move(*execution), {}};
     if (version->assets) {
-      PackageAssets reader(admission.execution.source.revision, *version);
-      AssetLayer layer(reader, stats, timer, 0, table);
+      auto reader = std::make_shared<PackageAssets>(admission.execution.source.revision, *version);
+      live.publishAsset(runtimeHostname(std::move(host)), admission.request.views().source, {version, reader});
+      AssetLayer layer(*reader, stats, timer, 0, table);
       auto reply = co_await layer.prepare(*version, AssetLayer::Source::INGRESS, method, path, headers, deadline);
       KJ_IF_SOME(http, reply) { co_return kj::mv(http); }
     }

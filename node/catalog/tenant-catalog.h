@@ -199,6 +199,14 @@ public:
   // An invalid name has no owner. Never construct a claim key for it.
   // Exclude the query before choosing tenants and matching routes.
   kj::Promise<Lookup> route(std::string hostname, std::string path);
+  // Only the FIFO owns a cached miss. A reader can observe its lifetime,
+  // never extend it across a claim, eviction or the original expiry.
+  struct PathProof {
+    std::weak_ptr<const void> miss;
+    uint64_t at = 0, ttl = 0;
+    bool valid(uint64_t now) const { return !ttl || (now - at < ttl && !miss.expired()); }
+  };
+  std::optional<PathProof> pathProof(const std::string& canonicalHost) const;
   // Record the cursor before first load. Treat an in-flight load as loaded
   // and reread its latest revision if named during loading. Invalidate both
   // positive and negative hostname results even at the same manifest revision.

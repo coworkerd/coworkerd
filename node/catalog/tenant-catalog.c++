@@ -59,12 +59,21 @@ class Misses {
     Name name;
     uint64_t at;
     uint64_t slot;  // highest claim checked for an unowned host, zero if none
+    std::shared_ptr<const void> lifetime;
   };
   std::list<Entry> fifo;
   std::map<Name, std::list<Entry>::iterator> entries;
   uint64_t since = 0, used = 0;
 
 public:
+  std::optional<TenantCatalog::PathProof> proof(const std::string& host, const CatalogLimits& limits) {
+    auto it = entries.find({Name::HOST, host});
+    if (it == entries.end()) return {};
+    auto& entry = *it->second;
+    if (!entry.lifetime) entry.lifetime = std::make_shared<char>();
+    return TenantCatalog::PathProof{entry.lifetime, entry.at, limits.negativeTtlMs};
+  }
+
   std::optional<uint64_t> find(const Name& name, uint64_t now, const CatalogLimits& limits) {
     while (!fifo.empty() && now - fifo.front().at >= limits.negativeTtlMs) erase(fifo.front().name);
     auto it = entries.find(name);
@@ -89,7 +98,7 @@ public:
     if (!limits.maxNegativeEntries || !limits.negativeTtlMs) return;
     erase(name);
     if (entries.size() == limits.maxNegativeEntries) erase(fifo.front().name);
-    entries.emplace(name, fifo.insert(fifo.end(), {name, now, slot}));
+    entries.emplace(name, fifo.insert(fifo.end(), {name, now, slot, {}}));
   }
 
   uint64_t remainingMs(uint64_t now, const CatalogLimits& limits) const {
@@ -1006,6 +1015,12 @@ kj::Promise<Lookup> TenantCatalog::trialBase(std::string id, uint64_t minimum) {
   // ordinary miss and capacity limits.
   bool behind = it != state->residents.end() && it->second.tenant->manifest.revision < minimum;
   return state->lookup({Name::ID, std::move(id)}, behind, minimum);
+}
+
+std::optional<TenantCatalog::PathProof> TenantCatalog::pathProof(const std::string& host) const {
+  if (host == state->defaultHost || !hostnameValid(host)) return PathProof{};
+  if (state->owners.contains(host)) return {};
+  return state->misses.proof(host, state->limits);
 }
 
 kj::Promise<Lookup> TenantCatalog::route(std::string hostname, std::string path) {
