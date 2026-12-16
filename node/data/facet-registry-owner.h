@@ -24,7 +24,10 @@ struct FacetHooks {
   std::function<kj::Promise<void>(FacetRef)> open;
   // Close admission and stop the selected writers. Drain or reconcile
   // their old OwnerWrites before returning. Throw if any cannot stop.
-  std::function<kj::Promise<void>(std::span<const Database>)> stop;
+  // Report each irreversible detach in the same turn, leaves first,
+  // even if a later stop fails or the waiter goes away.
+  using Detached = std::function<void(const Database&)>;
+  std::function<kj::Promise<void>(std::span<const Database>, Detached)> stop;
   // After a permanent mark, persist any terminal owner settlement and
   // schedule ordinary directory cleanup. Retrying this must be safe.
   std::function<kj::Promise<void>(Database)> settle;
@@ -36,6 +39,13 @@ enum class ClearResult { REFUSED, CONFIRMED, UNKNOWN };
 // dependencies alive through each call. All opens and mutations pass
 // through it. The root is already attached. A writer checks current()
 // before admitting work, including calls on a previously given handle.
+//
+// Serialize registry operations here, including sibling opens while a
+// lookup or stop is waiting. Overlap fails for retry. Established writers
+// outside the fenced subtree keep running. Reuse a live binding only on
+// the same slot. Evict it before moving it or recycling that slot. Finish
+// the single saved batch (reconciling an unknown clear first) before a
+// new mutation or another first open needs to settle a deletion.
 template <class Objects>
 class FacetTree {
 public:
@@ -81,10 +91,7 @@ public:
       KJ_REQUIRE(it->second->binding == wanted && current(it->second), "local facet slot in use");
       co_return it->second;
     }
-    if (auto pending = holder.pendingFacets(object, term)) {
-      KJ_REQUIRE(pending->parent != parent->database ||
-          (pending->name && *pending->name != wanted.name), "facet deletion is still pending");
-    }
+    KJ_REQUIRE(!holder.pendingFacets(object, term), "facet deletion is still pending");
     // An uncertain registry create can still have landed. Invalidate
     // before dispatch as well as after any concurrent accounting walk.
     if (access == FacetAccess::CREATE) sizes.bindingChanged();
@@ -107,7 +114,7 @@ public:
     if (failure) {
       // A successor may have just sealed an earlier owner's request
       // instead of answering a first cut. No handle escaped this open.
-      if (live() && holder.facet(*db, term).deletion) co_await credit(*db);
+      if (live() && holder.facet(*db, term).deletion) co_await credit(*db, wanted);
       kj::throwRecoverableException(kj::mv(*failure));
       co_return nullptr;
     }
@@ -120,12 +127,16 @@ public:
   // A cold sibling's first-open gate can complete a deletion outside
   // bind(). Recheck its exact mark before crediting a closed image.
   kj::Promise<void> reclaim(Database db) {
-    KJ_REQUIRE(!busy && live() && db.object == object && db.number &&
-        !holder.pendingFacets(object, term), "foreign or pending facet settlement");
+    KJ_REQUIRE(!busy && live() && db.object == object && db.number, "foreign facet settlement");
     for (auto& [slot, active]: handles) KJ_REQUIRE(active->database != db, "facet still attached");
     busy = true;
     KJ_DEFER(busy = false);
-    co_await credit(std::move(db));
+    if (auto pending = holder.pendingFacets(object, term)) {
+      KJ_REQUIRE(pending->sealed == db, "different settlement pending");
+      co_await finish(std::move(pending));
+    } else {
+      co_await credit(std::move(db), {});
+    }
   }
 
   // The caller has drained and evicted this local writer. A parent
@@ -188,15 +199,40 @@ private:
   bool live() const { return holder.owns({object, 0}, term) && hooks.live(); }
   void check() const { KJ_REQUIRE(live(), "facet tree lost its term"); }
 
-  kj::Promise<void> credit(Database db) {
-    auto marked = co_await facetMarkerPresent(objects, key(FacetKey{db, true}));
+  kj::Promise<void> credit(Database db, std::optional<FacetName> binding) {
+    auto pin = sizes.pinDeletion();
+    // A first-open failure with a local deletion decision has already
+    // closed this number. Save it before another bucket read can fail.
+    // External cold credits must instead prove the mark before adoption.
+    if (!binding) {
+      auto marked = co_await facetMarkerPresent(objects, key(FacetKey{db, true}));
+      check();
+      KJ_REQUIRE(marked, "permanent deletion not confirmed");
+    }
+    auto batch = std::make_shared<FacetBatch>(FacetBatch{db, {}, {db}});
+    if (binding) {
+      batch->parent.number = binding->parent;
+      batch->name = std::move(binding->name);
+    }
+    batch->sealed = db;
+    batch->pin = std::move(pin);
+    holder.holdFacets(batch, term);
+    accept(batch, ClearResult::CONFIRMED);
+    co_await finish(std::move(batch));
+  }
+
+  kj::Promise<void> stop(const std::vector<Database>& victims) {
+    if (victims.empty()) co_return;
+    auto selected = [&](const Database& db) {
+      return db.object == object && std::ranges::binary_search(victims, db.number, {}, &Database::number);
+    };
+    co_await hooks.stop(victims, [&](const Database& db) {
+      KJ_REQUIRE(selected(db), "unrelated writer detached");
+      std::erase_if(handles, [&](auto& entry) { return entry.second->database == db; });
+      sizes.invalidate();
+    });
     check();
-    KJ_REQUIRE(marked, "permanent deletion not confirmed");
-    holder.facet(db, term).deletion = FacetIntentKey{db, term};
-    sizes.deleting(db);
-    co_await hooks.settle(db);
-    check();
-    sizes.deleted(db, true, true);
+    for (auto& [slot, handle]: handles) KJ_REQUIRE(!selected(handle->database), "writer still attached");
   }
 
   kj::Promise<void> erase(FacetRef parent, std::optional<std::string> name, Clear write) {
@@ -212,28 +248,26 @@ private:
       if (same && name) co_return;  // Never resolve a replacement by name on retry.
     }
     closing = std::make_shared<FacetBatch>(FacetBatch{parent->database, name, {}});
+    closing->pin = sizes.pinDeletion();
+    auto& victims = closing->remaining;
     auto selected = parent->database;
     if (name) {
       FacetName wanted{selected.number, *name};
       auto found = co_await registry.resolve(wanted, FacetAccess::LOOKUP);
       check();
-      if (!found) co_return;
-      selected = *found;
+      if (!found) {
+        victims = co_await registry.descendants(selected.number, name);
+        if (victims.empty()) co_return;
+      } else {
+        victims = co_await registry.descendants(found->number);
+        victims.insert(victims.begin(), *found);
+      }
+    } else {
+      victims = co_await registry.descendants(selected.number);
     }
-    auto& victims = closing->remaining;
-    victims = co_await registry.descendants(selected.number);
     check();
-    if (name) victims.insert(victims.begin(), selected);
-    // No local child may escape the stored subtree or be admitted while
-    // discovery, writer settlement or the selected write is suspended.
-    if (!victims.empty()) {
-      co_await hooks.stop(victims);
-      check();
-      std::erase_if(handles, [&](auto& entry) {
-        return std::ranges::binary_search(victims, entry.second->database.number,
-            {}, &Database::number);
-      });
-    }
+    co_await stop(victims);
+    check();
     holder.holdFacets(closing, term);
     auto result = ClearResult::CONFIRMED;
     if (write) result = co_await write();
@@ -255,18 +289,38 @@ private:
 
   kj::Promise<void> finish(std::shared_ptr<FacetBatch> batch) {
     KJ_REQUIRE(!batch->awaitingClear, "database clear needs reconciliation");
+    if (batch->sealed && !batch->discovered) {
+      // A successor can seal the requested parent before its children.
+      // Retain that exact number even if discovery or settlement fails.
+      auto marked = co_await facetMarkerPresent(objects, key(FacetKey{*batch->sealed, true}));
+      check();
+      auto children = co_await registry.descendants(batch->sealed->number, {}, marked);
+      check();
+      co_await stop(children);
+      check();
+      batch->remaining.insert(batch->remaining.end(), children.begin(), children.end());
+      holder.deleting(batch, term);
+      for (auto& child: children) sizes.deleting(child);
+      // If the first seal failed before landing, include this number
+      // in the normal request and latest-term checks too.
+      if (!marked) batch->sealed.reset();
+      batch->discovered = true;
+    }
     auto current = [this] { return live(); };
     // Durable §2.1. No permanent mark until every request is confirmed.
     for (auto& db: batch->remaining) {
+      if (batch->sealed == db) continue;
       co_await confirmFacetMarker(objects, key(FacetIntentKey{db, term}), body, current);
       check();
     }
     while (!batch->remaining.empty()) {
       auto db = batch->remaining.back();
-      KJ_REQUIRE(co_await hooks.latest(term), "facet owner superseded after request");
-      check();
-      co_await confirmFacetMarker(objects, key(FacetKey{db, true}), body, current);
-      check();
+      if (batch->sealed != db) {
+        KJ_REQUIRE(co_await hooks.latest(term), "facet owner superseded after request");
+        check();
+        co_await confirmFacetMarker(objects, key(FacetKey{db, true}), body, current);
+        check();
+      }
       co_await hooks.settle(db);
       check();
       sizes.deleted(db, true, true);

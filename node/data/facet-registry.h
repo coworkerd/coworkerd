@@ -55,9 +55,11 @@ public:
   // transitive closure in number order, including cold databases with
   // no local handle. Completing in reverse order leaves a live path to
   // each unfinished child if a pass stops between permanent marks.
-  kj::Promise<std::vector<Database>> descendants(uint32_t parent) {
+  kj::Promise<std::vector<Database>> descendants(uint32_t parent,
+      std::optional<std::string> missingName = {}, bool sealed = false) {
     auto scan = co_await list();
-    std::set<uint32_t> below{parent};
+    std::set<uint32_t> below;
+    if (!missingName) below.insert(parent);
     std::map<uint32_t, uint32_t> bridges;
     std::vector<Database> result;
     for (auto& [number, ancestor]: scan.parents) {
@@ -69,13 +71,22 @@ public:
       // needed by unmarked descendants, memoizing the live ancestor.
       auto at = ancestor;
       std::vector<uint32_t> path;
-      while (at && !scan.parents.contains(at)) {
+      while (at && !below.contains(at) && !scan.parents.contains(at)) {
         if (auto known = bridges.find(at); known != bridges.end()) {
           at = known->second;
           break;
         }
         auto link = decodeFacet(co_await read(at), format);
         requireStorage(link.has_value() && link->parent < at, "invalid deleted facet registration");
+        // Retrying a delete by name after the parent mark landed can
+        // still find unmarked children through its original registration.
+        if (missingName && link->parent == parent && link->name == *missingName) {
+          auto mark = key(FacetKey{{object, at}, true});
+          requireStorage(co_await facetMarkerPresent(objects, std::move(mark)), "missing parent mark");
+          checkLive();
+          below.insert(at);
+          break;
+        }
         path.push_back(at);
         at = link->parent;
       }
@@ -85,7 +96,8 @@ public:
         result.push_back({object, number});
       }
     }
-    co_await checkPath(scan, parent);
+    // A first-open settlement has already verified the exact mark.
+    if (!sealed) co_await checkPath(scan, parent);
     checkLive();
     co_return result;
   }

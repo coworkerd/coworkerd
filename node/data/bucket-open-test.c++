@@ -759,6 +759,12 @@ void receiptEviction() {
     evictDatabaseReceipts(*dir, facet, [] { return false; });
   });
   expect(stale != kj::none && dir->listNames().size() == 4, "stale eviction removed receipts");
+  unsigned checks = 0;
+  auto lost = kj::runCatchingExceptions([&] {
+    evictDatabaseReceipts(*dir, facet, [&] { return ++checks == 1; });
+  });
+  expect(lost != kj::none && dir->listNames().size() == 3 && read.cursor(*dir, facet, "boot", live),
+      "continued receipt removal after losing eviction authority");
   for (int i = 0; i < 2; ++i) evictDatabaseReceipts(*dir, facet, [] { return true; });
   expect(dir->listNames().size() == 2 && !read.cursor(*dir, facet, "boot", live) &&
       !read.run(*dir, facet, "boot", live) && read.cursor(*dir, root, "boot", live) &&
@@ -766,7 +772,7 @@ void receiptEviction() {
 }
 
 struct TreeObjects: FacetObjects {
-  std::string uncertain;
+  std::string uncertain, lostProbe;
   bool landed = false;
   std::set<uint32_t> images;
 
@@ -788,7 +794,7 @@ struct TreeObjects: FacetObjects {
   }
 
   kj::Promise<ObjectResponse> get(std::string path) {
-    if (path == uncertain) co_return ObjectResponse{503, ""};
+    if (path == uncertain || (path == lostProbe && objects.contains(path))) co_return ObjectResponse{503, ""};
     co_return co_await FacetObjects::get(std::move(path));
   }
 };
@@ -798,9 +804,13 @@ struct TreeFixture {
   ShardOpenings& holder;
   Term epoch;
   GrowthAccount growth;
+  std::optional<ColdDebit> debit;
   bool live = true, latest = true, busy = false, failSettlement = false;
   std::vector<uint32_t> stopped, settled;
   std::function<kj::Promise<void>()> onStop = [] { return kj::READY_NOW; };
+  std::function<kj::Promise<void>()> onLatest = [] { return kj::READY_NOW; };
+  std::function<kj::Promise<void>()> onDetach = [] { return kj::READY_NOW; };
+  std::function<kj::Promise<void>()> onSettle = [] { return kj::READY_NOW; };
   ObjectSize sizes;
   FacetTree<TreeObjects> tree;
 
@@ -810,7 +820,15 @@ struct TreeFixture {
       return id == object && t == epoch && tenant == "tenant" && live;
     };
     h.local = [](auto&) { return std::vector<DatabaseSize>{}; };
-    return bindGrowth(growth, std::move(h));
+    h.facets = [this](Object) -> kj::Promise<std::vector<Database>> {
+      FacetRegistry registry(bucket, object, expected, [this] { return live; });
+      co_return co_await registry.unmarked();
+    };
+    h.cold = [this](Database db, Term epoch) -> kj::Promise<DatabaseSize> {
+      expect(db == root, "unexpected unmarked facet");
+      return DatabaseSize{db, epoch, 1, 0, 4096, 0};
+    };
+    return bindGrowth(growth, std::move(h), [this](const Object&) { return debit ? &*debit : nullptr; });
   }
 
   TreeFixture(TreeObjects& bucket, ShardOpenings& holder, Term epoch = term)
@@ -822,7 +840,10 @@ struct TreeFixture {
   FacetHooks callbacks() {
     return {
       [this] { return live; },
-      [this](Term t) -> kj::Promise<bool> { return latest && t == epoch; },
+      [this](Term t) -> kj::Promise<bool> {
+        co_await onLatest();
+        co_return latest && t == epoch;
+      },
       [this](FacetRef ref) -> kj::Promise<void> {
         auto& db = ref->database;
         expect(ref->term == epoch && ref->binding && ref->binding->parent < db.number,
@@ -836,18 +857,22 @@ struct TreeFixture {
         expect(holder.cutAnswered(db, epoch) && !result.plan.through, "unverified first open");
         if (bucket.images.contains(db.number)) growth.reopenEvictedDatabase(db, 4096);
       },
-      [this](std::span<const Database> victims) -> kj::Promise<void> {
+      [this](std::span<const Database> victims, FacetHooks::Detached detached) -> kj::Promise<void> {
         KJ_REQUIRE(!busy, "descendant cannot stop");
         for (auto& db: victims) stopped.push_back(db.number);
         co_await onStop();
-        for (auto& db: victims) growth.evictDatabase(db);
+        for (auto it = victims.rbegin(); it != victims.rend(); ++it) {
+          growth.evictDatabase(*it);
+          detached(*it);
+          co_await onDetach();
+        }
       },
       [this](Database db) -> kj::Promise<void> {
         expect(bucket.objects.contains(key(FacetKey{db, true})), "settled before permanent mark");
+        co_await onSettle();
         KJ_REQUIRE(!failSettlement, "lost settlement answer");
         settled.push_back(db.number);
         bucket.images.erase(db.number);
-        return kj::READY_NOW;
       }
     };
   }
@@ -1095,6 +1120,136 @@ void coldCredit(kj::WaitScope& wait) {
   expect(!f.growth.localTenantBytes("tenant"), "permanent cold mark retained the charge");
 }
 
+void successorSubtree(kj::WaitScope& wait) {
+  constexpr Term prior{1, 7};
+  for (bool alreadyMarked: {false, true}) {
+    TreeObjects store;
+    ShardOpenings old(shard, 4, prior);
+    TreeFixture first(store, old, prior);
+    auto parent = first.start(wait, first.tree.root(), 1, "branch");
+    auto child = first.start(wait, parent, 2, "child");
+    first.put(parent);
+    first.put(child);
+    first.latest = false;
+    reject(first.tree.remove(first.tree.root(), "branch"), wait);
+    expect(store.objects.contains(key(FacetIntentKey{parent->database, prior})) &&
+        store.objects.contains(key(FacetIntentKey{child->database, prior})) &&
+        !first.marked(parent) && !first.marked(child), "did not interrupt before both marks");
+    old.release();
+    ShardOpenings next(shard, 4, term);
+    TreeFixture second(store, next);
+    auto root = second.tree.root();
+    if (alreadyMarked) {
+      store.objects.emplace(key(FacetKey{parent->database, true}), body);
+    } else {
+      reject(second.tree.bind(root, 1, "branch", FacetAccess::LOOKUP), wait);
+      expect(second.marked(parent) && second.marked(child), "opening parent stranded a requested descendant");
+    }
+    second.tree.remove(root, "branch").wait(wait);
+    expect(second.marked(child) && !second.stored(child), "retry skipped child of marked parent");
+    second.sizes.prepare().wait(wait);
+    expect(second.sizes.prepared(root->database), "cold size walk still blocked");
+  }
+}
+
+void successorSettlement(kj::WaitScope& wait) {
+  for (bool probe: {false, true}) {
+    TreeObjects store;
+    ShardOpenings holder(shard, 4, term);
+    TreeFixture f(store, holder);
+    auto p = f.tree.root();
+    store.objects.emplace(key(FacetKey{facet, false}), encodeFacet({0, "lost"}, expected.format));
+    store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+    f.growth.loadVerifiedObject(object, {{0, 0}, {facet.number, 4096}});
+    if (probe) store.lostProbe = key(FacetKey{facet, true});
+    else f.failSettlement = true;
+    reject(f.tree.bind(p, 1, "lost", FacetAccess::CREATE), wait);
+    expect(store.objects.contains(key(FacetKey{facet, true})) && f.growth.localTenantBytes("tenant") == 4096,
+        "missing permanent mark or early settlement");
+    reject(f.tree.bind(p, 1, "lost", FacetAccess::CREATE), wait);
+    store.lostProbe.clear();
+    f.failSettlement = false;
+    f.tree.resume().wait(wait);
+    f.tree.resume().wait(wait);
+    f.sizes.prepare().wait(wait);
+    expect(f.settled == std::vector<uint32_t>{facet.number} && !f.growth.localTenantBytes("tenant") &&
+        f.sizes.prepared(root), "failed first-open settlement was forgotten");
+    expect(f.start(wait, p, 1, "lost")->database.number > facet.number, "old number reused");
+  }
+}
+
+void pinnedDeletion(kj::WaitScope& wait) {
+  for (bool absorbed: {false, true}) {
+    TreeObjects store;
+    ShardOpenings holder(shard, 4, term);
+    TreeFixture f(store, holder);
+    auto p = f.tree.root();
+    auto child = f.start(wait, p, 1, "child");
+    f.tree.evict(child);
+    f.growth.loadVerifiedObject(object, {{0, 0}, {child->database.number, 4096}});
+    if (absorbed) {
+      f.debit.emplace(f.growth, object, ColdDebit::Bytes{{0, 0}, {child->database.number, 4096}});
+      f.growth.absorbIdleColdObjects("tenant");
+      expect(f.growth.absorbedColdTenantBytes("tenant") == 4096, "did not absorb evicted charge");
+    }
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.onSettle = [&] { return kj::mv(gate.promise); };
+    auto pending = f.tree.remove(p, "child");
+    expect(!pending.poll(wait) && f.marked(child), "not waiting for settlement");
+    f.growth.absorbIdleColdObjects("tenant");
+    expect(!f.growth.absorbedColdTenantBytes("tenant") && f.growth.objectBytes(object) == 4096,
+        "unsettled object folded into namespace");
+    gate.fulfiller->fulfill();
+    pending.wait(wait);
+    f.sizes.prepare().wait(wait);
+    expect(!f.growth.localTenantBytes("tenant") && f.sizes.prepared(root), "deletion credit wedged");
+  }
+}
+
+void partialStop(kj::WaitScope& wait) {
+  for (bool cancel: {false, true}) {
+    TreeObjects store;
+    ShardOpenings holder(shard, 4, term);
+    TreeFixture f(store, holder);
+    auto p = f.tree.root();
+    auto active = f.start(wait, p, 1, "active");
+    auto stopped = f.start(wait, p, 2, "stopped");
+    f.put(stopped);
+    store.sends.clear();
+    f.onDetach = [cancel]() -> kj::Promise<void> {
+      KJ_REQUIRE(cancel, "next writer refused stop");
+      return kj::NEVER_DONE;
+    };
+    {
+      auto pending = f.tree.clear(p, []() -> kj::Promise<ClearResult> { return ClearResult::CONFIRMED; });
+      if (cancel) expect(!pending.poll(wait), "stop should wait");
+      else reject(kj::mv(pending), wait);
+    }
+    expect(!f.tree.current(stopped) && f.tree.current(active) && store.sends.empty(),
+        "partial stop revived stale writer or detached survivor");
+    auto reopened = f.start(wait, p, 2, "stopped");
+    expect(reopened != stopped && reopened->database == stopped->database && f.stored(reopened),
+        "stopped writer was not reopened");
+  }
+}
+
+void leaseDuringLatest(kj::WaitScope& wait) {
+  TreeObjects store;
+  ShardOpenings holder(shard, 4, term);
+  TreeFixture f(store, holder);
+  auto p = f.tree.root();
+  auto child = f.start(wait, p, 1, "child");
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.onLatest = [&] { return kj::mv(gate.promise); };
+  auto pending = f.tree.remove(p, "child");
+  expect(!pending.poll(wait) && store.objects.contains(key(FacetIntentKey{child->database, term})),
+      "latest check not held after request");
+  holder.release();
+  gate.fulfiller->fulfill();
+  reject(kj::mv(pending), wait);
+  expect(!f.marked(child) && f.settled.empty(), "marked after lease loss");
+}
+
 void lateDelete(kj::WaitScope& wait) {
   constexpr Term prior{1, 7};
   for (bool mark: {false, true}) {
@@ -1148,6 +1303,11 @@ int main() {
   changedPartners(wait);
   coldCredit(wait);
   lateDelete(wait);
+  successorSubtree(wait);
+  successorSettlement(wait);
+  pinnedDeletion(wait);
+  partialStop(wait);
+  leaseDuringLatest(wait);
   listing(wait);
   progress(wait);
   deletion(wait);

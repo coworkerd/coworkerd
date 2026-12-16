@@ -42,6 +42,9 @@ struct FacetBatch {
   std::optional<std::string> name;  // explicit delete, otherwise deleteAll
   std::vector<Database> remaining;
   bool awaitingClear = true;
+  std::shared_ptr<void> pin = {};
+  std::optional<Database> sealed = {};  // first-open deletion, recheck its mark on resume
+  bool discovered = false;
 };
 
 // One instance per shard on the holder's event loop. Both foreground
@@ -98,6 +101,7 @@ public:
   void completed(const std::shared_ptr<FacetBatch>& batch, Term term) {
     auto& object = batch->parent.object;
     KJ_REQUIRE(pendingFacets(object, term) == batch && (batch->awaitingClear || batch->remaining.empty()));
+    batch->pin.reset();
     batches.erase(object.objectId);
   }
 
