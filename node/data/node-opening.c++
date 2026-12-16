@@ -517,7 +517,7 @@ kj::Promise<void> waitForRoot(const NodeControl& node, const DurableLog::ObjectI
 // limit as admission (format sections 4.2, 10 and 12).
 UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
   auto retention = space.kind == state::NamespaceRegistration::DATABASE
-      ? 7ull * 24 * 60 * 60 * 1000 : 0ull;
+      ? D1_RETENTION_MS : 0ull;
   return {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT};
 }
 

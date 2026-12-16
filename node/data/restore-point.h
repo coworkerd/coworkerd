@@ -9,6 +9,15 @@
 
 namespace coworkerd::data {
 
+// The copy request names an existing reservation. No bookmark or
+// destination data can be supplied by the peer.
+inline std::optional<std::string> restoreOperation(std::string_view suffix, std::string_view body) {
+  if (!suffix.starts_with("/restore/") || !body.empty()) return {};
+  suffix.remove_prefix(std::string_view("/restore/").size());
+  if (!state::validRestoreOperationId(suffix)) return {};
+  return std::string(suffix);
+}
+
 // The authenticated path alone selects the source database. Accept
 // exactly a time or one complete bookmark, never a JSON number.
 inline RestoreAddress restoreAddress(const Database& source, std::string_view body) {

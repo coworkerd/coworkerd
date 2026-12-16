@@ -235,6 +235,9 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
   auto point = selected->request.resolved;
   auto bookmark = "\"through\":\"2\",\"checksum\":\"" + std::to_string(checksum) +
       "\",\"imageSha256\":\"" + point.imageSha256 + "\"";
+  KJ_REQUIRE(restoreOperation("/restore/copy-operation-123", "") == "copy-operation-123");
+  KJ_REQUIRE(!restoreOperation("/restore/copy-operation-123", "{}") &&
+      !restoreOperation("/restore/bad", "") && !restoreOperation("/restore/copy-operation-123/x", ""));
   KJ_REQUIRE(restoreAddress(db, "{" + bookmark + "}") == RestoreAddress(point));
   KJ_REQUIRE(restoreAddress(db, R"({"timestamp":"9223372036854775807"})") == RestoreAddress(INT64_MAX));
   KJ_REQUIRE(beforeFirstFile(int64_t{199}, 200) && !beforeFirstFile(int64_t{200}, 200) &&

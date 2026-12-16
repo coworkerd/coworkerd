@@ -8744,6 +8744,8 @@ public:
 
   kj::Promise<void> restorePoint(std::string tenant, std::string name, std::string id,
       std::string input, Response& response);
+  kj::Promise<void> restoreDatabase(std::string tenant, std::string name, std::string id,
+      std::string operation, Response& response);
 
   // POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query, with the management token: the statement's body goes to
   // the database's object (the control plane has already checked the caller's credential and the tenant).
@@ -8768,7 +8770,9 @@ public:
     if (auto query = path.find('?'); query != std::string::npos) {
       const auto parameters = path.substr(query + 1);
       path.resize(query);
-      KJ_REQUIRE(!path.ends_with("/restore-point"), "unexpected restore parameters");
+      if (!path.ends_with("/query"))
+        co_return co_await sendJson(response, 400, "Bad Request",
+            R"({"code":"INVALID_REQUEST","reason":"unexpected restore parameters"})");
       if (parameters == "resultsFormat=ROWS_AND_COLUMNS") resultsFormat = "ROWS_AND_COLUMNS";
       else if (parameters != "resultsFormat=ARRAY_OF_OBJECTS") {
         co_await sendJson(response, 400, "Bad Request",
@@ -8777,20 +8781,18 @@ public:
       }
     }
     path = path.substr(std::string("/__coworkerd/databases/").size());
-    const bool point = path.ends_with("/restore-point");
-    if (!point && !path.ends_with("/query")) {
+    const auto first = path.find('/');
+    const auto second = first == path.npos ? path.npos : path.find('/', first + 1);
+    const auto third = second == path.npos ? path.npos : path.find('/', second + 1);
+    const auto action = third == path.npos ? std::string() : path.substr(third);
+    const bool point = action == "/restore-point";
+    if (!point && action != "/query" && !action.starts_with("/restore/")) {
       co_await sendJson(response, 404, "Not Found",
           "{\"code\":\"NOT_FOUND\",\"reason\":\"POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query\"}");
       co_return;
     }
-    path.resize(path.size() - std::string_view(point ? "/restore-point" : "/query").size());
-    const auto slash = path.find('/');
-    const auto last = path.rfind('/');
-    if (slash == last)
-      co_return co_await sendJson(response, 400, "Bad Request",
-          R"({"code":"INVALID_REQUEST","reason":"expected tenant, database and namespace id"})");
-    const auto tenant = path.substr(0, slash), database = path.substr(slash + 1, last - slash - 1);
-    const auto namespaceId = path.substr(last + 1);
+    const auto tenant = path.substr(0, first), database = path.substr(first + 1, second - first - 1);
+    const auto namespaceId = path.substr(second + 1, third - second - 1);
     if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database) || !validSha256(namespaceId))
       co_return co_await sendJson(response, 400, "Bad Request",
           R"({"code":"INVALID_REQUEST","reason":"invalid SQL target"})");
@@ -8803,6 +8805,13 @@ public:
     }
     std::string input(KJ_ASSERT_NONNULL(text).cStr(), KJ_ASSERT_NONNULL(text).size());
     if (point) co_return co_await restorePoint(tenant, database, namespaceId, std::move(input), response);
+    if (action != "/query") {
+      auto operation = coworkerd::data::restoreOperation(action, input);
+      if (!operation)
+        co_return co_await sendJson(response, 400, "Bad Request",
+            R"({"code":"INVALID_REQUEST","reason":"invalid restore copy request"})");
+      co_return co_await restoreDatabase(tenant, database, namespaceId, std::move(*operation), response);
+    }
     auto answer = co_await queryDatabase(durable, factory, headerTable, tenant, database, namespaceId,
         std::move(input), resultsFormat, sqlDeadline);
     co_await sendJson(response, answer.status ? answer.status : 503,
@@ -9294,13 +9303,41 @@ public:
   DurableDispatch(ServerCore& server, PeerForwarder& peerForwarder, coworkerd::DurableShards& shards,
       coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable, kj::Timer& timer, coworkerd::catalog::NamespaceDispatch* namespaces,
-      std::filesystem::path restoreScratch)
+      coworkerd::catalog::CatalogSource* restoreSource, std::filesystem::path restoreScratch)
       : server(server), peerForwarder(peerForwarder), shards(shards), logPort(logPort),
         alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer), namespaces(namespaces),
-        restoreScratch(std::move(restoreScratch)) {}
+        restoreSource(restoreSource), restoreScratch(std::move(restoreScratch)) {}
+
+  // A disconnected peer may have left a conditional upload in flight.
+  // The owner keeps it and the destination exclusion until settlement.
+  kj::Promise<std::optional<int64_t>> copyDatabase(std::string tenant, std::string name,
+      std::string id, std::string operation) {
+    KJ_REQUIRE(namespaces && restoreSource);
+    auto copy = shards.restoreDatabase(*restoreSource, restorePool(), std::move(tenant),
+        std::move(name), std::move(id), std::move(operation)).fork();
+    restoreJobs.add(copy.addBranch().ignoreResult());
+    return copy.addBranch();
+  }
 
   // A preview and a subsequent copy use the same D1 retention policy
   // and worker budget. Neither needs to open the live SQLite database.
+  coworkerd::data::RestoreWorkers& restorePool() {
+    namespace data = coworkerd::data;
+    if (!restoreWorkers) {
+      const auto& config = server.placementConfig();
+      // With the default four recovery slots two databases can be
+      // inspected for one tenant while a second tenant is copying.
+      using Workers = data::RestoreWorkers;
+      auto slots = config.durableLog.recoverParallelism;
+      auto perTenant = (slots + 1) / 2;
+      auto bytes = std::min<uint64_t>(config.durableLog.objectBytes, uint64_t(UINT32_MAX) * 65536) +
+          Workers::WINDOW_BYTES;
+      restoreWorkers.emplace(slots, Workers::Limits{slots, perTenant, slots * bytes, perTenant * bytes},
+          config.desiredState.objectStore, restoreScratch, data::D1_RETENTION_MS);
+    }
+    return *restoreWorkers;
+  }
+
   kj::Promise<coworkerd::data::RestoreSelection> selectRestorePoint(std::string tenant, std::string name,
       coworkerd::data::Database source, coworkerd::data::RestoreAddress address) {
     namespace data = coworkerd::data;
@@ -9320,19 +9357,7 @@ public:
     KJ_REQUIRE(co_await reader.confirm(id, tenant, {}, space), "restore source removed");
     auto first = owner.tenant->manifest.databases.at(name).restoredAtUnixMs;
     if (data::beforeFirstFile(address, first)) co_return nullptr;
-    if (!restoreWorkers) {
-      const auto& config = server.placementConfig();
-      // With the default four recovery slots two databases can be
-      // inspected for one tenant while a second tenant is copying.
-      using Workers = data::RestoreWorkers;
-      auto slots = config.durableLog.recoverParallelism;
-      auto perTenant = (slots + 1) / 2;
-      auto bytes = std::min<uint64_t>(config.durableLog.objectBytes, uint64_t(UINT32_MAX) * 65536) +
-          Workers::WINDOW_BYTES;
-      restoreWorkers.emplace(slots, Workers::Limits{slots, perTenant, slots * bytes, perTenant * bytes},
-          config.desiredState.objectStore, restoreScratch, data::writerPolicy(space).retentionMs);
-    }
-    auto lookup = restoreWorkers->schedule(tenant);
+    auto lookup = restorePool().schedule(tenant);
     auto selected = co_await lookup(source, address);
     KJ_REQUIRE(co_await reader.confirm(id, tenant, {}, space), "restore source removed");
     auto current = co_await binding();
@@ -9966,9 +9991,31 @@ private:
   const kj::HttpHeaderTable& headerTable;
   kj::Timer& timer;
   coworkerd::catalog::NamespaceDispatch* namespaces;
+  coworkerd::catalog::CatalogSource* restoreSource;
   std::filesystem::path restoreScratch;
   std::optional<coworkerd::data::RestoreWorkers> restoreWorkers;
+  struct RestoreErrors final: kj::TaskSet::ErrorHandler {
+    void taskFailed(kj::Exception&& e) override { KJ_LOG(WARNING, "database restore incomplete", e); }
+  } restoreErrors;
+  kj::TaskSet restoreJobs{restoreErrors};
 };
+
+kj::Promise<void> PeerRpcService::restoreDatabase(std::string tenant, std::string name,
+    std::string id, std::string operation, Response& response) {
+  std::optional<int64_t> first;
+  bool failed = false;
+  try {
+    first = co_await durable.copyDatabase(std::move(tenant), std::move(name), id, operation);
+  } catch (const kj::Exception&) {
+    failed = true;
+  }
+  if (failed) co_return co_await sendJson(response, 503, "Service Unavailable",
+      R"({"code":"STORAGE_UNAVAILABLE","retryable":true,"reason":"cannot verify restore copy"})");
+  if (!first) co_return co_await sendJson(response, 409, "Conflict", R"({"code":"RESTORE_NOT_OWNER"})");
+  co_await sendJson(response, 200, "OK", R"({"namespaceId":)" + coworkerd::json::quote(id) +
+      R"(,"operationId":)" + coworkerd::json::quote(operation) +
+      R"(,"firstFileUnixMs":)" + coworkerd::json::quote(std::to_string(*first)) + "}");
+}
 
 kj::Promise<void> PeerRpcService::restorePoint(std::string tenant, std::string name,
     std::string id, std::string input, Response& response) {
@@ -15750,7 +15797,8 @@ int run(Launch launch) {
     }
   });
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable,
-      timer, deployment ? &deployment->catalog().dispatch() : nullptr, stackDirectory);
+      timer, deployment ? &deployment->catalog().dispatch() : nullptr,
+      deployment ? &deployment->catalog().restoreSource() : nullptr, stackDirectory);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   BindingDispatch::LocalOpen socketOpen;
