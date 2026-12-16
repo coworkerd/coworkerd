@@ -52,6 +52,7 @@ private:
   const std::string tenant;
   const uint64_t keep;
   uint64_t keepFrom = 0, removed = 0;
+  bool attempted = false;
   ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
   std::optional<ObjectListingPage> page;
   size_t index = 0;

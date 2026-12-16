@@ -437,8 +437,14 @@ kj::Promise<bool> TenantMaintenance::prunePage(RevisionPrune& cursor, uint32_t l
     requireStorage(n > cursor.removed, "revision listing out of order");
     if (!limit) co_return false;
     --limit;
-    co_await s.maintenance.removeRevision(id, n);
-    requireStorage(!(co_await s.storage.ageMs(ManifestKey{id, n})).has_value(), "pruned revision still listed");
+    // This key can have disappeared while a reply was lost or while
+    // confirmation was suspended. Never issue a second DELETE on a miss.
+    if (!cursor.attempted || (co_await s.storage.ageMs(ManifestKey{id, n}))) {
+      cursor.attempted = true;
+      co_await s.maintenance.removeRevision(id, n);
+      requireStorage(!(co_await s.storage.ageMs(ManifestKey{id, n})).has_value(), "pruned revision still listed");
+    }
+    cursor.attempted = false;
     cursor.removed = n;
   }
   cursor.token = std::move(page.nextToken);

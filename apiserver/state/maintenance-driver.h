@@ -34,7 +34,17 @@ public:
   // orphan walk, including for permanent marks with no manifest. The
   // independent mark pass also sees ids without surviving registrations.
   void startInventory() { begin(Pass::INVENTORY); }
-  void startNamespaceMarks() { begin(Pass::MARKS); }
+
+  // Supply conservative bounds for all nodes that could still have
+  // missed the mark. Omission defers retirement, including after a
+  // settings change whose previous bounds are unknown.
+  struct Retirement {
+    uint64_t recheckMs, partnerWaitMs, leaseMs;
+  };
+  void startNamespaceMarks(std::optional<Retirement> retirement = {}) {
+    begin(Pass::MARKS);
+    directory->retirement = retirement;
+  }
 
   bool finished() const { return pass == Pass::IDLE; }
 
@@ -66,6 +76,7 @@ private:
     ListingProgress progress{ListingProgress::Scope::INCREMENTAL};
     std::string token;
     std::optional<ObjectListingPage> page;
+    std::optional<Retirement> retirement;
     size_t index = 0;
   };
 
@@ -146,7 +157,7 @@ private:
       if (marks) {
         auto name = std::get_if<state::NamespaceKey>(&*parsed);
         if (!name || !name->deleted) continue;
-        co_await removal.resumeNamespace(name->namespaceId);
+        co_await marked(name->namespaceId, scan.retirement);
         ++scan.index;
         co_return false;
       }
@@ -163,6 +174,27 @@ private:
     scan.token = std::move(page.nextToken);
     scan.page.reset();
     co_return scan.token.empty();
+  }
+
+  kj::Promise<void> marked(std::string id, std::optional<Retirement> bounds) {
+    if (bounds) {
+      const auto [recheck, wait, lease] = *bounds;
+      auto keep = state::namespaceKeepMs(recheck, wait, lease);
+      auto reply = co_await writer.transport.objects.get(state::key(state::NamespaceKey{id, true}));
+      if (reply.status == 404 && objectErrorCode(reply.bytes) == "NoSuchKey") co_return;
+      requireStorage(reply.status == 200, "namespace mark read failed");
+      auto mark = state::decodeNamespaceDeletion(reply.bytes);
+      requireStorage(mark && mark->namespaceId == id, "invalid namespace mark");
+      // oldMark verifies the same record and allows equality, including
+      // its store-clock margin. Require strictly more than the sum here.
+      if (keep != UINT64_MAX && (co_await writer.reader.names.oldMark(*mark, writer.nowUnixMs(), keep + 1))) {
+        // The operation rechecks the mark and requires exact absence of
+        // the registration even after an interrupted first DELETE.
+        co_await removal.retireNamespace(*mark, recheck, wait, lease);
+        co_return;
+      }
+    }
+    co_await removal.resumeNamespace(std::move(id));
   }
 
   kj::Promise<bool> maintain(Visit& v) {

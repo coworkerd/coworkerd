@@ -45,6 +45,10 @@ struct Recovery {
     namespaces.push_back(id);
   }
 
+  kj::Promise<void> retireNamespace(NamespaceDeletion record, uint64_t recheck, uint64_t wait, uint64_t lease) {
+    co_await sweepNamespace(rig.names, record, 1, namespaceKeepMs(recheck, wait, lease));
+  }
+
   std::optional<std::string> pendingNamespace() const { return pending; }
 
   kj::Promise<void> resumePending() {
@@ -154,6 +158,83 @@ void prune(kj::WaitScope& wait) {
       w.o.data.contains(name(5)), "wrong retention");
 }
 
+void replay(kj::WaitScope& wait) {
+  World w(wait);
+  w.seed("a");
+  auto unused = module("a", "unused").key;
+  w.o.data[key(unused)] = "unused";
+  unsigned attempts = 0;
+  w.o.listing = [&](auto p, auto, auto token) -> std::optional<ObjectListingPage> {
+    if (p != tenantPrefix("a")) return {};
+    if (token.empty()) return ObjectListingPage{{}, {}, "A"};
+    if (token == "A") return ObjectListingPage{{}, {}, "B"};
+    if (token == "B") {
+      if (++attempts == 1) w.o.date = 0;
+      return ObjectListingPage{{{key(unused)}}, {}, "C"};
+    }
+    check(token == "C", "skipped failed sweep page");
+    return ObjectListingPage{{{key(unused)}}, {}, "A"};
+  };
+  w.driver.startTenant("a");
+  for (unsigned n = 0; n < 5; ++n) check(!w.step(), "lost empty sweep page");
+  failed(wait, w.driver.step());
+  check(attempts == 1 && w.reports.unused.empty(), "missing store clock authorized a report");
+  w.o.date = 101000;
+  check(!w.step() && attempts == 2 && w.reports.unused.size() == 1, "changed continuation after failure");
+  auto heads = w.o.count("head " + key(unused));
+  failed(wait, w.driver.step());
+  check(w.o.count("head " + key(unused)) == heads && w.reports.unused.size() == 1,
+      "started work on a repeated sweep page");
+}
+
+void admission(kj::WaitScope& wait) {
+  World w(wait);
+  for (unsigned limit: {0, 1001}) {
+    bool rejected = false;
+    try {
+      Driver invalid(w.api, w.recovery, w.reports, 1000, limit);
+    } catch (const kj::Exception&) {
+      rejected = true;
+    }
+    check(rejected, "accepted oversized page or zero limit");
+  }
+  Driver driver(w.api, w.recovery, w.reports, 1000, 1000);
+  driver.startInventory();
+  w.o.writerAllowed = false;
+  failed(wait, driver.step());
+  check(!driver.finished() && !w.o.count("list " + tenantIdsPrefix()), "lost fence admitted inventory");
+  w.o.writerAllowed = true;
+  check(driver.step().wait(wait), "empty inventory did not finish");
+  driver.startInventory();
+  w.api.stop();
+  failed(wait, driver.step());
+  check(!driver.finished() && w.o.count("list " + tenantIdsPrefix()) == 1, "stopped writer admitted a step");
+}
+
+void unconfirmed(kj::WaitScope& wait) {
+  World w(wait, 1);
+  for (uint64_t n = 1; n <= 5; ++n) w.seed("a", n);
+  const auto first = key(ManifestKey{"a", 1}), second = key(ManifestKey{"a", 2});
+  w.driver.startTenant("a");
+  check(!w.step() && !w.step(), "missing prune stage");
+  w.o.beforeDelete = [&](auto k) {
+    check(k == first, "wrong first removal");
+    w.o.data.erase(k);
+    failStorage("lost removal reply");
+  };
+  failed(wait, w.driver.step());
+  w.o.beforeDelete = {};
+  check(!w.step() && !w.o.count("remove " + first) && w.o.data.contains(second),
+      "retried a confirmed removal");
+  auto deleting = w.o.revision(5);
+  deleting.revision = 6;
+  markTenantDeleting(deleting);
+  w.o.seed(deleting);
+  w.finish();
+  check(w.o.data.contains(second) && !w.o.count("list " + tenantPrefix("a")),
+      "continued ordinary work after deletion");
+}
+
 void inventory(kj::WaitScope& wait) {
   World w(wait);
   auto a = w.seed("a");
@@ -232,6 +313,30 @@ void cancellation(kj::WaitScope& wait) {
       w.o.count("list " + namespacesPrefix()) == 1, "replayed a completed id or lost failed id");
 }
 
+void retirement(kj::WaitScope& wait) {
+  World w(wait);
+  auto& o = w.o;
+  o.data[mark] = encodeDeletion(NamespaceDeletion{db, 1});
+  auto& d = w.driver;
+  d.startNamespaceMarks();
+  w.finish();
+  // The lower age bound after the store clock margin is 99,000 ms.
+  d.startNamespaceMarks(Driver::Retirement{30000, 49000, 20000});
+  w.finish();
+  d.startNamespaceMarks(Driver::Retirement{UINT64_MAX, 1, 2});
+  w.finish();
+  check(w.recovery.namespaces == std::vector<std::string>{db, db, db} &&
+      o.data.contains(mark) && !o.count("remove " + reg), "early retirement or skipped resumption");
+  d.startNamespaceMarks(Driver::Retirement{30000, 48999, 20000});
+  o.afterRemoval = ObjectResponse{500, {}};
+  failed(wait, d.step());
+  check(o.data.contains(mark) && !o.count("remove " + mark), "retired on an inconclusive registration read");
+  o.afterRemoval.reset();
+  w.finish();
+  check(!o.data.contains(mark) && o.count("remove " + mark) == 1 &&
+      w.recovery.namespaces.size() == 3, "did not finish interrupted retirement");
+}
+
 void interrupted(kj::WaitScope& wait) {
   for (auto mode: {0, 1, 2}) {
     World w(wait);
@@ -303,8 +408,12 @@ int main() {
   kj::WaitScope wait(loop);
   reports(wait);
   prune(wait);
+  admission(wait);
+  replay(wait);
+  unconfirmed(wait);
   inventory(wait);
   cycles(wait);
   cancellation(wait);
+  retirement(wait);
   interrupted(wait);
 }
