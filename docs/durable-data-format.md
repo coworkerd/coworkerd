@@ -895,6 +895,35 @@ The owner syncs the file and the containing directory before returning charged b
 A retry verifies the same stream and boundary. Settlement preserves confirmation history
 and possible exposure without advancing publication. These lines are private to the node.
 
+**Local owner coverage index**
+
+An independently verified bucket file can cover a later commit before the
+reply for an earlier one arrives. The owner can return those exact charges
+without trimming the local suffix. In `owner-records`, replace the stream
+journal's `.recovery` suffix with `.ranges` for this index.
+
+| Field in order | Representation |
+| --- | --- |
+| Stream | The exact index file name, then LF |
+| Accepted files | One or more relative data file names from section 2 in strictly increasing byte order, each followed by LF, under this term and ending at or below possible exposure |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes, without LF |
+
+Sync the replacement, install it atomically and sync the directory before
+returning credit. The index uses the existing limit of 65,536 file records
+per coverage query. Ordinary traffic reaches this bound when a missing
+first reply outlasts 65,536 distinct later files, about 23 days at one per
+30 seconds. A further distinct file stays charged. Keep every existing
+entry. A log line takes 70 bytes including LF, so the entries take at most
+4,587,520 bytes plus the stream line and digest.
+
+Only independent contiguous proof advances Published. Sync that journal
+advance first, then drop entries ending at or below Published. Repeat this
+cleanup at restart, import the full retained suffix and apply only the
+remaining credits. An unreadable index grants no credit and does not block
+recovery. Remove the file and sync the directory when no entries remain,
+on settlement or when retiring a superseded term. The index grants no
+confirmation, upload notice or takeover vote. These lines are private to the node.
+
 **Local sole-holder term receipt**
 
 Before sending an OPEN for a term with no partners, the owner syncs a file in

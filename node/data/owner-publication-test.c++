@@ -3,6 +3,10 @@
 #include "owner-writes.h"
 #include "writer-admission.h"
 
+#include "support.h"
+
+#include <sys/wait.h>
+#include <unistd.h>
 #include <random>
 #include <stdexcept>
 
@@ -890,6 +894,116 @@ void obsoleteLookup(kj::WaitScope& wait) {
   }
 }
 
+const state::NamespaceRegistration space{db.object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 4, 1};
+const FileKey three{db, {File::SMALL_LOG, 3, 3, term}};
+
+struct NoDeletion final: state::NamespaceReader {
+  kj::Promise<bool> deleted(std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override { KJ_UNREACHABLE; }
+};
+
+void individualCredit(kj::WaitScope& wait) {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered(space);
+  journal.expose(2);
+  PublicationRanges ranges(*dir, db, term);
+  auto budget = makeNodeUploadBudget(30);
+  budget->recover(db, term, 1, 10, false);
+  budget->recover(db, term, 2, 20, false);
+  RecordBorrows borrows;
+  NoDeletion reader;
+  SettlementHooks hooks;
+  auto reply = kj::newPromiseAndFulfiller<void>();
+  hooks.recordCoverage = [&](FileKey file) -> kj::Promise<void> {
+    ranges.record(file);
+    co_await reply.promise;
+  };
+  using Settlement = OwnerSettlement<DeletionRecovery, DeletedStream, DeletionProof, NamespaceDeletion>;
+  Settlement settlement(db, term, reader, borrows, std::move(hooks));
+  auto credit = settlement.covered(*budget, two);
+  Database other{db.object, 8};
+  expect(!credit.poll(wait) && !budget->reserve(other, term, 1), "credited an unanswered save");
+  reply.fulfiller->fulfill();
+  credit.wait(wait);
+  expect(!budget->reserve(other, term, 21) && budget->reserve(other, term, 20),
+      "log two did not release exactly its own bytes");
+  ranges.record(two);
+  expect(journal.read().published == 0 && ranges.restore() == std::vector{two},
+      "out-of-order credit lost or mistaken for a prefix");
+  reject([&] { ranges.record({other, two.file}); });
+  reject([&] { ranges.record(three); });
+  reject([&] { ranges.record({db, cut}); });
+  journal.published(one);
+  expect(ranges.restore() == std::vector{two} && journal.read().published == 1,
+      "range index advanced the verified prefix");
+  journal.published(two);
+  expect(ranges.restore().empty() && dir->listNames().size() == 1, "closed gap left an index");
+}
+
+void interruptedCleanup() {
+  auto temp = (std::filesystem::temp_directory_path() / "coverage-XXXXXX").string();
+  KJ_REQUIRE(mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(temp.c_str()), kj::WriteMode::MODIFY);
+  pid_t pid;
+  KJ_SYSCALL(pid = fork());
+  if (!pid) {
+    try {
+      RecoveryJournal journal(*dir, db, term);
+      journal.registered(space);
+      journal.expose(3);
+      PublicationRanges ranges(*dir, db, term);
+      ranges.record(three);
+      ranges.record(two);
+      journal.published({db, {File::SMALL_LOG, 1, 2, term}});
+      _exit(0);  // No range cleanup or destructors after the journal sync.
+    } catch (...) { _exit(1); }
+  }
+  int status;
+  KJ_SYSCALL(waitpid(pid, &status, 0));
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0 && dir->listNames().size() == 2,
+      "missing interrupted coverage");
+  PublicationRanges reopened(*dir, db, term);
+  RecoveryJournal journal(*dir, db, term);
+  expect(reopened.restore() == std::vector{three} && journal.read().published == 2,
+      "restart repeated a covered range or dropped a later credit");
+  journal.settle(3, DeletionBasis::FACET);
+  expect(reopened.restore().empty() && dir->listNames().size() == 1, "settled stream retained credit");
+}
+
+void rangeCapacity() {
+  auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  RecoveryJournal journal(*dir, db, term);
+  journal.registered(space);
+  journal.expose(MAX_PLANNING_RECORDS + 2);
+  PublicationRanges ranges(*dir, db, term);
+  ranges.record(two);
+  for (auto& name: dir->listNames()) {
+    if (!std::string_view(name.begin(), name.size()).ends_with(".ranges")) continue;
+    auto file = dir->openFile(kj::Path::parse(name), kj::WriteMode::MODIFY);
+    std::string data = std::string(name.cStr()) + "\n";
+    for (uint64_t n = 2; n <= MAX_PLANNING_RECORDS + 1; ++n)
+      data += fileName({File::SMALL_LOG, n, n, term}) + "\n";
+    data += sha256Hex(data);
+    file->writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
+    auto n = MAX_PLANNING_RECORDS + 2;
+    reject([&] { ranges.record({db, {File::SMALL_LOG, n, n, term}}); });
+    expect(ranges.restore().size() == MAX_PLANNING_RECORDS && file->readAllText() == data.c_str(),
+        "capacity displaced a prior credit");
+    data.back() ^= 1;
+    file->writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
+    expect(ranges.restore().empty(), "damaged index granted credit");
+    ranges.record(three);
+    expect(ranges.restore() == std::vector{three}, "invalid index blocked a fresh independent proof");
+    ranges.remove();
+    expect(dir->listNames().size() == 1, "superseded term left its index");
+    return;
+  }
+  throw std::runtime_error("missing coverage file");
+}
+
 void pendingFlush(kj::WaitScope& wait) {
   Stream s;
   Answers answers;
@@ -903,6 +1017,9 @@ void pendingFlush(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  individualCredit(wait);
+  interruptedCleanup();
+  rangeCapacity();
   afterReplay(wait);
   supersededReceipt(wait);
   obsoleteLookup(wait);

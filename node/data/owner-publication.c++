@@ -1,5 +1,6 @@
 #include "owner-publication.h"
 #include "owner-files.h"
+#include "support.h"
 
 namespace coworkerd::data {
 
@@ -91,6 +92,100 @@ void PublicationReceipts::taskFailed(kj::Exception&&) {
 kj::Promise<void> PublicationReceipts::drain() {
   closing = true;
   return tasks.onEmpty();
+}
+
+PublicationRanges::PublicationRanges(const kj::Directory& ownerRecords, Database database, Term epoch)
+    : directory(ownerRecords), db(std::move(database)), term(epoch), name(databasePrefix(db)) {
+  KJ_REQUIRE(term.generation == WRITE_GENERATION && term.number);
+  std::replace(name.begin(), name.end(), '/', '-');
+  name += std::to_string(term.generation) + "-" + std::to_string(term.number) + ".ranges";
+}
+
+std::vector<FileKey> PublicationRanges::read(uint64_t exposed) const {
+  std::vector<FileKey> result;
+  KJ_IF_SOME(file, directory.tryOpenFile(kj::Path::parse(name.c_str()))) {
+    // Bound allocation before reading a damaged index. The longest
+    // relative name is a log with two 16-digit positions.
+    auto line = fileName({File::SMALL_LOG, 1, 1, term}).size() + 1;
+    auto size = file->stat().size;
+    KJ_REQUIRE(size > name.size() + 65 && size <= name.size() + 65 + MAX_PLANNING_RECORDS * line);
+    std::string bytes(size, 0);
+    KJ_REQUIRE(file->read(0, kj::arrayPtr(bytes.data(), bytes.size()).asBytes()) == size);
+    auto body = std::string_view(bytes).substr(0, size - 64);
+    KJ_REQUIRE(body.starts_with(name + "\n") && sha256Hex(body) == std::string_view(bytes).substr(size - 64));
+    body.remove_prefix(name.size() + 1);
+    std::string_view previous;
+    while (!body.empty()) {
+      auto end = body.find('\n');
+      KJ_REQUIRE(end != body.npos && result.size() < MAX_PLANNING_RECORDS);
+      auto entry = body.substr(0, end);
+      auto parsed = parseFileName(entry);
+      KJ_REQUIRE(previous < entry && parsed && parsed->term == term &&
+          parsed->kind != File::CUT && parsed->end <= exposed, "invalid owner coverage");
+      result.push_back({db, *parsed});
+      previous = entry;
+      body.remove_prefix(end + 1);
+    }
+  }
+  return result;
+}
+
+void PublicationRanges::save(std::span<const FileKey> ranges) const {
+  auto body = name + "\n";
+  for (auto& accepted: ranges) body += fileName(accepted.file) + "\n";
+  body += sha256Hex(body);
+  auto next = directory.replaceFile(kj::Path::parse(name.c_str()), kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+  next->get().writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
+  next->get().sync();
+  next->commit();
+  directory.sync();
+}
+
+void PublicationRanges::remove() {
+  directory.tryRemove(kj::Path::parse(name.c_str()));
+  directory.sync();
+}
+
+std::vector<FileKey> PublicationRanges::restore() {
+  auto saved = RecoveryJournal(directory, db, term).read();
+  try {
+    if (saved.settled || !saved.registered || saved.published >= saved.exposed) {
+      if (directory.exists(kj::Path::parse(name.c_str()))) remove();
+      return {};
+    }
+    auto ranges = read(saved.exposed);
+    // A stop after the journal sync can leave the old index behind.
+    if (std::erase_if(ranges, [&](auto& item) { return item.file.end <= saved.published; })) {
+      if (ranges.empty()) remove();
+      else save(ranges);
+    }
+    return ranges;
+  } catch (const kj::Exception&) {
+    // Never return a partial list or let an unreadable optional index
+    // block replay. The complete retained suffix stays charged.
+    KJ_LOG(WARNING, "ignoring unavailable owner coverage index");
+    return {};
+  }
+}
+
+void PublicationRanges::record(FileKey accepted) {
+  (void)key(accepted);
+  auto& file = accepted.file;
+  auto saved = RecoveryJournal(directory, db, term).read();
+  KJ_REQUIRE(accepted.database == db && file.term == term && file.kind != File::CUT &&
+      saved.registered && file.end <= (saved.settled ? saved.settled : saved.exposed),
+      "unrelated owner coverage");
+  // A damaged index contributes nothing. The new independent answer
+  // still stands on its own if its replacement can be made durable.
+  auto ranges = restore();
+  if (saved.settled || file.end <= saved.published) return;
+  auto at = std::ranges::lower_bound(ranges, fileName(file), {}, [](auto& item) { return fileName(item.file); });
+  if (at == ranges.end() || *at != accepted) {
+    KJ_REQUIRE(ranges.size() < MAX_PLANNING_RECORDS, "owner coverage index full");
+    ranges.insert(at, std::move(accepted));
+  }
+  // A duplicate may retry a failed directory sync.
+  save(ranges);
 }
 
 }  // namespace coworkerd::data

@@ -61,6 +61,29 @@ private:
   void taskFailed(kj::Exception&&) override;
 };
 
+// On the serialized owner file worker, in the same directory as the
+// journal. Individual answers release charges only. Neither a lookup nor
+// a union of saved ranges can prove the contiguous published position.
+class PublicationRanges {
+public:
+  PublicationRanges(const kj::Directory& ownerRecords, Database, Term);
+  // Called by SettlementHooks::recordCoverage with a fresh store proof.
+  // An exception leaves that charge outstanding.
+  void record(FileKey);
+  // Run after the journal advances and at startup. Apply the returned
+  // credits only after importing the complete suffix into the budget.
+  std::vector<FileKey> restore();
+  void remove();
+
+private:
+  const kj::Directory& directory;
+  Database db;
+  Term term;
+  std::string name;
+  std::vector<FileKey> read(uint64_t exposed) const;
+  void save(std::span<const FileKey>) const;
+};
+
 struct PublicationHooks {
   std::function<std::optional<LiveFacet>()> registration;
   // Include only inherited positions and commits accepted by this
