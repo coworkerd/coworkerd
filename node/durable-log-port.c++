@@ -224,17 +224,17 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   if (peers) peers->serve(*shared.peerInbox);
 }
 
-kj::Promise<void> LogSide::stop(double sealUntilMs) {
+kj::Promise<void> LogSide::stop() {
   // A second stop waits for the first one.
   KJ_IF_SOME(running, stopping) return running.addBranch();
-  auto& stop = stopping.emplace([](LogSide& side, double sealUntilMs) -> kj::Promise<void> {
+  auto& stop = stopping.emplace([](LogSide& side) -> kj::Promise<void> {
     if (side.ending != 0) {
       auto ended = kj::newPromiseAndFulfiller<void>();
       side.allEnded = kj::mv(ended.fulfiller);
       co_await ended.promise;
     }
-    co_await side.log.stop(sealUntilMs);
-  }(*this, sealUntilMs).fork());
+    co_await side.log.stop();
+  }(*this).fork());
   return stop.addBranch();
 }
 
@@ -431,9 +431,9 @@ kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch, std::shared_ptr<Peer
   }
 }
 
-kj::Promise<bool> DurableLogPort::stop(double sealUntilMs) {
-  const auto limit = std::max(0.0, sealUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
-  return end.ask<void>(shared.toLog, [](LogSide& side, double sealUntilMs) { return side.stop(sealUntilMs); }, sealUntilMs)
+kj::Promise<bool> DurableLogPort::stop(double drainUntilMs) {
+  const auto limit = std::max(0.0, drainUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
+  return end.ask<void>(shared.toLog, [](LogSide& side) { return side.stop(); })
       .then([this]() {
         if (dataControl) dataControl->rotate(0);
         return true;

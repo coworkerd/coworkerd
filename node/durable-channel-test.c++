@@ -382,7 +382,7 @@ struct DurableLogChannelTest {
     std::set<uint32_t> bStages{0};
     auto queued = log.replaceRebuiltFiles(b.objectName, b, stage, bStages, rebuilt);
     KJ_REQUIRE(!queued.poll(io.waitScope));
-    timer.timeoutAfter(3 * kj::SECONDS, log.stop(monotonicTimeMs() + 1000)).wait(io.waitScope);
+    timer.timeoutAfter(3 * kj::SECONDS, log.stop()).wait(io.waitScope);
     KJ_REQUIRE(queued.poll(io.waitScope), "stop must discard queued file jobs while a worker is blocked");
     KJ_REQUIRE(!queued.then([](std::optional<uint32_t>) { return true; }, [](kj::Exception&&) { return false; })
         .wait(io.waitScope));
@@ -1426,21 +1426,21 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(quiet->stop(monotonicTimeMs()).wait(io.waitScope) && onLog(*quiet, stopped));
     }
     auto busy = port("busy");
-    // A segment that is being put on the store and does not come back.
-    onLog(*busy, [](DurableLog& log) { log.sealing = true; });
+    // A recovery publication has not returned when the drain deadline expires.
+    onLog(*busy, [](DurableLog& log) { log.publishingRecovery = true; });
     auto stop = busy->stop(monotonicTimeMs() + 1000);
     KJ_REQUIRE(onLog(*busy, stopped) && !stop.poll(io.waitScope), "from here on nothing is confirmed");
     const auto advance = [&](uint32_t ms) { clock.advanceTo(clock.now() + ms * kj::MILLISECONDS); io.waitScope.poll(); };
     advance(10000);
-    KJ_REQUIRE(!stop.poll(io.waitScope), "the flush has its time after the sealing's");
+    KJ_REQUIRE(!stop.poll(io.waitScope), "the flush allowance follows the drain deadline");
     advance(1001);
     KJ_REQUIRE(!stop.wait(io.waitScope), "there is no answer, and that is the answer");
     // The log's own stop was not given up with the question.
     busy->end.ask<void>(busy->shared.toLog, [](LogSide& side) {
-      side.log.sealing = false;
+      side.log.publishingRecovery = false;
       return KJ_ASSERT_NONNULL(side.stopping).addBranch();
     }).wait(io.waitScope);
-    KJ_REQUIRE(onLog(*busy, [](DurableLog& log) { return log.sealDrainDeadlineMs; }) > 0);
+    KJ_REQUIRE(busy->stop(monotonicTimeMs()).wait(io.waitScope) && onLog(*busy, stopped));
 
     // The end of a process that the log does not come to the end of.
     auto reading = port("reading");
@@ -1755,7 +1755,7 @@ struct DurableLogChannelTest {
           "the main loop's timer runs while the output gate waits for the log worker");
       kj::Promise<void> stopping = nullptr;
       if (name == "slow-flush") Clock::ahead = ended;
-      else if (name == "stopped") stopping = log.stop(monotonicTimeMs());
+      else if (name == "stopped") stopping = log.stop();
       else lease->close(1, "the membership gave the epoch up");
       flushed.wait(io.waitScope);
       KJ_REQUIRE(!std::filesystem::exists(trigger), "the slow flush did not run");
@@ -2313,7 +2313,7 @@ struct DurableLogChannelTest {
       write(3, 107);
       answers();
       KJ_REQUIRE(calls.size() == 1 && calls[0].sequence == 2);
-      auto stopped = log.stop(monotonicTimeMs());
+      auto stopped = log.stop();
       taken(std::exchange(calls, {}), 2);
       stopped.wait(io.waitScope);
       answers();
@@ -6238,7 +6238,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(memoryBytes(restarted, "earlierRecords") == restoredMetadataBytes);
     }
     const auto reads = log.ownerWalReadBytes;
-    log.stop(monotonicTimeMs() + 1000).wait(io.waitScope);
+    log.stop().wait(io.waitScope);
     KJ_REQUIRE(log.ownerWalReadBytes == reads && log.ownerWalParts.size() == parts &&
         !log.readManifest(ns, id).wait(io.waitScope) && !log.readManifest(ns, neighbor).wait(io.waitScope),
         "stopping the log must not publish node-wide segments or object manifests");

@@ -105,12 +105,10 @@ public:
   kj::Promise<void> start(uint64_t nodeEpoch, std::shared_ptr<PeerPurposeRouter> router = {});
   // Ends only when the log cannot go on, with the reason, and the node must then end too.
   kj::Promise<void> run() { return kj::mv(lost.promise); }
-  // Ends the confirming: once the log runs this, it takes and confirms nothing. Then it puts what it holds into
-  // segments until `sealUntilMs`, on the clock of monotonicTimeMs(), and flushes its files. False: it has not answered
-  // FLUSH_LIMIT_MS after that, so nobody may rely on its having stopped. It goes on with it all the same. The ends of
-  // processes that were told before come first: this is the one answer that the end of a node waits for.
-  kj::Promise<bool> stop(double sealUntilMs);
-  // A flush has no limit of its own. It is given as long as the drain gives the sealing and the release markers.
+  // Process ends queued before stop must complete first. Allow the remaining
+  // drain time plus FLUSH_LIMIT_MS for the reply. A timeout leaves the stop
+  // running and cannot authorize release of a shard.
+  kj::Promise<bool> stop(double drainUntilMs);
   static constexpr double FLUSH_LIMIT_MS = 10000;
   // The node has registered a newer epoch. The log learns of it in the order of what it is told: after the shards that
   // went with the epoch before, and before anything is asked under this one.
@@ -349,7 +347,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> rotate(uint64_t epoch, bool checked);
   kj::Promise<void> restoreOwners(data::SessionStart start);
   void bindSessions(data::SessionStart start);
-  kj::Promise<void> stop(double sealUntilMs);
+  kj::Promise<void> stop();
   kj::Promise<void> processEnded(const std::string& processId, bool registered);
 
   const std::string nodeId;

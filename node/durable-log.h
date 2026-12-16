@@ -28,16 +28,9 @@
 #include <utility>
 #include <vector>
 
-// A Durable Object's data does not stay on the node that owns it (docs/cluster-state.md, section 12). The durable
-// processes ship the WAL frames of every committed transaction to this node's replicator over the descriptor they
-// inherit (see coworkerd-wal-shipper.h in workerd); the replicator sends each record to K peers over the signed peer session and the
-// object's answer waits for their confirmation, merges the records of all its objects into segments of about 16 MiB
-// on the object store (nodes/<id>/wal/<epoch>/<segment>), and keeps each object's manifest
-// (do/<ns>/objects/<id>/manifest/<rev>) naming its latest snapshot and the segments after it. A node that takes a
-// shard over rebuilds its objects from that history -- snapshot, segments, and what the peers still hold of the
-// previous owner's log -- and never reads the previous owner's files. This machine's files are a cache: they are
-// reused after a restart of the daemon or a durable process, and thrown away when the machine itself restarted
-// unclean.
+// The log loop owns local files, process channels and partner sessions.
+// Registered writers confirm through data::OwnerStream and publish per-database
+// LTX history. See docs/cluster-state.md sections 11 and 12.
 namespace coworkerd {
 
 namespace data {
@@ -317,8 +310,6 @@ struct DurableTailRound {
   bool final;
 };
 
-// One node's replicator: the channels to its durable processes, its log, its peers, its segments, the manifests of
-// its objects, their snapshots, and the rebuild of an object from all of it.
 class DurableLog final: private kj::TaskSet::ErrorHandler {
 public:
   // One peer's end of a log stream (DurableLogPeers carries the calls over a signed session of the log's own).
@@ -422,17 +413,13 @@ public:
   data::PartnerQueue partnerQueue();
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
-  // Reads this machine's Durable Object directory: the files are reused when the machine did not restart unclean
-  // (the boot id beside them, and the marker a clean exit writes), and otherwise thrown away. Then this node's own
-  // log files are read and the records no segment covers are replayed into the files they belong to, so that what a
-  // durable process committed without getting it confirmed before it died is gone and what it did get confirmed is
-  // there.
+  // Establish local disk and log state before admission.
   kj::Promise<void> start();
-  // The segments, the snapshots, the uploads and the idle checkpoints.
+  // Start background work on the log loop.
   kj::Promise<void> run();
-  // A clean exit: the segment in hand is sealed and uploaded (bounded by `deadlineMonotonicMs`) and the marker
-  // written, so the next start reuses this machine's files.
-  kj::Promise<void> stop(double deadlineMonotonicMs);
+  // Stop admission and complete outstanding writes before syncing retained logs.
+  // The port bounds its own wait. Timing out never cancels this work.
+  kj::Promise<void> stop();
 
   // ---- The durable processes ----
   // The node's end of a durable process's channel. It is kept and read until processEnded().
@@ -1464,8 +1451,7 @@ private:
   uint64_t fencedShardChecks = 0, fencedShardsLost = 0;
   uint64_t walCutBacks = 0, walCutBackFailures = 0, positionMismatches = 0, manifestFences = 0, replayStops = 0, diskUsedBytes = 0;
   uint64_t positionWrites = 0, quotaRefusals = 0;
-  std::optional<double> sealDrainDeadlineMs;
-  bool sealing = false, noPeerWarned = false;
+  bool publishingRecovery = false, noPeerWarned = false;
   kj::Canceler uploadRetryCanceler;
   double confirmMsTotal = 0, lastSegmentAtMs = 0, lastUploadAtMs = 0, lastRebuildMs = 0;
   double lastRebuildLoopDelayMs = 0;

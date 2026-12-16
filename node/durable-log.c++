@@ -2403,24 +2403,22 @@ std::optional<std::string> DurableLog::cutBackWal(const Object& object, uint32_t
   return std::nullopt;
 }
 
-kj::Promise<void> DurableLog::stop(double deadlineMonotonicMs) {
+kj::Promise<void> DurableLog::stop() {
   stopped = true;
   // Rebuild files are a cache and discarded on restart. Let only the jobs
   // already running finish. The separate WAL append queue must still drain.
   if (rebuildFileWorkers) rebuildFileWorkers->stop();
-  sealDrainDeadlineMs = deadlineMonotonicMs;
   for (auto& [id, peer] : peers) retirePeer(peer);
   if (!enabled()) co_return;
   try {
     if (epochChanging) co_await epochChange->addBranch();
     co_await waitForLogWrites();
     // Let any active recovery publication finish before syncing the retained log.
-    while (sealing) co_await timer.afterDelay(1 * kj::MILLISECONDS);
+    while (publishingRecovery) co_await timer.afterDelay(1 * kj::MILLISECONDS);
   } catch (const kj::Exception& error) {
     log("drain-seal-failed", "\"error\":" + quote(std::string(error.getDescription().cStr())));
   }
-  // A clean marker may authorize reuse on a later boot. Sync predecessor logs
-  // as well as this epoch before writing it.
+  // Include predecessor logs when synchronizing the retained files.
   co_await waitForLogWrites();
   struct DrainResult {
     bool complete = false;
@@ -7116,9 +7114,9 @@ kj::Promise<void> DurableLog::publishRecovery(std::string objectName, const std:
           "the replayed manifest changed before recovery completed");
     co_return;
   }
-  while (sealing) co_await timer.afterDelay(5 * kj::MILLISECONDS);
-  sealing = true;
-  const auto release = kj::defer([this]() { sealing = false; });
+  while (publishingRecovery) co_await timer.afterDelay(5 * kj::MILLISECONDS);
+  publishingRecovery = true;
+  const auto release = kj::defer([this]() { publishingRecovery = false; });
   auto* object = objectOf(objectName);
   KJ_REQUIRE(object != nullptr && object->state == ObjectState::REBUILDING, "recovery no longer owns the object");
   const auto targetEpoch = object->shardEpoch;
