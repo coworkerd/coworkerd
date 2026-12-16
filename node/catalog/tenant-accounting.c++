@@ -78,6 +78,14 @@ kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, Usage
     auto page = co_await source.page(query, after);
     if (!page) co_return std::nullopt;
     progress.advance(page->next);
+    if (page->unprovenSeed) {
+      if (!writerCutoff || !query.node || query.firstHour != query.lastHour ||
+          !after.empty() || !page->next.empty() || !page->legacy.empty() || !page->rows.empty())
+        co_return std::nullopt;
+      auto seed = slot({*query.node, query.firstHour, query.tenant});
+      if (!seed) co_return std::nullopt;
+      seed->unproven = true;
+    }
     for (const auto& legacy : page->legacy) {
       UsageId id{legacy.nodeId, legacy.hour, query.tenant};
       auto it = legacy.tenants.find(query.tenant);

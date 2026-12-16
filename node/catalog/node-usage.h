@@ -116,11 +116,12 @@ private:
       auto total = co_await state::readUsageProof(objects, name);
       auto acknowledged = fence.acknowledged(name);
       if (!legacy || !legacy->tenants.contains(id.tenant)) {
-        if (total || acknowledged || !fence.confirmsEmpty(name)) co_return std::nullopt;
+        result.unprovenSeed = total || acknowledged || !fence.confirmsEmpty(name);
+      } else if (fence.confirmsEmpty(name)) {
+        // A positive empty record conflicts even with a matching legacy
+        // object and bucket proof. Never pick a side.
+        result.unprovenSeed = true;
       } else {
-        // A positive, independent empty record conflicts even with a
-        // matching legacy object and bucket proof. Never pick a side.
-        if (fence.confirmsEmpty(name)) co_return std::nullopt;
         if (!total && acknowledged) {
           if (co_await writer.prove(name, fence)) total = co_await state::readUsageProof(objects, name);
         }

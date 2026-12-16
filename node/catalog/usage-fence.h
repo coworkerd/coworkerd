@@ -215,11 +215,16 @@ private:
 
   void begin(bool deleting, const std::string& name) {
     requireStorage(held(journal.node) && !busy && !sealing, "usage writer busy or stopped");
-    // A failed local update might already have replaced the file.
-    ready = false;
-    journal.begin(deleting, name, cutoff);
+    // Reject a stale local listing before recording an intent. Once
+    // reserved, even a failed sync may have replaced the disk file.
+    try {
+      journal.begin(deleting, name, cutoff);
+    } catch (...) {
+      if (journal.pending()) stopped = true;
+      throw;
+    }
     requireStorage(owned(), "lost usage writer before dispatch");
-    busy = ready = true;
+    busy = true;
   }
   void settle() {
     requireStorage(held(journal.node), "lost usage writer during mutation");

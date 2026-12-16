@@ -38,6 +38,7 @@ struct Store {
   std::vector<std::string> mutations;
   size_t lists = 0;
   kj::Promise<void>* gate = nullptr;
+  kj::Promise<void>* listing = nullptr;
   bool ambiguous = false, busy = false, replay = false;
   std::function<void()> inspect;
 
@@ -54,6 +55,7 @@ struct Store {
       }
       page.objects.push_back({name});
     }
+    if (listing && prefix == usageRetentionPrefix("n")) co_await *std::exchange(listing, nullptr);
     co_return page;
   }
 
@@ -161,6 +163,7 @@ void launcher(kj::WaitScope& wait) {
     Fence owner(f.store, f.dir, f.bucket, "n", owns, true);
     owner.open(now, 1).wait(wait);
   }, "second fresh grant reset a lost journal");
+  check(!fs::exists(f.dir / "usage-writer"), "failed provisioning replaced a lost journal");
 }
 
 void admission(kj::WaitScope& wait) {
@@ -288,13 +291,15 @@ void cancelled(kj::WaitScope& wait) {
       owner.open(now, 1).wait(wait);
       auto gate = kj::newPromiseAndFulfiller<void>();
       s.gate = &gate.promise;
+      bool reserved = false;
       s.inspect = [&] {
         auto expected = std::string(deleting ? "\nDELETE\n" : "\nPUT\n") + key(row) + "\n";
-        check(f.journal().ends_with(expected), "mutation dispatched before disk intent");
+        reserved = f.journal().ends_with(expected);
       };
       {
         auto attempt = dispatch(owner, deleting);
         check(!attempt.poll(wait) && s.mutations.size() == 1, "missing delayed mutation");
+        check(reserved, "mutation dispatched before disk intent");
       }
       s.inspect = {};
       check(!owner.held("n"), "cancelled request released writer");
@@ -427,6 +432,73 @@ void scopedMutation(kj::WaitScope& wait) {
   return writer.open(now, 1);
 }
 
+void lateListing(kj::WaitScope& wait) {
+  for (bool proving: {false, true}) {
+    Fixture f;
+    auto a = f.authority();
+    a.provision = [&]() -> kj::Promise<UsageOrigin> {
+      UsageOrigin result{f.bucket, "n", UsageOrigin::IMPORTED, {{proof, UsageCounts{7}}}};
+      co_return result;
+    };
+    auto owner = f.writer(a);
+    auto usage = owner.open(now, 1).wait(wait);
+    UsageWriter writer(owner);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.store.listing = &gate.promise;
+    auto old = proving ? writer.prove(proof, owner) : writer.replace(row, {8}, owner);
+    check(!old.poll(wait) && !f.store.listing && f.store.mutations.empty(),
+        "did not hold the completed retention scan before publication");
+    usage->sweep(now + 7200000).wait(wait);
+    check(f.store.data.contains(seal), "retention marker missing before stale response");
+    gate.fulfiller->fulfill();
+    bool accepted = false;
+    try { accepted = old.wait(wait); }
+    catch (const kj::Exception& error) {
+      if (!isStorageFailure(error)) throw;
+    }
+    check(!accepted && f.store.mutations == std::vector{seal}, proving ?
+        "stale retention listing dispatched proof" : "stale retention listing dispatched replacement");
+    check(owner.held("n") && f.journal().ends_with("clean\n"), "stale local attempt poisoned live writer");
+    UsageRowKey retained{"n", "x", next, 1};
+    check(writer.replace(retained, {1}, owner).wait(wait), "retained hour blocked by stale local attempt");
+  }
+}
+
+void proofWait(kj::WaitScope& wait) {
+  Fixture f;
+  auto a = f.authority();
+  a.provision = [&]() -> kj::Promise<UsageOrigin> {
+    co_return UsageOrigin{f.bucket, "n", UsageOrigin::IMPORTED, {}};
+  };
+  auto owner = f.writer(a);
+  auto usage = owner.open(now, 1).wait(wait);
+  auto& ledger = usage->ledger();
+  for (size_t i = 1; i < DIRTY_LIMIT; ++i) ledger.charge("t" + std::to_string(i), hour, {1});
+  check(ledger.admitsLoad(), "limit reached early");
+  ledger.charge("x", hour, {1});
+  check(!ledger.admitsLoad(), "dirty limit not reached");
+  UsageId id{"n", hour, "x"};
+  check(!ledger.flush(id).wait(wait) && ledger.isDirty(id) && ledger.dirtyCount() == DIRTY_LIMIT &&
+      ledger.admitsLoad() && f.store.mutations.empty(), "unproven absence blocked another tenant");
+}
+
+void siblings(kj::WaitScope& wait) {
+  Fixture f;
+  auto a = f.authority();
+  a.provision = [&]() -> kj::Promise<UsageOrigin> {
+    UsageOrigin result{f.bucket, "n", UsageOrigin::IMPORTED, {{{"n", "y", hour}, {}}}};
+    co_return result;
+  };
+  auto owner = f.writer(a);
+  auto usage = owner.open(now, 1).wait(wait);
+  auto& ledger = usage->ledger();
+  ledger.charge("x", hour, {1});
+  ledger.charge("y", hour, {3});
+  check(!flushUsageBatch(ledger, 2).wait(wait) && ledger.dirtyCount() == 1 &&
+      ledger.isDirty({"n", hour, "x"}) && f.store.mutations == std::vector{key(UsageRowKey{"n", "y", hour, 1})},
+      "failed flush blocked proven sibling");
+}
+
 void loss(kj::WaitScope& wait) {
   Fixture f;
   auto owner = f.writer(f.fresh());
@@ -458,6 +530,9 @@ int main() {
   ambiguous(wait);
   sealing(wait);
   loss(wait);
+  lateListing(wait);
+  proofWait(wait);
+  siblings(wait);
   contradictions(wait);
   cancelledDrain(wait);
   scopedMutation(wait);
