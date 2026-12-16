@@ -101,8 +101,8 @@ std::variant<Revision, TenantRefusal> DeploymentVersion::propose(
   if (assetBytes > q.assetBytes) return quota("assetBytes", assetBytes, q.assetBytes);
 
   auto worker = workerNameOf(stored.workerId);
-  if (!base.workers.contains(worker) && base.workers.size() >= q.workers)
-    return quota("workers", base.workers.size() + 1, q.workers);
+  const auto workerCount = base.workers.size() + (base.workers.contains(worker) ? 0 : 1);
+  if (workerCount > q.workers) return quota("workers", workerCount, q.workers);
   Revision edit{base};
   auto& versions = edit.manifest.workers[worker].versions;
   auto [at, added] = versions.try_emplace(stored.versionId, ManifestVersion{stored.definitionHash, base.revision + 1});

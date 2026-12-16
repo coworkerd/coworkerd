@@ -189,7 +189,7 @@ The control plane writes the desired state -- the tenant index, the tenants' man
 
 | Quota of a tenant | Default | Enforced |
 | --- | --- | --- |
-| `workers`, `versionsPerWorker` | 100, 50 | By the control plane when a version of a new Worker, or a new version id, is uploaded |
+| `workers`, `versionsPerWorker` | 100, 50 | The control plane checks all current limits on every upload, including an identical upload to repair missing content. It counts Workers and versions after the upload. A duplicate adds neither. |
 | `packageBytes` | 160 MiB | By the control plane, on the size of the uploaded package, which `control.maxUploadBytes` (also 160 MiB) caps for every tenant |
 | `assetFiles`, `assetBytes` | 20,000, 100 MiB | By the control plane on upload |
 | `secretBytes` | 2 MiB (2,097,152 bytes) | Total sealed secret bytes across all Workers of this tenant |

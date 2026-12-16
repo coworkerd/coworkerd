@@ -284,7 +284,25 @@ void defaultQuotas() {
 
   auto names = tenant();
   for (unsigned i = 1; i < 100; ++i) names.workers.try_emplace("w" + std::to_string(i));
-  check(stage(input, names).manifest.workers.size() == 100, "refused the 100th Worker");
+  auto atLimit = stage(input, names).manifest;
+  ++atLimit.revision;
+  check(atLimit.workers.size() == 100 && stage(input, atLimit).manifest == atLimit, "refused the 100th Worker");
+  // A tenant can lower the name count without removing any Worker.
+  // A retry still has 100 names, including those with no versions.
+  atLimit.quotas.workers = 99;
+  ++atLimit.revision;
+  auto retained = decodeManifest(encodeManifest(atLimit, {}), atLimit.tenantId, atLimit.revision);
+  auto overLimit = [&] {
+    auto result = input.propose(retained, {});
+    auto* refusal = std::get_if<TenantRefusal>(&result);
+    return refusal && refusal->status == 422 && refusal->code == "QUOTA_EXCEEDED" &&
+        refusal->reason == "workers: attempted 100, limit 99";
+  };
+  check(overLimit(), "duplicate bypassed lowered Worker quota");
+  retained.workers.at("app").versions.clear();
+  check(overLimit(), "existing name bypassed lowered Worker quota");
+  retained.quotas.workers = 100;
+  check(stage(input, retained).manifest.workers.size() == 100, "existing name billed twice");
   names.workers.try_emplace("w100");
   error = std::get<TenantRefusal>(input.propose(names, {}));
   check(error.reason == "workers: attempted 101, limit 100", "default Worker quota");
