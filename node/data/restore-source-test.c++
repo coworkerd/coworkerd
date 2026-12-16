@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <fcntl.h>
 #include <filesystem>
 #include <map>
@@ -29,6 +30,7 @@ struct Store {
   std::string image;
   uint64_t post = 0;
   unsigned scans = 0;
+  int64_t clock = 500;
   bool missing = false, forbidden = false, weak = false, shortRead = false, cancelled = false;
   enum Evidence { COMPLETE, NO_TAG, NO_SIZE, WRONG_SIZE, REPLAY_SIZE } evidence = COMPLETE;
   bool changeHead = false, driftReplay = false;
@@ -60,7 +62,7 @@ struct Store {
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string cursor) {
     KJ_REQUIRE(prefix == databasePrefix(db) && limit == 1000);
     ObjectListingPage p;
-    p.dateUnixMs = 500;
+    p.dateUnixMs = clock;
     if (cursor.empty()) {
       ++scans;
       for (int i = 0; i < 1000; ++i)
@@ -137,7 +139,8 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
   ScheduleRestore schedule;
   RestoreWindow read;
   {
-    RestoreWorkers workers(2, [&](Database source, RestoreAddress address, std::function<bool()> current) {
+    RestoreWorkers workers(2, {2, 2, 2 << 20, 2 << 20}, [&](Database source, RestoreAddress address,
+        std::function<bool()> current, RestoreSize) {
       KJ_REQUIRE(caller != std::this_thread::get_id() && source == db && current());
       if (address == RestoreAddress(int64_t{10})) {
         entered.fulfiller->fulfill();
@@ -152,7 +155,7 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
       }
       return selected;
     });
-    schedule = workers.schedule();
+    schedule = workers.schedule("blue");
     read = workers.window();
     {
       auto pending = schedule(db, int64_t{10});
@@ -179,10 +182,37 @@ void workerJobs(kj::WaitScope& wait, const RestoreSelection& selected, const std
     bool observed = checked.try_acquire_for(5s);
     releaseSecond.release();
     KJ_REQUIRE(observed && cancelled.load());
-    KJ_REQUIRE(other.wait(wait) == selected);
+    auto got = other.wait(wait);
+    KJ_REQUIRE(got->request.resolved == selected->request.resolved &&
+        got->request.requested == selected->request.requested &&
+        got->request.sourceNamespaceId == selected->request.sourceNamespaceId && got->image == selected->image);
+    for (uint32_t page = 1; page <= got->image.pageCount; page += 64)
+      KJ_REQUIRE(got->read(page) == expected.substr((page - 1) * WIDTH, 64 * WIDTH));
   }
   refused(schedule(db, point), wait);
   refused(read(selected, 1), wait);
+
+  // With a single worker, the loser can reserve its sole image slot
+  // but cannot dispatch. It needs that exact slot on its next attempt.
+  auto busy = kj::newPromiseAndCrossThreadFulfiller<void>();
+  std::binary_semaphore release(0);
+  RestoreWorkers single(1, {2, 1, 2 << 20, 2 << 20}, [&](Database, RestoreAddress address,
+      std::function<bool()>, RestoreSize) {
+    if (address == RestoreAddress(int64_t{10})) {
+      busy.fulfiller->fulfill();
+      KJ_REQUIRE(release.try_acquire_for(5s));
+    }
+    return selected;
+  });
+  auto a = single.schedule("blue")(db, int64_t{10});
+  busy.promise.wait(wait);
+  auto red = single.schedule("red");
+  auto rejected = red(db, point);
+  release.release();
+  auto x = a.wait(wait);
+  auto error = kj::runCatchingExceptions([&] { rejected.wait(wait); });
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED);
+  KJ_REQUIRE(bool(red(db, point).wait(wait)), "busy dispatch leaked its reservation");
 }
 
 void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
@@ -246,6 +276,230 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
       empty.image == cleared->image && empty.bytes.empty() && reads == 4);
 }
 
+// Read the reserved bookmark through the worker adapter, then reopen the
+// target with a new port. Never select the original timestamp on a retry.
+void boundCopy(kj::WaitScope& wait, const kj::Directory& dir, bool expired) {
+  Store store;
+  auto point = store.lookup(dir, int64_t{100}).wait(wait)->request.resolved;
+  auto id = std::string(64, 'b');
+  Database target{{id, state::databaseRootId(id)}, 0};
+  RestoreCall call{"tenant", "copy", std::string(16, 'c'), db, int64_t{100}};
+  RestoreIO::Reservation reserved{target, point};
+  struct State {
+    RestoreTarget::Head head;
+    std::string image;
+  } saved;
+  struct Port final: RestoreTarget {
+    State& state;
+    explicit Port(State& state): state(state) {}
+    kj::Promise<Head> load() override { return state.head; }
+    kj::Promise<std::optional<Head>> replace(Head expected, Head next, std::string bytes) override {
+      if (expected != state.head) return std::optional<Head>{};
+      state.image += bytes;
+      state.head = next;
+      return std::optional<Head>(state.head);
+    }
+    kj::Promise<std::string> read(Head h, uint32_t n) override {
+      KJ_REQUIRE(h == state.head);
+      return state.image.substr((n - 1) * WIDTH, WIDTH);
+    }
+  };
+  unsigned lookups = 0;
+  auto open = bucketRestoreCopy([&](Database source, RestoreAddress pointOrTime) {
+    ++lookups;
+    KJ_REQUIRE(source == db && pointOrTime == RestoreAddress(point), "source reselected");
+    return store.lookup(dir, pointOrTime);
+  }, [](RestoreSelection s, uint32_t n) -> kj::Promise<std::string> {
+    co_await kj::evalLater([] {});
+    co_return s->read(n);
+  }, [&](RestoreCall c, RestoreIO::Reservation r) {
+    KJ_REQUIRE(c == call && r == reserved);
+    return std::make_unique<Port>(saved);
+  });
+  auto copy = open(call, reserved);
+  auto grant = copy->fence(target).wait(wait);
+  RestoreImage original{};
+  auto stage = [&](const Sink& input, uint32_t n) {
+    return copy->stage(target, grant, input.image, n,
+        std::string_view(input.bytes).substr((n - 1) * WIDTH, WIDTH)).wait(wait);
+  };
+  {
+    Sink first;
+    auto other = point;
+    ++other.through;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->readSource(other, first).wait(wait); }) != kj::none &&
+        lookups == 0, "another bookmark reached the worker");
+    KJ_REQUIRE(copy->readSource(point, first).wait(wait) && lookups == 1 && first.bytes == store.image);
+    original = first.image;
+    for (uint32_t n = 1; n <= 64; ++n) KJ_REQUIRE(stage(first, n));
+  }
+  copy.reset();
+  // Leave the original log visible while the owner publishes a newer
+  // snapshot. The same request still succeeds just inside retention.
+  if (expired) {
+    auto& snapshot = store.objects[key(FileKey{db, {File::SNAPSHOT, 1, 2, {1, 2}}})];
+    auto format = ltx::codec().outputFormat();
+    ltx::codec().write({format.version, format.flags, WIDTH, PAGES, 1, 2, 0, 200}, store.post,
+        [&](const ltx::Page& visit) {
+          for (uint32_t n = 1; n <= PAGES; ++n)
+            visit(n, std::string_view(store.image).substr((n - 1) * WIDTH, WIDTH));
+        }, [&](auto bytes) { snapshot.bytes.append(bytes); });
+    store.clock = 1299;
+    KJ_REQUIRE(bool(store.lookup(dir, point).wait(wait)), "lost an unexpired log");
+    store.clock = 1301;
+  }
+  copy = open(call, reserved);
+  grant = copy->fence(target).wait(wait);
+  auto state = copy->progress(target).wait(wait);
+  KJ_REQUIRE(state.next == 65 && !state.complete && state.image == original, "wrong resume offset");
+  Sink prefix;
+  copy->readTarget(target, state.next, prefix).wait(wait);
+  KJ_REQUIRE(prefix.bytes == store.image.substr(0, 64 * WIDTH), "wrong stored prefix");
+  Sink input;
+  bool found = copy->readSource(point, input).wait(wait);
+  KJ_REQUIRE(lookups == 2, "did not re-read reserved bookmark");
+  if (expired) {
+    KJ_REQUIRE(store.objects.size() == 2 &&
+        !store.objects.at(key(FileKey{db, {File::SMALL_LOG, 1, 1, {1, 2}}})).bytes.empty(),
+        "lost the expired log before pruning");
+    Sink unserved;
+    refused(copy->readTarget(target, UINT32_MAX, unserved), wait);
+    auto after = copy->progress(target).wait(wait);
+    KJ_REQUIRE(!found && !input.image.pageSize && !unserved.image.pageSize && !after.complete && after.next == 65 &&
+        !saved.head.firstFileMs && saved.image == prefix.bytes, "served an expired prefix");
+    return;
+  }
+  KJ_REQUIRE(found && state.image == input.image && input.bytes == store.image, "wrong retry source");
+  for (uint32_t n = state.next; n <= PAGES; ++n) KJ_REQUIRE(stage(input, n));
+  KJ_REQUIRE(copy->finish(target, grant, input.image, 700).wait(wait));
+  copy->fence(target).wait(wait);
+  state = copy->progress(target).wait(wait);
+  KJ_REQUIRE(state.complete && state.timestampMs == 700, "missing upload time");
+  Sink output;
+  copy->readTarget(target, UINT32_MAX, output).wait(wait);
+  KJ_REQUIRE(output.image == input.image && output.bytes == store.image && lookups == 2);
+}
+
+// Use sparse files for the stalled consumers and independent accounting
+// checks. The competing copy reads a real, incompressible LTX snapshot.
+void retainedCopies(kj::WaitScope& wait, const kj::Directory& dir) {
+  constexpr uint64_t MiB = 1024 * 1024;
+  constexpr uint32_t count = 224 * MiB / WIDTH;
+  auto point = Store().lookup(dir, int64_t{100}).wait(wait)->request.resolved;
+  Store remote;
+  remote.objects.clear();
+  auto& object = remote.objects[key(FileKey{db, {File::SNAPSHOT, 1, 2, {1, 2}}})];
+  auto pages = [](const ltx::Page& visit) {
+    std::mt19937 gen(42);
+    std::string page(WIDTH, 0);
+    for (uint32_t n = 1; n <= count; ++n) {
+      for (size_t i = 0; i < WIDTH; i += 4) {
+        uint32_t word = gen();
+        std::memcpy(page.data() + i, &word, sizeof(word));
+      }
+      visit(n, page);
+    }
+  };
+  RestoreImageDigest digest;
+  digest.begin(WIDTH, count);
+  auto sum = ltx::databaseChecksum(WIDTH, ltx::buildSidecar(WIDTH, count, pages).checksums);
+  auto format = ltx::codec().outputFormat();
+  object.bytes.reserve(226 * MiB);
+  ltx::codec().write({format.version, format.flags, WIDTH, count, 1, 2, 0, 200}, sum,
+      [&](const ltx::Page& visit) {
+        pages([&](uint32_t n, std::string_view bytes) {
+          digest.page(n, bytes);
+          visit(n, bytes);
+        });
+      }, [&](auto bytes) { object.bytes.append(bytes); });
+  KJ_REQUIRE(object.bytes.size() >= 224 * MiB, "test input compressed");
+  Bookmark second{db, 2, sum, digest.finish()};
+  bool progressive = false;
+  auto lookup = [&](Database source, RestoreAddress address, std::function<bool()> live, RestoreSize reserve) {
+    auto bookmark = std::get<Bookmark>(address);
+    if (bookmark == second) {
+      kj::EventLoop loop;
+      kj::WaitScope workerWait(loop);
+      auto start = object.reads;
+      return lookupRestore(RestoreBucket::from(remote), dir, source, address, 1000, live, [&](uint64_t size) {
+        // On the second pass, output must begin before the last input
+        // range arrives. Spooling the entire object fails this check.
+        if (size == WIDTH && uint64_t(object.reads - start) * 262144 < 2 * object.bytes.size())
+          progressive = true;
+        reserve(size);
+      }).wait(workerWait);
+    }
+    uint64_t size = 100 * MiB;
+    reserve(size);
+    auto file = dir.createTemporary();
+    file->truncate(size);
+    auto fd = std::make_shared<const kj::OwnFd>(
+        KJ_SYSCALL_FD(fcntl(KJ_ASSERT_NONNULL(file->getFd()), F_DUPFD_CLOEXEC, 0)));
+    return std::make_shared<const RestoreSnapshot>(RestoreSnapshot{
+        {source.object.namespaceId, address, bookmark},
+        {WIDTH, uint32_t(size / WIDTH), bookmark.through, bookmark.checksum}, std::move(fd)});
+  };
+  struct Destination final: RestorePages {
+    uint32_t count = 0;
+    kj::PromiseFulfiller<void>* stall = nullptr;
+    kj::Promise<void> begin(const RestoreImage&) override { return kj::READY_NOW; }
+    kj::Promise<void> page(uint32_t n, std::string_view bytes) override {
+      KJ_REQUIRE(n == ++count && bytes.size() == WIDTH);
+      if (stall != nullptr) {
+        stall->fulfill();
+        return kj::NEVER_DONE;
+      }
+      return kj::READY_NOW;
+    }
+  };
+  auto overloaded = [&](kj::Promise<RestoreSelection> job) {
+    auto error = kj::runCatchingExceptions([&] { job.wait(wait); });
+    return error != kj::none && KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED;
+  };
+  RestoreWorkers workers(1, {4, 2, 512 * MiB, 256 * MiB}, lookup);
+  auto blue = workers.schedule("blue");
+  auto red = workers.schedule("red");
+  {
+    Destination first, next, other;
+    auto one = kj::newPromiseAndFulfiller<void>();
+    auto two = kj::newPromiseAndFulfiller<void>();
+    first.stall = one.fulfiller.get();
+    next.stall = two.fulfiller.get();
+    auto a = readRestoreSource(blue, workers.window(), point, first).eagerlyEvaluate(nullptr);
+    one.promise.wait(wait);
+    auto b = readRestoreSource(blue, workers.window(), point, next).eagerlyEvaluate(nullptr);
+    two.promise.wait(wait);
+    {
+      auto active = red(db, point).wait(wait);
+      auto denied = blue(db, point);
+      auto admitted = workers.window()(active, 65);
+      KJ_REQUIRE(overloaded(kj::mv(denied)), "third stalled copy admitted");
+      KJ_REQUIRE(admitted.wait(wait).size() == 64 * WIDTH, "inadmissible tenant took a worker");
+    }
+    KJ_REQUIRE(readRestoreSource(red, workers.window(), second, other).wait(wait) &&
+        other.count == count && progressive && !a.poll(wait) && !b.poll(wait),
+        "stalled copies blocked unrelated tenant");
+  }
+  KJ_REQUIRE(bool(blue(db, point).wait(wait)), "cancellation leaked restore charge");
+
+  // Isolate each bound, including file copies that outlive the snapshot.
+  RestoreWorkers counts(1, {2, 1, 512 * MiB, 512 * MiB}, lookup);
+  auto x = counts.schedule("x")(db, point).wait(wait)->file;
+  KJ_REQUIRE(overloaded(counts.schedule("x")(db, point)), "lost per-tenant slot");
+  auto y = counts.schedule("y")(db, point).wait(wait);
+  KJ_REQUIRE(overloaded(counts.schedule("z")(db, point)), "lost global slot");
+  x.reset();
+  KJ_REQUIRE(bool(counts.schedule("z")(db, point).wait(wait)), "released slot unavailable");
+
+  RestoreWorkers bytes(1, {4, 4, 300 * MiB, 200 * MiB}, lookup);
+  auto held = bytes.schedule("x")(db, point).wait(wait);
+  KJ_REQUIRE(overloaded(bytes.schedule("x")(db, point)), "ignored tenant window bytes");
+  auto sibling = bytes.schedule("y")(db, point).wait(wait);
+  KJ_REQUIRE(overloaded(bytes.schedule("z")(db, point)), "ignored aggregate window bytes");
+  held.reset();
+  KJ_REQUIRE(bool(bytes.schedule("z")(db, point).wait(wait)), "failed lookup leaked bytes");
+}
+
 void failClosed(kj::WaitScope& wait, const kj::Directory& dir) {
   for (auto field : {&Store::missing, &Store::weak, &Store::forbidden, &Store::shortRead}) {
     Store s;
@@ -273,6 +527,23 @@ void failClosed(kj::WaitScope& wait, const kj::Directory& dir) {
   drift.objects.begin()->second.changes = 2;
   refused(drift.lookup(dir), wait);
   KJ_REQUIRE(drift.scans == 4);
+  // A missing second input window must not strand a waiting codec.
+  Store paused;
+  auto reached = kj::newPromiseAndFulfiller<void>();
+  auto ranges = RestoreBucket::from(paused);
+  ranges.range = [&](auto name, auto at, auto n, auto tag) -> kj::Promise<ObjectResponse> {
+    if (at) {
+      reached.fulfiller->fulfill();
+      return kj::NEVER_DONE;
+    }
+    return paused.getRange(name, at, n, tag);
+  };
+  {
+    auto pending = lookupRestore(ranges, dir, db, int64_t{100}, 1000, [] { return true; }).eagerlyEvaluate(nullptr);
+    reached.promise.wait(wait);
+    KJ_REQUIRE(!pending.poll(wait));
+  }
+  KJ_REQUIRE(bool(paused.lookup(dir).wait(wait)), "cancelled range blocked a fresh decode");
   Store interrupted;
   interrupted.afterRange = [&] { interrupted.cancelled = true; };
   refused(interrupted.lookup(dir), wait);
@@ -299,4 +570,7 @@ int main() {
       O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
   selectHistory(wait, *dir);
   failClosed(wait, *dir);
+  boundCopy(wait, *dir, false);
+  boundCopy(wait, *dir, true);
+  retainedCopies(wait, *dir);
 }
