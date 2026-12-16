@@ -3,16 +3,16 @@
 
 #include <kj/async-io.h>
 #include <fcntl.h>
-#include <set>
+#include <map>
 
 namespace coworkerd::data {
 
 static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Database& db,
-    ObjectStore& objects, const kj::File& staging, kj::WaitScope& wait,
+    ObjectStore& objects, const kj::File* staging, kj::WaitScope& wait,
     const std::function<void()>& live, OpenBoundary* observed,
     const std::function<void(const File&, const AppliedFile&)>& applied = {}) {
   live();
-  requireStorage(staging.stat().size == 0, "recovery image is not empty");
+  requireStorage(!staging || staging->stat().size == 0, "recovery image is not empty");
   uint32_t pageSize = 0;
   std::vector<uint64_t> slots;
   const auto& sums = ltx::checksums();
@@ -25,14 +25,15 @@ static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Dat
       return bytes;
     };
     uint32_t size = 0;
-    std::set<uint32_t> changed;
+    std::map<uint32_t, uint64_t> changed;
     auto result = ltx::codec().read(item.size, read, [&](uint32_t page, std::string_view data) {
       if (!size) size = data.size();
-      requireStorage(page && data.size() == size && changed.insert(page).second,
-          "invalid recovery page");
-      // Stage pages as they arrive. The decoder validates the entire
-      // file before the slots or resulting image can be trusted.
-      staging.write(uint64_t(page - 1) * size, kj::arrayPtr(
+      requireStorage(page && data.size() == size, "invalid recovery page");
+      // An opening needs the actual bytes read back from its staged
+      // image. A returning holder needs only their verified checksums.
+      auto checksum = staging ? 0 : sums.pageChecksum(page, data);
+      requireStorage(changed.emplace(page, checksum).second, "duplicate recovery page");
+      if (staging) staging->write(uint64_t(page - 1) * size, kj::arrayPtr(
           reinterpret_cast<const kj::byte*>(data.data()), data.size()));
     });
     auto& h = result.header;
@@ -46,17 +47,20 @@ static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Dat
     slots.resize(h.pageCount);
     for (uint64_t i = previous + 1; i <= h.pageCount; ++i)
       requireStorage(i == lock || changed.contains(i), "missing new page");
-    staging.truncate(uint64_t(pageSize) * h.pageCount);
+    if (staging) staging->truncate(uint64_t(pageSize) * h.pageCount);
     std::string bytes(pageSize, 0);
     auto buffer = kj::arrayPtr(reinterpret_cast<kj::byte*>(bytes.data()), bytes.size());
-    for (auto page: changed) {
-      requireStorage(page <= h.pageCount && page != lock &&
-          staging.read(uint64_t(page - 1) * pageSize, buffer) == pageSize, "invalid staged page");
-      slots[page - 1] = sums.pageChecksum(page, bytes);
+    for (auto [page, checksum]: changed) {
+      requireStorage(page <= h.pageCount && page != lock, "invalid staged page");
+      if (staging) {
+        requireStorage(staging->read(uint64_t(page - 1) * pageSize, buffer) == pageSize, "short staged page");
+        checksum = sums.pageChecksum(page, bytes);
+      }
+      slots[page - 1] = checksum;
     }
     if (lock <= slots.size()) {
       slots[lock - 1] = 0;
-      staging.zero(uint64_t(lock - 1) * pageSize, pageSize);
+      if (staging) staging->zero(uint64_t(lock - 1) * pageSize, pageSize);
     }
     AppliedFile resultFile{{true, h.preChecksum, result.trailer.postChecksum,
         sums.databaseChecksum(pageSize, slots)}, pageSize, h.pageCount, changed.size()};
@@ -73,20 +77,19 @@ static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Dat
   requireStorage(image && image->plan().through == directory.plan.through &&
       image->plan().cutChain == directory.plan.cutChain && image->plan().snapshot == directory.plan.snapshot &&
       image->plan().logs == directory.plan.logs, "opening history changed during replay");
-  staging.sync();
+  if (staging) staging->sync();
   live();
   return std::move(*image);
 }
 
 VerifiedHistory stageOpening(const OpenBoundary::Directory& directory, const Database& db,
     OpenBoundary& open, ObjectStore& objects, const kj::File& staging, kj::WaitScope& wait) {
-  return stage(directory, db, objects, staging, wait, [&] { open.live(); }, &open);
+  return stage(directory, db, objects, &staging, wait, [&] { open.live(); }, &open);
 }
 
-VerifiedHistory stageHistory(const OpenBoundary::Directory& directory, const Database& db,
-    ObjectStore& objects, const kj::File& staging, kj::WaitScope& wait,
-    const std::function<void()>& live) {
-  return stage(directory, db, objects, staging, wait, live, nullptr);
+VerifiedHistory verifyPriorHistory(const OpenBoundary::Directory& directory, const Database& db,
+    ObjectStore& objects, kj::WaitScope& wait, const std::function<void()>& live) {
+  return stage(directory, db, objects, nullptr, wait, live, nullptr);
 }
 
 std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term, uint64_t previous,
@@ -122,7 +125,7 @@ std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term,
   };
   // A staged endpoint cannot escape until the entire selected plan,
   // including every file's adjacent checksums, has verified.
-  (void)stage(capture, db, objects, staging, wait, live, nullptr, observe);
+  (void)stage(capture, db, objects, &staging, wait, live, nullptr, observe);
   return point;
 }
 

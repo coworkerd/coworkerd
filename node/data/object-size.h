@@ -94,6 +94,18 @@ public:
   // cumulative proof that excludes earlier sizes also settles these writes.
   bool writesPending() const { return floor < size.through; }
 
+  // A late answer can advance the owner log before the writer updates
+  // this history. Read the same suffix maximum as confirmed() would,
+  // without consuming any entry or changing the live charge. Zero held
+  // bytes still counts as pending. An empty result means fully settled.
+  std::optional<uint64_t> pendingShrink(uint64_t confirmedThrough) const {
+    KJ_REQUIRE(confirmedThrough <= size.through, "confirmation beyond local size history");
+    if (!writesPending() || confirmedThrough == size.through) return {};
+    auto largest = maxima.begin();
+    while (largest->through < confirmedThrough) ++largest;
+    return largest->bytes - uint64_t{size.pageSize} * size.pageCount;
+  }
+
   // Allocate alongside the WAL reservation. The stream outlives this
   // ticket. Retain it on an uncertain WAL outcome until reconciliation.
   // Destruction before commit rolls back just this staged observation.

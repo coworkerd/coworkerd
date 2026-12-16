@@ -19,6 +19,10 @@ public:
   // synchronously, before scheduling the asynchronous partner change.
   kj::Promise<void> refresh();
   std::optional<PartnerShortfall> reportFor(const Database&) const;
+  std::optional<OpenDataState> snapshot() const {
+    if (!active()) return {};
+    return coverage.snapshot();
+  }
   std::optional<TermRecord> propose(std::string nonce, uint64_t now);
   kj::Promise<Takeover> change();
   bool active() const;

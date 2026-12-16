@@ -44,11 +44,15 @@ public:
   // Seed a later term from the selected and verified snapshot/log chain
   // at its cut. Neither the cut alone nor a local position proves coverage.
   void inherit(const FileKey& cut, const VerifiedHistory&);
-  // Service has independently replayed the captured bucket history.
+  // Install the namespace registration and verified prefix together.
+  // Even the first durable image must be usable during shard handover.
   // Under continuous ownership the original cut can predate the term
   // or have been replaced by a covering snapshot.
-  void reopen(const FileKey& answered, const VerifiedHistory&);
+  void reopen(const state::NamespaceRegistration&, const FileKey& answered, const VerifiedHistory&);
   void settle(uint64_t through, DeletionBasis);
+  // Startup has independently read the last installed record of a
+  // closed stream. Keep its bound before reclaiming the only copy.
+  void preserveAdmission(uint64_t number);
 
   // For SuffixRecovery::retainedPrefix after fencing. Even if no file
   // remains, a verified publication can establish the preceding prefix.

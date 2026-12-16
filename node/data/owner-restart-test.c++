@@ -21,12 +21,15 @@ struct Receipts final: state::NodeDirectory {
   ObjectStore& objects;
   BucketMembers& members;
   bool original = false;
+  bool currentSaved = true;
+  bool failRetirement = false;
+  std::string binding = "owner";
   std::optional<std::string> denyAfterHint;
 
   Receipts(ObjectStore& objects, BucketMembers& members): objects(objects), members(members) {}
-  std::optional<std::string> boundNodeId() const override { return current.nodeId; }
+  std::optional<std::string> boundNodeId() const override { return binding; }
   bool recorded(const state::NodeRegistration& item) const override {
-    return item == current || (original && item == initial);
+    return (currentSaved && item == current) || (original && item == initial);
   }
   kj::Promise<std::optional<state::NodeRegistration>> newest(std::string id) override {
     if (denyAfterHint && co_await objects.exists(*denyAfterHint)) co_return initial;
@@ -39,10 +42,82 @@ struct Receipts final: state::NodeDirectory {
     KJ_REQUIRE(reply.status == 200 && record && record->nodeId == id && record->epoch == epoch);
     co_return state::NodeRegistration{id, record->instance, epoch};
   }
-  kj::Promise<bool> retired(std::string id) override { return members.retired(std::move(id)); }
+  kj::Promise<bool> retired(std::string id) override {
+    KJ_REQUIRE(!failRetirement, "unknown directory retirement");
+    return members.retired(std::move(id));
+  }
   kj::Promise<bool> bindAndFlush(state::NodeRegistration) override { KJ_UNREACHABLE; }
   bool activateIfCurrent(const state::NodeRegistration&) override { KJ_UNREACHABLE; }
 };
+
+// A higher registration can recover a partnered predecessor, but the
+// old membership and the new local receipt alone cannot authorize it.
+void partneredReturn(kj::WaitScope& wait, ObjectStore& objects, uint64_t format, Shard shard,
+    DurableShards& shards, Receipts& directory, bool& refusePin) {
+  using Kind = ShardRoute::Kind;
+  auto grant = shards.dataGrant(shard).wait(wait);
+  auto terms = grant->terms({});
+  auto request = [&] { return shards.route(shard.namespaceId, shard.number); };
+  auto held = [&] { return shards.heldShardEpoch(shard.namespaceId, shard.number); };
+  auto put = [&](std::string name, std::string bytes) {
+    KJ_REQUIRE(objects.createOnce(name, bytes).wait(wait).created);
+  };
+  TermRecord prior{shard, 1, {"owner", 1}, "one", std::string(32, 'a'), "first", 1,
+      {}, 0, {"offline"}, 1};
+  put(key(EpochKey{shard, 1, EpochKey::TERM}), encodeTerm(prior, format));
+  put(key(EpochKey{shard, 1, EpochKey::START}), encodeStart(Start::OPEN, format));
+  auto refused = [&] {
+    KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held() &&
+        terms.latest(shard).wait(wait) == prior, "accepted unverified return directory");
+  };
+  refused();
+  directory.original = true;
+  directory.currentSaved = false;
+  refused();
+  directory.currentSaved = true;
+  directory.binding = "other";
+  refused();
+  directory.binding = "owner";
+  directory.failRetirement = true;
+  refused();
+  directory.failRetirement = false;
+  auto blocked = request().wait(wait);
+  auto candidate = terms.latest(shard).wait(wait);
+  KJ_REQUIRE(blocked.kind == Kind::REFUSE && blocked.code == "DO_SHARD_WAITING" && !held() &&
+      candidate && candidate->number == 2 && candidate->owner == (Member{"owner", 2}) &&
+      candidate->previousOwner == prior.owner && !terms.start(shard, 2).wait(wait),
+      "partnered return did not wait in its new term");
+  auto name = key(EpochKey{shard, 2, EpochKey::TERM});
+  auto bytes = objects.get(name).wait(wait).bytes;
+  KJ_REQUIRE(bytes == encodeTerm(*candidate, format));
+
+  // The missing partner still blocks OPEN until its permanent record
+  // is visible. Lose local adoption after the real OPEN is in the bucket.
+  put(state::key(state::RetiredNodeKey{"offline"}),
+      encodeRetirement({"offline", "lost", "operator", 1}, format));
+  refusePin = true;
+  directory.original = false;
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held() && refusePin &&
+      !terms.start(shard, 2).wait(wait), "unverified directory resumed a partnered proposal");
+  directory.original = true;
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held() && !refusePin &&
+      terms.start(shard, 2).wait(wait) == Start::OPEN, "did not reach adoption after partner retirement");
+  directory.denyAfterHint = name;
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !held(), "adopted under a stale registration");
+  directory.denyAfterHint.reset();
+  auto first = request();
+  auto joined = request();
+  for (auto* flight: {&first, &joined}) {
+    auto result = kj::mv(*flight).wait(wait);
+    KJ_REQUIRE(result.kind == Kind::LOCAL && result.epoch == 2 && result.dataEpoch == 2 &&
+        result.nodeEpoch == 2 && held() == 2, "failed to rejoin the existing OPEN");
+  }
+  KJ_REQUIRE(terms.latest(shard).wait(wait) == candidate && objects.get(name).wait(wait).bytes == bytes &&
+      !terms.release(shard, 1).wait(wait), "rewrote the returning proposal");
+  std::cout << "ox-partnered " << candidate->nonce << std::endl;
+  grant->release({WRITE_GENERATION, 2});
+  directory.original = false;
+}
 
 // The second kernel process owns the previous writer directory. The
 // connector carries pages only until serve, then becomes the admission
@@ -218,7 +293,7 @@ bool serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
 std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStore& objects,
     const state::Bucket& bucket, std::filesystem::path stack, Shard scope,
     kj::LowLevelAsyncIoProvider& io, DurableShards& shards, RouteInputs& inputs,
-    std::function<void()> loseReply) {
+    std::function<void()> loseReply, bool& refusePin) {
   struct Boot {
     BucketMembers members;
     Receipts directory;
@@ -257,6 +332,7 @@ std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
     // Neither an unrecovered departure nor just the new receipt authorizes a return.
     refused();
     boot->admission.recover().wait(wait);
+    partneredReturn(wait, objects, bucket.format, {scope.namespaceId, 5}, shards, boot->directory, refusePin);
     refused();
     KJ_REQUIRE(terms.latest(scope).wait(wait) == old);
     boot->directory.original = true;

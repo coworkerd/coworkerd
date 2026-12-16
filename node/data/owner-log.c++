@@ -630,6 +630,10 @@ std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes) {
   return std::make_unique<UploadBudget>(limitBytes);
 }
 
+struct ConfirmationWatch {
+  std::function<void(uint64_t)> update;
+};
+
 struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   struct Reservation final : PendingReservation {
     std::weak_ptr<Ledger> owner;
@@ -714,6 +718,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   // the uploader verifies them. A pending flush is never uploadable.
   uint64_t bucket, confirmed, local;
   uint64_t flushed;
+  std::weak_ptr<const ConfirmationWatch> observer;
   // A store answer can end past the flushed prefix. A snapshot includes
   // the unlogged tail (§11). Each later flush through this end settles.
   uint64_t covered;
@@ -810,6 +815,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     }));
   }
 
+  void updateHistory() {
+    if (auto watch = observer.lock()) watch->update(confirmed);
+  }
+
   void advance(uint64_t through) {
     auto previous = confirmed;
     while (confirmed < through) {
@@ -824,7 +833,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       ledger->release(entry.charge);
       entry.reply = nullptr;
     }
-    if (confirmed > previous) node.confirmed(db, term, confirmed);
+    if (confirmed > previous) {
+      node.confirmed(db, term, confirmed);
+      updateHistory();
+    }
   }
 
   // Settle the bucket's coverage through the contiguous flushed prefix,
@@ -845,12 +857,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     // The store answered in the live epoch. Expiry between individual
     // client replies cannot undo that coverage or confirm another request.
     advance(through);
+    auto prior = confirmed;
     while (confirmed < through) {
       auto& entry = at(++confirmed);
       entry.protect();
       if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
       ledger->release(entry.charge);
     }
+    if (confirmed > prior) updateHistory();
     for (auto& [name, peer] : partners) {
       peer.retire(through);
       peer.refused.reset();
@@ -976,6 +990,20 @@ OwnerLog::OwnerLog(Database database, TermRecord term, RecoveredDatabase recover
           std::move(cache), limits, io, sums, node)) {}
 
 OwnerLog::~OwnerLog() = default;
+
+uint64_t OwnerLog::confirmedThrough(const Database& db, Term term) const {
+  KJ_REQUIRE(state->db == db && state->term == term, "unrelated confirmation position");
+  return state->confirmed;
+}
+
+std::shared_ptr<const ConfirmationWatch> OwnerLog::observeConfirmed(
+    const Database& db, Term term, std::function<void(uint64_t)> observe) {
+  KJ_REQUIRE(state->db == db && state->term == term && state->observer.expired() && observe,
+      "unrelated or duplicate confirmation observer");
+  auto watch = std::make_shared<const ConfirmationWatch>(ConfirmationWatch{std::move(observe)});
+  state->observer = watch;
+  return watch;
+}
 
 Pending OwnerLog::pending() const {
   return state->ledger->pending(state->io.monotonicMs());

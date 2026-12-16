@@ -47,10 +47,10 @@ public:
   using Current = std::function<bool()>;
   static kj::Own<WriterFrames> bind(NodeImage& image, ShipperOpen open, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner);
-  WriterFrames(ShipperOpen open, OwnerWrites& writes, SizeHistory& history, ObjectSize& sizes,
+  WriterFrames(ShipperOpen open, OwnerWrites& writes, SizeHistory& history,
       OwnerLog& owner, Current current, Current leased, WalDelivery& delivered)
-      : open(std::move(open)), writes(writes), history(history), sizes(sizes),
-        owner(owner), current(std::move(current)), leased(std::move(leased)),
+      : open(std::move(open)), writes(writes), owner(owner),
+        current(std::move(current)), leased(std::move(leased)),
         through(history.current().through), delivered(delivered) {
     KJ_REQUIRE(this->open.id && this->open.db == history.current().database &&
         bool(this->open.db.number) == this->open.facet.has_value() &&
@@ -84,8 +84,6 @@ public:
 private:
   ShipperOpen open;
   OwnerWrites& writes;
-  SizeHistory& history;
-  ObjectSize& sizes;
   OwnerLog& owner;
   Current current, leased;
   DatabaseReplay wal{{}, false, true};

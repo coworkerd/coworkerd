@@ -1,4 +1,6 @@
 #include "partner-disk.h"
+#include "owner-files.h"
+#include "test-bucket-replay.h"
 #include "node-finish.h"
 #include "node-grant.h"
 #include "node-opening.h"
@@ -395,7 +397,7 @@ std::string predecessor(std::string_view frames) {
   return page;
 }
 
-std::vector<Commit> inputs() {
+std::vector<Commit> inputs(int64_t unixMs = 10) {
   auto fs = kj::newDiskFilesystem();
   auto& directory = fs->getCurrent();
   std::vector<Commit> records;
@@ -410,7 +412,7 @@ std::vector<Commit> inputs() {
     auto before = predecessor(frames);
     auto checksum = ltx::pageChecksum(1, before);
     auto pre = ltx::databaseChecksum(4096, {&checksum, 1});
-    records.push_back({rootDb, shard.number, previous, 2, pre, sum, {10, 4096, std::move(frames)}});
+    records.push_back({rootDb, shard.number, previous, 2, pre, sum, {unixMs, 4096, std::move(frames)}});
   }
   return records;
 }
@@ -491,7 +493,46 @@ void checkIdleLogs(std::filesystem::path root) {
   }
 }
 
-void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior) {
+// Drop the first transfer reply between the port and the owner. A new
+// process must recover the immutable commit from the original directory.
+void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior, ObjectStore& objects,
+    const std::filesystem::path& root, bool firstSend) {
+  struct Sender final: OwnerIO {
+    OwnerFiles& files;
+    std::string before;
+    kj::PromiseFulfillerPair<Commit> sent = kj::newPromiseAndFulfiller<Commit>();
+    Sender(OwnerFiles& files, std::string before): files(files), before(std::move(before)) {}
+    ~Sender() noexcept override = default;
+    uint64_t recordBytes(const CommitFrames& c) const override { return ownerRecordBytes(c.frames.size()); }
+    bool openAndLeased(const TermRecord&) const override { return true; }
+    uint64_t monotonicMs() const override { return 1; }
+    kj::Promise<void> waitUntil(uint64_t) override { return kj::NEVER_DONE; }
+    std::string oldPage(uint64_t through, uint32_t n) override {
+      KJ_REQUIRE(through == 1 && n == 1);
+      return before;
+    }
+    kj::Promise<void> flush(const Commit& commit) override {
+      files.append(commit);
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> send(std::string peer, const Commit& commit, bool prefix) override {
+      KJ_IF_SOME(error, kj::runCatchingExceptions([&] {
+        auto saved = files.read(commit.number);
+        KJ_REQUIRE(peer == "peer" && prefix && saved && saved->payload.unixMs == commit.payload.unixMs &&
+            files.evidence().exposed == commit.number, "send preceded the durable owner time");
+        sent.fulfiller->fulfill(Commit(commit));
+      })) {
+        sent.fulfiller->reject(kj::mv(error));
+      }
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
+    void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
+  };
+  auto fs = kj::newDiskFilesystem();
+  auto path = fs->getCurrentPath().evalNative(root.c_str()).eval("owner-records");
+  auto dir = fs->getRoot().openSubdir(path, firstSend ? kj::WriteMode::CREATE : kj::WriteMode::MODIFY);
+  state::NamespaceRegistration space{shard.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
   auto target = prior.dataPeer("peer").value();
   auto source = old;
   source.partners = {"peer"};
@@ -501,16 +542,41 @@ void sendTakeoverHistory(kj::WaitScope& wait, DurableLogPort& prior) {
     return prior.transfer(std::make_shared<const OwnerTransfer>(OwnerTransfer{
         owner, target, OwnerTransfer::Append{std::make_shared<const Commit>(std::move(record)), prefix}}));
   };
-  for (auto& entry: inputs()) {
-    auto wrong = entry;
-    ++wrong.term.number;
-    reject([&] { append(wrong, true).wait(wait); });
-    auto gap = append(entry, false).wait(wait);
-    KJ_REQUIRE(gap.kind == TransferReply::RESUME && !gap.through && gap.current());
+  // A fresh sample at restart would be 30. Only the retained record
+  // carries the original timestamp into the two concurrent retries.
+  for (auto& entry: inputs(firstSend ? 10 : 30)) {
+    OwnerFiles files(*dir, entry.database, previous, shard.number);
+    if (firstSend) {
+      auto image = test::replayDatabase(objects, entry.database, wait);
+      KJ_REQUIRE(image.pages.size() == 1 && image.history.checksum() == entry.preChecksum);
+      files.prepare(space, {File::CUT, 1, 1, previous}, image.history);
+      Sender disk(files, image.pages.front());
+      auto budget = makeNodeUploadBudget();
+      OwnerLog owner(entry.database, source, {1, entry.preChecksum, 4096, 1}, {4096, {}},
+          defaultPendingLimits(1000), disk, ltx::checksums(), *budget);
+      auto ticket = std::get<Ticket>(owner.reserve(disk.recordBytes(entry.payload)));
+      auto result = owner.append(std::move(ticket), entry.payload, 1000);
+      auto sent = disk.sent.promise.wait(wait);
+      KJ_REQUIRE(sent.number == 2 && sent.payload.unixMs == 10 && sent.postChecksum == entry.postChecksum);
+      auto wrong = sent;
+      ++wrong.term.number;
+      reject([&] { append(wrong, true).wait(wait); });
+      auto gap = append(sent, false).wait(wait);
+      KJ_REQUIRE(gap.kind == TransferReply::RESUME && !gap.through && gap.current());
+      auto lost = append(std::move(sent), true).wait(wait);
+      KJ_REQUIRE(lost.kind == TransferReply::CONFIRMED && lost.through == 2 && lost.current() &&
+          !result.poll(wait), "lost ACK confirmed the owner");
+      continue;
+    }
+    auto saved = files.read(entry.number);
+    KJ_REQUIRE(saved.has_value() && saved->payload.unixMs == 10 && saved->payload.frames == entry.payload.frames &&
+        saved->preChecksum == entry.preChecksum && saved->postChecksum == entry.postChecksum,
+        "owner restart changed the durable commit");
     // Two sends on the same pooled connection must not share a sink.
-    auto both = kj::joinPromises(kj::arr(append(entry, true), append(entry, true))).wait(wait);
+    auto both = kj::joinPromises(kj::arr(append(*saved, true), append(*saved, true))).wait(wait);
     for (const auto& reply: both) {
-      KJ_REQUIRE(reply.kind == TransferReply::CONFIRMED && reply.through == entry.number && reply.current());
+      KJ_REQUIRE(reply.kind == TransferReply::CONFIRMED && reply.through == entry.number && reply.current(),
+          "peer did not confirm the retained commit");
     }
     KJ_REQUIRE(!both[0].connection.owner_before(both[1].connection) &&
         !both[1].connection.owner_before(both[0].connection));
@@ -528,7 +594,7 @@ void checkTakeoverHistory(PartnerFiles& disk) {
         row->uploadedThrough == 1 && row->notifiedThrough == 1 && !row->uploadedPageSize);
     auto saved = disk.read(row->durable);
     KJ_REQUIRE(saved.payload.frames == entry.payload.frames && saved.preChecksum == entry.preChecksum &&
-        saved.postChecksum == entry.postChecksum);
+        saved.postChecksum == entry.postChecksum && saved.payload.unixMs == entry.payload.unixMs);
   }
 }
 
@@ -668,6 +734,12 @@ void takeoverTest(kj::AsyncIoContext& io, ObjectStore& objects, NodeGrant& grant
           listing.size() == 2 && listing.front().key == name && listing.back().key == second &&
           meta.through == 2 && meta.pageSize == 4096 && meta.pageCount == 1 &&
           meta.checksum == entry.postChecksum && image.image->history.checksum() == meta.checksum);
+      auto body = co_await objects.get(second);
+      KJ_REQUIRE(body.status == 200);
+      auto metadata = ltx::read(body.bytes.size(), [&](uint64_t at, uint64_t n) {
+        return body.bytes.substr(at, n);
+      }, [](uint32_t, std::string_view) {});
+      KJ_REQUIRE(metadata.header.timestampMs == entry.payload.unixMs, "partner upload changed the commit time");
       auto bytes = image.image->reader()->readAllBytes();
       KJ_REQUIRE(bytes.asChars() == kj::arrayPtr(entry.payload.frames.data() + 24, 4096));
       auto file = kj::str(entry.database.object.objectId.back(), ".sqlite");

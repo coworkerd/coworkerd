@@ -99,7 +99,9 @@ void RecoveryJournal::inherit(const FileKey& cut, const VerifiedHistory& history
   save(evidence);
 }
 
-void RecoveryJournal::reopen(const FileKey& answered, const VerifiedHistory& history) {
+void RecoveryJournal::reopen(const state::NamespaceRegistration& registration,
+    const FileKey& answered, const VerifiedHistory& history) {
+  KJ_REQUIRE(registration.namespaceId == database.object.namespaceId, "different opening namespace");
   (void)key(answered);
   auto& cut = answered.file;
   auto& plan = history.plan();
@@ -118,7 +120,17 @@ void RecoveryJournal::reopen(const FileKey& answered, const VerifiedHistory& his
   auto saved = read();
   KJ_REQUIRE(!saved.settled && plan.through >= saved.published && plan.through >= saved.exposed,
       "owner replay needs recovery");
+  saved.registered = true;
   saved.published = plan.through;
+  save(saved);
+}
+
+void RecoveryJournal::preserveAdmission(uint64_t number) {
+  auto saved = read();
+  KJ_REQUIRE(number && saved.registered && saved.settled == number &&
+      std::max(saved.published, saved.exposed) == number - 1, "unexpected terminal admission");
+  // Conservative possible exposure, never a confirmation or publication.
+  saved.exposed = number;
   save(saved);
 }
 

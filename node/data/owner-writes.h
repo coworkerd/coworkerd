@@ -68,6 +68,8 @@ public:
   virtual bool current(const WriteCheck&) const = 0;
 };
 
+struct ConfirmationWatch;
+
 // One ledger per SQLite open on the owner loop. The stream owns this
 // ledger across connection loss. Keep it, the account and the issuing
 // log until all reservations and local commits have been reconciled.
@@ -266,6 +268,10 @@ private:
   std::list<Entry> entries;
   std::optional<WriteAttempt> last;
   friend class WriterAdmission;
+  friend class WriterFrames;
+  // The ledger outlives the receiver and borrows the same history and
+  // object account. Drop the subscription before either borrow ends.
+  std::shared_ptr<const ConfirmationWatch> confirmations;
   bool retired = false, recovering = false, disconnectedAfterGrant = false;
   WriteCheck check;
 

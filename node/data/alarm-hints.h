@@ -29,6 +29,7 @@
 namespace coworkerd::data {
 
 class NamespaceRevocations;
+class AlarmSource;
 
 // Fakes delay one create or delete across a term change. Each name is
 // immutable. Its body carries only the format number. A create that finds
@@ -42,6 +43,10 @@ public:
   // Revokes the namespace on `.deleted`, and revokes `term` on the shared registry
   // whenever a higher term exists OR the acquired term is absent from the bucket (§10).
   virtual kj::Promise<bool> latest(Shard, Term) = 0;
+  // A cold firing also owns a catalog pin. Notify its source in the same
+  // turn as discovery, before cancellation can discard the negative reply.
+  // Adapters without synchronous notification cannot authorize a firing.
+  virtual kj::Promise<bool> latestForWake(Shard, Term, AlarmSource&);
   // Candidate-term probe before a term's create has landed (§6.1): revokes on
   // `.deleted` or a strictly higher term, but returns false WITHOUT revoking
   // `term` when `term` itself is not yet present. Default delegates to latest().
@@ -58,6 +63,9 @@ public:
   // ObjectStore adapter; operations enforce that AlarmSource shares the exact
   // same NamespaceRevocations instance across adapters and dispatch (§10).
   virtual std::shared_ptr<NamespaceRevocations> sharedRevocations() const;
+
+protected:
+  void loseAuthority(const Shard&, Term, bool deleted, AlarmSource* observer);
 };
 
 // Shared namespace-deletion and lost-term authority revocation state shared
@@ -212,6 +220,14 @@ kj::Promise<void> markDue(HintStore&, Shard, Term successor, std::vector<Databas
 kj::Promise<WakePageResult> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
     uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor = {},
     size_t maxPages = DEFAULT_WAKE_SCAN_PAGE_BUDGET);
+
+// The scheduling pass visits each object at its earliest hint, including
+// future wakes. It shares the split-object cursor with wakeDuePage but
+// never opens a database or reconciles hints. On scheduler failure it
+// returns the first error and cursor at the end of that page.
+using ScheduleHint = std::function<void(const Object&, uint64_t)>;
+kj::Promise<WakePageResult> scheduleHintPage(HintStore&, AlarmSource&, Shard, Term,
+    uint32_t shardCount, WakeScanCursor, size_t maxPages, ScheduleHint);
 
 // Ignore unknown names. Across pages wake on the earliest due time among
 // all hints of an object, independently of the ordering of their positions.

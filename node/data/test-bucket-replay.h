@@ -47,10 +47,16 @@ Replay replayDatabase(Objects& objects, const Database& db, const ltx::Codec& co
     return items;
   };
   checkFacet();
-  auto first = capture();
   auto listing = capture();
-  KJ_REQUIRE(std::ranges::equal(first, listing, {}, &ListedObject::key, &ListedObject::key),
-      "unstable history, restart both scans");
+  auto agree = [&] {
+    for (;;) {
+      auto next = capture();
+      bool stable = std::ranges::equal(listing, next, {}, &ListedObject::key, &ListedObject::key);
+      listing = std::move(next);
+      if (stable) return;
+    }
+  };
+  agree();
 
   uint32_t pageSize = 0;
   std::vector<std::string> pages;
@@ -96,10 +102,7 @@ Replay replayDatabase(Objects& objects, const Database& db, const ltx::Codec& co
   }
   auto result = VerifiedHistory::resolve(db, listing, apply, pin);
   if (auto failure = std::get_if<ReadFailure>(&result); failure && failure->reason == ReadFailure::GAP) {
-    auto fresh = capture();
-    KJ_REQUIRE(std::ranges::equal(listing, fresh, {}, &ListedObject::key, &ListedObject::key),
-        "changed history after gap, restart both scans");
-    listing = std::move(fresh);
+    agree();
     result = VerifiedHistory::resolve(db, listing, apply, pin);
   }
   if (auto failure = std::get_if<ReadFailure>(&result)) {

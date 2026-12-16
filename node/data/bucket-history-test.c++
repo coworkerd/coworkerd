@@ -35,7 +35,7 @@ struct Files {
       listed(cut), listed({File::CUT, 1, 1, first}), {databasePrefix(db) + "unknown"}};
   unsigned scans = 0, probes = 0, pages = 0;
   std::vector<File> opened;
-  bool changed = false, unstable = false, cycle = false, partial = false;
+  bool changed = false, unstable = false, cycle = false, partial = false, fillGap = false;
   unsigned deletedAt = 0, uncertainAt = 0;
 
   kj::Promise<ObjectResponse> get(std::string name) {
@@ -48,6 +48,7 @@ struct Files {
     expect(prefix == databasePrefix(db), "wrong listing prefix");
     if (cursor.empty()) {
       ++scans;
+      if (fillGap && scans == 3) items.push_back(listed(overlap));
       std::ranges::sort(items, {}, &ListedObject::key);
     }
     auto from = cursor.empty() ? 0 : std::stoul(cursor);
@@ -149,6 +150,18 @@ void replay(kj::WaitScope& wait) {
       result.history.checksum() == 'd' && result.pages == std::vector{std::string(512, 'd')},
       "wrong selected history or staged image");
 
+  for (bool gap: {false, true}) {
+    Files moving;
+    moving.unstable = !gap;  // A/B/A/A, including the unknown name.
+    if (gap) {
+      moving.items.erase(moving.items.begin() + 1);
+      moving.fillGap = true;  // A/A with a gap, then B/B.
+    }
+    auto stable = read(moving, Codec{});
+    expect(moving.scans == 4 && moving.opened == files.opened && stable.history.checksum() == 'd' &&
+        stable.listing.back().pageDateUnixMs == 100 + moving.pages, "missed the last agreeing scan");
+  }
+
   Files changed;
   Codec resized;
   resized.newSize = true;
@@ -172,7 +185,6 @@ void replay(kj::WaitScope& wait) {
   refuse([](auto& f, auto&) { f.items.front().etag = "W/\"weak\""; });
   refuse([](auto& f, auto&) { f.changed = true; });
   refuse([](auto& f, auto&) { f.partial = true; });
-  refuse([](auto& f, auto&) { f.unstable = true; });
   refuse([](auto& f, auto&) { f.items.push_back(f.items.front()); });
   refuse([](auto& f, auto&) { f.items.front().key = "outside"; });
   auto loop = refuse([](auto& f, auto&) { f.cycle = true; });

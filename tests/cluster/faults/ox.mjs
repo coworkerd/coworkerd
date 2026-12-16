@@ -196,8 +196,8 @@ function checkBucketInputs(port, bucket, accessKey, secretKey, list) {
   }
 }
 
-// The two processes share only the fixture inputs. Use a fresh session
-// key per run. Neither the object client nor RPC gets a public endpoint.
+// Each role has a separate directory and reopens it across processes.
+// Use a fresh session key per run and keep both services on loopback.
 async function remoteTakeover(binary, cwd, settings, signal) {
   const { randomBytes } = await import('node:crypto');
   const { writeFile } = await import('node:fs/promises');
@@ -246,6 +246,16 @@ async function remoteTakeover(binary, cwd, settings, signal) {
       const port = await holder.line();
       assert.match(port, /^[0-9]{1,5}$/);
       assert.ok(Number(port) > 0 && Number(port) <= 65535);
+      if (attempt === 'seed') {
+        // Exit the prior owner after losing both ACKs. Only its directory
+        // carries the timestamps into the replacement sender.
+        for (const phase of ['first-send', 'resend']) {
+          const prior = launch('data-port-holder', settings + cluster + '\n' + phase + '\n' + port + '\n');
+          await prior.done();
+        }
+        await holder.done();
+        continue;
+      }
       candidate.send(port);
       if (attempt !== 'retry') assert.equal(await candidate.line(), 'retry');
       else await candidate.done();
@@ -414,7 +424,7 @@ export async function oxFirstTerm(binary, keys, {
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
-  let winner, second, returned, rotated;
+  let winner, second, partnered, returned, rotated;
   const logWriter = typeof processWriter?.waitForExit === 'function';
   if (logWriter) {
     assert.equal(typeof processWriter.waitForReady, 'function');
@@ -432,6 +442,7 @@ export async function oxFirstTerm(binary, keys, {
   if (split) assert.ok(logWriter && !closeWriter && !reopen && !pair, 'split the live writer alone');
   if (pair) assert.ok(logWriter && !closeWriter && !reopen, 'two tenants share one active generation');
   if (reopen) {
+    assert.ok(!(reopen.cleared && reopen.blocked), 'isolate the guarded clear from marker recovery');
     assert.ok(logWriter && !closeWriter && Number.isInteger(reopen.fd) &&
       reopen.fd >= 3 && reopen.fd !== processWriter.fd);
     for (const callback of ['start', 'waitForReady', 'dispatch', 'waitForExit'])
@@ -469,6 +480,11 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(rotated);
         continue;
       }
+      if (line.startsWith('ox-partnered ')) {
+        assert.ok(resumed && !returned && !partnered);
+        [, partnered] = /^ox-partnered ([a-f0-9]{32})$/.exec(line);
+        continue;
+      }
       if (line.startsWith('ox-return ')) {
         assert.ok(resumed && !returned);
         [, returned] = /^ox-return ([a-f0-9]{32})$/.exec(line);
@@ -484,7 +500,8 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(logWriter && !introduced);
         await processWriter.waitForReady();
         introduced = true;
-        child.stdin.write(reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
+        child.stdin.write(reopen?.cleared ? 'reopen-clear\n' :
+          reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
           processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' :
           pair ? 'pair\n' : split ? 'split\n' : alarm ? alarm + '\n' : 'ready\n');
         continue;
@@ -595,7 +612,7 @@ export async function oxFirstTerm(binary, keys, {
     if (reopen) assert.ok(restarted);
     if (writerSockets) assert.ok(replayed);
     else if (imageDirectory) assert.equal(turn, 8);
-    if (resumed) assert.ok(returned && rotated, 'missing registered return or same-daemon rotation');
+    if (resumed) assert.ok(partnered && returned && rotated, 'missing registered return or same-daemon rotation');
     assert.ok(!race || operations.length === 0, 'missing term event');
   } finally {
     close();
@@ -605,6 +622,17 @@ export async function oxFirstTerm(binary, keys, {
     await closed.catch(() => {});
   }
 
+  if (reopen?.cleared) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const empty = new DatabaseSync(resolve(imageDirectory, 'opened.sqlite'), { readOnly: true });
+    try {
+      assert.equal(empty.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      assert.equal(empty.prepare('PRAGMA page_count').get().page_count, 1);
+      assert.equal(empty.prepare('SELECT name FROM sqlite_schema').get(), undefined);
+    } finally {
+      empty.close();
+    }
+  }
   const rows = await oxKeys(keys, await list(), { signal: stop });
   const records = rows.filter(row => row.key.startsWith('do/') || row.key.startsWith('alarm-wake/'));
   // Deletion races may deliberately land an old file in this namespace.
@@ -661,6 +689,10 @@ export async function oxFirstTerm(binary, keys, {
     if (resumed) {
       expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
       for (const number of [1, 2]) {
+        const prior = { ...term, shard: 5, term: String(number) };
+        expected.push({ kind: 'term', ...prior }, { kind: 'start', ...prior });
+        if (number === 2) expected.push({ kind: 'locator', ...prior,
+          nodeId: 'owner', memberEpoch: '2', presence: partnered });
         const root = { ...term, shard: 4, term: String(number) };
         expected.push({ kind: 'term', ...root }, { kind: 'start', ...root },
           { kind: 'locator', ...root, nodeId: 'owner', memberEpoch: String(number + 1), presence: rotated[number] },
