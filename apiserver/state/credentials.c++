@@ -272,15 +272,26 @@ kj::Promise<std::optional<CredentialIdentity>> authenticateCredential(Credential
   });
 }
 
-kj::Promise<void> revoke(CredentialStore& store, Revocation mark) {
+kj::Promise<std::optional<RevocationResult>> revokeWithResult(CredentialStore& store, Revocation mark) {
   KJ_REQUIRE(tenant(mark.tenantId) && hex(mark.keyId, 16), "invalid credential identity");
   CredentialKey key{mark.tenantId, mark.keyId, false};
   auto record = co_await store.read(key);
-  KJ_REQUIRE(record.has_value() && matches(*record, key), "credential not found");
+  if (!record) co_return std::nullopt;
+  requireStorage(matches(*record, key), "mismatched credential");
   key.revoked = true;
-  if (co_await store.revoked(key)) co_return;
+  if (auto previous = co_await checkedMark(store, key))
+    co_return RevocationResult{std::move(*previous), true};
+  auto proposed = mark.revokedUnixMs;
   co_await store.revokeOnce(std::move(mark));
-  requireStorage(co_await store.revoked(key), "unconfirmed credential revocation");
+  auto confirmed = co_await checkedMark(store, key);
+  requireStorage(confirmed.has_value(), "unconfirmed credential revocation");
+  bool unchanged = confirmed->revokedUnixMs != proposed;
+  co_return RevocationResult{std::move(*confirmed), unchanged};
+}
+
+kj::Promise<void> revoke(CredentialStore& store, Revocation mark) {
+  auto result = co_await revokeWithResult(store, std::move(mark));
+  KJ_REQUIRE(result.has_value(), "credential not found");
 }
 
 kj::Promise<CredentialPage> listCredentials(CredentialStore& store, std::string tenantId,

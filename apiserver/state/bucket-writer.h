@@ -101,6 +101,7 @@ public:
   }
 
 private:
+  template <typename> friend class CredentialRequests;
   const state::Bucket expected;
   const state::MemberFeatures local;
   const Options options;
