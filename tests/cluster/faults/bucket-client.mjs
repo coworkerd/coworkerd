@@ -119,7 +119,8 @@ for (const first of ['owner', 'partner']) {
         assert.equal(attempts.GET, 1);
         if (first === 'partner') assert.equal(create('partner').status, 200);
         late.release();
-        assert.deepEqual(await receipt.reached, { status: first === 'owner' ? 200 : 412 });
+        assert.deepEqual(await Promise.race([receipt.reached, client]),
+            { status: first === 'owner' ? 200 : 412 });
         if (first === 'owner') assert.equal(create('partner').status, 412);
         receipt.release();
         retry.release();

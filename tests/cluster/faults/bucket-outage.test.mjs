@@ -43,7 +43,12 @@ test('cut and restore while a poll, a cold read and a completed upload await rep
           ([op, position]) => barriers.step('node-1', op, position, 1));
       const holds = steps.map(step => barriers.hold(step));
       const requests = steps.map(step => bucket.request(step, () => ({ status: 200 })));
-      for (const gate of holds) assert.deepEqual(await gate.reached, { status: 200 });
+      // A refusal or rejection before the operation cannot reach its
+      // response hold. Surface that result instead of waiting for the gate.
+      await Promise.all(holds.map(async (gate, i) => {
+        const receipt = await Promise.race([gate.reached, requests[i]]);
+        assert.deepEqual(receipt, { status: 200 });
+      }));
       bucket.set(mode);
       bucket.set('connected');
       for (const gate of holds) gate.release();
@@ -54,6 +59,6 @@ test('cut and restore while a poll, a cold read and a completed upload await rep
         const events = barriers.events.filter(e => e.action === 'observe' && e.step.position === step.position);
         assert.deepEqual(events.map(e => e.detail.outcome), ['sent', results[i] ? 'returned' : 'lost']);
       }
-    });
+    }, { timeoutMs: 5000 });
   }
 });
