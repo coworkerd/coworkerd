@@ -27,13 +27,37 @@ permissions:
   contents: read
 
 jobs:
+  check-keys:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang-19
+      CXX: clang++-19
+      CMAKE_BUILD_PARALLEL_LEVEL: 4
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libstdc++-14-dev cmake ninja-build libssl-dev git curl ca-certificates python3
+      - name: Check the product builders against the fill fixture
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCOWORKERD_TEST_WORKERD=
+          cmake --build build --target coworkerd-data-keys-test coworkerd-state-keys-test
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^data-keys$'
+          ctest --test-dir build --no-tests=error --output-on-failure -R '^state-keys$'
+
   fill:
+    needs: check-keys
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - name: Free the runner's disk and record the runner
         shell: bash
         run: |
