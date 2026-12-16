@@ -400,7 +400,15 @@ struct Fake final: PartnerIO, TestCodec {
       for (auto* f : named)
         if (ends.contains(f->start - 1) && ends.insert(f->end).second) grew = true;
     }
-    KJ_REQUIRE(*ends.rbegin() >= required, "gap before cut");
+    // The exact ends include every eligible snapshot. For the gap check
+    // alone a log can extend that prefix even when its start overlaps it.
+    auto extent = *ends.rbegin();
+    while (extent < required) {
+      auto before = extent;
+      for (auto* f : named)
+        if (f->start - 1 <= extent) extent = std::max(extent, f->end);
+      KJ_REQUIRE(extent > before, "gap before cut");
+    }
     for (auto* f : named)
       if (f->end == pos.through && ends.contains(f->start - 1))
         co_return PartnerImage{f->end, f->checksum, f->pageSize};
@@ -5050,13 +5058,17 @@ void facetSchedules(kj::WaitScope& wait) {
 // before recovery lends B a slot. With recovery first vary when finish
 // joins (F). Split A and B so each final PUT returns a slot (A/B)
 // independently of the first trim reaching disk (P/Q) and replying (a/b).
-void scanSchedules(kj::WaitScope& wait) {
+unsigned runScanSchedules(kj::WaitScope& wait, bool earlyC) {
   unsigned count = 0;
   for (bool scopedFirst : {false, true}) {
     std::string order = scopedFirst ? "ABPQab" : "ABFPQab";
     do {
       if (order.find('P') > order.find('a') || order.find('Q') > order.find('b')) continue;
-      KJ_CONTEXT(scopedFirst, order.c_str());
+      // C takes A's slot before B returns iff A and the scoped scan
+      // both precede B. Run those orders again with C finishing early.
+      if (earlyC && (order.find('A') > order.find('B') ||
+          (!scopedFirst && order.find('F') > order.find('B')))) continue;
+      KJ_CONTEXT(scopedFirst, earlyC, order.c_str());
       Fake io;
       io.limit = 620;
       io.pageSizeLimit = 3;
@@ -5125,9 +5137,7 @@ void scanSchedules(kj::WaitScope& wait) {
         }
         KJ_REQUIRE(log.activity().queuedUploads == 1 + unsigned(scopedFirst));
         KJ_REQUIRE(log.activity().slotHandoffs == unsigned(scopedFirst) + unsigned(started));
-        // Whenever C takes A's slot ahead of B's second PUT, complete
-        // C immediately. Finish must still wait for B.
-        if (started && !returned[1] && !completedC) {
+        if (earlyC && started && !returned[1] && !completedC) {
           io.create.waiting.at(4)->fulfill();
           wait.poll();
           completedC = true;
@@ -5144,6 +5154,7 @@ void scanSchedules(kj::WaitScope& wait) {
             KJ_REQUIRE(io.durable.contains({i, n}) == (n > through), i, n);
         }
       }
+      KJ_REQUIRE(completedC == earlyC);
       io.create.release();
       auto page = finish->wait(wait);
       scan.wait(wait);
@@ -5153,7 +5164,12 @@ void scanSchedules(kj::WaitScope& wait) {
       ++count;
     } while (std::next_permutation(order.begin(), order.end()));
   }
-  KJ_REQUIRE(count == 1440);
+  return count;
+}
+
+void scanSchedules(kj::WaitScope& wait) {
+  KJ_REQUIRE(runScanSchedules(wait, false) == 1440);
+  KJ_REQUIRE(runScanSchedules(wait, true) == 510);
 }
 
 // A split publication has reached the bucket but only its first trim
@@ -6125,6 +6141,28 @@ void gapBeforeCut(kj::WaitScope& wait) {
   KJ_REQUIRE(io.calls == "LLV" && io.attempts.empty() && io.durable.contains({0, 2}));
 }
 
+// The snapshot replaced the prefix through 2. Only the suffix of the
+// overlapping log is needed to reach the successor's cut at 4 (§3).
+void overlapBeforeCut(kj::WaitScope& wait) {
+  Fake io;
+  Record next{2};
+  next.proven = true;
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(next.send(log).wait(wait), 2);
+  }
+  io.files = {
+    {"snapshot", {1, 2, next.post, pageSize, old, File::SNAPSHOT}},
+    {"overlap", {2, 3, checksumBit | 3, pageSize}},
+    {"cut", {4, 4, 0, 0, successor, File::CUT}},
+  };
+  PartnerLog log("peer", io, 30000, io.limit, io);
+  auto page = log.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(page.databases == std::vector<Database>{db} && page.next.empty());
+  KJ_REQUIRE(io.calls == "LLV" && io.attempts.empty() && io.hints.empty());
+  KJ_REQUIRE(io.durable.empty() && io.streams.front().uploadedThrough == 2);
+}
+
 // Bucket §12: a continuation that returns to an earlier page fails the read
 // instead of looping.
 void cyclingListing(kj::WaitScope& wait) {
@@ -6414,6 +6452,7 @@ int main() {
   linkedPredecessorCut(wait);
   repeatedCut(wait);
   gapBeforeCut(wait);
+  overlapBeforeCut(wait);
   cyclingListing(wait);
   deletionDuringClosedCheck(wait);
   admittedAcrossEviction(wait);
