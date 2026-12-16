@@ -8841,6 +8841,9 @@ public:
     const auto first = path.find('/');
     const auto second = first == path.npos ? path.npos : path.find('/', first + 1);
     const auto third = second == path.npos ? path.npos : path.find('/', second + 1);
+    if (third == path.npos && path.ends_with("/query"))
+      co_return co_await sendJson(response, 400, "Bad Request",
+          R"({"code":"INVALID_REQUEST","reason":"missing SQL namespace ID"})");
     const auto action = third == path.npos ? std::string() : path.substr(third);
     const bool point = action == "/restore-point";
     if (!point && action != "/query" && !action.starts_with("/restore/")) {
