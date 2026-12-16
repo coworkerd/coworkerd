@@ -1,5 +1,5 @@
 // Run explicitly with the development build's coworkerd-data-ox-keys.
-// node tests/cluster/faults/takeover-live.mjs <kernel> two|both|missing|four
+// node tests/cluster/faults/takeover-live.mjs <kernel> two|both|missing|four|sole
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import { withBarriers } from './barriers.mjs';
 import { fixtureProcesses } from './register.mjs';
 import { oxKeys } from './ox.mjs';
 import { checkPublishedRoot } from './takeover-publish.mjs';
+import { checkReturn } from './takeover-return.mjs';
 import { readTerms } from './takeover-terms.mjs';
 
 const source = `import { DurableObject } from 'cloudflare:workers';
@@ -79,7 +80,7 @@ async function run(cluster, barriers, mode) {
   const { order, namespaceId, shard, object } = await place(cluster);
   const [first, next, other, fourth] = order;
   const missing = mode === 'missing' || mode === 'four';
-  const initial = mode === 'two' ? [first, next] : order;
+  const initial = mode === 'sole' ? [first] : mode === 'two' ? [first, next] : order;
   const survivors = mode === 'two' ? [next] : [next, other];
   const position = namespaceId + '/' + shard + '/1';
   async function call(node, action, body, attempt = 1) {
@@ -97,24 +98,33 @@ async function run(cluster, barriers, mode) {
     return snap;
   }
 
-  // Deploy with every service running. In the two-member case the
-  // third node leaves before the namespace receives its first request.
-  if (mode === 'two') await stop(barriers, other, 'before-first-use', position, {});
+  // Deploy with every service running. Remove any extra members before
+  // the namespace receives its first request.
+  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
+  if (initial.length < 3) await stop(barriers, other, 'before-first-use', position, {});
+  const standby = mode === 'sole' && await stop(barriers, next, 'before-first-use', position, {});
   const owner = await active(cluster, first, initial);
   const value = randomUUID();
   const confirmed = await call(first, 'confirmed', value);
   assert.deepEqual(json(confirmed, 200, 'original write'), { id: object, value });
-  const before = await snapshot('before-loss');
-  const [old] = readTerms(before.entries);
+  // With no partners, stop immediately after confirmation. A pre-existing
+  // upload cannot prove that the returning node settled the retained log.
+  const original = standby && await stop(barriers, first, 'after-confirmation', position, { owner, object });
+  const before = await snapshot('before-takeover');
+  const [old, extra] = readTerms(before.entries);
+  assert.ok(old && !extra && old.start === 'open' && !old.released);
+  assert.equal(old.owner, owner.nodeId);
+  assert.equal(old.nodeEpoch, owner.epoch);
   assert.equal(old.shard, shard);
   assert.equal(old.namespaceId, namespaceId);
   assert.deepEqual([...old.partners].sort(), initial.slice(1).sort());
-  await stop(barriers, first, 'after-confirmation', position, { owner, old });
+  if (standby) await standby.restore();
+  else await stop(barriers, first, 'after-confirmation', position, { owner, old });
   // For P=3,Q=2 one of the original partners remains absent even
   // after the second answer becomes available.
   if (fourth) await stop(barriers, fourth, 'absent-through-open', position, { old });
-  const gate = missing && await stop(barriers, other, 'before-takeover', position, { old });
-  const successor = await active(cluster, next, missing ? [next] : survivors);
+  const gate = original || (missing && await stop(barriers, other, 'before-takeover', position, { old }));
+  const successor = await active(cluster, next, gate ? [next] : survivors);
   let pending;
   if (gate) {
     const rejected = await call(next, 'blocked-write', randomUUID());
@@ -129,8 +139,42 @@ async function run(cluster, barriers, mode) {
     assert.equal(json(rejected, 503, 'blocked write').code, 'DO_SHARD_WAITING');
     const read = await call(next, 'blocked-read');
     assert.equal(json(read, 503, 'blocked read').code, 'DO_SHARD_WAITING');
-    pending = (await snapshot('before-return')).entries;
+    const held = await snapshot('before-return');
+    pending = held.entries;
     assert.deepEqual(pending, waiting.entries, 'changed the pending term on retry');
+    if (original) {
+      assert.deepEqual(history[1].partners, []);
+      for (const entry of before.entries) {
+        assert.deepEqual(pending.find(row => row.key === entry.key), entry, 'changed the original term');
+      }
+      const files = snap => snap.keys.filter(key => key.includes('/objects/'));
+      assert.deepEqual(files(waiting), files(before));
+      assert.deepEqual(files(held), files(before));
+      assert.ok(!held.traffic.events.some(e => e.start > before.traffic.seq && e.key.includes('/objects/') &&
+        ['PUT', 'POST', 'DELETE'].includes(e.method)), 'object mutation while waiting');
+      await original.restore();
+      const returned = await active(cluster, first, [first, next]);
+      assert.deepEqual(await active(cluster, next, [first, next]), successor);
+      // Read only the old release key. No object request drives the return.
+      const key = before.entries.find(row => row.key.endsWith('/0000000000000001')).key + '.released';
+      let release;
+      for (let attempt = 1; attempt <= 60; ++attempt) {
+        release = JSON.parse(await cluster.compose(['exec', '-T', 'takeover-store', 'node',
+          '/takeover-store.mjs', 'snapshot', key]));
+        if (release) break;
+        await delay(1000, undefined, { signal: barriers.signal });
+      }
+      assert.equal(release?.key, key, 'missing release for the original OPEN');
+      assert.deepEqual(readTerms([...pending, release]), [{ ...old, released: true }, history[1]]);
+      barriers.observe(barriers.step('storage', 'released', position, 1), { returned, key });
+      const recovered = await call(next, 'successor-read');
+      assert.deepEqual(json(recovered, 200, 'first read after release'), { id: object, value });
+      const after = await snapshot('after-read');
+      const parsed = await oxKeys(parser, after.keys, { signal: barriers.signal });
+      checkReturn({ pending: held, returned, release, after, parsed, object });
+      console.log('Sole return', { shard, owner, successor, returned, key });
+      return;
+    }
     await gate.restore();
     await active(cluster, other, [next, other]);
     assert.deepEqual(await active(cluster, next, [next, other]), successor);
@@ -153,7 +197,6 @@ async function run(cluster, barriers, mode) {
     assert.deepEqual(after.entries.filter(row => row.key !== start), pending, 'replaced the waiting proposal');
   }
   const journals = await Promise.all(survivors.map(node => fence(cluster, node, old)));
-  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
   const parsed = await oxKeys(parser, after.keys, { signal: barriers.signal });
   checkPublishedRoot({ before, after, parsed, owner, successor, confirmed, recovered, journals,
     members: initial.length, absent: fourth });
@@ -163,7 +206,7 @@ async function run(cluster, barriers, mode) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { runSuite } = await import('../run.mjs');
   const [kernel, mode] = process.argv.slice(2);
-  assert.ok(kernel && ['two', 'both', 'missing', 'four'].includes(mode), 'expected kernel directory and case');
+  assert.ok(kernel && ['two', 'both', 'missing', 'four', 'sole'].includes(mode), 'expected kernel directory and case');
   const name = 'takeover-' + mode;
   const probe = cluster => withBarriers(name, b => run(cluster, b, mode),
     { signal: cluster.signal, processes: fixtureProcesses(cluster) });
