@@ -26,6 +26,25 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerLinks);
 
+  bool matches(const TermRecord& term) const { return term == open; }
+
+  // Reachability qualifies at the boundary. Unannounced silence must
+  // exceed it. Account for time spent awaiting a change or a failed read.
+  std::optional<uint64_t> nextCheckMs() const {
+    auto time = now();
+    auto elapsed = time > sampledAt ? time - sampledAt : 0;
+    std::optional<uint64_t> delay;
+    for (const auto& link: view.links) {
+      if (link.announcedStop) continue;
+      auto threshold = view.membershipLossMs + (link.reachable ? 0 : 1);
+      if (link.unchangedMs >= threshold) continue;
+      auto left = threshold - link.unchangedMs;
+      left -= std::min(left, elapsed);
+      if (!delay || left < *delay) delay = left;
+    }
+    return delay;
+  }
+
   Refresh bind(uint32_t shardCount, std::function<void(const Refresh::Visit&)> streams) {
     return {open, shardCount, [this, number = open.number]() -> PartnerView& {
       KJ_REQUIRE(open.number == number && !view.members.empty(), "expired partner view");
@@ -130,6 +149,7 @@ private:
   std::function<uint64_t()> now;
   std::function<void()> reconsider;
   Coverage coverage;
+  uint64_t sampledAt = 0;
   PartnerTracker tracker;
   PartnerView view;
   std::map<std::string, Peer> peers;
@@ -181,6 +201,7 @@ private:
 
   void sample() {
     auto time = now();
+    sampledAt = time;
     auto links = tracker.snapshot(time);
     for (auto& link: links) {
       auto& peer = peers.at(link.nodeId);
