@@ -61,7 +61,7 @@ class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest);
+  WriterHost(DurableLog&, kj::Timer&, Latest, OwnerDelivery::Lookup, OwnerDelivery::Submit);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
@@ -93,6 +93,8 @@ private:
   kj::Timer& timer;
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
+  OwnerDelivery::Lookup lookup;
+  OwnerDelivery::Submit submit;
   GrowthAccount growth;
   std::map<std::string, std::unique_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from

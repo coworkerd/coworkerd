@@ -121,7 +121,7 @@ struct WriterHost::Writer final: OwnerIO {
     auto& first = *opening;
     auto& db = first.db();
     auto term = first.term();
-    KJ_REQUIRE(!db.number && first.winner.partners.empty() && !first.image->physical &&
+    KJ_REQUIRE(!db.number && !first.image->physical &&
         first.cut.start && first.cut.start - 1 <= first.image->history.plan().through &&
         first.winner.owner == first.start.local && first.space.namespaceId == db.object.namespaceId &&
         first.process.dataEpoch &&
@@ -283,11 +283,24 @@ struct WriterHost::Writer final: OwnerIO {
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
     auto& base = first.image->recovered.database;
     if (base.pageCount) preimage = first.image->reader();
+    std::shared_ptr<OwnerDelivery> outbound;
+    if (!first.winner.partners.empty()) {
+      // LOG owns this stream. Only the registration and immutable transfer
+      // cross to CONTROL. A draining stream may still send coverage notices.
+      outbound = std::make_shared<OwnerDelivery>(first.db(), first.winner, first.start.expected,
+          OwnerDelivery::Hooks{host.lookup, [this](bool admitting) {
+        return leased() && (!admitting || (stream && stream->accepting() && accepting()));
+      }, host.submit, [this](std::string partner, TransferReply::Kind kind, rpc::Position::Reader pos) {
+        if (kind == TransferReply::CONFIRMED) stream->owner().confirm(std::move(partner), pos);
+        else if (kind == TransferReply::RESUME) stream->owner().resume(std::move(partner), pos);
+      }, [this] { return host.timer.afterDelay(kj::SECONDS); }});
+    }
     stream = std::make_shared<OwnerStream>(first.image->history, first.winner, std::nullopt,
         *cuts, objects(), first.start.expected, *this, *host.budget,
         defaultPendingLimits(host.log.settings.config.confirmTimeoutMs), policy,
         std::move(hooks), first.image->recovered, first.listing,
-        [this] { return leased(); }, [this](OwnerAction data) { return persist(std::move(data)); });
+        [this] { return leased(); }, [this](OwnerAction data) { return persist(std::move(data)); },
+        std::move(outbound));
     preimage = nullptr;
     checkpoint->stream = stream;
     sizes = std::make_unique<ObjectSize>(first.db().object, first.term(), first.space.tenantId, accounting());
@@ -323,8 +336,9 @@ struct WriterHost::Writer final: OwnerIO {
   }
 };
 
-WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest)
-    : log(log), timer(timer), latest(std::move(latest)),
+WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest,
+    OwnerDelivery::Lookup lookup, OwnerDelivery::Submit submit)
+    : log(log), timer(timer), latest(std::move(latest)), lookup(std::move(lookup)), submit(std::move(submit)),
       growth(GrowthLimits{.objectBytes = log.settings.config.objectBytes}) {}
 WriterHost::~WriterHost() noexcept = default;
 
@@ -668,6 +682,10 @@ kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) co
       "obsolete owner settlement");
 }
 
+template <> inline constexpr bool crossesLoops<data::PeerIdentity> = plainStruct<data::PeerIdentity>;
+template <> inline constexpr bool crossesLoops<data::OwnerTransfer> = plainStruct<data::OwnerTransfer>;
+template <> inline constexpr bool crossesLoops<data::TransferReply> = plainStruct<data::TransferReply>;
+
 data::WriterHost& DurableLogPort::LogSide::writerHost() {
   if (!writers) {
     // Only an upload needs a fresh namespace and term read. Admission,
@@ -687,6 +705,14 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
             co_await store.release(term.shard, term.number)) co_return false;
         co_return co_await store.latest(term.shard) == term && current();
       }, std::move(input));
+    }, [this](const std::string& name) {
+      return end.ask<std::optional<data::PeerIdentity>>(shared.toControl,
+          [](DurableLogPort& port, std::string id) { return port.dataPeer(id); }, name);
+    }, [this](std::shared_ptr<const data::OwnerTransfer> request) {
+      return end.ask<data::TransferReply>(shared.toControl,
+          [](DurableLogPort& port, std::shared_ptr<const data::OwnerTransfer> job) {
+        return port.transfer(std::move(job));
+      }, std::move(request));
     });
   }
   return *writers;

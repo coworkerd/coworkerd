@@ -126,11 +126,13 @@ void bucketReads(kj::WaitScope& wait) {
   auto prefix = databasePrefix(db);
   page = {{}, {}, "a"};
   auto first = f.reader.listDatabase(db, "").wait(wait);
-  check(first.names.empty() && first.next == "a", "stopped on empty page");
-  page = {{{prefix + "future"}, {prefix + "log/0/unknown"}}, {}, "b"};
+  check(first.files.empty() && first.next == "a", "stopped on empty page");
+  page = {{{prefix + "future", 0, "a1", 12}, {prefix + "log/0/unknown", 0, "b2", 34}}, {}, "b"};
   auto second = f.reader.listDatabase(db, first.next).wait(wait);
-  check(f.store.token == "a" && second.next == "b" && second.names == Names{"future", "log/0/unknown"},
-      "lost cursor or unknown relative name");
+  check(f.store.token == "a" && second.next == "b" && second.files.size() == 2 &&
+      second.files[0].name == "future" && second.files[0].etag == "a1" && second.files[0].size == 12 &&
+      second.files[1].name == "log/0/unknown" && second.files[1].etag == "b2" && second.files[1].size == 34,
+      "lost cursor, relative name or listing metadata");
   page.commonPrefixes.push_back(prefix);
   fails(wait, f.reader.listDatabase(db, "b"));
   page = {{{databasePrefix(other) + "foreign"}}, {}, {}};
