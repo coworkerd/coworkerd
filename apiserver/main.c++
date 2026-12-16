@@ -10,6 +10,7 @@
 #include "object-state.h"
 #include "sql-http-cancellation.h"
 #include "state/bucket-removal.h"
+#include "state/periodic-maintenance.h"
 #include "state/control-admission.h"
 #include "state/deployment-input.h"
 #include "state/worker-requests.h"
@@ -395,8 +396,23 @@ public:
       ControlAdmission& admission, TenantWriter& writer, const coworkerd::SecretsKey& secretsKey)
       : settings(settings), storage(storage), timer(timer), network(network), headerTable(headerTable),
         memberDirectory(settings.memberTtlSeconds, settings.memberGraceMs), admission(admission), writer(writer),
+        maintenance(writer, reports, timer, settings.serverTimeoutMs * kj::MILLISECONDS, settings.cleanupGraceMs),
         credentials(writer), inventory(writer, reports, settings.cleanupGraceMs),
         workers(writer, storage, {&secretsKey, 1}, settings.pathRouting) {}
+
+  kj::Promise<void> maintainTenants() {
+    for (;;) {
+      co_await timer.afterDelay(settings.pollIntervalMs * kj::MILLISECONDS);
+      if (!admission.active()) continue;
+      try {
+        co_await maintenance.tick();
+      } catch (const kj::Exception& error) {
+        if (writer.isStopped()) throw;
+        std::cerr << "[control] tenant maintenance interrupted: "
+                  << cleanReason(error.getDescription().cStr()) << std::endl;
+      }
+    }
+  }
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
@@ -508,6 +524,7 @@ private:
       co_return co_await fail(response, 400, "INVALID_REQUEST", "expected a lowercase DNS label as the tenant id");
     if (!caller.mayAct(tenant))
       co_return co_await fail(response, 403, "FORBIDDEN", "a credential of tenant " + caller.tenant + " cannot act on tenant " + tenant);
+    maintenance.observe(tenant);
     if (n == 3) {
       if (is(kj::HttpMethod::GET)) co_return co_await send(response, co_await inventory.summary(caller, tenant, started));
       if (!caller.admin) co_return co_await adminOnly();
@@ -1191,6 +1208,7 @@ private:
   ControlAdmission& admission;
   TenantWriter& writer;
   ControlReports reports;
+  coworkerd::control::PeriodicMaintenance<coworkerd::ObjectStore, ControlReports> maintenance;
   coworkerd::control::CredentialRequests<coworkerd::ObjectStore> credentials;
   coworkerd::control::InventoryRequests<coworkerd::ObjectStore, ControlReports> inventory;
   coworkerd::control::WorkerRequests<coworkerd::ObjectStore> workers;
@@ -1441,6 +1459,7 @@ int runControlPlane(const std::vector<std::string>& args) {
   server.listenHttp(*listener).exclusiveJoin(stop.ignoreResult()).exclusiveJoin(runLogClock(timer))
       .exclusiveJoin(renewControlPlaneForever(admission, timer))
       .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
+      .exclusiveJoin(service.maintainTenants())
       .exclusiveJoin(checkBucketForever(writer, timer, settings.pollIntervalMs)).wait(io.waitScope);
   writer.stop();
   try {

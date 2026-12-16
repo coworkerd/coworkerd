@@ -1,4 +1,5 @@
 #include "maintenance-driver.h"
+#include "periodic-maintenance.h"
 #include "bucket-test-support.h"
 #include "bucket-removal.h"
 
@@ -128,6 +129,52 @@ struct World {
     throw std::runtime_error("unbounded maintenance pass");
   }
 };
+
+void periodic(kj::WaitScope& wait) {
+  World w(wait);
+  using Rotation = PeriodicMaintenance<Objects, Reports>;
+  Rotation jobs(w.api, w.reports, w.timer, 2 * kj::SECONDS, 10000);
+  w.o.events.clear();
+  jobs.tick().wait(wait);
+  check(w.o.events.empty(), "idle control plane scanned for tenants");
+  check(kj::runCatchingExceptions([&] { jobs.observe("../foreign"); }) != kj::none,
+      "invalid id admitted to maintenance");
+
+  w.seed("a");
+  auto unused = module("a", "unused");
+  w.o.data[key(unused.key)] = unused.bytes;
+  w.permanent("b");
+  const auto late = key(ManifestKey{"b", 1});
+  w.o.data[late] = "late";
+  jobs.observe("a");
+  jobs.observe("a");
+  jobs.observe("b");
+  jobs.tick().wait(wait);
+  check(!w.o.data.contains(directory) && w.o.data.contains(late), "poll ran more than one step");
+  jobs.tick().wait(wait);
+  check(decodeCurrentHint(CurrentHint::TENANT, w.o.data.at(directory)) == 1, "missed repair");
+  jobs.tick().wait(wait);
+  jobs.tick().wait(wait);
+  check(w.reports.unused.size() == 1 && w.o.data.contains(key(unused.key)) && w.o.data.contains(late),
+      "live tenant visit did not stop after reporting");
+  jobs.tick().wait(wait);
+  check(!w.o.data.contains(late), "next tenant did not resume permanent cleanup");
+  w.o.data[late] = "arrived after purge";
+  for (unsigned step = 0; step < 5; ++step) jobs.tick().wait(wait);
+  check(!w.o.data.contains(late), "permanent mark was not revisited");
+  for (auto prefix: {tenantIdsPrefix(), tenantsPrefix(), namespacesPrefix(), std::string("credentials/"),
+           std::string("hostnames/"), std::string("do/")})
+    check(!w.o.count("list " + prefix), "timer listed a shared prefix");
+
+  Rotation bounded(w.api, w.reports, w.timer, 2 * kj::SECONDS, 10000);
+  bounded.observe("b");
+  for (size_t i = 1; i < Rotation::CAPACITY; ++i) bounded.observe("t" + std::to_string(i));
+  bounded.observe("a");
+  w.o.events.clear();
+  bounded.tick().wait(wait);
+  check(w.o.count("list " + manifestsPrefix("a")) && !w.o.count("list " + tenantPrefix("b")),
+      "new admission did not replace the oldest id");
+}
 
 void reports(kj::WaitScope& wait) {
   World w(wait);
@@ -929,6 +976,10 @@ void directoryBounds(kj::WaitScope& wait) {
 int main(int argc, char** argv) {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  if (argc == 2 && std::string_view(argv[1]) == "--periodic") {
+    periodic(wait);
+    return 0;
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--graphs") {
     graphs(wait);
     return 0;

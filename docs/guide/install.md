@@ -597,6 +597,22 @@ A node id must run in one place at a time. Before moving it to another machine, 
 and `control.temporaryDirectory` (default `$TMPDIR`, else `/tmp`: where an upload is unpacked; it must exist). It also needs `COWORKERD_MANAGEMENT_TOKEN` (to call the nodes' trial load and read their state and logs). It refuses to start without the admin credential or the secrets key. The admin credential is the platform's own;
 tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes. More than one writer of the desired state -- several control planes, or the operations tool beside one -- may use the same bucket only when the store's create-if-absent holds under concurrency (`conditionalPutAtomic: true`).
 
+**Tenant maintenance in 0.7** runs alongside the control plane's bucket checks.
+Both timers use `control.pollIntervalMs` (default 5000). A maintenance step gets
+`control.serverTimeoutMs` (default 2000). The store clock determines when unreferenced
+content is older than `control.cleanupGraceMs` (default 3600000) and can be reported.
+
+Each control plane keeps up to 256 tenant ids from authorized requests to
+`/v1/tenants/{id}` and its subpaths. A deployment service managing more than 256 distinct
+tenants can fill the rotation. A new id replaces the earliest entry. The next request for
+an evicted id can add it again. Restart clears the rotation. No startup scan fills it.
+
+Each interval allows one step for one id. A visit can take several intervals. It repairs
+the current hint, prunes old revisions while keeping at least the latest two, reports
+unreferenced content and resumes interrupted deletion. The rotation revisits permanent
+marks to remove late tenant objects and credentials. Reporting never deletes code.
+The timer never lists a prefix shared by all tenants.
+
 **A new cluster's bucket in 0.6.4** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed. Write it once with the operations tool:
 
 ```bash
