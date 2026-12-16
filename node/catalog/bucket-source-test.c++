@@ -2704,7 +2704,15 @@ void bindingSources(kj::WaitScope& wait) {
   auto next = versionPin(readDefinition(leaf));
   WorkerSource source(closure, app, policy);
   auto service = source.binding(target, false);
-  auto assets = source.binding(app, true);
+  VersionPins pins{{app.workerId, app}, {target.workerId, target}};
+  auto stored = source.assetPin(source.loaderPin(), pins);
+  auto wrongDefinition = source.loaderPin();
+  wrongDefinition.definitionHash = target.definitionHash;
+  check(stored == app && !source.assetPin(wrongDefinition, pins) && !source.assetPin(app, pins) &&
+      !source.assetPin(source.loaderPin(), {}) &&
+      !source.assetPin(source.loaderPin(), {{app.workerId, source.loaderPin()}}),
+      "ASSETS did not check both the loader identity and the lease's stored package");
+  auto assets = source.binding(*stored, true);
   auto only = source.binding(versionPin(readDefinition(site)), false);
   check(service && service->source && service->assets && service->version.get() == &service->source->version() &&
       service->source->outbound() == policy && service->source->binding(next, false) &&
