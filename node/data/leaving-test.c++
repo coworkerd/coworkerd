@@ -2093,8 +2093,9 @@ void testPartnerStopRetry(kj::WaitScope& wait) {
   const std::vector<Member> all{NODE_A, NODE_B, NODE_C, NODE_D};
   capnp::MallocMessageBuilder msg;
   const auto notice = msg.initRoot<rpc::Stopping>().asReader();
-  enum class Event { NEW_EPOCH, SENDER_BACK, EMPTY_VIEW, RECOVER_DURING_READ };
-  for (auto event : {Event::NEW_EPOCH, Event::SENDER_BACK, Event::EMPTY_VIEW, Event::RECOVER_DURING_READ}) {
+  enum class Event { NEW_EPOCH, SENDER_BACK, EMPTY_VIEW, RECOVER_DURING_READ, MEMBERSHIP_FIRST, LINK_FIRST };
+  for (auto event : {Event::NEW_EPOCH, Event::SENDER_BACK, Event::EMPTY_VIEW,
+           Event::RECOVER_DURING_READ, Event::MEMBERSHIP_FIRST, Event::LINK_FIRST}) {
     PartnerTracker tracker(0);
     tracker.onMembership(term, all);
     for (const auto& id : term.partners) tracker.onReachability(id, true, 0, 1);
@@ -2145,6 +2146,30 @@ void testPartnerStopRetry(kj::WaitScope& wait) {
         check(PartnerChange::KEEP, 103, true);
         check(PartnerChange::REPLACE, 104, true);
         break;
+      case Event::MEMBERSHIP_FIRST:
+      case Event::LINK_FIRST: {
+        // A new epoch retires B's announcement. Only a real return or
+        // restored quorum ends the decision before fencing (§6.4).
+        tracker.onReachability("node-b", false, 3, 1);
+        members[1].nodeEpoch = 2;
+        if (event == Event::MEMBERSHIP_FIRST) tracker.onMembership(term, members);
+        tracker.onReachability("node-b", false, 4, 2);
+        if (event == Event::LINK_FIRST) tracker.onMembership(term, members);
+        check(PartnerChange::REPLACE, 5);
+        check(PartnerChange::REPLACE, 5, true);
+        PartnerView retry{members, tracker.snapshot(5), false, 100};
+        const auto& sender = retry.links.front();
+        KJ_REQUIRE(sender.nodeId == "node-b" && !sender.reachable && !sender.announcedStop &&
+            sender.notice == Connection::Notice::REQUIRED && sender.unchangedMs == 2);
+        retry.rememberStops(term);
+        const auto plan = planPartners(term, retry);
+        KJ_REQUIRE(sender.notice == Connection::Notice::REQUIRED && plan.change == PartnerChange::REPLACE &&
+            plan.partners == next.partners && plan.confirmations == next.confirmations,
+            "refresh lost B's decision before it returned");
+        tracker.onReachability("node-b", true, 6, 2);
+        check(PartnerChange::KEEP, 6);
+        break;
+      }
       case Event::EMPTY_VIEW:
         (void)tracker.evaluate(term, {}, false, 3, 100);
         check(PartnerChange::REPLACE, 4);
