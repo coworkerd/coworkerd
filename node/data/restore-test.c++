@@ -256,6 +256,10 @@ struct Store final: RestoreSource {
     if (uploaded && uploaded->key == key(FileKey{database, file})) return uploaded->etag;
     return "\"v1\"";
   }
+  uint64_t length(const File& file) const {
+    if (uploaded && uploaded->key == key(FileKey{database, file})) return uploaded->size;
+    return 640 + file.end;
+  }
   std::vector<File> inspected;
   std::vector<File> replayed;
   size_t streams = 0;
@@ -271,7 +275,8 @@ struct Store final: RestoreSource {
     for (const auto& entry : files) {
       auto f = entry.file;
       auto tag = validator(f);
-      page.objects.push_back({key(FileKey{database, f}), entry.lastModifiedUnixMs, tag.substr(1, tag.size() - 2)});
+      page.objects.push_back({key(FileKey{database, f}), entry.lastModifiedUnixMs,
+          tag.substr(1, tag.size() - 2), length(f)});
       metadata[fileName(f)] = {int64_t(f.end * 10), f.start - 1, f.end};
     }
     std::ranges::sort(page.objects, {}, &ListedObject::key);
@@ -283,9 +288,10 @@ struct Store final: RestoreSource {
     check(next < pages.size(), "unexpected scan");
     return pages[next++];
   }
-  kj::Promise<End> inspect(FileKey key, std::string tag) override {
+  kj::Promise<End> inspect(FileKey key, std::string tag, uint64_t listedBytes) override {
     check(next == pages.size(), "metadata read before matching scans");
     check(key.database == database && tag == validator(key.file), "metadata identity");
+    check(listedBytes == length(key.file), "wrong LIST size at inspection");
     inspected.push_back(key.file);
     return metadata.at(fileName(key.file));
   }
@@ -298,6 +304,7 @@ struct Store final: RestoreSource {
       check(part.etag == validator(part.file) && part.end.unixMs == end.unixMs &&
           part.end.preChecksum == end.preChecksum && part.end.postChecksum == end.postChecksum,
           "replay must use inspected validators and metadata");
+      check(part.listedBytes == length(part.file), "wrong LIST size at replay");
       replayed.push_back(part.file);
     }
     std::string_view image = "X";
@@ -861,7 +868,8 @@ void snapshotTie(kj::WaitScope& wait) {
     verify([&](std::variant<int64_t, Bookmark> target) {
       restore_detail::Capture capture{retained.newScratch()};
       for (auto& item : order)
-        capture.pending.push_back({{fileName(item.file), item.lastModifiedUnixMs, "v1", 0, 121}, item.file});
+        capture.pending.push_back({{fileName(item.file), item.lastModifiedUnixMs, "v1",
+            retained.length(item.file), 121}, item.file});
       capture.flush().wait(wait);
       Rules rules;
       return restore_detail::resolve(retained, rules.newPlanner(), rules.newPlanner(), database, target,
@@ -1243,7 +1251,19 @@ void scans(kj::WaitScope& wait) {
       invalid.page({first}, 10);
       invalid.pages.back().objects[0].etag = bad;
     }
-    check(!invalid.lookup(wait, 10) && invalid.inspected.empty(), "invalid range validator");
+    auto error = kj::runCatchingExceptions([&] { invalid.lookup(wait, 10); });
+    check(error != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(error)) &&
+        invalid.inspected.empty() && !invalid.streams, "invalid LIST validator reached restore");
+  }
+
+  for (bool omitted : {true, false}) {
+    Store invalid;
+    for (int i = 0; i < 2; ++i) invalid.page({first}, 10);
+    if (omitted) invalid.pages.back().objects.front().size = 0;
+    else ++invalid.pages.front().objects.front().size;
+    auto error = kj::runCatchingExceptions([&] { invalid.lookup(wait, 10); });
+    check(error != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(error)) &&
+        invalid.inspected.empty() && !invalid.streams, "invalid LIST length reached restore");
   }
 
   Store cyclic;

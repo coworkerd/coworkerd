@@ -102,6 +102,7 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<OwnerStream> stream;
   std::unique_ptr<ObjectSize> sizes;
   std::unique_ptr<OwnerWrites> writes;
+  WriteCheck skippedGrant;
   kj::PromiseFulfillerPair<void> handshake = kj::newPromiseAndFulfiller<void>();
   kj::ForkedPromise<void> attached = kj::mv(handshake.promise).fork();
   std::weak_ptr<Process> child;
@@ -369,7 +370,8 @@ kj::Promise<void> WriterHost::install(Opening input) {
         },
         .reset = [this, source](std::string_view code) {
           if (log.actorResetHook) log.actorResetHook(source, code);
-        }});
+        },
+        .skippedGrant = [&writer](WriteCheck check) { writer.skippedGrant = std::move(check); }});
   writer.installing = false;
   installed = true;
 }
@@ -399,6 +401,7 @@ kj::Promise<void> WriterHost::reaped(std::string channel) {
   // The log command watching the other branch reports reader errors.
   // A broken channel retains every unsettled charge for recovery.
   co_await child->reader.addBranch().catch_([](kj::Exception&&) {});
+  child->connection->reportExit();
   child->connection.reset();
   child->socket = nullptr;
   child->signal();
@@ -577,6 +580,36 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   co_return through;
 }
 
+// A re-registration cannot drain under the old lease. Reaping joins
+// the socket reader, but outstanding request and relay holds may still
+// refer to the slot. Validate every old writer before detaching any.
+// Confirmed, unuploaded records stay charged on the shared node account.
+// OwnerRestart will read the journal again and prove coverage before OPEN.
+void WriterHost::settlePrevious(const TermRecord& previous) {
+  for (auto& [_, slot]: streams) {
+    auto& writer = *slot;
+    auto& input = *writer.opening;
+    if (input.winner.shard != previous.shard) continue;
+    KJ_REQUIRE(input.winner == previous && !input.start.current() && input.owner.expired() &&
+        input.admission.expired() && !writer.installing && !writer.draining &&
+        writer.child.expired() && !writer.requests && writer.relays.use_count() == 1,
+        "previous writer still in use");
+    KJ_REQUIRE(writer.writes->empty() && !writer.writes->fenced() && !writer.checkpoint->saving &&
+        !writer.stream->sizes().writesPending() && !writer.stream->owner().pending().count,
+        "previous writer needs exclusive reconciliation");
+  }
+  for (auto it = streams.begin(); it != streams.end();) {
+    auto& writer = *it->second;
+    if (writer.opening->winner != previous) {
+      ++it;
+      continue;
+    }
+    writer.stream->stop();
+    if (!writer.retired) growth.evictDatabase(writer.opening->db());
+    it = streams.erase(it);
+  }
+}
+
 // Receiving the drain result and dropping an unserved selection are
 // separate events from channel EOF. Only the exact opening may remove
 // its entry. An unanswered drain can be asked again.
@@ -597,6 +630,34 @@ void WriterHost::forget(Opening expected) {
 namespace coworkerd {
 
 template <> inline constexpr bool crossesLoops<data::WriterOpening> = plainStruct<data::WriterOpening>;
+
+template <> inline constexpr bool crossesLoops<data::TermRecord> = plainStruct<data::TermRecord>;
+
+kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) const {
+  auto key = std::make_pair(shard.namespaceId, shard.number);
+  auto current = [&] {
+    return live() && previous.shard == shard && previous.owner.nodeId == local.nodeId &&
+        previous.owner.nodeEpoch < local.nodeEpoch && previous.partners.empty() &&
+        !node->openings.contains(key) && node->revocations &&
+        node->revocations->isRevoked(shard, {WRITE_GENERATION, previous.number});
+  };
+  KJ_REQUIRE(current() && node->retained && node->uploads, "missing exclusive owner inventory");
+  if (!node->restoredAt.expired()) co_return;
+  auto prior = node->priorWriters.at(key);
+  KJ_REQUIRE(*prior == previous, "different previous writer term");
+  auto& port = node->port;
+  SessionStart start{node->peers.bucket(), local, node->peers.ticket(local)};
+  co_await port.end.ask<void>(port.shared.toLog, [](DurableLogPort::LogSide& side,
+      SessionStart start, std::shared_ptr<const TermRecord> previous) {
+    KJ_REQUIRE(side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
+        !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
+        side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers,
+        "expired owner settlement");
+    side.writers->settlePrevious(*previous);
+  }, start, prior);
+  KJ_REQUIRE(current() && start.current() && node->priorWriters.at(key) == prior,
+      "obsolete owner settlement");
+}
 
 data::WriterHost& DurableLogPort::LogSide::writerHost() {
   if (!writers) {

@@ -200,14 +200,14 @@ stops being usable ([#564](https://github.com/coworkerd/coworkerd/issues/564)). 
 Docker or Podman; it starts the store, a client on the store's network and a helper that reads the store's disk.
 
 ```sh
-node tests/cluster/bucket-fill.mjs --store seaweedfs --series databases --layout subdirs --out build/fill
+node tests/cluster/bucket-fill.mjs --store seaweedfs --series databases --out build/fill
 node tests/cluster/bucket-fill.mjs --store rustfs --series tenants --out build/fill --engine podman --sizes 10000,100000
 ```
 
 The `databases` series writes 100,000, 1,000,000 and 3,000,000 databases into one namespace, one per object,
-each with one snapshot, one merged log, three small logs and one cut marker of 300 bytes. `--layout subdirs`
-puts them in `snapshot/`, `log/1/`, `log/0/` and `cut/`; `--layout prefixed` puts them in the database's own
-directory with the kind as a name prefix. At each size it times creating one more database, listing one database
+each with one snapshot, one merged log, three small logs and one cut marker of 300 bytes.
+All six files sit directly in the database directory. Their names start with `snapshot-`, `log1-`, `log0-`
+or `cut-`. At each size it times creating one more database, listing one database
 (first page), deleting one database by listing its prefix and deleting each file, and the first page of
 `objects/`. The `tenants` series writes 1,000,000 and 3,000,000 tenants with `tenant-ids/<id>`,
 `tenants/<id>/manifest/<revision>` and `tenants/<id>/current`, and a `.deleted` mark beside every tenth flat
@@ -250,12 +250,12 @@ run refuses anything else. The containers, network and volumes are removed at th
 instead.
 
 The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
-workflow, one dispatch per store, series and layout. It removes preinstalled toolchains, gives the store an XFS
+workflow, one dispatch per store and series. It removes preinstalled toolchains, gives the store an XFS
 file system of its own in a file on the runner's largest file system (XFS allocates inodes as files are created),
 stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill log and the runner's details.
 
 ```sh
-gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases -f layout=prefixed
+gh workflow run bucket-fill.yml -R coworkerd/coworkerd --ref main -f store=rustfs -f series=databases
 ```
 
 The stateless placement-receipt and thread-rotation cases use the kernel's

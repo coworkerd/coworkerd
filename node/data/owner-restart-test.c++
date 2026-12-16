@@ -87,7 +87,7 @@ struct ReturnedWriter {
   }
 };
 
-void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winner,
+bool serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winner,
     const std::filesystem::path& stack, Database db, uint64_t through, ObjectStore& objects,
     kj::LowLevelAsyncIoProvider* writer) {
   Term term{WRITE_GENERATION, winner.number};
@@ -208,13 +208,14 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
   }
   grant.release(term);
   KJ_REQUIRE(!image->writerCurrent());
+  return resumed && resumed->cursor->frames;
 }
 
 }  // namespace
 
 // Keep the directory, departure state and membership reader alive for
 // every request, including a retry that outlives the first waiter.
-std::function<void(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStore& objects,
+std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStore& objects,
     const state::Bucket& bucket, std::filesystem::path stack, Shard scope,
     kj::LowLevelAsyncIoProvider& io, DurableShards& shards, RouteInputs& inputs,
     std::function<void()> loseReply) {
@@ -281,7 +282,12 @@ std::function<void(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStor
         shards.heldShardEpoch(scope.namespaceId, scope.number) == 2);
     std::cout << "ox-return " << won->nonce << std::endl;
     Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
-    serveReturned(wait, grant, *won, stack, db, 2, objects, &io);
+    bool hadFrames = serveReturned(wait, grant, *won, stack, db, 2, objects, &io);
+    // The same directory now keeps the next pair of receipts. newest()
+    // still requires the new registration to be visible in the bucket.
+    boot->directory.initial = boot->directory.current;
+    boot->directory.current.epoch = 3;
+    return hadFrames;
   };
 }
 

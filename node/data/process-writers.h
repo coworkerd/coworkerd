@@ -26,6 +26,9 @@ public:
   struct Reports {
     std::function<void(uint64_t)> alarm;
     std::function<void(std::string_view)> reset;
+    // Only after actual exit and the last captured command. A started
+    // socket write has an unknown outcome even on a transport error.
+    std::function<void(WriteCheck)> skippedGrant;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
@@ -52,6 +55,7 @@ public:
   // Called after reaping and an evalLast turn. Consume only the bytes
   // already in the socket and finish their outstanding file work.
   void reaped();
+  void reportExit();
   uint64_t pendingBytes() const;
   size_t active() const { return bindings.size(); }
 
@@ -61,7 +65,7 @@ private:
   Channel* running = nullptr;
   uint32_t pid;
   uint64_t generation;
-  bool negotiated = false, stopped = false;
+  bool negotiated = false, stopped = false, exited = false, readComplete = false;
   std::map<std::string, std::unique_ptr<Slot>, std::less<>> routes;
   std::map<uint64_t, Slot*> bindings, opens;
 };

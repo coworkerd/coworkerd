@@ -3,6 +3,7 @@
 #include "bucket-history.h"
 #include "bucket-open.h"
 #include "facet-registry.h"
+#include "replay-job.h"
 
 namespace coworkerd::data {
 
@@ -20,6 +21,67 @@ struct LiveFacet {
 struct PublicationPoint {
   PageBoundary image;
   uint64_t checksum;
+};
+
+struct OwnerCoverage;
+struct OwnerEvidence;
+
+// One per open on LOG. Feed only verified file-worker replies and
+// successful RECORD completions. Neither producer waits for a cache hit.
+class PublicationReceipts final: private kj::TaskSet::ErrorHandler {
+public:
+  using Lookup = std::function<kj::Promise<ObjectListingPage>(std::string)>;
+  PublicationReceipts(const VerifiedHistory&, Term serving, state::Bucket, Member,
+      std::weak_ptr<const Member> epoch, std::function<bool()> current, Lookup, RunReplay);
+  KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
+
+  void published(const OwnerCoverage&, const OwnerEvidence&);
+  void recorded(WalCursor, PublicationPoint);
+  // Stop both producers first. Losing the drain waiter does not abandon
+  // the worker. A retry joins it, and destruction revokes its attempt.
+  kj::Promise<void> drain();
+
+private:
+  Database db;
+  CachedPosition scope;
+  std::weak_ptr<const Member> epoch;
+  std::function<bool()> current;
+  Lookup lookup;
+  RunReplay run;
+  uint64_t base;
+  std::optional<FileKey> accepted;
+  std::optional<WalCursor> cursor;
+  uint32_t pages = 0;
+  bool closing = false, running = false;
+  kj::TaskSet tasks{*this};
+  std::shared_ptr<const Database> attempt;
+
+  void changed();
+  kj::Promise<void> verify();
+  void taskFailed(kj::Exception&&) override;
+};
+
+// On the serialized owner file worker, in the same directory as the
+// journal. Individual answers release charges only. Neither a lookup nor
+// a union of saved ranges can prove the contiguous published position.
+class PublicationRanges {
+public:
+  PublicationRanges(const kj::Directory& ownerRecords, Database, Term);
+  // Called by SettlementHooks::recordCoverage with a fresh store proof.
+  // An exception leaves that charge outstanding.
+  void record(FileKey);
+  // Run after the journal advances and at startup. Apply the returned
+  // credits only after importing the complete suffix into the budget.
+  std::vector<FileKey> restore();
+  void remove();
+
+private:
+  const kj::Directory& directory;
+  Database db;
+  Term term;
+  std::string name;
+  std::vector<FileKey> read(uint64_t exposed) const;
+  void save(std::span<const FileKey>) const;
 };
 
 struct PublicationHooks {
