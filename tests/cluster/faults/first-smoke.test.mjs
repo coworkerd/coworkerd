@@ -47,15 +47,60 @@ test('the relay preserves the signed target and records attempted reads, includi
   assert.deepEqual(snapshot().events, [
     { client: 'node', method: 'LIST', key: 'tenants/other/', status: 200, start: 1, end: 2 },
     { client: 'node', method: 'HEAD', key: 'tenant-ids/other.deleted', status: 404, start: 3, end: 4 },
-    { client: 'node', method: 'PUT', key: 'cluster/bucket', status: 200, start: 5, end: 6, conditional: false },
-    { client: 'node', method: 'GET', key: 'tenants/other/../smoke/current', status: 200, start: 7, end: 8 },
+    { client: 'node', method: 'PUT', key: 'cluster/bucket', status: 200, start: 5, end: 6,
+      conditional: false, digest: hash('private body') },
+    { client: 'node', method: 'GET', key: 'tenants/other/../smoke/current', status: 200, start: 7, end: 8,
+      digest: hash('private result') },
   ]);
 });
 
 const writer = '0123456789abcdef';
 const sequence = '9007199254740993';
 const keyId = 'a'.repeat(16);
-const definitionHash = 'd'.repeat(64);
+const source = 'export default { fetch() { return new Response("smoke/hello@v1"); } };\n';
+const directory = JSON.stringify({ format: 1, directory: { modules: [
+  { bytes: Buffer.byteLength(source), name: 'index.js', sha256: hash(source), type: 'esm' },
+] } });
+const definition = JSON.stringify({
+  format: 1, workerId: 'smoke/hello', versionId: 'v1', compatibilityDate: '2026-10-01', compatibilityFlags: [],
+  mainModule: 'index.js', package: hash(directory), bindings: [], variables: [], assets: false,
+  assetsNotFoundHandling: '', assetsRunWorkerFirst: false, assetsRunWorkerFirstRules: [], secrets: [],
+  durableObjects: [], declaredClasses: [], deletedClasses: [], renamedClasses: [], subrequestLimit: null,
+});
+const definitionHash = hash(definition);
+const content = new Map([
+  [keys.definitions + definitionHash, definition], [keys.packages + hash(directory), directory],
+  [keys.modules + hash(source), source],
+]);
+const code = [...content.keys()];
+const registration = tenantId => JSON.stringify({ format: 1, tenantId, createdUnixMs: '10' });
+const presented = 'cwk_smoke_' + keyId + '_' + '0'.repeat(64);
+const credential = JSON.stringify({
+  format: 1, tenantId: 'smoke', keyId, scope: 'tenant:smoke', secretHash: hash('0'.repeat(64)),
+  description: '', createdUnixMs: '10', expiresUnixMs: '0',
+});
+
+// Keep the scripted records in the shapes used by common/state/manifest-test.c++.
+function manifest(revision, tenantId = 'smoke') {
+  const limits = { cpuMs: 0, memoryMiB: 0, subrequests: 0, d1Queries: 0 };
+  const hello = {
+    active: { versionId: 'v1', definitionHash, limits },
+    versions: { v1: { definitionHash, uploadedRevision: '2' } },
+    routes: [{ host: '*', pathPrefix: '/smoke/hello' }], secrets: {}, namespaces: {},
+  };
+  return JSON.stringify({
+    format: 1, tenantId, revision, writer, computation: hash(tenantId + revision).slice(0, 32),
+    generation: revision, createdAtUnixMs: '10', updatedAtUnixMs: '15', status: 'active', note: null,
+    quotas: {
+      workers: '100', versionsPerWorker: '50', packageBytes: '167772160', assetFiles: '20000',
+      assetBytes: '104857600', secrets: '1000', secretBytes: '1048576', hostnames: '100',
+      logLinesPerSecond: '100', logBufferBytes: '1048576', maxWorkerCpuMs: '30000',
+      maxWorkerMemoryMiB: '512', durableObjectNamespaces: '16', durableObjectBytes: '21474836480',
+    },
+    defaultLimits: limits, outbound: null, privateNetwork: false, deletion: null, hostnames: {},
+    workers: revision === '2' ? { hello } : {}, databases: {},
+  });
+}
 const verdict = {
   nodeId: 'node-1', workerId: 'smoke/hello', versionId: 'v1', definitionHash,
   ok: true, requestedRevision: '1', viewRevision: '1',
@@ -115,35 +160,59 @@ async function exercise(t, fault) {
   const calls = [], received = {};
   let clock = 0, restarted = false, served = false, pending = true;
   const { relay, snapshot } = observer(fault === 'overflow' ? 2 : undefined);
+  const objects = new Map();
+  const position = keys.position(writer, sequence);
+  const lostWrites = new Set(fault === 'lost-writes' ? [keys.marker, keys.system, keys.manifest('1', 'default'),
+    keys.registration, keys.manifest('1'), keys.credential(keyId), position] : []);
+  let dropped = false;
   const store = await listen(t, createServer(async (req, res) => {
-    await text(req);
+    const body = await buffer(req);
     const url = new URL(req.url, 'http://store');
     const key = url.pathname.slice('/coworkerd/'.length);
     if (req.method === 'PUT') {
-      if (fault === 'lost' && key === keys.manifest('2')) return res.destroy();
+      if (fault === 'retry' && key === keys.manifest('2') && !dropped) {
+        dropped = true;
+        return res.destroy();
+      }
+      if (req.headers['if-none-match'] === '*' && objects.has(key)) return res.writeHead(412).end();
+      objects.set(key, body);
+      if (lostWrites.has(key) || (fault === 'lost' && key === keys.manifest('2'))) return res.destroy();
       return res.end();
     }
     if (url.searchParams.has('prefix')) {
       return res.end('<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>');
     }
-    if (key.endsWith('.revoked') || key === keys.deleted) {
+    if (fault === 'credential-retry' && key === keys.credential(keyId) && !dropped) {
+      dropped = true;
+      return res.destroy();
+    }
+    if (!objects.has(key)) {
       res.writeHead(404);
       const code = key.endsWith('.revoked') && fault === 'bucket' ? 'NoSuchBucket' : 'NoSuchKey';
       return res.end(key.endsWith('.revoked') && fault === 'empty-404' ? '' :
         '<?xml version="1.0"?><Error><Code>' + code + '</Code><Message>private</Message></Error>');
     }
-    if (key === keys.registration) return res.end('{"tenantId":"smoke"}');
-    if (key.startsWith(keys.manifests)) return res.writeHead(206).end(manifest(key.slice(-1)));
-    res.end('private');
+    const bytes = objects.get(key);
+    if (req.headers.range || key.startsWith(keys.manifests)) {
+      const length = req.headers.range === 'bytes=0-0' ? 1 : bytes.length;
+      res.setHeader('Content-Range', `bytes 0-${length - 1}/${bytes.length}`);
+      return res.writeHead(206).end(bytes.subarray(0, length));
+    }
+    res.end(bytes);
   }));
-  const manifest = revision => JSON.stringify({ tenantId: 'smoke', status: 'active', revision });
   async function storage(client) {
     const proxy = await listen(t, relay(client, '127.0.0.1', store));
-    return async (key, body) => {
-      const response = await fetch('http://127.0.0.1:' + proxy + '/coworkerd/' + key, body === undefined ? {} :
-        { method: 'PUT', headers: { 'if-none-match': '*' }, body });
+    return async (key, body, options = {}) => {
+      const headers = content.has(key) || key === keys.current ? {} : { 'if-none-match': '*' };
+      const response = await fetch('http://127.0.0.1:' + proxy + '/coworkerd/' + key,
+        body === undefined ? options : { method: 'PUT', headers, body });
       await response.text();
     };
+  }
+  async function create(store, key, body) {
+    if (!lostWrites.has(key)) return store(key, body);
+    await assert.rejects(store(key, body), /fetch failed/);
+    await store(key);
   }
   const init = await storage('init'), api = await storage('api'), node = await storage('node');
   const trial = await listen(t, relay('trial', '127.0.0.1', await listen(t, createServer((req, res) => {
@@ -159,11 +228,9 @@ async function exercise(t, fault) {
     await read(keys.manifest(revision));
     await confirm(read, revision);
   }
-  const code = [keys.definitions + definitionHash, keys.packages + 'b'.repeat(64), keys.modules + hash(
-    'export default { fetch() { return new Response("smoke/hello@v1"); } };\n')];
-  await init(keys.marker, '{}');
-  await init(keys.system, '{}');
-  await init(keys.manifest('1', 'default'), '{}');
+  await create(init, keys.marker, JSON.stringify({ format: 0x70000001, clusterId: 'a'.repeat(32) }));
+  await create(init, keys.system, registration('default'));
+  await create(init, keys.manifest('1', 'default'), manifest('1', 'default'));
   const port = await listen(t, createServer(async (req, res) => {
     const { method, url, headers } = req;
     if (url === '/__coworkerd/state') {
@@ -177,31 +244,50 @@ async function exercise(t, fault) {
     calls.push([method, url, headers.authorization, headers.host]);
     const reply = value => res.end(JSON.stringify(value));
     if (url === '/v1/tenants') {
-      await api(keys.registration, '{}');
-      await api(keys.manifest('1'), manifest('1'));
+      await create(api, keys.registration, registration('smoke'));
+      await create(api, keys.manifest('1'), manifest('1'));
       return reply({ tenant: { id: 'smoke' }, revision: '1' });
     }
     if (url === path + '/credentials') {
-      await api(keys.credential(keyId), '{}');
-      return reply({ credential: 'fixture', keyId, scope: 'tenant:smoke' });
+      await create(api, keys.credential(keyId), credential);
+      return reply({ credential: presented, keyId, scope: 'tenant:smoke' });
     }
     if (url === put) {
       const bytes = await buffer(req);
       received.archive = bytes;
       if (bytes.length !== Number(headers['content-length']) || headers['content-type'] !== 'application/x-tar')
         return res.writeHead(400).end();
+      if (fault === 'credential-retry') await assert.rejects(api(keys.credential(keyId)), /fetch failed/);
       await api(keys.credential(keyId));
       await api(keys.credential(keyId) + '.revoked');
       await active(api, '1');
-      for (const key of code) await api(key, 'code');
+      for (const [key, bytes] of content) await api(key, bytes);
       await (await fetch('http://127.0.0.1:' + trial + '/__coworkerd/trial-load', { method: 'POST' })).text();
-      if (fault === 'lost') {
-        await assert.rejects(api(keys.manifest('2'), manifest('2')), /fetch failed/);
-        await api(keys.manifest('2'));
-      } else await api(keys.manifest('2'), manifest('2'));
+      const second = keys.manifest('2');
+      if (fault === 'lost' || fault === 'retry') {
+        await assert.rejects(api(second, manifest('2')), /fetch failed/);
+        if (fault === 'retry') {
+          await api(second, undefined, { method: 'HEAD' });
+          await api('?list-type=2&prefix=' + encodeURIComponent(second));
+          await confirm(api, '2');
+        } else await api(second);
+      }
+      if (fault !== 'lost') await api(second, manifest('2'));
       await confirm(api, '2');
-      await api(keys.current, '{"format":1,"revision":"2"}');
-      await api(keys.position(writer, sequence), '{"format":1,"revisions":{"smoke":"2"}}');
+      if (fault === 'restore') objects.delete(code[2]);
+      for (const [key, bytes] of content) {
+        await api(key);
+        if (!objects.has(key)) await api(key, bytes);
+      }
+      const hint = '{"format":1,"revision":"2"}';
+      const entry = { format: 1, revisions: { smoke: '2' }, deletedNamespaces: [], claimedHostnames: [] };
+      if (fault === 'wrong-change') entry.revisions.smoke = '1';
+      if (fault === 'no-deletions') delete entry.deletedNamespaces;
+      if (fault === 'no-claims') delete entry.claimedHostnames;
+      const rounded = body => body.replace('"format":1', '"format":1.00000000000000001');
+      const change = JSON.stringify(entry);
+      await api(keys.current, fault === 'rounded-hint' ? rounded(hint) : hint);
+      await create(api, position, fault === 'rounded-change' ? rounded(change) : change);
       if (fault === 'partial') return res.writeHead(503).end('{}');
       if (fault === 'leaked' || fault === 'diagnostics') return reply({ ...receipt, record: {
         revision: '2', trial: { enabled: true, ...(fault === 'leaked' ? { versions: [verdict] } :
@@ -225,7 +311,11 @@ async function exercise(t, fault) {
     if (url !== '/smoke/hello') return res.writeHead(404).end();
     served = true;
     await active(node, '2');
-    for (const key of code) await node(key);
+    for (const key of code) {
+      if (fault === 'corrupt' && key === code[2]) objects.set(key, Buffer.from('different'));
+      const range = fault === 'short-' + code.indexOf(key) ? 'bytes=0-0' : 'bytes=0-';
+      await node(key, undefined, { headers: { range } });
+    }
     if (fault === 'failed') return res.writeHead(503).end();
     res.end(fault === 'wrong' ? 'smoke/hello@v2' : 'smoke/hello@v1');
   }));
@@ -261,17 +351,17 @@ test('one authenticated upload confirms the exact writer position before a singl
   assert.deepEqual(calls, [
     ['POST', '/v1/tenants', 'Bearer admin', host],
     ['POST', path + '/credentials', 'Bearer admin', host],
-    ['PUT', put, 'Bearer fixture', 'apiserver:8940'],
-    ['GET', query, 'Bearer fixture', host],
-    ['GET', query, 'Bearer fixture', host],
+    ['PUT', put, 'Bearer ' + presented, 'apiserver:8940'],
+    ['GET', query, 'Bearer ' + presented, host],
+    ['GET', query, 'Bearer ' + presented, host],
     ['restart', 'node-1'],
     ['GET', '/smoke/hello', undefined, 'localhost'],
   ]);
   assert.equal(evidence.receipt.sequence, sequence);
-  assert.doesNotMatch(JSON.stringify(snapshot()), /private|fixture|Bearer|SMOKE_TAR/);
+  assert.doesNotMatch(JSON.stringify(snapshot()), /private|cwk_smoke_|secretHash|Bearer|SMOKE_TAR/);
   assert.ok(evidence.request.end < evidence.cold.request.start);
   assert.ok(evidence.cold.reads.every(e => e.start > evidence.cold.request.start && e.end < evidence.cold.request.end));
-  assert.doesNotMatch(JSON.stringify(evidence), /fixture|Bearer/);
+  assert.doesNotMatch(JSON.stringify(evidence), /cwk_smoke_|secretHash|Bearer/);
   assert.equal(hash(received.archive), evidence.request.sha256);
   const archive = JSON.parse(await cluster.command('tar', ['-xOf', 'smoke.tar', 'manifest.json']));
   assert.deepEqual(archive.routes, [{ host: '*', pathPrefix: '/smoke/hello', workerId: 'hello' }]);
@@ -367,14 +457,14 @@ test('registration, authentication, trial and publication must complete in order
   assert.throws(() => check(edit(verification.find(e => e.active), { active: false })), /registered active/);
   const first = write(keys.manifest('1'));
   assert.throws(() => check(edit(write(keys.registration), { start: first.end + 1, end: first.end + 2 })),
-    /registration, revision one/);
+    /out-of-order create/);
   assert.throws(() => check(edit(verification.find(e => e.registered), { registered: false })), /registered active/);
   for (const event of events.filter(e => e.conditional && !code.includes(e.key) && e !== current)) {
     assert.throws(() => check(edit(event, { conditional: false })), /conditional/, event.key);
   }
   assert.throws(() => check(edit(write(code[2]), { end: trial.start + 1 })), /trial started before staging/);
-  assert.throws(() => check(edit(manifest, { start: trial.start })), /expected trial/);
-  assert.throws(() => check(edit(change, { start: manifest.start })), /expected verified commit/);
+  assert.throws(() => check(edit(manifest, { start: trial.start })), /out-of-order create/);
+  assert.throws(() => check(edit(change, { start: manifest.start })), /out-of-order create/);
   for (const event of [current, change]) {
     assert.throws(() => check(events.filter(e => e !== event)), /missing api PUT/);
     assert.throws(() => check(edit(event, { end: upload.end + 1 })), /missing api PUT/);
@@ -394,8 +484,96 @@ test('a lost create reply needs matching bytes, a retained position and a final 
     assert.throws(() => check(events.filter(e => e !== event)), /missing api (GET|LIST)/);
   }
   assert.throws(() => check(events.map(e => e === read ? { ...e, digest: hash('different') } : e)),
-    /unconfirmed manifest read-back/);
+    /unconfirmed read-back/);
   for (const fields of [{ successors: 2 }, { successors: undefined }, { after: keys.manifest('1') }]) {
     assert.throws(() => check(events.map(e => e === page ? { ...e, ...fields } : e)), /unconfirmed successor/);
+  }
+});
+
+test('every staging and revision-one attempt starts after its prerequisites, even if the reply is lost', async t => {
+  const { run, snapshot } = await exercise(t, 'credential-retry');
+  const { receipt } = await run();
+  const events = snapshot().events.map(e => ({ ...e, start: e.start * 3, end: e.end * 3 }));
+  const check = trace => checkPublication(trace, keyId, receipt);
+  const reads = events.filter(e => e.method === 'GET' && e.key === keys.credential(keyId));
+  assert.deepEqual(reads.map(e => e.status), [0, 200]);
+  const upload = events.find(e => e.client === 'upload');
+  const write = key => events.find(e => e.key === key && e.method === 'PUT');
+  function early(key, before, end) {
+    const start = before.start - 2;
+    const attempt = { ...write(key), start, end: end ?? start + 1, status: end ? 200 : 0 };
+    return events.toSpliced(events.indexOf(before), 0, attempt);
+  }
+  assert.throws(() => check(early(code[2], reads[0], upload.end + 1)), /credential checks must precede staging/);
+  assert.throws(() => check(early(keys.manifest('1'), write(keys.registration))), /out-of-order create/);
+  assert.throws(() => check(early(keys.manifest('1', 'default'), write(keys.system))), /out-of-order create/);
+});
+
+test('an absent revision may retry identical bytes only after checking both attempts', async t => {
+  const { run, snapshot } = await exercise(t, 'retry');
+  const { receipt } = await run();
+  const { events } = snapshot();
+  const check = trace => checkPublication(trace, keyId, receipt);
+  const attempts = events.filter(e => e.method === 'PUT' && e.key === keys.manifest('2'));
+  assert.deepEqual(attempts.map(e => e.status), [0, 200]);
+  const checks = events.filter(e => e.client === 'api' && e.start > attempts[0].end &&
+    (e.after === keys.manifest('2') || e.key === keys.deleted));
+  assert.equal(checks.length, 4);
+  for (const event of checks) {
+    assert.throws(() => check(events.filter(e => e !== event)), /missing api (GET|LIST)/);
+  }
+  const head = events.find(e => e.method === 'HEAD' && e.key === keys.manifest('2'));
+  const direct = events.map(e => e === head ? { ...e, method: 'GET', missing: true } : e);
+  check(direct);
+  assert.throws(() => check(direct.map(e => e.key === head.key ? { ...e, missing: false } : e)),
+    /unconfirmed read-back absence/);
+  assert.throws(() => check(events.filter(e => e.key !== keys.manifest('2') || e.method !== 'LIST')),
+    /missing api LIST/);
+  assert.throws(() => check(events.map(e => e === attempts[1] ? { ...e, digest: hash('new') } : e)),
+    /changed create bytes/);
+  assert.throws(() => check(events.filter(e => e !== attempts[1])), /unresolved create/);
+});
+
+test('the relay checks the actual hint and change bodies before accepting the returned revision', async t => {
+  for (const fault of ['rounded-hint', 'rounded-change', 'no-deletions', 'no-claims', 'wrong-change']) {
+    const { run } = await exercise(t, fault);
+    await assert.rejects(run, /unrelated published revision/, fault);
+  }
+});
+
+test('a lost setup or change reply requires a matching read-back before success', async t => {
+  const { run, snapshot } = await exercise(t, 'lost-writes');
+  const { receipt } = await run();
+  const { events } = snapshot();
+  const check = trace => checkPublication(trace, keyId, receipt);
+  const attempts = events.filter(e => e.method === 'PUT' && e.status === 0);
+  assert.equal(attempts.length, 7);
+  for (const put of attempts) {
+    const read = events.find(e => e.client === put.client && e.key === put.key && e.method === 'GET');
+    assert.equal(read.digest, put.digest);
+    assert.throws(() => check(events.map(e => e === read ? { ...e, digest: hash('other') } : e)),
+      /unconfirmed read-back/, put.key);
+    assert.throws(() => check(events.filter(e => e.key !== put.key || e.method !== 'GET')), /missing .* GET/, put.key);
+  }
+});
+
+test('every new code object needs a post-commit recheck and a missing module must be restored', async t => {
+  const { run, snapshot } = await exercise(t, 'restore');
+  const { receipt } = await run();
+  const { events } = snapshot();
+  const check = trace => checkPublication(trace, keyId, receipt);
+  for (const key of code) {
+    const read = events.find(e => e.client === 'api' && e.method === 'GET' && e.key === key);
+    assert.throws(() => check(events.filter(e => e !== read)), /missing api GET/, key);
+    if (read.status === 404) {
+      assert.throws(() => check(events.filter(e => e.key !== key || e.start <= read.end)), /missing api PUT/);
+    }
+  }
+});
+
+test('cold code reads must cover the complete bytes stored under each hash', async t => {
+  for (const fault of ['short-0', 'short-1', 'short-2', 'corrupt']) {
+    const { run } = await exercise(t, fault);
+    await assert.rejects(run, /incomplete or different code/, fault);
   }
 });

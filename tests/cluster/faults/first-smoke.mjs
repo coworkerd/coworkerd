@@ -155,33 +155,78 @@ function active(events, client, revision) {
 
 function authenticated(events, credential, staging) {
   const checks = events.filter(e => e.key.startsWith('credentials/'));
-  assert.equal(checks.length, 2, 'unexpected credential access');
+  assert.ok(checks.every(e => e.method === 'GET'), 'unexpected credential access');
   const record = requireEvent(checks, 'api', 'GET', credential);
   const mark = absent(checks, 'api', credential + '.revoked');
   assert.ok(record.end < mark.start && mark.end < staging, 'credential checks must precede staging');
   active(events.filter(e => mark.end < e.start && e.end < staging), 'api', '1');
 }
 
-function created(events, client, key) {
-  const write = requireEvent(events, client, 'PUT', key);
-  assert.ok(write.conditional, 'unconditional create ' + key);
-  return write;
+// A missing GET identifies the key. A bare HEAD 404 needs the exact-prefix
+// listing used by ObjectStore::headObject to distinguish bucket failure.
+function readBack(events, put) {
+  const { client, key } = put;
+  const read = events.find(e => e.client === client && e.key === key &&
+    ((e.method === 'GET' && [200, 206, 404].includes(e.status)) || (e.method === 'HEAD' && e.status === 404)));
+  assert.ok(read, 'missing ' + client + ' GET for read-back ' + key);
+  if (read.method === 'HEAD') {
+    const listing = requireEvent(events.filter(e => e.start > read.end), client, 'LIST', key);
+    assert.equal(listing.successors, 0, 'unconfirmed read-back absence');
+    return { proof: listing, absent: true };
+  }
+  if (read.status === 404) {
+    assert.ok(read.missing, 'unconfirmed read-back absence');
+    return { proof: read, absent: true };
+  }
+  assert.ok(put.digest && read.digest === put.digest, 'unconfirmed read-back ' + key);
+  return { proof: read, absent: false };
+}
+
+// Check the start of every create, including failed and unfinished attempts.
+// For revision two, each outcome needs its own successor and deletion checks.
+// An absent read-back permits only a replay of the exact same bytes.
+function created(events, client, key, after = 0, revision) {
+  const attempts = events.filter(e => e.client === client && e.method === 'PUT' && e.key === key);
+  assert.ok(attempts.length, 'missing ' + client + ' PUT ' + key);
+  for (const [i, put] of attempts.entries()) {
+    assert.ok(put.start > after && put.end > put.start, 'out-of-order create ' + key);
+    assert.ok(put.conditional, 'unconditional create ' + key);
+    assert.ok(put.digest && put.digest === attempts[0].digest, 'changed create bytes ' + key);
+    const next = attempts[i + 1];
+    const following = events.filter(e => e.start > put.end && (!next || e.end < next.start));
+    const result = put.status === 200 ? { proof: put, absent: false } : readBack(following, put);
+    const proof = revision ? confirmed(following, client, revision, result.proof, 1) : result.proof;
+    if (!result.absent) {
+      assert.ok(!next, 'repeated confirmed create ' + key);
+      return { ...put, end: proof.end };
+    }
+    after = proof.end;
+  }
+  assert.fail('unresolved create ' + key);
+}
+
+function completeCode(event) {
+  assert.equal(event.digest, event.key.slice(-64), 'incomplete or different code ' + event.key);
+}
+
+function recheck(events, key) {
+  const read = requireEvent(events, 'api', 'GET', key, [200, 206, 404]);
+  if (read.status !== 404) return completeCode(read);
+  assert.ok(read.missing, 'unconfirmed content absence ' + key);
+  completeCode(requireEvent(events.filter(e => e.start > read.end), 'api', 'PUT', key));
 }
 
 export function checkPublication(events, keyId, { writer, sequence, revision }) {
   checkScope(events, keyId);
   const { request, inside } = within(events, 'upload', 'PUT', upload);
   const setup = created(events, 'init', keys.marker);
-  const systemId = created(events, 'init', keys.system);
-  const system = created(events, 'init', keys.manifest('1', 'default'));
-  const registered = created(events, 'api', keys.registration);
-  const initial = created(events, 'api', keys.manifest('1'));
+  const systemId = created(events, 'init', keys.system, setup.end);
+  const system = created(events, 'init', keys.manifest('1', 'default'), systemId.end);
+  const registered = created(events, 'api', keys.registration, system.end);
+  const initial = created(events, 'api', keys.manifest('1'), registered.end);
   const credential = keys.credential(keyId);
-  const issued = created(events, 'api', credential);
-  assert.ok(setup.end < systemId.start && systemId.end < system.start, 'expected setup before default');
-  assert.ok(system.end < registered.start && registered.end < initial.start &&
-    initial.end < issued.start && issued.end < request.start,
-    'expected setup, registration, revision one and credential');
+  const issued = created(events, 'api', credential, initial.end);
+  assert.ok(issued.end < request.start, 'upload preceded credential issuance');
 
   const trial = requireEvent(inside, 'trial', 'POST', '/__coworkerd/trial-load');
   assert.ok(trial.definition, 'missing matching trial verdict');
@@ -191,25 +236,23 @@ export function checkPublication(events, keyId, { writer, sequence, revision }) 
   const code = [keys.definitions + trial.definition, pkg.key, keys.modules + hash(source)];
   for (const key of code) {
     const written = requireEvent(inside, 'api', 'PUT', key);
+    completeCode(written);
     assert.ok(written.end < trial.start, 'trial started before staging ' + key);
   }
-  const staging = inside.filter(e => e.client === 'api' && e.method === 'PUT' &&
+  // A pre-authentication attempt can still be in flight at the reply.
+  const staging = events.filter(e => request.start < e.start && e.start < request.end &&
+    e.client === 'api' && e.method === 'PUT' &&
     [keys.definitions, keys.packages, keys.modules].some(prefix => e.key.startsWith(prefix)));
   authenticated(inside, credential, Math.min(...staging.map(e => e.start)));
 
   const manifest = keys.manifest(revision);
   const position = keys.position(writer, sequence);
-  const commit = requireEvent(inside, 'api', 'PUT', manifest, [200, 0]);
-  assert.ok(commit.conditional && trial.end < commit.start, 'expected trial before conditional commit');
-  let proof = commit;
-  if (commit.status === 0) {
-    proof = requireEvent(inside.filter(e => e.start > commit.end), 'api', 'GET', manifest, [200, 206]);
-    assert.ok(commit.digest && proof.digest === commit.digest, 'unconfirmed manifest read-back');
-  }
-  const verified = confirmed(inside, 'api', revision, proof, 1);
+  const commit = created(inside, 'api', manifest, trial.end, revision);
   const current = requireEvent(inside, 'api', 'PUT', keys.current);
-  const change = created(inside, 'api', position);
-  assert.ok(verified.end < current.start && current.end < change.start, 'expected verified commit, current, change');
+  assert.ok(commit.end < current.start, 'hint before verified commit');
+  const checks = inside.filter(e => commit.end < e.start && e.end < current.start);
+  for (const key of code) recheck(checks, key);
+  const change = created(inside, 'api', position, current.end);
   assert.ok(current.revision === revision && change.revision === revision, 'unrelated published revision');
   return { manifest, position, code, request };
 }
@@ -219,7 +262,7 @@ export function checkCold(events, code, revision, keyId) {
   const { request, inside } = within(events, 'ingress', 'GET', route);
   const reads = inside.filter(e => e.client === 'node');
   active(reads, 'node', revision);
-  for (const key of code) requireEvent(reads, 'node', 'GET', key, [200, 206]);
+  for (const key of code) completeCode(requireEvent(reads, 'node', 'GET', key, [200, 206]));
   return { request, reads };
 }
 

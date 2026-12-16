@@ -46,26 +46,53 @@ function inspect(stream, accept) {
   });
 }
 
+// Inspect the number token before rounding can turn a different format
+// into 1. Equivalent spellings such as 1.0 and 10e-1 still name version 1.
+function exactFormat(name, value, context) {
+  if (name !== 'format' || value !== 1) return value;
+  const [mantissa, exponent = '0'] = context.source.toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const digits = (whole + fraction).replace(/^0+/, '');
+  return /^10*$/.test(digits) && Number(exponent) === fraction.length + 1 - digits.length ? 1 : null;
+}
+
 function decoded(bytes) {
-  try { return JSON.parse(bytes.toString()); } catch { return null; }
+  try { return JSON.parse(bytes.toString(), exactFormat); } catch { return null; }
+}
+
+// Hash the bytes on the wire. A range must itself cover the full object
+// before it can confirm a create or a code load. Never keep the content.
+function digest(stream, event) {
+  const hash = createHash('sha256');
+  let bytes = 0;
+  stream.on('data', chunk => {
+    bytes += chunk.length;
+    hash.update(chunk);
+  });
+  stream.on('end', () => {
+    if (stream.statusCode === 206 && stream.headers['content-range'] !== `bytes 0-${bytes - 1}/${bytes}`) return;
+    event.digest = hash.digest('hex');
+  });
 }
 
 function observeWrite(stream, event) {
-  if (event.key.startsWith(keys.manifests)) {
-    inspect(stream, bytes => { event.digest = createHash('sha256').update(bytes).digest('hex'); });
-  } else if (event.key === keys.current || event.key.startsWith(keys.changes)) {
-    inspect(stream, bytes => {
-      const value = decoded(bytes);
-      const revision = event.key === keys.current ? value?.revision : value?.revisions?.smoke;
-      if (value?.format === 1 && typeof revision === 'string' && /^[1-9][0-9]{0,19}$/.test(revision)) {
-        event.revision = revision;
-      }
-    });
-  }
+  digest(stream, event);
+  if (event.key !== keys.current && !event.key.startsWith(keys.changes)) return;
+  inspect(stream, bytes => {
+    const value = decoded(bytes);
+    if (value?.format !== 1) return;
+    // A single path-routed Worker claims no hostname and deletes no namespace.
+    if (event.key !== keys.current && (!Array.isArray(value.deletedNamespaces) || value.deletedNamespaces.length ||
+        !Array.isArray(value.claimedHostnames) || value.claimedHostnames.length ||
+        Object.keys(value.revisions ?? {}).length !== 1)) return;
+    const revision = event.key === keys.current ? value.revision : value.revisions.smoke;
+    if (typeof revision === 'string' && /^[1-9][0-9]{0,19}$/.test(revision)) event.revision = revision;
+  });
 }
 
 function observeRead(response, event) {
   const { key, method, client } = event;
+  if (method === 'GET' && [200, 206].includes(response.statusCode)) digest(response, event);
   if (response.statusCode === 404 && method === 'GET') {
     inspect(response, bytes => {
       // Accept a single direct Code in a complete S3 Error document.
@@ -89,11 +116,10 @@ function observeRead(response, event) {
   } else if (method === 'GET' && key.startsWith(keys.manifests)) {
     inspect(response, bytes => {
       const value = decoded(bytes);
-      event.digest = createHash('sha256').update(bytes).digest('hex');
       event.active = value?.tenantId === 'smoke' && value.status === 'active' &&
         typeof value.revision === 'string' && keys.manifest(value.revision) === key;
     });
-  } else if (method === 'LIST' && key === keys.manifests) {
+  } else if (method === 'LIST' && key.startsWith(keys.manifests)) {
     inspect(response, bytes => {
       const xml = bytes.toString();
       if (xml.includes('<IsTruncated>false</IsTruncated>')) {

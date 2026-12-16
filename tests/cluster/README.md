@@ -46,13 +46,19 @@ node tests/cluster/run.mjs --help
 Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
 This named-only case uses one fresh project, the packaged init command and one node. It creates
 `smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
-The private relay puts upload, trial, ingress and storage on one event clock. It checks the
-credential and active tenant before staging. Both the current hint and the change naming
-revision two must finish before the upload response. After one node confirms the returned
-position the case restarts only that node, preserving its directory. The full resident list
-must gain `smoke` on the first GET. Only reads completed between that GET and its response
-headers count. The `First smoke` JSON line records the upload digest, position, scoped keys,
-event boundaries and cold response without credentials. Each repetition starts a new project.
+Both clients run inside the private relay. Compose passes the archive and credential through
+the upload process environment. Upload, trial, ingress and storage share one event clock.
+The first staging attempt must follow authentication and active tenant verification. A lost
+create reply needs matching read-back or a verified absence before retrying identical bytes.
+After confirming the revision the writer must recheck each new code object, write the
+current hint and confirm the change for revision two before answering the upload.
+
+Once one node confirms the position, the case restarts only that node, keeping its directory.
+The full resident list must gain `smoke` on the first GET. Only reads completed between
+that GET and its response headers count. Definitions, packages and modules must match
+their complete content hashes. The `First smoke` JSON line records the upload digest,
+position, scoped keys, event boundaries and cold response without credentials.
+Each repetition starts a new project.
 
 One node with the runner's two CPUs makes one confirmation and one cold process sufficient.
 A stalled upload or GET fails after 30 seconds. A lagging change gets 15 seconds including
