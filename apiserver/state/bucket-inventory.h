@@ -274,8 +274,8 @@ private:
       auto name = usageName(key);
       if (name <= after || (!deferred.empty() && name >= deferred)) return;
       auto& hour = selected.try_emplace(name, Hour{std::move(key), {}}).first->second;
-      // A confirmed missing row keeps its position. Only a higher
-      // revision or a seal checked after paging can resolve that gap.
+      // A listed row keeps its position until its share is resolved.
+      // An earlier count cannot fill a gap at the highest revision.
       Observation candidate{revision, time, counts.value_or(UsageCounts{}), !counts};
       auto [it, inserted] = hour.tenants.try_emplace(tenant, candidate);
       auto& best = it->second;
@@ -311,6 +311,17 @@ private:
   kj::Promise<void> scanHours(const std::optional<std::string>& filter, uint32_t limit, UsageBatch& batch) {
     if constexpr (requires { storage.scanHours(filter, limit, answer, batch); }) {
       co_await storage.scanHours(filter, limit, answer, batch);
+      // Resolve just the selected shares, once each after all pages.
+      // A deferred hour gets its own budget when its batch is selected.
+      for (auto& [name, hour]: batch.selected) {
+        for (auto& [tenant, best]: hour.tenants) {
+          state::UsageRowKey id{hour.key.nodeId, tenant, hour.key.hour, best.revision};
+          if (auto counts = co_await storage.readHighest(std::move(id), limit)) {
+            best.counts = *counts;
+            best.conflict = false;
+          }
+        }
+      }
     } else {
       // A source that already supplies decoded pages owns its inner
       // listings. Check its page cursor across the entire selection.
