@@ -2802,14 +2802,14 @@ struct DurableLogChannelTest {
     drained.wait(io.waitScope);
     KJ_REQUIRE(!log.channels.contains("d0-cut"));
 
-    // The node opens a channel and ends it, and the log takes it over in the order of these words.
+    // Exercise the loop's process-end barrier with an existing local channel.
     DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getTimer(), membership, {});
     for (uint32_t generation = 1; generation <= 20; ++generation) {
       const auto next = "d0-" + std::to_string(generation);
       KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
       process = kj::OwnFd(ends[1]);
-      port.channelOpened(next, generation, kj::OwnFd(ends[0]));
       auto& object = onLog(port, [&](DurableLog& log) -> DurableLog::Object& {
+        log.openChannel(next, generation, kj::OwnFd(ends[0]));
         auto& object = log.objects[name];
         log.locate(object, ns, id, 1);
         object.objectName = name;

@@ -3946,8 +3946,8 @@ uint32_t ProcessPool::resetDurable(const std::string& reason) {
 
 void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
   KJ_IF_SOME(endpoint, channel) {
-    KJ_REQUIRE(bool(endpoint.opened) != bool(endpoint.spawned) && endpoint.ended && endpoint.drain,
-        "a durable process needs one channel receiver");
+    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain,
+        "a durable process needs a registered writer receiver");
   }
   impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;

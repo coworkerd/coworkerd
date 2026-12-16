@@ -194,8 +194,6 @@ public:
   kj::Promise<std::vector<std::string>> closeNamespaces(std::vector<std::string> namespaces);
 
   // ---- The durable processes (DurableLog) ----
-  // Told in the turn in which the process is started, before anything is asked about it.
-  void channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd);
   // The end of the process may be made known when this is answered, and not before.
   kj::Promise<void> processEnded(const std::string& processId);
   kj::Promise<void> drainChannel(const std::string& processId);

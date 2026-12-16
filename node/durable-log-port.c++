@@ -571,13 +571,6 @@ kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vecto
   }, std::move(namespaces), writerChannels);
 }
 
-void DurableLogPort::channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
-  KJ_REQUIRE(!writerChannels, "writer receiver requires a registered pid");
-  shared.toLog->send([](LogSide& side, std::string processId, uint64_t generation, kj::OwnFd nodeEnd) {
-    side.log.openChannel(processId, generation, kj::mv(nodeEnd));
-  }, processId, generation, kj::mv(nodeEnd));
-}
-
 kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
   return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId, bool registered) {
     return side.processEnded(processId, registered);

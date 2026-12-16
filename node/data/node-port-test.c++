@@ -1282,7 +1282,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   const Term term{WRITE_GENERATION, 1};
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
-  KJ_REQUIRE(!channel.opened && channel.spawned);
+  KJ_REQUIRE(bool(channel.spawned) && channel.ended && channel.drain);
   KJ_REQUIRE(channel.launch("durable-7", 7, pid, kj::OwnFd(3)) == "3");
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
