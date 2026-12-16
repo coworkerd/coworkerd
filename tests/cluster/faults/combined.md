@@ -24,7 +24,8 @@ node tests/cluster/faults/combined-outage.mjs "$kernel"
   on the warm path and checks failed polling, warm policy service, cold
   refusal before dispatch and the first request after recovery. Short
   storage waits let the fixture observe a failed poll within the default
-  lease. The same holder must read the original value. Deleting one class must leave the other tenant's class readable.
+  lease. The same holder must read the original value. Deleting one class must
+  leave the other tenant's class readable.
 
 The alarm and partner probes also need the native reader from the same build.
 Set `COWORKERD_CLUSTER_BIN_DIR` to the directory containing the daemons
@@ -35,6 +36,8 @@ bucket credentials.
 cmake --build build --target coworkerd-data-ox-keys
 export COWORKERD_CLUSTER_BIN_DIR="$PWD/build"
 node tests/cluster/faults/combined-alarm.mjs "$kernel"
+node tests/cluster/faults/combined-alarm.mjs "$kernel" --publish-only
+node tests/cluster/faults/combined-alarm.mjs "$kernel" --published
 node tests/cluster/faults/combined-partner.mjs "$kernel"
 node tests/cluster/faults/combined-partner.mjs "$kernel" --forwarded
 ```
@@ -43,14 +46,20 @@ node tests/cluster/faults/combined-partner.mjs "$kernel" --forwarded
   exact alarm hint before every file covering its commit. After restart
   only process state, logs and the relay are observed. The first routed
   read occurs after the matching alarm fires and must return the written
-  value and the effect of firing it.
+  value and the effect of firing it. The default run restarts directly.
+  The `--publish-only` control rotates the durable process and performs
+  one routed read on the warm node to drain the previous writer. It
+  checks publication and stops before restart. The `--published` case
+  uses that preparation, then restarts and requires autonomous firing.
 * The partner probe selects the first owner before sending a request. The
-  default run enters at the owner. With `--forwarded` the write and read
-  enter at the same non-owner. Both require the locator and start at the
+  default run enters at the owner. With `--forwarded` it restarts the
+  destination and waits for both peers to see the new epoch. The write
+  and read enter at the same non-owner. The destination must start cold
+  and load the tenant. Both modes require the locator and start at the
   predicted owner. The peer fixture checks both other nodes' bucket
-  reads, heartbeats and membership. Separate listeners identify the issuer of each PUT. The
-  proxy refuses owner small logs for the chosen root and holds partner
-  small logs before forwarding. At least one of those files must land
+  reads, heartbeats and membership. Separate listeners
+  identify the issuer of each PUT. The proxy refuses owner small logs
+  for the chosen root and holds partner small logs before forwarding. At least one of those files must land
   after the namespace mark. A conflict alone cannot prove this. New
   publication under the deleted namespace fails the check. The observation
   ends after the post-deletion client response and a fresh peer sample.

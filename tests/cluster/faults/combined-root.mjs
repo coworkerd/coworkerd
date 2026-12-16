@@ -73,8 +73,8 @@ export async function deployBook(cluster, tenant, barriers, { forwarded = false 
       assert.deepEqual(row, { id, value, due, fired: null });
       return row;
     },
-    async read(expected) {
-      const reply = await send('read');
+    async read(expected, operation = 'read') {
+      const reply = await send(operation);
       assert.deepEqual(json(reply, 200, 'first routed read'), expected);
     },
     async remove(afterMark) {
@@ -117,8 +117,7 @@ export function requireCold(state, tenants) {
   for (const tenant of tenants) assert.ok(!residents.includes(tenant), 'already resident ' + tenant);
 }
 
-export async function restartCold(cluster, barriers, tenants) {
-  const [node] = cluster.nodes;
+export async function restartCold(cluster, barriers, tenants, node = cluster.nodes[0]) {
   const before = await cluster.state(node);
   await cluster.compose(['restart', '-t', '45', node], { timeout: 90000 });
   await cluster.refreshUrl(node);

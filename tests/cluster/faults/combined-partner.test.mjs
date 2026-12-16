@@ -86,6 +86,8 @@ test('the partner file already in flight may land after deletion, a new one may 
   check([...conflict, { ...hint, client: peers[1] }]);
   assert.throws(() => check([...events, { ...hint, method: 'DELETE', start: held.order }]), /absent at upload/);
   const last = events.at(-1);
+  const foreign = { ...last, parsed: { ...last.parsed, namespaceId: 'b'.repeat(64) } };
+  assert.throws(() => check([...events.slice(0, -1), foreign]), /wrong partner file/);
   assert.throws(() => check([...events, last]), /new write/);
   assert.throws(() => check([...events.slice(0, -1), { ...last, client: node }]), /never reached/);
   assert.throws(() => check([...events.slice(0, -1), { ...last, status: 412 }]), /did not land/);

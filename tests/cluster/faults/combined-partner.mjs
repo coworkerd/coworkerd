@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
-import { deployBook, requireDeleted, runProbe } from './combined-root.mjs';
+import { eventually } from '../cluster.mjs';
+import { deployBook, requireCold, requireDeleted, restartCold, runProbe } from './combined-root.mjs';
 import { oxKeys } from './ox.mjs';
 import { peerLink, peerLinkOptions } from './peer-link.mjs';
 
@@ -30,7 +31,8 @@ export function latePartner(events, { held, boundary, denied }, { node, namespac
     const [file] = late.splice(index, 1);
     const p = file.parsed;
     assert.ok(file.start > boundary && file.conditional && [200, 412].includes(file.status) &&
-      p?.kind === 'small-log' && p.objectId === id && p.number === 0 && p.term === '1' && p.first === '1',
+      p?.kind === 'small-log' && p.namespaceId === namespaceId && p.objectId === id && p.number === 0 &&
+      p.term === '1' && p.first === '1',
       'wrong partner file');
     // Two partners can race for the same immutable hint. A 412 proves
     // the second attempt only when the relay also saw the winning PUT.
@@ -60,14 +62,39 @@ async function run(cluster, barriers, parser, forwarded) {
   assert.equal(ingress !== node, forwarded);
   const peers = cluster.nodes.filter(n => n !== node);
   assert.equal(peers.length, 2);
+  // Trial loads may have warmed the destination. Change its registration
+  // before first use, then wait for both peers to see the new identity.
+  let cold;
+  if (forwarded) {
+    cold = await restartCold(cluster, barriers, [tenant.name], node);
+    await eventually('both peers see the restarted owner', async () => {
+      for (const peer of peers) {
+        const { membership } = await cluster.state(peer);
+        const seen = membership.members.find(m => m.nodeId === node);
+        assert.equal(seen?.epoch, cold.membership.epoch);
+        assert.equal(seen.state, 'active');
+      }
+    });
+  }
   const link = await peerLink(cluster, barriers, ...peers);
-  const { membership: { epoch } } = await cluster.state(node);
+  const initial = await cluster.state(node);
+  const { epoch } = initial.membership;
+  if (cold) {
+    assert.equal(epoch, cold.membership.epoch);
+    requireCold(initial, [tenant.name]);
+    console.log('Cold destination before forwarded call', { node, epoch });
+  }
   const step = barriers.step(node, 'partner-upload', namespaceId + '/' + id, 1);
   const gate = barriers.hold(step);
   barriers.onCleanup(() => command('release', true));
   assert.deepEqual(await command('arm/' + node + '/' + namespaceId + '/' + id), { owner: node });
   const row = await book.write();
   await book.read(row);
+  if (forwarded) {
+    const active = await cluster.state(node);
+    assert.equal(active.membership.epoch, epoch);
+    assert.ok(active.deployment.residentTenants.includes(tenant.name), 'forwarded call missed the cold owner');
+  }
   console.log('Partnered root', { ingress, node, epoch, shard: book.shard, peers });
   const waiting = barriers.reach(step, await command('held'));
   const request = await gate.reached;
