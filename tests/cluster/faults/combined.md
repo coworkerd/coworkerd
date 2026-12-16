@@ -12,6 +12,7 @@ fixture checks and the cases that need only the cluster binaries.
 node --test tests/cluster/faults/combined*.test.mjs
 node tests/cluster/run.mjs "$kernel" combined-deletion
 node tests/cluster/faults/combined-outage.mjs "$kernel"
+node tests/cluster/faults/combined-database.mjs "$kernel"
 ```
 
 * The deletion case checks a sibling database while the tenant is live.
@@ -26,6 +27,15 @@ node tests/cluster/faults/combined-outage.mjs "$kernel"
   storage waits let the fixture observe a failed poll within the default
   lease. The same holder must read the original value. Deleting one class must
   leave the other tenant's class readable.
+* The database case requires registered SQL and D1 dispatch and the
+  tenant publication waiter. It starts with two cold databases in one
+  tenant and a Worker bound only to the second. After deleting the
+  first, it checks the removed name, then calls the Worker before
+  reading the sibling by SQL. The first failed binding read still
+  fails the probe even if later requests succeed. Reusing the name
+  must allocate a new namespace without the original table. The probe
+  compares the new row and the unmodified sibling. It checks the
+  unknown-operation response without starting a restore.
 
 The alarm and partner probes also need the native reader from the same build.
 Set `COWORKERD_CLUSTER_BIN_DIR` to the directory containing the daemons
