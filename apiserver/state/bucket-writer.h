@@ -52,6 +52,8 @@ public:
 
   std::string_view defaultHostname() const { return options.defaultHost; }
 
+  bool servesApi() const { return local.role == state::MemberFeatures::CONTROL_PLANE; }
+
   bool isStopped() const { return stopped; }
 
   void stop() {
@@ -144,10 +146,11 @@ private:
     return stream;
   }
 
+public:
   // Only the selected provider's tenant and immutable definition are
   // needed. Another activation can win while fetching the definition.
   // Check that pointer again before using any of its environment names.
-  kj::Promise<void> checkOutbound(const TenantOutbound& policy) {
+  kj::Promise<void> checkOutbound(TenantOutbound policy) {
     auto id = tenantOf(policy.worker);
     auto worker = workerNameOf(policy.worker);
     auto current = [&]() -> kj::Promise<std::optional<ManifestPointer>> {

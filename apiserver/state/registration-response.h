@@ -10,7 +10,7 @@
 
 namespace coworkerd::control {
 
-namespace tenantPost {
+namespace tenantRequest {
 
 // The JSON decoder already checked structure, escapes and nesting. Use
 // the member's ordinal to retain its original numbers, including after
@@ -42,15 +42,36 @@ inline std::string_view memberValue(std::string_view body, size_t ordinal) {
   KJ_FAIL_REQUIRE("missing tenant field");
 }
 
-inline std::variant<TenantRegistrationRequest, ApiAnswer> parse(std::string_view body, std::string_view defaultHost) {
+// Only explicitly supplied fields replace values on a PATCH. Keep the
+// original quota tokens so a competing revision can supply new defaults.
+struct Fields {
+  TenantCreation identity;
+  std::optional<std::string> quotas;
+  std::optional<std::set<std::string>> hostnames;
+  std::optional<WorkerLimits> defaults;
+  bool replaceOutbound = false;
+  std::optional<TenantOutbound> outbound;
+  std::optional<bool> privateNetwork;
+
+  template <typename Record>
+  void apply(Record& record) const {
+    if (quotas) applyManifestQuotas(record.quotas, *quotas);
+    if (defaults) record.defaultLimits = *defaults;
+    if (replaceOutbound) record.outbound = outbound;
+    if (privateNetwork) record.privateNetwork = *privateNetwork;
+  }
+};
+
+inline Fields parse(std::string_view body, std::string_view defaultHost, bool creating) {
   capnp::MallocMessageBuilder message;
   auto root = message.initRoot<json::Json>();
   capnp::JsonCodec codec;
   codec.setMaxNestingDepth(TENANT_POLICY_JSON_DEPTH);
   codec.decodeRaw(kj::arrayPtr(body.data(), body.size()), root);
-  TenantRegistrationRequest result;
-  result.identity = tenantCreation(root.asReader());
-  std::set<std::string> seen, hosts;
+  KJ_REQUIRE(root.isObject(), "expected a tenant object");
+  Fields result;
+  if (creating) result.identity = tenantCreation(root.asReader());
+  std::set<std::string> seen;
   size_t index = 0;
   for (auto entry: root.asReader().getObject()) {
     auto key = entry.getName();
@@ -58,9 +79,10 @@ inline std::variant<TenantRegistrationRequest, ApiAnswer> parse(std::string_view
     KJ_REQUIRE(seen.insert(name).second, "repeated tenant field");
     auto value = entry.getValue();
     if (name == "quotas") {
-      applyManifestQuotas(result.quotas, memberValue(body, index));
+      result.quotas = memberValue(body, index);
     } else if (name == "hostnames") {
       KJ_REQUIRE(value.isArray(), "expected hostnames");
+      auto& hosts = result.hostnames.emplace();
       for (auto field: value.getArray()) {
         KJ_REQUIRE(field.isString(), "expected hostname");
         auto text = field.getString();
@@ -68,26 +90,38 @@ inline std::variant<TenantRegistrationRequest, ApiAnswer> parse(std::string_view
         KJ_REQUIRE(hostnameValid(host) && host != defaultHost && hosts.insert(host).second,
             "invalid or repeated hostname");
       }
-      result.hostnames.assign(hosts.begin(), hosts.end());
     } else if (name == "defaultLimits") {
-      result.defaultLimits = readWorkerLimits(value, true);
+      result.defaults = readWorkerLimits(value, true);
     } else if (name == "outbound") {
+      result.replaceOutbound = true;
       result.outbound = readTenantOutbound(value);
     } else if (name == "egress") {
       TenantRecord record;
       applyTenantEgress(record, value);
-      result.privateNetwork = record.privateNetwork;
+      if (value.getObject().size()) result.privateNetwork = record.privateNetwork;
     } else {
-      KJ_REQUIRE(name == "id" || name == "name" || name == "note", "unknown tenant field");
+      KJ_REQUIRE(creating && (name == "id" || name == "name" || name == "note"), "unknown tenant field");
     }
     ++index;
   }
+  return result;
+}
+
+template <typename Record>
+std::optional<ApiAnswer> checkLimits(const Record& result) {
   if (result.hostnames.size() > result.quotas.hostnames)
-    return ApiAnswer::error(422, "QUOTA_EXCEEDED", "hostnames exceed the tenant quota");
+    return ApiAnswer::error(422, "QUOTA_EXCEEDED", "hostnames: above the tenant quota");
   if (result.defaultLimits.cpuMs > result.quotas.maxWorkerCpuMs ||
       result.defaultLimits.memoryMiB > result.quotas.maxWorkerMemoryMiB)
-    return ApiAnswer::error(422, "QUOTA_EXCEEDED", "default limits exceed the tenant quota");
-  return result;
+    return ApiAnswer::error(422, "QUOTA_EXCEEDED", "defaultLimits: above the tenant quota");
+  return {};
+}
+
+inline ApiAnswer receipt(const PublishedTenant& published) {
+  auto record = tenantResponseRecord(published.manifest, InventoryAdmin{});
+  return ApiAnswer::ok(R"({"tenant":)" + record +
+      R"(,"revision":)" + json::quote(std::to_string(published.manifest.revision)) +
+      R"(,"change":)" + published.changeJson() + "}");
 }
 
 inline ApiAnswer failure(const kj::Exception& error) {
@@ -104,21 +138,23 @@ inline ApiAnswer failure(const kj::Exception& error) {
     return ApiAnswer::error(limit->status, limit->code, limit->reason);
   if (isWriteConflict(error))
     return ApiAnswer::error(409, "CONFLICT", error.getDescription().cStr());
-  return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "tenant registration unavailable");
+  return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "tenant write unavailable");
 }
 
-}  // namespace tenantPost
+}  // namespace tenantRequest
 
 // Administrator POST /v1/tenants. Use only the proposal attached to the
 // confirmed publication. A new read may already refer to a later edit.
 template <typename Objects>
 kj::Promise<ApiAnswer> registerTenant(BucketWriter<Objects>& writer, Caller caller, std::string body) {
-  if (!caller.admin) co_return ApiAnswer::error(403, "FORBIDDEN", "administrator required");
+  if (!writer.servesApi() || !caller.admin) co_return ApiAnswer::error(403, "FORBIDDEN", "administrator required");
   TenantRegistrationRequest request;
   try {
-    auto parsed = tenantPost::parse(body, writer.defaultHostname());
-    if (auto refused = std::get_if<ApiAnswer>(&parsed)) co_return std::move(*refused);
-    request = std::move(std::get<TenantRegistrationRequest>(parsed));
+    auto fields = tenantRequest::parse(body, writer.defaultHostname(), true);
+    request.identity = std::move(fields.identity);
+    fields.apply(request);
+    if (fields.hostnames) request.hostnames.assign(fields.hostnames->begin(), fields.hostnames->end());
+    if (auto refused = tenantRequest::checkLimits(request)) co_return std::move(*refused);
   } catch (const kj::Exception&) {
     co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid tenant registration");
   }
@@ -130,13 +166,9 @@ kj::Promise<ApiAnswer> registerTenant(BucketWriter<Objects>& writer, Caller call
       co_return ApiAnswer::error(409, "CONFLICT",
           refused->result == state::Creation::DELETED ? "tenant id permanently deleted" : "tenant already exists");
     }
-    auto& created = std::get<PublishedTenant>(result);
-    auto record = tenantResponseRecord(created.manifest, InventoryAdmin{});
-    co_return ApiAnswer::ok(R"({"tenant":)" + record +
-        R"(,"revision":)" + json::quote(std::to_string(created.manifest.revision)) +
-        R"(,"change":)" + created.changeJson() + "}");
+    co_return tenantRequest::receipt(std::get<PublishedTenant>(result));
   } catch (const kj::Exception& e) {
-    co_return tenantPost::failure(e);
+    co_return tenantRequest::failure(e);
   }
 }
 
