@@ -79,7 +79,7 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
           *peerControl, io) : kj::Own<DurableLogPeers>()),
       log(std::move(start.settings), start.store, io.provider->getNetwork(), timer, *io.lowLevelProvider,
           std::move(start.table.members), asking(start)),
-      seeds(log, timer), commands(*this), end(*this, shared.toLog, timer, *this) {
+      commands(*this), end(*this, shared.toLog, timer, *this) {
   if (peers) peers->membersChanging(std::move(start.table.registrations));
   auto& toControl = *shared.toControl;
   log.setLease(std::move(start.lease), [&toControl](uint64_t epoch) {
@@ -591,18 +591,6 @@ kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vecto
     if (registered) return side.writerHost().closeNamespaces(namespaces);
     return side.log.drainThreadedNamespaces(namespaces);
   }, std::move(namespaces), writerChannels);
-}
-
-kj::Promise<std::string> DurableLogPort::startSeed(DatabaseSeedInput input, ShardRoute owner) {
-  return end.ask<std::string>(shared.toLog, [](LogSide& side, DatabaseSeedInput input, ShardRoute owner) {
-    return side.seeds.start(std::move(input), owner);
-  }, std::move(input), std::move(owner));
-}
-
-kj::Promise<std::string> DurableLogPort::seedProgress(std::string namespaceId) {
-  return end.ask<std::string>(shared.toLog, [](LogSide& side, std::string namespaceId) {
-    return side.seeds.progress(std::move(namespaceId));
-  }, std::move(namespaceId));
 }
 
 void DurableLogPort::channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {

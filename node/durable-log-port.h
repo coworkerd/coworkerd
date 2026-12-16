@@ -1,6 +1,5 @@
 #pragma once
 
-#include "database-seed.h"
 #include "data/data-hooks.h"
 #include "data/owner-transfer.h"
 #include "durable-log.h"
@@ -25,8 +24,6 @@ template <> inline constexpr bool crossesLoops<MemberTable> = plainStruct<Member
 template <> inline constexpr bool crossesLoops<data::SessionStart> = plainStruct<data::SessionStart>;
 template <> inline constexpr bool crossesLoops<data::SessionEvent> = plainStruct<data::SessionEvent>;
 template <> inline constexpr bool crossesLoops<data::PeerTable> = plainStruct<data::PeerTable>;
-template <> inline constexpr bool crossesLoops<ShardRoute> = plainStruct<ShardRoute>;
-template <> inline constexpr bool crossesLoops<DatabaseSeedInput> = plainStruct<DatabaseSeedInput>;
 template <> inline constexpr bool crossesLoops<DurableTailAsk> = plainStruct<DurableTailAsk>;
 template <> inline constexpr bool crossesLoops<DurableTailAnswer> = plainStruct<DurableTailAnswer>;
 template <> inline constexpr bool crossesLoops<DurableTailTarget> = plainStruct<DurableTailTarget>;
@@ -208,11 +205,6 @@ public:
   // While the catalog that was set before the question does not name them as active, nothing more is written there.
   kj::Promise<std::vector<std::string>> closeNamespaces(std::vector<std::string> namespaces);
 
-  // ---- The seed of a database (DatabaseSeed) ----
-  // Either answer says how far it is, as JSON.
-  kj::Promise<std::string> startSeed(DatabaseSeedInput input, ShardRoute owner);
-  kj::Promise<std::string> seedProgress(std::string namespaceId);
-
   // ---- The durable processes (DurableLog) ----
   // Told in the turn in which the process is started, before anything is asked about it.
   void channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd);
@@ -373,7 +365,6 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Own<PeerControl> peerControl;
   kj::Own<DurableLogPeers> peers;  // none: the node has no PeerSessions
   DurableLog log;
-  DatabaseSeed seeds;
   data::SessionStart dataStart{};
   std::unique_ptr<data::NodeSessions> dataSessions;
   v1::rpc::PeerServer::Client inbound(std::shared_ptr<const data::PeerRegistrations::View>,

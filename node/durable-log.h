@@ -611,28 +611,8 @@ public:
     return settings.objectStore && !store.endpoint.empty();
   }
 
-  // ---- What the seed of a database needs (DatabaseSeed), on the event loop of this log ----
-  // Whether this node may write for the shard that it took at this epoch, as far as the log knows.
-  bool ownsShard(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, uint64_t nodeEpoch) const;
-  // Whether a class or a database of the applied catalog has the namespace, deleted or not.
-  bool namespaceRegistered(const std::string& namespaceId) const;
-  const std::filesystem::path& directory() const { return settings.stackDirectory; }
-  kj::Promise<ObjectResponse> readStore(std::string key) { return store->get(std::move(key)); }
-  uint64_t diskLimit() const { return diskLimitBytes; }
-  // Drops cold files until `bytes` fit under the disk limit, if that is possible. What the disk still holds.
-  kj::Promise<uint64_t> makeRoom(uint64_t bytes);
-  // Cold files are dropped until `bytes` fit, whenever the disk is looked at and until the answer is dropped.
-  kj::Own<void> reserveRoom(uint64_t bytes);
-  // Writes the records of another object's history into the staging file of `destination`.
-  kj::Promise<void> replaySeed(RootStorageRef destination, std::string historyName, const ObjectManifest& source,
-      std::string staging, std::vector<TransactionRecord> history, std::function<void()> check,
-      std::function<void(double)> observeFsync);
-  // Publishes the staging file of `bytes` as the first manifest of an object that this node does not have. `check`
-  // runs around each write to the store.
-  kj::Promise<void> publishSeed(const RootStorageRef& destination, std::string tenant, uint64_t shardEpoch,
-      uint64_t bytes, std::string staging, std::function<void()> check);
-
 private:
+  bool namespaceRegistered(const std::string& namespaceId) const;
   // What this node's own objects of the tenant hold.
   uint64_t tenantBytesHere(const std::string& tenant) const;
   // Only the tests call these two: the end of a stream, and a tail from the buffers alone, without disk I/O.
@@ -1127,14 +1107,13 @@ private:
   // Append and synchronize seal markers in predecessor logs.
   kj::Promise<void> persistEarlierSealsAsync();
   kj::Promise<void> cleanupClosedEpoch();
-  kj::Promise<void> dropColdFiles(uint64_t reservedBytes = 0);
+  kj::Promise<void> dropColdFiles();
   void accountCacheSize(Object& object);
   std::set<std::pair<double, std::string>> idleCheckpoints;
   std::set<std::string> dirtyCacheSizes;
   uint64_t cachedObjectDiskBytes = 0;
   double nextDiskReconciliationMs = 0;
   bool scanningColdFiles = false;
-  uint64_t seedReservedBytes = 0;
 
   // The object's size from its databases, and the single-object limit judged on it.
   void sized(Object& object);

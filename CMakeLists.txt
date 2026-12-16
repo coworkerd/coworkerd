@@ -158,7 +158,6 @@ add_library(coworkerd-node OBJECT
   node/alarm-discovery.c++
   node/alarm-schedule.c++
   node/recovery-history.c++
-  node/database-seed.c++
   node/root-objects.c++
   node/platform-definition.c++
   node/bundle-cache.c++
@@ -255,7 +254,6 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/alarm-discovery.c++
   node/alarm-schedule.c++
   node/recovery-history.c++
-  node/database-seed.c++
   node/root-objects.c++
   node/durable-shards.c++
   node/membership.c++
@@ -377,7 +375,6 @@ add_test(NAME durable-epoch-command COMMAND coworkerd-durable-channel-test epoch
 add_test(NAME durable-bounded-stop COMMAND coworkerd-durable-channel-test bounded-stop)
 add_test(NAME durable-object-news COMMAND coworkerd-durable-channel-test object-news)
 add_test(NAME durable-object-boundary COMMAND coworkerd-durable-channel-test object-boundary)
-add_test(NAME durable-seed-boundary COMMAND coworkerd-durable-channel-test seed-boundary)
 add_test(NAME durable-process-end COMMAND coworkerd-durable-channel-test process-end)
 add_test(NAME durable-peer-sessions COMMAND coworkerd-durable-channel-test peer-sessions)
 add_test(NAME durable-peer-inbox COMMAND coworkerd-durable-channel-test peer-inbox)

@@ -77,7 +77,7 @@ cmake -S "$root" -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
 cmake --build "$build" --target coworkerd-node-contract-test coworkerd-forwarding-loop-test coworkerd-loop-mailbox-test \
   coworkerd-durable-channel-test coworkerd-peer-sessions-test coworkerd-worker-history-test \
   coworkerd-websocket-transport-test coworkerd-native-grant-test coworkerd-ingress-control-test \
-  coworkerd-data-owner-publication-test
+  coworkerd-data-owner-publication-test coworkerd-data-node-restore-test
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
   '^node-(worker-history-slow|websocket-transport-(relay-coalesced-observation|peer-transfer)|websocket-binding-refill|managed-websocket-(input|grant)|invocation-lease-lifecycle)$'
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingress-routing-|forwarding-loop-|asset-package-|peer-sessions-(binding-peer-attempt-races|peer-object-dispatch-races|published-peer-metrics)$)'
@@ -85,7 +85,11 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fa
   -R '^durable-(peer-journal(-controls|-worker|-credit|-epoch)?|persistent-peer-append(-queue-limit)?|protected-peer-controls)$'
 # The durable log on its thread, with the control loop's end of it.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
-  '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|seed-boundary|object-(news|boundary)|peer-(sessions(-end)?|inbox)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
+  '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|object-(news|boundary)|peer-(sessions(-end)?|inbox)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
+
+# Cover registered restore authority and the node port's restore admission.
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-restore$'
+ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-node-port$'
 
 # A stalled scratch write must leave another owner's flush free to complete.
 ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^data-owner-publication$'

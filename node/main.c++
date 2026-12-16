@@ -51,7 +51,6 @@
 #include "alarm-schedule.h"
 #include "durable-tail-rpc.h"
 #include "durable-transaction.h"
-#include "database-seed.h"
 #include "durable-shards.h"
 #include "durable-root-guard.h"
 #include "parked-websocket.h"
@@ -16133,10 +16132,6 @@ int run(Launch launch) {
       },
       workerLogs, [&server, &peerForwarder]() { return server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()); },
       peerAuth, inboundBudget);
-  coworkerd::DatabaseSeedService seedPeer(peerRpc, logPort, shards, membership->view(), io.provider->getNetwork(), timer, *headerTable,
-      [&server](kj::StringPtr path, const kj::HttpHeaders& headers) {
-        return server.managementTokenSet() && server.managementRefusal(path, headers).empty();
-      });
   SourceService source(server, *io.lowLevelProvider, timer, *headerTable);
   server.addStateSection("tenantLogPosts", [&source]() { return source.logJson(); });
   kj::HttpServer bindingServer(timer, *headerTable, bindingRpc);
@@ -16266,10 +16261,10 @@ int run(Launch launch) {
   peerConfig.advertisedCapabilities = peerCapabilities;
   auto memoryBudget = runtime.invocationMemoryBudget();
   peerConfig.createPeerControl = [&server, &peerForwarder, &durable, &logPort, &httpOverCapnpFactory,
-      &headerTable, &peerAuth, &seedPeer, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget]() {
+      &headerTable, &peerAuth, &peerRpc, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget]() {
     return rpc::PeerControl::Client(kj::heap<PeerControlServer>(
         server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
-        peerAuth, seedPeer, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget));
+        peerAuth, peerRpc, peerInvocationMailbox, peerObjectMailbox, peerCallerLeases, memoryBudget));
   };
   forwarding = std::make_unique<coworkerd::ForwardingLoops>(*io.lowLevelProvider, gateway,
       httpOverCapnpFactory, desiredState->ingressRoutingPublication(),
