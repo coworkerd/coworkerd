@@ -12,13 +12,14 @@ using NodeRestoreSelector = std::function<kj::Promise<std::optional<RestoreReque
 NodeRestoreSelector nodeRestoreSelector(OpenRestoreSource, uint64_t retentionMs);
 
 // Open a private copy adapter only for a validated pending reservation.
-// Only the destination's durable grant authority is shared across copies.
+// The owner issues grants locally for copies of this destination.
 // Take both values by ownership: selection can be skipped on any retry.
 using OpenRestoreCopy = std::function<std::unique_ptr<RestoreCopy>(RestoreCall, RestoreIO::Reservation)>;
 
 // The destination owner binds one port to the exact call and reservation.
-// Every port for the same destination sees one durable head, including after
-// owner replacement. No grant is required to serve an activated database.
+// Ports on that owner share a local restore head. If the owner is lost,
+// its replacement verifies any published first snapshot or copies again
+// from the reserved bookmark. Serving an activated database needs no grant.
 class RestoreTarget {
 public:
   virtual ~RestoreTarget() = default;

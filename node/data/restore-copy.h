@@ -46,12 +46,11 @@ public:
   // another point. Throw on an uncertain read and when the sink throws.
   virtual kj::Promise<bool> readSource(const Bookmark&, RestorePages&) = 0;
 
-  // Grants order the copy writers of one destination across nodes and
-  // restarts. A new grant refuses new writes under every earlier grant. It
-  // resolves only once their admitted writes have settled or been fenced so
-  // they can no longer affect the destination, including those of a stopped
-  // process. Cancelling a write does not release it. Serving the active
-  // database never depends on these grants.
+  // Grants order copy writers on the destination owner. A new local grant
+  // blocks further writes under earlier grants and waits for admitted writes
+  // to settle or be fenced, even if the caller cancelled or the process
+  // stopped. The grant and staged pages are lost with that owner. Only the
+  // owner holding the restore term and a live lease may publish.
   using Grant = uint64_t;
   virtual kj::Promise<Grant> fence(const Database&) = 0;
 

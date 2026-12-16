@@ -49,7 +49,7 @@ struct AlarmResult {
   std::string reason;
   std::string capacityKey;
   double capacityObservedMs = 0;
-  kj::Maybe<kj::Promise<void>> resume = nullptr;
+  kj::Maybe<kj::Promise<void>> resume = kj::none;
 };
 struct AlarmNamespace {
   enum class Status { ACTIVE, UNKNOWN, PAUSED, DELETED };
