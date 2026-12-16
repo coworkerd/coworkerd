@@ -38,7 +38,11 @@ struct StartupSize {
 // as the upload inventory. One journal per term can survive a transfer.
 // The highest local term locates a candidate, never authority to serve it.
 struct StartupSizes {
-  std::map<std::string, OwnerEvidence> journals;
+  struct Journal {
+    OwnerEvidence saved;
+    std::optional<size_t> suffix = {};
+  };
+  std::map<std::string, Journal> journals;
   OwnerInventory owners;
 
   static StartupSizes load(const std::filesystem::path& stack, OwnerInventory::LoadRanges ranges = {}) {
@@ -49,12 +53,18 @@ struct StartupSizes {
       // there, so distinguish an incomplete inventory from a range miss.
       bool recorded = false;
       KJ_DEFER(if (!recorded) complete = false);
-      auto [it, inserted] = result.journals.emplace(databasePrefix(saved.database), saved);
-      if (!inserted && it->second.term < saved.term) it->second = saved;
+      auto [it, inserted] = result.journals.try_emplace(databasePrefix(saved.database), Journal{saved});
+      if (!inserted && it->second.saved.term < saved.term) it->second.saved = saved;
       recorded = true;
       return ranges ? ranges(dir, saved) : std::vector<FileKey>{};
     });
     KJ_REQUIRE(complete, "incomplete local journal inventory");
+    for (size_t i = 0; i < result.owners.streams.size(); ++i) {
+      auto& saved = result.owners.streams[i].evidence;
+      if (saved.settled) continue;
+      auto& journal = result.journals.at(databasePrefix(saved.database));
+      if (journal.saved.term == saved.term) journal.suffix = i;
+    }
     return result;
   }
 
@@ -67,28 +77,56 @@ struct StartupSizes {
     DatabaseSize size;
   };
   using Measure = std::function<kj::Promise<std::optional<Baseline>>(OwnerEvidence)>;
-  kj::Promise<std::vector<StartupSize>> measure(Measure verify) const {
-    std::map<std::string, const OwnerInventory::Retained*> suffixes;
-    for (auto& stream: owners.streams) {
-      if (stream.evidence.settled) continue;
-      auto id = databasePrefix(stream.evidence.database);
-      if (journals.at(id).term == stream.evidence.term) suffixes.emplace(id, &stream);
-    }
+  using Facets = std::function<kj::Promise<std::vector<Database>>(Object)>;
+  using Cold = std::function<kj::Promise<Baseline>(Database)>;
+
+  // Run independently behind each tenant's startup admission gate. The
+  // caller supplies its complete verified namespace set and keeps the
+  // gate closed until restoreDatabaseSizes succeeds. A failed first open
+  // (including a pending deletion) requires a new walk for this tenant.
+  kj::Promise<std::vector<StartupSize>> measure(std::string tenant, std::set<std::string> namespaces,
+      Measure verify, Facets unmarked, Cold cold) const {
+    KJ_REQUIRE(!tenant.empty());
     std::vector<StartupSize> result;
-    for (auto& [id, saved]: journals) {
-      if (saved.settled || !saved.registered) continue;
-      auto base = co_await verify(saved);
-      if (!base) continue;
-      auto& size = base->size;
-      KJ_REQUIRE(base->space.namespaceId == saved.database.object.namespaceId &&
-          !base->space.tenantId.empty() && size.database == saved.database && size.term == saved.term &&
-          size.through == saved.published && size.charge().has_value(), "unverified startup boundary");
-      if (auto it = suffixes.find(id); it != suffixes.end()) {
-        size = retainedSize(std::move(size), *it->second);
-      } else {
-        KJ_REQUIRE(saved.exposed <= size.through, "missing local image history");
+    for (auto& ns: namespaces) {
+      auto prefix = objectsPrefix(ns);
+      auto it = journals.lower_bound(prefix);
+      while (it != journals.end() && it->first.starts_with(prefix)) {
+        auto object = it->second.saved.database.object;
+        std::set<uint32_t> charged;
+        do {
+          auto& journal = (it++)->second;
+          auto& saved = journal.saved;
+          if (saved.settled || !saved.registered) continue;
+          auto base = co_await verify(saved);
+          if (!base) continue;
+          auto& size = base->size;
+          KJ_REQUIRE(base->space.namespaceId == ns && base->space.tenantId == tenant &&
+              size.database == saved.database && size.term == saved.term &&
+              size.through == saved.published && size.charge().has_value(), "unverified startup boundary");
+          if (journal.suffix) {
+            size = retainedSize(std::move(size), owners.streams.at(*journal.suffix));
+          } else {
+            KJ_REQUIRE(saved.exposed <= size.through, "missing local image history");
+          }
+          charged.insert(size.database.number);
+          result.push_back({tenant, std::move(size)});
+        } while (it != journals.end() && it->second.saved.database.object == object);
+        if (charged.empty()) continue;
+
+        // A sibling measured for quota may never have started a writer
+        // or prepared a journal. First open must verify even a zero size.
+        auto siblings = co_await unmarked(object);
+        siblings.push_back({object, 0});
+        for (auto& db: siblings) {
+          KJ_REQUIRE(db.object == object, "foreign startup sibling");
+          if (charged.contains(db.number)) continue;
+          auto base = co_await cold(db);
+          KJ_REQUIRE(base.space.namespaceId == ns && base.space.tenantId == tenant &&
+              base.size.database == db && base.size.charge().has_value(), "unverified cold sibling");
+          result.push_back({tenant, std::move(base.size)});
+        }
       }
-      result.push_back({base->space.tenantId, std::move(size)});
     }
     co_return result;
   }
@@ -108,13 +146,50 @@ inline void restoreDatabaseSizes(GrowthAccount& account, std::span<const Startup
   }
 }
 
-// Supply current and local on the owner loop. The first-open adapter
-// supplies facets and cold. For an absorbed object restore the same
-// inventory before changing its bindings or starting any of its writers.
+// Keep this receipt on LOG across writer and ownership changes. Capture
+// the verified inventory just before folding an idle object. Retain it
+// for a successful fold only. An accounting slot can contain several
+// objects, so a later measurement cannot identify the old debit.
+class ColdDebit {
+public:
+  using Bytes = std::vector<std::pair<uint32_t, uint64_t>>;
+  ColdDebit(const GrowthAccount& account, Object object, Bytes bytes)
+      : object(std::move(object)), bytes(std::move(bytes)) {
+    uint64_t total = 0;
+    for (auto [number, n]: this->bytes) {
+      KJ_REQUIRE(n <= UINT64_MAX - total);
+      total += n;
+    }
+    KJ_REQUIRE(total && account.objectBytes(this->object) == total, "wrong original debit");
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(ColdDebit);
+
+  void restore(GrowthAccount& account, const Object& id, uint64_t version) {
+    KJ_REQUIRE(id == object && account.restoreAbsorbedObject(object, bytes, version),
+        "unverified cold balance");
+    bytes.clear();
+  }
+  bool pending() const { return !bytes.empty(); }
+
+private:
+  Object object;
+  Bytes bytes;
+};
+
+// The receipt lookup returns only an outstanding debit for this object.
+// The install and deletion paths consume the same receipt synchronously.
 inline ObjectSizeHooks bindGrowth(GrowthAccount& account, ObjectSizeHooks hooks,
-    std::function<bool(const Object&)> absorbed = {}) {
+    std::function<ColdDebit*(const Object&)> absorbed = {}) {
   KJ_REQUIRE(bool(hooks.current) && hooks.local, "missing live size sources");
   hooks.coldVersion = [&account](const std::string& ns) { return account.coldVersion(ns); };
+  hooks.pinDeletion = [&account, absorbed](const Object& object) -> std::shared_ptr<void> {
+    if (auto debit = absorbed ? absorbed(object) : nullptr; debit && debit->pending()) {
+      debit->restore(account, object, account.coldVersion(object.namespaceId));
+    }
+    auto pin = account.pinVerifiedObject(object);
+    KJ_REQUIRE(pin != nullptr, "verify object before deletion");
+    return pin;
+  };
   hooks.install = [&account, local = hooks.local, absorbed = std::move(absorbed)](
       const Object& object, std::string_view tenant, uint64_t version,
       std::map<uint32_t, DatabaseCharge> charges) {
@@ -133,8 +208,8 @@ inline ObjectSizeHooks bindGrowth(GrowthAccount& account, ObjectSizeHooks hooks,
           size.charge() == charges.at(number), "local size changed before installation");
       resident.insert(number);
     }
-    if (absorbed && absorbed(object)) {
-      KJ_REQUIRE(account.restoreAbsorbedObject(object, all, version), "unverified cold balance");
+    if (auto debit = absorbed ? absorbed(object) : nullptr; debit && debit->pending()) {
+      debit->restore(account, object, version);
     } else {
       account.loadVerifiedObject(object, all);
     }

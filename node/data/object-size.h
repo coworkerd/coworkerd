@@ -177,6 +177,7 @@ struct ObjectSizeHooks {
   // Remove the exact resident or evicted charge in the same turn as
   // accepting permanent deletion and local settlement.
   std::function<void(const Database&)> remove = {};
+  std::function<std::shared_ptr<void>(const Object&)> pinDeletion = {};
 };
 
 // One per object on the owner's event loop. Prepare before entering the
@@ -277,6 +278,12 @@ public:
   // Call before the new binding's first reservation, even if it has not
   // reached the registry yet.
   void bindingChanged() { invalidate(); }
+
+  // Retain this through the last settlement, including uncertain replies.
+  std::shared_ptr<void> pinDeletion() const {
+    KJ_REQUIRE(state->authorized());
+    return state->hooks.pinDeletion ? state->hooks.pinDeletion(state->object) : nullptr;
+  }
 
   void deleting(const Database& db) {
     KJ_REQUIRE(db.object == state->object && db.number != 0);

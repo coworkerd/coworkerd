@@ -570,18 +570,101 @@ void startupInventory(kj::WaitScope& wait) {
   bool wrong = true;
   auto measure = [&](OwnerEvidence saved) -> kj::Promise<std::optional<StartupSizes::Baseline>> {
     expect(saved.term == term && saved.database != cold, "obsolete or deleted journal charged");
-    auto n = saved.published;
+    auto n = saved.published + (wrong && saved.database == root);
     return std::optional(StartupSizes::Baseline{space,
-        {saved.database, term, n + 1, n + wrong, page, uint32_t(n)}});
+        {saved.database, term, n + 1, n, page, uint32_t(n)}});
   };
-  rejected([&] { inventory.measure(measure).wait(wait); });
+  auto recover = [&] {
+    return inventory.measure("tenant", {object.namespaceId}, measure,
+        [](Object) -> kj::Promise<std::vector<Database>> { return std::vector{hot}; },
+        [](Database) -> kj::Promise<StartupSizes::Baseline> { KJ_FAIL_REQUIRE("unexpected cold read"); });
+  };
+  rejected([&] { recover().wait(wait); });
   wrong = false;
-  auto rows = inventory.measure(measure).wait(wait);
+  auto rows = recover().wait(wait);
+  GrowthAccount invalid;
+  std::array duplicate{rows.front(), rows.front()};
+  rejected([&] { restoreDatabaseSizes(invalid, duplicate); });
+  expect(!invalid.localTenantBytes("tenant"), "partial duplicate installation");
   GrowthAccount account;
   restoreDatabaseSizes(account, rows);
   expect(rows.size() == 2 && account.localTenantBytes("tenant") == 3 * page &&
       rows.back().size.database == hot && rows.back().size.charge() == DatabaseCharge{page, 8 * page},
       "startup walk missed the published root or charged a record length");
+}
+
+void startupSiblings(kj::WaitScope& wait) {
+  auto path = (std::filesystem::temp_directory_path() / "startup-size-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(path.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(path, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(path.c_str()).append("owner-records"),
+      kj::WriteMode::CREATE);
+  state::NamespaceRegistration space{object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 4, 1};
+  RecoveryJournal journal(*dir, root, term);
+  journal.registered(space);
+  journal.published({root, {File::SMALL_LOG, 1, 1, term}});
+  Fixture f;
+  f.entries = {{cold, false}};
+  auto inventory = StartupSizes::load(path);
+  auto rows = inventory.measure("tenant", {space.namespaceId},
+      [&](OwnerEvidence saved) -> kj::Promise<std::optional<StartupSizes::Baseline>> {
+        expect(saved.database == root, "unexpected journal");
+        return std::optional(StartupSizes::Baseline{space, {root, term, 2, 1, page, 1}});
+      }, f.hooks().facets, [&](Database db) -> kj::Promise<StartupSizes::Baseline> {
+        expect(db == cold, "wrong cold database");
+        return StartupSizes::Baseline{space, {db, {1, 9}, 3, 2, page, 2}};
+      }).wait(wait);
+  GrowthAccount growth;
+  growth.setTenantQuota("tenant", 3 * page);
+  restoreDatabaseSizes(growth, rows);
+  expect(growth.localTenantBytes("tenant") == 3 * page &&
+      std::holds_alternative<Refusal>(growth.hold({unrelated, 0}, page)), "unbilled cold startup sibling");
+  constexpr Term next{1, 9};
+  auto hooks = f.hooks();
+  hooks.current = [](auto& id, Term t, auto tenant) { return id == object && t == Term{1, 9} && tenant == "tenant"; };
+  f.local = {{root, next, 2, 1, page, 1}};
+  hooks.cold = [](Database db, Term t) -> kj::Promise<DatabaseSize> {
+    expect(db == cold && t == Term{1, 9}, "stale startup cut");
+    return DatabaseSize{db, t, 3, 2, page, 2};
+  };
+  ObjectSize current(object, next, "tenant", bindGrowth(growth, std::move(hooks)));
+  current.prepare().wait(wait);
+  expect(current.prepared(root) && growth.databaseBytes(root) == page &&
+      growth.localTenantBytes("tenant") == 3 * page, "fresh term lost or doubled startup usage");
+}
+
+void independentStartup(kj::WaitScope& wait) {
+  StartupSizes inventory;
+  Database other{{std::string(64, 'd'), object.objectId}, 0};
+  for (auto db: {root, other}) {
+    inventory.journals.emplace(databasePrefix(db), StartupSizes::Journal{{db, term, true, 1, 1}});
+  }
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto recover = [&](Database db, std::string tenant) {
+    return inventory.measure(tenant, {db.object.namespaceId},
+        [&, db, tenant](OwnerEvidence saved) -> kj::Promise<std::optional<StartupSizes::Baseline>> {
+          expect(saved.database == db, "verified a different tenant");
+          if (db == root) co_await kj::mv(gate.promise);
+          state::NamespaceRegistration space{db.object.namespaceId, tenant, state::NamespaceRegistration::CLASS, 4, 1};
+          co_return StartupSizes::Baseline{space, {db, term, 2, 1, page, 1}};
+        }, [](Object) -> kj::Promise<std::vector<Database>> { return std::vector<Database>{}; }, {});
+  };
+  GrowthAccount growth;
+  growth.setTenantQuota("A", 2 * page);
+  growth.setTenantQuota("B", 2 * page);
+  auto a = recover(root, "A");
+  expect(!a.poll(wait), "tenant A admitted without verification");
+  auto b = recover(other, "B");
+  expect(b.poll(wait), "tenant B waited on tenant A");
+  auto rows = b.wait(wait);
+  restoreDatabaseSizes(growth, rows);
+  expect(growth.localTenantBytes("B") == page && !growth.localTenantBytes("A") &&
+      std::holds_alternative<std::unique_ptr<GrowthHold>>(growth.hold(other, page)) &&
+      std::holds_alternative<Refusal>(growth.hold(root, page)), "independent tenant gate failed");
+  gate.fulfiller->reject(KJ_EXCEPTION(FAILED, "read failed"));
+  rejected([&] { a.wait(wait); });
+  expect(growth.localTenantBytes("B") == page, "read failure changed another tenant");
 }
 
 void growthBinding(kj::WaitScope& wait) {
@@ -625,26 +708,55 @@ void absorbedBinding(kj::WaitScope& wait) {
   GrowthAccount growth;
   growth.bindNamespace(object.namespaceId, "tenant");
   growth.loadVerifiedObject(object, {{0, 2 * page}, {1, 3 * page}, {2, page}});
+  ColdDebit debit(growth, object, {{0, 2 * page}, {1, 3 * page}, {2, page}});
   growth.absorbIdleColdObjects("tenant");
   expect(growth.absorbedColdTenantBytes("tenant") == 6 * page, "missing cold balance");
   ObjectSize sizes(object, term, "tenant", bindGrowth(growth, f.hooks(),
-      [](const Object& id) { return id == object; }));
-  f.oldPages = 2;
-  rejected([&] { sizes.prepare().wait(wait); });
-  expect(!sizes.prepared(root) && growth.absorbedColdTenantBytes("tenant") == 6 * page,
+      [&](const Object&) { return &debit; }));
+  rejected([&] { debit.restore(growth, object, growth.coldVersion(object.namespaceId) - 1); });
+  expect(debit.pending() && growth.absorbedColdTenantBytes("tenant") == 6 * page,
       "retried uncertain restore as a fresh load");
-  f.cutPages = 1;
+  f.oldPages = 2;
   sizes.prepare().wait(wait);
-  expect(!growth.absorbedColdTenantBytes("tenant") && growth.localTenantBytes("tenant") == 6 * page &&
-      growth.databaseBytes(root) == 2 * page, "absorbed charge was not transferred exactly once");
+  sizes.invalidate();
+  sizes.prepare().wait(wait);
+  expect(!debit.pending() && !growth.absorbedColdTenantBytes("tenant") &&
+      growth.localTenantBytes("tenant") == 7 * page && growth.databaseBytes(root) == 2 * page,
+      "absorbed charge was not transferred exactly once");
+}
+
+void collidingDebits(kj::WaitScope& wait) {
+  GrowthAccount growth;
+  Object first{object.namespaceId, std::string(64, '3')}, second{object.namespaceId, std::string(64, '4')};
+  growth.bindNamespace(object.namespaceId, "tenant");
+  growth.loadVerifiedObject(first, {{0, page}});
+  growth.loadVerifiedObject(second, {{0, 3 * page}});
+  ColdDebit debit(growth, first, {{0, page}});
+  ColdDebit neighbor(growth, second, {{0, 3 * page}});
+  growth.absorbIdleColdObjects("tenant");
+  ObjectSizeHooks hooks;
+  hooks.current = [](auto&, Term, auto) { return true; };
+  hooks.facets = [](Object) -> kj::Promise<std::vector<Database>> { return std::vector<Database>{}; };
+  hooks.local = [](auto&) { return std::vector<DatabaseSize>{}; };
+  hooks.cold = [](Database db, Term t) -> kj::Promise<DatabaseSize> {
+    return DatabaseSize{db, t, 3, 2, page, 2};
+  };
+  ObjectSize sizes(first, term, "tenant", bindGrowth(growth, std::move(hooks),
+      [&](const Object&) { return &debit; }));
+  sizes.prepare().wait(wait);
+  expect(growth.localTenantBytes("tenant") == 5 * page && growth.absorbedColdTenantBytes("tenant") == 3 * page,
+      "reacquisition spent another object's debit");
+  neighbor.restore(growth, second, growth.coldVersion(object.namespaceId));
+  expect(growth.objectBytes(second) == 3 * page, "neighbor could not restore its original balance");
 }
 
 void namespaceCredit(kj::WaitScope& wait) {
   struct Reader: state::NamespaceReader {
     state::NamespaceRegistration known{object.namespaceId, "tenant", state::NamespaceRegistration::CLASS, 4, 1};
-    bool marked = false, gone = false;
+    bool marked = false, gone = false, fail = true;
     kj::Promise<bool> deleted(std::string id) override {
       expect(id == known.namespaceId, "foreign namespace mark");
+      KJ_REQUIRE(!fail, "lost namespace read");
       return marked;
     }
     kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
@@ -666,11 +778,15 @@ void namespaceCredit(kj::WaitScope& wait) {
     growth.reopenEvictedDatabase(root, 2 * page);
     auto gate = kj::newPromiseAndFulfiller<void>();
     unsigned calls = 0;
+    bool failSettlement = true;
     auto release = [&] {
       return releaseNamespaceSizes(growth, reader, reader.known, [&]() -> kj::Promise<void> {
         if (++calls == 1) co_await kj::mv(gate.promise);
+        KJ_REQUIRE(!failSettlement, "lost namespace settlement");
       });
     };
+    rejected([&] { release().wait(wait); });
+    reader.fail = false;
     rejected([&] { release().wait(wait); });
     expect(!calls, "unconfirmed notice settled a live namespace");
     reader.marked = marked;
@@ -679,7 +795,10 @@ void namespaceCredit(kj::WaitScope& wait) {
     expect(!pending.poll(wait) && !growth.available(neighbor).tenantBytesFree,
         "returned quota before final settlement");
     gate.fulfiller->fulfill();
-    pending.wait(wait);
+    rejected([&] { pending.wait(wait); });
+    expect(!growth.available(neighbor).tenantBytesFree, "failed settlement returned quota");
+    failSettlement = false;
+    release().wait(wait);
     release().wait(wait);
     expect(growth.localTenantBytes("tenant") == page && growth.databaseBytes(neighbor) == page &&
         growth.available(neighbor).tenantBytesFree == 9 * page && !growth.absorbedColdTenantBytes("tenant"),
@@ -693,9 +812,12 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   startupInventory(wait);
+  startupSiblings(wait);
+  independentStartup(wait);
   startupCharges(wait);
   growthBinding(wait);
   absorbedBinding(wait);
+  collidingDebits(wait);
   namespaceCredit(wait);
   takeover(wait);
   coldRoot(wait);
