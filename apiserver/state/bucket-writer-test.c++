@@ -3,6 +3,9 @@
 #include "registration-response.h"
 
 template class coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
+template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::getTenant(
+    coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string,
+    coworkerd::control::TenantDay);
 template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::registerTenant(
     coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string);
 
@@ -347,6 +350,66 @@ void lostPost(kj::WaitScope& wait) {
   }
 }
 
+void summary(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  seed(o, "a");
+  seed(o, "aa");
+  auto view = o.revision(1);
+  view.note = "East";
+  view.privateNetwork = true;
+  view.outbound = TenantOutbound{"provider/inspect", "Policy", R"({"zone":"private"})"};
+  view.workers["one"].versions["v1"] = {std::string(64, 'c'), 1};
+  view.workers["one"].versions["v2"] = {std::string(64, 'd'), 1};
+  view.workers["one"].versions["v3"] = {std::string(64, 'e'), 1};
+  view.workers["two"].secrets["NAME"] = {std::string(12, 'a'),
+      {json::base64(std::string(12, 'n')), json::base64(std::string(16, 't')), 1}};
+  view.workers["empty"] = {};
+  o.seed(view);
+  Writer api(o, o.marker, o.local, options(o));
+  api.check().wait(wait);
+  o.events.clear();
+  Caller admin{true}, tenant{false, "a", "key"};
+  unsigned calls = 0;
+  auto usage = [&](std::string id) -> kj::Promise<ApiAnswer> {
+    check(id == "a", "foreign usage lookup");
+    if (++calls == 1) co_return ApiAnswer::ok(R"({"bytes":9007199254740993})");
+    if (calls == 2) failStorage("usage offline");
+    api.stop();
+    co_return ApiAnswer::ok("{}");
+  };
+  check(getTenant(api, tenant, "aa", usage).wait(wait).status == 403 &&
+      getTenant(api, {false, "default", "key"}, "default", usage).wait(wait).status == 403 &&
+      getTenant(api, admin, "bad/id", usage).wait(wait).status == 400 && o.events.empty(),
+      "tenant lookup before scope check");
+  auto own = getTenant(api, tenant, "a", usage).wait(wait);
+  check(own.status == 200 && own.body.find(R"("outbound":{"attached":true})") != std::string::npos &&
+      own.body.find("provider/inspect") == std::string::npos && own.body.find("zone") == std::string::npos &&
+      own.body.find(R"("privateNetwork":true)") != std::string::npos &&
+      own.body.find(R"("counts":{"workers":2,"versions":3,"secrets":1})") != std::string::npos &&
+      own.body.ends_with(R"("usageLast24h":{"bytes":9007199254740993}})"), "wrong scoped summary");
+  auto ownAdmin = getTenant(api, admin, "a", usage).wait(wait);
+  check(ownAdmin.status == 200 && ownAdmin.body.find("provider/inspect") != std::string::npos &&
+      ownAdmin.body.ends_with(R"("usageLast24h":null})") && calls == 2 &&
+      !o.count("list " + tenantIdsPrefix()) && !o.count("list " + manifestsPrefix("aa")),
+      "administrator projection or accounting outage");
+  o.data[dead] = encodeDeletion(TenantDeletion{"a", 1});
+  check(getTenant(api, admin, "a", usage).wait(wait).status == 404 && calls == 2, "served marked tenant");
+  o.data.erase(dead);
+  auto config = options(o);
+  config.readBudget = o.data.at(key(ManifestKey{"a", 1})).size() - 1;
+  Writer small(o, o.marker, o.local, std::move(config));
+  small.check().wait(wait);
+  auto large = getTenant(small, admin, "a", usage).wait(wait);
+  check(large.status == 503 && large.reason.find("read budget") != std::string::npos && calls == 2,
+      "oversized tenant hidden as absent");
+  o.beforeRead = [&](auto k) { if (k == dead) failStorage("mark unavailable"); };
+  auto offline = getTenant(api, admin, "a", usage).wait(wait);
+  check(offline.status == 503 && offline.body.empty() && calls == 2, "failed mark read answered as missing");
+  o.beforeRead = {};
+  auto stopped = getTenant(api, admin, "a", usage).wait(wait);
+  check(stopped.status == 503 && stopped.body.empty() && calls == 3, "summary survived control shutdown");
+}
+
 void sequence(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   seed(o, "a");
@@ -568,6 +631,7 @@ int main() try {
   refusedPost(wait);
   competingPost(wait);
   lostPost(wait);
+  summary(wait);
   sequence(wait);
   claim(wait);
   overlap(wait);

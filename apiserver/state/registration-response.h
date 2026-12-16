@@ -1,7 +1,6 @@
 #pragma once
 
-#include "../control.h"
-#include "bucket-writer.h"
+#include "tenant-response.h"
 
 #include <capnp/message.h>
 
@@ -132,9 +131,7 @@ kj::Promise<ApiAnswer> registerTenant(BucketWriter<Objects>& writer, Caller call
           refused->result == state::Creation::DELETED ? "tenant id permanently deleted" : "tenant already exists");
     }
     auto& created = std::get<PublishedTenant>(result);
-    auto record = tenantApiJson(created.manifest, InventoryAdmin{});
-    record.pop_back();
-    record += R"(,"deletion":null})";
+    auto record = tenantResponseRecord(created.manifest, InventoryAdmin{});
     co_return ApiAnswer::ok(R"({"tenant":)" + record +
         R"(,"revision":)" + json::quote(std::to_string(created.manifest.revision)) +
         R"(,"change":)" + created.changeJson() + "}");
