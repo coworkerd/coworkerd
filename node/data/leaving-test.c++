@@ -91,7 +91,7 @@ struct SharedBucket {
   std::map<std::tuple<std::string, uint32_t, uint64_t>, Start> starts;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> releases;
   std::map<std::string, uint64_t> restartDeadlines;
-  std::set<std::string> retiredNodes;
+  std::set<std::string> retiredNodes, seenRetirements;
   std::set<std::string> deletedNamespaces;
   std::set<std::string> uploadedCommits;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> publishedHints;
@@ -957,13 +957,17 @@ public:
     co_return inserted ? Creation::MATCH : Creation::CONFLICT;
   }
 
-  kj::Promise<Start> createStart(Shard s, uint64_t term, Start desired) override {
+  kj::Promise<std::optional<Start>> createStart(
+      Shard s, uint64_t term, Start desired, CheckOpen checkOpen = {}) override {
     ++createStartCalls;
     timeline.push_back("createStart:" + std::to_string(term));
     if (holdCreateStart) {
       auto paf = kj::newPromiseAndFulfiller<void>();
       heldCreateStarts.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
+    }
+    if (!bucket.starts.contains({s.namespaceId, s.number, term}) && checkOpen && !checkOpen()) {
+      co_return std::nullopt;
     }
     const Start winner = bucket.createStartOnce(s, term, desired);
     if (onAfterCreateStart) onAfterCreateStart();
@@ -1017,7 +1021,12 @@ public:
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
-    co_return bucket.retiredNodes.contains(nodeId);
+    if (!bucket.retiredNodes.contains(nodeId)) co_return false;
+    bucket.seenRetirements.insert(nodeId);
+    co_return true;
+  }
+  bool retirementSeen(const std::string& nodeId) const override {
+    return bucket.seenRetirements.contains(nodeId);
   }
 };
 

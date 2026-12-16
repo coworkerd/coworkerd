@@ -156,7 +156,7 @@ struct Bucket {
   std::map<uint64_t, TermRecord> terms;
   std::map<uint64_t, Start> starts;
   std::set<uint64_t> releases;
-  std::set<std::string> retired;
+  std::set<std::string> retired, seenRetirements;
   bool live = true;
   bool fenced = false;
   std::optional<Release> bogus;
@@ -254,9 +254,11 @@ struct Client: TermStore, OwnerDrain {
     co_return it != bucket.terms.end() && encodeTerm(it->second, FORMAT) == encodeTerm(next, FORMAT)
         ? Creation::MATCH : Creation::CONFLICT;
   }
-  kj::Promise<Start> createStart(Shard shard, uint64_t n, Start start) override {
+  kj::Promise<std::optional<Start>> createStart(
+      Shard shard, uint64_t n, Start start, CheckOpen checkOpen = {}) override {
     co_await step((start == Start::OPEN ? "open" : "void") + std::to_string(n));
     check(checks >= 2 && shard == SHARD && bucket.terms.contains(n), "unguarded start");
+    if (!bucket.starts.contains(n) && checkOpen && !checkOpen()) co_return std::nullopt;
     auto [it, created] = bucket.starts.emplace(n, start);
     if (created && start == Start::OPEN) {
       verifyOpen(n);
@@ -282,7 +284,12 @@ struct Client: TermStore, OwnerDrain {
   kj::Promise<bool> declaredLost(std::string id) override {
     co_await step("retired?" + id);
     if (stalledLookups.contains(id)) co_await kj::Promise<void>(kj::NEVER_DONE);
-    co_return bucket.retired.contains(id);
+    if (!bucket.retired.contains(id)) co_return false;
+    bucket.seenRetirements.insert(id);
+    co_return true;
+  }
+  bool retirementSeen(const std::string& id) const override {
+    return bucket.seenRetirements.contains(id);
   }
   std::optional<PartnerFence> partnerFence(const TermRecord& old) const override {
     auto it = bucket.partnerFences.find(old.number);
@@ -1753,7 +1760,8 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
       if (winner == Start::VOID) readVoid = n;
       co_return winner;
     }
-    kj::Promise<Start> createStart(Shard shard, uint64_t n, Start intent) override {
+    kj::Promise<std::optional<Start>> createStart(
+        Shard shard, uint64_t n, Start intent, CheckOpen checkOpen = {}) override {
       if (intent == Start::OPEN) {
         auto winner = bucket.terms.at(n);
         co_await step("locator");
@@ -1762,7 +1770,7 @@ void locatorBeforeOpen(kj::WaitScope& wait) {
         KJ_REQUIRE(bucket.live && !fenced(winner) && bucket.terms.rbegin()->second == winner,
             "lost eligibility during locator publication");
       }
-      co_return co_await Client::createStart(shard, n, intent);
+      co_return co_await Client::createStart(shard, n, intent, std::move(checkOpen));
     }
   };
   for (bool change : {false, true}) {
@@ -2165,9 +2173,86 @@ struct FinishGates: PagedTermPartners {
   void reply(const std::string& id) { gates.at(id).fulfiller->fulfill(); }
 };
 
+// Two different store handles represent attempts by one successor. Lose A
+// during finish, the last registration read or the adapter's OPEN queue.
+void concurrentRetirement(kj::WaitScope& wait) {
+  auto old = proposal(D, {"a", "b", "c"});
+  auto next = proposal(E, {}, &old);
+  for (std::string pause : {"finish", "active", "open2"}) {
+    Bucket bucket;
+    bucket.seed(old);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause first(bucket, gate, pause, pause == "active" ? 2 : 0);
+    Client second(bucket);
+    FinishGates partners;
+    Replies silent;
+    auto sink = [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; };
+    auto task = takeOver(first, partners, next, {E}, sink);
+    check(!task.poll(wait), "first attempt missed finish");
+    partners.reply("a");
+    check(!task.poll(wait), "opened on A");
+    if (pause != "finish") {
+      partners.reply("b");
+      check(!task.poll(wait) && first.paused, "missed pre-dispatch pause");
+    }
+    bucket.retired.insert("a");
+    auto retry = takeOver(second, silent, next, {E}, {}).wait(wait);
+    check(retry.status == Takeover::WAITING && retry.waitingFor == Strings{"b", "c"} &&
+        retry.retiredPartners.contains("a"), "second attempt missed A's retirement");
+    if (pause == "finish") {
+      partners.reply("b");
+      check(!task.poll(wait) && !bucket.starts.contains(2), "first attempt opened on retired A and B");
+      partners.reply("c");
+      auto result = task.wait(wait);
+      check(result.status == Takeover::OPEN && result.received == 2 && result.retiredPartners.contains("a"),
+          "first attempt did not open on B and C");
+    } else {
+      gate.fulfiller->fulfill();
+      auto result = task.wait(wait);
+      check(result.status == Takeover::WAITING && !bucket.starts.contains(2) &&
+          result.received == 1 && result.required == 2 && result.waitingFor == Strings{"c"} &&
+          result.retiredPartners.contains("a"), "stale quorum during OPEN dispatch");
+    }
+  }
+  // A is enough if the other attempt saw B and C retire while their
+  // lookups and finish calls in this attempt are still outstanding.
+  Bucket bucket;
+  bucket.seed(old);
+  Client first(bucket), second(bucket);
+  first.stalledLookups = {"b", "c"};
+  FinishGates partners;
+  Replies silent;
+  auto task = takeOver(first, partners, next, {E},
+      [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; });
+  check(!task.poll(wait), "missing silent partners");
+  bucket.retired = {"b", "c"};
+  auto retry = takeOver(second, silent, next, {E}, {}).wait(wait);
+  check(retry.status == Takeover::WAITING && retry.required == 1, "second attempt did not wait for A");
+  partners.reply("a");
+  check(task.poll(wait) && task.wait(wait).status == Takeover::OPEN,
+      "waited for partners the successor knows have retired");
+}
+
 void retirementOrders(kj::WaitScope& wait) {
   auto old = proposal(D, {"a", "b", "c"});
   auto next = proposal(E, {}, &old);
+  {
+    auto unanimous = old;
+    unanimous.confirmations = 3;
+    Bucket bucket;
+    bucket.seed(unanimous);
+    bucket.retired.insert("b");
+    Client client(bucket);
+    FinishGates partners;
+    auto task = takeOver(client, partners, next, {E},
+        [](Shard, Term, std::vector<Database>) -> kj::Promise<void> { return kj::READY_NOW; });
+    check(!task.poll(wait), "retirement alone opened a unanimous term");
+    partners.reply("a");
+    check(task.poll(wait), "did not use the recorded three confirmations");
+    auto result = task.wait(wait);
+    check(result.status == Takeover::OPEN && result.required == 1 && result.received == 1 &&
+        result.retiredPartners.contains("b"), "wrong unanimous recovery count");
+  }
   for (bool retireA : {false, true}) {
     for (bool answerFirst : {false, true}) {
       Bucket bucket;
@@ -3092,6 +3177,7 @@ int main() {
     retryAfterChange(wait);
     delayed(wait);
     retirementOrders(wait);
+    concurrentRetirement(wait);
     retirementRace(wait);
     partialEvidence(wait);
     retiredSuccessor(wait);

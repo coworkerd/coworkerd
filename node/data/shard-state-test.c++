@@ -2365,6 +2365,42 @@ void testRetiredPartnerWait(kj::WaitScope& ws) {
   expectInvalidArg([&] {
     (void)waiting(old, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"a", "b", "c"}, {"other"}});
   }, "unrelated retirement cannot change the previous term");
+  {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    const Shard other{NS1, 8};
+    auto y = makeTerm(other, 1, "lost", 1, {"a", "b", "c"}, 2);
+    tracker.observeTakeover(old, initial);
+    tracker.observeTakeover(y, initial);
+    check(tracker.recordPartnerAnswer(other, 2, "a", true), "missing answer on Y");
+    tracker.observeTakeover(old, {Takeover::WAITING, 2, 1, 2, 0, {"b", "c"}, {"a"}});
+    check(tracker.waitingFor(other) == WaitingShard{other, 2, 1, 2, 0, {"b", "c"}},
+        "retired A still counted on Y");
+    tracker.observeTakeover(y, initial);
+    check(!tracker.recordPartnerAnswer(other, 2, "a", true) &&
+        tracker.recordPartnerAnswer(other, 2, "b", true) && !tracker.readyToOpen(other, 2),
+        "B opened Y without C");
+    verifyTrackerStatusMatches(tracker, {{shard, 2, 1, 2, 0, {"b", "c"}}, {other, 2, 1, 2, 1, {"c"}}});
+  }
+  {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    tracker.observeTakeover(old, initial);
+    check(tracker.recordPartnerAnswer(shard, 2, "a", true) &&
+        tracker.recordPartnerAnswer(shard, 2, "b", true) && tracker.readyToOpen(shard, 2),
+        "A and B should reach quorum");
+    check(tracker.applyVerifiedRetirement(store, "a").wait(ws) && !tracker.readyToOpen(shard, 2) &&
+        !tracker.recordPartnerAnswer(shard, 2, "a", true) && !tracker.markOpened(shard, 2),
+        "retiring A failed to revoke readiness");
+    verifyTrackerStatusMatches(tracker, {{shard, 2, 1, 2, 1, {"c"}}});
+    check(tracker.recordPartnerAnswer(shard, 2, "c", true) && tracker.readyToOpen(shard, 2),
+        "C did not restore readiness");
+  }
+  {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    tracker.observeTakeover(old, {Takeover::WAITING, 2, 1, 0, 0, {}, {"a", "b", "c"}});
+    auto held = tracker.checkRequest(shard);
+    check(tracker.readyToOpen(shard, 2) && held.httpStatus == 503 && !held.writesAllowed &&
+        held.wait == WaitingShard{shard, 2, 1, 0, 0, {}}, "zero-of-zero wait bypassed OPEN");
+  }
   for (bool fromRecovery : {false, true}) {
     auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
     tracker.observeTakeover(old, initial);

@@ -458,6 +458,7 @@ private:
   bool retiredSelf = false;
   bool departing = false;
   std::set<std::string> deletedNamespaces;
+  void observeRetirement(const std::string& nodeId);
   std::map<Shard, Entry, ShardLess> pending;
   std::map<Shard, uint64_t, ShardLess> opened;
   std::map<Shard, uint64_t, ShardLess> highestTerm;

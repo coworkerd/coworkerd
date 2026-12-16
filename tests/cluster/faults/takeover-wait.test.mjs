@@ -55,9 +55,17 @@ test('opening and both waiting views count only live finish answers', () => {
           checkOpening(attempt);
         } else {
           assert.throws(() => checkOpening(attempt), /uncovered/);
-          const status = { ...view, requiredAnswers, receivedAnswers, missingPartners: subset(~(loss | replies)) };
-          checkWaiting({ ...waiting, old: term, candidate: successor, completed, retired, status,
-            response: { ...response, body: { ...response.body, ...status } } });
+        }
+        // Hold OPEN even after quorum. Both views must still deny writes.
+        const status = { ...view, requiredAnswers, receivedAnswers, missingPartners: subset(~(loss | replies)) };
+        const held = { ...waiting, old: term, candidate: successor, completed, retired, status,
+          response: { ...response, body: { ...response.body, ...status } } };
+        checkWaiting(held);
+        if (loss === 7 && replies === 0) {
+          assert.throws(() => checkWaiting({ ...held, status: { ...status, requiredAnswers: 1 } }),
+            assert.AssertionError);
+          assert.throws(() => checkWaiting({ ...held, response: { ...held.response,
+            body: { ...held.response.body, receivedAnswers: 1 } } }), assert.AssertionError);
         }
       }
     }

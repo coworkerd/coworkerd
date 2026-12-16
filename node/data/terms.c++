@@ -524,6 +524,7 @@ kj::Promise<std::optional<TermRecord>> lastOpened(TermStore& store, TermRecord c
     KJ_REQUIRE(old.has_value() && follows(cursor, *old), "missing or inconsistent shard term");
     validate(*old);
     auto winner = co_await store.createStart(cursor.shard, old->number, Start::VOID);
+    KJ_REQUIRE(winner.has_value(), "undecided VOID");
     if (winner == Start::OPEN) co_return old;
     cursor = std::move(*old);
   }
@@ -552,27 +553,39 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
   Ids pending(old.partners.begin(), old.partners.end());
   Ids peers = pending, lookups = pending;
   auto done = kj::newPromiseAndFulfiller<void>();
-  auto report = [&](const std::string& id, bool complete, bool retirement) {
-    if (retirement && complete && id == next.owner.nodeId) {
-      result.status = Takeover::SUPERSEDED;
-    } else if (complete) {
-      if (retirement) {
-        result.retiredPartners.insert(id);
-        result.required = answersNeeded(original, static_cast<uint32_t>(result.retiredPartners.size()));
-      }
-      pending.erase(id);
-      result.received = original.partners - static_cast<uint32_t>(result.retiredPartners.size() + pending.size());
-      // A stalled counterpart need not hold up OPEN or WAITING.
-      peers.erase(id);
-      lookups.erase(id);
-    } else {
-      (retirement ? lookups : peers).erase(id);
+  auto resolve = [&](const std::string& id, bool retired) {
+    if (retired) {
+      if (id == next.owner.nodeId) result.status = Takeover::SUPERSEDED;
+      result.retiredPartners.insert(id);
+      result.required = answersNeeded(original, static_cast<uint32_t>(result.retiredPartners.size()));
     }
-    if (result.status == Takeover::SUPERSEDED || result.received >= result.required ||
-        (peers.empty() && lookups.empty())) {
-      if (done.fulfiller->isWaiting()) done.fulfiller->fulfill();
+    pending.erase(id);
+    peers.erase(id);
+    lookups.erase(id);
+    result.received = original.partners - static_cast<uint32_t>(result.retiredPartners.size() + pending.size());
+  };
+  auto refresh = [&] {
+    for (auto& id : old.partners) {
+      if (store.retirementSeen(id) && !result.retiredPartners.contains(id)) resolve(id, true);
     }
   };
+  auto finished = [&] {
+    return result.status == Takeover::SUPERSEDED || result.received >= result.required ||
+        (peers.empty() && lookups.empty());
+  };
+  auto report = [&](const std::string& id, bool complete, bool retirement) {
+    if (complete) resolve(id, retirement);
+    else (retirement ? lookups : peers).erase(id);
+    // Another attempt may have invalidated one of our earlier answers.
+    // Keep outstanding finish requests alive if we now need another.
+    // A new live answer may also suffice after other partners retired.
+    if ((finished() || (complete && !retirement)) && done.fulfiller->isWaiting()) {
+      refresh();
+      if (finished()) done.fulfiller->fulfill();
+    }
+  };
+  refresh();
+  if (finished()) co_return;
   kj::Vector<kj::Promise<void>> requests;
   for (auto& id : old.partners) {
     requests.add(store.declaredLost(id).then([&report, id](bool retired) {
@@ -592,9 +605,27 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
 // this is still the live, unreleased highest term. A local drain can race
 // even the last store read, so the synchronous fence is checked last.
 kj::Promise<Takeover> finishClaim(TermStore& store, const TermRecord& next, Takeover result,
-    std::optional<Start> existing) {
-  if (!existing && result.received >= result.required && !store.fenced(next)) {
-    existing = co_await store.createStart(next.shard, next.number, Start::OPEN);
+    std::optional<Start> existing, const TermRecord* previous = nullptr) {
+  // The final active read and the adapter's locator check can each yield
+  // to another attempt. Filter the original answers again before dispatch.
+  auto refreshAnswers = [&] {
+    if (previous && !previous->partners.empty() && result.required) {
+      for (const auto& id : previous->partners) {
+        if (store.retirementSeen(id)) result.retiredPartners.insert(id);
+      }
+      std::erase_if(result.waitingFor, [&](const auto& id) { return result.retiredPartners.contains(id); });
+      auto count = static_cast<uint32_t>(previous->partners.size());
+      auto retired = static_cast<uint32_t>(result.retiredPartners.size());
+      result.required = answersNeeded({count, previous->confirmations}, retired);
+      result.received = count - retired - static_cast<uint32_t>(result.waitingFor.size());
+    }
+  };
+  auto checkOpen = [&] {
+    refreshAnswers();
+    return result.received >= result.required && !store.fenced(next);
+  };
+  if (!existing && checkOpen()) {
+    existing = co_await store.createStart(next.shard, next.number, Start::OPEN, checkOpen);
   }
   // A simultaneous attempt can finish the same proposal during our wait.
   if (!existing && result.received < result.required) existing = co_await store.start(next.shard, next.number);
@@ -607,7 +638,8 @@ kj::Promise<Takeover> finishClaim(TermStore& store, const TermRecord& next, Take
   } else {
     result.status = existing == Start::OPEN ? Takeover::OPEN : Takeover::WAITING;
   }
-  if (result.status != Takeover::WAITING) result.waitingFor.clear();
+  if (result.status == Takeover::WAITING) refreshAnswers();
+  else result.waitingFor.clear();
   co_return result;
 }
 }  // namespace
@@ -656,7 +688,8 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
   if (auto start = co_await store.start(next.shard, next.number)) {
     co_return co_await finishClaim(store, next, std::move(result), start);
   }
-  if (auto old = co_await lastOpened(store, next)) {
+  auto old = co_await lastOpened(store, next);
+  if (old) {
     co_await recover(store, partners, next, *old, std::move(markDue), uploadedSoleTerm, result);
     if (result.status == Takeover::SUPERSEDED) co_return result;
   }
@@ -665,7 +698,7 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
     result.waitingFor.clear();
     co_return result;
   }
-  co_return co_await finishClaim(store, next, std::move(result), {});
+  co_return co_await finishClaim(store, next, std::move(result), {}, old ? &*old : nullptr);
 }
 
 kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRecord old, TermRecord next,

@@ -548,7 +548,10 @@ std::optional<WaitingShard> waiting(const TermRecord& previous, const Takeover& 
   }
 
   const uint32_t answered = static_cast<uint32_t>(holders.size() - missing.size());
-  requireArg(answered < required, "waiting takeover lacks enough missing partners from previous term");
+  // A retirement during the last read can satisfy the threshold while
+  // OPEN is still absent. In that case require an exact live view.
+  requireArg(answered < required || (takeover.received == answered && missing.size() == waitingSet.size()),
+      "waiting at quorum requires exact missing partners");
   requireArg(takeover.received >= answered, "takeover waitingFor omitted missing partners from previous term");
   // Never credit unrelated partner answers above recorded holders who answered.
   return WaitingShard{previous.shard, takeover.candidate, previous.number, required, answered, std::move(missing)};
@@ -1614,6 +1617,19 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     requireArg(takeover.lastOpen == 0, "first-term takeover must have lastOpen == 0");
   }
 
+  // A delayed result may be stale for this term but its verified
+  // retirements still apply to every pending shard on the node.
+  auto wait = waiting(previous, takeover);
+  if (!takeover.retiredPartners.empty()) {
+    requireArg(takeover.lastOpen == previous.number, "retirement for unrelated previous term");
+    for (const auto& id : takeover.retiredPartners) {
+      requireArg(std::ranges::find(previous.partners, id) != previous.partners.end(),
+          "retired partner not in previous term");
+    }
+    for (const auto& id : takeover.retiredPartners) observeRetirement(id);
+    if (retiredSelf) return std::nullopt;
+  }
+
   auto clearedIt = clearedThrough.find(shard);
   if (clearedIt != clearedThrough.end() && takeover.candidate <= clearedIt->second) {
     // Ignore stale takeover results for an already superseded or cleared term.
@@ -1628,8 +1644,7 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
       ? takeover.candidate
       : std::max(highIt->second, takeover.candidate);
 
-  if (takeover.status == Takeover::WAITING) {
-    auto wait = waiting(previous, takeover);
+  if (wait) {
     if (auto openIt = opened.find(shard); openIt != opened.end() && openIt->second >= wait->candidate) {
       return std::nullopt;
     }
@@ -1642,9 +1657,9 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
       entry.required = wait->required;
       entry.soleHolder = previous.partners.empty();
       entry.holders = expectedHoldersFor(previous);
+      for (const auto& id : takeover.retiredPartners) entry.retire(id);
     }
     // An older update cannot restore a retired partner or discard a live answer.
-    for (const auto& id : takeover.retiredPartners) entry.retire(id);
     for (const auto& holder : entry.holders) {
       if (std::find(wait->missing.begin(), wait->missing.end(), holder) == wait->missing.end()) {
         entry.countOnce(holder);
@@ -1707,18 +1722,19 @@ kj::Promise<bool> ShardWaitTracker::applyVerifiedRetirement(
   validateNodeId(nodeId);
   if (!(co_await store.retired(nodeId))) co_return false;
 
+  observeRetirement(nodeId);
+  co_return true;
+}
+
+void ShardWaitTracker::observeRetirement(const std::string& nodeId) {
   if (nodeId == localId) {
     retiredSelf = true;
     pending.clear();
     opened.clear();
-    co_return true;
+    return;
   }
-  if (!recovered || retiredSelf || departing) co_return true;
-
-  for (auto& [shard, entry] : pending) {
-    entry.retire(nodeId);
-  }
-  co_return true;
+  if (!recovered || retiredSelf || departing) return;
+  for (auto& [shard, entry] : pending) entry.retire(nodeId);
 }
 
 bool ShardWaitTracker::readyToOpen(const Shard& shard, uint64_t candidateTerm) const {

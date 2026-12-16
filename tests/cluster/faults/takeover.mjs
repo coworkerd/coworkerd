@@ -105,7 +105,7 @@ export function checkWaiting({ old, candidate, completed, retired = [], status, 
   const lost = new Set(retired);
   const holders = old.partners.length ? old.partners.filter(node => !lost.has(node)) : [old.owner];
   const missing = holders.filter(node => !completed.has(node)).sort();
-  assert.ok(!covers(old, completed, lost), 'already enough answers');
+  // Quorum permits OPEN. Until OPEN wins, even zero of zero is a wait.
   for (const view of [status, response.body]) {
     assert.equal(view.namespaceId, old.namespaceId);
     assert.equal(view.shard, old.shard);
