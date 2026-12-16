@@ -182,8 +182,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
         (!selected.snapshot || selected.snapshot->term <= job.term) &&
         std::ranges::all_of(selected.logs, [&](const File& file) { return file.term <= job.term; }),
         "missing or superseded owner cut");
-    auto file = stage({}, directory);
-    auto history = stageHistory(capture, job.db, objects, *file, io.waitScope, live);
+    auto history = verifyPriorHistory(capture, job.db, objects, io.waitScope, live);
     reply->prior = std::make_shared<const PriorHistory>(PriorHistory{std::move(history), std::move(capture.objects)});
     return reply;
   }

@@ -4,7 +4,10 @@
 #include <kj/compat/http.h>
 #include <kj/thread.h>
 
+#include <csignal>
 #include <map>
+#include <random>
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace {
@@ -25,8 +28,11 @@ struct Bucket final: kj::HttpService {
   unsigned lists = 0, heads = 0, reads = 0, puts = 0;
   unsigned omitOnList = 0;
   std::string noSize, noTag;
-  unsigned hideThrough = 0;
+  bool delay = false;
+  unsigned publishAfter = 0, misses = 0, probes = 0;
+  std::map<std::string, std::string> pending;
   std::vector<uint64_t> hints;
+  std::function<void()> duringReplay;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& input, Response& response) override {
@@ -34,12 +40,19 @@ struct Bucket final: kj::HttpService {
     kj::HttpHeaders out(table);
     if (path.contains("list-type=2")) {
       KJ_REQUIRE(method == kj::HttpMethod::GET && path.contains("prefix=do%2F"));
-      bool visible = lists >= visibility.size() || visibility[lists];
-      ++lists;
+      // A missing HEAD is confirmed with an exact-name LIST.
+      bool probe = misses > probes;
+      if (probe) {
+        KJ_REQUIRE(path.contains("max-keys=1") && !path.contains("max-keys=1000"));
+        ++probes;
+      } else {
+        ++lists;
+      }
+      bool visible = lists > visibility.size() || visibility[lists - 1];
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (auto& [name, value]: files) {
         if (!visible && name == key(first)) continue;
-        if (lists <= hideThrough && name != key(first) && name != key(cut)) continue;
+        if (probe) continue;
         xml += "<Contents><Key>" + name + "</Key><LastModified>2026-03-01T12:34:00.987Z</LastModified>";
         if (lists != omitOnList || name != noSize) {
           xml += "<Size>" + std::to_string(value.size()) + "</Size>";
@@ -48,6 +61,7 @@ struct Bucket final: kj::HttpService {
         xml += "</Contents>";
       }
       xml += "</ListBucketResult>";
+      if (!probe && publishAfter == lists) files.merge(pending);
       auto output = response.send(200, "OK", out, xml.size());
       co_await output->write(kj::arrayPtr(xml.data(), xml.size()).asBytes());
       co_return;
@@ -55,15 +69,22 @@ struct Bucket final: kj::HttpService {
     if (auto query = path.find('?'); query != std::string::npos) path.resize(query);
     KJ_REQUIRE(path.starts_with("/unit/"));
     if (method == kj::HttpMethod::PUT) {
+      ++puts;
       auto name = path.substr(6);
       auto body = co_await input.readAllBytes();
       auto id = std::get<FileKey>(*parseKey(name));
       KJ_REQUIRE(!files.contains(name) && id.database == db && id.file.term == term &&
           id.file.kind == File::SMALL_LOG && !hints.empty() && hints.back() >= id.file.end,
           "repeated upload or missing hint");
-      ++puts;
-      files.emplace(name, std::string(reinterpret_cast<const char*>(body.begin()), body.size()));
+      auto& destination = delay ? pending : files;
+      destination.emplace(name, std::string(reinterpret_cast<const char*>(body.begin()), body.size()));
+      if (delay) kj::throwFatalException(KJ_EXCEPTION(DISCONNECTED, "lost PUT response"));
       response.send(200, "OK", out, uint64_t(0));
+      co_return;
+    }
+    if (method == kj::HttpMethod::HEAD && pending.contains(path.substr(6))) {
+      ++misses;
+      response.send(404, "Not Found", out, uint64_t(0));
       co_return;
     }
     const auto& bytes = files.at(path.substr(6));
@@ -83,6 +104,7 @@ struct Bucket final: kj::HttpService {
     auto end = std::stoull(range.substr(range.find('-') + 1));
     KJ_REQUIRE(range.starts_with("bytes=") && end >= start && end < bytes.size());
     if (!start) ++reads;
+    if (start >= 128 * 1024 && duringReplay) std::exchange(duringReplay, {})();
     out.set(kj::HttpHeaderId::CONTENT_RANGE, kj::str("bytes ", start, "-", end, "/", bytes.size()));
     auto output = response.send(206, "Partial Content", out, end - start + 1);
     co_await output->write(kj::arrayPtr(bytes.data() + start, end - start + 1).asBytes());
@@ -108,14 +130,14 @@ struct Fixture {
     config.max503Retries = 0;
   }
 
-  kj::Promise<std::shared_ptr<const PriorHistory>> capture() {
+  kj::Promise<std::shared_ptr<const PriorHistory>> capture(
+      std::filesystem::path stack = std::filesystem::temp_directory_path()) {
     ReplayJob job{db, term, *epoch, epoch, attempt};
     job.prior = true;
     auto pair = kj::newPromiseAndCrossThreadFulfiller<std::shared_ptr<const ReplayReply>>();
-    kj::Thread worker([job, config = config, done = kj::mv(pair.fulfiller)]() mutable {
+    kj::Thread worker([job, config = config, stack = std::move(stack), done = kj::mv(pair.fulfiller)]() mutable {
       try {
-        done->fulfill(replayDatabase(job, std::move(config), std::filesystem::temp_directory_path(),
-            [] { return true; }));
+        done->fulfill(replayDatabase(job, std::move(config), stack, [] { return true; }));
       } catch (...) {
         done->reject(kj::getCaughtExceptionAsKj());
       }
@@ -124,6 +146,54 @@ struct Fixture {
     co_return reply->prior;
   }
 };
+
+void boundedReplay(kj::AsyncIoContext& io) {
+  Fixture f(io);
+  auto temp = (std::filesystem::temp_directory_path() / "owner-replay-XXXXXX").string();
+  KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
+  auto fs = kj::newDiskFilesystem();
+  auto path = fs->getCurrentPath().evalNative(temp.c_str()).eval("owner-records");
+  auto dir = fs->getRoot().openSubdir(path, kj::WriteMode::CREATE);
+  Database other{{std::string(64, 'e'), db.object.objectId}, 0};
+  state::NamespaceRegistration space{other.object.namespaceId, "other", state::NamespaceRegistration::CLASS, 1, 1};
+  RecoveryJournal(*dir, other, term).registered(space);
+  OwnerFiles writer(*dir, other, term, 0);
+  std::string page(4096, 0);
+  std::mt19937 noise(71);
+  for (auto& byte: page) byte = char(noise());
+  auto pages = [&](const ltx::Page& visit) {
+    for (uint32_t n = 1; n <= 128; ++n) visit(n, page);
+  };
+  auto sum = ltx::databaseChecksum(4096, ltx::buildSidecar(4096, 128, pages).checksums);
+  auto format = ltx::codec().outputFormat();
+  ltx::codec().write({format.version, format.flags, 4096, 128, 1, 1, 0, 1000}, sum, pages,
+      [&](auto bytes) { f.bucket.files[key(first)] += bytes; });
+
+  KJ_REQUIRE(f.bucket.files.at(key(first)).size() > 384 * 1024, "fixture needs multiple ranges");
+  // Scale the 512:384 case down to KiB. Refuse a large temporary
+  // file in this process without consuming the host's free space.
+  struct rlimit original;
+  KJ_SYSCALL(getrlimit(RLIMIT_FSIZE, &original));
+  auto limit = original;
+  limit.rlim_cur = 384 * 1024;
+  auto handler = std::signal(SIGXFSZ, SIG_IGN);
+  KJ_REQUIRE(handler != SIG_ERR);
+  KJ_DEFER(std::signal(SIGXFSZ, handler));
+  KJ_SYSCALL(setrlimit(RLIMIT_FSIZE, &limit));
+  KJ_DEFER(KJ_SYSCALL(setrlimit(RLIMIT_FSIZE, &original)));
+  f.bucket.duringReplay = [&] {
+    // Hold a range response on the HTTP loop while a different tenant
+    // flushes on the same stack. The recovery worker is still reading.
+    std::string frame(536, 0);
+    frame[3] = frame[7] = 1;
+    writer.append({other, 0, term, 1, 0, 1, {1001, 512, frame}});
+  };
+  auto history = f.capture(temp).wait(io.waitScope);
+  KJ_REQUIRE(writer.read(1).has_value() && writer.evidence().exposed == 1 &&
+      history->history.checksum() == sum && history->history.boundary()->pageCount == 128,
+      "retained replay blocked a neighbouring flush");
+}
 
 void movingListing(kj::AsyncIoContext& io) {
   Fixture f(io);
@@ -209,7 +279,7 @@ std::shared_ptr<const PriorHistory> fullPlan(const Bucket& bucket, unsigned& rea
       std::get<VerifiedHistory>(std::move(selected)), std::move(listing)});
 }
 
-enum class Case { PACK, SPLIT, WINDOW, RETRY, MISMATCH, LAST_SLOT };
+enum class Case { PACK, SPLIT, REWRITE, DISTINCT, RETRY, LONGER, MISMATCH, LAST_SLOT };
 
 void recover(kj::AsyncIoContext& io, Case which) {
   Fixture f(io);
@@ -226,7 +296,8 @@ void recover(kj::AsyncIoContext& io, Case which) {
   OwnerFiles records(*dir, db, term, 0);
   journal.registered(space);
   const uint64_t base = which == Case::LAST_SLOT ? MAX_PLANNING_RECORDS - 1 : 1;
-  const uint64_t end = base + (which == Case::LAST_SLOT ? 2 : 4);
+  const uint64_t end = base + (which == Case::LAST_SLOT ? 3 :
+      (which == Case::LONGER || which == Case::DISTINCT ? 2 : 4));
   journal.published({db, {File::SMALL_LOG, 1, base, term}});
   std::string initial(512, 'a');
   auto pre = sumOf(initial);
@@ -238,12 +309,19 @@ void recover(kj::AsyncIoContext& io, Case which) {
   }
   auto sample = [](uint64_t number) { return int64_t(1000 + 7 * number); };
   uint64_t total = 0;
+  std::mt19937 noise(19);
+  std::vector<uint64_t> sums;
   for (uint64_t n = base + 1; n <= end; ++n) {
     uint32_t size = which == Case::SPLIT && n > base + 2 ? 1024 : 512;
     std::string page(size, char('a' + n - base));
     auto post = sumOf(page);
     std::string frame(24, 0);
-    frame[3] = frame[7] = 1;
+    if (which == Case::DISTINCT) {
+      for (auto& byte: page) byte = char(noise());
+      sums.push_back(ltx::pageChecksum(n - base, page));
+      post = ltx::databaseChecksum(size, sums);
+    }
+    frame[3] = frame[7] = which == Case::DISTINCT ? n - base : 1;
     frame += page;
     total += ownerRecordBytes(frame.size());
     records.append({db, 0, term, n, pre, post, {sample(n), size, frame, n == end ? 0 : n}});
@@ -270,8 +348,9 @@ void recover(kj::AsyncIoContext& io, Case which) {
     }, {}};
   ObjectStore objects(f.config, io.provider->getNetwork(), io.provider->getTimer());
   auto store = makeUploadStore(objects, "unit");
-  bool loseSave = which == Case::RETRY;
-  unsigned captures = 0;
+  bool loseSave = which == Case::RETRY || which == Case::LONGER;
+  unsigned captures = 0, exposures = 0;
+  std::weak_ptr<const OwnerFileReply> borrowed;
   RetainedOwner worker{*budget, *store, {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20},
     [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
       OwnerFileJob job{*f.epoch, f.epoch, space, db, term, 0, action};
@@ -280,14 +359,24 @@ void recover(kj::AsyncIoContext& io, Case which) {
         loseSave = false;
         KJ_FAIL_REQUIRE("interrupted trim");
       }
+      co_await kj::yield();
       auto result = job.run(temp);
       job.verify(result);
-      return std::make_shared<const OwnerFileReply>(std::move(result));
+      auto reply = std::make_shared<const OwnerFileReply>(std::move(result));
+      if (auto get = std::get_if<RetainedCommit>(&action)) {
+        if (get->expose) {
+          ++exposures;
+        } else {
+          KJ_REQUIRE(borrowed.expired(), "kept previous WAL frames");
+          borrowed = reply;
+        }
+      }
+      co_return reply;
     },
     [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
       ++captures;
       if (which == Case::LAST_SLOT) co_return fullPlan(bucket, bucket.reads);
-      if ((which == Case::MISMATCH && captures == 2) || (which == Case::RETRY && captures == 4)) {
+      if ((which == Case::MISMATCH && captures == 2) || (which == Case::RETRY && captures == 3)) {
         // A self-consistent LTX can still describe another owner image.
         auto& body = bucket.files.at(key(FileKey{db, {File::SMALL_LOG, 2, end, term}}));
         auto original = std::exchange(body, {});
@@ -306,25 +395,40 @@ void recover(kj::AsyncIoContext& io, Case which) {
       bucket.hints.push_back(hint.commit);
       return kj::READY_NOW;
     }, [] { return true; }};
-  if (which == Case::WINDOW) worker.policy.singleRequestBytes = 1024;
+  if (which == Case::REWRITE || which == Case::DISTINCT) worker.policy.singleRequestBytes = 1024;
   if (which == Case::LAST_SLOT) worker.policy.singleRequestBytes = 696;
   auto run = [&] { worker.recover(stream, saved, frozen).wait(wait); };
   auto blocked = [&] {
     KJ_REQUIRE(kj::runCatchingExceptions(run) != kj::none && records.read(end).has_value() &&
         !budget->reserve(db, term, 1), "returned credit without durable proof");
   };
-  if (which == Case::RETRY) {
-    // Two scans before upload and two missing the PUT. On retry
-    // the new log arrives between scans five and six (A/B/B).
-    bucket.hideThrough = 5;
+  if (which == Case::RETRY || which == Case::LONGER) {
+    bucket.delay = true;
     blocked();
-    KJ_REQUIRE(journal.read().published == base && bucket.puts == 1 && loseSave, "trusted PUT reply");
-    blocked();
-    KJ_REQUIRE(bucket.lists == 7 && bucket.puts == 1 && !loseSave && journal.read().published == end,
-        "missed late publication on settlement retry");
-    // The journal is ahead of the refund. Even here, a different
-    // replayed image cannot spend the original term's startup charge.
-    blocked();
+    KJ_REQUIRE(journal.read().published == base && bucket.puts == 1 && bucket.pending.size() == 1 &&
+        bucket.misses == 1 && bucket.probes == 1 && captures == 1 && loseSave, "missing initial probe");
+    if (which == Case::RETRY) {
+      // The first listing of the next attempt races the pending create.
+      bucket.publishAfter = bucket.lists + 1;
+      blocked();
+      KJ_REQUIRE(bucket.lists == 5 && bucket.puts == 1 && !loseSave && journal.read().published == end,
+          "missed late publication on settlement retry");
+      // Even after the journal advanced, a different replayed image
+      // cannot spend the original term's startup charge.
+      blocked();
+    } else {
+      // The old single-commit create wins the first race. Lose the
+      // trim reply, then let the wider upload win the next selection.
+      auto shorter = key(FileKey{db, {File::SMALL_LOG, 2, 2, term}});
+      std::string second(512, 'b');
+      ltx::codec().write({format.version, format.flags, 512, 1, 2, 2, sumOf(initial), sample(2)},
+          sumOf(second), [&](const ltx::Page& visit) { visit(1, second); },
+          [&](auto bytes) { bucket.files[shorter] += bytes; });
+      blocked();
+      KJ_REQUIRE(!loseSave && journal.read().published == 2 && records.read(2).has_value() &&
+          bucket.pending.size() == 1, "missed shorter publication");
+      bucket.files.merge(bucket.pending);
+    }
   }
   if (which == Case::MISMATCH) {
     blocked();
@@ -334,7 +438,8 @@ void recover(kj::AsyncIoContext& io, Case which) {
   frozen.verify(old).wait(wait);
   KJ_REQUIRE(journal.read().published == end && !records.read(base + 1) && !records.read(end) &&
       budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
-  auto logs = which == Case::SPLIT || which == Case::WINDOW ? 2u : 1u;
+  KJ_REQUIRE(borrowed.expired() && exposures == end - base, "repeated exposure during split");
+  auto logs = which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
   KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == end - base, "lost upload batching");
   for (auto& [name, bytes]: bucket.files) {
     if (name == key(cut) || name == key(first)) continue;
@@ -344,7 +449,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
     }, [](auto, auto) {});
     KJ_REQUIRE(encoded.header.timestampMs == sample(log.file.end), "resampled retained commit");
   }
-  if (which != Case::RETRY && which != Case::MISMATCH) {
+  if (which != Case::RETRY && which != Case::LONGER && which != Case::MISMATCH) {
     KJ_REQUIRE(captures == 2 && bucket.reads == 2 * base + logs, "replayed prefix per commit");
   }
 }
@@ -353,8 +458,10 @@ void recover(kj::AsyncIoContext& io, Case which) {
 
 int main() {
   auto io = kj::setupAsyncIo();
+  boundedReplay(io);
   movingListing(io);
-  for (auto which: {Case::PACK, Case::SPLIT, Case::WINDOW, Case::RETRY, Case::MISMATCH, Case::LAST_SLOT}) {
+  for (auto which: {Case::PACK, Case::SPLIT, Case::LAST_SLOT, Case::REWRITE, Case::DISTINCT,
+           Case::RETRY, Case::LONGER, Case::MISMATCH}) {
     recover(io, which);
   }
 }

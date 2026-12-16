@@ -122,6 +122,15 @@ void RecoveryJournal::reopen(const FileKey& answered, const VerifiedHistory& his
   save(saved);
 }
 
+void RecoveryJournal::preserveAdmission(uint64_t number) {
+  auto saved = read();
+  KJ_REQUIRE(number && saved.registered && saved.settled == number &&
+      std::max(saved.published, saved.exposed) == number - 1, "unexpected terminal admission");
+  // Conservative possible exposure, never a confirmation or publication.
+  saved.exposed = number;
+  save(saved);
+}
+
 void RecoveryJournal::settle(uint64_t through, DeletionBasis basis) {
   auto evidence = read();
   KJ_REQUIRE(through && through >= evidence.exposed && through >= evidence.published);

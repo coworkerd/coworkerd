@@ -552,6 +552,65 @@ void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) 
   }
 }
 
+void settledInstall(const kj::Directory& stack, const std::filesystem::path& path, kj::WaitScope& wait) {
+  auto space = Reader{}.record;
+  auto shard = shardOf(facet.object.objectId, space.shards);
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  RecoveryJournal journal(*dir, facet, term);
+  journal.registered(space);
+  journal.published({facet, {File::SMALL_LOG, 1, 4, term}});
+  journal.expose(4);
+  auto stem = databasePrefix(facet);
+  std::replace(stem.begin(), stem.end(), '/', '-');
+  auto name = stem + std::to_string(term.generation) + "-" + std::to_string(term.number) + "-5.commit";
+  pid_t pid;
+  KJ_SYSCALL(pid = fork());
+  if (!pid) {
+    try {
+      std::string frame(536, 0);
+      frame[3] = frame[7] = 1;
+      journal::install(*dir, kj::Path::parse(name.c_str()),
+          {facet, shard, term, 5, 4, 5, {0, 512, frame}}, {}, true);
+      _exit(0);  // Installed, no exposure watermark.
+    } catch (...) {
+      _exit(1);
+    }
+  }
+  int status = 0;
+  KJ_SYSCALL(waitpid(pid, &status, 0));
+  expect(WIFEXITED(status) && !WEXITSTATUS(status), "owner install failed");
+  auto recovered = OwnerInventory::load(path);
+  expect(recovered.streams.at(0).bytes.size() == 1 && journal.read().exposed == 4,
+      "lost unexposed installed record");
+  journal.settle(5, DeletionBasis::FACET);
+  OwnerFiles files(*dir, facet, term, shard);
+  TermRecord old{{space.namespaceId, shard}, term.number, {"owner", 1}, "original",
+      std::string(32, 'c'), "restart", 1, {}, 0, {}, 0};
+  auto ticket = std::make_shared<const Member>(Member{"owner", 2});
+  OwnerIndexJob job{*ticket, ticket, space, old, {}};
+  for (unsigned boot = 0; boot < 3; ++boot) {
+    if (boot) {
+      auto inventory = OwnerInventory::load(path);
+      auto saved = inventory.streams.at(0).evidence;
+      expect(!files.read(5) && saved.settled == 5 && saved.published == 4 && saved.exposed == 5 &&
+          saved == journal.read(), "lost installed admission bound during trim");
+    }
+    FrozenOwnerIndex index(path, job);
+    bool deleted = false;
+    Handover verify{space.shards,
+      [&](TermRecord record, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
+        return std::optional{index.page(record, offset)};
+      },
+      [&](Database, Term) -> kj::Promise<OwnerEvidence> { return journal.read(); },
+      [&](std::string mark) -> kj::Promise<bool> { return deleted && mark == key(FacetKey{facet, true}); }};
+    reject([&] { verify.verify(old).wait(wait); });
+    deleted = true;
+    verify.verify(old).wait(wait);
+    expect(bool(files.read(5)) == !boot && index.page(old, 0).streams.at(0).through == 5,
+        "handover altered or missed installed settlement");
+  }
+}
+
 void retainedSizes(const kj::Directory& stack, const std::filesystem::path& path) {
   auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
   auto space = Reader{}.record;
@@ -585,12 +644,15 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
   journal.registered(space);
   OwnerFiles records(*dir, root, term, shard);
   for (uint64_t n: {1, 2}) {
-    records.append({root, shard, term, n, n - 1, n, {0, 512, std::string(536, 'a')}});
+    std::string frames(n * 536, 0);
+    for (uint64_t i = 0; i < n; ++i) frames[i * 536 + 3] = char(i + 1);
+    frames[(n - 1) * 536 + 7] = char(n);
+    records.append({root, shard, term, n, n - 1, n, {0, 512, frames}});
   }
   auto saved = journal.read();
-  const auto bytes = ownerRecordBytes(536);
+  const auto first = ownerRecordBytes(536), second = ownerRecordBytes(1072);
   FileKey later{root, {File::SMALL_LOG, 2, 2, term}};
-  for (unsigned mode = 0; mode < 5; ++mode) {
+  for (unsigned mode = 0; mode < 7; ++mode) {
     auto inventory = OwnerInventory::load(path, [&](const kj::Directory& files, const OwnerEvidence& state) {
       KJ_REQUIRE(state == saved && RecoveryJournal(files, root, term).read() == saved);
       std::vector<FileKey> keys{later};
@@ -598,14 +660,22 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
       if (mode == 2) keys.push_back({facet, later.file});
       if (mode == 3) keys.push_back({root, {File::SMALL_LOG, 2, 3, term}});
       if (mode == 4) keys.push_back({root, {File::CUT, 2, 2, term}});
+      if (mode == 5) keys.push_back({root, {File::SMALL_LOG, 2, 2, {term.generation, term.number + 1}}});
+      if (mode == 6) keys.push_back(later);
       return keys;
     });
-    auto budget = makeNodeUploadBudget(2 * bytes);
+    auto budget = makeNodeUploadBudget(first + second);
     inventory.restore(*budget);
     expect(inventory.streams.size() == 1 && inventory.streams[0].bytes.size() == 2 &&
         journal.read() == saved && records.read(1) && records.read(2), "range credit trimmed a gap");
-    expect(bool(budget->reserve(facet, term, bytes)) == (mode == 0) &&
-        !budget->reserve(facet, term, bytes + 1), "wrong startup range credit");
+    // Drop each probe before measuring the next one.
+    auto available = [&](uint64_t bytes) { return bool(budget->reserve(facet, term, bytes)); };
+    bool credited = mode == 0 || mode == 6;
+    expect(available(second) == credited, "wrong startup range credit");
+    expect(!available(credited ? second + 1 : 1), "returned extra startup bytes");
+    budget->covered({root, {File::SMALL_LOG, 1, 1, term}});
+    auto free = first + (credited ? second : 0);
+    expect(available(free) && !available(free + 1), "wrong remaining charge");
   }
 }
 
@@ -1058,6 +1128,8 @@ int main() {
       std::filesystem::path(temp) / "unwritten");
   stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "trim");
+  settledInstall(*dir->openSubdir(kj::Path({"installed"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "installed", wait);
   retainedSizes(*dir->openSubdir(kj::Path({"sizes"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "sizes");
   rangeCredits(*dir->openSubdir(kj::Path({"ranges"}), kj::WriteMode::CREATE),

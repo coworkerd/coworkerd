@@ -26,7 +26,7 @@ const Commit& checkRecord(const Record& reply, const Handover::Stream& stream,
   return entry;
 }
 
-// The uploader can split a window at size changes and between commits.
+// The uploader splits on page-size changes and the encoded byte limit.
 // Only its conditional answers advance sent. Neither those answers nor
 // this in-memory cursor release any of the recovered charges.
 class RetainedBatch final: public RecoveryPublisher, public UploadSource {
@@ -42,47 +42,24 @@ public:
     Uploader writer(db, term, owner.policy, owner.store, *this,
         ltx::codec(), bucketReadRules(), ltx::checksums());
     writer.firstOpen(prefix.listing, prefix.history.plan());
-    while (sent < stream.through) {
-      // Size the window by frame bytes. Owner journal framing is
-      // absent from LTX. Always try the next pair together, even if
-      // rewriting one page compresses two large WALs into one PUT.
-      uint64_t bytes = 0;
-      auto end = sent;
-      do {
-        auto next = co_await owner.local(RetainedCommit{++end, false});
-        auto& entry = checkRecord(next, stream, startup, end);
-        KJ_REQUIRE(owner.live() && entry.preChecksum == chainChecksum(db, end - 1),
-            "unrelated predecessor of recovered write");
-        auto size = ownerRecordBytes(entry.payload.frames.size());
-        KJ_REQUIRE(entry.payload.frames.size() <= UINT64_MAX - bytes);
-        bytes += entry.payload.frames.size();
-        window.push_back(std::move(next));
-        UploadRecord charge{db, term, end, size};
-        KJ_REQUIRE(co_await owner.budget.prepareExposure(charge, *this), "recovered record unavailable");
-      } while (end < stream.through && (window.size() < 2 || bytes < owner.policy.singleRequestBytes));
-      FileKey range{db, {File::SMALL_LOG, sent + 1, end, term}};
-      co_await writer.upload(range, {});
-      KJ_REQUIRE(sent == end && owner.live(), "unanswered retained upload");
-      checksum = at(end).postChecksum;
-      pageSize = at(end).payload.pageSize;
-      base = end;
-      window.clear();
-    }
+    FileKey range{db, {File::SMALL_LOG, sent + 1, stream.through, term}};
+    co_await writer.upload(range, {});
+    KJ_REQUIRE(sent == stream.through && owner.live(), "unanswered retained upload");
   }
 
   kj::Promise<PrefixEvidence> publishable(UploadRecord record) override {
-    auto& entry = at(record.number);
+    auto& entry = checkRecord(current, stream, startup, record.number);
     KJ_REQUIRE(owner.live() && record.database == entry.database && record.term == entry.term &&
         record.recordBytes == ownerRecordBytes(entry.payload.frames.size()));
     return PrefixEvidence{true, false};
   }
 
   kj::Promise<void> persistExposure(UploadRecord record) override {
-    auto& entry = at(record.number);
+    auto& entry = checkRecord(current, stream, startup, record.number);
     auto reply = co_await owner.local(RetainedCommit{entry.number, true});
     auto& saved = checkRecord(reply, stream, startup, entry.number);
     KJ_REQUIRE(owner.live() && reply->evidence.exposed >= entry.number &&
-        reply->evidence.published == initial && saved.preChecksum == entry.preChecksum &&
+        reply->evidence.published == base && saved.preChecksum == entry.preChecksum &&
         saved.postChecksum == entry.postChecksum && saved.payload.unixMs == entry.payload.unixMs &&
         saved.payload.pageSize == entry.payload.pageSize && saved.payload.frames == entry.payload.frames &&
         saved.payload.alarmDueUnixMs == entry.payload.alarmDueUnixMs, "changed owner commit");
@@ -97,34 +74,51 @@ public:
     return cutAnswered(db, term) && through == sent;
   }
   kj::Promise<void> ensureHint(AlarmHint hint) override {
-    const auto& entry = at(hint.commit);
+    KJ_REQUIRE(owner.live() && hint.commit > sent && hint.commit <= prepared);
+    auto reply = co_await owner.local(RetainedCommit{hint.commit, false});
+    auto& entry = checkRecord(reply, stream, startup, hint.commit);
     auto& object = entry.database.object;
     KJ_REQUIRE(owner.live() && entry.payload.alarmDueUnixMs.has_value() &&
         hint == (AlarmHint{{object.namespaceId, entry.shard}, object.objectId,
             entry.term, entry.number, *entry.payload.alarmDueUnixMs}), "wrong recovered alarm");
-    return owner.hint(std::move(hint));
+    co_await owner.hint(std::move(hint));
   }
-  void commits(const FileKey& wanted, const std::function<void(const Commit&)>& consume) override {
+  void commits(const FileKey&, const std::function<void(const Commit&)>&) override { KJ_UNREACHABLE; }
+
+  kj::Promise<void> packCommits(const FileKey& wanted, std::function<void(const Commit&)> consume) override {
     auto& file = wanted.file;
     KJ_REQUIRE(file.kind == File::SMALL_LOG && file.start && file.start <= file.end &&
-        prefixInBucket(wanted.database, file.term, file.start - 1));
+        file.end <= stream.through && prefixInBucket(wanted.database, file.term, file.start - 1));
+    // Rewrites of the same page cost one encoded page, however many
+    // WALs they span. Keep just the current record on loan. If the
+    // encoder splits, reread the sealed records without exposing twice.
     for (auto n = file.start;; ++n) {
-      consume(at(n));
+      current = co_await owner.local(RetainedCommit{n, false});
+      KJ_DEFER(current.reset());
+      auto& entry = checkRecord(current, stream, startup, n);
+      KJ_REQUIRE(owner.live() && entry.preChecksum == chainChecksum(stream.database, n - 1),
+          "unrelated predecessor of recovered write");
+      if (n > prepared) {
+        UploadRecord charge{stream.database, stream.term, n, ownerRecordBytes(entry.payload.frames.size())};
+        KJ_REQUIRE(co_await owner.budget.prepareExposure(charge, *this), "recovered record unavailable");
+        prepared = n;
+      }
+      consume(entry);
       if (n == file.end) break;
     }
   }
   uint64_t chainChecksum(const Database& db, uint64_t number) override {
     KJ_REQUIRE(db == stream.database);
-    return number == base ? checksum : at(number).postChecksum;
+    return number == base ? checksum : image(number).checksum;
   }
   uint32_t chainPageSize(const Database& db, uint64_t number) override {
     KJ_REQUIRE(db == stream.database && number);
-    return number == base ? pageSize : at(number).payload.pageSize;
+    return number == base ? pageSize : image(number).pageSize;
   }
   void published(const FileKey& accepted) override {
     auto& file = accepted.file;
     KJ_REQUIRE(file.kind == File::SMALL_LOG && file.start && file.start <= file.end &&
-        prefixInBucket(accepted.database, file.term, file.start - 1) && file.end - base <= window.size(),
+        prefixInBucket(accepted.database, file.term, file.start - 1) && file.end <= prepared,
         "unexpected retained log reply");
     sent = file.end;
   }
@@ -143,12 +137,12 @@ private:
   const OwnerInventory::Retained& startup;
   uint64_t base, sent, checksum;
   uint32_t pageSize;
-  const uint64_t initial = base;
-  std::vector<Record> window;
+  uint64_t prepared = base;
+  Record current;
 
-  const Commit& at(uint64_t number) const {
-    KJ_REQUIRE(number > base && number - base <= window.size(), "outside retained upload");
-    return *window[number - base - 1]->retained;
+  const OwnerInventory::Retained::Image& image(uint64_t number) const {
+    KJ_REQUIRE(number > base && number <= prepared, "outside retained upload");
+    return startup.images.at(number - startup.evidence.published - 1);
   }
 };
 

@@ -132,14 +132,26 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
     // Returning from a durable deletion restores the fence even if
     // cleanup already removed all local records.
     if (saved.settled) {
+      // A stop between installing the last record and recording
+      // possible exposure leaves one independent admission on disk.
+      auto through = std::max(saved.exposed, saved.published);
+      std::optional<uint32_t> shard;
       for (auto n: group.numbers) {
         KJ_REQUIRE(n <= saved.settled, "record beyond the deletion boundary");
+        if (n <= through) continue;
+        KJ_REQUIRE(n == saved.settled && n - 1 == through, "incomplete terminal admission");
+        shard = readShard(*directory, stem, n);
+        auto entry = OwnerFiles(*directory, saved.database, saved.term, *shard).read(n);
+        KJ_REQUIRE(entry.has_value(), "missing terminal admission");
+        through = entry->number;
+        if (mode == Scan::STARTUP) {
+          RecoveryJournal journal(*directory, saved.database, saved.term);
+          journal.preserveAdmission(through);
+          saved = journal.read();
+        }
       }
-      // The settlement cannot supply its own admission bound. Keep
-      // possible exposure and independent publication evidence separate.
-      auto through = std::max(saved.exposed, saved.published);
       if (saved.settled == through) group.trimThrough = through;
-      visit(*directory, OwnerInventory::Retained{std::move(saved), {}, {}}, through);
+      visit(*directory, OwnerInventory::Retained{std::move(saved), shard, {}}, through);
       continue;
     }
     std::sort(group.numbers.begin(), group.numbers.end());

@@ -589,25 +589,25 @@ struct Uploader::State {
     return size;
   }
 
-  std::optional<std::string> pack(const FileKey& file, std::vector<AlarmHint>& hints,
+  kj::Promise<std::optional<std::string>> pack(const FileKey& file, std::vector<AlarmHint>& hints,
       std::vector<uint64_t>& boundaries) {
     Log log;
     log.header.pageSize = precedingSize(file.file.start);
-    source.commits(file, [&](const Commit& commit) {
+    co_await source.packCommits(file, [&](const Commit& commit) {
       if (log.append(file, commit) && commit.number != file.file.start) boundaries.push_back(commit.number);
       if (commit.number > plan.through) addHint(hints, commit);
     });
     KJ_REQUIRE(log.header.last == file.file.end, "missing last commit");
     KJ_REQUIRE(file.file.start == 1 || log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
         "bad small log pre-checksum");
-    if (!boundaries.empty()) return std::nullopt;
+    if (!boundaries.empty()) co_return std::nullopt;
     std::optional<std::string> bytes(std::in_place);
     encode(log, [&](std::string_view chunk) {
       if (!bytes) return;
       if (chunk.size() > policy.singleRequestBytes - bytes->size()) bytes.reset();
       else bytes->append(chunk);
     });
-    return bytes;
+    co_return bytes;
   }
 
   kj::Promise<void> sendSmall(bool retry) {
@@ -662,7 +662,8 @@ struct Uploader::State {
     // an oversized range only between whole commits, in prefix order.
     std::vector<AlarmHint> hints;
     std::vector<uint64_t> boundaries;
-    auto bytes = pack(file, hints, boundaries);
+    auto bytes = co_await pack(file, hints, boundaries);
+    if (paused || deleted) co_return;
     if (!boundaries.empty()) {
       // Each size run is packed independently. Apply the encoded byte
       // limit within that run and confirm each prefix before its suffix.
