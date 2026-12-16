@@ -246,20 +246,20 @@ struct PartnerSwitchGuards {
   std::function<bool()> locallyReleased;
   // Read-only bucket check confirming `termNumber` holds an OPEN start record (§6.1).
   std::function<kj::Promise<bool>(Shard, uint64_t termNumber)> isTermOpen;
-  // Revalidates `nextTerm.partners` and `nextTerm.confirmations` against fresh
-  // bucket membership, reachability and pending writes. Called immediately
-  // before dispatching a new `createTerm(nextTerm)` after `uploadAll(oldTerm)`
-  // completes (§§4.1, 6.3, 6.4).
+  // Revalidate the proposal after upload, before the final membership read.
   std::function<kj::Promise<bool>(const TermRecord& nextTerm)> revalidateProposal;
   // Samples pending writes and partner eligibility without waiting and
   // returns true only while the plan still asks for `nextTerm`. Called after
   // the last wait, right before a fresh fence: coverage that settles the last
   // waiting write during an earlier wait then skips the drain (§6.4).
   std::function<bool(const TermRecord& nextTerm)> proposalNeeded;
-  // Optional expected membership snapshot and synchronous partner recheck
-  // forwarded to TermStore::createTerm() when guarded creates are used.
+  // Complete ordered membership used to plan a fresh proposal. An empty
+  // snapshot cannot authorize a drain. Compare after upload and on requeue.
   std::vector<Member> expectedMembers = {};
-  TermStore::CheckPartners checkPartners = {};
+  // Required only for fresh dispatch and each requeue (§§4.1, 6.2). Recompute the
+  // fenced plan synchronously using current reachability and stable return
+  // intervals. Reject uncertainty or a change to the list or confirmation count.
+  TermStore::CheckPartners checkPartners;
 };
 
 // Keep ownership continuously across a partner change (§6.1): confirm `oldTerm`
