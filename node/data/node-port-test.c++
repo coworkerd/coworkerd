@@ -175,6 +175,37 @@ void databaseReadmission(kj::WaitScope& wait) {
   dispatch.release(shard, term);
 }
 
+void idleShardListing(kj::WaitScope& wait) {
+  struct Groups {
+    kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t, std::string token, std::string delimiter) {
+      KJ_REQUIRE(delimiter == "/");
+      ObjectListingPage page;
+      if (prefix == DATA_PREFIX) {
+        KJ_REQUIRE(token.empty());
+        page.commonPrefixes = {namespacePrefix(scope.namespaceId)};
+      } else {
+        KJ_REQUIRE(prefix == shardsPrefix(scope.namespaceId));
+        if (token.empty()) {
+          page.commonPrefixes = {prefix + "3/", prefix + "04/"};
+          page.nextToken = "second";
+        } else {
+          KJ_REQUIRE(token == "second");
+          page.commonPrefixes = {prefix + "8/", shardsPrefix(otherScope.namespaceId) + "9/"};
+        }
+      }
+      co_return page;
+    }
+  } groups;
+  std::vector<Shard> seen;
+  visitShardGroups(groups, [] { return true; }, [&](std::vector<Shard> page) -> kj::Promise<void> {
+    KJ_REQUIRE(page.size() == 1);
+    seen.push_back(page.front());
+    co_return;
+  }).wait(wait);
+  KJ_REQUIRE(seen.size() == 2 && seen.front() == scope &&
+      seen.back().namespaceId == scope.namespaceId && seen.back().number == 8);
+}
+
 void restoreAdmission(kj::WaitScope& wait) {
   Reader reader;
   reader.record.kind = state::NamespaceRegistration::DATABASE;
@@ -2690,6 +2721,7 @@ void nodePortTest(std::string_view mode) {
     facetDispatch();
     databaseReadmission(wait);
     restoreAdmission(wait);
+    idleShardListing(wait);
   }
   if (!bucket) probe::writerTimeouts(io, objects, expected);
   Reader namespaces;

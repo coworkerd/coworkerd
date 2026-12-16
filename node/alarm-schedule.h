@@ -97,6 +97,7 @@ public:
   using Discover = std::function<kj::Promise<void>(uint32_t concurrency)>;
   using Scan = std::function<kj::Promise<void>(std::string, uint32_t, uint64_t)>;
   void useRegisteredAlarms(Discover discover, Scan scan);
+  void requestDiscovery() { discoveryRequested = true; }
   void adoptHint(const std::string& ns, const std::string& object, uint32_t shard, uint64_t epoch,
       const std::string& tenant, uint64_t at);
   // An object's durable process has reported the alarm its database holds (0: none). The word may come when the shard
@@ -231,6 +232,7 @@ private:
   uint64_t alarmsSet = 0, alarmsCleared = 0, alarmsFired = 0, alarmFailures = 0, alarmRetries = 0;
   uint64_t alarmsNotDue = 0, alarmsAdopted = 0, alarmHintWrites = 0, alarmHintFailures = 0, alarmsDropped = 0;
   Discover discover;
+  bool discoveryRequested = false;
   Scan scan;
   kj::Promise<void> discoverAlarms();
   std::unique_ptr<AlarmPublication> alarmPublication;

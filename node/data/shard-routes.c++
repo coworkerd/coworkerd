@@ -45,6 +45,15 @@ struct DurableShards::Registered final: Routes {
     for (auto& [id, member]: service.membership.members)
       if (member.state == "active" && member.durableProcesses) active.emplace(id, member.epoch);
     if (active == observed) return;
+    // A registration can disappear before its term gets a locator.
+    // A peer disconnect or a new address alone cannot trigger takeover.
+    if (std::any_of(observed.begin(), observed.end(), [&](auto& prior) {
+      auto member = active.find(prior.first);
+      return member == active.end() || member->second != prior.second;
+    })) {
+      scanShards = true;
+      if (auto control = service.dataControl.lock()) control->alarms.requestDiscovery();
+    }
     observed = std::move(active);
     for (auto& [_, owner]: serving) owner->schedule.wake();
   }
@@ -64,6 +73,8 @@ struct DurableShards::Registered final: Routes {
 
   void drop() override {
     session = std::make_shared<const uint8_t>();
+    observed.clear();
+    scanShards = true;
     serving.clear();
     pending.clear();
     returning.clear();
@@ -250,6 +261,24 @@ private:
     co_await recovery.follow(std::move(clue), self);
   }
 
+  bool scanShards = true;
+
+  kj::Promise<void> considerIdle(data::Shard shard, data::Member self) {
+    auto grant = co_await service.dataGrant(shard);
+    auto terms = grant->terms({});
+    co_await terms.checkMarker();
+    auto latest = co_await terms.latest(shard);
+    if (!latest || !grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
+    auto owner = observed.find(latest->owner.nodeId);
+    if (owner != observed.end() && owner->second == std::to_string(latest->owner.nodeEpoch) &&
+        !(co_await terms.release(shard, latest->number))) co_return;
+    // The ordinary route rereads the bucket membership, checks the
+    // successor's rank and joins any concurrent foreground acquisition.
+    if (!grant->live() || service.ownEpoch() != self.nodeEpoch) co_return;
+    auto route = co_await service.background(shard.namespaceId, shard.number, 0);
+    if (route.kind == ShardRoute::Kind::REFUSE) scanShards = true;
+  }
+
   kj::Promise<void> discover(uint32_t concurrency) {
     KJ_REQUIRE(service.eligible(), "alarm discovery requires live membership");
     const data::Member self{service.settings.nodeId, service.ownEpoch()};
@@ -285,6 +314,27 @@ private:
       if (active < concurrency) jobs.add(drain());
     });
     if (!jobs.isEmpty()) co_await jobs.onEmpty();
+    if (!live() || !std::exchange(scanShards, false)) co_return;
+    KJ_ON_SCOPE_FAILURE(scanShards = true);
+    co_await data::visitShardGroups(*service.store, live, [&](std::vector<data::Shard> page) -> kj::Promise<void> {
+      auto work = [&]() -> kj::Promise<void> {
+        while (!page.empty() && live()) {
+          auto shard = std::move(page.back());
+          page.pop_back();
+          if (current({shard.namespaceId, shard.number})) continue;
+          try {
+            co_await considerIdle(std::move(shard), self);
+          } catch (kj::Exception& error) {
+            scanShards = true;
+            service.taskFailed(kj::mv(error));
+          }
+        }
+      };
+      kj::Vector<kj::Promise<void>> readers;
+      for (size_t i = 0, n = std::min<size_t>(concurrency, page.size()); i < n; ++i)
+        readers.add(work());
+      co_await kj::joinPromises(readers.releaseAsArray());
+    });
   }
 
   ShardRoute forward(const data::Member& selected, uint64_t term) const {

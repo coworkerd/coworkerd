@@ -89,7 +89,8 @@ kj::Promise<void> AlarmSchedule::discoverAlarms() {
   while (!stopped) {
     if (nodeEpoch && membership.epoch == std::to_string(nodeEpoch) && membership.durableProcesses &&
         !membership.selfExpired && !membership.identityTaken &&
-        (lastEpoch != nodeEpoch || alarmMonotonicMs() >= next)) {
+        (discoveryRequested || lastEpoch != nodeEpoch || alarmMonotonicMs() >= next)) {
+      discoveryRequested = false;
       lastEpoch = nodeEpoch;
       try {
         co_await discover(settings.config.alarmTakeoverConcurrency);
