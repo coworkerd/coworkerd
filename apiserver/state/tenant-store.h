@@ -276,6 +276,10 @@ public:
       state::OrphanChecks&, uint64_t ageMs, uint64_t windowMs)>;
   kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit,
       OrphanRunner run = {});
+  // Release the pass graph and guard independently of orphan evidence.
+  void endSweep(const std::string& tenantId);
+  // Preserve a pre-mark observation when interruption preceded the PUT.
+  kj::Promise<void> reconcileOrphan(std::string namespaceId);
 
 private:
   struct State;

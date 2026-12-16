@@ -61,6 +61,7 @@ struct Objects final: MarkerStore, ChangeStore {
   std::function<void()> onList, onUploads;
   std::function<std::optional<ObjectListingPage>(std::string, uint32_t, std::string)> listing;
   std::optional<ObjectResponse> removeReply;
+  kj::Promise<void>* confirming = nullptr;
 
   kj::Promise<std::optional<Bucket>> read() override { co_return marker; }
   kj::Promise<bool> exists(Marker) override { return false; }
@@ -121,6 +122,7 @@ struct Objects final: MarkerStore, ChangeStore {
     co_return ObjectResponse{200, data.at(k), date, 1000};
   }
   kj::Promise<std::optional<ListedObject>> headObject(std::string k) {
+    if (confirming) co_await *std::exchange(confirming, nullptr);
     events.push_back("head " + k);
     if (!data.contains(k)) co_return std::nullopt;
     co_return ListedObject{k, 1000, "etag", data.at(k).size(), date};

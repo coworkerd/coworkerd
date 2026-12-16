@@ -403,6 +403,16 @@ TenantMaintenance::TenantMaintenance(TenantStorage& storage, TenantMaintenanceSt
     : state(std::make_unique<State>(storage, maintenance, namespaces, graph)) {}
 TenantMaintenance::~TenantMaintenance() = default;
 
+void TenantMaintenance::endSweep(const std::string& id) {
+  state->scans.erase(id);
+}
+
+kj::Promise<void> TenantMaintenance::reconcileOrphan(std::string id) {
+  if (!state->orphans.contains(id)) co_return;
+  auto& names = state->namespaces;
+  if (!(co_await names.registration(id)) || (co_await names.deleted(id))) state->forget(id);
+}
+
 kj::Promise<void> TenantMaintenance::prune(std::string id, uint64_t keep) {
   RevisionPrune cursor(std::move(id), keep);
   while (!(co_await prunePage(cursor, 1000))) {}
