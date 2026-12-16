@@ -60,9 +60,11 @@ public:
   const std::string node;
   bool provisioned() const;
   void provision(UsageOrigin);
+  kj::Promise<void> publish(std::function<kj::Promise<void>(state::UsageProofKey, UsageCounts)> put);
   std::optional<UsageBaseline> lookup(const state::UsageProofKey&) const;
   const std::optional<UsageIntent>& pending() const;
-  void begin(bool deleting, const std::string& name, const std::string& cutoff);
+  void begin(bool deleting, const std::string& name, const std::string& cutoff,
+      const std::optional<state::UsageRowKey>& successor);
   void settle();
 private:
   struct Files;
@@ -114,6 +116,20 @@ public:
       requireStorage(owned() && excluded == *journal.pending(), "wrong usage settlement");
       journal.settle();
     }
+    // Restore deletion authority before admitting any caller, including
+    // direct mutations during the first LIST. No sweep can run yet.
+    state::UsageRetention retention(objects);
+    confirmed = cutoff = co_await retention.read(node);
+    requireStorage(owned(), "lost usage directory during retention recovery");
+    co_await journal.publish([this](state::UsageProofKey id, UsageCounts counts) -> kj::Promise<void> {
+      if (id.hour < cutoff) co_return;
+      auto body = state::encodeUsageRecord(id, counts);
+      auto reply = co_await create(state::key(id), body);
+      if (!reply.created) {
+        auto prior = co_await state::readUsageProof(objects, id);
+        requireStorage(owned() && prior && state::encodeUsageRecord(id, *prior) == body, "conflicting usage proof");
+      }
+    });
     requireStorage(owned(), "lost usage directory at startup");
     ready = true;
   }
@@ -161,18 +177,25 @@ public:
   }
 
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
-    begin(false, name);
-    KJ_DEFER(finish());
-    auto reply = co_await objects.createOnce(std::move(name), std::move(bytes));
-    requireStorage(!reply.readBack && !reply.retries &&
-        ((reply.created && reply.status == 200) || (!reply.created && reply.status == 412)),
-        "unsettled usage create");
-    settle();
-    co_return reply;
+    requireStorage(held(journal.node), "unfenced usage create");
+    return create(std::move(name), std::move(bytes));
   }
 
   kj::Promise<ObjectResponse> remove(std::string name) {
-    begin(true, name);
+    requireStorage(held(journal.node), "unfenced usage delete");
+    // Cleanup needs a confirmed seal. The only retained row we may
+    // delete is a predecessor with a readable, exact next revision.
+    std::optional<state::UsageRowKey> verified;
+    auto parsed = state::parseKey(name);
+    if (auto row = parsed ? std::get_if<state::UsageRowKey>(&*parsed) : nullptr;
+        row && row->hour >= confirmed) {
+      requireStorage(row->nodeId == journal.node && row->revision < UINT64_MAX, "invalid usage predecessor");
+      ++row->revision;
+      auto successor = co_await state::readUsageRow(objects, *row);
+      requireStorage(successor.has_value(), "cannot prune latest usage revision");
+      verified = std::move(*row);
+    }
+    begin(true, name, verified);
     KJ_DEFER(finish());
     auto reply = co_await objects.remove(std::move(name));
     requireStorage(((reply.status == 200 || reply.status == 204) && reply.bytes.empty()) ||
@@ -187,7 +210,14 @@ private:
   UsageAuthority<Objects> authority;
   bool started = false, ready = false, busy = false, sealing = false;
   mutable bool stopped = false;
-  std::string cutoff;
+  // Admission stops before draining. Deletion waits for confirmation.
+  std::string cutoff, confirmed;
+  friend Ledger;
+  const std::string& restoredHour() const { return confirmed; }
+  void confirmedHour(const std::string& hour) {
+    requireStorage(hour <= cutoff && held(journal.node), "invalid confirmed usage bound");
+    confirmed = std::max(confirmed, hour);
+  }
   kj::Own<kj::PromiseFulfiller<void>> drained;
 
   static UsageAuthority<Objects> launcher(Objects& objects, state::Bucket expected, std::string node,
@@ -213,12 +243,32 @@ private:
     return !stopped;
   }
 
-  void begin(bool deleting, const std::string& name) {
-    requireStorage(held(journal.node) && !busy && !sealing, "usage writer busy or stopped");
+  kj::Promise<CreateResult> create(std::string name, std::string bytes) {
+    begin(false, name);
+    KJ_DEFER(finish());
+    CreateResult reply;
+    try {
+      reply = co_await objects.createOnce(std::move(name), std::move(bytes));
+    } catch (const kj::Exception& error) {
+      // Only the single-attempt client's definitive failure proves the
+      // PUT cannot land. Cancellation never passes this typed check.
+      if (isStorageFailure(error) && !isWriteOutcomeUnknown(error)) settle();
+      throw;
+    }
+    requireStorage(!reply.readBack && !reply.retries &&
+        ((reply.created && reply.status == 200) || (!reply.created && reply.status == 412)),
+        "unsettled usage create");
+    settle();
+    co_return reply;
+  }
+
+  void begin(bool deleting, const std::string& name,
+      const std::optional<state::UsageRowKey>& successor = {}) {
+    requireStorage(owned() && !busy && !sealing, "usage writer busy or stopped");
     // Reject a stale local listing before recording an intent. Once
     // reserved, even a failed sync may have replaced the disk file.
     try {
-      journal.begin(deleting, name, cutoff);
+      journal.begin(deleting, name, deleting ? confirmed : cutoff, successor);
     } catch (...) {
       if (journal.pending()) stopped = true;
       throw;
@@ -227,12 +277,12 @@ private:
     busy = true;
   }
   void settle() {
-    requireStorage(held(journal.node), "lost usage writer during mutation");
+    requireStorage(owned(), "lost usage writer during mutation");
     journal.settle();
     requireStorage(owned(), "lost usage writer after settlement");
   }
   void finish() {
-    // Never clear the disk intent on cancellation, a transport failure,
+    // Never clear the disk intent on cancellation, an uncertain send,
     // ambiguous reply or a failed local sync. An identical GET is no help.
     if (journal.pending()) stopped = true;
     busy = false;

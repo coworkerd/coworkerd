@@ -21,12 +21,17 @@ public:
     // writers and settle outstanding creates and deletes across restarts.
     co_await fence.excludePrior(node);
     requireStorage(fence.held(node), "cannot acquire usage writer");
-    state::UsageRetention retention(objects);
-    auto first = co_await retention.read(node);
-    requireStorage(fence.held(node), "lost usage writer at startup");
-    if (!first.empty()) {
-      co_await fence.excludeBefore(node, first);
-      requireStorage(fence.held(node), "lost usage writer restoring retention");
+    std::string first;
+    if constexpr (requires { fence.restoredHour(); }) {
+      first = fence.restoredHour();
+    } else {
+      state::UsageRetention retention(objects);
+      first = co_await retention.read(node);
+      requireStorage(fence.held(node), "lost usage writer at startup");
+      if (!first.empty()) {
+        co_await fence.excludeBefore(node, first);
+        requireStorage(fence.held(node), "lost usage writer restoring retention");
+      }
     }
     co_return std::unique_ptr<NodeUsage>(
         new NodeUsage(objects, fence, std::move(node), std::move(first), nowMs, retentionHours));
@@ -86,7 +91,9 @@ private:
   kj::Promise<std::optional<std::string>> sealBefore(std::string owner, std::string cutoff) override {
     KJ_REQUIRE(owner == node, "wrong usage owner");
     state::UsageRetention retention(objects);
-    co_return co_await retention.prepare(node, std::move(cutoff), fence);
+    auto confirmed = co_await retention.prepare(node, std::move(cutoff), fence);
+    if constexpr (requires { fence.confirmedHour(confirmed); }) fence.confirmedHour(confirmed);
+    co_return confirmed;
   }
 
   kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string after) override {

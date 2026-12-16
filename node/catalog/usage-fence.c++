@@ -7,6 +7,7 @@
 #include <openssl/rand.h>
 
 #include <cerrno>
+#include <dirent.h>
 #include <fcntl.h>
 #include <set>
 #include <sys/file.h>
@@ -183,6 +184,45 @@ void Journal::provision(UsageOrigin origin) {
   files->bind();
 }
 
+// One pass after importing, resumed on an interrupted startup. The
+// generation stamp is committed only after all retained totals are
+// independently readable in the bucket. Empty evidence stays local.
+kj::Promise<void> Journal::publish(
+    std::function<kj::Promise<void>(state::UsageProofKey, UsageCounts)> put) {
+  constexpr char DONE[] = "usage-proofs-published";
+  if (files->fresh || load(files->root, DONE) == files->header()) co_return;
+  int fd;
+  KJ_SYSCALL(fd = ::openat(files->root, ".", READ | O_DIRECTORY));
+  auto dir = ::fdopendir(fd);
+  if (!dir) {
+    ::close(fd);
+    failStorage("cannot open usage evidence directory");
+  }
+  KJ_DEFER(::closedir(dir));
+  for (;;) {
+    errno = 0;
+    auto entry = ::readdir(dir);
+    if (!entry) {
+      requireStorage(!errno, "cannot enumerate usage evidence");
+      break;
+    }
+    std::string_view name(entry->d_name);
+    if (!name.starts_with("usage-baseline.")) continue;
+    auto body = load(files->root, entry->d_name);
+    requireStorage(body.has_value(), "missing usage evidence");
+    if (!body->starts_with(files->header())) continue;  // Abandoned generation.
+    std::string_view data(*body);
+    data.remove_prefix(files->header().size());
+    auto path = line(data);
+    auto parsed = state::parseKey(path);
+    auto id = parsed ? std::get_if<state::UsageProofKey>(&*parsed) : nullptr;
+    requireStorage(id && id->nodeId == node && name == files->proofFile(state::key(*id)),
+        "wrong usage evidence file");
+    if (data != "empty") co_await put(*id, state::decodeUsageRecord(*id, data));
+  }
+  save(files->root, DONE, files->header());
+}
+
 std::optional<UsageBaseline> Journal::lookup(const state::UsageProofKey& id) const {
   auto name = state::key(id);
   requireStorage(provisioned() && id.nodeId == node, "wrong usage evidence identity");
@@ -199,13 +239,16 @@ std::optional<UsageBaseline> Journal::lookup(const state::UsageProofKey& id) con
 
 const std::optional<UsageIntent>& Journal::pending() const { return files->intent; }
 
-void Journal::begin(bool deleting, const std::string& name, const std::string& cutoff) {
+void Journal::begin(bool deleting, const std::string& name, const std::string& cutoff,
+    const std::optional<state::UsageRowKey>& successor) {
   auto key = state::parseKey(name);
   requireStorage(provisioned() && !pending() && key && state::key(*key) == name, "invalid usage mutation");
   bool allowed = false;
   if (auto row = std::get_if<state::UsageRowKey>(&*key)) {
     // The writer also prunes strictly superseded rows in retained hours.
-    allowed = row->nodeId == node && (deleting || row->hour >= cutoff);
+    bool prune = successor && row->revision < UINT64_MAX && *successor ==
+        state::UsageRowKey{node, row->tenantId, row->hour, row->revision + 1};
+    allowed = row->nodeId == node && (deleting ? row->hour < cutoff || prune : row->hour >= cutoff);
   } else if (auto proof = std::get_if<state::UsageProofKey>(&*key)) {
     allowed = proof->nodeId == node && (deleting ? proof->hour < cutoff : proof->hour >= cutoff);
   } else if (auto old = std::get_if<state::HourlyUsageKey>(&*key)) {

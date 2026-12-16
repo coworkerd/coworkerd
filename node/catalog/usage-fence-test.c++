@@ -28,6 +28,7 @@ const std::string hour = "2026-02-03T05", next = "2026-02-03T06";
 const auto now = usageHourStartMs(hour) + 1800000;
 const UsageProofKey proof{"n", "x", hour};
 const UsageRowKey row{"n", "x", hour, 1};
+const UsageRowKey secondRow{"n", "x", hour, 2};
 const std::string legacy = key(HourlyUsageKey{"n", hour});
 const std::string seal = key(UsageRetentionKey{"n", next});
 
@@ -39,12 +40,18 @@ struct Store {
   size_t lists = 0;
   kj::Promise<void>* gate = nullptr;
   kj::Promise<void>* listing = nullptr;
+  bool refused = false, failConfirmation = false;
+  uint32_t retries = 0;
+  std::string failedRead, missing;
+  kj::Promise<void>* prune = nullptr;
   bool ambiguous = false, busy = false, replay = false;
   std::function<void()> inspect;
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
-      std::string token, std::string delimiter) {
+      std::string token, std::string delimiter = {}) {
     ++lists;
+    if (failConfirmation && prefix == usageRetentionPrefix("n") && data.contains(seal))
+      failStorage("failed final retention listing");
     check(delimiter.empty() && limit > 0, "unexpected list");
     ObjectListingPage page;
     for (auto& [name, bytes]: data) {
@@ -60,6 +67,7 @@ struct Store {
   }
 
   kj::Promise<ObjectResponse> get(std::string name) {
+    if (name == failedRead) failStorage("failed fixture GET");
     if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, data.at(name)};
   }
@@ -68,20 +76,23 @@ struct Store {
     mutations.push_back(name);
     if (inspect) inspect();
     if (gate) co_await *std::exchange(gate, nullptr);
+    if (refused) failStorage("connection refused before PUT");
     if (busy) co_return CreateResult{false, 409};
     bool created = data.emplace(name, bytes).second;
     if (ambiguous) {
-      auto error = KJ_EXCEPTION(FAILED, "lost PUT reply");
+      auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost PUT reply"));
       markWriteOutcomeUnknown(error);
       throw kj::mv(error);
     }
-    co_return CreateResult{created, created ? 200u : 412u, 0, replay};
+    co_return CreateResult{created, created ? 200u : 412u, 0, replay, retries};
   }
 
   kj::Promise<ObjectResponse> remove(std::string name) {
     mutations.push_back(name);
     if (inspect) inspect();
     if (gate) co_await *std::exchange(gate, nullptr);
+    if (prune) co_await *std::exchange(prune, nullptr);
+    if (!missing.empty()) co_return ObjectResponse{404, "<Error><Code>" + missing + "</Code></Error>"};
     data.erase(name);
     if (ambiguous) co_return ObjectResponse{503, {}};
     co_return ObjectResponse{204, {}};
@@ -233,6 +244,8 @@ void imported(kj::WaitScope& wait) {
   for (UsageProofKey other: {UsageProofKey{"other", "x", hour}, {"n", "x", next}, {"n", "y", hour}}) {
     check(!owner.acknowledged(other) && !owner.confirmsEmpty(other), "borrowed another baseline");
   }
+  check(f.store.mutations == std::vector{key(proof)}, "repeated or missing imported proof");
+  f.store.mutations.clear();
   auto& ledger = usage->ledger();
   ledger.charge("y", hour, {1});
   check(!flushUsageBatch(ledger, 1).wait(wait) && f.store.mutations.empty(), "missing evidence seeded zero");
@@ -245,24 +258,38 @@ void overwrite(kj::WaitScope& wait) {
   for (std::string order: {"AaBb", "ABab", "ABba", "BbAa", "BAab", "BAba"}) {
     Fixture f;
     auto a = f.authority();
-    uint64_t last = 0;
-    auto gate = kj::newPromiseAndFulfiller<void>();
+    uint64_t last = 0, acknowledged = 0;
+    unsigned delivered = 0;
+    auto first = kj::newPromiseAndFulfiller<void>();
+    auto second = kj::newPromiseAndFulfiller<void>();
+    // The two legacy snapshots are cumulative. Acknowledging the earlier
+    // snapshot late cannot withdraw the newer snapshot's extra two.
+    auto receipt = [&](kj::Promise<void> reply, uint64_t cumulative) -> kj::Promise<void> {
+      co_await reply;
+      acknowledged = std::max(acknowledged, cumulative);
+      ++delivered;
+    };
     a.provision = [&]() -> kj::Promise<UsageOrigin> {
-      co_await gate.promise;
-      UsageOrigin result{f.bucket, "n", UsageOrigin::IMPORTED, {{proof, UsageCounts{7}}}};
-      co_return result;
+      co_await kj::joinPromises(kj::arr(receipt(kj::mv(first.promise), 5), receipt(kj::mv(second.promise), 7)));
+      co_return UsageOrigin{f.bucket, "n", UsageOrigin::IMPORTED, {{proof, UsageCounts{acknowledged}}}};
     };
     {
       auto owner = f.writer(std::move(a));
       auto start = owner.open(now, 1);
+      check(!start.poll(wait), "opened before either reply");
+      unsigned replies = 0;
       for (auto step: order) {
         if (step == 'A' || step == 'B') {
           last = step == 'A' ? 5 : 7;
           f.store.data[legacy] = nodeUsageHourJson({"n", hour, 1, {{"x", {last}}}});
+        } else {
+          (step == 'a' ? first : second).fulfiller->fulfill();
+          ++replies;
         }
-        check(!start.poll(wait) && !f.store.lists, "legacy response admitted writer");
+        auto ready = start.poll(wait);
+        check(delivered == replies && ready == (replies == 2) && owner.held("n") == ready &&
+            (ready || (!f.store.lists && f.store.mutations.empty())), "legacy response admitted writer");
       }
-      gate.fulfiller->fulfill();
       start.wait(wait);
     }
     auto owner = f.writer(f.authority());
@@ -285,20 +312,25 @@ void cancelled(kj::WaitScope& wait) {
   for (bool deleting: {false, true}) {
     Fixture f;
     auto& s = f.store;
-    if (deleting) s.data[key(row)] = encodeUsageRecord(row, {1});
+    if (deleting) s.data[key(row)] = encodeUsageRecord(row, {5});
     {
       auto owner = f.writer(f.fresh());
-      owner.open(now, 1).wait(wait);
+      auto usage = owner.open(now, 1).wait(wait);
       auto gate = kj::newPromiseAndFulfiller<void>();
-      s.gate = &gate.promise;
+      (deleting ? s.prune : s.gate) = &gate.promise;
+      usage->ledger().charge("x", hour, {deleting ? 2u : 3u});
       bool reserved = false;
       s.inspect = [&] {
         auto expected = std::string(deleting ? "\nDELETE\n" : "\nPUT\n") + key(row) + "\n";
         reserved = f.journal().ends_with(expected);
       };
       {
-        auto attempt = dispatch(owner, deleting);
-        check(!attempt.poll(wait) && s.mutations.size() == 1, "missing delayed mutation");
+        auto attempt = flushUsageBatch(usage->ledger(), 1);
+        check(!attempt.poll(wait) && s.mutations.size() == (deleting ? 2u : 1u), "missing delayed mutation");
+        if (deleting) {
+          check(s.mutations == std::vector{key(secondRow), key(row)} && s.data.contains(key(row)) &&
+              decodeUsageRecord(secondRow, s.data.at(key(secondRow))).requests == 7, "pruned before successor");
+        }
         check(reserved, "mutation dispatched before disk intent");
       }
       s.inspect = {};
@@ -329,19 +361,21 @@ void cancelled(kj::WaitScope& wait) {
     check(successor.held("n") && f.journal().ends_with("clean\n"), "failed to retire exact attempt");
     usage->ledger().charge("x", hour, {1});
     check(flushUsageBatch(usage->ledger(), 1).wait(wait), "could not continue after exclusion");
-    UsageRowKey written{"n", "x", hour, deleting ? 1u : 2u};
-    check(decodeUsageRecord(written, s.data.at(key(written))).requests == (deleting ? 1u : 4u),
+    UsageRowKey written{"n", "x", hour, deleting ? 3u : 2u};
+    check(decodeUsageRecord(written, s.data.at(key(written))).requests == (deleting ? 8u : 4u),
         "seeded before late mutation");
   }
 }
 
 void ambiguous(kj::WaitScope& wait) {
-  for (auto kind: {"lost PUT", "failed DELETE", "conflict", "readback"}) {
+  for (auto kind: {"lost PUT", "failed DELETE", "conflict", "readback", "retried"}) {
     Fixture f;
     auto& s = f.store;
     s.busy = std::string_view(kind) == "conflict";
     s.replay = std::string_view(kind) == "readback";
-    s.ambiguous = !s.busy && !s.replay;
+    s.retries = std::string_view(kind) == "retried";
+    s.ambiguous = !s.busy && !s.replay && !s.retries;
+    if (std::string_view(kind) == "failed DELETE") s.data[key(secondRow)] = encodeUsageRecord(secondRow, {7});
     {
       auto owner = f.writer(f.fresh());
       owner.open(now, 1).wait(wait);
@@ -360,6 +394,7 @@ void sealing(kj::WaitScope& wait) {
     auto usage = owner.open(now, 1).wait(wait);
     auto gate = kj::newPromiseAndFulfiller<void>();
     f.store.gate = &gate.promise;
+    if (deleting) f.store.data[key(secondRow)] = encodeUsageRecord(secondRow, {7});
     auto call = dispatch(owner, deleting);
     check(!call.poll(wait), "request finished before settlement");
     auto sweep = usage->sweep(now + 7200000);
@@ -394,6 +429,162 @@ void contradictions(kj::WaitScope& wait) {
   usage->ledger().charge("x", hour, {1});
   check(!flushUsageBatch(usage->ledger(), 1).wait(wait) && !f.store.data.contains(key(row)),
       "legacy seed overrode explicit empty evidence");
+}
+
+void refusedCreate(kj::WaitScope& wait) {
+  Fixture f;
+  {
+    auto owner = f.writer(f.fresh());
+    auto usage = owner.open(now, 1).wait(wait);
+    auto& ledger = usage->ledger();
+    f.store.refused = true;
+    ledger.charge("x", hour, {5});
+    check(!flushUsageBatch(ledger, 1).wait(wait) && ledger.isDirty({"n", hour, "x"}) &&
+        owner.held("n") && f.journal().ends_with("clean\n") && !f.store.data.contains(key(row)),
+        "connection refusal stopped writer");
+    f.store.refused = false;
+    ledger.charge("y", hour, {3});
+    check(ledger.flush({"n", hour, "y"}).wait(wait), "refusal blocked sibling");
+    check(ledger.flush({"n", hour, "x"}).wait(wait) &&
+        decodeUsageRecord(row, f.store.data.at(key(row))).requests == 5, "lost charge on retry");
+  }
+  auto reopened = f.writer(f.authority());
+  reopened.open(now, 1).wait(wait);
+  check(reopened.held("n"), "refusal blocked restart");
+}
+
+void retiredHistory(kj::WaitScope& wait) {
+  Fixture f;
+  f.store.data[legacy] = nodeUsageHourJson({"n", hour, 2, {{"x", {7}}}});
+  auto a = f.authority();
+  a.provision = [&]() -> kj::Promise<UsageOrigin> {
+    co_return UsageOrigin{f.bucket, "n", UsageOrigin::IMPORTED, {{proof, UsageCounts{7}}}};
+  };
+  f.store.refused = true;
+  refuses([&] { f.writer(a).open(now + 86400000, 48).wait(wait); }, "opened without imported proof");
+  f.store.refused = false;
+  f.writer(f.authority()).open(now + 86400000, 48).wait(wait);
+  f.owns = false;
+  fs::remove_all(f.dir);
+  auto counts = readUsageProof(f.store, proof).wait(wait);
+  auto prior = readLegacyHour(f.store, {"n", hour}).wait(wait);
+  check(counts && prior && counts->requests == 7 && prior->tenants.at("x").requests == counts->requests &&
+      !f.store.data.contains(key(row)), "retired history needs another charge");
+}
+
+void existingEvidence(kj::WaitScope& wait) {
+  for (bool matches: {false, true}) {
+    Fixture f;
+    auto a = f.authority();
+    UsageProofKey retained{"n", "x", next};
+    f.store.data[seal] = formatOnlyBody(f.bucket.format);
+    f.store.data[key(retained)] = encodeUsageRecord(retained, {matches ? 9u : 8u});
+    a.provision = [&]() -> kj::Promise<UsageOrigin> {
+      co_return UsageOrigin{f.bucket, "n", UsageOrigin::IMPORTED,
+          {{proof, UsageCounts{7}}, {retained, UsageCounts{9}}}};
+    };
+    auto owner = f.writer(a);
+    if (matches) owner.open(now + 3600000, 1).wait(wait);
+    else refuses([&] { owner.open(now + 3600000, 1).wait(wait); }, "conflicting proof accepted");
+    check(f.store.mutations == std::vector{key(retained)} && owner.held("n") == matches &&
+        f.journal().ends_with("clean\n"), "expired or unconfirmed legacy proof");
+  }
+}
+
+void deletionProof(kj::WaitScope& wait) {
+  Fixture f;
+  f.store.data[key(row)] = encodeUsageRecord(row, {5});
+  auto owner = f.writer(f.fresh());
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  f.store.listing = &gate.promise;
+  auto start = owner.open(now, 1);
+  check(!start.poll(wait) && !owner.held("n"), "early startup admission");
+  refuses([&] { dispatch(owner, false).wait(wait); }, "startup admitted direct create");
+  gate.fulfiller->fulfill();
+  start.wait(wait);
+  refuses([&] { owner.remove(key(row)).wait(wait); }, "deleted sole retained row");
+  owner.excludeBefore("n", next).wait(wait);
+  refuses([&] { owner.remove(key(row)).wait(wait); }, "unconfirmed cutoff deleted row");
+  refuses([&] { owner.remove(legacy).wait(wait); }, "unconfirmed cutoff deleted history");
+  refuses([&] { owner.remove(key(UsageRetentionKey{"n", hour})).wait(wait); }, "deleted greatest marker");
+  check(f.store.mutations.empty() && owner.held("n") && f.journal().ends_with("clean\n"),
+      "invalid deletion reached bucket");
+}
+
+void definitiveReplies(kj::WaitScope& wait) {
+  for (bool absent: {false, true}) {
+    Fixture f;
+    auto owner = f.writer(f.fresh());
+    auto usage = owner.open(now, 1).wait(wait);
+    f.store.failedRead = legacy;
+    usage->ledger().charge("x", hour, {5});
+    check(!flushUsageBatch(usage->ledger(), 1).wait(wait) && f.store.mutations.empty() &&
+        owner.held("n") && f.journal().ends_with("clean\n"), "failed seed did not stay clean");
+    f.store.failedRead.clear();
+    f.store.data[key(row)] = encodeUsageRecord(row, {5});
+    auto reply = owner.createOnce(key(row), encodeUsageRecord(row, {8})).wait(wait);
+    check(!reply.created && reply.status == 412 && owner.held("n") && f.journal().ends_with("clean\n"),
+        "direct 412 left reservation");
+    f.store.data[key(secondRow)] = encodeUsageRecord(secondRow, {7});
+    f.store.data.erase(key(row));
+    f.store.missing = absent ? "NoSuchKey" : "NoSuchBucket";
+    if (absent) owner.remove(key(row)).wait(wait);
+    else refuses([&] { owner.remove(key(row)).wait(wait); }, "unverified missing bucket");
+    check(owner.held("n") == absent && f.journal().ends_with("clean\n") == absent,
+        "incorrect missing DELETE disposition");
+  }
+}
+
+void confirmation(kj::WaitScope& wait) {
+  Fixture f;
+  auto owner = f.writer(f.fresh());
+  auto usage = owner.open(now, 1).wait(wait);
+  f.store.data[legacy] = nodeUsageHourJson({"n", hour, 1, {{"x", {5}}}});
+  f.store.failConfirmation = true;
+  refuses([&] { usage->sweep(now + 7200000).wait(wait); }, "failed final listing permitted cleanup");
+  refuses([&] { owner.remove(legacy).wait(wait); }, "unconfirmed marker permitted direct removal");
+  check(owner.held("n") && f.journal().ends_with("clean\n") && f.store.data.contains(legacy) &&
+      f.store.data.contains(seal), "failed confirmation lost reservation state");
+  f.store.failConfirmation = false;
+  usage->sweep(now + 7200000).wait(wait);
+  check(!f.store.data.contains(legacy) && f.store.data.contains(seal), "confirmed cleanup did not resume");
+}
+
+void limits(kj::WaitScope& wait) {
+  Fixture f;
+  UsageProofKey id{std::string(255, 'n'), std::string(63, 't'), hour};
+  UsageCounts maximum{UINT64_MAX, UINT64_MAX, UINT64_MAX, 1.0, 2.0};
+  {
+    UsageAuthority<Store> a;
+    a.owns = [&](const Store& client, const Bucket& bucket, const std::string& node) {
+      return &client == &f.store && bucket == f.bucket && node == id.nodeId;
+    };
+    a.provision = [&]() -> kj::Promise<UsageOrigin> {
+      co_return UsageOrigin{f.bucket, id.nodeId, UsageOrigin::IMPORTED, {{id, maximum}}};
+    };
+    Fence owner(f.store, f.dir, f.bucket, id.nodeId, a);
+    owner.open(now, 1).wait(wait);
+    check(encodeUsageRecord(id, maximum) == f.store.data.at(key(id)), "maximum counters truncated");
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    f.store.gate = &gate.promise;
+    UsageRowKey last{id.nodeId, id.tenantId, hour, UINT64_MAX};
+    auto put = owner.createOnce(key(last), encodeUsageRecord(last, maximum));
+    check(!put.poll(wait) && f.journal().size() < 16384, "maximum identity did not fit");
+    auto drain = owner.excludeBefore(id.nodeId, next);
+    check(!drain.poll(wait), "drain omitted maximum key");
+    refuses([&] { owner.excludeBefore(id.nodeId, next).wait(wait); }, "two overlapping drains");
+    gate.fulfiller->fulfill();
+    put.wait(wait);
+    drain.wait(wait);
+  }
+  std::ofstream(f.dir / "usage-writer") << std::string(16385, 'x');
+  try {
+    Fence owner(f.store, f.dir, f.bucket, id.nodeId, [] { return true; });
+    check(false, "accepted oversized writer snapshot");
+  } catch (const kj::Exception& e) {
+    check(std::string_view(e.getDescription().cStr()).find("invalid usage file") != std::string_view::npos,
+        "oversized file read before rejection");
+  }
 }
 
 void cancelledDrain(kj::WaitScope& wait) {
@@ -442,6 +633,7 @@ void lateListing(kj::WaitScope& wait) {
     };
     auto owner = f.writer(a);
     auto usage = owner.open(now, 1).wait(wait);
+    f.store.mutations.clear();
     UsageWriter writer(owner);
     auto gate = kj::newPromiseAndFulfiller<void>();
     f.store.listing = &gate.promise;
@@ -449,14 +641,16 @@ void lateListing(kj::WaitScope& wait) {
     check(!old.poll(wait) && !f.store.listing && f.store.mutations.empty(),
         "did not hold the completed retention scan before publication");
     usage->sweep(now + 7200000).wait(wait);
-    check(f.store.data.contains(seal), "retention marker missing before stale response");
+    check(f.store.data.contains(seal) && !f.store.data.contains(key(proof)),
+        "retention marker missing before stale response");
+    auto swept = f.store.mutations;
     gate.fulfiller->fulfill();
     bool accepted = false;
     try { accepted = old.wait(wait); }
     catch (const kj::Exception& error) {
       if (!isStorageFailure(error)) throw;
     }
-    check(!accepted && f.store.mutations == std::vector{seal}, proving ?
+    check(!accepted && f.store.mutations == swept, proving ?
         "stale retention listing dispatched proof" : "stale retention listing dispatched replacement");
     check(owner.held("n") && f.journal().ends_with("clean\n"), "stale local attempt poisoned live writer");
     UsageRowKey retained{"n", "x", next, 1};
@@ -524,6 +718,13 @@ int main() {
   launcher(wait);
   admission(wait);
   binding(wait);
+  refusedCreate(wait);
+  retiredHistory(wait);
+  existingEvidence(wait);
+  deletionProof(wait);
+  definitiveReplies(wait);
+  confirmation(wait);
+  limits(wait);
   imported(wait);
   overwrite(wait);
   cancelled(wait);
