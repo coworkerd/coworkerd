@@ -198,7 +198,7 @@ ConditionalEdit setWorkerLimits(WorkerTarget target, WorkerLimits limits, Refusa
 }
 
 ConditionalEdit putWorkerSecret(WorkerTarget target, std::string name, const SecretsKey& key,
-    std::string value, Refusal& refusal) {
+    std::string value, Refusal& refusal, bool* created) {
   // Seal once for this request. The edit borrows neither the key nor the
   // submitted value and keeps only an identity-bound sealed record.
   KJ_DEFER(std::fill(value.begin(), value.end(), '\0'));
@@ -208,14 +208,15 @@ ConditionalEdit putWorkerSecret(WorkerTarget target, std::string name, const Sec
       apiName(target.worker) && environmentName(name))
     sealed = state::seal(key, {target.tenant, target.worker, name}, value, target.nowUnixMs);
   return [target = std::move(target), name = std::move(name), sealed = std::move(sealed),
-      problem = std::move(problem), errors = EditErrors(value), &refusal](const Manifest& m) {
+      problem = std::move(problem), errors = EditErrors(value), &refusal, created](const Manifest& m) {
     checkTarget(m, target, refusal, errors);
     checkName(name, refusal, errors);
     if (!problem.empty()) reject(refusal, ApiAnswer::error(422, "SECRET_REFUSED", problem));
     requireStorage(sealed.has_value(), "missing prepared Worker secret");
     auto prior = findWorker(m, target.worker);
     Worker next = prior ? *prior : Worker{};
-    next.secrets[name] = *sealed;
+    const auto inserted = next.secrets.insert_or_assign(name, *sealed).second;
+    if (created) *created = inserted;
     checkQuotas(m, target.worker, next, refusal, errors);
     return changed(m, target, std::move(next));
   };

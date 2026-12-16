@@ -9,7 +9,9 @@
 namespace coworkerd::control {
 
 kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter writer, std::string tenantId,
-    std::string defaultHost, bool pathRouting, Edit edit, std::optional<std::string> submittedWorker) {
+    std::string defaultHost, bool pathRouting, Edit edit, std::optional<std::string> submittedWorker,
+    std::optional<state::RouteError>* rejected) {
+  if (rejected) rejected->reset();
   KJ_REQUIRE(state::validTenantId(tenantId), "invalid route tenant");
   KJ_REQUIRE(tenantId != DEFAULT_TENANT || writer == state::RouteWriter::TOOL,
       "only the internal tool can edit the system tenant");
@@ -31,8 +33,9 @@ kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter
   }
 
   co_return Edit([writer, tenantId = std::move(tenantId), defaultHost = std::move(defaultHost),
-      pathRouting, submittedWorker = std::move(submittedWorker),
+      pathRouting, rejected, submittedWorker = std::move(submittedWorker),
       latest = std::move(latest), edit = std::move(edit)](const state::Manifest& base) {
+    if (rejected) rejected->reset();
     // Each computation sees a fresh base after the claim reads. A proof
     // survives a conflict only while the exact pair remains listed (§5).
     KJ_REQUIRE(base.tenantId == tenantId, "route edit for a different tenant");
@@ -69,6 +72,7 @@ kj::Promise<Edit> prepareRouteEdit(state::ClaimStore& claims, state::RouteWriter
     };
     auto error = validate();
     if (error) {
+      if (rejected) *rejected = *error;
       switch (*error) {
         case state::RouteError::RESERVED_TENANT: KJ_FAIL_REQUIRE("reserved route tenant");
         case state::RouteError::UNCLAIMED_HOST: KJ_FAIL_REQUIRE("tenant does not hold the route hostname");

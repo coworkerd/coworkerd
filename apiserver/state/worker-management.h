@@ -48,8 +48,9 @@ ConditionalEdit deleteWorkerVersion(WorkerTarget, std::string version, std::opti
 ConditionalEdit setWorkerLimits(WorkerTarget, WorkerLimits, std::optional<ApiAnswer>& refusal);
 // The raw edit only covers immediate refusals. Use WorkerManagement::putSecret
 // for PUT so the final publication refusal is filtered as well.
+// On successful publication, created describes the winning edit's base.
 ConditionalEdit putWorkerSecret(WorkerTarget, std::string name, const SecretsKey&, std::string value,
-    std::optional<ApiAnswer>& refusal);
+    std::optional<ApiAnswer>& refusal, bool* created = nullptr);
 ConditionalEdit deleteWorkerSecret(WorkerTarget, std::string name, const WorkerSnapshot&,
     std::optional<ApiAnswer>& refusal, bool& changedBase);
 
@@ -84,12 +85,12 @@ public:
   // final API error. A limit imposed by the writer can reject an otherwise
   // valid edit. Keep only a fingerprint while the sealed edit is retried.
   kj::Promise<std::variant<PublishedTenant, ApiAnswer>> putSecret(WorkerTarget target,
-      std::string name, const SecretsKey& key, std::string value) {
+      std::string name, const SecretsKey& key, std::string value, bool* created = nullptr) {
     auto id = target.tenant;
     auto length = value.size();
     auto fingerprint = length >= 8 ? sha256Hex(value) : std::string{};
     std::optional<ApiAnswer> refusal;
-    auto edit = putWorkerSecret(std::move(target), std::move(name), key, std::move(value), refusal);
+    auto edit = putWorkerSecret(std::move(target), std::move(name), key, std::move(value), refusal, created);
     try {
       co_return co_await writer.publish(std::move(id), std::move(edit));
     } catch (const kj::Exception& error) {

@@ -12,7 +12,9 @@ namespace coworkerd::control {
 // routes were submitted or activated, even on an identical resubmission.
 // Omit it for a whole-tenant replacement. Unrelated edits go to commit
 // directly and never reapply path admission to stored routes.
+// If supplied, rejected must outlive the edit. A storage error leaves it empty.
 kj::Promise<Edit> prepareRouteEdit(state::ClaimStore&, state::RouteWriter, std::string tenantId,
-    std::string defaultHost, bool pathRouting, Edit, std::optional<std::string> submittedWorker = std::nullopt);
+    std::string defaultHost, bool pathRouting, Edit, std::optional<std::string> submittedWorker = std::nullopt,
+    std::optional<state::RouteError>* rejected = nullptr);
 
 }  // namespace coworkerd::control
