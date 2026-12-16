@@ -66,7 +66,7 @@ async function recordProjects(args) {
 
 test('partition controls use isolated projects, both overlays and the default confirmation policy', async () => {
   const regular = await projects();
-  for (const [name, size] of [['partition-idle', 2], ['partition-quorum', 3]]) {
+  for (const [name, size] of [['partition-idle', 2], ['partition-quorum', 3], ['partition-rejoin', 2]]) {
     assert.ok(!regular.some(p => p.names.includes(name)));
     const named = await projects(name);
     assert.deepEqual(named.map(p => p.names), [[name]]);
@@ -77,12 +77,12 @@ test('partition controls use isolated projects, both overlays and the default co
     const config = options.configureNode('node-1');
     assert.equal(config.advertisedAddress, 'peer-link:18001');
     assert.equal(config.durableObjects, undefined);
-    assert.equal(config.storage?.endpoint, size === 2 ? undefined : 'http://partition-uploads:8381');
+    assert.equal(config.storage?.endpoint, name === 'partition-idle' ? undefined : 'http://partition-uploads:8381');
     const args = cluster.composeArgs(['up']);
     const files = args.flatMap((arg, i) => arg === '-f' ? [args[i + 1]] : []);
     assert.match(files[1], /peer-link\.yml$/);
     assert.match(files[2], /partition-bucket\.yml$/);
-    if (size === 3) assert.match(files[3], /partition-uploads\.yml$/);
+    if (name !== 'partition-idle') assert.match(files[3], /partition-uploads\.yml$/);
     assert.equal(files.at(-1), cluster.override);
   }
 });

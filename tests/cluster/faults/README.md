@@ -93,7 +93,7 @@ them. No production code calls the fixture.
 
 ## Peer partition controls
 
-Build the local native key reader with the same source as the two daemons.
+Build the local native key reader with the same source as the daemons.
 The named cases use the shared peer relay and a separate, read-only bucket
 probe on the test project's backend. Each invocation owns a new project.
 
@@ -101,17 +101,28 @@ probe on the test project's backend. Each invocation owns a new project.
 cmake --build build --target coworkerd-data-ox-keys
 COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-idle
 COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-quorum
+COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-rejoin
 ```
 
-The first case starts two members. The second starts three, so one partner
-can still answer each owner. The fixture deploys a new Worker, selects three
-different shards and sends requests directly to their owners. A third root
+`partition-idle` starts two members. `partition-quorum` starts three, so one
+partner can still answer each owner while the target uploads are held.
+The fixture deploys a new Worker, selects three different shards and sends requests directly to their owners. A third root
 receives no requests during the outage. The case compares each confirmation
 with a fresh routed read of its own key after recovery.
 
 The relay measures its own outage. The exact per-connection decision is
 checked in `data-bucket-terms`, with both 200 ms and 1 s LIST intervals.
-For these controls the initial OPEN must remain the only term. Each check
+For both controls the initial OPEN must remain the only term. Each check
 uses a complete listing decoded by `coworkerd-data-ox-keys` and independent
 reads of the term and start bodies. A release, another cut or a different
 owner fails the case.
+
+`partition-rejoin` starts two members and issues the writes before the
+relay outage can have lasted a full interval. The bucket relay must see
+both old tails pending after that interval. On release the case checks
+each successful upload before the next term and its OPEN. Both active
+shards must accept a local write while they have no partners. A short
+reconnect must leave those terms unchanged. After a full stable interval,
+both shards must admit their original partners in term 3. The idle shard
+keeps term 1 throughout. A failed transition is reported even if the
+earlier confirmed keys can still be read.

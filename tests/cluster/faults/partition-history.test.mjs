@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkPartitionHistory } from './partition-history.mjs';
+import { checkPartitionHistory, checkDrainOrder } from './partition-history.mjs';
 
 const scope = { namespaceId: 'a'.repeat(64), shard: 9 };
 const owner = { nodeId: 'node-1', nodeEpoch: '9', instance: 'first' };
@@ -55,3 +55,23 @@ for (const [name, mutate] of [
     await assert.rejects(f.check(), { code: 'ERR_ASSERTION' });
   });
 }
+
+test('require the old tail before the next term and the term before its OPEN', () => {
+  const upload = (arrival, parsed, held = false) => ({
+    node: owner.nodeId, arrival, sent: arrival + 1, end: arrival + 2, status: 200, held, parsed,
+  });
+  const tail = upload(1, { kind: 'small-log', namespaceId: target.namespaceId, objectId: target.objectId,
+    generation: 1, term: '1', number: 0, last: '2' }, true);
+  const term = upload(4, { ...scope, kind: 'term', term: '2' });
+  const start = upload(7, { ...scope, kind: 'start', term: '2' });
+  checkDrainOrder([tail, term, start], target);
+  for (const entries of [
+    [term, start], [tail, term, term, start], [tail, start], [tail, term],
+    [{ ...tail, held: false }, term, start],
+    [{ ...tail, node: 'node-2' }, term, start],
+    [{ ...tail, parsed: { ...tail.parsed, last: '1' } }, term, start],
+    [{ ...tail, end: 5 }, term, start],
+    [tail, { ...term, end: 8 }, start],
+    [tail, term, { ...start, status: 503 }],
+  ]) assert.throws(() => checkDrainOrder(entries, target), { code: 'ERR_ASSERTION' });
+});

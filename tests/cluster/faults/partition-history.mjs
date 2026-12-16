@@ -39,3 +39,23 @@ export async function checkPartitionHistory(rows, read, target, partnersByTerm) 
     assert.deepEqual([start.format, start.start], [format, 'open'], 'shard did not open');
   }
 }
+
+// arrival, sent and end come from the same relay clock. A held request alone
+// does not establish that the old tail reached storage before the next term.
+export function checkDrainOrder(trace, root) {
+  const entries = trace.filter(e => e.node === root.nodeId && e.parsed?.namespaceId === root.namespaceId);
+  const tails = entries.filter(({ held, parsed: p }) => held && p.objectId === root.objectId &&
+    p.number === 0 && ['small-log', 'merged-log'].includes(p.kind) &&
+    p.generation === 1 && p.term === '1' && BigInt(p.last) >= 2n);
+  const next = kind => entries.filter(({ parsed: p }) => p.kind === kind && p.shard === root.shard && p.term === '2');
+  const terms = next('term'), starts = next('start');
+  assert.ok(tails.length, 'no old tail upload');
+  assert.equal(terms.length, 1, 'expected one next term');
+  assert.equal(starts.length, 1, 'expected one next start');
+  for (const entry of [...tails, ...terms, ...starts]) {
+    assert.equal(entry.status, 200, 'unsuccessful upload');
+    assert.ok(entry.arrival < entry.sent && entry.sent < entry.end, 'incomplete upload');
+  }
+  assert.ok(tails.every(e => e.end < terms[0].arrival), 'next term before old tail upload');
+  assert.ok(terms[0].end < starts[0].arrival, 'start before term confirmation');
+}

@@ -8,7 +8,7 @@ import { eventually } from '../cluster.mjs';
 import { hash } from '../storage/s3-request.mjs';
 import { withBarriers } from './barriers.mjs';
 import { oxKeys } from './ox.mjs';
-import { checkPartitionHistory } from './partition-history.mjs';
+import { checkPartitionHistory, checkDrainOrder } from './partition-history.mjs';
 import { peerLink, peerLinkOptions } from './peer-link.mjs';
 
 const pair = ['node-1', 'node-2'];
@@ -30,11 +30,11 @@ export default {
 };
 `;
 
-export function partitionOptions(twoNodes) {
+export function partitionOptions(twoNodes, switching = false) {
   const peer = peerLinkOptions();
   const probe = fileURLToPath(new URL('./partition-bucket.yml', import.meta.url));
   const options = { ...peer, twoNodes, membership, apiserverMembership: membership, composeOverlay: [peer.composeOverlay, probe] };
-  if (!twoNodes) {
+  if (!twoNodes || switching) {
     options.composeOverlay.push(fileURLToPath(new URL('./partition-uploads.yml', import.meta.url)));
     options.configureNode = node => ({
       ...peer.configureNode(node),
@@ -131,7 +131,7 @@ function keyReader(cluster) {
   return resolve(process.env.COWORKERD_CLUSTER_BIN_DIR ?? join(cluster.productRoot, 'build'), 'coworkerd-data-ox-keys');
 }
 
-async function history(cluster, b, roots, phase) {
+async function history(cluster, b, roots, phase, count = 1) {
   const probe = async (...keys) => JSON.parse(await cluster.compose([
     'exec', '-T', 'partition-bucket', 'node', '/partition-bucket.mjs', ...keys,
   ]));
@@ -146,18 +146,22 @@ async function history(cluster, b, roots, phase) {
     const own = rows.filter(({ parsed: p }) => p && p.namespaceId === root.namespaceId && p.shard === shard);
     b.observe(b.step(nodeId, 'history', root.root + '/' + phase, 1),
       own.map(({ key, parsed }) => ({ ...parsed, body: bodies.get(key) })));
-    await checkPartitionHistory(rows, key => bodies.get(key), { ...root, format: marker.format }, [root.partners]);
-    const records = own.filter(({ key }) => bodies.has(key)).map(({ key }) => bodies.get(key));
-    if (phase === 'before') root.records = records;
-    else assert.deepEqual(records, root.records, 'the initial term or start changed');
+    const plan = [root.partners, [], root.partners].slice(0, root.idle ? 1 : count);
+    await checkPartitionHistory(rows, key => bodies.get(key), { ...root, format: marker.format }, plan);
+    root.records ??= new Map();
+    for (const { key } of own) {
+      if (!bodies.has(key)) continue;
+      if (root.records.has(key)) assert.deepEqual(bodies.get(key), root.records.get(key), 'immutable record changed');
+      else root.records.set(key, bodies.get(key));
+    }
   }
-  console.log(phase, 'term 1 OPEN on', roots.map(t => [t.nodeId, t.shard, t.partners]));
+  console.log(phase, 'OPEN on', roots.map(t => [t.nodeId, t.shard, t.idle ? 1 : count]));
 }
 
-// Keep uploads for both active roots behind the relay until the clients
-// have their answers. An early acknowledgement cannot come from the bucket.
-// The idle shard and the membership, term and start paths stay independent.
-async function remainingPartner(cluster, b, active) {
+// With a remaining partner the clients must finish before release. Without
+// one they must still be waiting when the old tail reaches the gate. Never
+// hold membership, terms, starts or the idle root.
+async function guardedWrites(cluster, b, active, pending) {
   const command = async (action, ...args) => JSON.parse(await cluster.compose([
     'exec', '-T', 'partition-uploads', 'node', '/partition-uploads.mjs', action, ...args,
   ], { cleanup: action === 'release' }));
@@ -178,26 +182,67 @@ async function remainingPartner(cluster, b, active) {
       parsed.objectId === root.objectId && start.events[i].node === root.nodeId && start.events[i].status === 200),
       'missing initial root upload through the selected relay');
   }
-  const outcomes = await Promise.allSettled(active.map(root => write(cluster, b, root, 'isolated')));
-  const end = await command('status');
-  assert.equal(end.state, 'held');
-  const entries = end.events.slice(start.events.length);
-  const binary = keyReader(cluster);
-  const rows = await oxKeys(binary, entries.map(e => e.key), { signal: b.signal });
-  for (const [i, { parsed }] of rows.entries()) {
-    const { held, node, sent, arrival } = entries[i];
-    const root = active.find(t => t.namespaceId === parsed?.namespaceId && t.objectId === parsed?.objectId);
-    if (!held && !root) continue;
-    assert.equal(root?.nodeId, node, 'delayed an unrelated upload');
-    assert.equal(held, true, 'an owner upload bypassed the hold');
-    assert.equal(sent, undefined, 'an owner upload left before the client result');
-    b.observe(b.step(node, 'held-upload', root.root, arrival), parsed);
-  }
-  await release();
-  for (const outcome of outcomes) if (outcome.status === 'rejected') throw outcome.reason;
+  const settled = new Map();
+  const requests = Promise.allSettled(active.map(async root => {
+    try {
+      await write(cluster, b, root, 'isolated');
+      settled.set(root.nodeId, 'confirmed');
+    } catch (e) {
+      settled.set(root.nodeId, e.message);
+      throw e;
+    }
+  }));
+  const inspect = async () => {
+    if (pending) await pending.wait();
+    else await requests;
+    const end = await command('status');
+    assert.equal(end.state, 'held');
+    const entries = end.events.slice(start.events.length);
+    const binary = keyReader(cluster);
+    const rows = await oxKeys(binary, entries.map(e => e.key), { signal: b.signal });
+    const tails = new Set();
+    for (const [i, { parsed }] of rows.entries()) {
+      const { held, node, sent, arrival } = entries[i];
+      const root = active.find(t => t.namespaceId === parsed?.namespaceId && t.objectId === parsed?.objectId);
+      if (!held && !root) continue;
+      assert.equal(root?.nodeId, node, 'delayed an unrelated upload');
+      assert.equal(held, true, 'an owner upload bypassed the hold');
+      assert.equal(sent, undefined, 'an owner upload left before the client result');
+      b.observe(b.step(node, 'held-upload', root.root, arrival), parsed);
+      if (['small-log', 'merged-log'].includes(parsed.kind) && parsed.term === '1' && parsed.generation === 1 &&
+          parsed.number === 0 && BigInt(parsed.last) >= 2n) tails.add(node);
+    }
+    if (pending) await pending.observe();
+    return { prior: [...settled], tails };
+  };
+  const { prior, tails } = await inspect().finally(async () => {
+    await release();
+    await requests;
+  });
+  const outcomes = await requests;
+  console.log('isolated writes', [...settled], 'held old tails', [...tails]);
+  const refusals = outcomes.filter(r => r.status === 'rejected').map(r => r.reason);
+  if (refusals.length) throw new AggregateError(refusals, refusals.map(error => error.message).join('\n'));
+  if (!pending) return;
+  assert.equal(prior.length, 0, 'confirmed without a partner or upload');
+  assert.equal(tails.size, 2, 'expected the unconfirmed tail from each owner');
+  // Upload completion can acknowledge the old commit before OPEN arrives.
+  // Poll only for the appearance of both starts, then check the whole order.
+  const trace = await eventually('partnerless starts', async () => {
+    const { events } = await command('status');
+    const rows = await oxKeys(keyReader(cluster), events.map(e => e.key), { signal: b.signal });
+    const entries = events.map((e, i) => ({ ...e, parsed: rows[i].parsed }));
+    for (const root of active) {
+      assert.ok(entries.some(({ parsed: p, end }) => end && p?.namespaceId === root.namespaceId &&
+        p.shard === root.shard && p.kind === 'start' && p.term === '2'));
+    }
+    return entries;
+  });
+  for (const root of active) checkDrainOrder(trace, root);
+  await pending.open();
 }
 
-async function controls(cluster, b) {
+async function controls(cluster, b, switching) {
   const services = await cluster.compose(['ps', '--services', '--status', 'running']);
   assert.deepEqual(services.split('\n').filter(name => name.startsWith('node-')).sort(), cluster.nodes);
   const link = await peerLink(cluster, b, ...pair);
@@ -210,27 +255,60 @@ async function controls(cluster, b) {
   const active = roots.filter(root => !root.idle);
   for (const root of roots) await write(cluster, b, root, 'before');
   await history(cluster, b, roots, 'before');
+  const earliest = performance.now();
   const cut = await link.isolate();
-  // With two members, keep every shard idle for the whole outage. With
-  // three, a single remaining answer suffices on each side.
-  await delay(windowMs + 100, undefined, { signal: b.signal });
-  if (cluster.nodes.length === 3) await remainingPartner(cluster, b, active);
+  const latest = performance.now();
+  let pendingFailure;
+  if (switching) {
+    // Begin before the earliest possible relay deadline. Sample only after
+    // the latest one. The equality decision belongs to the native clock.
+    // Leave headroom for the relay commands while keeping both writes
+    // inside the ordinary confirmation timeout until the gate is lifted.
+    const sendAt = earliest + windowMs - 1450;
+    await delay(Math.max(0, sendAt - performance.now()), undefined, { signal: b.signal });
+    await guardedWrites(cluster, b, active, {
+      wait: async () => {
+        const issuedBy = performance.now() - earliest;
+        b.observe(b.step('peer-link', 'issued', 0, 1), { issuedBy, bracketMs: latest - earliest });
+        assert.ok(issuedBy < windowMs, 'missed the pending-write window');
+        await delay(Math.max(0, latest + windowMs + 150 - performance.now()), undefined, { signal: b.signal });
+      },
+      observe: async () => {
+        assert.ok(performance.now() - latest > windowMs, 'sampled too early');
+        await history(cluster, b, roots, 'draining');
+      },
+      open: async () => history(cluster, b, roots, 'reduced', 2),
+    }).catch(error => {
+      pendingFailure = error;
+      console.log('transition stopped', error.message);
+    });
+    if (!pendingFailure) {
+      for (const root of active) await write(cluster, b, root, 'alone');
+    }
+  } else {
+    await delay(windowMs + 100, undefined, { signal: b.signal });
+    if (cluster.nodes.length === 3) await guardedWrites(cluster, b, active);
+  }
   const during = await link.sample();
-  await history(cluster, b, roots, 'isolated');
+  if (!pendingFailure) await history(cluster, b, roots, 'isolated', switching ? 2 : 1);
   const first = await link.recover();
   console.log('isolated ms', first.atMs - cut.atMs, 'drops', first.previousDrops,
     'bucket progress', during.map((r, i) => [r.node,
       r.read.lists - cut.evidence[i].read.lists, r.write.puts - cut.evidence[i].write.puts]));
   assert.ok(first.atMs - cut.atMs > windowMs);
   assert.ok(Object.values(first.previousDrops).some(n => n > 0), 'no peer connection interrupted');
-  const flap = await link.isolate();
-  assert.ok(flap.atMs - first.atMs < windowMs, 'recovery lasted a full interval before the flap');
-  await link.recover();
+  if (!pendingFailure) {
+    const flap = await link.isolate();
+    assert.ok(flap.atMs - first.atMs < windowMs, 'recovery lasted a full interval before the flap');
+    if (switching) await history(cluster, b, roots, 'flap', 2);
+    const stable = await link.recover();
+    if (switching) assert.ok(Object.values(stable.previousDrops).some(n => n > 0), 'no reconnect before the flap');
+  }
   await delay(windowMs, undefined, { signal: b.signal });
   await link.sample();
   // A refusal on one side must not erase the evidence from the other.
   // Send each operation once and preserve the first failure through cleanup.
-  const failures = [];
+  const failures = pendingFailure ? [pendingFailure] : [];
   const check = async operation => {
     try {
       await operation();
@@ -239,8 +317,10 @@ async function controls(cluster, b) {
       failures.push(error);
     }
   };
-  for (const root of active) await check(() => write(cluster, b, root, 'healed'));
-  await check(() => history(cluster, b, roots, 'healed'));
+  if (!pendingFailure) {
+    for (const root of active) await check(() => write(cluster, b, root, 'healed'));
+    await check(() => history(cluster, b, roots, 'healed', switching ? 3 : 1));
+  }
   for (const root of roots) {
     for (const { key, value } of root.receipts) {
       await check(async () => {
@@ -252,12 +332,12 @@ async function controls(cluster, b) {
   if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('\n'));
 }
 
-export async function runPartition(cluster) {
+export async function runPartition(cluster, switching = false) {
   let scope;
   try {
     await withBarriers('partition', b => {
       scope = b;
-      return controls(cluster, b);
+      return controls(cluster, b, switching);
     }, { signal: cluster.signal });
   } catch (error) {
     console.dir(scope?.events, { depth: null, maxArrayLength: null });
