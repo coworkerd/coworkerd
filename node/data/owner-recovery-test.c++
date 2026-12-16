@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <variant>
 
@@ -539,6 +540,45 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   OwnerFiles owner(*dir, root, first, shard);
   owner.prepare(space, cut, std::get<VerifiedHistory>(VerifiedHistory::resolve(root, names, {})));
   expect(freeze().total == 0, "preparation counted as a commit");
+  // Stop just after the first journal replacement for another database
+  // on this shard. Recovery must still see the first database's commit.
+  owner.append({root, shard, first, 1, 0, 1, {0, 512, std::string(536, 'a')}});
+  auto other = root;
+  other.object.objectId.back() = 'c';
+  expect(shardOf(other.object.objectId, space.shards) == shard, "different shard in recovery test");
+  File snapshot{File::SNAPSHOT, 1, 4, first};
+  std::vector<ListedObject> listing{{key(FileKey{other, snapshot}), 20, "\"etag\"", 64}};
+  auto verified = std::get<VerifiedHistory>(VerifiedHistory::resolve(other, listing,
+      [](const FileKey&, const ListedObject&) {
+    return AppliedFile{{true, 0, 4, 4}, 512, 1, 1};
+  }));
+  auto foreign = space;
+  foreign.namespaceId[0] = 'f';
+  reject([&] { RecoveryJournal(*dir, other, first).reopen(foreign, {other, cut}, verified); });
+  expect(!RecoveryJournal(*dir, other, first).read().registered, "persisted a foreign namespace");
+  pid_t child;
+  KJ_SYSCALL(child = fork());
+  if (!child) {
+    try {
+      RecoveryJournal(*dir, other, first).reopen(space, {other, cut}, verified);
+      _exit(0);
+    } catch (...) {
+      _exit(1);
+    }
+  }
+  int status;
+  KJ_SYSCALL(waitpid(child, &status, 0));
+  expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "failed to persist the second opening");
+  auto pending = OwnerInventory::load(path);
+  expect(pending.streams.size() == 1 && pending.streams.front().evidence.database == root &&
+      pending.streams.front().evidence.exposed == 1, "lost the pending owner record");
+  auto page = freeze();
+  expect(page.total == 2 && page.streams.at(0).database == other && page.streams.at(0).through == 4 &&
+      page.streams.at(1).database == root && page.streams.at(1).through == 1,
+      "incomplete opening blocked the other database");
+  owner.published({root, {File::SMALL_LOG, 1, 1, first}}, 0);
+  expect(OwnerInventory::load(path).streams.empty(), "recovered upload stayed charged");
+
   // A lost initial reply cannot reinstall an empty-term certificate
   // after the last evidence of an opened database has gone missing.
   start();

@@ -34,8 +34,7 @@ void OwnerFiles::prepare(const state::NamespaceRegistration& space, const File& 
   if (through != UINT64_MAX) {
     KJ_REQUIRE(!directory.exists(path(through + 1)), "recover the surviving owner tail first");
   }
-  journal.reopen({db, cut}, verified);
-  journal.registered(space);
+  journal.reopen(space, {db, cut}, verified);
   // Consume the empty-term proof before any commit can be admitted.
   // A delayed OPEN retry must never recreate it.
   auto name = roster({db.object.namespaceId, shard}, epoch.number);
