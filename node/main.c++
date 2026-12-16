@@ -1183,6 +1183,17 @@ public:
     return owner ? coworkerd::platformClassFor(*owner, workerId, target.className) : std::nullopt;
   }
 
+  // A platform implementation can replace the code for an active class.
+  // Its execution identity never replaces the declaring Worker in the catalog.
+  std::optional<coworkerd::DeploymentState::NamespaceOwner> catalogClass(const WorkerSource& source,
+      const std::string& workerId, const DurableTarget& target) const {
+    auto owner = coworkerd::data::activeRootOwner(tenantCatalog->installedRuntime(), source,
+        workerId, target.className, target.namespaceId);
+    if (owner && !platformDefinitions.fixtureClasses.empty())
+      owner->platformClass = platformDefinitions.fixtureClassFor(*owner);
+    return owner;
+  }
+
   const coworkerd::PlatformDefinition* platformDefinition(const std::string& name) const {
     return platformDefinitions.definition(name);
   }
@@ -3102,9 +3113,12 @@ public:
     std::shared_ptr<coworkerd::ProcessCall> process;
     coworkerd::RootDispatch root;
     std::pair<uint64_t, uint64_t> catalog;  // of which `root` was made
+    // Recheck the binding after the log wait. Never give the tenant's
+    // source, secrets or bindings to a platform implementation.
+    std::shared_ptr<const WorkerSource> platformBinding;
   };
   PreparedDurable prepareDurable(const VersionDefinition& version, const DurableTarget& target, AdmissionSlot& slot,
-      const coworkerd::ProcessCall* retired = nullptr) {
+      const coworkerd::ProcessCall* retired, std::shared_ptr<const WorkerSource> platformBinding) {
     std::shared_ptr<coworkerd::ProcessCall> process;
     const auto memoryMiB = requiredMemory(slot.workerSource.get());
     if (!retired) process = runtime.selectDurable(target.key(), memoryMiB);
@@ -3120,7 +3134,7 @@ public:
     }
     if (target.platformClass && !process->threadedDurableRole())
       throw DurableDispatchRefused{{false, 501, "NOT_SUPPORTED", "platform objects require the threaded durable role"}};
-    auto root = durableRoot(version, target, *process, slot.workerSource.get());
+    auto root = durableRoot(version, target, *process, slot.workerSource.get(), platformBinding.get());
     if (process->threadedDurableRole()) slot.durableDefinition = root.fingerprint;
     if (!process->threadedDurableTestRole()) {
       trackRootNamespace(target.namespaceId);
@@ -3135,7 +3149,7 @@ public:
         }
       }
     }
-    return {std::move(process), std::move(root), catalogView()};
+    return {std::move(process), std::move(root), catalogView(), std::move(platformBinding)};
   }
   std::pair<uint64_t, uint64_t> catalogView() const {
     return {desiredState.state().revision(), desiredState.state().generation()};
@@ -3143,25 +3157,27 @@ public:
 
   // What the process runs for the object, if the catalog still allows the request.
   coworkerd::RootDispatch durableRoot(const VersionDefinition& version, const DurableTarget& target,
-      const coworkerd::ProcessCall& process, const WorkerSource* source) {
+      const coworkerd::ProcessCall& process, const WorkerSource* source, const WorkerSource* platformBinding) {
     // These catalog checks must not leave an open marker when no facet will be started.
     if (target.isDatabase()) {
       const auto owner = databaseNamespace(target);
       if (!owner || owner->platformClass != target.platformClass)
         throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE", "the database namespace changed"}};
     } else {
-      if (target.platformClass) {
+      if (tenantCatalog) {
+        auto binding = target.platformClass ? platformBinding : source;
+        auto owner = binding ? catalogClass(*binding, binding->version().workerId, target) : std::nullopt;
+        if (!owner || owner->platformClass != target.platformClass ||
+            owner->tenant != coworkerd::tenantOf(version.workerId) ||
+            (!target.platformClass && &binding->version() != &version))
+          throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE",
+              "the admitted Worker is no longer active for this Durable Object namespace"}};
+      } else if (target.platformClass) {
         const auto owner = namespaceOwner(target.namespaceId);
         std::string code, reason;
         if (!owner || platformClassFor(owner->workerId, target) != target.platformClass ||
             !durableVersion(owner->workerId, target, code, reason))
           throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE", "the platform namespace changed"}};
-      } else if (tenantCatalog) {
-        if (!source || &source->version() != &version ||
-            !coworkerd::data::activeRootShards(tenantCatalog->installedRuntime(), *source,
-                version.workerId, target.className, target.namespaceId))
-          throw DurableDispatchRefused{{false, 409, "DO_NAMESPACE_UNAVAILABLE",
-              "the admitted Worker is no longer active for this Durable Object namespace"}};
       } else if (process.threadedDurableRole()) {
         std::string code, reason;
         const auto active = durableVersion(version.workerId, target, code, reason);
@@ -3221,8 +3237,8 @@ public:
         throw DurableDispatchRefused{std::move(checked)};
       }
       slot->objectHold = kj::mv(checked.hold);
-      if (slot->workerSource || target.isDatabase() || prepared.catalog != catalogView()) {
-        auto root = durableRoot(*version, target, *process, slot->workerSource.get());
+      if (slot->workerSource || prepared.platformBinding || target.isDatabase() || prepared.catalog != catalogView()) {
+        auto root = durableRoot(*version, target, *process, slot->workerSource.get(), prepared.platformBinding.get());
         if (root.fingerprint != prepared.root.fingerprint)
           throw DurableDispatchRefused{{false, 409, "VERSION_UNAVAILABLE",
               "the prepared Durable Object version was superseded"}};
@@ -9744,16 +9760,16 @@ private:
       target.platformClass = owner->platformClass;
       shardCount = server.catalogIngress() ? owner->shards : 1;
       version = server.databaseVersion(owner->tenant);
-    } else if (auto* catalog = server.catalogIngress()) {
+    } else if (server.catalogIngress()) {
       auto source = request.source();
-      auto count = source ? coworkerd::data::activeRootShards(catalog->installedRuntime(),
-          *source, request.workerId, target.className, target.namespaceId) : std::nullopt;
-      if (!count) {
+      auto owner = source ? server.catalogClass(*source, request.workerId, target) : std::nullopt;
+      if (!owner) {
         code = "DO_NAMESPACE_UNAVAILABLE";
         reason = "the admitted Worker is not active for this Durable Object namespace";
         return nullptr;
       }
-      shardCount = *count;
+      shardCount = owner->shards;
+      target.platformClass = owner->platformClass;
       version = std::shared_ptr<const VersionDefinition>(source, &source->version());
     } else {
       version = server.durableVersion(request.workerId, target, code, reason);
@@ -9864,9 +9880,9 @@ private:
       if (request.selectedOwner && !namespaces->forwarded(*request.selectedOwner,
           {target.namespaceId, target.shard}, {coworkerd::data::WRITE_GENERATION, target.shardEpoch},
           {target.namespaceId, target.objectId},
-          {object.tenant, version->workerId, target.className, target.database, "active",
-              request.selectedOwner->registration.shards, target.platformClass},
-          target.isDatabase() ? nullptr : &slot->workerSource->bound().pin))
+          {object.tenant, requestedVersion->workerId, target.className, target.database, "active",
+              request.selectedOwner->registration.shards, target.isDatabase() ? target.platformClass : std::nullopt},
+          target.isDatabase() ? nullptr : &request.source()->bound().pin))
         return server.refusal("DO_NAMESPACE_UNAVAILABLE", "the object binding changed before dispatch", 409);
       if (request.allocation && requestLeaseEnded(request.allocation->requestLease)) {
         server.rejectExpiredLease("lease expired before object execution");
@@ -9895,7 +9911,8 @@ private:
           }
         }
       }
-      auto prepared = server.prepareDurable(*version, target, *slot, retired.get());
+      auto prepared = server.prepareDurable(*version, target, *slot, retired.get(),
+          target.platformClass && !target.isDatabase() ? request.source() : nullptr);
       coworkerd::DurableLogPort::ObjectReservation place;
       if (!prepared.process->threadedDurableTestRole()) {
         place = co_await logPort.reserveObject(object, nodeEpoch, prepared.process->processId,

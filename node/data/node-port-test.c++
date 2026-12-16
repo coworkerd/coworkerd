@@ -2513,13 +2513,16 @@ static void activeRootTest() {
   KJ_REQUIRE(!matchesObjectCaller(source, pins, stored));
   pins.at(stored.workerId).contentHash = source.loaderPin().contentHash;
   KJ_REQUIRE(!matchesObjectCaller(source, pins, source.loaderPin()));
-  KJ_REQUIRE(activeRootShards(runtime, source, stored.workerId, "Count", scope.namespaceId) == 1024);
+  auto binding = activeRootOwner(runtime, source, stored.workerId, "Count", scope.namespaceId);
+  KJ_REQUIRE(binding.has_value() && binding->tenant == "blue" && binding->workerId == stored.workerId &&
+      binding->className == "Count" && binding->active() && !binding->isDatabase() &&
+      !binding->platformClass && binding->shards == 1024);
   auto root = source.rootDispatch(7, 128, scope.namespaceId, std::string(64, 'e'), 1, 0, 0);
   KJ_REQUIRE(root.has_value() && !root->fingerprint.empty());
   KJ_REQUIRE(!source.rootDispatch(7, 128, otherScope.namespaceId, std::string(64, 'e'), 1, 0, 0));
-  KJ_REQUIRE(!activeRootShards(runtime, source, "red/work", "Count", scope.namespaceId));
-  KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Other", scope.namespaceId));
-  KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
+  KJ_REQUIRE(!activeRootOwner(runtime, source, "red/work", "Count", scope.namespaceId));
+  KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Other", scope.namespaceId));
+  KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
   auto newer = std::make_shared<catalog::LoadedTenant>(*source.tenant());
   ++newer->manifest.revision;
   auto objects = std::make_shared<std::vector<state::CodeObject>>(*newer->content);
@@ -2553,7 +2556,7 @@ static void activeRootTest() {
   KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", scope.namespaceId, id));
   KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", database.id, std::string(64, 'f')));
   KJ_REQUIRE(!bindsDatabase(source, "blue", "main", database.id));
-  KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", scope.namespaceId));
+  KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Count", scope.namespaceId));
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
   owner.tenant = newer;
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));

@@ -69,7 +69,7 @@ inline bool bindsDatabase(const catalog::WorkerSource& source,
 // A local namespace binding names the caller's own class. A pinned
 // caller can outlive activation, so check the installed view before
 // routing and again when handing the reservation to the child.
-inline std::optional<uint32_t> activeRootShards(const catalog::RuntimeConsumers& runtime,
+inline std::optional<DeploymentState::NamespaceOwner> activeRootOwner(const catalog::RuntimeConsumers& runtime,
     const catalog::WorkerSource& source, const std::string& workerId,
     const std::string& className, const std::string& namespaceId) {
   const auto& version = source.version();
@@ -88,7 +88,7 @@ inline std::optional<uint32_t> activeRootShards(const catalog::RuntimeConsumers&
   auto space = worker->second.namespaces.find(className);
   if (space == worker->second.namespaces.end() || space->second.id != namespaceId ||
       space->second.status != "active" || !space->second.shards) return {};
-  return space->second.shards;
+  return DeploymentState::NamespaceOwner{current.tenantId, workerId, className, {}, "active", space->second.shards};
 }
 
 }  // namespace coworkerd::data
