@@ -96,6 +96,7 @@ public:
   // Resolve on CONTROL before opening a term store. The grant and its
   // pending operations belong to this shard service and end before it.
   kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard);
+  void monitorRestored(std::unique_ptr<data::NodeGrant>, const data::TermRecord&);
 
   // On CONTROL. Only a definite non-owner result before copying is empty.
   kj::Promise<std::optional<int64_t>> restoreDatabase(catalog::CatalogSource&, data::RestoreWorkers&,
@@ -188,6 +189,7 @@ private:
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
     virtual void membersChanged() = 0;
+    virtual void monitor(const Key&, std::unique_ptr<data::NodeGrant>, const data::TermRecord&) = 0;
     virtual void pendingWrite(const data::Shard&, uint64_t term) = 0;
   };
   struct Registered;

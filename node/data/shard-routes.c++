@@ -165,7 +165,7 @@ private:
   std::map<Key, std::unique_ptr<Serving>> serving;
   std::map<std::string, std::string> observed;
 
-  void monitor(const Key& key, std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) {
+  void monitor(const Key& key, std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) override {
     auto node = service.dataControl.lock();
     KJ_REQUIRE(bool(node) && current(key) == open.number);
     serving[key] = std::make_unique<Serving>(*this, key, std::move(grant), open, std::move(node));
@@ -580,6 +580,11 @@ kj::Promise<std::optional<int64_t>> DurableShards::restoreDatabase(catalog::Cata
   KJ_REQUIRE(number && live() && routes->current(key) == number, "lost restore route");
   auto owner = data::NodeGrant::forRestore(control, local, *store, live, std::move(grant));
   co_return co_await owner->copyRestore(workers, {data::WRITE_GENERATION, number});
+}
+
+void DurableShards::monitorRestored(std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) {
+  KJ_REQUIRE(bool(routes) && grant && grant->live());
+  routes->monitor({open.shard.namespaceId, open.shard.number}, std::move(grant), open);
 }
 
 void DurableShards::useDataRoutes() {

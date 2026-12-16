@@ -484,9 +484,14 @@ kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl> node
           !pending->draining && node->heldTerm(shard) == pending->term.number &&
           target.shardEpoch == pending->term.number && pending->winner.owner.nodeEpoch == epoch;
     };
+    // The copy reservation ends at activation. Partner changes must use
+    // the active namespace and the same OPEN, even before the first write.
+    auto registered = co_await node->shards.dataGrant(shard);
+    if (!live() || registered->registration() != pending->registration) co_return stale;
     auto serving = co_await node->dispatch.adopt(shard, pending->term, live);
     auto owner = std::get_if<catalog::NamespaceOwner>(&serving);
     if (!owner || !grant->activated(*owner) || !live()) co_return stale;
+    node->shards.monitorRestored(std::move(registered), pending->winner);
     pending->restore.reset();
     pending->destination.reset();
   }
