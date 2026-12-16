@@ -134,7 +134,26 @@ OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack) const {
   return {records.evidence()};
 }
 
+namespace {
+// The file worker and recovery adapter must agree on what constitutes
+// a clean miss. In particular a possibly exposed hole cannot initiate
+// suffix retirement, even when the ticket and record size are correct.
+void verifyInspection(const FlushCheck& check, const OwnerFileReply& answer) {
+  auto& receipt = answer.evidence;
+  receipt.requireStream(check->database, check->term);
+  KJ_REQUIRE(answer.checked == check && !answer.retained &&
+      receipt.registered && !receipt.settled && check->number > receipt.published &&
+      (answer.bytes ? *answer.bytes == check->recordBytes : check->number > receipt.exposed),
+      "different owner inspection");
+}
+}  // namespace
+
 void OwnerFileJob::verify(const OwnerFileReply& answer) const {
+  if (auto check = std::get_if<FlushCheck>(&action)) {
+    KJ_REQUIRE(bool(*check) && (*check)->database == db && (*check)->term == term,
+        "foreign owner inspection");
+    return verifyInspection(*check, answer);
+  }
   auto& receipt = answer.evidence;
   receipt.requireStream(db, term);
   KJ_REQUIRE(receipt.registered && !receipt.settled, "inactive owner journal");
@@ -147,13 +166,6 @@ void OwnerFileJob::verify(const OwnerFileReply& answer) const {
     return;
   }
   KJ_REQUIRE(!answer.retained, "unexpected retained commit");
-  if (auto check = std::get_if<FlushCheck>(&action)) {
-    KJ_REQUIRE(bool(*check) && answer.checked == *check && (*check)->database == db &&
-        (*check)->term == term && (*check)->number > receipt.published &&
-        (answer.bytes ? *answer.bytes == (*check)->recordBytes : (*check)->number > receipt.exposed),
-        "different owner inspection");
-    return;
-  }
   KJ_REQUIRE(!answer.checked && !answer.bytes, "unexpected inspection");
   if (auto commit = std::get_if<Commit>(&action)) {
     KJ_REQUIRE(receipt.exposed >= commit->number, "unrecorded owner exposure");
@@ -179,8 +191,8 @@ public:
     // Once the stream is destroyed no new write can be submitted. This
     // read therefore also waits out cancelled jobs still on the worker.
     auto result = co_await submit(check);
-    KJ_REQUIRE(stopped() && result && result->checked == check, "stale owner inspection");
-    result->evidence.requireStream(check->database, check->term);
+    KJ_REQUIRE(stopped() && result, "stale owner inspection");
+    verifyInspection(check, *result);
     observation = std::move(result);
   }
 
@@ -201,6 +213,10 @@ private:
 kj::Promise<void> reconcileOwnerFlush(std::shared_ptr<NodeUploadBudget> budget,
     FlushCheck check, SuffixRecovery& retirement, SubmitOwnerFile submit, std::function<bool()> stopped) {
   KJ_REQUIRE(bool(budget) && check && submit && stopped, "incomplete owner recovery");
+  // A new interruption can reuse every field of an old ticket. Do not
+  // submit work for a stale caller. The budget checks again after I/O.
+  KJ_REQUIRE(budget->interrupted(check->database, check->term, check->number) == check,
+      "stale interrupted flush");
   InterruptedOwner disk(check, std::move(submit), std::move(stopped));
   co_await budget->reconcile(std::move(check), disk, retirement);
 }
