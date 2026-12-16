@@ -4067,8 +4067,9 @@ void dispatchPlans() {
   v.assets = true;
   v.assetsNotFoundHandling = "none";
   v.bindings = {{"NEXT", "a/child", "run"}, {"STATIC", "", "", true}};
-  v.declaredClasses = {"Owner"};
-  v.durableObjects = {{"OBJECT", "Owner", ""}, {"DB", DATABASE_CLASS_NAME, "orders"}};
+  v.declaredClasses = {"Owner", "Sibling"};
+  v.durableObjects = {{"OBJECT", "Owner", ""}, {"DB", DATABASE_CLASS_NAME, "orders"},
+      {"SIBLING", "Sibling", ""}};
   v.secrets = {"CONFIG"};
   auto code = definition("a", "site", v);
   auto selected = versionPin(readDefinition(code));
@@ -4078,6 +4079,8 @@ void dispatchPlans() {
   w.secrets["CONFIG"] = {"aaaaaaaaaaaa", {"nonce", "first-sealed-value", 19}};
   std::string ns(64, 'b'), db(64, 'c'), object(64, 'd');
   w.namespaces["Owner"] = {ns, 1};
+  std::string sibling(64, 'e');
+  w.namespaces["Sibling"] = {sibling, 1};
   f.tenant.databases["orders"].id = db;
   auto objects = std::make_shared<const std::vector<CodeObject>>(
       std::vector{directory, f.asset, f.script, code, child});
@@ -4123,10 +4126,19 @@ void dispatchPlans() {
       root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
       "same-time secret change reused a running isolate");
   w.namespaces.at("Owner").status = "deleting";
+  WorkerSource removed(bind(), selected);
+  auto remaining = removed.plainDispatch(7, 128);
+  auto siblingRoot = removed.rootDispatch(7, 128, sibling, object, 12, 0, 0);
+  check(removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
+      !remaining.selection.contains("\"OBJECT\"") && remaining.selection.contains(sibling) &&
+      remaining.selection.contains(db) && siblingRoot && !siblingRoot->plan.contains("\"OBJECT\"") &&
+      siblingRoot->plan.contains(sibling) && siblingRoot->plan.contains(db),
+      "deleted class leaked into the environment or removed a live binding");
   f.tenant.databases.at("orders").status = "restoring";
   WorkerSource closing(bind(), selected);
   auto stale = closing.plainDispatch(7, 128);
   check(closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
+      !stale.plan.contains("\"DB\"") && !stale.selection.contains("\"DB\"") &&
       !stale.selection.contains(db) && !stale.selection.contains(ns), "inactive namespace still bound");
   check(source.plainDispatch(7, 128).descriptor(base) == wire &&
       source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
