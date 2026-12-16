@@ -564,6 +564,14 @@ private:
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
       co_return co_await usage(caller, tenant, query, response);
     }
+    if (area == "databases" && n == 6 && segments[5] == "query") {
+      if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+      auto target = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, segments[4]);
+      if (target.response.status != 200) co_return co_await send(response, std::move(target.response));
+      if (!target.activeId) co_return co_await fail(response, 409, "CONFLICT", "database is not active");
+      // The node must confirm this exact namespace before executing SQL.
+      co_return co_await unavailable(response);
+    }
     if (area == "databases" && n <= 5) {
       if (is(kj::HttpMethod::GET)) {
         std::optional<std::string> name;
