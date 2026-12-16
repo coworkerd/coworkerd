@@ -428,6 +428,7 @@ void summary(kj::WaitScope& wait) {
   o.data.erase(dead);
   auto config = options(o);
   config.readBudget = o.data.at(key(ManifestKey{"a", 1})).size() - 1;
+  config.limits.encodedBytes = config.readBudget;
   Writer small(o, o.marker, o.local, std::move(config));
   small.check().wait(wait);
   auto large = getTenant(small, admin, "a", usage).wait(wait);
@@ -716,7 +717,7 @@ void systemSetup(kj::WaitScope& wait) {
 void admission(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   seed(o, "default");
-  for (int fault: {0, 1, 2, 3, 4}) {
+  for (int fault: {0, 1, 2, 3, 4, 5, 6}) {
     auto local = o.local;
     auto config = options(o);
     if (fault == 0) local.role = MemberFeatures::NODE;
@@ -724,9 +725,12 @@ void admission(kj::WaitScope& wait) {
     if (fault == 2) local.clusterId = newBucket(integration::FORMAT).clusterId;
     if (fault == 3) config.canWrite = {};
     if (fault == 4) config.stopNamespace = {};
+    if (fault == 5) config.readBudget = 2048;
+    if (fault == 6) ++config.limits.encodedBytes;
     auto error = kj::runCatchingExceptions([&] { Writer invalid(o, o.marker, local, config); });
     check(error != kj::none, "invalid writer configuration");
   }
+  check(o.events.empty(), "invalid configuration reached the bucket");
   Writer api(o, o.marker, o.local, options(o));
   api.check().wait(wait);
   failed(wait, api.publish("default", update));

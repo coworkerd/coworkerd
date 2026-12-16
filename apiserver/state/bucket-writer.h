@@ -38,6 +38,8 @@ public:
         transport{objects, storage, this->local.role} {
     KJ_REQUIRE(!this->local.memberId.empty() && (this->local.role == state::MemberFeatures::CONTROL_PLANE ||
         this->local.role == state::MemberFeatures::TOOL), "expected an admitted control writer");
+    KJ_REQUIRE(this->options.readBudget >= this->options.limits.encodedBytes,
+        "manifest read budget below write limit");
     // reader's BucketClaims has already validated the configured default host.
     KJ_REQUIRE(bool(this->options.canWrite) && bool(this->options.stopNamespace), "incomplete control writer");
   }
