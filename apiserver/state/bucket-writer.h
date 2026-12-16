@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 namespace coworkerd::control {
@@ -72,6 +73,7 @@ public:
       KJ_REQUIRE(hostnameValid(host) && host != options.defaultHost && seen.insert(host).second,
           "invalid initial hostname");
     }
+    if (request.outbound) co_await checkOutbound(*request.outbound);
     RegistrationResult result;
     {
       BucketRegistry<Objects> registry(stream->names, markers, expected, local, nowUnixMs());
@@ -136,6 +138,47 @@ private:
     auto stream = kj::mv(idle.back());
     idle.pop_back();
     return stream;
+  }
+
+  // Only the selected provider's tenant and immutable definition are
+  // needed. Another activation can win while fetching the definition.
+  // Check that pointer again before using any of its environment names.
+  kj::Promise<void> checkOutbound(const TenantOutbound& policy) {
+    auto id = tenantOf(policy.worker);
+    auto worker = workerNameOf(policy.worker);
+    auto current = [&]() -> kj::Promise<std::optional<ManifestPointer>> {
+      auto view = co_await read(id);
+      if (!view || view->status != "active") co_return std::nullopt;
+      auto entry = view->workers.find(worker);
+      if (entry == view->workers.end() || !entry->second.active) co_return std::nullopt;
+      auto& pointer = *entry->second.active;
+      auto version = entry->second.versions.find(pointer.versionId);
+      requireStorage(version != entry->second.versions.end() &&
+          version->second.definitionHash == pointer.definitionHash, "missing active policy version");
+      co_return pointer;
+    };
+    // Retain the API's eight tries. A rollout changing the provider on
+    // every definition fetch can use all eight without a stable pointer.
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+      auto selected = co_await current();
+      if (!selected) co_return;
+      state::CodeKey key{id, state::CodeKey::DEFINITION, selected->definitionHash};
+      auto object = co_await storage.fetch(key);
+      if ((co_await current()) != selected) continue;
+      requireStorage(object && object->content.key == key, "missing outbound policy definition");
+      VersionDefinition definition;
+      try {
+        definition = state::readDefinition(object->content);
+      } catch (const std::invalid_argument&) {
+        failStorage("invalid outbound policy definition");
+      }
+      requireStorage(definition.workerId == policy.worker && definition.versionId == selected->versionId,
+          "mismatched outbound policy definition");
+      if (auto name = outboundBindingCollision(policy, definition))
+        failConflict("outbound environment key collides with a target binding: " + *name);
+      co_return;
+    }
+    failConflict("outbound policy changed during validation");
   }
 
   static uint64_t nowUnixMs() {

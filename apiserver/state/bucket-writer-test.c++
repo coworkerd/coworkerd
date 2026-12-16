@@ -163,6 +163,68 @@ void refusedRegistration(kj::WaitScope& wait) {
   }
 }
 
+void policy(kj::WaitScope& wait) {
+  for (int fault: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
+    Objects o(MemberFeatures::CONTROL_PLANE);
+    seed(o, "provider");
+    auto manifest = key(ManifestKey{"provider", 1});
+    auto provider = decodeManifest(o.data.at(manifest), "provider", 1);
+    auto add = [&](std::string version, bool collision) {
+      VersionDefinition target;
+      target.versionId = fault == 8 ? "different" : version;
+      target.compatibilityDate = "2025-01-01";
+      target.mainModule = "main.js";
+      target.contentHash = std::string(64, 'b');
+      if (collision) target.secrets.push_back("zone");
+      auto code = definition("provider", fault == 4 ? "other" : "inspect", target);
+      auto& w = provider.workers["inspect"];
+      w.versions[version] = {code.key.hash, provider.revision};
+      w.active = ManifestPointer{version, code.key.hash};
+      o.seed(provider);
+      auto name = key(code.key);
+      o.data[name] = code.bytes;
+      return name;
+    };
+    auto first = add("one", fault == 1 || fault == 5);
+    if (fault == 2) o.data.erase(first);
+    if (fault == 3) o.data.at(first).push_back(' ');
+    unsigned rotations = 0;
+    auto watched = first;
+    if (fault == 5 || fault == 6 || fault == 7 || fault == 9) {
+      o.beforeRead = [&](auto name) {
+        if (name != watched) return;
+        ++provider.revision;
+        if (fault == 9) {
+          provider.workers.at("inspect").active.reset();
+          o.data.erase(watched);
+          o.seed(provider);
+        } else if (fault == 7) {
+          check(++rotations <= 8, "unbounded provider retries");
+          watched = add("v" + std::to_string(rotations), false);
+        } else {
+          add("two", fault == 6);
+        }
+      };
+    }
+    Writer api(o, o.marker, o.local, options(o));
+    api.check().wait(wait);
+    TenantRegistrationRequest request;
+    request.identity.id = "a";
+    request.outbound = TenantOutbound{"provider/inspect", "Policy", R"({"zone":1})"};
+    if (fault == 0 || fault == 5 || fault == 9) {
+      auto done = std::get<PublishedTenant>(api.create(request).wait(wait));
+      check(done.change && done.manifest.outbound == request.outbound && o.count("get " + first) == 1,
+          "failed to use the selected policy");
+    } else {
+      auto error = failed(wait, api.create(request));
+      check(!o.data.contains(key(TenantIdKey{"a", false})) &&
+          (fault == 1 || fault == 6 || fault == 7 ? isWriteConflict(error) : isStorageFailure(error)) &&
+          (fault != 7 || rotations == 8),
+          "reserved before validating the current policy");
+    }
+  }
+}
+
 void sequence(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   seed(o, "a");
@@ -379,6 +441,7 @@ int main() try {
   registration(wait);
   registrationRace(wait);
   refusedRegistration(wait);
+  policy(wait);
   sequence(wait);
   claim(wait);
   overlap(wait);
