@@ -142,13 +142,35 @@ public:
   }
 
   kj::Promise<ApiAnswer> putSecret(Caller caller, WorkerTarget target, std::string name, std::string value) {
-    if (auto error = scope(caller, target)) co_return std::move(*error);
+    if (auto error = scope(caller, target)) return std::move(*error);
+    return writeSecret(std::move(target), std::move(name), std::move(value), {});
+  }
+
+  kj::Promise<ApiAnswer> remove(Caller caller, WorkerTarget target, std::optional<std::string> secret = {}) {
+    if (auto error = scope(caller, target)) return std::move(*error);
+    return removeEntry(std::move(target), std::move(secret), {});
+  }
+
+  // The command has its own marker-bound TOOL writer. Never emulate
+  // an admin Caller, even on an ordinary tenant.
+  kj::Promise<ApiAnswer> toolSecret(WorkerTarget target, std::string name,
+      std::optional<std::string> value, unsigned maxRetries) {
+    if (writer.servesApi()) return ApiAnswer::error(403, "FORBIDDEN", "expected the deployment tool");
+    if (!state::validTenantId(target.tenant) || !deploymentSafeName(target.worker))
+      return ApiAnswer::error(400, "INVALID_REQUEST", "invalid Worker target");
+    if (value) return writeSecret(std::move(target), std::move(name), std::move(*value), maxRetries + 1);
+    return removeEntry(std::move(target), std::move(name), maxRetries + 1);
+  }
+
+private:
+  kj::Promise<ApiAnswer> writeSecret(WorkerTarget target, std::string name, std::string value,
+      std::optional<unsigned> remaining) {
     if (!environmentName(name))
       co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid secret name");
     KJ_REQUIRE(!keys.empty(), "missing secrets key");
     const auto length = value.size();
     bool created = false;
-    auto answer = co_await management.putSecret(target, name, keys.front(), std::move(value), &created);
+    auto answer = co_await management.putSecret(target, name, keys.front(), std::move(value), &created, remaining);
     if (auto error = std::get_if<ApiAnswer>(&answer)) co_return std::move(*error);
     const auto& result = std::get<PublishedTenant>(answer);
     // Use the pin in the published revision. A later tenant read could
@@ -178,15 +200,16 @@ public:
 
   // A secret deletion depends on this Worker's active definition. Taking
   // a Worker offline depends on the other active Workers that can bind it.
-  kj::Promise<ApiAnswer> remove(Caller caller, WorkerTarget target, std::optional<std::string> secret = {}) {
-    if (auto error = scope(caller, target)) co_return std::move(*error);
+  kj::Promise<ApiAnswer> removeEntry(WorkerTarget target, std::optional<std::string> secret,
+      std::optional<unsigned> remaining) {
     if (secret && !environmentName(*secret))
       co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid secret name");
     std::optional<ApiAnswer> refusal;
     try {
       // Same contention allowance as activation. A changed base means
       // the edit did not submit a revision. Never retry a failed publish.
-      for (unsigned attempt = 0; attempt < 9; ++attempt) {
+      const auto attempts = remaining.value_or(9);
+      for (unsigned attempt = 0; attempt < attempts; ++attempt) {
         auto head = co_await writer.read(target.tenant);
         if (!head) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "no such tenant");
         WorkerSnapshot view{std::move(*head), {}};
@@ -195,9 +218,10 @@ public:
           co_await fetch(view, entry.active->definitionHash);
         }
         bool changedBase = false;
-        auto edit = secret ? deleteWorkerSecret(target, *secret, view, refusal, changedBase)
+        auto role = writer.servesApi() ? state::MemberFeatures::CONTROL_PLANE : state::MemberFeatures::TOOL;
+        auto edit = secret ? deleteWorkerSecret(target, *secret, view, refusal, changedBase, role)
                            : removeWorker(target, view, refusal, changedBase);
-        auto result = co_await writer.publish(target.tenant, std::move(edit));
+        auto result = co_await management.publish(target.tenant, std::move(edit), remaining);
         if (changedBase) continue;
         co_return receipt(target, result, secret ? R"("operation":"secret delete","name":)" + json::quote(*secret)
                                                  : R"("operation":"remove")");
@@ -208,7 +232,6 @@ public:
     }
   }
 
-private:
   BucketWriter<Objects>& writer;
   Objects& objects;
   std::span<const SecretsKey> keys;

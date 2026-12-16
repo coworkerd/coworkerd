@@ -898,65 +898,6 @@ std::string readSecretValue() {
       "[--tenant T] [--storage-endpoint URL] (--endpoint URL is accepted and unused)");
 }
 
-kj::Promise<void> secretPut(ManifestStore& state, std::string worker, std::string name, std::string value, uint32_t maxRetries,
-    std::ostream& out, bool controlPlane = false) {
-  if (auto problem = secretValueProblem(value); !problem.empty()) { value.clear(); refuse(problem + " (" + worker + "/" + name + ")"); }
-  if (!state.secretsKey())
-    refuse("a secret's value is sealed with the cluster's secrets key: set secrets.keyFile (or COWORKERD_SECRETS_KEY_FILE, "
-        "--secrets-key-file)");
-  const auto tenant = tenantOf(worker), workerName = workerNameOf(worker);
-  bool existed = false, declared = false;
-  uint64_t setAtUnixMs = 0;
-  const auto readRevision = state.index().revision;
-  auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    prepareWrite(tenant, next, controlPlane);
-    auto& entry = next.workers[workerName];
-    existed = entry.secrets.contains(name);
-    setAtUnixMs = nowUnixMs();
-    entry.secrets[name] = state.secretsKey()->seal(secretAad(tenant, workerName, name), value, setAtUnixMs);
-    // The active version, as read: whether it declares the name (a typo shows here).
-    declared = false;
-    if (entry.active) {
-      const auto hash = entry.active->definitionHash;
-      co_await state.fetchDefinitions({hash});
-      if (auto version = state.definition(hash))
-        declared = std::find(version->secrets.begin(), version->secrets.end(), name) != version->secrets.end();
-    }
-  }, true, maxRetries + 1);
-  out << "{\"operation\":\"secret put\",\"workerId\":" << quote(worker) << ",\"name\":" << quote(name)
-      << ",\"bytes\":" << value.size() << ",\"created\":" << (existed ? "false" : "true")
-      << ",\"declaredByActiveVersion\":" << (declared ? "true" : "false")
-      << ",\"setAtUnixMs\":" << setAtUnixMs << ",\"revision\":\"" << state.index().revision
-      << "\",\"readRevision\":\"" << readRevision << "\",\"manifestRevision\":" << written.manifest.revision
-      << ",\"attempts\":" << written.attempts << '}' << std::endl;
-}
-
-kj::Promise<void> secretDelete(ManifestStore& state, std::string worker, std::string name, uint32_t maxRetries, std::ostream& out,
-    bool controlPlane = false) {
-  const auto tenant = tenantOf(worker), workerName = workerNameOf(worker);
-  const auto readRevision = state.index().revision;
-  auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    prepareWrite(tenant, next, controlPlane);
-    auto entry = next.workers.find(workerName);
-    if (entry == next.workers.end() || !entry->second.secrets.contains(name))
-      refuse("secret " + name + " of Worker " + worker + " is not set");
-    co_await state.fetchDefinitions(namedDefinitions(next));
-    const TenantManifest base = next;
-    next.workers[workerName].secrets.erase(name);
-    // The shared evaluation decides: a delete must leave every valid Worker
-    // valid (the active version must not declare the name). The Worker's own
-    // reason first, then any Worker that binds it.
-    const auto before = state.stateOf(tenant, &base), after = state.stateOf(tenant, &next);
-    if (before.valid(worker) && !after.valid(worker))
-      refuse("secret delete would make valid Worker " + worker + " invalid: " + after.worker(worker)->reason +
-          "; deploy a version that does not declare " + name + " first");
-    requireNoCollateral(before, after, {}, "secret delete");
-  }, true, maxRetries + 1);
-  out << "{\"operation\":\"secret delete\",\"workerId\":" << quote(worker) << ",\"name\":" << quote(name)
-      << ",\"revision\":\"" << state.index().revision << "\",\"readRevision\":\"" << readRevision
-      << "\",\"manifestRevision\":" << written.manifest.revision << ",\"attempts\":" << written.attempts << '}' << std::endl;
-}
-
 // The object store and the secrets key of a tool invocation: the options' values, else the environment's.
 struct StoreArguments {
   ObjectStoreConfig config;
@@ -980,25 +921,35 @@ std::optional<SecretsKey> loadKey(const std::string& file) {
 
 // A command binds one object client to the marker it reads. Only init
 // has permission to create the marker. No tool advertises features in 0.7.
-kj::Promise<void> inspectDeployment(ObjectStore& storage, const std::string& bucket,
-    std::optional<SecretsKey> key, std::optional<std::string> tenant, std::optional<std::string> secretsOf) {
-  using namespace control;
+using ToolWriter = control::BucketWriter<ObjectStore>;
+kj::Promise<kj::Own<ToolWriter>> bindTool(ObjectStore& storage, const std::string& bucket, state::Access access) {
   state::MemberFeatures local{state::newChangeWriter().writer, {}, {}, state::MemberFeatures::TOOL};
   state::integration::SetupStore markers(storage);
-  auto error = co_await state::checkBucket(markers, state::integration::FORMAT, std::nullopt, state::Access::READ, local);
+  auto error = co_await state::checkBucket(markers, state::integration::FORMAT, std::nullopt, access, local);
   if (error) refuse("cannot read bucket " + bucket + ": missing or incompatible format");
   local.clusterId = *markers.localClusterId();
   state::Bucket expected{state::integration::FORMAT, local.clusterId};
-  BucketWriter<ObjectStore> writer(storage, expected, local,
-      {"*", {}, ToolOptions{}.cleanupGraceMs, state::ManifestLimits{}.encodedBytes, [] { return false; },
-          [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }});
-  co_await writer.check();
+  // There is no tool member record in 0.7. Bind the command to this
+  // cluster for its lifetime. checkWriter revalidates REWRITE before PUT.
+  auto writer = kj::heap<ToolWriter>(storage, expected, local, ToolWriter::Options{
+      "*", {}, ToolOptions{}.cleanupGraceMs, state::ManifestLimits{}.encodedBytes,
+      [access] { return access == state::Access::REWRITE; },
+      [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }});
+  co_await writer->check();
+  co_return kj::mv(writer);
+}
+
+kj::Promise<void> inspectDeployment(ObjectStore& storage, const std::string& bucket,
+    std::optional<SecretsKey> key, std::optional<std::string> tenant, std::optional<std::string> secretsOf) {
+  using namespace control;
+  auto bound = co_await bindTool(storage, bucket, state::Access::READ);
+  auto& writer = *bound;
   std::span<const SecretsKey> keys;
   if (key) keys = {&*key, 1};
   if (secretsOf) {
     auto head = co_await writer.read(*tenant);
     if (!head) refuse("no such tenant");
-    auto answer = inspectSecrets(*head, keys, *secretsOf);
+    auto answer = inspectSecrets(*head, keys, *secretsOf, {}, state::MemberFeatures::TOOL);
     if (answer.status != 200) refuse(answer.reason);
     std::cout << answer.body << std::endl;
     co_return;
@@ -1074,12 +1025,17 @@ int runSecretTool(int argc, char** argv) {
     inspectDeployment(storage, arguments.config.bucket, loadKey(arguments.keyFile), tenant, names[0]).wait(io.waitScope);
     return 0;
   }
-  ManifestStore state(storage, io.provider->getTimer(), loadKey(arguments.keyFile), std::cerr);
-  const auto worker = workerFullId(tenant, names[0]);
   try {
-    state.load(false, false).wait(io.waitScope);
-    if (operation == "put") secretPut(state, worker, names[1], value, maxRetries, std::cout).wait(io.waitScope);
-    else secretDelete(state, worker, names[1], maxRetries, std::cout).wait(io.waitScope);
+    auto key = loadKey(arguments.keyFile);
+    if (!key && operation == "put") refuse("secret put requires a secrets key file");
+    auto writer = bindTool(storage, arguments.config.bucket, state::Access::REWRITE).wait(io.waitScope);
+    std::span<const SecretsKey> keys;
+    if (key) keys = {&*key, 1};
+    control::WorkerRequests requests(*writer, storage, keys, true);
+    auto answer = requests.toolSecret({tenant, names[0], nowUnixMs()}, names[1],
+        operation == "put" ? std::optional(value) : std::nullopt, maxRetries).wait(io.waitScope);
+    if (answer.status != 200) refuse(answer.reason.empty() ? answer.code : answer.reason);
+    std::cout << answer.body << std::endl;
   } catch (const kj::Exception& error) {
     // Defence in depth: a failure description never quotes the value.
     std::string description = error.getDescription().cStr();

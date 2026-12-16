@@ -84,12 +84,16 @@ struct EditErrors {
 };
 const EditErrors defaults;
 
+bool validWorkerName(const std::string& name, state::MemberFeatures::Role role) {
+  return role == state::MemberFeatures::TOOL ? deploymentSafeName(name) : apiName(name);
+}
+
 void checkTarget(const Manifest& m, const WorkerTarget& target, Refusal& refusal,
-    const EditErrors& errors = defaults) {
+    const EditErrors& errors = defaults, state::MemberFeatures::Role role = state::MemberFeatures::CONTROL_PLANE) {
   refusal.reset();
-  if (target.tenant == DEFAULT_TENANT || target.tenant != m.tenantId)
+  if ((target.tenant == DEFAULT_TENANT && role != state::MemberFeatures::TOOL) || target.tenant != m.tenantId)
     reject(refusal, errors.scope);
-  if (!state::validTenantId(target.tenant) || !apiName(target.worker))
+  if (!state::validTenantId(target.tenant) || !validWorkerName(target.worker, role))
     reject(refusal, errors.target);
   if (!m.revision) reject(refusal, errors.missing);
   if (m.status != "active") reject(refusal, errors.closing);
@@ -198,18 +202,19 @@ ConditionalEdit setWorkerLimits(WorkerTarget target, WorkerLimits limits, Refusa
 }
 
 ConditionalEdit putWorkerSecret(WorkerTarget target, std::string name, const SecretsKey& key,
-    std::string value, Refusal& refusal, bool* created) {
+    std::string value, Refusal& refusal, bool* created, state::MemberFeatures::Role role) {
   // Seal once for this request. The edit borrows neither the key nor the
   // submitted value and keeps only an identity-bound sealed record.
   KJ_DEFER(std::fill(value.begin(), value.end(), '\0'));
   auto problem = secretValueProblem(value);
   std::optional<state::SealedSecret> sealed;
-  if (problem.empty() && state::validTenantId(target.tenant) && target.tenant != DEFAULT_TENANT &&
-      apiName(target.worker) && environmentName(name))
+  if (problem.empty() && state::validTenantId(target.tenant) &&
+      (target.tenant != DEFAULT_TENANT || role == state::MemberFeatures::TOOL) &&
+      validWorkerName(target.worker, role) && environmentName(name))
     sealed = state::seal(key, {target.tenant, target.worker, name}, value, target.nowUnixMs);
   return [target = std::move(target), name = std::move(name), sealed = std::move(sealed),
-      problem = std::move(problem), errors = EditErrors(value), &refusal, created](const Manifest& m) {
-    checkTarget(m, target, refusal, errors);
+      problem = std::move(problem), errors = EditErrors(value), &refusal, created, role](const Manifest& m) {
+    checkTarget(m, target, refusal, errors, role);
     checkName(name, refusal, errors);
     if (!problem.empty()) reject(refusal, ApiAnswer::error(422, "SECRET_REFUSED", problem));
     requireStorage(sealed.has_value(), "missing prepared Worker secret");
@@ -223,11 +228,11 @@ ConditionalEdit putWorkerSecret(WorkerTarget target, std::string name, const Sec
 }
 
 ConditionalEdit deleteWorkerSecret(WorkerTarget target, std::string name, const WorkerSnapshot& view,
-    Refusal& refusal, bool& changedBase) {
-  return [target = std::move(target), name = std::move(name), &view, &refusal, &changedBase]
+    Refusal& refusal, bool& changedBase, state::MemberFeatures::Role role) {
+  return [target = std::move(target), name = std::move(name), &view, &refusal, &changedBase, role]
       (const Manifest& m) -> std::optional<Revision> {
     changedBase = false;
-    checkTarget(m, target, refusal);
+    checkTarget(m, target, refusal, defaults, role);
     checkName(name, refusal);
     if (m != view.manifest) {
       changedBase = true;
@@ -424,8 +429,8 @@ ApiAnswer inspectWorkers(const WorkerSnapshot& view, std::span<const SecretsKey>
 }
 
 ApiAnswer inspectSecrets(const Manifest& m, std::span<const SecretsKey> keys, std::string worker,
-    std::optional<std::string> secret) {
-  if (!apiName(worker) || (secret && !environmentName(*secret)))
+    std::optional<std::string> secret, state::MemberFeatures::Role role) {
+  if (!validWorkerName(worker, role) || (secret && !environmentName(*secret)))
     return ApiAnswer::error(400, "INVALID_REQUEST", "invalid Worker or secret name");
   auto w = findWorker(m, worker);
   auto id = workerFullId(m.tenantId, worker);

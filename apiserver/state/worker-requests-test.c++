@@ -64,6 +64,41 @@ void inspect(kj::WaitScope& wait) {
   check(requests.inspect(owner, "a", "app").wait(wait).status == 503, "accepted a different definition");
 }
 
+void toolSecrets(kj::WaitScope& wait, const SecretsKey& ring) {
+  Rig rig(MemberFeatures::TOOL);
+  auto& o = rig.o;
+  rig.seed("default");
+  o.data[key(Marker::BUCKET)] = encodeBucket(o.marker);
+  BucketWriter<Objects> tool{o, o.marker, o.local, {"*", {}, 60000, ManifestLimits{}.encodedBytes,
+      [&] { return o.writerAllowed; }, [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }}};
+  tool.check().wait(wait);
+  WorkerRequests requests(tool, o, {&ring, 1}, true);
+  WorkerTarget site{"default", "App_1.test", 1234};
+  check(requests.putSecret({true}, site, "TOKEN", "wrong").wait(wait).status == 403 &&
+      requests.toolSecret({"default", "../app", 1234}, "TOKEN", "bad", 0).wait(wait).status == 400 &&
+      requests.toolSecret(site, "bad-name", "bad", 0).wait(wait).status == 400 &&
+      !o.data.contains(key(ManifestKey{"default", 2})), "invalid tool request wrote a secret");
+  auto read = [&](uint64_t n) {
+    return decodeManifest(o.data.at(key(ManifestKey{"default", n})), "default", n);
+  };
+  auto put = requests.toolSecret(site, "TOKEN", "first-value", 0).wait(wait);
+  auto m = read(2);
+  check(put.status == 200 && put.body.contains(R"("created":true)") && put.body.contains(R"("change":{)") &&
+      !put.body.contains("first-value") && state::open({&ring, 1}, {"default", site.worker, "TOKEN"},
+          m.workers.at(site.worker).secrets.at("TOKEN")) == "first-value", "tool put lost identity or receipt");
+  check(inspectSecrets(m, {&ring, 1}, site.worker, {}, MemberFeatures::TOOL).body.contains(R"("bytes":11)") &&
+      inspectSecrets(m, {&ring, 1}, site.worker).status == 400, "tool and API Worker names mixed");
+  auto replace = requests.toolSecret(site, "TOKEN", "", 0).wait(wait);
+  check(replace.body.contains(R"("created":false)") && replace.body.contains(R"("bytes":0)"),
+      "empty tool value treated as deletion");
+  auto gone = requests.toolSecret(site, "TOKEN", {}, 0).wait(wait);
+  check(gone.status == 200 && gone.body.contains(R"("revision":"4")") &&
+      read(4).workers.at(site.worker).secrets.empty(), "tool deletion failed");
+  o.writerAllowed = false;
+  check(requests.toolSecret(site, "TOKEN", "blocked", 0).wait(wait).status != 200 &&
+      !o.data.contains(key(ManifestKey{"default", 5})), "tool wrote without a writer fence");
+}
+
 void manage(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   o.data[key(Marker::BUCKET)] = encodeBucket(o.marker);
@@ -99,7 +134,12 @@ void manage(kj::WaitScope& wait) {
   auto data = SecretsKey::generateJson();
   check(write(fd, data.data(), data.size()) == static_cast<ssize_t>(data.size()), "temporary key write");
   auto ring = SecretsKey::load(file);
+  toolSecrets(wait, ring);
   WorkerRequests requests(api, o, {&ring, 1}, true);
+  WorkerTarget system{"default", "app", 1234};
+  check(requests.toolSecret(system, "TOKEN", "wrong", 0).wait(wait).status == 403 &&
+      requests.putSecret({true}, system, "TOKEN", "wrong").wait(wait).status == 403,
+      "control plane acquired tool authority");
   const Caller owner{false, "a", "key"}, otherTenant{false, "b", "x"};
   WorkerTarget target{"a", "app", 1234};
   auto confirmed = [&](ApiAnswer answer, uint64_t revision) {
