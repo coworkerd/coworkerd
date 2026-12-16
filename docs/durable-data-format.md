@@ -1033,8 +1033,7 @@ returning credit. The index uses the existing limit of 65,536 file records
 per coverage query. Ordinary traffic reaches this bound when a missing
 first reply outlasts 65,536 distinct later files, about 23 days at one per
 30 seconds. A further distinct file stays charged. Keep every existing
-entry. A log line takes 70 bytes including LF, so the entries take at most
-4,587,520 bytes plus the stream line and digest.
+entry.
 
 Only independent contiguous proof advances Published. Sync that journal
 advance first, then drop entries ending at or below Published. Repeat this
