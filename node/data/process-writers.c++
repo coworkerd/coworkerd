@@ -332,6 +332,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       // their socket writes, completed before this command.
       KJ_REQUIRE(reply.empty());
       lane.closed = true;
+      asked.erase(slot.open);
       if (slot.reset) slot.reset->done.fulfiller->fulfill();
       checkDrained();
       co_return;
@@ -496,13 +497,32 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end()) return false;
   auto& slot = *it->second;
-  if (slot.route != route || !slot.closed || slot.unconfirmed || slot.openingFacet || !slot.receiver.get() ||
+  if (slot.route != route || !slot.closed || (slot.unconfirmed && slot.image.writerCurrent()) ||
+      slot.openingFacet || slot.clear || !slot.receiver.get() ||
       !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
   auto lane = running->deliveries.find(slot.open);
   if (lane == running->deliveries.end() || !lane->second.closed) return false;
   running->deliveries.erase(lane);
   routes.erase(it);
   return true;
+}
+
+kj::Promise<void> ProcessWriters::retire(WriterRoute route) {
+  KJ_REQUIRE(ready() && !failed() && running && !running->ended && !running->draining);
+  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  KJ_REQUIRE(slot.route == route && !slot.image.writerCurrent(), "writer still accepting");
+  if (!slot.binding) {
+    discardUnused(route);
+    co_return;
+  }
+  if (!slot.closed) {
+    KJ_REQUIRE(!route.facet && slot.receiver.get() && !slot.openingFacet && !slot.clear,
+        "incomplete writer attachment or facet operation");
+    if (!slot.reset) slot.reset.emplace(Slot::Reset{});
+    running->askClose(slot);
+    co_await slot.reset->closed.addBranch();
+  }
+  KJ_REQUIRE(detachClosed(route), "writer still bound after close");
 }
 
 kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {

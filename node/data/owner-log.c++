@@ -769,7 +769,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   bool leased() const { return io.openAndLeased(record); }
-  bool active() const { return !draining && leased(); }
+  bool active() const { return !draining && leased() && io.mayConfirm(); }
 
   void notify(const std::string& name, Partner& peer, bool repeat = false) {
     if (!bucket || (!repeat && bucket <= peer.notified) || !leased()) return;
@@ -817,6 +817,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   void updateHistory() {
+    if (confirmed == last()) io.writesPending(false);
     if (auto watch = observer.lock()) watch->update(confirmed);
   }
 
@@ -1087,6 +1088,7 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   for (auto [page, value] : delta.pages) cache[page - 1] = value;
   s.checksum = checksum;
   s.lastWriteMs = written;
+  if (n == s.confirmed + 1) s.io.writesPending(true);
 
   // From here on, a timeout means possibly written. A client retry must
   // be idempotent. Neither the local operation nor replication belongs to

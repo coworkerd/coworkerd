@@ -5511,10 +5511,18 @@ async function durableRotationRecovery(cluster) {
 
   await cluster.compose(['start', threaded]);
   await cluster.refreshUrl(threaded);
-  await eventually('the restarted threaded node rejoins as a live peer', async () => {
+  // Membership alone does not add a partner to the current OPEN.
+  // Wait for stable readmission and verify the same value under the
+  // successor's new term before holding both append replies.
+  const readmitted = await eventually('the successor opens a term with the returning partner', async () => {
     await durableGeneration(cluster, threaded);
     const { membership } = await cluster.state(successor.nodeId);
     assert.ok(membership.members.some(member => member.nodeId === threaded && member.durableProcesses > 0));
+    const owner = await target.owner();
+    assert.equal(owner.nodeId, successor.nodeId);
+    assert.ok(BigInt(owner.epoch) > BigInt(successor.epoch));
+    assert.equal((await target.read()).value, confirmed);
+    return owner;
   }, { timeout: 45000 });
   const secondPeer = peers.find(node => node !== successor.nodeId);
   const earlyAfterTakeover = await heldPeerWrite(cluster, [threaded, secondPeer],
@@ -5528,7 +5536,7 @@ async function durableRotationRecovery(cluster) {
     assert.equal(saved.fired, true);
     const owner = await target.owner();
     assert.equal(owner.nodeId, threaded);
-    assert.ok(BigInt(owner.epoch) > BigInt(successor.epoch));
+    assert.ok(BigInt(owner.epoch) > BigInt(readmitted.epoch));
   }, { timeout: 140000, interval: 1000 });
 }
 

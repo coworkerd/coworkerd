@@ -53,6 +53,8 @@ struct WriterOpening {
   // close, and every hold has returned. The stream still needs draining.
   std::shared_ptr<std::atomic<bool>> detached = std::make_shared<std::atomic<bool>>(false);
 
+  std::shared_ptr<std::atomic<bool>> pending = std::make_shared<std::atomic<bool>>(false);
+
   const Database& db() const { return image->history.database(); }
   Term term() const { return {WRITE_GENERATION, winner.number}; }
   bool owns() const;
@@ -71,7 +73,7 @@ public:
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
   WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet,
-      OwnerDelivery::Lookup, OwnerDelivery::Submit);
+      OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)>);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
@@ -112,6 +114,7 @@ private:
   StopFacet stopFacet;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
+  std::function<void(Opening)> reconsider;
   GrowthAccount growth;
   std::map<std::string, std::shared_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from

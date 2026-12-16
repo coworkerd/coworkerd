@@ -1,6 +1,7 @@
 #include "shard-routes.h"
 #include "node-grant.h"
 #include "node-opening.h"
+#include "node-partners.h"
 #include "owner-restart.h"
 #include "node-finish.h"
 #include "../durable-shards.h"
@@ -36,13 +37,34 @@ struct DurableShards::Registered final: Routes {
     return fence == service.ownerFenceThrough.end() || number > fence->second ? number : 0;
   }
 
+  void membersChanged() override {
+    // A heartbeat timestamp alone does not require a fresh LIST for
+    // every shard. The address cache can wake a check but cannot select
+    // a partner. Each binding rereads complete ordered bucket membership.
+    std::map<std::string, std::string> active;
+    for (auto& [id, member]: service.membership.members)
+      if (member.state == "active" && member.durableProcesses) active.emplace(id, member.epoch);
+    if (active == observed) return;
+    observed = std::move(active);
+    for (auto& [_, owner]: serving) owner->schedule.wake();
+  }
+
+  void pendingWrite(const data::Shard& shard, uint64_t term) override {
+    auto it = serving.find({shard.namespaceId, shard.number});
+    if (it != serving.end() && it->second->binding->active() && it->second->binding->winner().number == term)
+      it->second->schedule.peerChanged();
+  }
+
   void fence(const Key& key, uint64_t through) override {
+    auto it = serving.find(key);
+    if (it != serving.end() && it->second->binding->winner().number <= through) serving.erase(it);
     if (auto control = service.dataControl.lock())
       control->fenceOpening({key.first, key.second}, through);
   }
 
   void drop() override {
     session = std::make_shared<const uint8_t>();
+    serving.clear();
     pending.clear();
     returning.clear();
     if (auto control = service.dataControl.lock()) control->releaseOpenings();
@@ -77,6 +99,76 @@ private:
   DurableShards& service;
   std::map<Key, std::weak_ptr<Flight>> pending;
   std::shared_ptr<const uint8_t> session = std::make_shared<const uint8_t>();
+  // The same connection history follows successive OPENs of one
+  // registration. Cancel the task before destroying any of its borrows.
+  struct Serving {
+    Registered& routes;
+    Key key;
+    std::unique_ptr<data::NodeGrant> grant;
+    std::unique_ptr<data::BucketMembers> members;
+    data::NodeClaim claim;
+    data::PartnerSchedule<> schedule;
+    data::PartnerLinks links;
+    std::shared_ptr<data::NodePartners> binding;
+    kj::Maybe<kj::Promise<void>> running;
+
+    Serving(Registered& r, Key k, std::unique_ptr<data::NodeGrant> source,
+        const data::TermRecord& open, std::shared_ptr<data::NodeControl> node)
+        : routes(r), key(std::move(k)), grant(std::move(source)),
+          members(r.readMembers(*node, open.owner)),
+          claim{node->revocations, [this, instance = open.instance, self = open.owner](const auto& term) {
+            return term.instance != instance || term.owner != self || fenced(term.number);
+          }},
+          schedule(open.shard, open.owner, {
+            [this, original = std::weak_ptr(r.session), ticket = node->peers.ticket(open.owner),
+                instance = open.instance, departure = node->routes->departure] {
+              return !original.expired() && !ticket.expired() && grant->live() &&
+                  routes.service.membership.instance == instance && (!departure || departure->mayOpenOrOwnShard()) &&
+                  !claim.revocations->isNamespaceDeleted(key.first);
+            },
+            [this](uint64_t number) { return fenced(number); },
+            {}, {},  // Registered routes already own idle and foreground acquisition.
+            [this](auto prior, data::Takeover answer, uint64_t epoch) {
+              if (answer.status != data::Takeover::OPEN) return;
+              const auto& next = binding->winner();
+              KJ_REQUIRE(prior.has_value() && next.previousTerm == prior->number && next.number == answer.candidate &&
+                  next.owner.nodeEpoch == epoch && routes.current(key) == next.number,
+                  "obsolete partner change");
+              routes.opened(key, next, answer.status);
+              adopt(next);
+            },
+            [this](std::optional<uint64_t> ms) {
+              return routes.service.timer.afterDelay(ms.value_or(1000) * kj::MILLISECONDS);
+            },
+            [] { return termNonce(); }, [] { return realClockUnixMs(); },
+            [this](const kj::Exception& failure) { routes.service.taskFailed(failure.clone()); }
+          }),
+          links(open, r.service.membership, [this]() -> uint64_t {
+            return (routes.service.timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS;
+          }, [this] { schedule.peerChanged(); }, node->routes->policy) {
+      adopt(open);
+      running = schedule.run().eagerlyEvaluate(nullptr);
+    }
+
+    bool fenced(uint64_t number) const {
+      auto it = routes.service.ownerFenceThrough.find(key);
+      return (it != routes.service.ownerFenceThrough.end() && number <= it->second) ||
+          claim.revocations->isRevoked({key.first, key.second}, {data::WRITE_GENERATION, number});
+    }
+    void adopt(const data::TermRecord& open) {
+      binding = data::NodePartners::bind(*grant, *members, claim, links);
+      schedule.adopt(open, links, binding);
+    }
+  };
+  std::map<Key, std::unique_ptr<Serving>> serving;
+  std::map<std::string, std::string> observed;
+
+  void monitor(const Key& key, std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) {
+    auto node = service.dataControl.lock();
+    KJ_REQUIRE(bool(node) && current(key) == open.number);
+    serving[key] = std::make_unique<Serving>(*this, key, std::move(grant), open, std::move(node));
+  }
+
   // A cancelled or unanswered PUT may still win. A new lease may
   // discover it too, but cannot adopt the old membership's proposal.
   struct Dispatched {
@@ -249,6 +341,7 @@ private:
       unresolved.erase(key);
       co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "previous owner released to a successor");
     }
+    if (answer->status == data::Takeover::OPEN) monitor(key, std::move(attempt->grant), attempt->proposal);
     co_return opened(key, attempt->proposal, answer->status);
   }
 
@@ -278,6 +371,7 @@ private:
       returning.erase(it);
     }
     std::unique_ptr<data::NodeGrant> grant;
+    const bool restoring = bool(restore);
     if (restore) grant = data::NodeGrant::forRestore(control, self, *service.store, live, std::move(restore));
     else grant = co_await service.dataGrant(shard);
     KJ_REQUIRE(live() && grant->live());
@@ -449,6 +543,7 @@ private:
     }
     auto answer = co_await grant->acquire(*members, std::move(claim), std::move(finish), proposal, inputs.policy);
     KJ_REQUIRE(live());
+    if (!restoring && answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
     co_return opened(key, proposal, answer.status);
   }
 };

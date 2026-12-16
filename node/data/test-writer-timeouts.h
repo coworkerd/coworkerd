@@ -21,7 +21,9 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     kj::PromiseFulfillerPair<void> expired = kj::newPromiseAndFulfiller<void>();
     ~Disk() noexcept override = default;
     uint64_t now = 1;
-    bool peer = false;
+    bool peer = false, admitting = true, pending = false;
+    bool mayConfirm() const override { return admitting; }
+    void writesPending(bool value) override { pending = value; }
     kj::ForkedPromise<void> deadline = kj::mv(expired.promise).fork();
     uint64_t recordBytes(const CommitFrames& data) const override { return data.frames.size(); }
     uint64_t monotonicMs() const override { return now; }
@@ -67,8 +69,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{WRITE_GENERATION, 1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { IDLE_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {IDLE_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { IDLE_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {IDLE_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     auto budget = makeNodeUploadBudget((order == LATE_PARTNER ? 3 : 2) * bytes);
@@ -125,7 +127,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(base, listing, {}));
       RecoveredImage empty{{0, 0, 512, 0}, {512, {}}};
       auto replay = std::make_shared<ReplayResult>(history, empty, ReplayFd{});
-      NodeImage image{replay, holder, cut.file, winner, bucket, [] { return true; }, [] { return true; }};
+      NodeImage image{replay, holder, cut.file, winner, bucket, [&root] { return root.disk.admitting; },
+          [] { return true; }};
       auto policy = writerPolicy({obj.namespaceId, tenant, state::NamespaceRegistration::CLASS, 1024, 1});
       root.stream = std::make_unique<OwnerStream>(history, winner, std::nullopt, *holder, objects,
           bucket, root.disk, *budget, defaultPendingLimits(1000), policy, PublicationHooks{}, empty, listing);
@@ -184,6 +187,18 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(started == before + 1, "missing stream maintenance");
     };
     attach(a, 21, db, "blue");
+    if (order == PARTNER_CLOSE) {
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { channel.retire(a.route).wait(wait); }) != kj::none);
+      a.disk.admitting = false;
+      KJ_REQUIRE(std::holds_alternative<Refusal>(a.stream->owner().reserve(bytes)));
+      auto retiring = channel.retire(a.route).eagerlyEvaluate(nullptr);
+      read(le(6, 1) + le(a.id, 8));
+      KJ_REQUIRE(!retiring.poll(wait) && !channel.detachClosed(a.route));
+      send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
+      kj::mv(retiring).wait(wait);
+      KJ_REQUIRE(!channel.active() && !channel.available(a.route) && !running.poll(wait));
+      continue;
+    }
     if (order == IDLE_CLOSE) {
       auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
       send(le(12, 1) + cmd + text(a.route.objectName) + text(a.route.uniqueKey) +
@@ -354,12 +369,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       Database sibling{db.object, 1};
       auto& history = a.guard->history;
       auto reserve = [&] { return a.guard->sizes.siblingReserve(sibling); };
-      KJ_REQUIRE(history.writesPending() && reserve() == 512 && log.pending().count == 2);
+      KJ_REQUIRE(a.disk.pending && history.writesPending() && reserve() == 512 && log.pending().count == 2);
       answer(1);
-      KJ_REQUIRE(history.writesPending() && reserve() == 512 && log.confirmedThrough(db, term) == 1);
+      KJ_REQUIRE(a.disk.pending && history.writesPending() && reserve() == 512 && log.confirmedThrough(db, term) == 1);
       answer(2);
       answer(1);  // A delayed prefix must not restore the reserve.
-      KJ_REQUIRE(log.confirmedThrough(db, term) == 2 && !history.writesPending() && reserve() == 0,
+      KJ_REQUIRE(!a.disk.pending && log.confirmedThrough(db, term) == 2 && !history.writesPending() && reserve() == 0,
           "late partner confirmation left a pending shrink");
       KJ_REQUIRE(channel.unconfirmed(a.route) && !budget->reserve(db, term, 1) &&
           log.unuploaded(0, 2).size() == 2, "late confirmation changed the reply or retired the upload");

@@ -300,6 +300,10 @@ public:
   // Remain true while the same owner drains its open term under a live
   // lease. stopConfirming() separately fences client replies and sends.
   virtual bool openAndLeased(const TermRecord&) const = 0;
+  // The CONTROL fence can precede the drain command reaching LOG.
+  // It stops replies without invalidating the lease used for uploads.
+  virtual bool mayConfirm() const { return true; }
+  virtual void writesPending(bool) {}
   // Retain the preimage at through until checksum processing is complete.
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
 };

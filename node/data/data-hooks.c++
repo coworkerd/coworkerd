@@ -224,6 +224,7 @@ void DurableLogPort::refreshDataPeers() {
     contacting.clear();
     return;
   }
+  if (shards.routes) shards.routes->membersChanged();
   auto needed = dataControl->missingPeers(local, shards.membership);
   std::erase_if(contacting, [&](const auto& entry) { return !needed.contains(entry.first); });
   for (auto& id: needed) {

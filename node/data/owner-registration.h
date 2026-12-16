@@ -143,6 +143,8 @@ public:
   }
   uint64_t monotonicMs() const override { return disk.monotonicMs(); }
   kj::Promise<void> waitUntil(uint64_t deadline) override { return disk.waitUntil(deadline); }
+  bool mayConfirm() const override { return disk.mayConfirm(); }
+  void writesPending(bool value) override { disk.writesPending(value); }
   bool openAndLeased(const TermRecord& owner) const override { return owner == record && current(); }
   std::string oldPage(uint64_t through, uint32_t page) override { return disk.oldPage(through, page); }
 

@@ -8,8 +8,9 @@ namespace coworkerd::data {
 
 // One control-loop binding for the lifetime of a verified OPEN. The
 // service owns it across failed uploads, lost replies and caller cancellation.
-// The departure worker owns the real stream fence and publication proof.
-class PartnerSwitch final: private LeavingIO {
+// Only the owner drain participates in a switch. A separate departure
+// worker may own additional streams outside the live OPEN.
+class PartnerSwitch final: private OwnerDrain {
 public:
   struct Proposal {
     TermRecord next;
@@ -20,8 +21,16 @@ public:
       std::function<bool()> released, uint64_t format, std::function<void()> onStop = {},
       std::function<void(PartnerBlocker)> progress = {},
       std::function<kj::Promise<void>()> drainOpen = {})
+      : PartnerSwitch(&worker, std::move(refresh), std::move(released), format,
+            std::move(onStop), std::move(progress), std::move(drainOpen)) {}
+
+  PartnerSwitch(LeavingIO* worker, PartnerRefresh<PartnerView> refresh,
+      std::function<bool()> released, uint64_t format, std::function<void()> onStop,
+      std::function<void(PartnerBlocker)> progress, std::function<kj::Promise<void>()> drainOpen)
       : worker(worker), refresh(std::move(refresh)), released(std::move(released)), format(format),
-        onStop(std::move(onStop)), progress(std::move(progress)), drainOpen(std::move(drainOpen)) {}
+        onStop(std::move(onStop)), progress(std::move(progress)), drainOpen(std::move(drainOpen)) {
+    KJ_REQUIRE(bool(this->released) && (worker || (this->onStop && this->drainOpen)), "missing owner drain");
+  }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerSwitch);
 
   // All acquisitions for this OPEN must see the same synchronous stop.
@@ -112,7 +121,7 @@ public:
   }
 
 private:
-  LeavingIO& worker;
+  LeavingIO* worker;
   PartnerRefresh<PartnerView> refresh;
   std::function<bool()> released;
   uint64_t format;
@@ -124,7 +133,7 @@ private:
   bool busy = false;
 
   bool authorized() const {
-    return worker.leaseValid() && !released() && worker.selfMember() == refresh.open.owner;
+    return !released() && (!worker || (worker->leaseValid() && worker->selfMember() == refresh.open.owner));
   }
 
   void check(const Proposal& p) const {
@@ -174,7 +183,7 @@ private:
   void ensureStopped(const TermRecord& old) {
     if (!stopped) {
       if (onStop) onStop();
-      worker.stopConfirming(old);
+      if (worker) worker->stopConfirming(old);
       stopped = true;
     }
   }
@@ -192,7 +201,7 @@ private:
     ensureStopped(old);
     if (progress) progress(PartnerBlocker::UPLOADING);
     try {
-      co_await worker.uploadAll(std::move(old));
+      if (worker) co_await worker->uploadAll(std::move(old));
       KJ_REQUIRE(authorized(), "owner lost before live stream drain");
       if (drainOpen) co_await drainOpen();
     } catch (...) {
@@ -202,26 +211,6 @@ private:
     KJ_REQUIRE(authorized(), "owner lost during drain");
     if (progress) progress(PartnerBlocker::OPENING);
   }
-
-  // Keep departure operations with the same worker. Only the switch
-  // entry points above expose this binding to the two term algorithms.
-  kj::Promise<void> notify(Member owner, rpc::Stopping::Reader notice) override {
-    return worker.notify(std::move(owner), notice);
-  }
-  kj::Promise<void> markRestart(Member member, uint64_t deadline) override {
-    return worker.markRestart(std::move(member), deadline);
-  }
-  kj::Promise<bool> releaseIfHighest(Release release) override {
-    return worker.releaseIfHighest(std::move(release));
-  }
-  kj::Promise<std::optional<TermRecord>> latest(Shard shard) override {
-    return worker.latest(std::move(shard));
-  }
-  kj::Promise<void> releasePrevious(Release release) override {
-    return worker.releasePrevious(std::move(release));
-  }
-  kj::Promise<void> uploadPartnerRecords() override { return worker.uploadPartnerRecords(); }
-  kj::Promise<void> retire(Member member) override { return worker.retire(std::move(member)); }
 };
 
 }  // namespace coworkerd::data

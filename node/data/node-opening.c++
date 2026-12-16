@@ -654,17 +654,39 @@ bool NodeGrant::stopped(const TermRecord& proposal) const {
 }
 
 std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
-    NodeClaim claim, PartnerLinks& links, LeavingIO& worker,
+    NodeClaim claim, PartnerLinks& links) {
+  return bind(grant, members, std::move(claim), links, nullptr, {});
+}
+
+const TermRecord& NodePartners::winner() const { return held->winner; }
+
+std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers& members,
+    NodeClaim claim, PartnerLinks& links, LeavingIO* worker,
     std::function<void(const PartnerLinks::Refresh::Visit&)> streams) {
   auto it = grant.node->openings.find({grant.shard.namespaceId, grant.shard.number});
-  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations && claim.fenced && streams,
+  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations && claim.fenced && (!worker || streams),
       "incomplete partner binding");
   auto held = it->second;
   auto refresh = links.bind(grant.record.shards,
       [held, retained = std::move(streams)](const PartnerLinks::Refresh::Visit& visit) {
     held->visit(visit);
-    retained(visit);
+    if (retained) retained(visit);
   });
+  // Live grants start strictly after the recovered inventory. Returning
+  // journals belong to acquisition, never to a new partner switch.
+  if (!worker) {
+    auto inventory = grant.retainedOwners();
+    KJ_REQUIRE(bool(inventory), "missing owner inventory");
+    for (auto& stream: inventory->streams) {
+      if (placedOn(stream.evidence.database.object, grant.shard, grant.record.shards))
+        KJ_REQUIRE(stream.evidence.term.number < held->term.number, "unsettled returning owner");
+    }
+  }
+  refresh.processPending = [held] {
+    for (const auto& [_, pin]: held->writers)
+      if (pin->opening && pin->opening->pending->load(std::memory_order_acquire)) return true;
+    return false;
+  };
   KJ_REQUIRE(held->winner.owner == grant.local && held->winner == refresh.open &&
       !held->draining && held->partners.expired(), "unrelated or duplicate partner binding");
   auto result = std::shared_ptr<NodePartners>(new NodePartners(grant, held, members,
@@ -678,7 +700,7 @@ std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers
 }
 
 NodePartners::NodePartners(NodeGrant& source, std::shared_ptr<OpenedShard> open,
-    BucketMembers& members, NodeClaim claim, PartnerLinks& links, LeavingIO& worker,
+    BucketMembers& members, NodeClaim claim, PartnerLinks& links, LeavingIO* worker,
     PartnerLinks::Refresh refresh)
     : grant(new NodeGrant(source.node, source.shard, source.local, source.objects,
           source.eligible, source.record)),

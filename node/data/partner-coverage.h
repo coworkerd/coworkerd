@@ -21,6 +21,8 @@ struct PartnerRefresh {
   std::function<View&()> sample;
   using Visit = std::function<void(const SizeHistory&)>;
   std::function<void(const Visit&)> streams;
+  // Process owners publish only the unsettled bit across loops.
+  std::function<bool()> processPending = {};
 
   // After marking the sender, before planning or waiting. Mutate the
   // shared view so a failed read cannot consume an immediate decision.
@@ -35,7 +37,7 @@ struct PartnerRefresh {
         old.partners == open.partners && old.confirmations == open.confirmations,
         "different partner decision");
     auto view = sample();
-    view.writesPending = false;
+    view.writesPending = processPending && processPending();
     streams([&](const SizeHistory& history) {
       const auto& size = history.current();
       KJ_REQUIRE(size.term.generation == WRITE_GENERATION && size.term.number == open.number &&

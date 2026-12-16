@@ -324,6 +324,10 @@ struct WriterHost::Writer final: OwnerIO {
   uint64_t recordBytes(const CommitFrames& record) const override {
     return ownerRecordBytes(record.frames.size());
   }
+  bool mayConfirm() const override { return !opening->admission.expired(); }
+  void writesPending(bool value) override {
+    opening->pending->store(value, std::memory_order_release);
+  }
   bool openAndLeased(const TermRecord& record) const override {
     return record == opening->winner && leased();
   }
@@ -335,6 +339,9 @@ struct WriterHost::Writer final: OwnerIO {
   }
   kj::Promise<void> flush(const Commit& entry) override {
     KJ_REQUIRE(leased() && entry.database == opening->db() && entry.term == opening->term());
+    // A silent partner may already have crossed the threshold when
+    // the first write arrives. Notify without waiting on CONTROL.
+    if (opening->winner.confirmations && mayConfirm()) host.reconsider(opening);
     ++host.log.recordsTaken;
     host.log.framesTaken += entry.payload.frames.size() / (entry.payload.pageSize + 24);
     host.log.bytesTaken += recordBytes(entry.payload);
@@ -488,10 +495,11 @@ struct WriterHost::Writer final: OwnerIO {
 };
 
 WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
-    OpenFacet openFacet, StopFacet stopFacet, OwnerDelivery::Lookup lookup, OwnerDelivery::Submit submit)
+    OpenFacet openFacet, StopFacet stopFacet, OwnerDelivery::Lookup lookup, OwnerDelivery::Submit submit,
+    std::function<void(Opening)> reconsider)
     : log(log), timer(timer), latest(std::move(latest)), measure(std::move(measure)), openFacet(std::move(openFacet)),
       stopFacet(std::move(stopFacet)), lookup(std::move(lookup)), submit(std::move(submit)),
-      growth(GrowthLimits{.objectBytes = log.settings.config.objectBytes}) {}
+      reconsider(std::move(reconsider)), growth(GrowthLimits{.objectBytes = log.settings.config.objectBytes}) {}
 WriterHost::~WriterHost() noexcept = default;
 
 kj::Promise<void> WriterHost::install(Opening input) {
@@ -785,24 +793,26 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   auto& writer = *streams.at(key);
   KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
       !writer.requests && writer.relays.use_count() == 1 && writer.leased(), "owner still bound or unavailable");
+  if (writer.retired) co_return *writer.retired;
+  writer.draining = true;
+  KJ_DEFER(writer.draining = false);
+  writer.stream->stop();
   if (auto process = writer.child.lock()) {
-    // An idle home sent a CLOSE for each open database on the same
-    // live process. The reservation detached only the root. Require
-    // this facet's own completed CLOSE before retiring its ledger.
-    KJ_REQUIRE(bool(writer.parent) && writer.root().opening->detached->load(std::memory_order_acquire) &&
-        !process->ending, "owner still bound or unavailable");
-    KJ_REQUIRE(process->connection->detachClosed(expected->route()), "facet still attached to the active home");
+    // A partner change closes the root in place. Each numbered stream
+    // still needs its own ordered CLOSE before its ledger can retire.
+    KJ_REQUIRE(expected->admission.expired() && !process->ending &&
+        (!writer.parent || writer.root().opening->detached->load(std::memory_order_acquire)),
+        "owner still bound or unavailable");
+    co_await timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS,
+        process->connection->retire(expected->route()));
+    KJ_REQUIRE(writer.leased() && !writer.requests && writer.relays.use_count() == 1);
     writer.child.reset();
     expected->detached->store(true, std::memory_order_release);
   }
-  if (writer.retired) co_return *writer.retired;
   // Eviction cannot discard an unresolved clear or let a replacement
   // process reuse a name while permanent marks remain outstanding.
   KJ_REQUIRE(writer.parent != nullptr || !writer.cuts->pendingFacets(expected->db().object, expected->term()),
       "facet deletion is still pending");
-  writer.draining = true;
-  KJ_DEFER(writer.draining = false);
-  writer.stream->stop();
   co_await settleWriterExit(*writer.writes, writer.skippedGrant, [&] {
     return writer.opening == expected && writer.leased() && writer.child.expired() &&
         !writer.requests && !writer.checkpoint->saving;
@@ -975,6 +985,13 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
           [](DurableLogPort& port, std::shared_ptr<const data::OwnerTransfer> job) {
         return port.transfer(std::move(job));
       }, std::move(request));
+    }, [this](data::WriterHost::Opening input) {
+      shared.toControl->send([](DurableLogPort& port, data::WriterHost::Opening opening) {
+        auto& shards = port.dataControl->shards;
+        if (shards.routes && opening->owns() && !opening->admission.expired() &&
+            opening->pending->load(std::memory_order_acquire))
+          shards.routes->pendingWrite(opening->winner.shard, opening->winner.number);
+      }, std::move(input));
     });
   }
   return *writers;

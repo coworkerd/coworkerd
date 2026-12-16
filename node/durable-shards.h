@@ -187,6 +187,8 @@ private:
     virtual uint64_t current(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
+    virtual void membersChanged() = 0;
+    virtual void pendingWrite(const data::Shard&, uint64_t term) = 0;
   };
   struct Registered;
   std::unique_ptr<Routes> routes;

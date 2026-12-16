@@ -64,6 +64,9 @@ public:
   // Release only the exact binding whose ordered MSG_CLOSED reached
   // the end of its delivery lane. Other opens stay on the channel.
   bool detachClosed(const WriterRoute&);
+  // Only a fenced owner can retire a timed-out binding. The caller
+  // still has to settle its ledger and publish the unconfirmed tail.
+  kj::Promise<void> retire(WriterRoute);
   kj::Promise<void> detachFacet(WriterRoute);
   bool unconfirmed(const WriterRoute&) const;
   bool attached(const WriterRoute&, uint64_t openId) const;
