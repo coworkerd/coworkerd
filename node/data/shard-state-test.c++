@@ -2384,7 +2384,13 @@ void testRetiredPartnerWait(kj::WaitScope& ws) {
     verifyTrackerStatusMatches(tracker, {expected});
     auto decision = tracker.checkRequest(shard);
     check(decision.action == ShardRequestAction::WAIT_ERROR && decision.httpStatus == 503 &&
-        !decision.writesAllowed && decision.wait == expected && decision.errorJson == waitingError(expected),
+        !decision.writesAllowed && decision.wait == expected, "A must still be required");
+    capnp::MallocMessageBuilder message;
+    auto error = parseJson(message, decision.errorJson);
+    auto missing = json::field(error, "missingPartners").getArray();
+    check(json::field(error, "requiredAnswers").getNumber() == 1 &&
+        json::field(error, "receivedAnswers").getNumber() == 0 && missing.size() == 1 &&
+        std::string(missing[0].getString().cStr()) == "a",
         "request must report only A missing, zero of one received");
 
     check(tracker.applyVerifiedRetirement(store, "a").wait(ws) && tracker.readyToOpen(shard, 2) &&
