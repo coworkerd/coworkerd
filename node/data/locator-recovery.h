@@ -158,8 +158,8 @@ private:
     scanning = true;
     KJ_DEFER(scanning = false);
     if (!current(source)) co_return true;
-    // A cancelled LIST leaves the completed prefix and token histories
-    // in this scanner. No per-tick clone of either history is needed.
+    // A cancelled LIST leaves the completed prefix and token history
+    // in this scanner. The next tick resumes without copying the history.
     auto error = co_await scheduleHintPage(store, source, shard, term, registration.shards,
         cursor, maxPages, [&](const Object& object, uint64_t due) {
       if (current(source)) {

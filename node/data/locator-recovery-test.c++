@@ -595,12 +595,16 @@ void minimumFirst(kj::WaitScope& wait) {
 
 void sparseCancellation(kj::WaitScope& wait) {
   ColdCase f;
+  // The cancelling visit completes one more empty page. Token 2 has
+  // already fallen outside a sliding history of 4,096 tokens.
+  constexpr unsigned pages = 5000;
+  const auto last = std::to_string(pages);
   bool repeat = false;
   f.store.sparsePage = [&](const std::string& token) {
     ObjectListingPage page;
     const auto index = token.empty() ? 0 : std::stoul(token);
     if (index == 0) page.objects.push_back({key(AlarmHint{shard, root.object.objectId, acquired, 1, 50})});
-    if (index < 4095) {
+    if (index < pages) {
       page.nextToken = std::to_string(index + 1);
     } else {
       page.objects.push_back({key(AlarmHint{shard, sibling.objectId, acquired, 2, 0})});
@@ -608,23 +612,23 @@ void sparseCancellation(kj::WaitScope& wait) {
     }
     return page;
   };
-  for (unsigned i = 0; i < 4094; ++i) {
+  for (unsigned i = 0; i < pages - 1; ++i) {
     expect(!f.scanner.scan(f.source, f.scheduler()).wait(wait), "sparse pass ended early");
   }
   f.store.onList = [&]() -> kj::Promise<void> {
-    if (f.store.requests.back() == "4095") return kj::NEVER_DONE;
+    if (f.store.requests.back() == last) return kj::NEVER_DONE;
     return kj::READY_NOW;
   };
   {
     auto pending = f.scanner.scan(f.source, f.scheduler(), 2);
-    expect(!pending.poll(wait) && f.store.requests.back() == "4095", "missed sparse cancellation");
+    expect(!pending.poll(wait) && f.store.requests.back() == last, "missed sparse cancellation");
   }
   f.store.onList = [] { return kj::READY_NOW; };
   repeat = true;
   rejects([&] { f.scanner.scan(f.source, f.scheduler()).wait(wait); }, "lost sparse history");
-  expect(f.store.requests.back() == "4095" && f.scheduled.empty(), "lost completed sparse page");
+  expect(f.store.requests.back() == last && f.scheduled.empty(), "lost completed sparse page");
   repeat = false;
-  expect(f.scanner.scan(f.source, f.scheduler()).wait(wait) && f.store.requests.size() == 4098 &&
+  expect(f.scanner.scan(f.source, f.scheduler()).wait(wait) && f.store.requests.size() == pages + 3 &&
       f.scheduled.size() == 2 && f.scheduled.front().object == root.object &&
       f.scheduled.front().dueUnixMs == 50 && f.scheduled.back().object == sibling &&
       f.scheduled.back().dueUnixMs == 0, "lost split object or last alarm after sparse cancellation");
