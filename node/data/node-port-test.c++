@@ -2446,7 +2446,18 @@ static void activeRootTest() {
   updated.active = ManifestPointer{parent.versionId, objects->back().key.hash, {}};
   objects->push_back(std::move(service));
   newer->content = objects;
+  auto& database = newer->manifest.databases["main"];
+  database.id = otherScope.namespaceId;
+  database.shards = 1024;
+  database.status = "active";
   auto next = runtime.publish(newer, {}).front();
+  auto id = durableObjectIdFromName(database.id, DATABASE_OBJECT_NAME);
+  KJ_REQUIRE(activeDatabaseShards(runtime, "blue", "main", database.id, id) == 1024);
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "red", "main", database.id, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "other", database.id, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", scope.namespaceId, id));
+  KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", database.id, std::string(64, 'f')));
+  KJ_REQUIRE(!bindsDatabase(source, "blue", "main", database.id));
   KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", scope.namespaceId));
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
   owner.tenant = newer;

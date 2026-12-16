@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../catalog/worker-source.h"
+#include "../durable-shards.h"
 
 namespace coworkerd::data {
 
@@ -39,6 +40,30 @@ inline SharedVersionPins forwardedRootPins(const catalog::RuntimeConsumers& runt
   }
   if (pins->at(workerId) != *owner.version) return {};
   return pins;
+}
+
+// The relay and a D1 Binding both carry the original namespace id.
+// A replacement under the same name must never receive a delayed statement.
+inline std::optional<uint32_t> activeDatabaseShards(const catalog::RuntimeConsumers& runtime,
+    const std::string& tenant, const std::string& database, const std::string& ns, const std::string& object) {
+  auto ticket = runtime.current(tenant);
+  if (!ticket) return {};
+  const auto& current = ticket->revision->view()->manifest;
+  auto it = current.databases.find(database);
+  if (current.tenantId != tenant || current.status != "active" || it == current.databases.end() ||
+      it->second.status != "active" || it->second.restore || it->second.id != ns || !it->second.shards ||
+      object != durableObjectIdFromName(ns, DATABASE_OBJECT_NAME)) return {};
+  return it->second.shards;
+}
+
+inline bool bindsDatabase(const catalog::WorkerSource& source,
+    const std::string& tenant, const std::string& database, const std::string& ns) {
+  const auto& view = source.tenant()->manifest;
+  auto it = view.databases.find(database);
+  if (view.tenantId != tenant || it == view.databases.end() || it->second.id != ns) return false;
+  for (const auto& binding: source.version().durableObjects)
+    if (binding.database == database && binding.className == DATABASE_CLASS_NAME) return true;
+  return false;
 }
 
 // A local namespace binding names the caller's own class. A pinned

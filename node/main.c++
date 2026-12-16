@@ -3031,6 +3031,14 @@ public:
     return owner;
   }
   std::optional<coworkerd::DeploymentState::NamespaceOwner> databaseNamespace(const DurableTarget& target) const {
+    if (tenantCatalog) {
+      auto count = coworkerd::data::activeDatabaseShards(tenantCatalog->installedRuntime(),
+          target.tenant, target.database, target.namespaceId, target.objectId);
+      if (!count || target.className != coworkerd::DATABASE_CLASS_NAME) return {};
+      return coworkerd::DeploymentState::NamespaceOwner{target.tenant,
+          coworkerd::workerFullId(target.tenant, coworkerd::DATABASE_WORKER_NAME), target.className,
+          target.database, "active", *count, coworkerd::PlatformClassRef{platformDefinitions.product.name, "SqlDatabase"}};
+    }
     auto owner = namespaceOwner(target.namespaceId);
     if (!owner || !owner->active() || !owner->isDatabase() || owner->tenant != target.tenant ||
         owner->database != target.database || owner->className != target.className ||
@@ -3211,7 +3219,7 @@ public:
         throw DurableDispatchRefused{std::move(checked)};
       }
       slot->objectHold = kj::mv(checked.hold);
-      if (slot->workerSource || prepared.catalog != catalogView()) {
+      if (slot->workerSource || target.isDatabase() || prepared.catalog != catalogView()) {
         auto root = durableRoot(*version, target, *process, slot->workerSource.get());
         if (root.fingerprint != prepared.root.fingerprint)
           throw DurableDispatchRefused{{false, 409, "VERSION_UNAVAILABLE",
@@ -3326,7 +3334,8 @@ public:
       inherited.ingressServerId,
     };
     allocation.requestLease = parent->requestLease;
-    if (kind == SubrequestKind::object) allocation.workerSource = parent->workerSource;
+    if (kind == SubrequestKind::object || kind == SubrequestKind::d1)
+      allocation.workerSource = parent->workerSource;
     return allocation;
   }
 
@@ -3347,6 +3356,7 @@ public:
         static_cast<uint16_t>(parent.depth + 1), parent.childDeadline(now, leaseConfig.ttlMs), nullptr, false,
         parent.ingressServerId};
     allocation.requestLease = parent.requestLease;
+    if (database) allocation.workerSource = parent.workerSource;
     return allocation;
   }
 
@@ -9319,6 +9329,9 @@ public:
       log(line, request.target, nullptr, refusal.status, refusal.code, started);
       return BindingDispatch::Dispatched{rejectedDispatcher(factory, headerTable, refusal, deadline)};
     };
+    if (request.target.isDatabase() && server.catalogIngress()) {
+      if (auto error = co_await resolveDatabase(request)) co_return refused(*error);
+    }
     std::string code, reason;
     auto version = checked(request, line, code, reason);
     if (!version) co_return refused(server.refusal(code, reason, code == "DO_HOP_LIMIT" ? 508 : code == "DO_NAMESPACE_UNAVAILABLE" ? 409 : 503));
@@ -9502,6 +9515,9 @@ public:
       if (requestLeaseEnded(caller.requestLease))
         co_return refused(server.refusal("LEASE_EXPIRED", "lease expired during object lookup", 410));
     }
+    if (request.target.isDatabase() && server.catalogIngress()) {
+      if (auto error = co_await resolveDatabase(request)) co_return refused(*error);
+    }
     std::string code, reason;
     auto version = checked(request, line, code, reason);
     if (!version) co_return refused(server.refusal(code, reason, code == "DO_HOP_LIMIT" ? 508 : code == "DO_NAMESPACE_UNAVAILABLE" ? 409 : 503));
@@ -9560,6 +9576,23 @@ private:
     bool retriedOpen = false;
   };
   // The checks before the shard: the hop limit, the version and its class's namespace, the tenant; the object's shard.
+  kj::Promise<std::optional<InvocationRejection>> resolveDatabase(Request& request) {
+    KJ_REQUIRE(namespaces != nullptr);
+    auto& target = request.target;
+    auto lookup = co_await namespaces->resolve(target.namespaceId);
+    if (auto error = std::get_if<coworkerd::catalog::LookupError>(&lookup);
+        error && *error != coworkerd::catalog::LookupError::NOT_FOUND)
+      co_return server.refusal("STORAGE_UNAVAILABLE", "cannot verify the database namespace");
+    auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup);
+    if (!owner || !owner->database() || owner->registration.tenantId != target.tenant ||
+        owner->classOrDatabase != target.database ||
+        (request.source() && !coworkerd::data::bindsDatabase(*request.source(),
+            target.tenant, target.database, target.namespaceId)))
+      co_return server.refusal("DO_NAMESPACE_UNAVAILABLE", "the database binding is unavailable", 409);
+    request.selectedOwner = std::move(*owner);
+    co_return std::nullopt;
+  }
+
   // Both a forwarded call and a node alarm need the owner's active
   // version and service bindings. Keep the placement until local admission.
   kj::Promise<std::optional<InvocationRejection>> admitOwner(Request& request,
@@ -9606,6 +9639,7 @@ private:
         return nullptr;
       }
       target.platformClass = owner->platformClass;
+      shardCount = server.catalogIngress() ? owner->shards : 1;
       version = server.databaseVersion(owner->tenant);
     } else if (auto* catalog = server.catalogIngress()) {
       auto source = request.source();
@@ -9631,8 +9665,8 @@ private:
       reason = unavailable;
       return nullptr;
     }
-    // A database is one object with one shard; a Worker's namespace has the shards it was made with.
-    target.shard = target.isDatabase() ? 0u : coworkerd::durableShardOf(target.objectId, shardCount);
+    // A database has one root. Its registration determines that root's shard.
+    target.shard = coworkerd::durableShardOf(target.objectId, shardCount);
     return version;
   }
 
@@ -9724,11 +9758,12 @@ private:
       if (alarm && (!held || !alarmSchedule.alarmFireIsCurrent(*alarm)))
         return server.refusal("DO_ALARM_STALE", "the alarm lost its dispatch authority", 409);
       if (!held) return server.refusal("DO_SHARD_EPOCH_MISMATCH", "the object's shard changed before dispatch", 409);
-      if (request.selectedOwner && !target.isDatabase() && !namespaces->forwarded(*request.selectedOwner,
+      if (request.selectedOwner && !namespaces->forwarded(*request.selectedOwner,
           {target.namespaceId, target.shard}, {coworkerd::data::WRITE_GENERATION, target.shardEpoch},
           {target.namespaceId, target.objectId},
-          {object.tenant, version->workerId, target.className, {}, "active", request.selectedOwner->registration.shards},
-          &slot->workerSource->bound().pin))
+          {object.tenant, version->workerId, target.className, target.database, "active",
+              request.selectedOwner->registration.shards, target.platformClass},
+          target.isDatabase() ? nullptr : &slot->workerSource->bound().pin))
         return server.refusal("DO_NAMESPACE_UNAVAILABLE", "the object binding changed before dispatch", 409);
       if (request.allocation && requestLeaseEnded(request.allocation->requestLease)) {
         server.rejectExpiredLease("lease expired before object execution");
@@ -10885,9 +10920,11 @@ public:
         KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
                 request.target.className == coworkerd::DATABASE_CLASS_NAME,
             "invalid database call: the database's name or class");
-        const auto* space = server.database(request.target.tenant, request.target.database);
-        KJ_REQUIRE(space != nullptr && space->id == request.target.namespaceId,
-            "invalid database call: the Binding names another namespace");
+        if (!server.catalogIngress()) {
+          const auto* space = server.database(request.target.tenant, request.target.database);
+          KJ_REQUIRE(space != nullptr && space->id == request.target.namespaceId,
+              "invalid database call: the Binding names another namespace");
+        }
       }
       const std::string callerNamespace = call.getCallerNamespaceId().cStr(), callerObject = call.getCallerObjectId().cStr();
       KJ_REQUIRE(coworkerd::workerFullName(workerId) && safeName(versionId) && validSha256(contentHash) && validSha256(definitionHash),
