@@ -169,21 +169,6 @@ struct SegmentHeader {
 std::string encodeSegment(const SegmentHeader& header, const std::vector<std::string>& records);
 // encodeLogRecord(record).size(), without encoding the record.
 uint64_t encodedLogRecordSize(const LogRecord& record);
-// What a restored holder's reseal hands its background thread: copies of the records of one earlier-epoch segment, in
-// sequence order, with their sequence numbers and encoded sizes.
-struct EarlierSegmentInput {
-  std::vector<LogRecord> records;
-  std::vector<uint64_t> sequences, sizes;
-};
-struct EarlierSegmentBuild {
-  SegmentHeader header;
-  std::string body, sha256;
-  std::set<std::string> touched;                // the records' objects, as host names
-  std::map<std::string, uint64_t> sourceEpochs;  // host name -> the highest shard epoch of its records here
-};
-// Encodes the records, indexes them per object and facet, encodes the segment and hashes it, byte for byte as
-// the earlier event-loop implementation did. `header` carries everything but the records' counts and index.
-EarlierSegmentBuild buildEarlierSegment(SegmentHeader header, EarlierSegmentInput input);
 // The records of a segment, with its header; none when the magic, the length or the digest do not hold.
 struct SegmentContents {
   SegmentHeader header;
@@ -1131,35 +1116,13 @@ private:
     std::vector<ManifestFacet> facets;
   };
   void markObjectGone(Object& object);
-  // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
-  kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
-      std::string payloadSha256 = {},
-      std::shared_ptr<const std::string> offLoop = nullptr);
+  kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body);
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
       std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr);
   kj::Promise<void> housekeeping();
   kj::Promise<void> forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before);
   void scheduleIdleCheckpoint(Object& object);
   kj::Promise<void> checkpointIdleObjects(double now);
-  kj::Promise<void> resealEarlier();
-  // The next segment of an earlier epoch, chosen on the event loop in slices without encoding a record (or, for
-  // an uploaded segment being published again, the objects it still names).
-  struct EarlierSelection {
-    EarlierSegmentInput input;
-    uint64_t records = 0, firstSeq = 0, lastSeq = 0;
-    bool aborted = false;  // the epoch went away or the recovery log failed while selecting
-    std::set<std::string> touched;
-    std::map<std::string, uint64_t> sourceEpochs;
-  };
-  kj::Promise<EarlierSelection> selectEarlier(uint64_t epoch, std::optional<ManifestSegment> cached);
-  // The manifests naming one uploaded earlier segment, EARLIER_PUBLISH_CONCURRENCY objects at a time.
-  kj::Promise<void> publishEarlierObjects(uint64_t epoch, const SegmentHeader& header, std::vector<std::string> names,
-      const std::map<std::string, uint64_t>& sourceEpochs);
-  kj::Promise<void> publishEarlierObject(uint64_t epoch, const SegmentHeader& header, std::string hostName,
-      uint64_t sourceEpoch);
-  // Drops the records of one object (its host name) in [firstSeq, lastSeq] of an earlier epoch once a manifest names
-  // them, through the per-object index.
-  void retireEarlierObject(uint64_t epoch, const std::string& hostName, uint64_t firstSeq, uint64_t lastSeq);
   void noteEarlierRetired(uint64_t epoch, const LogRecord& record);
   // Append and synchronize seal markers in predecessor logs.
   kj::Promise<void> persistEarlierSealsAsync();
@@ -1380,18 +1343,8 @@ private:
   // records and its excluded ones (any of them is enough).
   bool restoredObjectPending(const PredecessorLog& info, uint64_t epoch, const std::string& objectName) const;
   std::map<std::string, std::pair<uint64_t, uint32_t>> fencedTailReadAttempts;
-  std::map<uint64_t, ManifestSegment> earlierUploads;
-  std::map<uint64_t, std::map<std::string, uint32_t>> earlierPublishAttempts;
-  std::map<uint64_t, double> earlierRetryAfter;
-  uint64_t earlierCursor = 0;
-  std::deque<uint64_t> earlierPriority;
-  // The objects (namespace/object id) whose earlier-epoch manifest a reseal is writing right now, one entry per
-  // write (two data epochs of one object may be written at once).
-  std::multiset<std::string> earlierPublishing;
-  // The reseal's selection yields after this many bytes of records (tests make it small).
-  uint64_t earlierSliceBytes = 256 * 1024;
   // Tests only: deliberately wrong per-object tail decisions, for the negative controls.
-  enum class RestoredTailControl : uint8_t { NONE, SHARD_ONLY, IGNORE_PUBLISHING };
+  enum class RestoredTailControl : uint8_t { NONE, SHARD_ONLY };
   RestoredTailControl restoredTailControlForTest = RestoredTailControl::NONE;
   std::set<std::string> carriedRecoveryObjects;
 
@@ -1475,13 +1428,12 @@ private:
   std::map<std::string, size_t, std::less<>> pendingPeerAppendCallsByOwner;
   std::map<uint64_t, PeerBuffer> incoming;       // streamId -> what this node buffers as a peer
   // Healing pins this logical object's manifest revision. Existing local
-  // background writes finish first; new ones keep their records for resealing.
+  // earlier writers finish before recovery can replace their manifest.
   struct ManifestGate {
     uint32_t writers = 0, healers = 0;
     std::vector<kj::Own<kj::PromiseFulfiller<void>>> drained;
   };
   std::map<std::pair<std::string, std::string>, ManifestGate> manifestGates;
-  bool healingManifest(const Object& object) const;
 
   // What the guards of the coroutines in `rebuilding` use must outlive them.
   std::set<std::shared_ptr<double>> recoveryLoopObservers;
@@ -1525,7 +1477,7 @@ private:
   uint64_t transferredTailRecords = 0, unaccountedTailRecords = 0, unaccountedTailBytes = 0;
   uint64_t restoredUnaccountedRecords = 0, restoredUnaccountedBytes = 0;
   uint64_t restoredEmptyAnswers = 0, restoredLogUnavailableAnswers = 0, localLogEmptyClosures = 0;
-  uint64_t restoredObjectAnswers = 0, earlierSegmentBuilds = 0, earlierManifests = 0;
+  uint64_t restoredObjectAnswers = 0;
   uint64_t ownerLogUnavailableRecoveries = 0;
   uint64_t objectFailures = 0;
   uint64_t tailAnswers = 0, tailRefusals = 0, fencedRecords = 0, bufferRefusals = 0, recordLimitRefusals = 0;
@@ -1535,8 +1487,6 @@ private:
   uint64_t positionWrites = 0, quotaRefusals = 0;
   std::optional<double> sealDrainDeadlineMs;
   bool sealing = false, noPeerWarned = false;
-  bool sealingForRecovery = false;
-  uint32_t recoveryPublishWaiters = 0;
   kj::Canceler uploadRetryCanceler;
   double confirmMsTotal = 0, lastSegmentAtMs = 0, lastUploadAtMs = 0, lastRebuildMs = 0;
   double lastRebuildLoopDelayMs = 0;

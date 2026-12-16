@@ -1164,43 +1164,6 @@ std::string TransactionSegmentBuilder::finish() {
   return bytes;
 }
 
-EarlierSegmentBuild buildEarlierSegment(SegmentHeader header, EarlierSegmentInput input) {
-  EarlierSegmentBuild out;
-  std::vector<std::string> encoded;
-  encoded.reserve(input.records.size());
-  std::map<std::pair<std::string, uint32_t>, SegmentIndexEntry> index;
-  header.records = 0;
-  header.bytes = 0;
-  header.firstSeq = 0;
-  header.lastSeq = 0;
-  for (size_t i = 0; i < input.records.size(); ++i) {
-    const auto& record = input.records[i];
-    const auto sequence = input.sequences[i];
-    auto bytes = encodeLogRecord(record);
-    KJ_REQUIRE(bytes.size() == input.sizes[i], "a record's encoded size changed between selection and encoding");
-    header.bytes += bytes.size();
-    encoded.push_back(std::move(bytes));
-    ++header.records;
-    if (!header.firstSeq) header.firstSeq = sequence;
-    header.lastSeq = sequence;
-    auto& entry = index[{record.objectName, record.facetId}];
-    entry.objectName = record.objectName;
-    entry.facetId = record.facetId;
-    if (!entry.records) entry.firstTxn = record.txn;
-    entry.lastTxn = record.txn;
-    ++entry.records;
-    const auto host = hostNameOf(record);
-    out.touched.insert(host);
-    auto& source = out.sourceEpochs[host];
-    source = std::max(source, record.shardEpoch);
-  }
-  for (auto& [key, entry] : index) header.objects.push_back(entry);
-  out.body = encodeSegment(header, encoded);
-  out.sha256 = objectSha256(out.body);
-  out.header = std::move(header);
-  return out;
-}
-
 // Jobs run in order and own their inputs even if a caller stops waiting.
 // The append queue also keeps its current descriptor on its worker.
 class DurableLog::FileWorker {
@@ -2196,7 +2159,7 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
       }
     }
   }
-  // Keep ownership identity for classifying and resealing predecessor records.
+  // Keep the original ownership identity when classifying predecessor records.
   // Local database images are discarded at startup and rebuilt on first open.
   for (const auto& [name, position] : loggedObjects) {
     if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
@@ -2306,7 +2269,7 @@ kj::Promise<void> DurableLog::classifyEarlier(bool slice) {
         const auto& saved = cached->second;fallback = fallback || saved.incomplete;
         // Recovery groups can reuse a publisher's sequence range for another
         // source shard epoch. That is ambiguous evidence, not a byte receipt
-        // for the different reference; keep it for default adoption/resealing.
+        // for the different reference; retain the record as unpublished.
         if (saved.shardEpoch != ref.shardEpoch) { fallback = true;continue; }
         for (const auto& receipt : saved.receipts)
           if (receipt.object == wanted && (!historical || covered(receipt)))
@@ -4215,38 +4178,17 @@ void DurableLog::markObjectGone(Object& object) {
   ++object.ownershipLossGeneration;
 }
 
-kj::Promise<bool> DurableLog::uploadSegment(const SegmentHeader& header, const std::string& body,
-    std::string payloadSha256, std::shared_ptr<const std::string> offLoop) {
+kj::Promise<bool> DurableLog::uploadSegment(const SegmentHeader& header, const std::string& body) {
   KJ_REQUIRE(body.size() <= STORE_SEGMENT_BYTES, "a segment exceeds the store client's read limit");
   const auto key = nodeSegmentKey(settings.nodeId, header.nodeEpoch, header.segment);
-  auto defer = [&]() {
-    return (header.reason != "earlier-epoch" && nodeEpoch != header.nodeEpoch) ||
-        (header.reason != "recovery-tail" && recoveryPublishWaiters > 0);
-  };
   auto wait = settings.config.uploadRetryMs;
   for (uint32_t attempt = 1;; ++attempt) {
-    if (defer()) {
-      log("segment-deferred", "\"key\":" + quote(key) + ",\"reason\":\"recovery or a new log epoch has priority\"");
-      co_return false;
-    }
-    std::pair<bool, std::string> outcome;
-    if (offLoop) {
-      outcome = co_await backgroundValue([config = workerStoreConfig, key, offLoop, payloadSha256]() {
-        try {
-          auto io = kj::setupAsyncIo();
-          ObjectStore threadStore(config, io.provider->getNetwork(), io.provider->getTimer());
-          return std::make_pair(threadStore.create(key, *offLoop, payloadSha256).wait(io.waitScope).created, std::string());
-        } catch (const kj::Exception& error) {
-          return std::make_pair(false, std::string(error.getDescription().cStr()));
-        }
-      });
-    } else {
-      outcome = co_await store->create(key, body, payloadSha256)
-                    .then([](CreateResult result) { return std::make_pair(result.created, std::string()); })
-                    .catch_([](kj::Exception&& error) {
-        return std::make_pair(false, std::string(error.getDescription().cStr()));
-      });
-    }
+    if (nodeEpoch != header.nodeEpoch) co_return false;
+    auto outcome = co_await store->create(key, body)
+        .then([](CreateResult result) { return std::make_pair(result.created, std::string()); })
+        .catch_([](kj::Exception&& error) {
+      return std::make_pair(false, std::string(error.getDescription().cStr()));
+    });
     if (outcome.second.empty() && !outcome.first) {
       // Existence alone does not prove this upload succeeded: another attempt may have used the same number.
       // Read errors retry the same immutable bytes; a different body must never be named by this manifest.
@@ -4254,30 +4196,15 @@ kj::Promise<bool> DurableLog::uploadSegment(const SegmentHeader& header, const s
         return std::make_pair(response.status == 200 && response.bytes == body,
             response.status == 200 ? std::string() : std::string("the existing segment could not be read"));
       };
-      std::pair<bool, std::string> held;
-      if (offLoop) {
-        held = co_await backgroundValue([config = workerStoreConfig, key, offLoop]() {
-          try {
-            auto io = kj::setupAsyncIo();
-            ObjectStore threadStore(config, io.provider->getNetwork(), io.provider->getTimer());
-            auto response = threadStore.get(key).wait(io.waitScope);
-            return std::make_pair(response.status == 200 && response.bytes == *offLoop,
-                response.status == 200 ? std::string() : std::string("the existing segment could not be read"));
-          } catch (const kj::Exception& error) {
-            return std::make_pair(false, std::string(error.getDescription().cStr()));
-          }
-        });
-      } else {
-        held = co_await store->get(key).then(check).catch_([](kj::Exception&& error) {
-          return std::make_pair(false, std::string(error.getDescription().cStr()));
-        });
-      }
+      auto held = co_await store->get(key).then(check).catch_([](kj::Exception&& error) {
+        return std::make_pair(false, std::string(error.getDescription().cStr()));
+      });
       outcome.second = std::move(held.second);
       if (outcome.second.empty() && !held.first) {
         ++uploadFailures;
         lastUploadError = "the existing segment has different bytes";
         log("segment-conflict", "\"key\":" + quote(key) + ",\"expectedSha256\":" +
-            quote(payloadSha256.empty() ? sha256Hex(body) : payloadSha256));
+            quote(sha256Hex(body)));
         failConflict("a different immutable Durable Object log segment already exists at " + key);
       }
     }
@@ -4292,7 +4219,7 @@ kj::Promise<bool> DurableLog::uploadSegment(const SegmentHeader& header, const s
     lastUploadError = outcome.second;
     log("upload-failed", "\"key\":" + quote(key) + ",\"attempt\":" + std::to_string(attempt) + ",\"error\":" +
             quote(lastUploadError) + ",\"retryMs\":" + std::to_string(wait));
-    if (defer()) co_return false;
+    if (nodeEpoch != header.nodeEpoch) co_return false;
     const auto waited = co_await uploadRetryCanceler.wrap(timer.afterDelay(wait * kj::MILLISECONDS))
         .then([]() { return true; }).catch_([](kj::Exception&&) { return false; });
     if (!waited) co_return false;
@@ -4303,11 +4230,6 @@ kj::Promise<bool> DurableLog::uploadSegment(const SegmentHeader& header, const s
 // The object's next manifest revision: the latest snapshot and, after it, the segments to replay in order. Created
 // only if absent, so two writers cannot both be the n-th; a revision whose shard epoch is higher than this node's
 // says another node owns the shard now, and this node gives it up rather than writing over its history.
-bool DurableLog::healingManifest(const Object& object) const {
-  const auto gate = manifestGates.find({object.namespaceId, object.objectId});
-  return gate != manifestGates.end() && gate->second.healers;
-}
-
 kj::Promise<bool> DurableLog::writeManifest(Object& object, bool withSnapshot,
     std::optional<uint64_t> expectedRevision, const SnapshotImage* image) {
   if (!enabled() || recoveryWriteFailed) co_return false;
@@ -4681,10 +4603,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
     noteEarlierRetired(epoch->first, record);
     unindexEarlierRecord(position, record);
     epoch->second.erase(entry);
-    if (epoch->second.empty()) {
-      earlierUploads.erase(epoch->first);
-      earlier.erase(epoch);
-    }
+    if (epoch->second.empty()) earlier.erase(epoch);
   }
   if (released.size() < held.size())
     log("fenced-tail-pending", "\"object\":" + quote(object.objectName) + ",\"revision\":\"" +
@@ -4692,9 +4611,7 @@ kj::Promise<void> DurableLog::retireFencedTails(Object& object, const ObjectMani
         ",\"records\":" + std::to_string(held.size() - released.size()));
 }
 
-// Once a second: the objects nothing has asked for in a while are checkpointed (so their WAL does not stay large),
-// the files of cold objects go when this machine's share is full, and the records an earlier epoch of this node
-// left are sealed under that epoch, so a node that takes the shards over finds them.
+// Housekeeping checkpoints idle objects and evicts cold files under disk pressure.
 void DurableLog::scheduleIdleCheckpoint(Object& object) {
   if (object.lastAccessMs == 0) return;
   auto due = std::max(object.lastAccessMs, object.lastCheckpointAskMs) + settings.config.idleCheckpointMs;
@@ -4742,7 +4659,6 @@ kj::Promise<void> DurableLog::housekeeping() {
     co_await timer.afterDelay(1 * kj::SECONDS);
     co_await checkpointIdleObjects(monotonicTimeMs());
     try {
-      co_await resealEarlier();
       co_await cleanupClosedEpoch();
       co_await dropColdFiles();
     } catch (const kj::Exception& error) {
@@ -4751,9 +4667,6 @@ kj::Promise<void> DurableLog::housekeeping() {
   }
 }
 
-// The records of an earlier epoch of this node that no segment covers: this node is the only place they are (its
-// peers kept them for an epoch that is gone), so they are sealed under that epoch before anything else may need
-// them.
 void DurableLog::noteEarlierRetired(uint64_t epoch, const LogRecord& record) {
   auto& info = predecessorLogs[epoch];
   info.retiredTo = std::max(info.retiredTo, record.nodeSeq);
@@ -4777,8 +4690,6 @@ void DurableLog::noteEarlierUnpublished(PredecessorLog& info, const LogRecord& r
 }
 
 bool DurableLog::restoredObjectPending(const PredecessorLog& info, uint64_t epoch, const std::string& objectName) const {
-  if (restoredTailControlForTest == RestoredTailControl::IGNORE_PUBLISHING && earlierPublishing.contains(objectName))
-    return false;  // deliberately wrong: a manifest being written does not name the records yet
   if (auto held = info.unpublishedObjects.find(objectName); held != info.unpublishedObjects.end() && held->second)
     return true;
   if (auto indexed = earlierByObject.find(objectName); indexed != earlierByObject.end()) {
@@ -4789,33 +4700,6 @@ bool DurableLog::restoredObjectPending(const PredecessorLog& info, uint64_t epoc
     for (const auto& [sequence, record] : excluded->second)
       if (record.objectName == objectName) return true;
   return false;
-}
-
-void DurableLog::retireEarlierObject(uint64_t epoch, const std::string& hostName, uint64_t firstSeq, uint64_t lastSeq) {
-  auto held = earlier.find(epoch);
-  if (held == earlier.end()) return;
-  const auto slash = hostName.rfind('/');
-  auto indexed = earlierByObject.find(std::string_view(hostName).substr(0, slash == std::string::npos ? 0 : slash));
-  if (indexed == earlierByObject.end()) return;
-  std::vector<uint64_t> sequences;
-  // A legacy segment may name a later position of another object while this
-  // object still has a multipart group. Retire only the selected prefix.
-  const uint64_t begin = earlierParts.empty() ? firstSeq : 0;
-  for (auto position = indexed->second.lower_bound({epoch, begin});
-       position != indexed->second.end() && position->first == epoch && position->second <= lastSeq; ++position) {
-    if (earlierParts.contains(*position)) break;
-    if (position->second < firstSeq) continue;
-    auto record = held->second.find(position->second);
-    if (record != held->second.end() && hostNameOf(record->second) == hostName)
-      sequences.push_back(position->second);
-  }
-  for (const auto sequence : sequences) {
-    auto record = held->second.find(sequence);
-    noteEarlierRetired(epoch, record->second);
-    unindexEarlierRecord({epoch, sequence}, record->second);
-    held->second.erase(record);
-  }
-  if (held->second.empty()) earlier.erase(held);
 }
 
 kj::Promise<void> DurableLog::cleanupClosedEpoch() {
@@ -4976,300 +4860,6 @@ kj::Promise<void> DurableLog::persistEarlierSealsAsync() {
     info.sealFailures = 0;
     log("earlier-log-sealed", "\"epoch\":\"" + std::to_string(seals[i].epoch) +
         "\",\"through\":\"" + std::to_string(seals[i].through) + "\"");
-  }
-}
-
-kj::Promise<void> DurableLog::resealEarlier() {
-  co_await persistEarlierSealsAsync();
-  if ((earlier.empty() && earlierExcluded.empty()) || !enabled() || !nodeEpoch || sealing || recoveryPublishWaiters || recoveryWriteFailed ||
-      (startupAttempted && !startupReady)) co_return;
-  // Normal seals and earlier-epoch seals share one writer, including numbering and manifest publication.
-  // In particular, an epoch change must not start a list/PUT while the previous epoch's seal is still uploading.
-  sealing = true;
-  const auto release = kj::defer([this]() { sealing = false; });
-  // An object containing only excluded records still needs a manifest. Do not
-  // let its absent segment make a restored shard look fully published early.
-  if (!earlierExcluded.empty()) {
-    const auto epoch = earlierExcluded.begin()->first;
-    if (earlierRetryAfter[epoch] <= monotonicTimeMs()) {
-      std::set<std::string> names;
-      for (const auto& [sequence, record] : earlierExcluded.begin()->second) names.insert(hostNameOf(record));
-      for (const auto& name : names) {
-        auto* object = objectOf(name);if (object == nullptr) continue;
-        if (healingManifest(*object)) continue;
-        auto& attempts = earlierPublishAttempts[epoch][name];
-        if (++attempts > 5) { earlierRetryAfter[epoch] = monotonicTimeMs() + 30000;attempts = 0;continue; }
-        auto current = co_await readManifest(object->namespaceId, object->objectId);
-        const bool fenced = current && current->shardEpoch > object->shardEpoch;
-        const bool published = fenced || co_await writeManifest(*object, false);
-        if (!published || recoveryWriteFailed) continue;
-        if (auto pending = earlierExcluded.find(epoch); pending != earlierExcluded.end()) {
-          std::erase_if(pending->second, [&](const auto& entry) {
-            if (hostNameOf(entry.second) != name) return false;
-            noteEarlierRetired(epoch, entry.second);return true;
-          });
-          if (pending->second.empty()) earlierExcluded.erase(pending);
-        }
-        log("restored-exclusions-published", "\"object\":" + quote(name) + ",\"epoch\":\"" + std::to_string(epoch) +
-            "\",\"fenced\":" + (fenced ? "true" : "false"));
-      }
-      co_await persistEarlierSealsAsync();
-    }
-  }
-  if (earlier.empty() || recoveryWriteFailed) co_return;
-  bool prioritized = false;
-  auto chosen = earlier.end();
-  while (!earlierPriority.empty()) {
-    const auto epoch = earlierPriority.front();earlierPriority.pop_front();
-    auto requested = earlier.find(epoch);
-    if (requested != earlier.end() && earlierRetryAfter[epoch] <= monotonicTimeMs()) {
-      chosen = requested;prioritized = true;break;
-    }
-  }
-  if (chosen == earlier.end()) chosen = earlier.upper_bound(earlierCursor);
-  for (size_t i = 0; i < earlier.size(); ++i) {
-    if (chosen == earlier.end()) chosen = earlier.begin();
-    if (earlierRetryAfter[chosen->first] <= monotonicTimeMs()) break;
-    ++chosen;
-  }
-  if (chosen == earlier.end()) chosen = earlier.begin();
-  if (earlierRetryAfter[chosen->first] > monotonicTimeMs()) co_return;
-  const auto epoch = chosen->first;
-  earlierCursor = epoch;
-  // Retain this epoch while any upload or manifest can still fail. A new epoch may arrive during the awaits.
-  const auto saved = earlierUploads.find(epoch);
-  const auto cached = saved == earlierUploads.end() ? std::optional<ManifestSegment>() : saved->second;
-  const bool reuse = cached.has_value();
-  // Before, this selection encoded every record (some 15,000 per segment here) and the segment was encoded and
-  // hashed on the event loop, up to 0.86 s at a time. Now the loop only picks the records, in slices, with the same
-  // boundaries (each record's encoded size is computed, not encoded); the background thread encodes, indexes,
-  // assembles and hashes (buildEarlierSegment), and the loop uploads with that digest and publishes.
-  const auto selectStarted = monotonicTimeMs();
-  auto selection = co_await selectEarlier(epoch, cached);
-  const auto selectMs = monotonicTimeMs() - selectStarted;
-  if (selection.aborted) co_return;
-  if (reuse ? !selection.records : selection.input.records.empty()) {
-    earlierUploads.erase(epoch);
-    if (auto held = earlier.find(epoch); held != earlier.end() && held->second.empty()) earlier.erase(held);
-    co_return;
-  }
-  SegmentHeader header;
-  header.nodeId = settings.nodeId;
-  header.nodeEpoch = epoch;
-  header.segment = 1;
-  header.sealedAtUnixMs = realClockUnixMs();
-  header.reason = "earlier-epoch";
-  std::set<std::string> touched;
-  std::map<std::string, uint64_t> sourceEpochs;
-  // The segment number of an earlier epoch may be taken already: the next free one is used.
-  if (!reuse) {
-    auto listing = co_await store->list(nodeLogEpochPrefix(settings.nodeId, epoch));
-    header.segment = latestRevision(listing, nodeLogPrefix(settings.nodeId) + wide(epoch)) + 1;
-    const auto buildStarted = monotonicTimeMs();
-    auto built = co_await backgroundValue([header, input = std::move(selection.input)]() mutable {
-      return buildEarlierSegment(std::move(header), std::move(input));
-    });
-    const auto buildMs = monotonicTimeMs() - buildStarted;
-    ++earlierSegmentBuilds;
-    header = std::move(built.header);
-    touched = std::move(built.touched);
-    sourceEpochs = std::move(built.sourceEpochs);
-    const auto uploadStarted = monotonicTimeMs();
-    {
-      // The store client copies the body it is given and the request writes all of it: on a worker thread, as is
-      // the last reference to the body (freeing 64 MiB is not free either).
-      auto body = std::make_shared<const std::string>(std::move(built.body));
-      const bool uploaded = co_await uploadSegment(header, *body, std::move(built.sha256), body);
-      tasks.add(backgroundValue([body = std::move(body)]() mutable { body.reset(); return true; }).ignoreResult());
-      if (!uploaded) co_return;
-    }
-    earlierUploads[epoch] = {settings.nodeId, epoch, header.segment, header.firstSeq, header.lastSeq, 0};
-    ++segments;
-    log("segment-earlier", "\"epoch\":\"" + std::to_string(epoch) + "\",\"segment\":\"" +
-            std::to_string(header.segment) + "\",\"records\":" + std::to_string(header.records) + ",\"objects\":" +
-            std::to_string(touched.size()) + ",\"selectMs\":" + std::to_string(selectMs) + ",\"buildMs\":" +
-            std::to_string(buildMs) + ",\"uploadMs\":" + std::to_string(monotonicTimeMs() - uploadStarted));
-  } else {
-    header.segment = cached->segment;
-    header.firstSeq = cached->firstSeq;
-    header.lastSeq = cached->lastSeq;
-    header.records = selection.records;
-    touched = std::move(selection.touched);
-    sourceEpochs = std::move(selection.sourceEpochs);
-  }
-  if (recoveryPublishWaiters) co_return;
-  const auto publishStarted = monotonicTimeMs();
-  const auto written = earlierManifests;
-  co_await publishEarlierObjects(epoch, header, std::vector<std::string>(touched.begin(), touched.end()), sourceEpochs);
-  log("segment-earlier-published", "\"epoch\":\"" + std::to_string(epoch) + "\",\"segment\":\"" +
-          std::to_string(header.segment) + "\",\"objects\":" + std::to_string(touched.size()) + ",\"manifests\":" +
-          std::to_string(earlierManifests - written) + ",\"publishMs\":" + std::to_string(monotonicTimeMs() - publishStarted));
-  // A failed or fenced object does not republish the other objects every second.
-  auto held = earlier.find(epoch);
-  if (held == earlier.end() || held->second.empty() || held->second.begin()->first > header.lastSeq) {
-    earlierUploads.erase(epoch);
-    earlierPublishAttempts.erase(epoch);
-    earlierRetryAfter.erase(epoch);
-  } else if (std::all_of(touched.begin(), touched.end(), [&](const auto& name) {
-      return earlierPublishAttempts[epoch][name] >= 5;
-    })) {
-    earlierRetryAfter[epoch] = monotonicTimeMs() + 30000;
-    earlierPublishAttempts.erase(epoch);
-  }
-  co_await persistEarlierSealsAsync();
-  if (prioritized && earlier.contains(epoch)) {
-    earlierPriority.push_back(epoch);
-    tasks.add(timer.afterDelay(0 * kj::MILLISECONDS).then([this]() { return resealEarlier(); }));
-  }
-}
-
-kj::Promise<DurableLog::EarlierSelection> DurableLog::selectEarlier(uint64_t epoch, std::optional<ManifestSegment> cached) {
-  // The boundaries are the ones the reseal always had: a segment ends before the record that would pass
-  // settings.config.segmentBytes of records or the store's read limit, and always holds at least one record. The
-  // records are copied for the background thread; every slice of about earlierSliceBytes yields, and the next slice
-  // goes on from the next sequence (records published or retired meanwhile are no longer there to take).
-  EarlierSelection out;
-  const bool reuse = cached.has_value();
-  uint64_t wireBytes = segmentEnvelopeBudget(settings.nodeId, "earlier-epoch"), bytes = 0;
-  std::map<std::string, std::set<uint32_t>, std::less<>> keys;  // the (object, facet) pairs indexed so far
-  uint64_t next = reuse ? cached->firstSeq : 0;
-  uint32_t counted = 0;
-  std::map<std::string, uint64_t, std::less<>> multipartStops;
-  if (auto held = earlier.find(epoch); held != earlier.end()) {
-    for (auto part = earlierParts.lower_bound({epoch, 0}); part != earlierParts.end() && part->first.first == epoch; ++part) {
-      const auto sequence = part->first.second;
-      multipartStops.try_emplace(held->second.at(sequence).objectName, sequence);
-    }
-  }
-  for (;;) {
-    auto held = earlier.find(epoch);
-    if (held == earlier.end()) {
-      out.aborted = !out.input.records.empty() || out.records;
-      co_return out;
-    }
-    uint64_t sliced = 0;
-    const auto sliceStarted = monotonicTimeMs();
-    bool more = false;
-    for (auto it = held->second.lower_bound(next); it != held->second.end(); ++it) {
-      const auto sequence = it->first;
-      const auto& record = it->second;
-      if (reuse && sequence > cached->lastSeq) co_return out;
-      if (const auto stop = multipartStops.find(record.objectName); stop != multipartStops.end() && sequence >= stop->second) {
-        // Other objects can still be sealed. Publishing this one's later
-        // records would expose a history with a missing transaction.
-        next = sequence + 1;
-        if (++counted % 16 == 0 && monotonicTimeMs() - sliceStarted >= 0.5) {
-          more = true;
-          break;
-        }
-        continue;
-      }
-      if (reuse) {
-        ++out.records;
-        if (!out.firstSeq) out.firstSeq = sequence;
-        out.lastSeq = sequence;
-        const auto host = hostNameOf(record);
-        out.touched.insert(host);
-        auto& source = out.sourceEpochs[host];
-        source = std::max(source, record.shardEpoch);
-        sliced += 64;
-      } else {
-        const auto size = encodedLogRecordSize(record);
-        auto known = keys.find(std::string_view(record.objectName));
-        const bool indexed = known != keys.end() && known->second.contains(record.facetId);
-        const auto extra = size + 4 + (indexed ? 0 : segmentEntryBudget(record));
-        if (!out.input.records.empty() && (bytes + size > settings.config.segmentBytes ||
-            wireBytes + extra > STORE_SEGMENT_BYTES)) co_return out;
-        KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "an earlier record cannot fit a readable store segment");
-        wireBytes += extra;
-        bytes += size;
-        if (!indexed) keys[record.objectName].insert(record.facetId);
-        out.input.records.push_back(record);
-        out.input.sequences.push_back(sequence);
-        out.input.sizes.push_back(size);
-        sliced += size;
-      }
-      next = sequence + 1;
-      // A clock read costs about 1.4 us with an hpet clock source: look at it every 16 records only.
-      if (sliced >= earlierSliceBytes || ((++counted & 15) == 0 && monotonicTimeMs() - sliceStarted >= 0.5)) {
-        more = true;
-        break;
-      }
-    }
-    if (!more) co_return out;
-    co_await timer.afterDelay(1 * kj::MICROSECONDS);
-    if (recoveryWriteFailed) {
-      out.aborted = true;
-      co_return out;
-    }
-  }
-}
-
-// Before, the manifests were written one object after another (with a yield every 8): each write a listing, a
-// read and a create on the store (measured at 13 ms per write), then a scan of the whole epoch's records to retire
-// the object's (5 ms on the event loop); 4,638 writes over 5 segments took 94 s. Now up to
-// EARLIER_PUBLISH_CONCURRENCY objects of the segment are written at once, and retiring uses the per-object index.
-// Each object still gets one manifest write per segment, in segment order, and its records are retired only once
-// that write succeeded.
-constexpr uint32_t EARLIER_PUBLISH_CONCURRENCY = 16;
-kj::Promise<void> DurableLog::publishEarlierObjects(uint64_t epoch, const SegmentHeader& header,
-    std::vector<std::string> names, const std::map<std::string, uint64_t>& sourceEpochs) {
-  size_t next = 0;
-  auto worker = [this, epoch, &header, &names, &sourceEpochs, &next]() -> kj::Promise<void> {
-    while (next < names.size()) {
-      auto name = names[next++];
-      const auto source = sourceEpochs.find(name);
-      co_await publishEarlierObject(epoch, header, std::move(name), source == sourceEpochs.end() ? 0 : source->second);
-    }
-  };
-  kj::Vector<kj::Promise<void>> workers;
-  for (uint32_t i = 0; i < EARLIER_PUBLISH_CONCURRENCY && i < names.size(); ++i) workers.add(worker());
-  co_await kj::joinPromises(workers.releaseAsArray());
-}
-
-kj::Promise<void> DurableLog::publishEarlierObject(uint64_t epoch, const SegmentHeader& header, std::string objectName,
-    uint64_t sourceEpoch) {
-  auto* object = objectOf(objectName);
-  if (object == nullptr) {
-    const auto identity = parseDurableHostName(objectName);
-    KJ_REQUIRE(identity.has_value(), "an earlier record has no object identity");
-    auto& held = objects[objectName];
-    held.objectName = objectName;held.namespaceId = identity->namespaceId;held.objectId = identity->objectId;
-    locate(held, identity->namespaceId, identity->objectId, identity->dataEpoch);
-    held.shardEpoch = sourceEpoch;
-    if (auto pending = earlier.find(epoch); pending != earlier.end())
-      for (const auto& [sequence, record] : pending->second)
-        if (hostNameOf(record) == objectName) { held.shard = record.shard; break; }
-    object = &held;
-  }
-  if (healingManifest(*object)) co_return;
-  auto& attempts = earlierPublishAttempts[epoch][objectName];
-  if (attempts >= 5) co_return;
-  ++attempts;
-  const auto already = std::any_of(object->segments.begin(), object->segments.end(), [&](const ManifestSegment& segment) {
-    return segment.nodeId == settings.nodeId && segment.nodeEpoch == epoch && segment.segment == header.segment;
-  });
-  if (!already) object->segments.push_back(ManifestSegment{settings.nodeId, epoch, header.segment, header.firstSeq,
-      header.lastSeq, sourceEpoch});
-  const auto key = object->namespaceId + "/" + object->objectId;
-  earlierPublishing.insert(key);
-  const auto publishing = kj::defer([this, key]() { earlierPublishing.erase(earlierPublishing.find(key)); });
-  bool published = false;
-  bool fenced = false;
-  if (object->state == ObjectState::GONE) {
-    auto current = co_await readManifest(object->namespaceId, object->objectId);
-    // Lease expiry also marks an object GONE. Its acknowledged old tail still
-    // needs publishing when no newer manifest fences it; this metadata write
-    // does not reopen the object or grant ownership of its files.
-    if (current && current->shardEpoch > object->shardEpoch) {
-      fenced = true;
-      co_await retireFencedTails(*object, *current);
-    }
-  }
-  if (!fenced) published = co_await writeManifest(*object, false).catch_([](kj::Exception&&) { return false; });
-  if (published) {
-    ++earlierManifests;
-    retireEarlierObject(epoch, objectName, header.firstSeq, header.lastSeq);
   }
 }
 
@@ -7528,14 +7118,9 @@ kj::Promise<void> DurableLog::publishRecovery(std::string objectName, const std:
           "the replayed manifest changed before recovery completed");
     co_return;
   }
-  ++recoveryPublishWaiters;
-  const auto waiting = kj::defer([this]() { --recoveryPublishWaiters; });
-  if (sealing && !sealingForRecovery)
-    uploadRetryCanceler.cancel("recovered history must be published before background resealing");
   while (sealing) co_await timer.afterDelay(5 * kj::MILLISECONDS);
   sealing = true;
-  sealingForRecovery = true;
-  const auto release = kj::defer([this]() { sealing = false; sealingForRecovery = false; });
+  const auto release = kj::defer([this]() { sealing = false; });
   auto* object = objectOf(objectName);
   KJ_REQUIRE(object != nullptr && object->state == ObjectState::REBUILDING, "recovery no longer owns the object");
   const auto targetEpoch = object->shardEpoch;
@@ -9717,9 +9302,6 @@ DurableTailAnswer DurableLog::tailForPage(const DurableTailAsk& ask, bool remote
         ? shardPending : restoredObjectPending(info, ask.ownerNodeEpoch, named);
     if (stillPending) {
       if (revalidating) return refuseTail("the restored owner shard still has unpublished records");
-      if (std::find(earlierPriority.begin(), earlierPriority.end(), ask.ownerNodeEpoch) == earlierPriority.end())
-        earlierPriority.push_back(ask.ownerNodeEpoch);
-      tasks.add(timer.afterDelay(0 * kj::MILLISECONDS).then([this]() { return resealEarlier(); }));
       answer.refusal = "the restored owner shard still has unpublished records";
       log("restored-owner-tail-pending", "\"namespaceId\":" + quote(ask.namespaceId) +
           ",\"shard\":" + std::to_string(ask.shard) + ",\"sourceNodeEpoch\":\"" +
@@ -10176,8 +9758,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << unaccountedTailBytes << "\",\"restoredUnaccountedRecords\":" << restoredUnaccountedRecords
       << ",\"restoredUnaccountedBytes\":\"" << restoredUnaccountedBytes
       << "\",\"restoredEmptyAnswers\":" << restoredEmptyAnswers
-      << ",\"restoredObjectAnswers\":" << restoredObjectAnswers << ",\"earlierSegmentBuilds\":" << earlierSegmentBuilds
-      << ",\"earlierManifests\":" << earlierManifests << ",\"earlierPublishing\":" << earlierPublishing.size()
+      << ",\"restoredObjectAnswers\":" << restoredObjectAnswers
       << ",\"restoredLogUnavailableAnswers\":" << restoredLogUnavailableAnswers
       << ",\"localLogEmptyClosures\":" << localLogEmptyClosures
       << ",\"ownerLogUnavailable\":" << ownerLogUnavailableRecoveries
@@ -10321,8 +9902,8 @@ std::string DurableLog::memoryJson(size_t reportedAlarms, size_t scheduledAlarms
     ++excludedEarlier;++earlierEntries;earlierBytes += payload(r);
   }
   out.count("earlierExcludedRecords", excludedEarlier);
-  out.count("earlier", earlier.size());  // Startup-only epoch backlog, removed after resealEarlier().
-  out.count("earlierRecords", earlierEntries, earlierBytes);  // Same reseal lifecycle, decoded payload bytes.
+  out.count("earlier", earlier.size());  // Retained predecessor records by epoch.
+  out.count("earlierRecords", earlierEntries, earlierBytes);  // Decoded payload bytes.
   out.count("confirmSamples", confirmSamples.size(), confirmSamples.capacity() * sizeof(double));  // Capped at 4096.
   auto result = out.json(); result.pop_back();
   return result + ",\"incomingStreams\":" + streams.str() + '}';
