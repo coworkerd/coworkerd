@@ -3,6 +3,7 @@
 #include "generation-demand.h"
 #include "http-ingress.h"
 #include "live-catalog.h"
+#include "node-deployment.h"
 #include "state/tenant-ids.h"
 #include "worker-loads.h"
 #include "trial-input.h"
@@ -24,6 +25,7 @@ template class coworkerd::catalog::BucketSource<coworkerd::ObjectStore>;
 template class coworkerd::catalog::NodeBinding<coworkerd::ObjectStore>;
 template class coworkerd::catalog::LiveCatalog<coworkerd::ObjectStore>;
 template class coworkerd::catalog::HttpIngress<coworkerd::ObjectStore>;
+template class coworkerd::catalog::NodeDeployment<coworkerd::ObjectStore>;
 
 namespace {
 using namespace coworkerd;
@@ -1767,6 +1769,211 @@ void bindBeforeAdmission(kj::WaitScope& wait) {
   }
 }
 
+DesiredStateConfig deploymentConfig(const Stack& stack) {
+  DesiredStateConfig config;
+  config.backend = "objectStore";
+  config.secretsKeyFile = (stack.directory / "key").string();
+  std::ofstream output(config.secretsKeyFile);
+  std::filesystem::permissions(config.secretsKeyFile,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+  output << SecretsKey::generateJson();
+  return config;
+}
+
+void deploymentStartup(kj::WaitScope& wait) {
+  struct Members final: Membership {
+    MembershipView current;
+    std::function<void()> changed;
+    bool started = false;
+    const MembershipView& view() const override { return current; }
+    void onMembers(std::function<void()> callback) override {
+      if (callback && started) callback();
+      changed = std::move(callback);
+    }
+    kj::Promise<void> start() override { KJ_UNREACHABLE; }
+    kj::Promise<void> run() override { KJ_UNREACHABLE; }
+    kj::Promise<void> stop() override { KJ_UNREACHABLE; }
+    kj::Promise<void> announceDraining() override { KJ_UNREACHABLE; }
+  } members;
+
+  Fixture f;
+  auto& store = f.store;
+  Stack stack(store, wait);
+  Feed cache;
+  data::NamespaceRevocations revoked;
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto advance = [&](unsigned ms) { timer.advanceTo(timer.now() + ms * kj::MILLISECONDS); };
+  NodeBinding node(store, "node", stack.directory);
+  auto config = deploymentConfig(stack);
+  config.pollIntervalMs = 100;
+  config.startupTimeoutMs = 700;
+  auto keyring = SecretsKey::load(config.secretsKeyFile);
+  auto code = f.add("site", "one", package("a", f.contents), false, "main.js", {}, {"CONFIG"});
+  auto pin = versionPin(readDefinition(code));
+  auto pins = std::make_shared<VersionPins>(VersionPins{{pin.workerId, pin}});
+  auto& worker = f.tenant.workers.at("site");
+  worker.secrets["CONFIG"] = seal(keyring, {"a", "site", "CONFIG"}, "local-value", 1);
+  worker.routes = {{"*", "/a"}};
+  store.publish(f.tenant);
+  store.publish(active("default"));
+  unsigned queued = 0;
+  auto create = [&] {
+    return kj::heap<NodeDeployment<Store>>(node, config, timer, defaultCatalogLimits(60000), "*",
+        revoked, cache, stack.ledger, [&](auto work) { queued += work.size(); }, ConsoleQuotas{1 << 20, [](auto, auto, auto) {}});
+  };
+  refusedBucket([&] { create(); });
+  node.bind(timer, 10, 100).wait(wait);
+  config.backend = "file";
+  refusedBucket([&] { create(); });
+  config.backend = "objectStore";
+  for (auto* setting: {&config.retryMs, &config.pollIntervalMs, &config.startupTimeoutMs}) {
+    auto previous = std::exchange(*setting, 0u);
+    refusedBucket([&] { create(); });
+    *setting = previous;
+  }
+  {
+    auto deployment = create();
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.delay = key(TenantIdKey{"default", false});
+    store.gate = &gate.promise;
+    auto starting = deployment->start();
+    check(!starting.poll(wait) && !store.gate, "did not await default");
+    refusedBucket([&] { deployment->catalog(); });
+    advance(699);
+    check(!starting.poll(wait), "stopped before the configured timeout");
+    advance(1);
+    check(starting.poll(wait), "hung past the startup deadline");
+    refusedBucket([&] { starting.wait(wait); });
+    gate.fulfiller->fulfill();
+    auto reads = store.reads;
+    refusedBucket([&] { deployment->start().wait(wait); });
+    check(reads == store.reads && !deployment->watchConnected() && !queued, "retried or published a timed out catalog");
+  }
+
+  auto deployment = create();
+  DesiredState& base = *deployment;
+  kj::HttpHeaderTable table;
+  AssetStats stats;
+  refusedBucket([&] { deployment->ingress({7, 128}, stats, table); });
+  base.start().wait(wait);
+  auto& live = deployment->catalog();
+  check(base.watchConnected() && queued == 1 && !store.reads.contains(key(TenantIdKey{"a", false})) &&
+      live.deployment().resident("default") && !live.deployment().resident("a"), "wrong catalog startup");
+  auto ingress = deployment->ingress({7, 128}, stats, table);
+  auto other = f.tenant;
+  other.workers.at("site").secrets["CONFIG"] = seal(keyring, {"b", "site", "CONFIG"}, "foreign-value", 1);
+  check(std::holds_alternative<Refusal>(ingress.trial(pin, other).wait(wait)) &&
+      std::holds_alternative<ReceivedWorker>(ingress.trial(pin, f.tenant).wait(wait)) &&
+      ingress.currentSecrets().current().empty(), "trial accepted a foreign secret or published a private opening");
+  struct UnexpectedResponse final: kj::HttpService::Response {
+    kj::Own<kj::AsyncOutputStream> send(unsigned, kj::StringPtr, const kj::HttpHeaders&,
+        kj::Maybe<uint64_t>) override { KJ_FAIL_REQUIRE("expected Worker dispatch"); }
+    kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override { KJ_UNREACHABLE; }
+  } response;
+  kj::HttpHeaders headers(table);
+  headers.setPtr(kj::HttpHeaderId::HOST, "site.test");
+  {
+    auto accepted = ingress.accept(kj::HttpMethod::GET, "/a", headers, response, monotonicTimeMs() + 5000).wait(wait);
+    check(accepted && accepted->takeSource()->bound().secrets.at("CONFIG") == "local-value",
+        "HTTP dispatch did not use the admitted tenant");
+  }
+  auto received = ingress.receive(pin.workerId, pins).wait(wait);
+  check(std::holds_alternative<ReceivedWorker>(received) &&
+      std::get<ReceivedWorker>(received).source->bound().secrets.at("CONFIG") == "local-value" &&
+      queued == 2 && ingress.currentSecrets().current().at("a").contains("local-value"),
+      "node did not open the scoped secret");
+  check(base.json().find("local-value") == std::string::npos && base.state().workers().empty() &&
+      base.ingressRoutingReader().get() == nullptr && !base.startupRootFormat(), "constructed a global deployment");
+  std::string reason;
+  auto reads = store.reads;
+  auto directories = store.directories;
+  auto version = readDefinition(code);
+  check(!base.find(pin, reason) && !reason.empty() && !base.byHash(pin.definitionHash) &&
+      !base.resolve(pin, 123, reason).wait(wait) && !base.ensureCode(version, 123).wait(wait).empty() &&
+      !base.readAssetIndex(pin.contentHash, 123).wait(wait).reason.empty() &&
+      !base.readAssetBytes(pin.contentHash, 123).wait(wait).reason.empty(), "unscoped Worker read");
+  refusedBucket([&] { base.exact("a/site@one"); });
+  refusedBucket([&] { base.source(version).wait(wait); });
+  refusedBucket([&] { base.refresh().wait(wait); });
+  refusedBucket([&] { base.reload(); });
+  refusedBucket([&] { base.onApplied([] {}); });
+  refusedBucket([&] { base.onTenants([](auto&, auto, auto) { return TenantView::IngressView{}; }); });
+  check(reads == store.reads && directories == store.directories, "legacy read reached the object store");
+
+  auto& view = members.current;
+  NodeRegistration self{"node", "local", 3};
+  auto registration = memberRegistrationKey("node", 3);
+  store.data[registration] = encodeNodeRegistration({"node", "host:1234", "active", "local", 3}, stack.local);
+  view.instance = "local";
+  view.epoch = "3";
+  view.members["node"] = Member{"node", "host:1234", "3", 1};
+  view.members["node"].instance = "local";
+  unsigned published = 0;
+  auto subscribe = [&] {
+    return deployment->follow(members, [&](const MembershipView& next) {
+      ++published;
+      check(&next == &view && (!view.selfExpired || !live.admittedNode(self)), "late membership fence");
+    });
+  };
+  view.backend = "objectStore";
+  refusedBucket([&] { subscribe(); });
+  check(!members.changed, "listener activated before membership startup");
+  members.started = true;
+  view.backend = "file";
+  refusedBucket([&] { subscribe(); });
+  view.backend = "objectStore";
+  view.identityTaken = true;
+  refusedBucket([&] { subscribe(); });
+  view.identityTaken = false;
+  view.stopping = true;
+  refusedBucket([&] { subscribe(); });
+  view.stopping = false;
+  refusedBucket([&] { auto subscription = deployment->follow(members, {}); });
+  {
+    auto subscription = subscribe();
+    refusedBucket([&] { subscribe(); });
+    live.drain().wait(wait);
+    check(published == 1 && live.admittedNode(self) == stack.local, "missing initial membership");
+    view.selfExpired = true;
+    members.changed();
+    check(!live.admittedNode(self) && published == 2, "missed withdrawal");
+    view.selfExpired = false;
+    members.changed();
+    live.drain().wait(wait);
+    check(live.admittedNode(self) == stack.local && published == 3, "missed return");
+  }
+  check(!members.changed && !live.admittedNode(self), "subscription retained a grant");
+  refusedBucket([&] {
+    auto subscription = deployment->follow(members, [](auto&) { KJ_FAIL_REQUIRE("log unavailable"); });
+  });
+  live.drain().wait(wait);
+  check(!members.changed && !live.admittedNode(self), "failed initial handoff retained a grant");
+  auto late = kj::newPromiseAndFulfiller<void>();
+  store.delay = registration;
+  store.gate = &late.promise;
+  {
+    auto subscription = subscribe();
+    check(!live.drain().poll(wait) && !store.gate, "reused a released registration");
+  }
+  late.fulfiller->fulfill();
+  live.drain().wait(wait);
+  check(!members.changed && !live.admittedNode(self), "late registration restored a grant");
+  {
+    auto driver = base.run();
+    auto& count = store.reads[key(Marker::BUCKET)];
+    auto before = count;
+    advance(99);
+    check(!driver.poll(wait) && count == before, "polled too soon");
+    advance(1);
+    check(!driver.poll(wait) && count == before + 2 && base.watchConnected(), "missed catalog check");
+  }
+  live.drain().wait(wait);
+  check(!base.watchConnected() && !ingress.memberDeployment(0) &&
+      std::holds_alternative<Refusal>(ingress.receive(pin.workerId, pins).wait(wait)) &&
+      std::get<ReceivedWorker>(received).source->bound().secrets.at("CONFIG") == "local-value",
+      "drain lost a pin or kept admitting work");
+}
+
 void openCatalog(kj::WaitScope& wait) {
   Fixture f;
   auto& store = f.store;
@@ -2004,9 +2211,9 @@ struct RestartGateway final: kj::HttpService {
   AssetStats stats;
   HttpIngress<Store> ingress;
 
-  RestartGateway(kj::AsyncIoProvider& io, LiveCatalog<Store>& live,
+  RestartGateway(kj::AsyncIoProvider& io, NodeDeployment<Store>& deployment,
       const std::map<std::string, uint16_t>& ports)
-      : io(io), ports(ports), ingress(live, {7, 128}, {}, stats, io.getTimer(), table) {}
+      : io(io), ports(ports), ingress(deployment.ingress({7, 128}, stats, table)) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream&, Response& response) override {
@@ -2062,6 +2269,7 @@ void restartBurst(int argc, char** argv) {
   }
   check(ids.size() == 4 && ports.size() == ids.size() && ids.front() == "default", "wrong restart fixture");
   auto limits = defaultCatalogLimits(100, ids.size());
+  const auto config = deploymentConfig(stack);
   // Each boot starts with the same bucket, proposal and identity file
   // but no catalog. A fixed clock keeps slow replies in the same window.
   for (unsigned boot = 0; boot < 4; ++boot) {
@@ -2075,13 +2283,13 @@ void restartBurst(int argc, char** argv) {
     node.bind(clock, 250, 15000).wait(wait);
     check(node.checked() == stack.proposal && node.member() == stack.local &&
         stack.savedId() == stack.proposal.clusterId, "wrong cluster before admission");
-    auto opened = LiveCatalog<Store>::open(node, ManifestLimits{}.encodedBytes, limits, "entry.test",
-        revoked, cache, stack.ledger, [](auto) {},
-        {1 << 20, [](auto, auto, auto) {}}, clock).wait(wait);
-    auto& live = *opened;
+    NodeDeployment<Store> deployment(node, config, clock, limits, "entry.test",
+        revoked, cache, stack.ledger, [](auto) {}, {1 << 20, [](auto, auto, auto) {}});
+    deployment.start().wait(wait);
+    auto& live = deployment.catalog();
     check(store.directories == std::vector<std::string>{featuresPrefix(), featuresPrefix(), changesPrefix(),
         manifestsPrefix("default"), manifestsPrefix("default")}, "eager or unchecked restart");
-    RestartGateway gateway(*io.provider, live, ports);
+    RestartGateway gateway(*io.provider, deployment, ports);
     auto gate = kj::newPromiseAndFulfiller<void>();
     store.delay = key(TenantIdKey{ids[1], false});
     store.gate = &gate.promise;
@@ -3997,6 +4205,7 @@ int main(int argc, char** argv) {
   memberAdmission(wait);
   stopOnMismatch(wait);
   bindBeforeAdmission(wait);
+  deploymentStartup(wait);
   openCatalog(wait);
   interruptedFallback(wait);
   gatewayHandoff(wait);

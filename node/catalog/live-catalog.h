@@ -140,6 +140,7 @@ public:
   void observeMembers(const std::string& self, const MembershipView& view) {
     nodes.observe(self, view, tasks);
   }
+  void forgetMembers() noexcept { nodes.clear(); }
   std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& id) const {
     return nodes.lookup(id);
   }
