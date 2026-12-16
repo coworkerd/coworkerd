@@ -39,6 +39,8 @@ struct InterruptedWrite {
   KernelWrite offer;
   Term term;
   uint64_t before;
+  // An explicit RECOVERY_REQUIRED from SQLite cannot be an unsent grant.
+  bool disconnectedAfterGrant = false;
 };
 using WriteCheck = std::shared_ptr<const InterruptedWrite>;
 
@@ -57,6 +59,8 @@ public:
   // history and WAL boundary, including the frames and checksums. A local
   // miss cannot establish exclusion. Keep the writer closed on all paths.
   virtual kj::Promise<Result> inspect(WriteCheck) = 0;
+  // Recheck the recovery binding in the turn that consumes the hold.
+  virtual bool current(const WriteCheck&) const = 0;
 };
 
 // One ledger per SQLite open on the owner loop. The stream owns this
@@ -230,6 +234,10 @@ public:
   }
   bool empty() const { return entries.empty(); }
   bool fenced() const { return retired; }
+  // After channel teardown a retired ledger can drain once the uncertain
+  // tail is settled and every committed predecessor has left the queue.
+  // This says nothing about outstanding flushes in the owner log.
+  bool drainable() const { return empty() && !recovering; }
 
 private:
   enum class State { RESERVED, COMMITTED, UNCERTAIN };
@@ -253,7 +261,8 @@ private:
   Image image;
   std::list<Entry> entries;
   std::optional<WriteAttempt> last;
-  bool retired = false, recovering = false;
+  friend class WriterAdmission;
+  bool retired = false, recovering = false, disconnectedAfterGrant = false;
   WriteCheck check;
 
   bool waiting() const { return !entries.empty() && entries.back().state == State::RESERVED; }

@@ -244,6 +244,7 @@ struct Recovery final: WriterRecovery {
   kj::Promise<void>* reading = nullptr;
   bool exclusive = false;
   explicit Recovery(WriteCheck check): expected(check), reply(check) {}
+  bool current(const WriteCheck& check) const override { return exclusive && expected == check; }
   kj::Promise<void> excludeWriter(WriteCheck check) override {
     ++stops;
     expect(expected == check, "stopped another writer");
