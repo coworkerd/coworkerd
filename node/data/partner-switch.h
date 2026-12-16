@@ -63,6 +63,9 @@ public:
     TermRecord next{old.shard, old.number + 1, old.owner, old.instance, std::move(nonce),
         "partners", now, old.owner, old.number, std::move(plan->partners), plan->confirmations};
     (void)encodeTerm(next, format);  // Validate before a synchronous stop.
+    // A fresh selection must check the latest term before it can drain.
+    // NodePartners reuses its saved proposal on retry, preserving progress.
+    if (progress) progress(PartnerBlocker::CHECKING);
     return Proposal{std::move(next), std::move(view)};
   }
 
