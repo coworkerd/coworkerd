@@ -678,8 +678,9 @@ std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers
     auto inventory = grant.retainedOwners();
     KJ_REQUIRE(bool(inventory), "missing owner inventory");
     for (auto& stream: inventory->streams) {
-      if (placedOn(stream.evidence.database.object, grant.shard, grant.record.shards))
+      if (placedOn(stream.evidence.database.object, grant.shard, grant.record.shards)) {
         KJ_REQUIRE(stream.evidence.term.number < held->term.number, "unsettled returning owner");
+      }
     }
   }
   refresh.processPending = [held] {

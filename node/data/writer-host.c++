@@ -98,12 +98,12 @@ struct WriterHost::Process {
   bool draining = false, asked = false, ending = false;
   kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
   kj::ForkedPromise<void> drained = kj::mv(done.promise).fork();
-  std::unique_ptr<ProcessWriters> connection;
+  std::shared_ptr<ProcessWriters> connection;
   kj::Own<kj::AsyncIoStream> socket;
   kj::ForkedPromise<void> reader{nullptr};
 
   Process(uint64_t generation, uint32_t pid, kj::Own<kj::AsyncIoStream> socket)
-      : generation(generation), connection(std::make_unique<ProcessWriters>(pid, generation)),
+      : generation(generation), connection(std::make_shared<ProcessWriters>(pid, generation)),
         socket(kj::mv(socket)) {}
 
   void signal() {
@@ -793,19 +793,24 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   auto key = databasePrefix(expected->db());
   auto& writer = *streams.at(key);
   KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
-      !writer.requests && writer.relays.use_count() == 1 && writer.leased(), "owner still bound or unavailable");
+      expected->admission.expired() && writer.leased(), "owner still bound or unavailable");
   if (writer.retired) co_return *writer.retired;
+  // A client waiting on this stream holds a request. Stop its reply
+  // before testing for outstanding requests, or the drain waits on itself.
+  writer.stream->stop();
+  KJ_REQUIRE(!writer.requests && writer.relays.use_count() == 1, "owner is still in use");
   writer.draining = true;
   KJ_DEFER(writer.draining = false);
-  writer.stream->stop();
   if (auto process = writer.child.lock()) {
     // A partner change closes the root in place. Each numbered stream
     // still needs its own ordered CLOSE before its ledger can retire.
-    KJ_REQUIRE(expected->admission.expired() && !process->ending &&
-        (!writer.parent || writer.root().opening->detached->load(std::memory_order_acquire)),
-        "owner still bound or unavailable");
+    KJ_REQUIRE(!process->ending && (!writer.parent ||
+        writer.root().opening->detached->load(std::memory_order_acquire)), "owner still bound or unavailable");
+    // Reaping may drop the process table's reference while CLOSE is
+    // queued. Keep this channel alive through its retirement check.
+    auto connection = process->connection;
     co_await timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS,
-        process->connection->retire(expected->route()));
+        connection->retire(expected->route()));
     KJ_REQUIRE(writer.leased() && !writer.requests && writer.relays.use_count() == 1);
     writer.child.reset();
     expected->detached->store(true, std::memory_order_release);

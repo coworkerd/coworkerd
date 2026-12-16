@@ -106,6 +106,7 @@ private:
     Key key;
     std::unique_ptr<data::NodeGrant> grant;
     std::unique_ptr<data::BucketMembers> members;
+    std::function<bool()> live;
     data::NodeClaim claim;
     data::PartnerSchedule<> schedule;
     data::PartnerLinks links;
@@ -116,16 +117,17 @@ private:
         const data::TermRecord& open, std::shared_ptr<data::NodeControl> node)
         : routes(r), key(std::move(k)), grant(std::move(source)),
           members(r.readMembers(*node, open.owner)),
+          live([this, original = std::weak_ptr(r.session), ticket = node->peers.ticket(open.owner),
+              instance = open.instance, departure = node->routes->departure] {
+            return !original.expired() && !ticket.expired() && grant->live() &&
+                routes.service.membership.instance == instance && (!departure || departure->mayOpenOrOwnShard()) &&
+                !claim.revocations->isNamespaceDeleted(key.first);
+          }),
           claim{node->revocations, [this, instance = open.instance, self = open.owner](const auto& term) {
-            return term.instance != instance || term.owner != self || fenced(term.number);
+            return !live() || term.instance != instance || term.owner != self || fenced(term.number);
           }},
           schedule(open.shard, open.owner, {
-            [this, original = std::weak_ptr(r.session), ticket = node->peers.ticket(open.owner),
-                instance = open.instance, departure = node->routes->departure] {
-              return !original.expired() && !ticket.expired() && grant->live() &&
-                  routes.service.membership.instance == instance && (!departure || departure->mayOpenOrOwnShard()) &&
-                  !claim.revocations->isNamespaceDeleted(key.first);
-            },
+            live,
             [this](uint64_t number) { return fenced(number); },
             {}, {},  // Registered routes already own idle and foreground acquisition.
             [this](auto prior, data::Takeover answer, uint64_t epoch) {
