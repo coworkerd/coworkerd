@@ -4,7 +4,6 @@
 #include "state/usage-writer.h"
 
 #include <memory>
-#include <tuple>
 
 namespace coworkerd::catalog {
 
@@ -14,6 +13,14 @@ namespace coworkerd::catalog {
 template <typename Objects, typename Fence>
 class NodeUsage final: private BucketAccounting<Objects> {
 public:
+  // Proof readback and legacy admission use the same numeric equality.
+  static bool same(const UsageCounts& a, const UsageCounts& b) {
+    auto fields = [](const UsageCounts& c) {
+      return std::tie(c.requests, c.logLines, c.egressBytes, c.cpuMs, c.isolateMs);
+    };
+    return fields(a) == fields(b);
+  }
+
   static kj::Promise<std::unique_ptr<NodeUsage>> open(Objects& objects, Fence& fence,
       std::string node, uint64_t nowMs, uint32_t retentionHours) {
     state::nodePrefix(node);
@@ -21,9 +28,18 @@ public:
     // writers and settle outstanding creates and deletes across restarts.
     co_await fence.excludePrior(node);
     requireStorage(fence.held(node), "cannot acquire usage writer");
-    state::UsageRetention retention(objects);
-    auto first = co_await retention.read(node);
-    requireStorage(fence.held(node), "lost usage writer at startup");
+    std::string first;
+    if constexpr (requires { fence.restoredHour(); }) {
+      first = fence.restoredHour();
+    } else {
+      state::UsageRetention retention(objects);
+      first = co_await retention.read(node);
+      requireStorage(fence.held(node), "lost usage writer at startup");
+      if (!first.empty()) {
+        co_await fence.excludeBefore(node, first);
+        requireStorage(fence.held(node), "lost usage writer restoring retention");
+      }
+    }
     co_return std::unique_ptr<NodeUsage>(
         new NodeUsage(objects, fence, std::move(node), std::move(first), nowMs, retentionHours));
   }
@@ -31,28 +47,25 @@ public:
 
   TenantAccounting& ledger() { return accounting; }
 
-  // Capture the confirmed seal once for all three prefixes. No page may
+  // Capture the confirmed seal once for the row scan. No page may
   // authorize deletion by itself. Failed or late deletes are repeatable
   // because sealed hours cannot reopen.
   kj::Promise<void> sweep(uint64_t nowMs, uint32_t limit = 1000) {
     auto pass = co_await accounting.beginSweep(nowMs);
     requireStorage(pass.has_value(), "unconfirmed usage sweep");
-    auto remove = [&](auto id) -> kj::Promise<void> {
+    auto remove = [&](state::UsageRowKey id) -> kj::Promise<void> {
       UsageListing candidate;
-      if constexpr (requires { id.tenantId; }) candidate.rows.push_back({id.nodeId, id.hour, id.tenantId});
-      else candidate.legacy.push_back(id);
+      candidate.rows.push_back({id.nodeId, id.hour, id.tenantId});
       auto expired = pass->expiredUsage(std::move(candidate));
       requireStorage(expired.has_value(), "incomplete usage sweep");
-      if (expired->legacy.empty() && expired->rows.empty()) co_return;
+      if (expired->rows.empty()) co_return;
       requireStorage(fence.held(node), "lost usage writer during sweep");
       auto response = co_await objects.remove(state::key(id));
       if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return;
       requireStorage((response.status == 200 || response.status == 204) && response.bytes.empty(),
           "cannot remove expired usage");
     };
-    co_await state::scanUsageKeys<state::HourlyUsageKey>(objects, state::usagePrefix(node), limit, remove);
     co_await state::scanUsageKeys<state::UsageRowKey>(objects, state::usageRowsPrefix(node), limit, remove);
-    co_await state::scanUsageKeys<state::UsageProofKey>(objects, state::usageProofPrefix(node), limit, remove);
     state::UsageRetention retention(objects);
     co_await retention.prune(node, fence);
     requireStorage(fence.held(node), "lost usage writer after sweep");
@@ -63,9 +76,6 @@ private:
   Fence& fence;
   const std::string node, start;
   state::UsageWriter<Objects> writer;
-  // flushUsageBatch seeds one identity at a time. A competing seed can
-  // displace this evidence and cause a retry, never authorize another id.
-  std::optional<std::pair<UsageId, UsageCounts>> proof;
   TenantAccounting accounting;
 
   NodeUsage(Objects& objects, Fence& fence, std::string node, std::string start,
@@ -82,7 +92,9 @@ private:
   kj::Promise<std::optional<std::string>> sealBefore(std::string owner, std::string cutoff) override {
     KJ_REQUIRE(owner == node, "wrong usage owner");
     state::UsageRetention retention(objects);
-    co_return co_await retention.prepare(node, std::move(cutoff), fence);
+    auto confirmed = co_await retention.prepare(node, std::move(cutoff), fence);
+    if constexpr (requires { fence.confirmedHour(confirmed); }) fence.confirmedHour(confirmed);
+    co_return confirmed;
   }
 
   kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string after) override {
@@ -90,7 +102,6 @@ private:
     requireStorage(fence.held(node), "usage writer stopped");
     UsageId id{node, query.firstHour, query.tenant};
     UsagePage result;
-    proof.reset();
     // No more than one revision survives selection for the local seed.
     auto prefix = state::usageRevisionsPrefix(node, id.tenant, id.hour);
     std::optional<state::UsageRowKey> latest;
@@ -103,38 +114,14 @@ private:
       auto counts = co_await state::readUsageRow(objects, *latest);
       if (!counts) co_return std::nullopt;
       result.rows.push_back({id, latest->revision, *counts});
-    } else {
-      // A legacy hour is shared. Only this tenant's share can seed its
-      // first replacement. Never rewrite the legacy object.
-      state::HourlyUsageKey hour{node, id.hour};
-      auto legacy = co_await state::readLegacyHour(objects, hour);
-      state::UsageProofKey name{node, id.tenant, id.hour};
-      auto total = co_await state::readUsageProof(objects, name);
-      auto acknowledged = fence.acknowledged(name);
-      if (!legacy || !legacy->tenants.contains(id.tenant)) {
-        if (total || acknowledged || !fence.confirmsEmpty(name)) co_return std::nullopt;
-      } else {
-        if (!total && acknowledged) {
-          if (co_await writer.prove(name, fence)) total = co_await state::readUsageProof(objects, name);
-        }
-        if (total && (!acknowledged || same(*total, *acknowledged))) proof.emplace(id, *total);
-        result.legacy.push_back(std::move(*legacy));
-      }
     }
+    // A complete empty listing under the writer fence starts this share
+    // at revision 1 with the local charges alone.
     requireStorage(fence.held(node), "lost usage writer while seeding");
     co_return std::move(result);
   }
 
-  static bool same(const UsageCounts& a, const UsageCounts& b) {
-    auto fields = [](const UsageCounts& c) {
-      return std::tie(c.requests, c.logLines, c.egressBytes, c.cpuMs, c.isolateMs);
-    };
-    return fields(a) == fields(b);
-  }
-
-  bool confirmsLegacy(const UsageId& id, const UsageCounts& counts) const override {
-    return proof && proof->first == id && fence.held(node) && same(proof->second, counts);
-  }
+  bool confirmsLegacy(const UsageId&, const UsageCounts&) const override { return false; }
 
   kj::Promise<bool> replace(HourlyRow row) override {
     KJ_REQUIRE(row.id.node == node, "wrong usage owner");

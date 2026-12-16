@@ -1,6 +1,7 @@
 #include "tenant-accounting.h"
 
 #include "object-store.h"
+#include "state/usage-retention.h"
 
 #include <kj/debug.h>
 
@@ -78,6 +79,14 @@ kj::Promise<std::optional<Selected>> selectUsage(AccountingSource& source, Usage
     auto page = co_await source.page(query, after);
     if (!page) co_return std::nullopt;
     progress.advance(page->next);
+    if (page->unprovenSeed) {
+      if (!writerCutoff || !query.node || query.firstHour != query.lastHour ||
+          !after.empty() || !page->next.empty() || !page->legacy.empty() || !page->rows.empty())
+        co_return std::nullopt;
+      auto seed = slot({*query.node, query.firstHour, query.tenant});
+      if (!seed) co_return std::nullopt;
+      seed->unproven = true;
+    }
     for (const auto& legacy : page->legacy) {
       UsageId id{legacy.nodeId, legacy.hour, query.tenant};
       auto it = legacy.tenants.find(query.tenant);
@@ -235,9 +244,7 @@ TenantAccounting::TenantAccounting(AccountingSource& source, std::string node,
     uint64_t nowMs, uint32_t retentionHours, size_t dirtyLimit)
     : source(source), node(std::move(node)), dirtyLimit(dirtyLimit) {
   state::nodePrefix(this->node);
-  constexpr uint32_t maxHours = 31 * 24;
-  if (!retentionHours || retentionHours > maxHours) retentionHours = maxHours;
-  keepMs = uint64_t(retentionHours) * 3600000;
+  keepMs = uint64_t(state::effectiveUsageRetentionHours(retentionHours)) * 3600000;
   cutoff = source.sealedBefore(this->node);
   if (!cutoff.empty()) state::key(state::HourlyUsageKey{this->node, cutoff});
   if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));

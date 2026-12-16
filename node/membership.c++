@@ -1,6 +1,7 @@
 #include "membership.h"
 #include "json.h"
 #include "object-state.h"
+#include "state/keys.h"
 #include "tenancy.h"
 #include "support.h"
 
@@ -368,6 +369,9 @@ private:
   std::map<std::pair<std::string, uint64_t>, std::string> suspectsEtags;
   // The registrations this process created (its epochs, once read back).
   std::set<uint64_t> created;
+  // A gated attempt may have created the object before losing its
+  // read-back. Keep its exact record, including the write timestamp.
+  std::optional<MemberRecord> gatedCandidate;
   PeerCapabilities peerCapabilities = 0;
   // (node, epoch) -> its heartbeat's record, read once for its address.
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
@@ -508,6 +512,17 @@ private:
     co_return record && record->instance == instance;
   }
 
+  // Skip only our inert replay in every identity observation, including
+  // polls waiting for a previous heartbeat. Keep the epoch for max + 1.
+  bool excludeReplay(ListedNode& self) const {
+    auto newest = self.latest();
+    if (!newest || !admission || !admission->replayed || !admission->replayed(newest)) return false;
+    auto& entry = self.epochs.at(newest);
+    if (entry.heartbeat) return false;
+    entry.registered = false;
+    return true;
+  }
+
   // Waits while the id is in use: until the heartbeat or registration that makes it so is TTL old. Written again
   // meanwhile, or still in use past TTL + grace + 2 s, it is another process's: a conflict -- unless what was written
   // is a late heartbeat of this process's own, which only restarts the wait.
@@ -529,6 +544,7 @@ private:
       KJ_REQUIRE(!state.stopping, "membership stopped while waiting for its identity");
       auto [listing, sample] = co_await timedList(memberPrefix(serverId));
       auto nodes = readMemberListing(listing);
+      excludeReplay(nodes[serverId]);
       auto use = identityUse(nodes[serverId], listing.dateUnixMs, config.ttlSeconds);
       state.startupCollisionWaitMs = (timer.now() - began) / kj::MILLISECONDS;
       if (use.freshestUnixMs > first.freshestUnixMs) {
@@ -551,6 +567,17 @@ private:
     }
   }
 
+  kj::Promise<void> activateCandidate(bool starting, uint32_t attempt) {
+    const auto& record = *gatedCandidate;
+    KJ_REQUIRE(record.epoch && !state.stopping, "membership epoch unavailable");
+    KJ_REQUIRE(!starting || timer.now() < startupDeadline, "membership startup timeout");
+    auto activation = admission->activate(store, record, timer, config.createSettleMs);
+    auto active = co_await (starting ? timer.timeoutAt(startupDeadline, kj::mv(activation)) : kj::mv(activation));
+    KJ_REQUIRE(active && !state.stopping && admission->current(record), "node epoch admission lost");
+    adopt(record.epoch, attempt);
+    gatedCandidate.reset();
+  }
+
   // A new epoch: max + 1 of every epoch this id has, once the id is not in use, created only if absent and read back
   // after createSettleMs -- the read-back decides, so that a store whose create-if-absent does not hold under
   // concurrency still gives an epoch to one process at most.
@@ -563,7 +590,20 @@ private:
       auto [listing, sample] = co_await timedList(memberPrefix(serverId));
       if (starting || state.clockChecks == 0) noteClock(sample, starting);
       auto nodes = readMemberListing(listing);
-      const auto& self = nodes[serverId];
+      auto& self = nodes[serverId];
+      const bool replayed = excludeReplay(self);
+      // Only the gate can recover a gated candidate. Recognizing this
+      // instance distinguishes a collision but cannot authorize adoption.
+      if (!replayed && gatedCandidate && self.latest() > epoch && self.latest() == gatedCandidate->epoch) {
+        auto name = state::key(state::MemberKey{serverId, self.latest(), state::MemberKey::REGISTRATION});
+        auto back = co_await bounded(store.get(name));
+        requireStorage(back.status == 200, "unconfirmed gated registration");
+        auto read = parseMemberRecord(back.bytes);
+        if (read && read->instance == instance) {
+          co_await activateCandidate(starting, attempt);
+          co_return;
+        }
+      }
       // The newest registration may be this process's own, created by an attempt whose read-back did not answer: read
       // back again, and when it holds this instance it is this process's epoch (never one it held before: an expired
       // epoch is not revived).
@@ -576,7 +616,7 @@ private:
           co_return;
         }
       }
-      if (!starting && epoch && self.latest() > epoch) {
+      if (!replayed && !starting && epoch && self.latest() > epoch) {
         conflict(false, "epoch " + std::to_string(self.latest()) + " of this id was registered by another process");
       }
       auto use = identityUse(self, listing.dateUnixMs, config.ttlSeconds);
@@ -589,15 +629,8 @@ private:
       auto record = recordOf("active");
       record.epoch = next;
       if (admission) {
-        // Never enter the instance-only read-back path for a gated epoch.
-        // A failed attempt remains the admission owner's responsibility
-        // until every dispatched request has a definitive outcome.
-        KJ_REQUIRE(next != 0 && !state.stopping, "membership epoch unavailable");
-        KJ_REQUIRE(!starting || timer.now() < startupDeadline, "membership startup timeout");
-        auto activation = admission->activate(store, record, timer, config.createSettleMs);
-        auto active = co_await (starting ? timer.timeoutAt(startupDeadline, kj::mv(activation)) : kj::mv(activation));
-        KJ_REQUIRE(active && !state.stopping && admission->current(record), "node epoch admission lost");
-        adopt(next, attempt);
+        if (!gatedCandidate || gatedCandidate->epoch != next) gatedCandidate = std::move(record);
+        co_await activateCandidate(starting, attempt);
         co_return;
       }
       auto result = co_await bounded(store.create(key, memberRecordJson(record)));

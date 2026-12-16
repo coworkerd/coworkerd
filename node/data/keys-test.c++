@@ -58,7 +58,7 @@ void checkFillKeys(const char* path) {
     const auto old = formerDirectory + name.substr(name.find('-') + 1);
     check(!parseFileName(old) && !parseKey(prefix + old), "accepted subdirectory key " + old);
   }
-  check(!std::getline(input, expected) && input.eof(), "expected exactly six database keys");
+  check(std::getline(input, expected) && expected.empty(), "expected a blank line after six database keys");
 }
 
 void logOrders() {

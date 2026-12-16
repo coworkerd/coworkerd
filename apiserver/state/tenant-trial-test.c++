@@ -21,7 +21,8 @@ struct Peer final: kj::HttpService {
   std::string address;
   const std::string token = newBucket(1).clusterId;
   const std::string heartbeat = memberHeartbeatKey("fixture", 1);
-  enum Mode { OK, REJECT, BUSY, STALE, OTHER, DUPLICATE, DRAINING, NO_MEMBER, LOST_BEFORE_SEND, LOST_AFTER_SEND };
+  enum Mode { OK, REJECT, BUSY, STALE, OTHER, DUPLICATE, DRAINING, NO_MEMBER,
+              STALE_REJECTION, OTHER_REJECTION, LOST_BEFORE_SEND, LOST_AFTER_SEND };
   Mode mode = OK;
   unsigned lists = 0, trials = 0, unexpected = 0;
   bool live = true, authenticated = false;
@@ -54,12 +55,16 @@ struct Peer final: kj::HttpService {
       received = ActivationTrial::decode({request.begin(), request.size()}, 64 * 1024);
       if (mode == LOST_AFTER_SEND) live = false;
       const auto& pin = received->target;
-      answer = std::string(R"({"nodeId":")") + (mode == OTHER ? "different" : "fixture") +
+      const bool other = mode == OTHER || mode == OTHER_REJECTION;
+      const bool stale = mode == STALE || mode == STALE_REJECTION;
+      const bool rejected = mode == REJECT || mode == OTHER_REJECTION || mode == STALE_REJECTION;
+      answer = std::string(R"({"nodeId":")") + (other ? "different" : "fixture") +
           R"(","workerId":")" + pin.workerId + R"(","versionId":")" + pin.versionId +
           R"(","definitionHash":")" + pin.definitionHash + R"(","requestedRevision":"7","viewRevision":")" +
-          (mode == STALE ? "6" : "7") + R"(",)" +
+          (stale ? "6" : "7") + R"(",)" +
           (mode == BUSY ? R"("ok":false,"category":"UNAVAILABLE"})" :
-           mode == REJECT ? R"("ok":false,"category":"STARTUP"})" : R"("ok":true})");
+           rejected ? R"("ok":false,"category":"STARTUP","message":"bad module","processId":"private"})"
+                    : R"("ok":true})");
       if (mode == DUPLICATE) answer.insert(1, R"("ok":true,)");
     } else {
       ++unexpected;
@@ -119,13 +124,16 @@ void sendTrial() {
   check(peer.trials == 1, "trial not dispatched");
   check(peer.authenticated, "trial did not authenticate");
   check(peer.received.has_value(), "invalid trial body");
-  check(!result.refusal, "valid trial refused");
+  check(!result.refusal && result.loaded, "valid trial refused or skipped");
   check(peer.received->target == versionPin(*target) && peer.received->routed &&
       peer.received->edit == proposed && result.record.find("\"trial\":") != std::string::npos,
       "trial failed to send exact proposal to admitted destination");
-  for (auto mode: {Peer::REJECT, Peer::STALE, Peer::OTHER, Peer::BUSY, Peer::DUPLICATE, Peer::DRAINING, Peer::NO_MEMBER}) {
+  for (auto mode: {Peer::REJECT, Peer::STALE, Peer::OTHER, Peer::STALE_REJECTION, Peer::OTHER_REJECTION,
+                    Peer::BUSY, Peer::DUPLICATE, Peer::DRAINING, Peer::NO_MEMBER}) {
     auto before = peer.trials;
     auto refused = request(mode);
+    check(refused.category == (mode == Peer::REJECT ? "STARTUP" : "") &&
+        refused.message == (mode == Peer::REJECT ? "bad module" : ""), "mixed verdict or missing load diagnostic");
     check(refused.refusal && refused.refusal->status == (mode == Peer::REJECT ? 422 : 503) &&
         refused.refusal->code == (mode == Peer::REJECT ? "LOAD_FAILED" : "TRIAL_UNAVAILABLE") &&
         peer.trials == before + (mode != Peer::NO_MEMBER && mode != Peer::DRAINING), "wrong trial refusal or missing discovery");
@@ -145,7 +153,8 @@ void sendTrial() {
   auto saved = base;
   base = proposed;
   base.workers["app"].versions.at("v1").uploadedRevision = 7;
-  check(!request(Peer::OK).refusal && peer.lists == before, "retried an unchanged active pointer");
+  auto skipped = request(Peer::OK);
+  check(!skipped.refusal && !skipped.loaded && peer.lists == before, "retried an unchanged active pointer");
   base = saved;
   proposed.computation.back() = 2;
   bool changed = false;

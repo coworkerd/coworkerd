@@ -15,7 +15,7 @@ class NodeDeployment final: public DesiredState {
 public:
   NodeDeployment(NodeBinding<Objects>& node, DesiredStateConfig config, kj::Timer& timer,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger,
+      DeploymentInvalidation& cache, LoadAdmission ledger,
       typename Live::Updates updates, ConsoleQuotas quotas)
       : node(node), settings(checkedConfig(node, std::move(config))), timer(timer),
         limits(limits), defaultHost(std::move(defaultHost)), revoked(revoked), cache(cache), ledger(ledger),
@@ -88,9 +88,6 @@ public:
   void onApplied(std::function<void()> callback) override {
     KJ_REQUIRE(!callback, "catalog changes use the runtime update queue");
   }
-  void onTenants(TenantSink callback) override {
-    KJ_REQUIRE(!callback, "no global tenant publication");
-  }
   void reload() override { KJ_FAIL_REQUIRE("reload requires a file deployment"); }
   kj::Promise<void> refresh() override { KJ_FAIL_REQUIRE("catalog trial requires a tenant revision"); }
   std::shared_ptr<const VersionDefinition> find(const VersionPin&, std::string& reason) const override {
@@ -132,7 +129,7 @@ private:
   const std::string defaultHost;
   data::NamespaceRevocations& revoked;
   DeploymentInvalidation& cache;
-  TenantAccounting& ledger;
+  LoadAdmission ledger;
   typename Live::Updates updates;
   ConsoleQuotas quotas;
   const SecretsKey key;

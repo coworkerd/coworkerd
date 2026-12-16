@@ -76,7 +76,11 @@ struct Fixture {
         o.seed(winner);
       }
       TrialResult result{"private member details"};
-      if (reject) result.refusal = TenantRefusal{422, "LOAD_FAILED", "trial refused"};
+      if (reject) {
+        result.refusal = TenantRefusal{422, "LOAD_FAILED", "trial refused"};
+        result.category = "COMPATIBILITY_FLAG";
+        result.message = "module \"sample\" needs a flag";
+      }
       co_return result;
     }).wait(wait);
   }
@@ -217,6 +221,40 @@ void upload(kj::WaitScope& wait) {
       !f.o.data.contains(key(ManifestKey{"a", 4})), "lost current limits or routes");
 }
 
+void competingLimits(kj::WaitScope& wait) {
+  for (std::string kind: {"cpu", "memory", "explicit", "skipped"}) {
+    Fixture f(wait);
+    auto upload = f.request();
+    if (kind != "explicit") upload.limits.reset();
+    auto result = publishUpload(f.api, f.caller, upload, f.version,
+        [&](const Manifest& base, const Manifest& proposed, const VersionDefinition&) -> kj::Promise<TrialResult> {
+      ++f.trials;
+      if (f.trials == 1) {
+        auto winner = base;
+        ++winner.revision;
+        winner.writer = writer;
+        if (kind == "memory") winner.defaultLimits.memoryMiB = 128;
+        else winner.defaultLimits.cpuMs = 15;
+        f.o.seed(winner);
+      } else {
+        check(base.revision == 2 && proposed.defaultLimits == base.defaultLimits, "trial missed the new base");
+      }
+      TrialResult verdict;
+      verdict.loaded = kind != "skipped";
+      co_return verdict;
+    }).wait(wait);
+    if (kind == "cpu" || kind == "memory") {
+      check(result.status == 409 && result.code == "CONFLICT" && f.trials == 1 &&
+          f.o.revision(2).workers.empty() && !f.o.data.contains(key(ManifestKey{"a", 3})),
+          "published or retried a changed trial budget");
+    } else {
+      check(result.status == 200 && f.trials == 2 &&
+          f.o.revision(3).workers.at("app").active->limits.cpuMs == (kind == "explicit" ? 36 : 0),
+          "a masked default or skipped load blocked a fresh trial");
+    }
+  }
+}
+
 void repair(kj::WaitScope& wait) {
   for (bool activate: {false, true}) {
     Fixture f(wait);
@@ -296,6 +334,53 @@ void repair(kj::WaitScope& wait) {
   }
 }
 
+void durable(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& v = f.version.stored;
+  v.format = "v2";
+  v.declaredClasses = {"Note"};
+  v.durableObjects = {{"NOTES", "Note", ""}};
+  v.definitionHash.clear();
+  f.version.root = state::definition("a", "app", v);
+  v = readDefinition(f.version.root);
+  f.input.versions[v.key()] = std::make_shared<const VersionDefinition>(v);
+  f.input.active[v.workerId] = versionPin(v);
+  auto result = f.send(wait, f.request());
+  check(result.status == 200 && f.trials == 1, "class activation refused");
+  auto m = f.o.revision(2);
+  auto note = m.workers.at("app").namespaces.at("Note");
+  auto name = key(NamespaceKey{note.id, false});
+  auto registration = decodeNamespaceRegistration(f.o.data.at(name));
+  check(note.createdRevision == 2 && note.shards == 1024 && registration &&
+      registration->kind == NamespaceRegistration::CLASS && registration->tenantId == "a" &&
+      registration->namespaceId == note.id && registration->shards == note.shards, "missing class registration");
+  auto write = [&](const std::string& k) { return std::ranges::find(f.o.events, "write " + k); };
+  check(write(name) < write(key(ManifestKey{"a", 2})), "manifest preceded registration");
+  auto again = f.send(wait, f.request());
+  check(again.status == 200 && f.o.count("write " + name) == 1 && !f.o.data.contains(key(ManifestKey{"a", 3})),
+      "duplicate class activation allocated a new namespace");
+
+  auto rename = v;
+  rename.renamedClasses = {{"Note", "Draft"}, {"Draft", "Page"}};
+  rename.declaredClasses = {"Page"};
+  rename.durableObjects.front().className = "Page";
+  Revision staged{m};
+  check(!workerNamespaces(staged, rename, false) && staged.manifest == m && staged.registrations.empty(),
+      "staging moved a class or allocated a second namespace");
+  check(!workerNamespaces(staged, rename, true) && staged.registrations.empty() &&
+      staged.manifest.workers.at("app").namespaces.at("Page") == note, "rename lost the registered namespace");
+  auto deleted = v;
+  deleted.durableObjects.clear();
+  deleted.declaredClasses.clear();
+  deleted.deletedClasses = {"Page"};
+  check(!workerNamespaces(staged, deleted, true) &&
+      staged.manifest.workers.at("app").namespaces.at("Page").status == "deleting" &&
+      workerNamespaces(staged, rename, true).has_value(), "redeployed a deleting class");
+  staged.manifest.quotas.durableObjectNamespaces = 1;
+  auto limited = workerNamespaces(staged, v, true);
+  check(limited && limited->code == "QUOTA_EXCEEDED" && staged.registrations.empty(), "released quota before purge");
+}
+
 void failure(kj::WaitScope& wait) {
   for (std::string kind: {"scope", "system", "target", "route", "prefix", "host", "limits", "archive", "reject", "winner", "lost", "namespace"}) {
     Fixture f(wait);
@@ -310,8 +395,8 @@ void failure(kj::WaitScope& wait) {
     if (kind == "route") request.pathRouting = false;
     if (kind == "prefix") request.routes[0].pathPrefix = "/aa/";
     if (kind == "namespace") {
-      f.version.stored.declaredClasses.push_back("Counter");
-      status = 503;
+      f.version.stored.durableObjects.push_back({"DB", DATABASE_CLASS_NAME, "missing"});
+      status = 422;
     }
     if (kind == "host") request.routes[0].host = "other.test";
     if (kind == "limits") { request.limits->cpuMs = 50000; status = 422; }
@@ -327,6 +412,12 @@ void failure(kj::WaitScope& wait) {
     if (kind == "lost") { f.o.failHint = 2; status = 503; }
     auto result = f.send(wait, request);
     check(result.status == status, "wrong refusal");
+    if (kind == "reject") {
+      check(result.body == R"({"code":"LOAD_FAILED","reason":"trial refused","category":"COMPATIBILITY_FLAG","message":"module \"sample\" needs a flag"})",
+          "load diagnostic lost or exposed private details");
+      TrialResult unavailable{"private", TenantRefusal{503, "TRIAL_UNAVAILABLE", "no node"}, "UNAVAILABLE", "private"};
+      check(trialFailure(unavailable).body.empty(), "forwarded an unavailable member's diagnostic");
+    }
     if (kind == "lost") {
       check(result.code == "DEPLOYMENT_OUTCOME_UNKNOWN" && result.body.find(R"("attemptedRevision":"2")") !=
           std::string::npos && f.trials == 1 && !f.o.data.contains(key(ManifestKey{"a", 3})), "lost revision replayed");
@@ -362,6 +453,8 @@ int main() {
   reception(wait);
   input(wait);
   upload(wait);
+  competingLimits(wait);
   repair(wait);
+  durable(wait);
   failure(wait);
 }

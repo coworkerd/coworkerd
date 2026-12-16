@@ -6,6 +6,7 @@
 #include "object-store.h"
 #include "object-state.h"
 #include "state/activation-trial.h"
+#include "state/tool-init.h"
 #include "state/tenant-ids.h"
 #include "state/tenant-trial.h"
 #include "code-package.h"
@@ -411,7 +412,7 @@ struct TenantTrials {
   const state::Manifest& edit;
   state::ManifestLimits limits;
   const std::function<bool()>& admitted;
-  std::optional<control::TenantRefusal>& refusal;
+  control::TrialResult& result;
 
   void checkAdmission() const {
     requireStorage(admitted && admitted(), "control admission expired during trial");
@@ -566,7 +567,7 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
   if (tenant) tenant->checkAdmission();
   auto fail = [&](const std::string& reason, const std::string& record, bool rejected = false) {
     if (tenant) {
-      tenant->refusal = rejected
+      tenant->result.refusal = rejected
           ? control::TenantRefusal{422, "LOAD_FAILED", "node rejected the proposed Worker"}
           : control::TenantRefusal{503, "TRIAL_UNAVAILABLE", "no node could try the proposed Worker"};
     }
@@ -651,6 +652,10 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
           : "the trial node could not run the trial load of " + label + " (" + problems + "); nothing flipped", record);
     }
     if (!decided.ok) {
+      if (tenant) {
+        tenant->result.category = decided.category;
+        tenant->result.message = decided.message;
+      }
       fail("trial load of " + label + " failed on node " + decided.serverId + ": " + decided.category + ": " + decided.message +
           "; nothing flipped (the version was not published: it does not load)", record, true);
     }
@@ -1025,7 +1030,7 @@ int runSecretTool(int argc, char** argv) {
     if (argument == "--secrets-key-file" && index + 1 < argc) { arguments.keyFile = argv[++index]; continue; }
     if (argument == "--tenant" && index + 1 < argc) {
       tenant = argv[++index];
-      if (!tenantName(tenant)) refuse("invalid tenant ([a-z0-9][a-z0-9-]{0,62})");
+      if (!tenantName(tenant)) refuse("expected a lowercase DNS label as the tenant id");
       continue;
     }
     if (argument == "--max-retries" && index + 1 < argc) {
@@ -1138,12 +1143,13 @@ kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
   TrialResult result;
   try {
     co_await runTrials(service.timer, transport, "activate", input,
-        TenantTrials{base, proposed, limits, service.admitted, result.refusal}, plan, options, report, failure);
+        TenantTrials{base, proposed, limits, service.admitted, result}, plan, options, report, failure);
   } catch (const kj::Exception&) {
     if (!result.refusal) throw;
     result.record = failure.str();
     co_return result;
   }
+  result.loaded = !plan.trialLoaded.empty();
   result.record = R"({"operation":"activate")" + report.str() + '}';
   co_return result;
 }
@@ -1692,7 +1698,7 @@ kj::Promise<std::string> controlSweepCleanup(ControlContext& context) {
 
 int runDeploymentTool(int argc, char** argv) {
   KJ_REQUIRE(argc > 0, "usage: coworkerd-apiserver tool <init|apply|upsert|remove|show|compile> [--storage-endpoint URL] "
-      "[--storage-bucket B] [--tenant T] [--manifest PATH] [--worker ID]... [--no-trial | --trial-server URL] "
+      "[--storage-bucket B] [--setup-file FILE] [--tenant T] [--manifest PATH] [--worker ID]... [--no-trial | --trial-server URL] "
       "[--trial-timeout-ms N] [--trial-address-map ADVERTISED=DIALED]... [--membership objectStore [--membership-ttl-seconds N] "
       "[--membership-grace-ms N]] [--token TOKEN], or coworkerd-apiserver tool secret <put|delete|list> ...");
   const std::string operation = argv[0];
@@ -1700,6 +1706,7 @@ int runDeploymentTool(int argc, char** argv) {
   if (operation == "secret") return runSecretTool(argc - 1, argv + 1);
   ToolOptions options;
   bool tenantGiven = false;
+  std::optional<std::filesystem::path> setupFile;
   std::optional<uint32_t> maxRetries;
   auto arguments = storeArguments();
   auto& objectConfig = arguments.config;
@@ -1727,8 +1734,12 @@ int runDeploymentTool(int argc, char** argv) {
     else if (flag == "--tenant") {
       // The tenant whose Workers the manifest names; without it, the default tenant.
       options.tenant = argv[index + 1];
-      KJ_REQUIRE(tenantName(options.tenant), "invalid tenant ([a-z0-9][a-z0-9-]{0,62})", argv[index + 1]);
+      KJ_REQUIRE(tenantName(options.tenant), "expected a lowercase DNS label as the tenant id", argv[index + 1]);
       tenantGiven = true;
+    }
+    else if (flag == "--setup-file") {
+      KJ_REQUIRE(operation == "init" && !setupFile && *argv[index + 1], "--setup-file requires init and one file");
+      setupFile = argv[index + 1];
     }
     else if (flag == "--manifest") options.manifest = argv[index + 1];
     else if (flag == "--code-directory") options.codeRoot = argv[index + 1];
@@ -1792,53 +1803,26 @@ int runDeploymentTool(int argc, char** argv) {
   auto headers = kj::HttpHeaderTable::Builder().build();
   auto& timer = io.provider->getTimer();
   ObjectStore storage(objectConfig, io.provider->getNetwork(), timer);
+  if (operation == "init") {
+    KJ_REQUIRE(objectConfig.backend == "s3", "cluster setup requires an object store");
+    // Only this explicit command asserts the operator's setup window.
+    // A negative read cannot release it after an uncertain create.
+    try {
+      control::SetupProposal proposal(setupFile, std::cerr);
+      const bool resume = proposal.dispatched();
+      control::ToolInit init(storage, proposal);
+      init.run(options.cleanupGraceMs).wait(io.waitScope);
+      std::cout << "{\"operation\":\"init\",\"bucket\":" << quote(objectConfig.bucket)
+                << ",\"format\":\"" << (resume ? "present" : "created") << "\",\"clusterId\":"
+                << quote(proposal.bucket().clusterId) << ",\"client\":" << storage.stats().json() << "}" << std::endl;
+      return 0;
+    } catch (const kj::Exception& error) {
+      refuse("bucket " + objectConfig.bucket + " stays reserved. Finish the same setup or discard the bucket and "
+          "the setup file together. " + error.getDescription().cStr());
+    }
+  }
   ManifestStore state(storage, timer, loadKey(arguments.keyFile), std::cerr);
   options.memberStore = &storage;
-  if (operation == "init") {
-    // Decide compatibility before creating either marker or any index. Old DO data is never migrated.
-    auto rootFormat = storage.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-    KJ_REQUIRE(rootFormat.status == 200 || rootFormat.status == 404, "cannot read the Durable Object format marker", rootFormat.status);
-    if (rootFormat.status == 404) {
-      KJ_REQUIRE(!storage.hasAny("do/").wait(io.waitScope),
-          "this bucket contains old-format Durable Object data; this version does not read it; use a new bucket; nothing written");
-    } else {
-      KJ_REQUIRE(rootFormat.bytes == DO_ROOT_FORMAT_BYTES, "the bucket has an incompatible Durable Object format marker; use a new bucket");
-    }
-    // A new cluster's bucket: its marker, and empty indexes so that the nodes' first reads find their hints.
-    const bool present = storage.get(CLUSTER_FORMAT_KEY).wait(io.waitScope).status == 200;
-    state.load(true, true).wait(io.waitScope);
-    if (rootFormat.status == 404) {
-      const auto created = storage.create(DO_ROOT_FORMAT_KEY, DO_ROOT_FORMAT_BYTES).wait(io.waitScope);
-      if (!created.created) {
-        rootFormat = storage.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-        KJ_REQUIRE(rootFormat.status == 200 && rootFormat.bytes == DO_ROOT_FORMAT_BYTES,
-            "the bucket has an incompatible Durable Object format marker; use a new bucket");
-      }
-    }
-    std::string written;
-    auto empty = [&](const char* prefix, const std::string& bytes) {
-      if (readLatestRevision(storage, prefix, indexHintKey(prefix), 0, true).wait(io.waitScope).revision) return;
-      if (storage.create(revisionKey(prefix, 1), bytes).wait(io.waitScope).created) {
-        publishHint(storage, prefix, indexHintKey(prefix), 1).wait(io.waitScope);
-        written += std::string(written.empty() ? "" : ",") + quote(prefix);
-      }
-    };
-    // Each revision names its writer (this run of the tool): a create whose answer is lost is decided by reading it back.
-    TenantIndex index;
-    index.revision = 1;
-    index.writer = newWriter(state.writerInstance());
-    index.writtenAtUnixMs = index.writer.writtenAtUnixMs;
-    empty(TENANT_INDEX_PREFIX, tenantIndexJson(index));
-    CredentialIndex credentials;
-    credentials.revision = 1;
-    credentials.writer = newWriter(state.writerInstance());
-    credentials.writtenAtUnixMs = credentials.writer.writtenAtUnixMs;
-    empty(CREDENTIAL_INDEX_PREFIX, credentialIndexJson(credentials));
-    std::cout << "{\"operation\":\"init\",\"bucket\":" << quote(objectConfig.bucket) << ",\"format\":\"" << (present ? "present" : "created")
-              << "\",\"emptyIndexes\":[" << written << "],\"instance\":" << quote(state.writerInstance()) << ",\"client\":"
-              << storage.stats().json() << "}" << std::endl;
-    return 0;
-  }
   if (operation == "apply" || operation == "upsert") {
     KJ_REQUIRE(!options.manifest.empty(), "apply and upsert require --manifest");
     KJ_REQUIRE(options.workers.empty(), "--worker is only for remove");

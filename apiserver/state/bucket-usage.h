@@ -38,25 +38,35 @@ public:
       auto page = co_await state::readUsageNodes(objects, std::move(token));
       discovery.advance(page.next);
       for (const auto& node: page.nodes) {
-        co_await state::scanUsageKeys<state::HourlyUsageKey>(objects, state::usagePrefix(node), limit,
-            [&](state::HourlyUsageKey id) -> kj::Promise<void> {
-          if (range && !range->includes(id.hour)) co_return;
-          auto hour = co_await state::readLegacyHour(objects, id);
-          requireStorage(hour.has_value(), "listed legacy usage disappeared");
-          for (const auto& [tenant, counts]: hour->tenants) {
-            if (!filter || tenant == *filter) batch.observe(id, tenant, 0, hour->updatedAtUnixMs, counts);
-          }
-        });
         auto prefix = filter ? state::usageRowsPrefix(node, *filter) : state::usageRowsPrefix(node);
         co_await state::scanUsageKeys<state::UsageRowKey>(objects, std::move(prefix), limit,
             [&](state::UsageRowKey id) -> kj::Promise<void> {
           if (range && !range->includes(id.hour)) co_return;
-          auto counts = co_await state::readUsageRow(objects, id);
-          batch.observe({id.nodeId, id.hour}, id.tenantId, id.revision, 0, counts);
+          batch.observe({id.nodeId, id.hour}, id.tenantId, id.revision, 0, std::nullopt);
         });
       }
       token = std::move(page.next);
     } while (!token.empty());
+  }
+
+  // Pruning can win the race between LIST and GET. Only NoSuchKey
+  // permits another scan. A missing share stays unresolved until the
+  // final retention check, even when a lower revision still exists.
+  kj::Promise<std::optional<UsageCounts>> readHighest(state::UsageRowKey id, uint32_t limit) {
+    auto counts = co_await state::readUsageRow(objects, id);
+    for (unsigned fresh = 0; !counts && fresh < 2; ++fresh) {
+      auto prefix = state::usageRevisionsPrefix(id.nodeId, id.tenantId, id.hour);
+      uint64_t highest = 0;
+      co_await state::scanUsageKeys<state::UsageRowKey>(objects, std::move(prefix), limit,
+          [&](const state::UsageRowKey& row) -> kj::Promise<void> {
+        highest = std::max(highest, row.revision);
+        return kj::READY_NOW;
+      });
+      if (highest < id.revision) co_return std::nullopt;
+      id.revision = highest;
+      counts = co_await state::readUsageRow(objects, id);
+    }
+    co_return counts;
   }
 
 private:

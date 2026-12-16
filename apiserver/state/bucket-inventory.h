@@ -7,6 +7,7 @@
 #include "state/usage-retention.h"
 
 #include <algorithm>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <set>
@@ -41,9 +42,11 @@ public:
   // whole hours to the next pass. If 65,537 tenants each run once on
   // the same node in an hour, that hour cannot fit even by itself.
   // Ask for a tenant-scoped read, which needs one slot per node-hour.
-  // In addition to the selection and its output, hold one input page
-  // or one authoritative reread, one proof and two S1 continuation
-  // histories. Release the raw scan before listing retention markers.
+  // After selection, one node can span batches. Its provisional output
+  // needs one slot per tenant-hour in range on that node (24 per tenant
+  // for 24 hours of continuous use). Keep one node page, one key page
+  // or reread, one proof and the listing histories. Release the raw
+  // scan before listing retention markers.
   BucketInventory(Storage& storage, Reader& reader, Jobs& jobs, size_t usageSlots = 65536)
       : storage(storage), reader(reader), jobs(jobs), usageSlots(usageSlots) {}
   KJ_DISALLOW_COPY_AND_MOVE(BucketInventory);
@@ -111,16 +114,43 @@ public:
   kj::Promise<UsagePage> usage(std::optional<std::string> filter,
       std::string continuation, uint32_t limit) override {
     requireStorage(limit && limit <= 1000 && usageSlots, "invalid usage page budget");
+    if (!hours) {
+      cursor = continuation;
+      scope = filter;
+    } else {
+      requireStorage(filter == scope && !cursor.empty() && cursor == continuation, "invalid usage continuation");
+    }
     auto& progress = resume(hours, continuation);
-    // The outer cursor is an exclusive node-hour key. A physical LIST
-    // token cannot resume selection: a later page can replace an earlier
-    // observation. Rescan with a fresh guard and keep only the next batch.
-    UsageBatch batch{continuation, filter, limit, usageSlots};
-    co_await scanHours(filter, limit, batch);
+    // Selection may run ahead of delivery when a node spans batches.
+    // Finish its reads once. Page the retained hours without rescanning.
+    while (ready.empty()) {
+      co_await readBatch(filter, limit, progress);
+      if (nextBatch.empty()) break;
+    }
+    UsagePage page;
+    while (!ready.empty() && page.hours.size() < limit) {
+      page.hours.push_back(std::move(ready.front()));
+      ready.pop_front();
+    }
+    cursor.clear();
+    if (!ready.empty() || !nextBatch.empty()) {
+      const auto& last = page.hours.back();
+      cursor = usageName({last.nodeId, last.hour});
+    }
+    page.continuation = cursor;
+    co_return page;
+  }
 
-    UsagePage result;
-    if (!batch.deferred.empty()) result.continuation = batch.selected.rbegin()->first;
-    progress.advance(result.continuation);
+private:
+  kj::Promise<void> readBatch(const std::optional<std::string>& filter, uint32_t limit,
+      ListingProgress& progress) {
+    // Resume at the first deferred hour. A fresh scan must not reopen
+    // an already completed node if a new row has appeared behind it.
+    UsageBatch batch{cursor, nextBatch, filter, limit, usageSlots};
+    co_await scanHours(filter, limit, batch);
+    nextBatch = batch.deferred;
+    progress.advance(nextBatch);
+
     // One exact reread can resolve several tenants. Preserve unresolved
     // conflicts until we know which hours survived the last reread.
     for (auto& [name, hour]: batch.selected) {
@@ -153,9 +183,25 @@ public:
       }
     }
 
-    // Keys group a node's hours together. Await one complete marker
-    // listing per node, even after retirement. An incomplete check
-    // rejects the entire page before the summing visitor sees a count.
+    // In key order only the last node can continue into the next
+    // batch. Carry its observations, including unresolved shares. They
+    // already spent their read budgets, so merge only after all rereads.
+    if (!pending.empty() && nextBatch.starts_with(state::usagePrefix(pending.begin()->second.key.nodeId))) {
+      // A middle batch on the same node. Move just the new hours.
+      pending.merge(batch.selected);
+      requireStorage(batch.selected.empty(), "repeated usage selection");
+      co_return;
+    }
+    batch.selected.merge(pending);
+    requireStorage(pending.empty(), "repeated usage selection");
+    if (!nextBatch.empty()) {
+      const auto& last = batch.selected.rbegin()->second.key;
+      auto prefix = state::usagePrefix(last.nodeId);
+      if (nextBatch.starts_with(prefix)) {
+        for (auto it = batch.selected.lower_bound(prefix); it != batch.selected.end();)
+          pending.insert(batch.selected.extract(it++));
+      }
+    }
     state::UsageRetention retention(storage.usageObjects());
     std::string node, cutoff;
     for (auto& [name, hour]: batch.selected) {
@@ -166,6 +212,7 @@ public:
       }
       hour.expired = hour.key.hour < cutoff;
     }
+    // No unproven marks escape a page whose last retention read failed.
     for (const auto& [name, hour]: batch.selected) {
       if (hour.expired) continue;
       NodeUsageHour resolved{hour.key.nodeId, hour.key.hour, 0, {}};
@@ -179,11 +226,11 @@ public:
         resolved.updatedAtUnixMs = std::max(resolved.updatedAtUnixMs, best.time);
         resolved.tenants.emplace(tenant, best.counts);
       }
-      if (!resolved.tenants.empty()) result.hours.push_back(std::move(resolved));
+      if (!resolved.tenants.empty()) ready.push_back(std::move(resolved));
     }
-    co_return result;
   }
 
+public:
   kj::Promise<void> repairSystemHint(uint64_t revision) override {
     KJ_REQUIRE(revision, "unverified system hint");
     // The admitted view can be overtaken while we wait. Repair rereads
@@ -258,8 +305,17 @@ private:
     std::map<std::string, Observation> tenants;
     bool expired = false;
   };
+  // The selection limit still applies to each scan. In addition to the
+  // output keep at most one split node's observations across scans, one
+  // per requested tenant-hour on that node. Drain ready before scanning.
+  std::map<std::string, Hour> pending;
+  std::deque<NodeUsageHour> ready;
+  std::optional<std::string> scope;
+  std::string nextBatch, cursor;
+
   struct UsageBatch {
     const std::string& after;
+    const std::string& first;
     const std::optional<std::string>& filter;
     uint32_t limit;
     size_t slots;
@@ -272,10 +328,10 @@ private:
       if (filter && *filter != tenant) return;
       requireStorage(state::validTenantId(tenant), "invalid usage tenant");
       auto name = usageName(key);
-      if (name <= after || (!deferred.empty() && name >= deferred)) return;
+      if (name <= after || name < first || (!deferred.empty() && name >= deferred)) return;
       auto& hour = selected.try_emplace(name, Hour{std::move(key), {}}).first->second;
-      // A confirmed missing row keeps its position. Only a higher
-      // revision or a seal checked after paging can resolve that gap.
+      // A listed row keeps its position until its share is resolved.
+      // An earlier count cannot fill a gap at the highest revision.
       Observation candidate{revision, time, counts.value_or(UsageCounts{}), !counts};
       auto [it, inserted] = hour.tenants.try_emplace(tenant, candidate);
       auto& best = it->second;
@@ -311,6 +367,17 @@ private:
   kj::Promise<void> scanHours(const std::optional<std::string>& filter, uint32_t limit, UsageBatch& batch) {
     if constexpr (requires { storage.scanHours(filter, limit, answer, batch); }) {
       co_await storage.scanHours(filter, limit, answer, batch);
+      // Resolve just the selected shares, once each after all pages.
+      // A deferred hour gets its own budget when its batch is selected.
+      for (auto& [name, hour]: batch.selected) {
+        for (auto& [tenant, best]: hour.tenants) {
+          state::UsageRowKey id{hour.key.nodeId, tenant, hour.key.hour, best.revision};
+          if (auto counts = co_await storage.readHighest(std::move(id), limit)) {
+            best.counts = *counts;
+            best.conflict = false;
+          }
+        }
+      }
     } else {
       // A source that already supplies decoded pages owns its inner
       // listings. Check its page cursor across the entire selection.

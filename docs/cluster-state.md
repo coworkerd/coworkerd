@@ -150,7 +150,14 @@ supported. File-backed static development membership has no object-store admissi
   For example, if the rest occupies 240 KiB and the long ids sort before `default`, 246 fit.
   Concurrent first loads also share that space. The write has succeeded even if the
   [deployment wait](control-plane-api.md#deployment-confirmation-in-07) reports the node as unconfirmed.
-- **Control-plane addresses.** Each control plane writes its addresses to `members/control-plane-<id>` before serving, renews the object every 10 s, removes it on graceful shutdown, and prunes registrations older than 24 hours by the store's clock. Nodes read the 16 most recently renewed valid registrations in the `members/` listing they already make (before opening tenant ingress), cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s.
+- **Control-plane addresses.** Each control plane writes its addresses to `members/control-plane-<id>` before serving,
+  renews the object every 10 s and removes it on graceful shutdown. At startup and one hour after each pass,
+  it lists `members/control-plane-` once. The cost depends on the number of address records. The pass skips
+  its own registration and keys with a nested path. For another registration older than 24 hours by the store's
+  clock, it checks the key's metadata again. It skips deletion if the ETag changed or the age no longer exceeds
+  24 hours, even if a renewal wrote the same bytes. It rechecks the bucket before deletion. These checks do
+  not exclude a renewal after the metadata read.
+  Nodes read the 16 most recently renewed valid registrations in the `members/` listing they already make (before opening tenant ingress), cache each body by ETag, keep the last set across listing or read failures, and drop an entry once it is more than 10 minutes old by the store's clock and listings have succeeded continuously for at least 30 s.
 
 A node also measures, in the background at startup, whether the store's create-if-absent holds under concurrency -- 4 writers on one key in each of 5 rounds, below its own `members/<nodeId>/probe/` -- and reports it in a `[membership] {"event":"conditional-put",...}` line and the state endpoint's `storage.conditionalPutAtomic`. Membership does not rely on it; more than one control plane on a bucket does (section 8).
 

@@ -1,6 +1,10 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
 #include "catalog/gateway-ingress.h"
+#include "catalog/node-admission.h"
+#include "catalog/node-deployment.h"
+#include "catalog/registration-fence.h"
+#include "catalog/usage-fence.h"
 #include "catalog/trial-input.h"
 #include "catalog/worker-loads.h"
 #include "invocation-contract.h"
@@ -53,6 +57,7 @@
 #include "desired-state.h"
 #include "object-store.h"
 #include "state/keys.h"
+#include "state/node-bucket.h"
 #include "process-pool.h"
 #include "async-log.h"
 #include "memory-watermark.h"
@@ -71,6 +76,7 @@
 #include "tenancy.h"
 #include "tenant-manifest.h"
 #include "tenants.h"
+#include "state/usage-retention.h"
 #include "usage.h"
 #include "v8-sandbox.h"
 
@@ -119,6 +125,7 @@
 #include <strings.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <set>
 #include <string>
@@ -1184,7 +1191,7 @@ public:
   }
 
   // ---- Tenants: their records (being deleted, or gone: not served) and their usage here ----
-  void setTenancy(coworkerd::TenantView* view, coworkerd::TenantUsage* counters) { tenants = view; usage = counters; }
+  void setTenancy(coworkerd::TenantView* view, coworkerd::catalog::UsageDriver* counters) { tenants = view; usage = counters; }
   bool tenantDeleting(const std::string& tenant) const { return tenants && tenants->deleting(tenant); }
   // Why a tenant's Workers start nothing here ("" when they may): its record says deleting, or there is none.
   std::string tenantUnavailable(const std::string& tenant) const { return tenants ? tenants->unavailable(tenant) : std::string(); }
@@ -4925,7 +4932,7 @@ private:
   std::string configuration = "null", launch = "null";
   // The tenants' records and usage (set by run()).
   coworkerd::TenantView* tenants = nullptr;
-  coworkerd::TenantUsage* usage = nullptr;
+  coworkerd::catalog::UsageDriver* usage = nullptr;
   std::map<std::string, uint64_t> managementUnauthorized;
 };
 
@@ -8741,7 +8748,7 @@ public:
       co_return;
     }
     const auto tenant = path.substr(0, slash), database = path.substr(slash + 1);
-    if (!coworkerd::tenantName(tenant) || !coworkerd::tenantName(database)) {
+    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database)) {
       co_await sendJson(response, 400, "Bad Request",
           "{\"code\":\"INVALID_REQUEST\",\"reason\":\"a tenant and a database are named [a-z0-9][a-z0-9-]{0,62}\"}");
       co_return;
@@ -9975,7 +9982,7 @@ kj::Promise<DurableDispatch::Received> receivePeerObject(ServerCore& server, Dur
   // The shard owner's catalog selects the class. This build can serve peers that send older class hints.
   if (!request.target.database.empty()) {
     request.target.tenant = coworkerd::tenantOf(request.workerId);
-    KJ_REQUIRE(coworkerd::tenantName(request.target.database) &&
+    KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
             request.target.className == coworkerd::DATABASE_CLASS_NAME,
         "invalid remote database call: the database's name or class");
     if (request.target.alarmAtUnixMs == 0) {
@@ -10762,7 +10769,7 @@ public:
       request.target.database = call.getDatabase().cStr();
       if (!request.target.database.empty()) {
         request.target.tenant = coworkerd::tenantOf(workerId);
-        KJ_REQUIRE(coworkerd::tenantName(request.target.database) &&
+        KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
                 request.target.className == coworkerd::DATABASE_CLASS_NAME,
             "invalid database call: the database's name or class");
         const auto* space = server.database(request.target.tenant, request.target.database);
@@ -15021,6 +15028,8 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
   auto b = [](bool value) { return value ? "true" : "false"; };
   const auto& m = c.membership;
   const auto& d = c.desiredState;
+  const auto retentionHours = m.backend == "objectStore"
+      ? coworkerd::state::effectiveUsageRetentionHours(c.usage.retentionHours) : c.usage.retentionHours;
   const auto& o = d.objectStore;
   const auto& p = c.processPool;
   const std::string credentials = !c.storageCredentialsFile.empty() ? "file" : !o.accessKey.empty() ? "inline"
@@ -15078,7 +15087,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << "},\"logs\":{\"tenantBufferBytes\":" << c.logs.tenantBufferBytes << ",\"totalBufferBytes\":" << c.logs.totalBufferBytes
       << ",\"linesPerSecond\":" << c.logs.linesPerSecond << ",\"maxLineBytes\":" << c.logs.maxLineBytes
       << ",\"workerdLogMaxBytes\":" << c.logs.sinkMaxBytes << ",\"workerdLogFiles\":" << c.logs.sinkFiles
-      << "},\"usage\":{\"flushIntervalMs\":" << c.usage.flushIntervalMs << ",\"retentionHours\":" << c.usage.retentionHours
+      << "},\"usage\":{\"flushIntervalMs\":" << c.usage.flushIntervalMs << ",\"retentionHours\":" << retentionHours
       << ",\"sampleIntervalMs\":" << c.usage.sampleIntervalMs
       << "},\"management\":{\"token\":" << q(c.managementToken.empty() ? "unset" : "set")
       << "},\"egress\":{\"mode\":" << q(c.egress.mode) << ",\"defaultPolicy\":" << q(c.egress.defaultPolicy) << ",\"publicPorts\":["
@@ -15111,6 +15120,46 @@ unsigned nodeForwardingLoopCount() {
   if (configured != UINT64_MAX) return configured;
   return std::min(coworkerd::availableProcessCpus(), coworkerd::MAX_NODE_FORWARDING_LOOPS);
 }
+
+// Forwarding loops delegate selection to CONTROL. No second route or
+// binding cache lives outside TenantCatalog and NamespaceDispatch. They
+// invalidate their own hits, misses and pending reads before delivery
+// returns. Also close socket sessions for a revoked namespace.
+class CatalogNotices final: public coworkerd::catalog::DeploymentInvalidation {
+public:
+  bool gap() noexcept override { return true; }
+  bool hostname(const std::string&) noexcept override { return true; }
+  bool binding(const std::string&) noexcept override { return true; }
+  void release(const std::string& id) noexcept override {
+    if (server) server->webSockets().goAwayNamespaces({id});
+  }
+  ServerCore* server = nullptr;
+};
+
+// Until the data plane supplies its departure controller, admit only a
+// directory with no departure record. Never treat an unreadable record as
+// permission to rejoin or overwrite one on behalf of a leaving node.
+class NoDeparture final: public coworkerd::data::VoluntaryDepartureStore {
+  using State = coworkerd::data::VoluntaryDepartureState;
+public:
+  NoDeparture(const std::filesystem::path& directory, std::string node)
+      : path(directory / "node-departure"), node(std::move(node)) {}
+
+  kj::Promise<std::optional<State>> load(std::string id) override {
+    struct stat info;
+    KJ_REQUIRE(id == node && ::lstat(path.c_str(), &info) < 0 && errno == ENOENT,
+        "cannot exclude a prior departure");
+    co_return std::nullopt;
+  }
+
+  kj::Promise<State> update(std::string, std::function<void(State&)>) override {
+    KJ_FAIL_REQUIRE("departure controller unavailable");
+  }
+
+private:
+  const std::filesystem::path path;
+  const std::string node;
+};
 
 int run(Launch launch) {
   KJ_REQUIRE(shutdownSignals != nullptr);
@@ -15190,35 +15239,34 @@ int run(Launch launch) {
     std::cout << "[server] {\"event\":\"peer-auth\",\"enabled\":false,\"warning\":\"peer connections are not authenticated: "
                  "whoever reaches this Server's peer address can open calls on it; set peerAuth.keyFile (the cluster key)\"}" << std::endl;
   }
+  namespace catalog = coworkerd::catalog;
+  // Membership retains the admission callbacks through its last operation.
+  std::optional<coworkerd::ObjectStore> objects;
+  std::optional<catalog::NodeBinding<coworkerd::ObjectStore>> binding;
+  auto admissionStop = kj::newPromiseAndFulfiller<int>();
+  std::optional<catalog::RegistrationFence> registration;
+  std::unique_ptr<coworkerd::data::VoluntaryDepartureStore> departures;
+  std::optional<catalog::NodeAdmission> admission;
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
       io.provider->getNetwork(), timer, *headerTable, serverConfig.desiredState.objectStore);
-  auto desiredState = coworkerd::newDesiredState(serverConfig.desiredState, manifestPath,
-      io.provider->getNetwork(), timer, *headerTable, serverConfig.processPool.threadedDurableTestStorage);
   const auto stackDirectory = launch.stackDirectory;
   coworkerd::checkRootStorageFormat(stackDirectory, true);
   // The suspects ride the membership (its objects beside the heartbeat; adopted in its listing cycle).
   coworkerd::Suspects suspects(membership.get(), serverConfig.serverId, serverConfig.suspectBaseMs,
       serverConfig.suspectMaxMs, timer, serverConfig.suspectProbation && serverConfig.processPool.quarantineProcesses > 0);
-  // The tenants' records: deletion, log quotas (handed to the log drainer), default limits -- from the desired state's
-  // manifests, at every revision it applies.
   coworkerd::TenantView tenantView;
-  desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
-      uint64_t revision, bool known) {
-    tenantView.update(records, revision, known);
-    return tenantView.ingressView();
-  });
   struct QuotaTasks final: kj::TaskSet::ErrorHandler {
     void taskFailed(kj::Exception&& error) override {
       std::cerr << "[tenant] log quota not handed to the drainer: " << error.getDescription().cStr() << std::endl;
     }
   } quotaErrors;
   kj::TaskSet quotaTasks(quotaErrors);
-  tenantView.onQuota([&](const std::string& tenant, uint64_t lines, uint64_t bytes) {
+  auto enqueueQuota = [&](const std::string& tenant, uint64_t lines, uint64_t bytes) {
     quotaTasks.add(coworkerd::WorkerdOutput::tenantQuota(*io.lowLevelProvider, tenant, lines, bytes).then([tenant](std::string answer) {
       std::cout << "[tenant] {\"event\":\"log-quota\",\"tenant\":\"" << tenant << "\",\"drainer\":" << answer << "}" << std::endl;
     }));
-  });
+  };
   serverConfig.processPool.heatIdleMs = serverConfig.idleMs;
   coworkerd::MemoryWatermark memory(serverConfig.memoryBudgetBytes,
       coworkerd::daemonMemorySamplePathForTest());
@@ -15274,23 +15322,83 @@ int run(Launch launch) {
   std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
       serverConfig.membership.advertisedAddress, serverConfig.desiredState.objectStore.endpoint};
   for (const auto& [peerId, address] : serverConfig.peers) ownEndpoints.push_back(address);
-  // Each tenant's usage here: one object per hour below this node's own prefix, written with the membership's identity
-  // (a node without the object store membership only counts).
-  coworkerd::TenantUsage tenantUsage(serverConfig.usage, serverConfig.serverId,
-      serverConfig.membership.backend == "objectStore" ? std::optional(serverConfig.desiredState.objectStore) : std::nullopt,
-      io.provider->getNetwork(),
-      timer, {[&runtime]() { return runtime.takeCpuUsage(); }, [&runtime]() { return runtime.residentIsolatesByTenant(); },
-      [&io]() { return coworkerd::WorkerdOutput::tenantLines(*io.lowLevelProvider); }});
+  using Deployment = catalog::NodeDeployment<coworkerd::ObjectStore>;
+  // The catalog and durable dispatch must observe the very same
+  // namespace deletions until both the log and the catalog stop.
+  auto revocations = std::make_shared<coworkerd::data::NamespaceRevocations>();
+  CatalogNotices notices;
+  std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
+  coworkerd::UsageSources sources{[&runtime]() { return runtime.takeCpuUsage(); },
+      [&runtime]() { return runtime.residentIsolatesByTenant(); },
+      [&io]() { return coworkerd::WorkerdOutput::tenantLines(*io.lowLevelProvider); }};
+  using WriterFence = catalog::UsageFence<coworkerd::ObjectStore>;
+  std::optional<WriterFence> usageFence;
+  std::unique_ptr<WriterFence::Ledger> writer;
+  std::optional<catalog::UsageDriver> usage;
+  kj::Own<coworkerd::DesiredState> desiredState;
+  Deployment* deployment = nullptr;
   bool shuttingDown = false;
   int exitCode = 0;
   std::optional<coworkerd::ObjectStore> rootStore;
   std::optional<coworkerd::DurableRootGuard> rootGuard;
   auto shutdown = shutdownSignals->next(io.unixEventPort)
+      .exclusiveJoin(kj::mv(admissionStop.promise))
       .then([&shuttingDown](int signal) { shuttingDown = true; return signal; }).fork();
   try {
+    const auto& settings = serverConfig.desiredState;
+    if (settings.backend == "objectStore" || serverConfig.membership.backend == "objectStore") {
+      objects.emplace(settings.objectStore, io.provider->getNetwork(), timer);
+      binding.emplace(*objects, serverConfig.serverId, stackDirectory);
+      binding->bind(timer, settings.retryMs, settings.startupTimeoutMs)
+          .exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
+      if (shuttingDown) return 0;
+    }
+    auto wallMs = []() { return wallTimeMsForTest(); };
+    if (serverConfig.membership.backend == "objectStore") {
+      const auto& local = binding->member();
+      const auto& bucket = binding->checked();
+      const auto& view = membership->view();
+      // §11 assigns this id to one non-copied directory. The registration
+      // and usage locks exclude other processes there. Setup ends before
+      // admission and no running 0.7 tool can register features.
+      registration.emplace(stackDirectory, bucket, local, view.instance,
+          [&view, instance = view.instance]() { return !view.identityTaken && view.instance == instance; });
+      auto owns = [&registration]() { return registration->owns(); };
+      departures = std::make_unique<NoDeparture>(stackDirectory, local.memberId);
+      admission.emplace(catalog::nodeAdmission(stackDirectory, bucket, local, view.instance,
+          *departures, *registration, owns, [&admissionStop]() {
+        if (admissionStop.fulfiller->isWaiting()) admissionStop.fulfiller->fulfill(int(SIGTERM));
+      }));
+      membership->installEpochAdmission(admission->membership);
+
+      // This format has no legacy hourly totals. The journal still has to
+      // exclude every unsettled mutation before opening the row writer.
+      usageFence.emplace(*objects, stackDirectory, bucket, local.memberId, owns, true);
+      auto open = usageFence->open(wallMs(), serverConfig.usage.retentionHours)
+          .then([&writer](std::unique_ptr<WriterFence::Ledger> ready) { writer = std::move(ready); });
+      open.exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
+      if (shuttingDown) return 0;
+      usage.emplace(*writer, serverConfig.usage, std::move(sources), timer, wallMs);
+    } else {
+      usage.emplace(serverConfig.membership, serverConfig.usage, std::move(sources), timer, wallMs);
+    }
+    auto& tenantUsage = *usage;
+    if (settings.backend == "objectStore") {
+      auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
+          "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
+        // The consumers installed the new immutable inputs synchronously.
+        // Queue a summary write without calling back into the catalog.
+        if (summaryPublisher) summaryPublisher->notify();
+      }, catalog::ConsoleQuotas{serverConfig.logs.totalBufferBytes, enqueueQuota});
+      deployment = state.get();
+      desiredState = kj::mv(state);
+    } else {
+      desiredState = coworkerd::newFileDesiredState(settings, manifestPath,
+          serverConfig.processPool.threadedDurableTestStorage);
+    }
     desiredState->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
-    if (!shuttingDown && (serverConfig.desiredState.backend == "objectStore" ||
-        (serverConfig.membership.backend == "objectStore" && runtime.durableProcesses() > 0))) {
+    if (!shuttingDown && !deployment && serverConfig.membership.backend == "objectStore" &&
+        runtime.durableProcesses() > 0) {
       rootStore.emplace(serverConfig.desiredState.objectStore, io.provider->getNetwork(), timer);
       auto marker = desiredState->startupRootFormat();
       // File-backed deployment may still use store-backed shard ownership.
@@ -15304,15 +15412,22 @@ int run(Launch launch) {
     }
     if (shuttingDown) return 0;
     membership->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
-    tenantUsage.start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (shuttingDown) {
       membership->stop().wait(waitScope);
       return 0;
     }
+  std::unique_ptr<catalog::GatewayIngress> tenantIngress;
   ServerCore server(
       *desiredState, runtime, memory, leaseConfig, std::move(serverConfig), *membership, httpOverCapnpFactory, *headerTable,
       timer);
-  server.setTenancy(&tenantView, &tenantUsage);
+  server.setTenancy(deployment ? nullptr : &tenantView, &tenantUsage);
+  notices.server = &server;
+  KJ_DEFER(notices.server = nullptr);
+  if (deployment) {
+    tenantIngress.reset(new catalog::HttpIngress<coworkerd::ObjectStore>(deployment->ingress(
+        {runtime.cpuLimitMs(), runtime.memoryLimitMiB(), leaseConfig.defaultSubrequests,
+            coworkerd::DEFAULT_D1_QUERY_LIMIT}, server.assetStatistics(), *headerTable)));
+  }
   server.addStateSection("host", [&hostCheck]() { return hostCheck.json(); });
   // The limits each Worker names: the pool reads the limit rows its processes write against them, and
   // sizes a new generation's WebAssembly memory cap by the largest of them.
@@ -15348,15 +15463,15 @@ int run(Launch launch) {
        }},
       // The log's own sessions with its peers, on its loop (node/durable-log-peers.h).
       {&peerAuth, peerCapabilities, runtime.invocationSocketBudget()});
-  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-      std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
-    logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
-  });
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
       server.placementConfig().durableLog, logPort.enabled()}, server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
       {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
+  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
+    logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
+  });
   logPort.listen({
       .leaseEnded = [&membership](uint64_t epoch) { membership->leaseEnded(epoch); },
       .shardLost = [&shards](const std::string& namespaceId, uint32_t shard, uint64_t through) {
@@ -15451,7 +15566,7 @@ int run(Launch launch) {
     published = current;
     return current;
   };
-  publishCatalog();
+  if (!deployment) publishCatalog();
   server.addStateSection("durableShards", [&shards]() { return shards.json(); });
   server.addStateSection("durableLog", [&logPort, &alarmSchedule]() { return logPort.stateJson(alarmSchedule.json()); });
   // Control-plane addresses read alongside members/ in the object store, beside the members' and this node's own.
@@ -15526,7 +15641,7 @@ int run(Launch launch) {
   runtime.setRetiring([&server](const std::string& processId, uint64_t generation) {
     return server.webSockets().goAwayGeneration(processId, generation, "rotation");
   });
-  runtime.setRootMaintenance([&server, &logPort, &publishCatalog]() -> kj::Promise<void> {
+  if (!deployment) runtime.setRootMaintenance([&server, &logPort, &publishCatalog]() -> kj::Promise<void> {
     const auto pending = server.rootMaintenanceRequest();
     if (!pending || pending->empty()) co_return;
     // The answer relies on the log refusing every further open of these: it holds for the catalog that the log had.
@@ -15568,7 +15683,7 @@ int run(Launch launch) {
   HttpForwarder forwarder(server, peerForwarder, httpOverCapnpFactory);
   TrialService trials(server, timer, httpOverCapnpFactory, *headerTable);
   WorkerLogsEndpoint workerLogs(server.placementConfig().serverId, *io.lowLevelProvider, timer, *headerTable);
-  GatewayService gateway(server, peerForwarder, forwarder, trials, workerLogs, *headerTable, nullptr);
+  GatewayService gateway(server, peerForwarder, forwarder, trials, workerLogs, *headerTable, tenantIngress.get());
   BindingRpcService bindingRpc(
       server, peerForwarder, durable, httpOverCapnpFactory, *headerTable);
   PeerRpcService peerRpc(
@@ -15630,9 +15745,10 @@ int run(Launch launch) {
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the
   // drain's last flush), then this one drains and exits.
   membership->onIdentityTaken([&drain, &tenantUsage](std::string reason) {
-    tenantUsage.stop("another process holds this node's id");
+    tenantUsage.stop();
     drain.identityTaken(std::move(reason));
   });
+  KJ_DEFER(membership->onIdentityTaken({}));
 
   if (rootGuard) {
     rootGuard->onFence = [&drain](std::string reason) { drain.rootFormatChanged(std::move(reason)); };
@@ -15640,24 +15756,41 @@ int run(Launch launch) {
     logPort.guardRoot(rootGuard->accepted());
   }
 
-  std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
-  desiredState->onApplied([&publishCatalog, &summaryPublisher]() {
+  if (!deployment) desiredState->onApplied([&publishCatalog, &summaryPublisher]() {
     publishCatalog();
     if (summaryPublisher) summaryPublisher->notify();
   });
-  KJ_DEFER(desiredState->onApplied({}));
-  // The log works with a copy of the member table. Its records carry the node's epoch, so it follows a re-registration.
-  membership->onMembers([&logPort, &membership]() { logPort.setMembers(membership->view()); });
+  KJ_DEFER(if (!deployment) desiredState->onApplied({}));
+  // Follow membership on CONTROL before publishing to the log loop.
+  // Keep the subscription inside both the log and the catalog lifetime.
+  kj::Own<void> subscription;
+  if (deployment && membership->view().backend == "objectStore") {
+    auto follow = deployment->follow(*membership, [&logPort](const auto& view) { logPort.setMembers(view); });
+    subscription = kj::heap<decltype(follow)>(kj::mv(follow));
+  } else {
+    membership->onMembers([&logPort, &membership]() { logPort.setMembers(membership->view()); });
+  }
   const auto nodeEpoch = [&membership]() { return std::strtoull(membership->view().epoch.c_str(), nullptr, 10); };
   membership->onEpochChange([&logPort, &summaryPublisher, nodeEpoch]() {
     logPort.setNodeEpoch(nodeEpoch());
     if (summaryPublisher) summaryPublisher->notify();
   });
   membership->dependsOnLoop("durable log", [&logPort]() { return logPort.silentMs(); });
-  KJ_DEFER(membership->onMembers({}); membership->onEpochChange({}); membership->dependsOnLoop({}, {}));
+  KJ_DEFER({
+    if (!subscription.get()) membership->onMembers({});
+    membership->onEpochChange({});
+    membership->dependsOnLoop({}, {});
+  });
   // This machine's Durable Object files are judged and this node's own log read before anything is served.
   logPort.start(nodeEpoch(), purposeRouter).wait(waitScope);
 
+  // The publisher borrows the server. Detach its producers and destroy
+  // its hooks while that server still exists, including on startup failure.
+  KJ_DEFER(if (summaryPublisher) {
+    runtime.onSummaryChange({});
+    server.onSummaryChange({});
+    summaryPublisher.reset();
+  });
   if (membership->view().backend == "objectStore") {
     coworkerd::NodeSummaryPublisherHooks hooks{
         []() { return monotonicTimeMs(); },
@@ -15679,11 +15812,6 @@ int run(Launch launch) {
     // Publish an initial summary before printing ready so newly started nodes already appear reachable in /v1/status.
     try { summaryPublisher->publishOnce().wait(waitScope); } catch (...) {}
   }
-  KJ_DEFER(if (summaryPublisher) {
-    runtime.onSummaryChange({});
-    server.onSummaryChange({});
-  });
-
   purposeRouter->setOwner(coworkerd::PEER_PURPOSE_CONTROL, controlInbox);
   coworkerd::ForwardingPeerConfig peerConfig;
   peerConfig.memberDirectory = &membership->memberDirectoryPublication();
@@ -15767,6 +15895,7 @@ int run(Launch launch) {
     membership->stop().wait(waitScope);
     throw;
   }
+  if (deployment) deployment->catalog().drain().wait(waitScope);
   membership->stop().wait(waitScope);
   return exitCode;
 }
@@ -15775,7 +15904,7 @@ int run(Launch launch) {
 // starts with -- the configuration itself, the object store (with this node's identity), the
 // desired state there (the cluster's marker, the secrets key) and the sandbox's prerequisites: the process pool's startup check, which runs the
 // launcher's --check when the sandbox is on (it prints its own [sandbox] line). One [check] line per check, then the
-// result; exits 0 when this node would start, 1 otherwise. It changes nothing: the startup check runs in a
+// result. Only the membership probe writes to the bucket. The startup check runs in a
 // temporary directory, not in the node's stack. `coworkerd check storage ENDPOINT BUCKET` is the object store's own
 // self-check.
 int runSelfCheck(const std::vector<std::string>& args) {
@@ -15844,7 +15973,28 @@ int runSelfCheck(const std::vector<std::string>& args) {
     report("peer-auth", false, ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
   }
   const auto& store = c.desiredState.objectStore;
+  // Use the node reader's format and features, but leave a fresh directory
+  // unbound. Never probe under a different cluster id later in this check.
+  std::optional<coworkerd::state::Bucket> bucket;
+  {
+    const auto& d = c.desiredState;
+    std::string fields = ",\"backend\":\"" + jsonEscape(d.backend) + "\",\"pollIntervalMs\":" + std::to_string(d.pollIntervalMs) +
+        ",\"secretsKeyFile\":\"" + jsonEscape(d.secretsKeyFile) + "\"";
+    try {
+      auto key = coworkerd::SecretsKey::load(d.secretsKeyFile);
+      fields += ",\"secretsKey\":\"" + key.fingerprint() + "\"";
+      coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
+      auto inspected = coworkerd::state::integration::inspectNodeBucket(
+          storage, c.serverId, launch->stackDirectory).wait(io.waitScope);
+      coworkerd::checkRootStorageFormat(launch->stackDirectory, false);
+      bucket = std::move(inspected);
+      report("desiredState", true, fields + ",\"clusterFormat\":true");
+    } catch (const kj::Exception& error) {
+      report("desiredState", false, fields + ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
+    }
+  }
   try {
+    KJ_REQUIRE(bucket.has_value(), "no checked node bucket");
     coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
     // An object that does not exist: the store answers, and accepts this node's identity, without a write.
     auto name = coworkerd::state::key(coworkerd::state::CodeKey{
@@ -15855,34 +16005,6 @@ int runSelfCheck(const std::vector<std::string>& args) {
   } catch (const kj::Exception& error) {
     report("storage", false, ",\"backend\":\"" + jsonEscape(store.backend) + "\",\"endpoint\":\"" + jsonEscape(store.endpoint) +
         "\",\"bucket\":\"" + jsonEscape(store.bucket) + "\",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
-  }
-  // The desired state on the object store: the secrets key opens (its file, its format), the bucket holds the cluster's
-  // marker (without it the node refuses to start), and the tenant index's hint reads.
-  {
-    const auto& d = c.desiredState;
-    std::string fields = ",\"backend\":\"" + jsonEscape(d.backend) + "\",\"pollIntervalMs\":" + std::to_string(d.pollIntervalMs) +
-        ",\"secretsKeyFile\":\"" + jsonEscape(d.secretsKeyFile) + "\"";
-    try {
-      auto key = coworkerd::SecretsKey::load(d.secretsKeyFile);
-      fields += ",\"secretsKey\":\"" + key.fingerprint() + "\"";
-      coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
-      const auto marker = storage.get(coworkerd::CLUSTER_FORMAT_KEY).wait(io.waitScope);
-      KJ_REQUIRE(marker.status == 200 || marker.status == 404, "object store read failed", marker.status);
-      const auto rootFormat = storage.get(coworkerd::DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-      KJ_REQUIRE(rootFormat.status == 200 || rootFormat.status == 404, "object store read failed", rootFormat.status);
-      const bool rootFormatOk = rootFormat.status == 200 && rootFormat.bytes == coworkerd::DO_ROOT_FORMAT_BYTES;
-      coworkerd::checkRootStorageFormat(launch->stackDirectory, false);
-      auto hint = coworkerd::readHintRevision(storage, coworkerd::indexHintKey(coworkerd::TENANT_INDEX_PREFIX)).wait(io.waitScope);
-      fields += std::string(",\"clusterFormat\":") + (marker.status == 200 ? "true" : "false") + ",\"tenantsRevision\":" +
-          (hint ? "\"" + std::to_string(*hint) + "\"" : std::string("null"));
-      if (marker.status != 200)
-        fields += ",\"reason\":\"the bucket holds no cluster/format/1 (the cluster's init writes it): the node would not start\"";
-      else if (!rootFormatOk)
-        fields += ",\"reason\":\"the bucket has no compatible cluster/format/do-root-1; run coworkerd-apiserver tool init\"";
-      report("desiredState", marker.status == 200 && rootFormatOk, fields);
-    } catch (const kj::Exception& error) {
-      report("desiredState", false, fields + ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
-    }
   }
   // The membership's backend; on the object store also what the node's start needs: a listing of members/ (List)
   // whose Date header is near this machine's clock, and a write and removal below the node's own prefix.
@@ -15896,6 +16018,11 @@ int runSelfCheck(const std::vector<std::string>& args) {
           std::to_string(m.listIntervalMs) + ",\"livenessGraceMs\":" + std::to_string(m.livenessGraceMs) +
           ",\"clockSkewToleranceMs\":" + std::to_string(m.clockSkewToleranceMs) + ",\"createSettleMs\":" + std::to_string(m.createSettleMs);
       coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
+      KJ_REQUIRE(bucket.has_value(), "no checked node bucket");
+      auto recheck = [&] {
+        coworkerd::state::integration::inspectNodeBucket(
+            storage, c.serverId, launch->stackDirectory, bucket).wait(io.waitScope);
+      };
       coworkerd::ClockSample sample;
       sample.sentUnixMs = coworkerd::realClockUnixMs();
       auto listing = storage.list(coworkerd::MEMBERS_PREFIX).wait(io.waitScope);
@@ -15903,10 +16030,14 @@ int runSelfCheck(const std::vector<std::string>& args) {
       sample.dateUnixMs = listing.dateUnixMs;
       const auto clock = coworkerd::checkClock(sample, m.clockSkewToleranceMs);
       const auto live = coworkerd::liveMembers(coworkerd::readMemberListing(listing), m.ttlSeconds, m.livenessGraceMs);
-      const auto key = coworkerd::memberProbePrefix(c.serverId) + "check-" + std::to_string(sample.sentUnixMs) + "-" +
-          std::to_string(getpid());
-      const auto created = storage.create(key, "coworkerd check --config\n").wait(io.waitScope);
-      storage.remove(key).wait(io.waitScope);
+      const auto key = coworkerd::state::key(coworkerd::state::ProbeKey{c.serverId,
+          coworkerd::state::ProbeKey::MEMBER, "check-" + std::to_string(sample.sentUnixMs) + "-" + std::to_string(getpid())});
+      recheck();
+      const auto created = storage.createOnce(key, "coworkerd check --config\n").wait(io.waitScope);
+      if (created.created) {
+        recheck();
+        storage.remove(key).wait(io.waitScope);
+      }
       const bool clockOk = clock.readable && !clock.exceeds;
       fields += ",\"liveMembers\":" + std::to_string(live.size()) + ",\"dateHeader\":" + (clock.readable ? "true" : "false") +
           ",\"clockSkewMs\":" + std::to_string(clock.skewMs) + ",\"ownPrefixWritable\":" + (created.created ? "true" : "false");

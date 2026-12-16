@@ -10,6 +10,18 @@
 namespace coworkerd::state::integration {
 namespace {
 
+void verifyBinding(int fd, const std::string& id) {
+  struct stat info;
+  KJ_SYSCALL(::fstat(fd, &info));
+  KJ_REQUIRE(S_ISREG(info.st_mode) && info.st_size == static_cast<off_t>(id.size()),
+      "invalid cluster binding");
+  std::string saved(id.size(), '\0');
+  ssize_t n;
+  KJ_SYSCALL(n = ::read(fd, saved.data(), saved.size()));
+  KJ_REQUIRE(n == static_cast<ssize_t>(saved.size()) && saved == id,
+      "node data directory belongs to another cluster");
+}
+
 // The stack's cluster-id is exactly the marker's 32 lowercase hex bytes.
 // Never truncate an existing file, including one left by a failed start.
 // Sync both on every start in case a previous process wrote the complete
@@ -35,21 +47,34 @@ void bindDirectory(const std::filesystem::path& directory, const std::string& id
       at += n;
     }
   } else {
-    struct stat info;
-    KJ_SYSCALL(::fstat(fd, &info));
-    KJ_REQUIRE(S_ISREG(info.st_mode) && info.st_size == static_cast<off_t>(id.size()),
-        "invalid cluster binding");
-    std::string saved(id.size(), '\0');
-    ssize_t n;
-    KJ_SYSCALL(n = ::read(fd, saved.data(), saved.size()));
-    KJ_REQUIRE(n == static_cast<ssize_t>(saved.size()) && saved == id,
-        "node data directory belongs to another cluster");
+    verifyBinding(fd, id);
   }
   KJ_SYSCALL(::fsync(fd));
   KJ_SYSCALL(::fsync(root));
 }
 
 }  // namespace
+
+kj::Promise<Bucket> inspectNodeBucket(ObjectStore& storage, std::string nodeId,
+    std::filesystem::path directory, std::optional<Bucket> previous) {
+  SetupStore markers(storage);
+  MemberFeatures local{std::move(nodeId), {}, {}, MemberFeatures::NODE};
+  auto error = co_await checkBucket(markers, FORMAT, std::move(previous), Access::READ, std::move(local));
+  auto id = markers.localClusterId();
+  KJ_REQUIRE(!error && id.has_value(), "missing, changed or incompatible node bucket");
+
+  // A new stack may not exist yet. Inspect an existing file with the
+  // same checks as startup, without following a symlink or opening a FIFO
+  // in blocking mode. Only startup under exclusive ownership may bind it.
+  int fd = ::open((directory / "cluster-id").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+  if (fd < 0) {
+    KJ_REQUIRE(errno == ENOENT, "cannot inspect cluster binding", errno);
+  } else {
+    kj::AutoCloseFd file(fd);
+    verifyBinding(fd, *id);
+  }
+  co_return Bucket{FORMAT, *id};
+}
 
 NodeBucket::NodeBucket(MarkerStore& markers, Bucket proposed, MemberFeatures local,
     std::filesystem::path directory)

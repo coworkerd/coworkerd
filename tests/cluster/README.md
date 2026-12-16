@@ -41,6 +41,35 @@ node tests/cluster/run.mjs "$kernel" durable-takeover
 node tests/cluster/run.mjs --help
 ```
 
+### First deployment on a fresh bucket
+
+Run `node tests/cluster/run.mjs "$kernel" first-smoke` on a build that serves tenant-scoped deployments.
+This named-only case uses one fresh project, the packaged init command and one node. It creates
+`smoke`, issues a credential, then sends one authenticated upload of a plain Worker with path routing.
+Both clients run inside the private relay. Compose passes the archive and credential through
+the upload process environment. Upload, trial, ingress and storage share one event clock.
+The first staging attempt must follow authentication and active tenant verification. A lost
+create reply needs matching read-back or a verified absence before retrying identical bytes.
+After confirming the revision the writer must recheck each new code object, write the
+current hint and confirm the change for revision two before answering the upload.
+
+Once one node confirms the position, the case restarts only that node, keeping its directory.
+The full resident list must gain `smoke` on the first GET. Only reads completed between
+that GET and its response headers count. Definitions, packages and modules must match
+their complete content hashes. The `First smoke` JSON line records the upload digest,
+position, scoped keys, event boundaries and cold response without credentials.
+Each repetition starts a new project.
+
+One node with the runner's two CPUs makes one confirmation and one cold process sufficient.
+A stalled upload or GET fails after 30 seconds. A lagging change gets 15 seconds including
+200 ms polling intervals. Compose has 90 seconds to restart the node, then the usual
+30-second readiness wait covers the new process and watch. The small fixture records fit
+the trial client's 1 MiB inspection budget. Larger records cannot establish evidence.
+Excess polling or retries that exceed 2,048 events, or an encoded event target over 1 KiB,
+fail the trace before the runner's 4 MiB output limit.
+
+### Running shards
+
 The runner reports every case, its elapsed time, and the total with cluster setup and teardown. A failed case,
 setup or teardown exits nonzero. Linux pull-request CI runs seven shards on separate Ubuntu runners,
 using the same daemons and verified kernel from the Linux build. Each shard runs its assigned projects
@@ -250,8 +279,12 @@ run refuses anything else. The containers, network and volumes are removed at th
 instead.
 
 The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
-workflow, one dispatch per store and series. It removes preinstalled toolchains, gives the store an XFS
-file system of its own in a file on the runner's largest file system (XFS allocates inodes as files are created),
+workflow, one dispatch per store and series. A separate job first checks the product key builders against
+[the fill fixture](../fixtures/bucket-fill-keys.txt) at the dispatched commit. Only if both CTests pass does
+the measurement job start. It checks the JS names against the same fixture before filling the store.
+
+The measurement job removes preinstalled toolchains, gives the store an XFS file system of its own in a
+file on the runner's largest file system (XFS allocates inodes as files are created),
 stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill log and the runner's details.
 
 ```sh

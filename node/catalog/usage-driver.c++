@@ -8,8 +8,14 @@
 
 namespace coworkerd::catalog {
 
-UsageDriver::UsageDriver(TenantAccounting& ledger, Sweep sweep, UsageSettings settings,
-    TenantUsage::Sources sources, kj::Timer& timer, std::function<uint64_t()> wallMs)
+UsageDriver::UsageDriver(const MembershipConfig& membership, UsageSettings settings,
+    UsageSources sources, kj::Timer& timer, std::function<uint64_t()> wallMs)
+    : UsageDriver(nullptr, {}, settings, std::move(sources), timer, std::move(wallMs)) {
+  KJ_REQUIRE(membership.backend == "file", "store membership requires a usage writer");
+}
+
+UsageDriver::UsageDriver(TenantAccounting* ledger, Sweep sweep, UsageSettings settings,
+    UsageSources sources, kj::Timer& timer, std::function<uint64_t()> wallMs)
     : ledger(ledger), sweep(std::move(sweep)), settings(settings), timer(timer), wallMs(std::move(wallMs)),
       sampler(ledger, std::move(sources), timer, [this] { return this->wallMs(); }) {
   KJ_REQUIRE(settings.sampleIntervalMs && settings.flushIntervalMs, "missing usage interval");
@@ -31,7 +37,8 @@ kj::Promise<void> UsageDriver::run() {
   KJ_REQUIRE(!started, "usage driver already started");
   started = true;
   if (!closing) {
-    joined.emplace(kj::joinPromises(kj::arr(samplesLoop(), writerLoop())).fork());
+    if (ledger) joined.emplace(kj::joinPromises(kj::arr(samplesLoop(), writerLoop())).fork());
+    else joined.emplace(samplesLoop().fork());
     KJ_DEFER(close());
     co_await joined->addBranch();
   }
@@ -83,19 +90,19 @@ kj::Promise<void> UsageDriver::writerLoop() {
 kj::Promise<void> UsageDriver::write(bool final) {
   // Only this loop consumes batches. Finish exactly one pass. At 1,001
   // tenant-hours the second batch follows immediately in the same pass.
-  auto remaining = ledger.dirtyCount();
+  auto remaining = ledger->dirtyCount();
   bool failed = false;
   while (remaining && !lost) {
-    auto ids = ledger.flushBatch(std::min<size_t>(remaining, 1000));
+    auto ids = ledger->flushBatch(std::min<size_t>(remaining, 1000));
     KJ_REQUIRE(!ids.empty(), "usage pass lost pending rows");
     remaining -= ids.size();
     for (const auto& id: ids) {
       if (lost) co_return;
       try {
-        bool ok = co_await ledger.flush(id);
+        bool ok = co_await ledger->flush(id);
         // An uncertain replacement has frozen bytes. Its confirmation can
         // leave the final sample queued for the next revision of this row.
-        if (ok && final && !lost && ledger.isDirty(id)) ok = co_await ledger.flush(id);
+        if (ok && final && !lost && ledger->isDirty(id)) ok = co_await ledger->flush(id);
         if (!ok) failed = true;
       } catch (const kj::Exception&) {
         failed = true;
@@ -120,27 +127,28 @@ kj::Promise<std::string> UsageDriver::finish() {
   if (joined) co_await joined->addBranch();
   const auto before = sampleFailures;
   if (!lost) co_await sample();
-  if (!lost) co_await write(true);
-  co_return std::string("{\"backend\":\"objectStore\",\"stopped\":") + (lost ? "true" : "false") +
+  if (!lost && ledger) co_await write(true);
+  co_return "{\"backend\":\"" + backend() + "\",\"stopped\":" + (lost ? "true" : "false") +
       ",\"sampled\":" + (!lost && before == sampleFailures ? "true" : "false") +
-      ",\"unwrittenRows\":" + std::to_string(ledger.dirtyCount()) +
+      ",\"unwrittenRows\":" + std::to_string(dirtyCount()) +
       ",\"flushFailures\":" + std::to_string(flushFailures) + "}";
 }
 
 std::string UsageDriver::json() const {
-  return std::string("{\"backend\":\"objectStore\",\"retentionHours\":") + std::to_string(ledger.retentionHours()) +
+  const auto retention = ledger ? ledger->retentionHours() : settings.retentionHours;
+  return "{\"backend\":\"" + backend() + "\",\"retentionHours\":" + std::to_string(retention) +
       ",\"sampleIntervalMs\":" + std::to_string(settings.sampleIntervalMs) +
       ",\"flushIntervalMs\":" + std::to_string(settings.flushIntervalMs) +
       ",\"samples\":" + std::to_string(samples) + ",\"sampleFailures\":" + std::to_string(sampleFailures) +
       ",\"flushes\":" + std::to_string(flushes) + ",\"flushFailures\":" + std::to_string(flushFailures) +
       ",\"prunes\":" + std::to_string(sweeps) + ",\"pruneFailures\":" + std::to_string(sweepFailures) +
-      ",\"unwrittenRows\":" + std::to_string(ledger.dirtyCount()) + ",\"stopped\":" + (lost ? "true" : "false") +
+      ",\"unwrittenRows\":" + std::to_string(dirtyCount()) + ",\"stopped\":" + (lost ? "true" : "false") +
       ",\"hours\":" + sampler.hoursJson() + "}";
 }
 
 std::string UsageDriver::memoryJson() const {
   MemoryContainers out;
-  out.count("dirtyRows", ledger.dirtyCount());
+  out.count("dirtyRows", dirtyCount());
   out.count("lastKept", sampler.logs.size());
   out.count("hours", sampler.hours.size());
   uint64_t rows = 0;

@@ -47,13 +47,14 @@ const changes = store => store.requests.filter(request => request.method !== 'GE
 const clientOf = (store, options) => storeClient(store.send, { sleep: async ms => { sleeps.push(ms); }, ...options });
 const snapshot = store => [...store.objects].map(([key, body]) => key + ':' + body.toString('hex')).sort();
 
-test('the six literal database keys match the product for index 7, database 0, generation 1, term 1', async () => {
-  // Shared with the data-keys C++ test. Each side builds the keys independently.
-  const fixture = new URL('../fixtures/bucket-fill-database-keys.txt', import.meta.url);
+test('the fill matches the product keys for database 0 of object 7 and tenants 7, 9 and 19', async () => {
+  // The data-keys and state-keys C++ tests check the two sections independently.
+  const fixture = new URL('../fixtures/bucket-fill-keys.txt', import.meta.url);
   const expected = (await readFile(fixture, 'utf8')).trimEnd().split('\n');
-  assert.equal(expected.length, 6);
+  assert.equal(expected.indexOf(''), 6);
   assert.equal(databasePrefix(7), `do/${sha('bucket-fill namespace')}/objects/${sha('object/7')}/00000000/`);
-  assert.deepEqual(databaseKeys(7), expected);
+  assert.deepEqual(databaseKeys(7), expected.slice(0, 6));
+  assert.deepEqual([7, 9, 19].flatMap(tenantKeys), expected.slice(7));
 });
 
 test('a tenant has a flat entry and two objects of its own; exactly every tenth flat entry has a deletion mark', () => {
