@@ -955,7 +955,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
       !validPartnerList(nextTerm.owner.nodeId, nextTerm.partners) ||
       !validNewTermConfirmations(nextTerm.partners.size(), nextTerm.confirmations) ||
       !guards.isTermOpen || !guards.revalidateProposal || !guards.proposalNeeded ||
-      !stillAuthorized()) {
+      !guards.checkPartners || !stillAuthorized()) {
     co_return out;
   }
 
@@ -1007,9 +1007,9 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   co_await store.checkMarker();
   if (!stillAuthorized()) co_return out;
 
-  // 4. For a fresh dispatch, check oldTerm release first, then make proposal
-  //    revalidation the VERY LAST asynchronous check right before createTerm(nextTerm)
-  //    (followed only by synchronous lease/local-release check per §§4.1, 6.3).
+  // 4. A partner may disconnect or restart its stable interval during
+  //    the membership read. Check synchronously after the last wait and
+  //    again on requeue. An exact retry already won its create (§4.1).
   if (!retryingOwnNext) {
     if ((co_await store.release(oldTerm.shard, oldTerm.number)).has_value()) co_return out;
     if (!stillAuthorized()) co_return out;
@@ -1019,13 +1019,11 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
         !(co_await store.membershipCurrent(nextTerm.shard, guards.expectedMembers))) {
       co_return out;
     }
-    if (!stillAuthorized()) co_return out;
-
     const std::span<const Member> expectedSpan(guards.expectedMembers);
-    TermStore::CheckPartners partnerCheck = [&, cb = guards.checkPartners]() -> bool {
-      if (!stillAuthorized()) return false;
-      return !cb || cb();
+    TermStore::CheckPartners partnerCheck = [&] {
+      return stillAuthorized() && guards.checkPartners();
     };
+    if (!partnerCheck()) co_return out;
     const auto created = co_await store.createTerm(nextTerm,
         std::optional<std::span<const Member>>(expectedSpan), std::move(partnerCheck));
     if (!stillAuthorized()) co_return out;
