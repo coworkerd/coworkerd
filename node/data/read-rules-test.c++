@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <initializer_list>
 #include <iostream>
 #include <map>
 #include <set>
@@ -47,26 +48,43 @@ ReadPlan read(const std::vector<File>& files) {
 }
 
 void databaseListing() {
-  // The six fill keys in byte order put the small logs before the merge and the snapshot last.
-  auto fill = read({cut(1, t1), small(165, 165), small(166, 166), small(167, 167), merge(101, 164), image(100)});
-  check(fill.cutChain == std::vector{cut(1, t1)} && fill.snapshot == image(100) && fill.through == 167 &&
-      fill.logs == std::vector{merge(101, 164), small(165, 165), small(166, 166), small(167, 167)},
-      "mixed database listing did not replay through commit 167");
+  // Start in byte order, with the snapshot last, then try all six-file listing orders.
+  const std::array files{cut(1, t1), small(165, 165), small(166, 166), small(167, 167),
+      merge(101, 164), image(100)};
+  std::array order{0, 1, 2, 3, 4, 5};
+  do {
+    std::vector<File> listing;
+    for (auto i : order) listing.push_back(files[i]);
+    auto fill = read(listing);
+    check(fill.cutChain == std::vector{cut(1, t1)} && fill.snapshot == image(100) && fill.through == 167 &&
+        fill.logs == std::vector{merge(101, 164), small(165, 165), small(166, 166), small(167, 167)},
+        "mixed database listing did not replay through commit 167");
+  } while (std::next_permutation(order.begin(), order.end()));
 
   // A new merge level must still write log1-. Neither invented name can fill the gap before 65.
   const auto next = fileName(small(65, 65));
   const auto merged = fileName(merge(1, 64));
   const auto range = merged.substr(merged.find('-') + 1);
-  for (auto unknown : {"log/2/" + range, "log2-" + range}) {
+  auto walk = [](std::initializer_list<std::string_view> names) {
     auto planner = newPlanner();
-    std::string_view page[]{next, unknown};
-    planner->add(page);
-    auto gap = std::get<ReadFailure>(planner->finish());
-    check(gap.reason == ReadFailure::GAP && gap.through == 0 && gap.file == small(65, 65),
-        "unknown merge level closed a gap");
+    planner->add({names.begin(), names.size()});
+    return planner->finish();
+  };
+  for (auto unknown : {"log/2/" + range, "log2-" + range}) {
+    // Two independent complete listings stop at the same gap in either order.
+    auto first = std::get<ReadFailure>(walk({unknown, next}));
+    auto second = std::get<ReadFailure>(walk({next, unknown}));
+    for (auto gap : {first, second})
+      check(gap.reason == ReadFailure::GAP && gap.through == 0 && gap.file == small(65, 65),
+          "unknown merge level closed a gap");
+
+    // A retry can instead find the missing merge, with the unknown entry still present.
+    for (const auto& result : {walk({unknown, next, merged}), walk({merged, next, unknown})}) {
+      auto& retry = std::get<ReadPlan>(result);
+      check(retry.through == 65 && retry.logs == std::vector{merge(1, 64), small(65, 65)},
+          "fresh scan missed the newly arrived merge");
+    }
   }
-  for (auto files : {std::vector{small(65, 65), merge(1, 64)}, std::vector{merge(1, 64), small(65, 65)}})
-    check(read(files).through == 65, "fresh scan missed the merged log");
 }
 
 void choices() {

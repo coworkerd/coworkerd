@@ -214,6 +214,8 @@ int main(int argc, char** argv) {
   const File merged{File::MERGED_LOG, 1, 16, term};
   const File snapshot{File::SNAPSHOT, 1, 16, term};
   const File cut{File::CUT, 17, 17, {2, 1}, term};
+  // With a predecessor, its ordering alone could reject a writer of generation zero.
+  const File unlinkedCut{File::CUT, 17, 17, {2, 1}};
   const std::string tail = "0000000000000010-00000001-00000000000000af.ltx";
   roundTrip(FileKey{facet, small}, db + "log0-000000000000000a-" + tail);
   roundTrip(FileKey{facet, merged}, db + "log1-0000000000000001-" + tail);
@@ -229,7 +231,7 @@ int main(int argc, char** argv) {
       obj + "00000000/cut-0000000000000002-00000002-0000000000000001-00000001-00000000000000af");
   const auto cutBase = obj + "00000000/cut-0000000000000011-00000002-0000000000000001";
   roundTrip(FileKey{root, cut}, cutBase + "-00000001-00000000000000af");
-  roundTrip(FileKey{root, {File::CUT, 17, 17, {2, 1}}}, cutBase + "-00000000-0000000000000000");
+  roundTrip(FileKey{root, unlinkedCut}, cutBase + "-00000000-0000000000000000");
   roundTrip(FileKey{root, {File::CUT, 17, 17, {1, 176}, term}},
       obj + "00000000/cut-0000000000000011-00000001-00000000000000b0-00000001-00000000000000af");
   for (auto bad : {cutBase, cutBase + "-00000001-0000000000000000", cutBase + "-00000000-0000000000000001",
@@ -240,7 +242,10 @@ int main(int argc, char** argv) {
   roundTrip(FileKey{{facet.object, UINT32_MAX}, {File::CUT, UINT64_MAX, UINT64_MAX, {UINT32_MAX, UINT64_MAX}}},
       obj + "ffffffff/cut-ffffffffffffffff-ffffffff-ffffffffffffffff-00000000-0000000000000000");
 
-  for (auto file : {small, merged, snapshot, cut}) {
+  const auto archived = "archive/" + fileName(small);
+  check(!parseFileName(archived) && !parseKey(db + archived), "accepted nested small log");
+
+  for (auto file : {small, merged, snapshot, cut, unlinkedCut}) {
     check(parseFileName(fileName(file)) == file, "relative name");
     check(key(FileKey{facet, file}).starts_with(filePrefix(facet, file.kind)), "listing prefix");
     auto name = fileName(file);
@@ -256,14 +261,15 @@ int main(int argc, char** argv) {
     check(pos != std::string::npos, "missing writer term in " + name);
     auto zero = name;
     zero.replace(pos, 8, "00000000");
-    check(!parseFileName(zero), "zero generation");
+    check(!parseFileName(zero) && !parseKey(db + zero), "zero generation in " + zero);
     zero = name;
     zero.replace(pos + 9, 16, "0000000000000000");
-    check(!parseFileName(zero), "zero term");
+    check(!parseFileName(zero) && !parseKey(db + zero), "zero term in " + zero);
     auto bad = file;
     bad.term.generation = 0;
     invalid(FileKey{root, bad});
-    bad.term = {WRITE_GENERATION, 0};
+    bad = file;
+    bad.term.number = 0;
     invalid(FileKey{root, bad});
   }
   for (auto bad : {epoch + ".deleted", epoch + ".start.released", base + "epochs/0000000000000000",
@@ -286,7 +292,12 @@ int main(int argc, char** argv) {
   invalid(FileKey{root, {File::SNAPSHOT, 2, 2, {1, 1}}});
   invalid(FileKey{root, {File::CUT, 2, 3, {1, 1}}});
 
-  check(fileName(small) < fileName({File::SMALL_LOG, 16, 16, {1, 1}}), "position order");
+  // Cross the hexadecimal digit boundary with writer terms in the opposite order.
+  for (auto kind : {File::SMALL_LOG, File::MERGED_LOG, File::SNAPSHOT, File::CUT}) {
+    const File earlier{kind, kind == File::SNAPSHOT ? 1u : 15u, 15, term};
+    const File later{kind, kind == File::SNAPSHOT ? 1u : 16u, 16, {1, 1}};
+    check(fileName(earlier) < fileName(later), "position order for " + fileName(earlier));
+  }
   check(Term{2, 1} > Term{1, UINT64_MAX}, "generation precedes term");
   check(preferLog({File::MERGED_LOG, 10, 10, {1, 176}}, small), "higher term wins");
   check(preferLog({File::SMALL_LOG, 10, 17, small.term}, small), "longer range wins");
