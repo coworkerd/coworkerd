@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
 import { cases, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { ingressPlacementDefault } from './ingress-placement.mjs';
+import { heldSocketDrain } from './held-socket-drain.mjs';
+import { assertReportedPosition } from './node-state-summary.mjs';
+import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster } from './cluster.mjs';
 import { main, runSuite } from './run.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
@@ -46,6 +49,45 @@ test('tenant change waits for the exact writer and the full fixture membership',
     await assert.rejects(cluster.waitForChange(path, bad), { code: 'ERR_ASSERTION' });
   }
   assert.equal(calls.length, 5);
+});
+
+test('outbound and socket setup wait for each edited tenant using the PATCH receipt', async () => {
+  const cluster = new Cluster(tmpdir());
+  cluster.tenant = async name => ({ name, path: '/v1/tenants/' + name });
+  cluster.deploy = async () => {};
+  const seen = [];
+  const ready = new Error('setup finished before traffic');
+  let last;
+  cluster.api = async (path, { method }) => {
+    assert.equal(method, 'PATCH');
+    assert.equal(last, undefined, 'a second edit started before confirmation');
+    last = { writer: '0123456789abcdef', sequence: String(seen.length + 1) };
+    return { change: last };
+  };
+  cluster.waitForChange = async (path, change) => {
+    assert.ok(last, 'expected an edit before the wait');
+    assert.deepEqual(change, last);
+    last = undefined;
+    seen.push(path);
+    if (path === '/v1/tenants/outbound-second' || path === '/v1/tenants/socket-drain-normal') throw ready;
+  };
+  await assert.rejects(outboundWorker(cluster), error => error === ready);
+  await assert.rejects(heldSocketDrain(cluster, false), error => error === ready);
+  assert.deepEqual(seen, ['outbound-platform', 'outbound-platform', 'outbound-first', 'outbound-second',
+    'socket-drain-normal'].map(name => '/v1/tenants/' + name));
+});
+
+test('the last known summary must cover this writer even above the safe integer range', () => {
+  const writer = '0123456789abcdef';
+  const sequence = '9007199254740993';
+  const check = through => assertReportedPosition({
+    nodeId: 'node-1', storage: { appliedTenantsRevision: null },
+    deployment: { progress: { coverage: 'loaded', through } },
+  }, writer, sequence);
+  check({ [writer]: sequence });
+  check({ [writer]: '9007199254740994' });
+  assert.throws(() => check({ [writer]: '9007199254740992' }), /behind/);
+  assert.throws(() => check({ fedcba9876543210: sequence }), /missing position/);
 });
 
 test('tenant change uses the position confirmed by cowctl deploy', async t => {
