@@ -511,10 +511,25 @@ struct WakeDueContext {
   const ScheduleHint* schedule;
   bool stopShard = false;
   kj::Maybe<kj::Exception> firstError;
+
+  // Scheduling is synchronous. Never suspend with the cycle history
+  // advanced but the token or split object still on the preceding page.
+  void scheduleNow(std::string objectId, uint64_t minDue) {
+    if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
+      stopShard = true;
+      return;
+    }
+    try {
+      (*schedule)(Object{shard.namespaceId, std::move(objectId)}, minDue);
+    } catch (...) {
+      if (firstError == kj::none) firstError = kj::getCaughtExceptionAsKj();
+      stopShard = store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term);
+    }
+  }
 };
 
 kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, uint64_t minDue) {
-  if (ctx.stopShard || (!ctx.schedule && minDue > ctx.nowUnixMs)) co_return;
+  if (ctx.stopShard || minDue > ctx.nowUnixMs) co_return;
   if (ctx.store.namespaceDeleted(ctx.shard.namespaceId) ||
       !ctx.source.stillOwner(ctx.shard, ctx.term)) {
     ctx.stopShard = true;
@@ -524,10 +539,6 @@ kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, ui
   const Object object{ctx.shard.namespaceId, std::move(objectId)};
   std::optional<AlarmState> state;
   try {
-    if (ctx.schedule) {
-      (*ctx.schedule)(object, minDue);
-      co_return;
-    }
     state = co_await ctx.source.readAlarm(object, ctx.term);
   } catch (...) {
     // A failed open leaves every hint untouched for retry.
@@ -562,8 +573,8 @@ kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, ui
   }
 }
 
-kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard shard,
-    Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages,
+kj::Promise<void> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard shard,
+    Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor& cursor, size_t maxPages,
     kj::Maybe<kj::Exception>& sharedError, const ScheduleHint* schedule, bool resumable) {
   validateShard(shard);
   validateWriteTerm(term);
@@ -572,11 +583,7 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
   if (maxPages == 0) {
     throw std::invalid_argument("wakeDuePage maxPages must be positive");
   }
-  if (cursor.done) co_return cursor;
-  if (store.namespaceDeleted(shard.namespaceId) || !source.stillOwner(shard, term)) {
-    co_return WakeScanCursor{{}, std::nullopt, 0, true, {}};
-  }
-
+  if (cursor.done) co_return;
   WakeDueContext ctx{store, source, shard, term, nowUnixMs, shardCount, schedule};
   auto& currentObject = cursor.pendingObjectId;
   auto& currentMinDue = cursor.pendingMinDueUnixMs;
@@ -604,10 +611,15 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
         failure.wrapContext(__FILE__, __LINE__, kj::str("earlier alarm failure: ", prior.getDescription()));
       }
       sharedError = kj::mv(failure);
-      co_return cursor;
+      co_return;
     }
     if (cursor.probeFirst) {
       cursor.probeFirst = false;
+      if (cursor.resumePast) {
+        using Budget = WakeScanCursor::RetryBudget;
+        cursor.retryBudget = cursor.retryBudget == Budget::NORMAL
+            ? Budget::INTERRUPTED_ONCE : Budget::FINISH_PASS;
+      }
       cursor.resumePast = std::exchange(cursor.lastName, {});
       currentObject.reset();
       currentMinDue = 0;
@@ -637,7 +649,8 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
         const uint64_t finishedDue = currentMinDue;
         currentObject = hint->objectId;
         currentMinDue = hint->dueUnixMs;
-        co_await processDueObject(ctx, std::move(finishedObj), finishedDue);
+        if (schedule) ctx.scheduleNow(std::move(finishedObj), finishedDue);
+        else co_await processDueObject(ctx, std::move(finishedObj), finishedDue);
         if (ctx.stopShard) break;
       }
     }
@@ -655,22 +668,25 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
     // Outside catch-up, report an object failure before another LIST.
     // During catch-up, even a persistently failing object cannot stop
     // every restart on the same page.
-    if (!cursor.resumePast && (pagesScanned >= maxPages || (resumable && ctx.firstError != kj::none))) {
+    if (!cursor.resumePast && cursor.retryBudget != WakeScanCursor::RetryBudget::FINISH_PASS &&
+        (pagesScanned >= maxPages || (resumable && ctx.firstError != kj::none))) {
       KJ_IF_SOME(err, ctx.firstError) {
         if (sharedError == kj::none) sharedError = kj::mv(err);
       }
-      co_return cursor;
+      co_return;
     }
   }
 
   if (!ctx.stopShard && currentObject) {
-    co_await processDueObject(ctx, std::move(*currentObject), currentMinDue);
+    if (schedule) ctx.scheduleNow(std::move(*currentObject), currentMinDue);
+    else co_await processDueObject(ctx, std::move(*currentObject), currentMinDue);
   }
 
   KJ_IF_SOME(err, ctx.firstError) {
     if (sharedError == kj::none) sharedError = kj::mv(err);
   }
-  co_return WakeScanCursor{{}, std::nullopt, 0, /*done=*/true, {}};
+  cursor = {};
+  cursor.done = true;
 }
 
 }  // namespace
@@ -851,18 +867,18 @@ kj::Promise<void> markDue(HintStore& store, Shard shard, Term successor,
 kj::Promise<WakePageResult> wakeDuePage(HintStore& store, AlarmSource& source, Shard shard,
     Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages) {
   kj::Maybe<kj::Exception> error;
-  auto nextCursor = co_await wakeDuePageImpl(store, source, std::move(shard), term, nowUnixMs,
-      shardCount, std::move(cursor), maxPages, error, nullptr, true);
-  co_return WakePageResult{std::move(nextCursor), kj::mv(error)};
+  co_await wakeDuePageImpl(store, source, std::move(shard), term, nowUnixMs,
+      shardCount, cursor, maxPages, error, nullptr, true);
+  co_return WakePageResult{std::move(cursor), kj::mv(error)};
 }
 
-kj::Promise<WakePageResult> scheduleHintPage(HintStore& store, AlarmSource& source, Shard shard,
-    Term term, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages, ScheduleHint schedule) {
+kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore& store, AlarmSource& source, Shard shard,
+    Term term, uint32_t shardCount, WakeScanCursor& cursor, size_t maxPages, ScheduleHint schedule) {
   KJ_REQUIRE(schedule != nullptr, "missing cold alarm scheduler");
   kj::Maybe<kj::Exception> error;
-  auto next = co_await wakeDuePageImpl(store, source, std::move(shard), term, 0,
-      shardCount, std::move(cursor), maxPages, error, &schedule, true);
-  co_return WakePageResult{std::move(next), kj::mv(error)};
+  co_await wakeDuePageImpl(store, source, std::move(shard), term, 0,
+      shardCount, cursor, maxPages, error, &schedule, true);
+  co_return kj::mv(error);
 }
 
 kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Term term,
@@ -870,8 +886,8 @@ kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Te
   kj::Maybe<kj::Exception> firstError;
   WakeScanCursor cursor{};
   while (!cursor.done) {
-    cursor = co_await wakeDuePageImpl(store, source, shard, term, nowUnixMs, shardCount,
-        std::move(cursor), DEFAULT_WAKE_SCAN_PAGE_BUDGET, firstError, nullptr, false);
+    co_await wakeDuePageImpl(store, source, shard, term, nowUnixMs, shardCount,
+        cursor, DEFAULT_WAKE_SCAN_PAGE_BUDGET, firstError, nullptr, false);
   }
   // Always propagate a saved storage error even if ownership later changed.
   KJ_IF_SOME(error, firstError) {

@@ -2998,7 +2998,6 @@ ObjectStoreConfig alarmListConfig(uint16_t port) {
   cfg.endpoint = "http://127.0.0.1:" + std::to_string(port);
   cfg.bucket = "coworkerd";
   cfg.accessKey = cfg.secretKey = "test-only";
-  cfg.max503Retries = 1;
   return cfg;
 }
 
@@ -3033,14 +3032,13 @@ void testRejectedContinuation(kj::AsyncIoContext& io) {
   auto visit = [&](bool fail = false) {
     requests.clear();
     refuse = fail;
-    auto page = scheduleHintPage(*hints, source, SHARD_A, source.ownedTerm, SHARD_COUNT,
+    auto error = scheduleHintPage(*hints, source, SHARD_A, source.ownedTerm, SHARD_COUNT,
         cursor, 1, [&](const Object& object, uint64_t due) { wakes.emplace_back(object.objectId, due); })
         .wait(wait);
-    KJ_REQUIRE((page.firstError != kj::none) == fail, "lost LIST result");
+    KJ_REQUIRE((error != kj::none) == fail, "lost LIST result");
     if (fail) {
-      KJ_REQUIRE(!page.cursor.done && requests.size() == 1, "credited a rejected page");
+      KJ_REQUIRE(!cursor.done && requests.size() == 1, "credited a rejected page");
     }
-    cursor = std::move(page.cursor);
   };
   visit();
   visit(true);
@@ -3111,7 +3109,9 @@ void testAlarmRestartProgress(kj::AsyncIoContext& io) {
   auto& network = io.provider->getNetwork();
   RawLoopbackS3Server s3(network.parseAddress("127.0.0.1", 0).wait(wait)->listen());
   s3.pageSize = 1;
-  ObjectStore objects(alarmListConfig(s3.port()), network, io.provider->getTimer());
+  auto cfg = alarmListConfig(s3.port());
+  cfg.max503Retries = 1;
+  ObjectStore objects(cfg, network, io.provider->getTimer());
   FakeAlarmSource source;
   source.revocations = std::make_shared<NamespaceRevocations>();
   auto hints = makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, source.revocations);
@@ -3126,13 +3126,11 @@ void testAlarmRestartProgress(kj::AsyncIoContext& io) {
   std::vector<std::pair<std::string, uint64_t>> wakes;
   std::vector<std::string> requests;
   auto schedule = [&](bool rejectA = false) {
-    auto result = scheduleHintPage(*hints, source, SHARD_A, source.ownedTerm, SHARD_COUNT,
+    return scheduleHintPage(*hints, source, SHARD_A, source.ownedTerm, SHARD_COUNT,
         cursor, 1, [&](const Object& object, uint64_t due) {
       if (rejectA && object.objectId == OBJ_1) failStorage("scheduler rejected A");
       wakes.emplace_back(object.objectId, due);
     }).wait(wait);
-    cursor = std::move(result.cursor);
-    return kj::mv(result.firstError);
   };
   std::string rejected;
   s3.rejectList = [&](const auto& token) {
@@ -3152,6 +3150,26 @@ void testAlarmRestartProgress(kj::AsyncIoContext& io) {
       wakes.back().second == 0, "scheduler failure starved C");
   KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getDescription().contains("scheduler rejected A"),
       "lost scheduling failure during catch-up");
+
+  // A slow first page loses its continuation during catch-up. The next
+  // probe is fast but, if it pauses at B, its saved token expires again.
+  cursor = {};
+  wakes.clear();
+  KJ_REQUIRE(schedule() == kj::none);
+  KJ_REQUIRE(schedule() == kj::none && cursor.continuation == "2");
+  for (int round = 0; round < 2; ++round) {
+    rejected = "2";
+    KJ_REQUIRE(schedule() != kj::none && cursor.probeFirst);
+    rejected = "1";
+    KJ_REQUIRE(schedule() != kj::none && cursor.probeFirst);
+    rejected.clear();
+    requests.clear();
+    KJ_REQUIRE(schedule() == kj::none);
+    if (cursor.done) break;
+    KJ_REQUIRE(cursor.continuation == "2", "unexpected stopping point on fast restart");
+  }
+  KJ_REQUIRE(cursor.done && requests.size() == 3 && !wakes.empty() && wakes.back().first == OBJ_3 &&
+      wakes.back().second == 0, "alternating delays starved C");
 
   // A second rejection before reaching the previous pass's D must remember A alone.
   s3.objects[name(OBJ_FACET_ONLY, 20)] = FORMAT_BODY;
@@ -3224,10 +3242,13 @@ void testAlarmRestartProgress(kj::AsyncIoContext& io) {
   s3.pageSize = 2;
   s3.listFailureStatus = 403;
   source.nowUnixMs = 50;
-  // Keep reconciliation LISTs separate from the shard scan under test.
-  for (const auto& id: {OBJ_2, OBJ_3, OBJ_FACET_ONLY}) source.dbs[id].cutReady = false;
+  // Each fired alarm leaves an unuploaded local commit. Its durable hint
+  // remains in the listing until that commit is confirmed.
+  source.dbs[OBJ_2] = AuthoritativeDb::synced(2, 10, true);
+  source.dbs[OBJ_3] = AuthoritativeDb::synced(2, 0, true);
+  source.dbs[OBJ_FACET_ONLY] = AuthoritativeDb::synced(2, 20, true);
   auto& db = source.dbs[OBJ_1];
-  db = AuthoritativeDb::synced(1, 5, false);
+  db = AuthoritativeDb::synced(2, 5, true);
   db.failOpen = true;
   cursor = {};
   auto wake = [&](size_t budget = 2) {
@@ -3251,7 +3272,7 @@ void testAlarmRestartProgress(kj::AsyncIoContext& io) {
       KJ_ASSERT_NONNULL(listError.getContext()).description.contains("database open failure"),
       "lost one of two failures during catch-up");
   // Now start a clean pass. A fires once before the rejected continuation.
-  db = AuthoritativeDb::synced(1, 5, false);
+  db = AuthoritativeDb::synced(2, 5, true);
   cursor = {};
   auto fired = wake(1).wait(wait);
   KJ_REQUIRE(fired.firstError == kj::none && db.firedCount == 1);

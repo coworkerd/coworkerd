@@ -158,17 +158,18 @@ private:
     scanning = true;
     KJ_DEFER(scanning = false);
     if (!current(source)) co_return true;
-    auto page = co_await scheduleHintPage(store, source, shard, term, registration.shards,
+    // A cancelled LIST leaves the completed prefix and token histories
+    // in this scanner. No per-tick clone of either history is needed.
+    auto error = co_await scheduleHintPage(store, source, shard, term, registration.shards,
         cursor, maxPages, [&](const Object& object, uint64_t due) {
       if (current(source)) {
         schedule(object.namespaceId, object.objectId, shard.number, term.number, registration.tenantId, due);
       }
     });
-    const bool done = page.cursor.done;
+    const bool done = cursor.done;
     if (done) cursor = {};
-    else cursor = std::move(page.cursor);
-    KJ_IF_SOME(error, page.firstError) {
-      kj::throwFatalException(kj::mv(error));
+    KJ_IF_SOME(failure, error) {
+      kj::throwFatalException(kj::mv(failure));
     }
     co_return done;
   }

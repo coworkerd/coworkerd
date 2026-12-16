@@ -214,6 +214,7 @@ struct ColdStore final: HintStore {
   std::shared_ptr<NamespaceRevocations> revoked = std::make_shared<NamespaceRevocations>();
   std::set<std::string> names;
   std::vector<std::string> requests;
+  std::function<ObjectListingPage(const std::string&)> sparsePage;
   Shard expected = shard;
   bool winner = true, deleted = false;
   unsigned probes = 0;
@@ -233,6 +234,10 @@ struct ColdStore final: HintStore {
   kj::Promise<ObjectListingPage> list(Shard scope, std::string token) override {
     expect(scope == shard, "wrong hint prefix");
     requests.push_back(token);
+    if (sparsePage) {
+      co_await onList();
+      co_return sparsePage(token);
+    }
     ObjectListingPage page;
     auto it = names.upper_bound(token);
     if (it != names.end()) {
@@ -585,6 +590,43 @@ void minimumFirst(kj::WaitScope& wait) {
       f.fired == std::vector<uint64_t>{15}, "lost first minimum on split pages");
 }
 
+void sparseCancellation(kj::WaitScope& wait) {
+  ColdCase f;
+  bool repeat = false;
+  f.store.sparsePage = [&](const std::string& token) {
+    ObjectListingPage page;
+    const auto index = token.empty() ? 0 : std::stoul(token);
+    if (index == 0) page.objects.push_back({key(AlarmHint{shard, root.object.objectId, acquired, 1, 50})});
+    if (index < 4095) {
+      page.nextToken = std::to_string(index + 1);
+    } else {
+      page.objects.push_back({key(AlarmHint{shard, sibling.objectId, acquired, 2, 0})});
+      if (repeat) page.nextToken = "2";
+    }
+    return page;
+  };
+  for (unsigned i = 0; i < 4094; ++i) {
+    expect(!f.scanner.scan(f.source, f.scheduler()).wait(wait), "sparse pass ended early");
+  }
+  f.store.onList = [&]() -> kj::Promise<void> {
+    if (f.store.requests.back() == "4095") return kj::NEVER_DONE;
+    return kj::READY_NOW;
+  };
+  {
+    auto pending = f.scanner.scan(f.source, f.scheduler(), 2);
+    expect(!pending.poll(wait) && f.store.requests.back() == "4095", "missed sparse cancellation");
+  }
+  f.store.onList = [] { return kj::READY_NOW; };
+  repeat = true;
+  rejects([&] { f.scanner.scan(f.source, f.scheduler()).wait(wait); }, "lost sparse history");
+  expect(f.store.requests.back() == "4095" && f.scheduled.empty(), "lost completed sparse page");
+  repeat = false;
+  expect(f.scanner.scan(f.source, f.scheduler()).wait(wait) && f.store.requests.size() == 4098 &&
+      f.scheduled.size() == 2 && f.scheduled.front().object == root.object &&
+      f.scheduled.front().dueUnixMs == 50 && f.scheduled.back().object == sibling &&
+      f.scheduled.back().dueUnixMs == 0, "lost split object or last alarm after sparse cancellation");
+}
+
 void midPassFailure(kj::WaitScope& wait) {
   for (auto budget: {2u, 1u}) {
     ColdCase f;
@@ -686,6 +728,7 @@ int main() try {
   coldRaces(wait);
   cancelledDeletion(wait);
   minimumFirst(wait);
+  sparseCancellation(wait);
   midPassFailure(wait);
 } catch (const kj::Exception& error) {
   std::fprintf(stderr, "%s\n", error.getDescription().cStr());
