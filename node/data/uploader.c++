@@ -450,6 +450,26 @@ RestoreUploader::RestoreUploader(UploadStore& store, const ltx::Codec& codec, co
 
 RestoreUploader::~RestoreUploader() = default;
 
+kj::Promise<bool> RestoreUploader::settle(FileKey first, std::function<bool()> live) {
+  auto& s = *state;
+  KJ_REQUIRE(!s.busy, "restore upload still running");
+  s.busy = true;
+  KJ_DEFER(s.busy = false);
+  auto& transfer = s.transfer;
+  auto name = fileName(first.file);
+  auto id = transfer.pending(name);
+  if (!id) co_return false;
+  auto item = co_await transfer.store.probe(first);
+  if (!item) {
+    KJ_REQUIRE(live(), "cannot abort after lease loss");
+    co_await transfer.store.abort(first, *id);
+    item = co_await transfer.store.probe(first);
+  }
+  requireStorage(!item || item->key == key(first), "unexpected restore settlement key");
+  transfer.settled(name, *id);
+  co_return item.has_value();
+}
+
 kj::Promise<void> RestoreUploader::publish(FileKey first, ltx::Header h, uint64_t checksum,
     ltx::Pages pages, Access access) {
   auto& s = *state;

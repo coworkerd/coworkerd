@@ -168,6 +168,10 @@ public:
     Stage stage;
   };
   kj::Promise<void> publish(FileKey, ltx::Header, uint64_t checksum, ltx::Pages, Access);
+  // Before releasing this term, resolve an interrupted multipart attempt.
+  // True means the interrupted operation left a visible file. Its bytes
+  // still require a fresh verified read on retry.
+  kj::Promise<bool> settle(FileKey, std::function<bool()> live);
 
 private:
   struct State;

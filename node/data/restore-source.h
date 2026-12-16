@@ -34,6 +34,7 @@ struct RestoreSnapshot {
   std::shared_ptr<const kj::OwnFd> file;
   // Time of the final verified source file, including for a bookmark lookup.
   int64_t unixMs;
+  File lastFile = {};
   // Read one window on the file worker. Page numbers start at one.
   std::string read(uint32_t first) const;
 };
@@ -86,6 +87,8 @@ public:
   // promise asks its worker to stop at the next I/O boundary.
   ScheduleRestore schedule(std::string tenantId) const;
   RestoreWindow window() const;
+  // Run a snapshot encoder or a multipart scratch read off CONTROL.
+  kj::Promise<void> stage(std::function<void()>) const;
 
 private:
   struct Pool;
