@@ -207,6 +207,29 @@ void rolling(kj::WaitScope& wait) {
   expect(installed, "never changed policy");
 }
 
+void cancelledFence(kj::WaitScope& wait) {
+  auto next = [] { return PublicationPolicy(ltxBlockEncoder({3, 0}, 696)); };
+  auto delayed = kj::newPromiseAndFulfiller<void>();
+  unsigned scans = 0, stopped = 0, settled = 0, drained = 0, installed = 0;
+  PublicationPath owner{
+    [&](PublicationSwitch::Check) -> kj::Promise<bool> { return ++scans != 1; },
+    [&] { ++stopped; },
+    [&]() -> kj::Promise<void> { if (++settled == 1) co_await delayed.promise; },
+    [&] { ++drained; return kj::READY_NOW; }, [] { return true; }};
+  PublicationPath partner = owner;
+  NodePublicationSwitch node([] { return 1; }, std::move(owner), std::move(partner),
+      [&](PublicationPolicy, uint64_t) { ++installed; });
+  {
+    auto cancelled = node.change(next(), 900);
+    expect(!cancelled.poll(wait) && scans == 1 && stopped == 2 && settled == 1 && !installed,
+        "incomplete owner inventory did not fence both paths");
+  }
+  delayed.fulfiller->fulfill();
+  node.change(next(), 900).wait(wait);
+  expect(scans == 1 && stopped == 4 && settled == 3 && drained == 2 && installed == 1,
+      "cancelled settlement reopened admission");
+}
+
 void jointInventory(kj::WaitScope& wait) {
   enum Case { FIT, PARTIAL, RETAINED, LATE, DEBT };
   for (auto mode: {FIT, PARTIAL, RETAINED, LATE, DEBT}) {
@@ -304,6 +327,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   jointInventory(wait);
+  cancelledFence(wait);
   switching(wait);
   rolling(wait);
 }

@@ -98,7 +98,10 @@ struct PublicationHooks {
   std::function<bool(const MultipartCandidate&)> abandoned;
   // Pin a confirmed position at or after the request. The actual read
   // transaction may start later. Return an empty visitor to defer.
+  // Invoke the header visitor on LOG. The supplied Pages function must
+  // own its immutable pin through the last worker read, even on cancel.
   std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
+  std::string tenantId = {};
 };
 
 // One source per open owner log. The holder, log and local I/O outlive
@@ -159,6 +162,8 @@ public:
     committed = state.released;
     written = state.lastWriteMs;
   }
+  std::string_view stagingTenant() const override { return hooks.tenantId; }
+  kj::Promise<void> stage(std::function<void()> work) override;
   bool ready() const { return prefixInBucket(db, term, through); }
   // An idle reopened facet has no flush to initiate this verification.
   kj::Promise<bool> ensureReady() {

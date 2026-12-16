@@ -101,10 +101,11 @@ private:
     KJ_REQUIRE(co_await source.current(), "superseded owner before maintenance");
     if (stopped || !source.ready()) co_return;
     state = source.publication();
+    auto trigger = cleanup ? Uploader::Trigger::CLEANUP : Uploader::Trigger::INTERVAL;
     if (smallOnly) {
-      co_await writer.uploadDue(state.released, started);
+      co_await writer.uploadDue(state.released, trigger);
     } else {
-      co_await writer.tick(state.databaseBytes, state.released, state.lastWriteMs, started, cleanup);
+      co_await writer.tick(state.databaseBytes, state.released, state.lastWriteMs, trigger);
     }
     co_await source.saveCoverage();
     if (!cleanup || stopped || !source.ready()) co_return;

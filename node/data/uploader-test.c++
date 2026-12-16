@@ -2975,7 +2975,7 @@ void shrinkDuringListing(kj::WaitScope& wait) {
   f.source.liveBytes = 4 * MiB;
   f.source.history.add(term, 1, 'b', 1);
   f.source.now += policy.intervalMs;
-  f.uploader.uploadDue(64, f.source.now).wait(wait);
+  f.uploader.uploadDue(64, Uploader::Trigger::INTERVAL).wait(wait);
   KJ_REQUIRE(f.source.uploadedThrough == 64 && !store.begins);
   gate.fulfiller->fulfill();
   pass.wait(wait);
