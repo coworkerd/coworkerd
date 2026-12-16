@@ -105,7 +105,7 @@ jobs:
     name: Cluster cases (shard ${{ matrix.shard }})
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 50
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
@@ -125,10 +125,36 @@ jobs:
           tar -xf "$RUNNER_TEMP/cluster-inputs.tar" -C build
       - name: Run cluster cases
         id: cluster-tests
-        timeout-minutes: 45
+        timeout-minutes: 100
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
-        run: bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD"
+        run: |
+          # One case can end the runner before its totals. The count still names every case:
+          # the cases the runner did not reach then run one at a time, each with a fresh cluster.
+          names="$RUNNER_TEMP/names.txt"
+          log="$RUNNER_TEMP/shard.log"
+          node tests/cluster/run.mjs --list --shard "$SHARD" > "$names"
+          timeout -k 10 2700 bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" --shard "$SHARD" 2>&1 | tee "$log" || true
+          if ! grep -q -E '^[0-9]+ executed, [0-9]+ failed$' "$log"; then
+            echo 'The runner ended before its totals. Running the cases it did not reach one at a time.'
+            while IFS= read -r name; do
+              if grep -q -x -F "RUN $name" "$log"; then continue; fi
+              timeout -k 10 900 bash scripts/with-launcher-sandbox.sh node tests/cluster/run.mjs "$PWD/build" "$name" < /dev/null 2>&1 | tee -a "$log" || true
+            done < "$names"
+          fi
+          passed=0 failed=0 ended=0 missing=0
+          while IFS= read -r name; do
+            if grep -q -E "^PASS $name( |\$)" "$log"; then passed=$((passed + 1))
+            elif grep -q -x -F "FAIL $name" "$log"; then failed=$((failed + 1)); echo "COUNT failed $name"
+            elif grep -q -x -F "RUN $name" "$log"; then ended=$((ended + 1)); echo "COUNT ended-the-runner $name"
+            else missing=$((missing + 1)); echo "COUNT not-run $name"
+            fi
+          done < "$names"
+          total=$(grep -c '' "$names")
+          line="Shard $SHARD: $total cases, $passed passed, $failed failed, $ended ended the runner, $missing not run"
+          echo "COUNT $line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+          [[ $passed -eq $total ]]
       - name: Upload cluster failure diagnostics
         if: failure() && steps.cluster-tests.outcome == 'failure' && hashFiles('build/cluster-diagnostics/**') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

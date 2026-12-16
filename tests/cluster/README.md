@@ -843,10 +843,11 @@ two kernel binaries for local development. They passed the kernel's own tests an
 kept for three days and are never published. Restore the executable bit after the download.
 
 The same binaries can run every cluster shard of a product commit before an archive exists. Dispatch
-`cluster-count.yml` from the default branch with `source_commit`, the `kernel_run` id of that failed
-kernel build and, when it was re-run, `kernel_attempt`. Each shard job ends with its `executed` and
-`failed` totals. It is a count and gates nothing. The launcher cases fail there by design, because the
-syscall tables come only with a published archive.
+`cluster-count.yml` from the default branch with `source_commit`, the `kernel_run` id of that failed kernel
+build and, when it was re-run, `kernel_attempt`. Each shard job ends with a `COUNT` line: how many of its
+cases passed, failed, ended the runner or did not run. When one case ends the runner before its totals, the
+cases it did not reach run one at a time. It is a count and gates nothing. The launcher cases fail there by
+design, because the syscall tables come only with a published archive.
 
 ## Cases
 
