@@ -1,5 +1,5 @@
 // Run explicitly with the development build's coworkerd-data-ox-keys.
-// node tests/cluster/faults/takeover-live.mjs <kernel> two|both|missing|four|sole
+// node tests/cluster/faults/takeover-live.mjs <kernel> two|both|missing|four|sole|isolated
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -10,6 +10,8 @@ import { withBarriers } from './barriers.mjs';
 import { fixtureProcesses } from './register.mjs';
 import { oxKeys } from './ox.mjs';
 import { checkPublishedRoot } from './takeover-publish.mjs';
+import { isolateReturn } from './takeover-isolated.mjs';
+import { peerLinkOptions } from './peer-link.mjs';
 import { checkReturn } from './takeover-return.mjs';
 import { readTerms } from './takeover-terms.mjs';
 
@@ -80,7 +82,8 @@ async function run(cluster, barriers, mode) {
   const { order, namespaceId, shard, object } = await place(cluster);
   const [first, next, other, fourth] = order;
   const missing = mode === 'missing' || mode === 'four';
-  const initial = mode === 'sole' ? [first] : mode === 'two' ? [first, next] : order;
+  const isolated = mode === 'isolated' && await isolateReturn(cluster, barriers, first, next);
+  const initial = mode === 'sole' || isolated ? [first] : mode === 'two' ? [first, next] : order;
   const survivors = mode === 'two' ? [next] : [next, other];
   const position = namespaceId + '/' + shard + '/1';
   async function call(node, action, body, attempt = 1) {
@@ -102,7 +105,7 @@ async function run(cluster, barriers, mode) {
   // the namespace receives its first request.
   const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
   if (initial.length < 3) await stop(barriers, other, 'before-first-use', position, {});
-  const standby = mode === 'sole' && await stop(barriers, next, 'before-first-use', position, {});
+  const standby = initial.length === 1 && await stop(barriers, next, 'before-first-use', position, {});
   const owner = await active(cluster, first, initial);
   const value = randomUUID();
   const confirmed = await call(first, 'confirmed', value);
@@ -155,6 +158,7 @@ async function run(cluster, barriers, mode) {
       await original.restore();
       const returned = await active(cluster, first, [first, next]);
       assert.deepEqual(await active(cluster, next, [first, next]), successor);
+      const baseline = isolated && await isolated.baseline(returned, successor);
       // Read only the old release key. No object request drives the return.
       const key = before.entries.find(row => row.key.endsWith('/0000000000000001')).key + '.released';
       let release;
@@ -173,6 +177,10 @@ async function run(cluster, barriers, mode) {
       const parsed = await oxKeys(parser, after.keys, { signal: barriers.signal });
       checkReturn({ pending: held, returned, release, after, parsed, object });
       console.log('Sole return', { shard, owner, successor, returned, key });
+      if (isolated) {
+        await isolated.confirm(baseline, call);
+        return () => isolated.restored({ id: object, value });
+      }
       return;
     }
     await gate.restore();
@@ -206,16 +214,21 @@ async function run(cluster, barriers, mode) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { runSuite } = await import('../run.mjs');
   const [kernel, mode] = process.argv.slice(2);
-  assert.ok(kernel && ['two', 'both', 'missing', 'four', 'sole'].includes(mode), 'expected kernel directory and case');
+  assert.ok(kernel && ['two', 'both', 'missing', 'four', 'sole', 'isolated'].includes(mode), 'expected kernel directory and case');
   const name = 'takeover-' + mode;
-  const probe = cluster => withBarriers(name, b => run(cluster, b, mode),
-    { signal: cluster.signal, processes: fixtureProcesses(cluster) });
+  const probe = async cluster => {
+    const restored = await withBarriers(name, b => run(cluster, b, mode),
+      { signal: cluster.signal, processes: fixtureProcesses(cluster) });
+    if (restored) await restored();
+  };
+  const overlay = mode === 'isolated' ? './takeover-isolated.yml' : './takeover-store.yml';
   const options = {
     fourNodes: mode === 'four',
     nodeComposeResources: { cpus: 2 },
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
-    composeOverlay: fileURLToPath(new URL('./takeover-store.yml', import.meta.url)),
-    configureNode: node => ({ storage: { endpoint: 'http://takeover-store:' + (8334 + Number(node.at(-1))),
+    composeOverlay: fileURLToPath(new URL(overlay, import.meta.url)),
+    configureNode: node => ({ ...(mode === 'isolated' && peerLinkOptions().configureNode(node)),
+      storage: { endpoint: 'http://takeover-store:' + (8334 + Number(node.at(-1))),
       credentialsFile: '/var/lib/coworkerd-secrets/server.json' } }),
   };
   process.exitCode = await runSuite([[name, probe]], kernel, new AbortController().signal, options);

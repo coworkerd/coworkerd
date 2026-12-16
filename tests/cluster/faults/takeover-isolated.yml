@@ -1,0 +1,45 @@
+# The relay binds a pair of backend addresses at isolation time. Podman
+# can otherwise assign a different address when a stopped member returns.
+services:
+  peer-link:
+    extends: {file: ../tests/cluster/faults/peer-link.yml, service: peer-link}
+    volumes:
+      - type: bind
+        source: ../tests/cluster/faults/peer-relay.mjs
+        target: /peer-relay.mjs
+        read_only: true
+        bind: {create_host_path: false}
+  takeover-store:
+    extends: {file: ../tests/cluster/faults/takeover-store.yml, service: takeover-store}
+    volumes:
+      - type: bind
+        source: ../tests/cluster/faults/takeover-store.mjs
+        target: /takeover-store.mjs
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../tests/cluster/storage
+        target: /storage
+        read_only: true
+        bind: {create_host_path: false}
+  node-1:
+    extends: {file: ../tests/cluster/faults/takeover-store.yml, service: node-1}
+    networks:
+      backend:
+        ipv4_address: 172.28.169.21
+  node-2:
+    extends: {file: ../tests/cluster/faults/takeover-store.yml, service: node-2}
+    networks:
+      backend:
+        ipv4_address: 172.28.169.22
+  node-3:
+    extends: {file: ../tests/cluster/faults/takeover-store.yml, service: node-3}
+    networks:
+      backend:
+        ipv4_address: 172.28.169.23
+networks:
+  backend:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.28.169.0/24
