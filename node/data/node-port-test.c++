@@ -2494,6 +2494,12 @@ static void activeRootTest() {
       {scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1}, stored.workerId, "Count", stored};
   auto forwarded = forwardedRootPins(runtime, owner, stored.workerId, "Count");
   KJ_REQUIRE(forwarded != nullptr && *forwarded == pins);
+  // A received actor issuing its own child call presents the loader
+  // identity. The next invocation still inherits the stored closure.
+  KJ_REQUIRE(matchesObjectCaller(source, *forwarded, source.loaderPin()));
+  auto otherActor = source.loaderPin();
+  otherActor.workerId = "red/work";
+  KJ_REQUIRE(!matchesObjectCaller(source, *forwarded, otherActor));
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, "red/work", "Count"));
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Other"));
   KJ_REQUIRE(matchesObjectCaller(source, pins, source.loaderPin()));

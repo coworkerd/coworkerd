@@ -3358,7 +3358,10 @@ public:
         static_cast<uint16_t>(parent.depth + 1), parent.childDeadline(now, leaseConfig.ttlMs), nullptr, false,
         parent.ingressServerId};
     allocation.requestLease = parent.requestLease;
-    if (database) allocation.workerSource = parent.workerSource;
+    // A live actor's namespace call belongs to the same admitted Worker
+    // as its budget debit. Keep its stored pins for nested bindings.
+    allocation.workerSource = parent.workerSource;
+    if (!database && parent.workerSource) allocation.pins = parent.pins;
     return allocation;
   }
 
@@ -11088,8 +11091,13 @@ public:
               expiresAtMonotonicMs, request.target.isDatabase() ? SubrequestKind::d1 : SubrequestKind::object);
           expiresAtMonotonicMs = allocation.expiresAtMonotonicMs;
           allocation.timing = timing;
+          request.allocation = std::move(allocation);
+        }
+        if (!server.perCallForTest() && (!actor || (request.allocation &&
+            request.allocation->workerSource && !request.target.isDatabase()))) {
+          const auto& allocation = *request.allocation;
           const VersionPin caller{workerId, versionId, contentHash, definitionHash};
-          if (!server.perCallForTest() && !(allocation.workerSource
+          if (!allocation.pins || !(allocation.workerSource
               ? coworkerd::data::matchesObjectCaller(*allocation.workerSource, *allocation.pins, caller)
               : server.pinMatches(allocation.pins, caller))) {
             auto reason = "Durable Object call: the calling version disagrees with its lease's version pins";
@@ -11099,7 +11107,6 @@ public:
                 "VERSION_PIN_MISMATCH", reason, expiresAtMonotonicMs));
             co_return;
           }
-          request.allocation = std::move(allocation);
         }
       } catch (const kj::Exception& error) {
         std::string reason = error.getDescription().cStr();
