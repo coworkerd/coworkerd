@@ -231,9 +231,10 @@ Quorum quorum(uint32_t members, std::optional<uint32_t> partners, std::optional<
   return result;
 }
 
-uint32_t answersNeeded(Quorum q) {
+uint32_t answersNeeded(Quorum q, uint32_t retired) {
   validate(q);
-  return q.partners ? q.partners - q.confirmations + 1 : 0;
+  require(retired <= q.partners);
+  return std::min(q.partners - q.confirmations + 1, q.partners - retired);
 }
 
 namespace {
@@ -544,19 +545,24 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
     co_return;
   }
 
-  result.required = answersNeeded({static_cast<uint32_t>(old.partners.size()), old.confirmations});
-  // A peer and the store can each answer for the same id. Race their
-  // evidence together so neither a stalled peer nor a stalled retirement
-  // read can block a sufficient set from the other sources.
+  const Quorum original{static_cast<uint32_t>(old.partners.size()), old.confirmations};
+  result.required = answersNeeded(original);
+  // A completed finish or a verified retirement resolves a pending id.
+  // Only non-retired partners outside pending have a vote, in either order.
   Ids pending(old.partners.begin(), old.partners.end());
   Ids peers = pending, lookups = pending;
   auto done = kj::newPromiseAndFulfiller<void>();
   auto report = [&](const std::string& id, bool complete, bool retirement) {
     if (retirement && complete && id == next.owner.nodeId) {
       result.status = Takeover::SUPERSEDED;
-    } else if (complete && pending.erase(id)) {
-      ++result.received;
-      // Both sources are now redundant, even below the threshold.
+    } else if (complete) {
+      if (retirement) {
+        result.retiredPartners.insert(id);
+        result.required = answersNeeded(original, static_cast<uint32_t>(result.retiredPartners.size()));
+      }
+      pending.erase(id);
+      result.received = original.partners - static_cast<uint32_t>(result.retiredPartners.size() + pending.size());
+      // A stalled counterpart need not hold up OPEN or WAITING.
       peers.erase(id);
       lookups.erase(id);
     } else {

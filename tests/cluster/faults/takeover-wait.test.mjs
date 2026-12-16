@@ -37,6 +37,33 @@ test('reject stale waiting evidence, writes during a wait and opening on timeout
   assert.throws(() => checkOpening({ ...resumed, bucket: opening.bucket }), /missing confirmed write/);
 });
 
+test('opening and both waiting views count only live finish answers', () => {
+  const partners = ['a', 'b', 'c'];
+  const subset = mask => partners.filter((_, i) => mask & (1 << i));
+  const successor = { ...candidate, owner: 'other-node' };
+  for (const confirmations of [1, 2, 3]) {
+    const term = { ...old, partners, confirmations };
+    for (let loss = 0; loss < 8; ++loss) {
+      const retired = subset(loss);
+      const requiredAnswers = Math.min(4 - confirmations, 3 - retired.length);
+      for (let replies = 0; replies < 8; ++replies) {
+        const completed = new Set(subset(replies));
+        const receivedAnswers = subset(replies & ~loss).length;
+        const attempt = { ...opening, candidate: successor, history: [term], retired,
+          answers: [...completed].map(node => ({ node, databases: [] })) };
+        if (receivedAnswers >= requiredAnswers) {
+          checkOpening(attempt);
+        } else {
+          assert.throws(() => checkOpening(attempt), /uncovered/);
+          const status = { ...view, requiredAnswers, receivedAnswers, missingPartners: subset(~(loss | replies)) };
+          checkWaiting({ ...waiting, old: term, candidate: successor, completed, retired, status,
+            response: { ...response, body: { ...response.body, ...status } } });
+        }
+      }
+    }
+  }
+});
+
 test('a recorded permanent loss is distinct from a missing reply', () => {
   const decision = { format: 7, nodeId: 'node-b', reason: 'lost disk', requestedBy: 'operator' };
   const record = { ...decision, unixMs: '12345' };

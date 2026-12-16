@@ -1652,7 +1652,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   //    (b2b) Item 30 exact scenario: A confirms an alarm through partner B and crashes!
   //          B performs permanent departure: leaving.c++ MUST publish partner due-now hints
   //          BEFORE uploading partner logs (and fail retirement if partner hint publish fails!),
-  //          then retire -> successor C sees retired B (empty answer), opens term 2 without
+  //          then retire -> successor C sees retired B (no partners left), opens term 2 without
   //          writing a takeover hint, and STILL finds B's partner due-now hint to wake the cold object!
   {
     SharedBucket bucket;
@@ -1683,7 +1683,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     KJ_REQUIRE(bucket.publishedPartnerHints.contains({NS_A, 1, 1, "cold-alarm-obj"}),
         "retired partner B must have published partner due-now hint before uploading/retiring (§11)");
 
-    // Successor C takes over: sees B retired (empty answer), opens term 2 with NO successor hint,
+    // Successor C takes over: sees B retired (no partners left), opens term 2 with NO successor hint,
     // and wakes cold-alarm-obj strictly from B's partner due-now hint in bucket.publishedPartnerHints!
     const auto term2OfC = makeTerm(SHARD_1, 2, NODE_C, {}, 0, "nonce-c2", 1);
     KJ_REQUIRE(bucket.createTermOnce(term2OfC));

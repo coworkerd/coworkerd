@@ -1106,12 +1106,12 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(successor.applyVerifiedRetirement(store, "node-2").wait(ws),
         "successor now verifies the delayed durable retirement record");
     auto waitAfterPersist = successor.waitingFor(shard);
-    check(waitAfterPersist.has_value() && waitAfterPersist->received == 1 &&
+    check(waitAfterPersist.has_value() && waitAfterPersist->required == 1 && waitAfterPersist->received == 0 &&
         waitAfterPersist->missing == std::vector<std::string>{"node-3"} &&
         !successor.readyToOpen(shard, 2) &&
         successor.checkRequest(shard).action == ShardRequestAction::WAIT_ERROR &&
         !successor.checkRequest(shard).writesAllowed,
-        "after persistence successor counts node-2 once and STILL refuses writes until node-3 answers");
+        "after persistence successor excludes node-2 and STILL refuses writes until node-3 answers");
     check(ownTracker.applyVerifiedRetirement(store, "node-2").wait(ws) &&
         ownTracker.selfRetired() &&
         ownTracker.checkRequest(ownedByTwo).action == ShardRequestAction::NOT_HELD &&
@@ -1132,7 +1132,7 @@ void testDelayedRetirementFencedPublicationAndActivation(kj::WaitScope& ws) {
     check(successor.applyVerifiedRetirement(store, "node-2").wait(ws),
         "re-polling verified retirement after retry succeeds idempotently");
     auto waitAfterRetry = successor.waitingFor(shard);
-    check(waitAfterRetry.has_value() && waitAfterRetry->received == 1 &&
+    check(waitAfterRetry.has_value() && waitAfterRetry->required == 1 && waitAfterRetry->received == 0 &&
         waitAfterRetry->missing == std::vector<std::string>{"node-3"} &&
         !successor.readyToOpen(shard, 2) &&
         successor.checkRequest(shard).action == ShardRequestAction::WAIT_ERROR &&
@@ -2352,6 +2352,48 @@ void verifyTrackerStatusMatches(const ShardWaitTracker& tracker,
   }
 }
 
+void testRetiredPartnerWait(kj::WaitScope& ws) {
+  const Shard shard{NS1, 7};
+  auto old = makeTerm(shard, 1, "lost", 1, {"a", "b", "c"}, 2);
+  FakeVoluntaryDepartureStore cleanDep;
+  FakeRetirementStore store;
+  for (std::string id : {"a", "b", "c"}) {
+    store.retiredRecords.emplace(id, Retirement{id, "lost", "ops", 500});
+  }
+  Takeover initial{Takeover::WAITING, 2, 1, 2, 0, {"a", "b", "c"}};
+  Takeover retired{Takeover::WAITING, 2, 1, 1, 0, {"a"}, {"b", "c"}};
+  expectInvalidArg([&] {
+    (void)waiting(old, Takeover{Takeover::WAITING, 2, 1, 2, 0, {"a", "b", "c"}, {"other"}});
+  }, "unrelated retirement cannot change the previous term");
+  for (bool fromRecovery : {false, true}) {
+    auto tracker = makeRecoveredTracker("successor", cleanDep, ws);
+    tracker.observeTakeover(old, initial);
+    check(tracker.recordPartnerAnswer(shard, 2, "b", true), "B answered before retirement");
+    if (fromRecovery) {
+      tracker.observeTakeover(old, retired);
+    } else {
+      for (auto id : {"b", "c", "b"}) {
+        check(tracker.applyVerifiedRetirement(store, id).wait(ws), "missing retirement");
+      }
+    }
+    tracker.observeTakeover(old, initial);
+    tracker.notePeerTimeoutOrLeaseExpiry(shard, "a");
+    check(!tracker.recordPartnerAnswer(shard, 2, "c", true) && !tracker.readyToOpen(shard, 2),
+        "timeout or late answer replaced A");
+    WaitingShard expected{shard, 2, 1, 1, 0, {"a"}};
+    verifyTrackerStatusMatches(tracker, {expected});
+    auto decision = tracker.checkRequest(shard);
+    check(decision.action == ShardRequestAction::WAIT_ERROR && decision.httpStatus == 503 &&
+        !decision.writesAllowed && decision.wait == expected && decision.errorJson == waitingError(expected),
+        "request must report only A missing, zero of one received");
+
+    check(tracker.applyVerifiedRetirement(store, "a").wait(ws) && tracker.readyToOpen(shard, 2) &&
+        !tracker.checkRequest(shard).writesAllowed, "last retirement bypassed OPEN");
+    verifyTrackerStatusMatches(tracker, {{shard, 2, 1, 0, 0, {}}});
+    check(tracker.markOpened(shard, 2), "all retired still waiting");
+  }
+}
+
 void testExhaustiveSchedules(kj::WaitScope& ws) {
   const Shard shardA{NS1, 1};
   const Shard shardB{NS1, 2};
@@ -2520,7 +2562,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           std::vector<std::string> missA;
           if (!n2Returned) missA.push_back("node-2");
           if (!n3RetiredDurable) missA.push_back("node-3");
-          WaitingShard expA{shardA, 3, 2, 2, (n2Returned ? 1u : 0u) + (n3RetiredDurable ? 1u : 0u), missA};
+          WaitingShard expA{shardA, 3, 2, n3RetiredDurable ? 1u : 2u, n2Returned ? 1u : 0u, missA};
           check(decA.action == ShardRequestAction::WAIT_ERROR && decA.httpStatus == 503 &&
               !decA.writesAllowed && decA.wait == expA, "shardA exact wait request decision");
           expectedWaits.push_back(expA);
@@ -2533,7 +2575,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           std::vector<std::string> missB;
           if (!n3RetiredDurable) missB.push_back("node-3");
           missB.push_back("node-4");
-          WaitingShard expB{shardB, 5, 4, 2, n3RetiredDurable ? 1u : 0u, missB};
+          WaitingShard expB{shardB, 5, 4, n3RetiredDurable ? 1u : 2u, 0, missB};
           check(decB.action == ShardRequestAction::WAIT_ERROR && decB.httpStatus == 503 &&
               !decB.writesAllowed && decB.wait == expB, "shardB exact wait request decision");
           check(!tracker.readyToOpen(shardB, 5), "retiring n3 never waives n4");
@@ -2719,7 +2761,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
           std::vector<std::string> missA;
           if (!n2Returned) missA.push_back("node-2");
           if (!n3Durable) missA.push_back("node-3");
-          WaitingShard expA{shardA, 3, 2, 2, (n2Returned ? 1u : 0u) + (n3Durable ? 1u : 0u), missA};
+          WaitingShard expA{shardA, 3, 2, n3Durable ? 1u : 2u, n2Returned ? 1u : 0u, missA};
           check(decA.action == ShardRequestAction::WAIT_ERROR && decA.httpStatus == 503 &&
               !decA.writesAllowed && decA.wait == expA,
               "sweep-2 shardA exact wait request decision");
@@ -2729,7 +2771,7 @@ void testExhaustiveSchedules(kj::WaitScope& ws) {
         std::vector<std::string> missB;
         if (!n3Durable) missB.push_back("node-3");
         missB.push_back("node-4");
-        WaitingShard expB{shardB, 5, 4, 2, n3Durable ? 1u : 0u, missB};
+        WaitingShard expB{shardB, 5, 4, n3Durable ? 1u : 2u, 0, missB};
         expectedWaits.push_back(expB);
         verifyTrackerStatusMatches(tracker, expectedWaits);
         auto decB = tracker.checkRequest(shardB);
@@ -3190,6 +3232,7 @@ int main() {
   testDelayedRetirementFencedPublicationAndActivation(ws);
   testVoluntaryRetirementRestartAndDeletedSettlement(ws);
   testTrackerRulesAndLifecycle(ws);
+  testRetiredPartnerWait(ws);
   testExhaustiveSchedules(ws);
   testObjectStoreIntegration(io);
 

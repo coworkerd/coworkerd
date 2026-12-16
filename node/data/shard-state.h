@@ -416,9 +416,8 @@ public:
       const std::string& holderNodeId);
   // Timeouts and membership expiries alone never waive an answer.
   void notePeerTimeoutOrLeaseExpiry(const Shard&, const std::string& nodeId);
-  // Verifies store.retired(nodeId) before counting nodeId once (naming no
-  // databases) only on waiting shards that await it. Stops the tracker if
-  // localNodeId itself is confirmed retired.
+  // Verify retirement before removing a partner and its answer or resolving
+  // a sole-holder wait. Stop the tracker on local retirement.
   kj::Promise<bool> applyVerifiedRetirement(RetirementStore&, std::string nodeId);
 
   bool readyToOpen(const Shard&, uint64_t candidateTerm) const;
@@ -451,6 +450,7 @@ private:
     WaitingShard snapshot() const;
     bool isHolder(std::string_view nodeId) const;
     bool countOnce(const std::string& nodeId);
+    void retire(const std::string& nodeId);
   };
   std::string localId;
   VoluntaryDepartureStore& departureStore;
