@@ -1,9 +1,10 @@
 # Installing and running Coworkerd
 
-> For release 0.6.4. The sections marked **0.7** describe the unreleased tenant storage contract.
+> For release 0.6.4. The sections marked **0.7** describe the unreleased tenant and Durable Object storage contracts.
 > Its entry points are still being connected. Keep the two versions' buckets and node directories separate.
 > Before a move, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
-> [usage export](#usage-retention-and-export-in-07) and [deployment checks](#checking-a-tenant-deployment-in-07).
+> [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
+> and [deployment checks](#checking-a-tenant-deployment-in-07).
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -1064,7 +1065,48 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 
 ## 6. Tenants and deployments
 
+### Durable Object storage in 0.7
+
+Use a fresh bucket and a separate writable stack directory per node. Follow the
+[0.7 permissions](#tenant-storage-permissions-in-07). Nodes also need access to
+shared shard records, alarms, facet registrations and database files under `do/`.
+Support conditional creation, complete listings with validators, conditional range
+reads, multipart upload including listing and abort, and cleanup. Keep list and write
+access to `alarm-wake/by-owner/` across owners. See the
+[store requirements](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md#12-what-the-store-must-do).
+
+**Size the disks for unuploaded writes.** Keep the original directory with its node ID.
+Leave space for SQLite databases, WAL files, owner and partner logs, and temporary files
+for recovery and publication. A cache eviction target cannot cap the space needed by
+active databases or an upload backlog. Disk exhaustion can prevent a first open or
+a write. Deleting a log can destroy the only confirmed copy.
+
+**Check the term before diagnosing a delay.** Inspect `durableLog.data` on the
+owner and successor with the [shard inspection tool](durable-objects.md#inspect-a-shard-without-opening-its-databases).
+With three nodes and the default two partners, one partner answer suffices for a write.
+After loss of the owner, both partners must finish the old term unless a release or
+permanent retirement changes the obligation. Each persists its refusal of further
+appends and completes the required uploads before answering. The successor must do
+this too if it was a partner. A timeout cannot substitute for a missing holder.
+A `503 DO_SHARD_WAITING` refusal means the request did not execute. A lost reply
+after a write can leave the outcome unknown. Use [an operation ID for safe retries](durable-objects.md#what-can-be-retried).
+
+**Plan bulk writes and recovery.** A commit must fit a single owner record
+(67,104,768 bytes by default) and an encoded small log (68 MiB including LTX overhead).
+Split a bulk import into smaller transactions when one transaction changes too many pages.
+CPU, memory, object and tenant limits also apply. The default owner upload interval is
+30 seconds. A partner missing coverage notices can upload after three intervals.
+Checkpoints and LTX snapshots run independently. See
+[storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
+
+A restarted process may reuse an image only at a verified position after discarding
+later changes. A machine restart requires rebuilding the image. Preserve the logs in
+either case. The segment settings, in-memory peer counts, recovery deadlines and
+timing measurements in the following 0.6.4 section do not describe 0.7 takeover.
+
 ### Durable Objects and local storage
+
+The rest of this section covers **0.6.4**. For 0.7 use [the term and LTX rules above](#durable-object-storage-in-07).
 
 `durableObjects.processes` defaults to `1` (`d0`), accepts `0`–`64`, and is independent of `processPool.count`. At `0` a node still receives and forwards object / database calls but acquires no shards. Its membership advertises that count. Durable slots run the threaded server on Linux with object-store membership. The same server runs Worker object calls and [HTTP SQL and D1](databases.md#threaded-database-capacity) on the shard owner. The durable settings below belong in the JSON configuration (`COWORKERD_CONFIG` uses that file directly).
 
