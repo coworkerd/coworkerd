@@ -11,7 +11,7 @@ namespace coworkerd::data {
 class NamespaceRevocations;
 struct NodeControl;
 
-DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>&, const DurableLog::ObjectIdentity&,
+kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
     uint64_t nodeEpoch, bool requireWriter);
 kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
     uint64_t nodeEpoch, std::string processId, uint64_t generation);

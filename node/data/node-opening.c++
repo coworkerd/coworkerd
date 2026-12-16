@@ -384,26 +384,34 @@ kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr
 }
 }  // namespace
 
-DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>& node,
-    const DurableLog::ObjectIdentity& target, uint64_t epoch, bool requireWriter) {
+kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl> node,
+    DurableLog::ObjectIdentity target, uint64_t epoch, bool requireWriter) {
   DurableLog::ObjectReady stale{false, 409, "DO_SHARD_EPOCH_MISMATCH", "the selected root is no longer held"};
+  // A held registration outlives any one tenant revision. Resolve
+  // the binding for this dispatch and check every local fence after
+  // the lookup, including on the final return from LOG.
+  if (!node->heldTerm({target.namespaceId, target.shard})) co_return stale;
+  auto resolved = co_await node->dispatch.resolve(target.namespaceId);
+  auto owner = std::get_if<catalog::NamespaceOwner>(&resolved);
   auto it = node->openings.find({target.namespaceId, target.shard});
-  if (it == node->openings.end() || !target.dataEpoch || !node->revocations) return stale;
+  if (it == node->openings.end() || !target.dataEpoch || !node->revocations) co_return stale;
   auto& held = *it->second;
   Database db{{target.namespaceId, target.objectId}, 0};
-  if (held.draining || held.term.number != target.shardEpoch || held.registration.tenantId != target.tenant ||
+  if (!owner || owner->registration != held.registration ||
+      !node->dispatch.alarm(*owner, held.winner.shard, held.term, db.object, target.tenant) ||
+      held.draining || held.term.number != target.shardEpoch || held.registration.tenantId != target.tenant ||
       held.winner.owner.nodeEpoch != epoch || !node->peers.ready(held.winner.owner) ||
-      node->revocations->isRevoked(held.winner.shard, held.term) || !held.cuts.owns(db, held.term)) return stale;
+      node->revocations->isRevoked(held.winner.shard, held.term) || !held.cuts.owns(db, held.term)) co_return stale;
   auto pin = held.writers.find({target.objectId, 0});
   if (pin == held.writers.end() || !pin->second->served->load()) {
-    if (requireWriter) return stale;
+    if (requireWriter) co_return stale;
   } else {
     auto& active = *pin->second;
-    if (active.opening->process.dataEpoch != target.dataEpoch || !active.current()) return stale;
+    if (active.opening->process.dataEpoch != target.dataEpoch || !active.current()) co_return stale;
     bool detached = active.opening->detached->load(std::memory_order_acquire);
-    if (detached ? requireWriter : !active.admission) return stale;
+    if (detached ? requireWriter : !active.admission) co_return stale;
   }
-  return {};
+  co_return DurableLog::ObjectReady{};
 }
 
 // An alarm may join an open already in progress, never a different
@@ -434,7 +442,7 @@ UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
 // share one cut, one local slot and one set of LOG-side accounts.
 kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> node,
     DurableLog::ObjectIdentity target, uint64_t epoch, std::string processId, uint64_t generation) {
-  auto check = checkRoot(node, target, epoch, false);
+  auto check = co_await checkRoot(node, target, epoch, false);
   if (!check.ready) co_return check;
   auto held = node->openings.at({target.namespaceId, target.shard});
   OpeningKey key{target.objectId, 0};
@@ -451,7 +459,7 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     std::shared_ptr<ProcessPin> previous;
     if (auto pin = held->writers.find(key); pin != held->writers.end()) {
       if (!pin->second->opening->detached->load(std::memory_order_acquire)) {
-        if (matches(pin->second->opening->process)) co_return checkRoot(node, target, epoch, true);
+        if (matches(pin->second->opening->process)) co_return co_await checkRoot(node, target, epoch, true);
         co_return busy;
       }
       previous = pin->second;
@@ -473,7 +481,7 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   } catch (kj::Exception&) {
     co_return DurableLog::ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "cannot install the selected database"};
   }
-  co_return checkRoot(node, target, epoch, true);
+  co_return co_await checkRoot(node, target, epoch, true);
 }
 
 uint64_t NodeControl::heldTerm(const Shard& shard) const {
@@ -924,15 +932,18 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");
   auto served = std::make_shared<bool>(false);
   auto attachment = std::make_shared<Attachment>();
-  auto current = [served, attachment, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
-      slot = std::weak_ptr(request.slot), selected = *owner, local = local, eligible = eligible,
-      shard = shard, db, term](bool admitting) {
+  auto heldSlot = [served, attachment, weak = std::weak_ptr(node), grant = std::weak_ptr(held),
+      slot = std::weak_ptr(request.slot), local = local, eligible = eligible, db, term](bool admitting) {
     auto control = weak.lock();
     auto open = grant.lock();
     auto active = slot.lock();
     return *served && control && open && (!admitting || (!open->draining && attachment->accepts())) && active &&
         control->peers.ready(local) && eligible() &&
-        open->cuts.owns(db, term) && active->openAndLeased(term) &&
+        open->cuts.owns(db, term) && active->openAndLeased(term);
+  };
+  auto current = [heldSlot, weak = std::weak_ptr(node), selected = *owner, shard = shard, db, term](bool admitting) {
+    auto control = weak.lock();
+    return control && heldSlot(admitting) &&
         control->dispatch.alarm(selected, shard, term, db.object, selected.registration.tenantId);
   };
   NodeImage image{staged, std::shared_ptr<ShardOpenings>(held, &held->cuts), *cut, held->winner,
@@ -1082,7 +1093,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   if (request.process) {
     pin = std::make_shared<ProcessPin>();
     pin->slot = request.slot;
-    pin->current = [current] { return current(true); };
+    pin->current = [heldSlot] { return heldSlot(true); };
     auto window = privateImage.window();
     pin->opening = std::make_shared<const WriterOpening>(WriterOpening{
         {node->peers.bucket(), local, node->peers.ticket(local)}, record, held->winner, *cut, staged,
