@@ -444,14 +444,14 @@ init() {
   done
   printf '[init] {"event":"storage","bucket":"%s","attempts":%d,"seconds":%d}\n' "$bucket" "$((attempt + 1))" "$((SECONDS - started))"
   printf '[init] %s\n' "$(grep -o '{"contract".*' "$SECRETS/init/.probe.log")"
-  # Nodes and the control plane start only on a bucket that holds the cluster's marker (cluster/format/1; a bucket
-  # without it may be a wrong one): written once, with empty indexes beside it, by the deploy identity.
+  # Keep the proposal across retries and restarts. A sent marker request
+  # may only be verified against the same id before the daemons start.
   local format=""
   started=$SECONDS
   until format=$(COWORKERD_STORAGE_ENDPOINT=$storage COWORKERD_STORAGE_BUCKET=$bucket \
         AWS_ACCESS_KEY_ID=$(credential "$SECRETS/apiserver/deploy.json" accessKey) \
         AWS_SECRET_ACCESS_KEY=$(credential "$SECRETS/apiserver/deploy.json" secretKey) \
-        coworkerd-apiserver tool init 2>"$SECRETS/init/.format.log"); do
+        coworkerd-apiserver tool init --setup-file "$SECRETS/init/bucket" 2>"$SECRETS/init/.format.log"); do
     if ((SECONDS - started > 120)); then cat "$SECRETS/init/.format.log" >&2; fail "the cluster's marker could not be written"; fi
     sleep 1
   done
