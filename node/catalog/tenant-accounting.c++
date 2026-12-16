@@ -1,6 +1,7 @@
 #include "tenant-accounting.h"
 
 #include "object-store.h"
+#include "state/usage-retention.h"
 
 #include <kj/debug.h>
 
@@ -235,9 +236,7 @@ TenantAccounting::TenantAccounting(AccountingSource& source, std::string node,
     uint64_t nowMs, uint32_t retentionHours, size_t dirtyLimit)
     : source(source), node(std::move(node)), dirtyLimit(dirtyLimit) {
   state::nodePrefix(this->node);
-  constexpr uint32_t maxHours = 31 * 24;
-  if (!retentionHours || retentionHours > maxHours) retentionHours = maxHours;
-  keepMs = uint64_t(retentionHours) * 3600000;
+  keepMs = uint64_t(state::effectiveUsageRetentionHours(retentionHours)) * 3600000;
   cutoff = source.sealedBefore(this->node);
   if (!cutoff.empty()) state::key(state::HourlyUsageKey{this->node, cutoff});
   if (nowMs > keepMs) cutoff = std::max(cutoff, usageHour(nowMs - keepMs));
