@@ -325,28 +325,23 @@ private:
   kj::Promise<void> removeFromManifest(Record record) override {
     auto& work = bind(record);
     KJ_REQUIRE(work.step == Step::PURGED, "namespace purge incomplete");
+    state::Manifest current{};
     if (record.tenantId == "default" && io.role != state::MemberFeatures::TOOL) {
-      // Maintenance may retire an already released id. A pending system
-      // mapping must wait for the tool, even after a complete data purge.
+      // Only the tool can edit a system mapping. The control plane
+      // can still finish publication of the tool's verified release.
       auto head = co_await tenants.read(record.tenantId);
-      if (head) {
-        auto released = [&](const auto& entries) {
-          for (const auto& [name, entry]: entries)
-            KJ_REQUIRE(entry.id != record.namespaceId, "system namespace still mapped");
-        };
-        released(head->databases);
-        for (const auto& [name, worker]: head->workers) released(worker.namespaces);
-      }
+      requireStorage(head && !mapping(*head, record), "system namespace still mapped");
+      current = std::move(*head);
     } else {
-      auto current = co_await confirm(tenants.removeAfterPurge(record, work.release), work.release);
-      if (repairRelease && !work.release) {
-        // Another stream can lose the hint or the change after committing
-        // the release. Republish the verified winner without a second edit.
-        requireStorage(current.revision && !mapping(current, record), "namespace release unconfirmed");
-        state::Change change;
-        state::ChangeKey position{};
-        co_await tenants.publishReceipt(current, change, position);
-      }
+      current = co_await confirm(tenants.removeAfterPurge(record, work.release), work.release);
+    }
+    if (repairRelease && !work.release) {
+      // Another stream can lose the hint or the change after committing
+      // the release. Republish the verified winner without a second edit.
+      requireStorage(current.revision && !mapping(current, record), "namespace release unconfirmed");
+      state::Change change;
+      state::ChangeKey position{};
+      co_await tenants.publishReceipt(current, change, position);
     }
     pending.reset();
   }

@@ -787,6 +787,61 @@ void cancelledOrphan(kj::WaitScope& wait) {
   }
 }
 
+// A tool alone edits the system manifest. The control plane can retire
+// the two records only after publishing the tool's verified release.
+void publishSystemRelease(kj::WaitScope& wait) {
+  Removal tool(wait, MemberFeatures::TOOL, DEFAULT_TENANT);
+  auto& o = tool.o;
+  const auto hint = key(ManifestKey{DEFAULT_TENANT, {}});
+  auto current = [&] { return decodeCurrentHint(CurrentHint::TENANT, o.data.at(hint)); };
+  auto published = [&] {
+    for (auto& [k, v]: o.data) {
+      if (!k.starts_with(changesPrefix())) continue;
+      auto change = decodeChange(v);
+      if (change && change->revisions == Cursor{{DEFAULT_TENANT, 3}}) return true;
+    }
+    return false;
+  };
+  auto remove = [&] { return tool.remove.removeNamespace(DEFAULT_TENANT, Record::DATABASE, db, 30); };
+  o.afterPut = [&](const auto& name) {
+    if (name == hint && current() == 3) {
+      o.data[hint] = encodeCurrentHint(CurrentHint::TENANT, 2);
+      failStorage("lost system release hint");
+    }
+  };
+  auto error = failed(wait, remove());
+  auto attempt = tenantWriteAttempt(error);
+  check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == DEFAULT_TENANT &&
+      attempt->revision == 3 && current() == 2 && !published(), "expected stale system hint");
+
+  auto local = o.local;
+  local.role = MemberFeatures::CONTROL_PLANE;
+  BucketWriter<Objects> api(o, o.marker, local, {"entry.test", {}, 60000, ManifestLimits{}.encodedBytes,
+      [] { return true; }, [](Record) -> kj::Promise<void> { co_return; }});
+  api.check().wait(wait);
+  BucketRemoval maintenance(api);
+  auto retire = [&] { return maintenance.retireNamespace({db, 30}, 10, 20, 30); };
+  failed(wait, retire());
+  check(o.data.contains(reg) && o.data.contains(mark) && current() == 2 && !published(),
+      "retired system id without its hint");
+  o.afterPut = {};
+  o.beforeCreate = [&](const auto& name) {
+    if (name.starts_with(changesPrefix()) && current() == 3) failStorage("lost system release change");
+  };
+  failed(wait, retire());
+  check(o.data.contains(reg) && o.data.contains(mark) && current() == 3 && !published(),
+      "retired system id without its change");
+  o.beforeCreate = {};
+  o.beforeDelete = [&](const auto& name) {
+    if (name == reg || name == mark) check(current() == 3 && published(), "retired before publication");
+  };
+  retire().wait(wait);
+  remove().wait(wait);
+  check(!o.data.contains(reg) && !o.data.contains(mark) && current() == 3 && published() &&
+      o.count("write " + key(ManifestKey{DEFAULT_TENANT, 3})) == 1 &&
+      !o.data.contains(key(ManifestKey{DEFAULT_TENANT, 4})), "missing publication or extra system edit");
+}
+
 void pendingSystemMapping(kj::WaitScope& wait) {
   Removal tool(wait, MemberFeatures::TOOL, DEFAULT_TENANT);
   auto& o = tool.o;
@@ -861,6 +916,7 @@ int main() try {
   independentRequests(wait);
   cancelledOrphan(wait);
   pendingSystemMapping(wait);
+  publishSystemRelease(wait);
   return 0;
 } catch (const std::exception& e) {
   std::cerr << e.what() << '\n';
