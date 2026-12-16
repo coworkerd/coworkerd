@@ -882,6 +882,30 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
   }
 }
 
+void sessionDemand(kj::WaitScope& wait, const state::Bucket& bucket) {
+  ControlPeers control(self.nodeId, bucket, []() -> kj::Promise<void> { return kj::READY_NOW; },
+      [](uint64_t epoch) { return epoch == self.nodeEpoch; });
+  KJ_REQUIRE(control.rotate(self.nodeEpoch));
+  control.written(control.prepare(self.nodeEpoch).wait(wait).value());
+  MemberTable view;
+  for (std::string id: {"owner", "a", "b", "c", "d", "e"})
+    view.members[id] = {id, id, "1", 1, "active", 0, 0, 1, id, 0, INTER_NODE_GENERATION};
+  view.members.at("e").state = "draining";
+  PeerRegistrations registrations;
+  registrations.update(view);
+  auto pair = registrations.pair("owner", "a");
+  const std::set<std::string> partners{"a", "b", "c"};
+  auto missing = [&] { return control.missing(self, view, partners, 3); };
+  KJ_REQUIRE(missing() == partners);
+  control.receive({{self, {"a", 1}, 7, true}, pair});
+  KJ_REQUIRE(!missing().contains("a") && !missing().contains("d"));
+  KJ_REQUIRE(control.missing(self, view, partners, 2) == (std::set<std::string>{"b", "c", "d"}));
+  control.receive({{self, {"a", 1}, 6, false}, pair});
+  KJ_REQUIRE(!missing().contains("a"));
+  control.receive({{self, {"a", 1}, 7, false}, pair});
+  KJ_REQUIRE(missing() == partners);
+}
+
 void processHello(kj::WaitScope& wait) {
   auto hello = little(1, 1) + little(123, 4) + little(11, 8) + little(5, 4) + little(7, 8);
   for (auto index: {0, 1, 13, 17, 24, 25}) {
@@ -2654,6 +2678,7 @@ void nodePortTest(std::string_view mode) {
   ObjectStore objects(config, network, timer);
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
   if (!bucket) {
+    sessionDemand(wait, expected);
     facetDispatch();
     databaseReadmission(wait);
     restoreAdmission(wait);

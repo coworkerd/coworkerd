@@ -592,6 +592,19 @@ uint64_t NodeControl::heldTerm(const Shard& shard) const {
   return held.term.number;
 }
 
+std::set<std::string> NodeControl::missingPeers(const Member& local, const MemberTable& view) const {
+  if (openings.empty() || !peers.ready(local)) return {};
+  std::set<std::string> partners;
+  size_t fewest = SIZE_MAX;
+  for (auto& [_, held]: openings) {
+    const auto& term = held->winner;
+    if (term.owner != local || held->restore || !heldTerm(term.shard)) continue;
+    fewest = std::min(fewest, term.partners.size());
+    partners.insert(term.partners.begin(), term.partners.end());
+  }
+  return peers.missing(local, view, partners, fewest);
+}
+
 void NodeControl::fenceOpening(const Shard& shard, uint64_t through) {
   auto it = openings.find({shard.namespaceId, shard.number});
   if (it == openings.end() || it->second->term.number > through) return;
@@ -599,6 +612,7 @@ void NodeControl::fenceOpening(const Shard& shard, uint64_t through) {
   held.release();
   dispatch.release(shard, held.term);  // Revokes the term before releasing the pin.
   openings.erase(it);
+  port.refreshDataPeers();
 }
 
 void NodeControl::releaseOpenings() {
@@ -613,6 +627,7 @@ void NodeControl::releaseOpenings() {
     dispatch.release(held->winner.shard, held->term);
   }
   openings.clear();
+  port.refreshDataPeers();
 }
 
 bool NodeControl::rotate(uint64_t epoch) {
@@ -777,6 +792,7 @@ kj::Promise<Takeover> NodePartners::change() {
     held->partners.reset();
     grant->node->dispatch.release(original.shard, prior);
     links.adopted(held->winner);
+    grant->node->port.refreshDataPeers();
   };
   if (!authorized() || !co_await grant->adopt(term, authorized, install))
     result.status = Takeover::SUPERSEDED;
@@ -793,6 +809,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
   held->restore = restore;
   held->returningFrom = returningFrom;
   node->priorWriters.erase({shard.namespaceId, shard.number});
+  node->port.refreshDataPeers();
 }
 
 kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
@@ -820,6 +837,7 @@ void NodeGrant::release(Term term) {
   if (it != node->openings.end() && it->second->term == term && it->second->winner.owner == local) {
     it->second->release();
     node->openings.erase(it);
+    node->port.refreshDataPeers();
   }
   node->dispatch.release(shard, term);
 }

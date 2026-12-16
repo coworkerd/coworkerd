@@ -180,6 +180,7 @@ void LogSide::bindSessions(data::SessionStart start) {
     dataSessions = peers->dataSessions(start, [this](data::SessionEvent update) {
       shared.toControl->send([](DurableLogPort& port, data::SessionEvent update) {
         port.dataControl->peers.receive(std::move(update));
+        port.refreshDataPeers();
       }, std::move(update));
     });
   }

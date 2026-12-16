@@ -123,6 +123,7 @@ public:
   void setMembers(const MemberTable& members) {
     table.set({members, registrations.update(members)});
     if (dataControl) dataControl->peers.membersChanged();
+    refreshDataPeers();
   }
 
   // The node has applied another state of the catalog. What is asked after this is judged by it.
@@ -142,6 +143,7 @@ public:
   // (DurableLogPeers). The control loop signs and judges their handshakes.
 
   std::optional<data::PeerIdentity> dataPeer(const std::string& node) const;
+  void refreshDataPeers();
 
   // ---- The objects ----
   // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
@@ -332,6 +334,8 @@ private:
   LoopEnd<DurableLogPort> end;
   kj::Promise<void> watching;
   std::thread thread;
+  kj::Promise<void> contactDataPeer(data::Member local, std::string id);
+  std::map<std::string, kj::Promise<void>> contacting;
 };
 
 // The log's side: the log, what it needs of its own loop, and what the control loop holds of it.

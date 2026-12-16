@@ -216,7 +216,28 @@ std::optional<data::PeerIdentity> DurableLogPort::dataPeer(const std::string& id
   return peer;
 }
 
+void DurableLogPort::refreshDataPeers() {
+  if (!writerChannels || !dataControl) return;
+  auto& shards = dataControl->shards;
+  data::Member local{nodeId, shards.ownEpoch()};
+  if (!shards.eligible() || !dataControl->peers.ready(local)) {
+    contacting.clear();
+    return;
+  }
+  auto needed = dataControl->missingPeers(local, shards.membership);
+  std::erase_if(contacting, [&](const auto& entry) { return !needed.contains(entry.first); });
+  for (auto& id: needed) {
+    if (!contacting.contains(id))
+      contacting.emplace(id, contactDataPeer(local, id).eagerlyEvaluate(nullptr));
+  }
+}
+
 namespace {
+struct Contact {
+  data::Member local;
+  data::PeerIdentity peer;
+  data::TransferGate gate;
+};
 struct StopTarget {
   data::Member local, owner;
   data::PeerIdentity peer;
@@ -225,6 +246,31 @@ struct StopTarget {
 };
 }  // namespace
 template <> inline constexpr bool crossesLoops<StopTarget> = plainStruct<StopTarget>;
+template <> inline constexpr bool crossesLoops<Contact> = plainStruct<Contact>;
+
+// CONTROL owns one attempt per missing peer, shared across serving shards.
+// Only the session pool's ordered up/down events change reachability.
+kj::Promise<void> DurableLogPort::contactDataPeer(data::Member local, std::string id) {
+  auto ticket = dataControl->peers.ticket(local);
+  while (!ticket.expired() && dataControl->peers.ready(local)) {
+    try {
+      if (auto peer = dataPeer(id)) {
+        auto attempt = std::make_shared<const uint8_t>(0);
+        data::TransferGate gate{ticket, registrations.pair(local.nodeId, id), attempt};
+        co_await end.ask<void>(shared.toLog, [](LogSide& side, Contact target) -> kj::Promise<void> {
+          KJ_REQUIRE(target.gate.current() && side.dataSessions && side.dataStart.local == target.local &&
+              side.log.holdsDataEpoch(target.local.nodeEpoch), "expired peer dial");
+          auto session = co_await side.dataSessions->connect(std::move(target.peer));
+          KJ_REQUIRE(target.gate.current() && session.current());
+        }, Contact{local, std::move(*peer), gate});
+      }
+    } catch (const kj::Exception&) {
+      // A dial failure grants no authority. A later attempt must look
+      // up the current registration again, even for the same node id.
+    }
+    co_await timer.afterDelay(kj::SECONDS);
+  }
+}
 
 kj::Promise<void> DurableLogPort::notifyOwner(
     data::Member local, data::Member owner, std::optional<uint64_t> restartBy) {
