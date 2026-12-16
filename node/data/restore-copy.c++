@@ -130,7 +130,7 @@ struct Attempt {
   // The first file carries the time at which this restore writes it, not
   // the source commit's time (decision 131).
   kj::Promise<void> finishCopy(Grant grant, const RestoreImage& image) {
-    bool finished = co_await copy.finish(r.target, grant, image, wallClockMs());
+    bool finished = co_await copy.finish(r.target, grant, image, std::move(wallClockMs));
     KJ_REQUIRE(finished, "restore attempt superseded");
   }
 
