@@ -76,7 +76,11 @@ struct Fixture {
         o.seed(winner);
       }
       TrialResult result{"private member details"};
-      if (reject) result.refusal = TenantRefusal{422, "LOAD_FAILED", "trial refused"};
+      if (reject) {
+        result.refusal = TenantRefusal{422, "LOAD_FAILED", "trial refused"};
+        result.category = "COMPATIBILITY_FLAG";
+        result.message = "module \"sample\" needs a flag";
+      }
       co_return result;
     }).wait(wait);
   }
@@ -327,6 +331,12 @@ void failure(kj::WaitScope& wait) {
     if (kind == "lost") { f.o.failHint = 2; status = 503; }
     auto result = f.send(wait, request);
     check(result.status == status, "wrong refusal");
+    if (kind == "reject") {
+      check(result.body == R"({"code":"LOAD_FAILED","reason":"trial refused","category":"COMPATIBILITY_FLAG","message":"module \"sample\" needs a flag"})",
+          "load diagnostic lost or exposed private details");
+      TrialResult unavailable{"private", TenantRefusal{503, "TRIAL_UNAVAILABLE", "no node"}, "UNAVAILABLE", "private"};
+      check(trialFailure(unavailable).body.empty(), "forwarded an unavailable member's diagnostic");
+    }
     if (kind == "lost") {
       check(result.code == "DEPLOYMENT_OUTCOME_UNKNOWN" && result.body.find(R"("attemptedRevision":"2")") !=
           std::string::npos && f.trials == 1 && !f.o.data.contains(key(ManifestKey{"a", 3})), "lost revision replayed");

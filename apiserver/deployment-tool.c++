@@ -411,7 +411,7 @@ struct TenantTrials {
   const state::Manifest& edit;
   state::ManifestLimits limits;
   const std::function<bool()>& admitted;
-  std::optional<control::TenantRefusal>& refusal;
+  control::TrialResult& result;
 
   void checkAdmission() const {
     requireStorage(admitted && admitted(), "control admission expired during trial");
@@ -566,7 +566,7 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
   if (tenant) tenant->checkAdmission();
   auto fail = [&](const std::string& reason, const std::string& record, bool rejected = false) {
     if (tenant) {
-      tenant->refusal = rejected
+      tenant->result.refusal = rejected
           ? control::TenantRefusal{422, "LOAD_FAILED", "node rejected the proposed Worker"}
           : control::TenantRefusal{503, "TRIAL_UNAVAILABLE", "no node could try the proposed Worker"};
     }
@@ -651,6 +651,10 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
           : "the trial node could not run the trial load of " + label + " (" + problems + "); nothing flipped", record);
     }
     if (!decided.ok) {
+      if (tenant) {
+        tenant->result.category = decided.category;
+        tenant->result.message = decided.message;
+      }
       fail("trial load of " + label + " failed on node " + decided.serverId + ": " + decided.category + ": " + decided.message +
           "; nothing flipped (the version was not published: it does not load)", record, true);
     }
@@ -1138,7 +1142,7 @@ kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
   TrialResult result;
   try {
     co_await runTrials(service.timer, transport, "activate", input,
-        TenantTrials{base, proposed, limits, service.admitted, result.refusal}, plan, options, report, failure);
+        TenantTrials{base, proposed, limits, service.admitted, result}, plan, options, report, failure);
   } catch (const kj::Exception&) {
     if (!result.refusal) throw;
     result.record = failure.str();
