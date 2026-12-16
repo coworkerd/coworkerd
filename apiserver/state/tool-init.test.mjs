@@ -602,7 +602,7 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
       assert.equal(response.status, 200);
       return response.json();
     };
-    await create(url + 'tenants', { id: tenant });
+    await create(url + 'tenants', { id: tenant, defaultLimits: { cpuMs: 700 } });
     const { credential } = await create(base + '/credentials', {});
     const bytes = Buffer.from('file of ' + tenant);
     const prefix = '/' + tenant + '/app';
@@ -631,6 +631,12 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
     assert.equal(result.activated, true);
     assert.equal(result.revision, '2');
     assert.ok(result.change.writer);
+    if (tenant === 'routes') {
+      const patched = await fetch(base + '/workers/app', { method: 'PATCH',
+        headers: { authorization: 'Bearer ' + credential }, body: JSON.stringify({ limits: { cpuMs: 1000 } }),
+        signal: AbortSignal.timeout(5000) });
+      assert.equal(patched.status, 200);
+    }
   }
 
   // Keep the node's Unix socket addresses short even with a long TMPDIR.
@@ -669,7 +675,22 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
           headers: { authorization: 'Bearer ' + admin }, signal: AbortSignal.timeout(3000),
         });
         assert.equal(result.status, 200);
-        const { deployment } = await result.json();
+        const { deployment, tenants: { tenants: summaries } } = await result.json();
+        for (const id of tenants) {
+          if (!loaded.includes(id)) {
+            assert.equal(summaries[id], undefined, 'a cold tenant appeared in Worker status');
+            continue;
+          }
+          const { workers, validWorkers, workerLimits } = summaries[id];
+          assert.equal(workers, 1);
+          assert.equal(validWorkers, 1);
+          assert.equal(workerLimits.length, 1);
+          const [row] = workerLimits;
+          assert.equal(row.workerId, id + '/app');
+          assert.equal(row.source, id === 'routes' ? 'worker' : 'tenant');
+          assert.equal(row.applied.cpuMs, id === 'routes' ? 1000 : 700);
+          assert.equal(row.named.cpuMs, row.applied.cpuMs);
+        }
         assert.equal(deployment.coverage, 'loaded');
         assert.deepEqual(deployment.residentTenants.sort(), [...loaded].sort());
       };

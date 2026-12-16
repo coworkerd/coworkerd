@@ -1425,26 +1425,28 @@ public:
   std::string tenantsJson() const {
     struct Summary { size_t workers = 0, valid = 0; std::vector<std::string> limits; };
     std::map<std::string, Summary> summary;
-    for (const auto& [id, worker] : desiredState.state().workers()) {
+    auto add = [&](const std::string& id, const coworkerd::WorkerLimits& own, bool valid) {
       auto& entry = summary[coworkerd::tenantOf(id)];
       ++entry.workers;
-      if (worker.valid) ++entry.valid;
-      const auto* record = tenants ? tenants->tenant(coworkerd::tenantOf(id)) : nullptr;
+      if (valid) ++entry.valid;
+      if (entry.limits.size() >= 256) return;
       const auto named = namedLimits(id);
-      coworkerd::WorkerLimits effective{runtime.cpuLimitMs(), runtime.memoryLimitMiB()};
-      std::string source = "node";
-      if (record && record->defaultLimits.cpuMs) { effective.cpuMs = record->defaultLimits.cpuMs; source = "tenant"; }
-      if (record && record->defaultLimits.memoryMiB) { effective.memoryMiB = record->defaultLimits.memoryMiB; source = "tenant"; }
-      if (worker.limits.cpuMs) { effective.cpuMs = worker.limits.cpuMs; source = "worker"; }
-      if (worker.limits.memoryMiB) { effective.memoryMiB = worker.limits.memoryMiB; source = "worker"; }
-      // `applied` is what the processes run this Worker under, which is what it names: the pool
-      // resolves the same way (ProcessPool::effectiveLimits), and a value neither the Worker nor its tenant
-      // names is this node's.
+      if (!named.cpuMs && !named.memoryMiB) return;
+      const auto source = own.cpuMs || own.memoryMiB ? "worker" : "tenant";
+      const coworkerd::WorkerLimits effective{named.cpuMs ? named.cpuMs : runtime.cpuLimitMs(),
+          named.memoryMiB ? named.memoryMiB : runtime.memoryLimitMiB()};
+      // The pool applies the ordinary CPU ceiling to the installed limits.
       const auto applied = runtime.effectiveLimits(id);
-      if (source != "node" && entry.limits.size() < 256)
-        entry.limits.push_back("{\"workerId\":\"" + jsonEscape(id) + "\",\"named\":" + coworkerd::workerLimitsJson(effective) +
-            ",\"source\":\"" + source + "\",\"applied\":" + coworkerd::workerLimitsJson(applied) +
-            ",\"namedByWorkerOrTenant\":" + coworkerd::workerLimitsJson(named) + "}");
+      entry.limits.push_back(R"({"workerId":")" + jsonEscape(id) + R"(","named":)" + coworkerd::workerLimitsJson(effective) +
+          R"(,"source":")" + source + R"(","applied":)" + coworkerd::workerLimitsJson(applied) +
+          R"(,"namedByWorkerOrTenant":)" + coworkerd::workerLimitsJson(named) + "}");
+    };
+    if (tenantCatalog) {
+      tenantCatalog->installedRuntime().visitActiveWorkers([&](const auto& id, const auto& limits) {
+        add(id, limits, true);
+      });
+    } else {
+      for (const auto& [id, worker]: desiredState.state().workers()) add(id, worker.limits, worker.valid);
     }
     std::string out = "{\"view\":" + (tenants ? tenants->json() : std::string("null")) + ",\"tenants\":{";
     size_t index = 0;
