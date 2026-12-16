@@ -31,6 +31,11 @@ struct Removal {
   }
 };
 
+std::string snapshot(const std::string& id) {
+  const data::Database actor{{id, databaseRootId(id)}, 0};
+  return data::key(data::FileKey{actor, {data::File::SNAPSHOT, 1, 3, {1, 1}}});
+}
+
 void recoverMapping(kj::WaitScope& wait) {
   for (auto target: {database, worker}) {
     Removal r(wait);
@@ -82,6 +87,47 @@ void attemptedRevision(kj::WaitScope& wait) {
     }
   }
 
+  {
+    Removal r(wait);
+    auto& o = r.o;
+    auto proposal = key(ManifestKey{"a", 2});
+    o.beforeCreate = [&](auto k) { if (k == proposal) loseWrite(); };
+    failed(wait, deleteNamespace(r.rig.names, database, 30));
+    o.beforeRead = [](auto k) {
+      if (k == key(TenantIdKey{"a", false})) failStorage("registration interrupted");
+    };
+    auto error = failed(wait, deleteNamespace(r.rig.names, database, 30));
+    auto attempt = tenantWriteAttempt(error);
+    check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == "a" &&
+        attempt->revision == 2 && o.count("write " + proposal) == 1, "forgot unresolved attempt");
+  }
+
+  {
+    Removal r(wait);
+    auto& o = r.o;
+    auto m = o.revision(1);
+    m.hostnames["site.test"] = {"01", 1};
+    o.seed(m);
+    m.tenantId = "b";
+    m.hostnames["site.test"] = {"1", 1};
+    m.databases.clear();
+    m.workers.clear();
+    o.seed(m);
+    o.data[key(TenantIdKey{"b", false})] = encodeRegistration(TenantRegistration{"b", 1});
+    o.data[key(HostnameKey{"site.test", 1})] = encodeClaim({"site.test", "b", "1", 1});
+    auto repair = key(ManifestKey{"a", 2});
+    o.afterCreate = [&](auto name) {
+      if (name != repair) return;
+      o.beforeHead = [&](auto k) { if (k == repair) failStorage("lost repair read-back"); };
+      loseWrite();
+    };
+    auto error = failed(wait, r.remove.removeNamespace("a", Record::DATABASE, db));
+    auto attempt = tenantWriteAttempt(error);
+    check(isWriteOutcomeUnknown(error) && attempt && attempt->tenantId == "a" && attempt->revision == 2 &&
+        o.revision(2).hostnames.empty() && o.revision(2).databases.at("db").status == "active" &&
+        !o.data.contains(mark), "lost hostname repair attempt");
+  }
+
   Removal r(wait);
   r.o.beforeCreate = [](auto k) { if (k == mark) loseWrite(); };
   auto error = failed(wait, r.remove.removeNamespace("a", Record::DATABASE, db));
@@ -99,7 +145,7 @@ bool announced(const Objects& o, const std::string& id) {
 }
 
 void quotaAfterPurge(kj::WaitScope& wait) {
-  for (bool lost: {false, true}) {
+  for (unsigned path: {0, 1, 2}) {
     Removal r(wait);
     auto& o = r.o;
     auto full = o.revision(1);
@@ -109,6 +155,7 @@ void quotaAfterPurge(kj::WaitScope& wait) {
     const data::Database actor{{cls, other}, 0};
     const auto bytes = data::key(data::FileKey{actor, {data::File::SNAPSHOT, 1, 3, {1, 1}}});
     const auto part = data::key(data::FileKey{actor, {data::File::SMALL_LOG, 4, 4, {1, 1}}});
+    o.data[snapshot(db)] = "neighbor";
     o.data[bytes] = "stored";
     o.uploads[part] = "part";
     RestoreReservations reservations(r.rig.names.tenants, r.rig.names);
@@ -144,12 +191,24 @@ void quotaAfterPurge(kj::WaitScope& wait) {
         !o.data.contains(key(ManifestKey{"a", 3})), "quota returned before purge");
 
     o.failDelete = false;
-    if (lost) {
+    if (path) {
       o.failHint = 3;
       auto error = failed(wait, r.remove.resumeNamespace(cls));
       check(isWriteOutcomeUnknown(error) && decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 2,
           "expected lost release with stale hint");
       o.failHint = 0;
+      if (path == 2) {
+        r.remove.removeNamespace("a", Record::CLASS, cls).wait(wait);
+        bool published = false;
+        for (auto& [k, v]: o.data) {
+          if (!k.starts_with(changesPrefix())) continue;
+          auto change = decodeChange(v);
+          if (change && change->revisions == Cursor{{"a", 3}}) published = true;
+        }
+        check(published && decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 3 &&
+            o.count("write " + key(ManifestKey{"a", 3})) == 1 &&
+            !o.data.contains(key(ManifestKey{"a", 4})), "retry lost release publication");
+      }
     } else {
       r.remove.resumeNamespace(cls).wait(wait);
       auto release = o.revision(3);
@@ -160,7 +219,7 @@ void quotaAfterPurge(kj::WaitScope& wait) {
     // lost publication. Only removal of this id frees the occupied slot.
     auto observed = r.rig.names.tenants.read("a").wait(wait);
     check(observed && observed->revision == 3 && observed->workers.at("worker").namespaces.empty() &&
-        observed->databases == full.databases && !o.data.contains(bytes) && o.data.contains(prefix + "data"),
+        observed->databases == full.databases && !o.data.contains(bytes) && o.data.contains(snapshot(db)),
         "release lost a neighbor or left the class charged");
     auto copy = reserve().wait(wait);
     check(selected == 1 && !copy.active && copy.reservation.target.object.namespaceId != cls &&
@@ -195,6 +254,22 @@ void scopedRecovery(kj::WaitScope& wait) {
   check(!o.data.contains(key(NamespaceKey{fresh, true})) && !o.count("stop " + fresh) &&
       r.api.read("a").wait(wait) == replacement, "retried by name");
 
+  {
+    Removal tool(wait, MemberFeatures::TOOL);
+    auto& o = tool.o;
+    auto item = key(CredentialKey{"a", std::string(16, '1'), false});
+    o.data[item] = "fixture";
+    auto before = o.data;
+    auto calls = o.events.size();
+    failed(wait, kj::evalNow([&] { return tool.remove.removeTenant("a"); }));
+    check(o.data == before && calls == o.events.size(), "tool touched live tenant");
+    o.data[dead] = encodeDeletion(TenantDeletion{"a", 20});
+    o.data[item] = "late";
+    before = o.data;
+    failed(wait, kj::evalNow([&] { return tool.remove.resumeTenant("a"); }));
+    check(o.data == before && calls == o.events.size(), "tool touched late credentials");
+  }
+
   for (auto role: {MemberFeatures::CONTROL_PLANE, MemberFeatures::TOOL}) {
     Removal system(wait, role, DEFAULT_TENANT);
     auto& store = system.o;
@@ -219,8 +294,8 @@ void scopedRecovery(kj::WaitScope& wait) {
 void tenantCleanup(kj::WaitScope& wait) {
   Removal r(wait);
   auto& o = r.o;
-  auto credential = credentialsPrefix("a") + "unknown";
-  auto neighbor = credentialsPrefix("aa") + "unknown";
+  auto credential = key(CredentialKey{"a", std::string(16, '1'), false});
+  auto neighbor = key(CredentialKey{"aa", std::string(16, '1'), false});
   auto late = key(ManifestKey{"a", 1});
   auto original = o.data.at(late);
   o.data[credential] = o.data[neighbor] = "record";
@@ -258,7 +333,7 @@ void tenantCleanup(kj::WaitScope& wait) {
   auto orphanMark = key(NamespaceKey{other, true});
   check(!o.data.contains(orphanMark) && !o.data.contains(credential) && !o.data.contains(late) &&
       o.data.at(dead) == first && o.data.contains(neighbor), "late cleanup touched an empty orphan or neighbor");
-  o.uploads[dataPrefix(other) + "late"] = "unfinished";
+  o.uploads[snapshot(other)] = "unfinished";
   restarted.resumeNamespace(other).wait(wait);
   check(o.data.contains(orphanMark) && o.uploads.empty() && o.count("stop " + other) == 1 &&
       !o.data.contains(directory), "lost late upload without a live manifest");
@@ -268,7 +343,7 @@ void retirement(kj::WaitScope& wait) {
   Removal r(wait);
   auto& o = r.o;
   r.remove.removeNamespace("a", Record::DATABASE, db, 30).wait(wait);
-  auto late = prefix + "late";
+  auto late = snapshot(db);
   o.data[late] = "late";
   auto retire = [&] { return r.remove.retireNamespace({db, 30}, 1000, 1000, 1000); };
   o.date = 4999;
@@ -290,7 +365,8 @@ void retirement(kj::WaitScope& wait) {
 struct Checks final: OrphanChecks {
   Removal& r;
   explicit Checks(Removal& r): r(r) {}
-  uint64_t monotonicMs() const override { return 10; }
+  uint64_t clock = 10;
+  uint64_t monotonicMs() const override { return clock; }
   uint64_t nowUnixMs() const override { return 30; }
   kj::Promise<NamespaceBase> current(std::string tenant) override {
     auto head = co_await r.api.read(tenant);
@@ -305,6 +381,87 @@ struct Checks final: OrphanChecks {
     co_return id == db || id == cls;
   }
 };
+
+void dispatchWindow(kj::WaitScope& wait) {
+  for (bool retire: {false, true}) {
+    Removal r(wait);
+    Checks checks(r);
+    auto& o = r.o;
+    auto name = key(NamespaceKey{other, true});
+    auto registration = key(NamespaceKey{other, false});
+    o.add({other, "a", Record::DATABASE, 1024, 1});
+    OrphanSweep x(other), y(other);
+    BucketRemoval another(r.api);
+    check(!r.remove.runOrphan(other, x, checks, 100, 10).wait(wait) &&
+        !another.runOrphan(other, y, checks, 100, 10).wait(wait), "missing first observation");
+    auto m = o.revision(1);
+    m.revision = 2;
+    o.seed(m);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    unsigned checksMade = 0;
+    o.onUploads = [&] {
+      if (++checksMade == 1) o.checkingFeatures = &gate.promise;
+    };
+    auto attempt = r.remove.runOrphan(other, x, checks, 100, 10);
+    check(!attempt.poll(wait) && !o.checkingFeatures && checksMade == 1 && !o.data.contains(name),
+        "did not suspend the final writer check");
+    if (retire) {
+      check(another.runOrphan(other, y, checks, 100, 10).wait(wait), "concurrent purge failed");
+      another.retireNamespace({other, 30}, 10, 20, 30).wait(wait);
+      check(!o.data.contains(name) && !o.data.contains(registration), "second writer did not retire");
+    } else {
+      o.uploads[snapshot(other)] = "late";
+    }
+    checks.clock += 11;
+    gate.fulfiller->fulfill();
+    check(!attempt.wait(wait) && !o.data.contains(name) && !r.remove.pendingNamespace() &&
+        o.count("write " + name) == unsigned(retire) &&
+        (retire || (checksMade == 2 && o.uploads.contains(snapshot(other)))),
+        "expired sweep dispatched a stale mark");
+  }
+}
+
+void lateOrphanRelease(kj::WaitScope& wait) {
+  Removal r(wait);
+  Checks checks(r);
+  auto& o = r.o;
+  o.add({other, "a", Record::DATABASE, 1024, 1});
+  OrphanSweep sweep(other);
+  {
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    o.checkingFeatures = &gate.promise;
+    auto interrupted = r.remove.runOrphan(other, sweep, checks, 100, 10);
+    check(!interrupted.poll(wait) && !o.checkingFeatures && r.remove.pendingNamespace() == other,
+        "lost candidate before the first read");
+  }
+  auto m = o.revision(1);
+  m.revision = 2;
+  m.databases["added"] = {{other, 2, "active", 1024}, {}};
+  o.seed(m);
+  r.stop = [](Record) -> kj::Promise<void> { failStorage("interrupted after mark"); };
+  failed(wait, r.remove.removeNamespace("a", Record::DATABASE, other, 30));
+  r.stop = {};
+  auto release = key(ManifestKey{"a", 4});
+  o.afterCreate = [&](auto name) {
+    if (name != release) return;
+    auto released = o.revision(4);
+    for (auto revision: {5, 6}) {
+      released.revision = revision;
+      o.seed(released);
+    }
+    o.data.erase(name);
+  };
+  auto error = failed(wait, r.remove.resumePending());
+  auto attempt = tenantWriteAttempt(error);
+  check(isWriteOutcomeUnknown(error) && attempt && attempt->revision == 4 &&
+      r.remove.pendingNamespace() == other && !o.revision(6).databases.contains("added"),
+      "late release was not terminal");
+  r.remove.resumePending().wait(wait);
+  check(!r.remove.pendingNamespace() && o.count("write " + release) == 1 &&
+      !o.data.contains(key(ManifestKey{"a", 7})), "replayed the late release");
+  OrphanSweep next(db);
+  check(!r.remove.runOrphan(db, next, checks, 100, 10).wait(wait), "lost the next sweep");
+}
 
 void interruptedOrphan(kj::WaitScope& wait) {
   for (bool retired: {false, true}) {
@@ -368,6 +525,97 @@ void interruptedOrphan(kj::WaitScope& wait) {
   }
 }
 
+void prunedNotice(kj::EventLoop& loop, kj::WaitScope& wait) {
+  bool cancelled = false;
+  for (unsigned turns = 0; turns <= 16; ++turns) {
+    Removal r(wait);
+    auto& o = r.o;
+    Checks checks(r);
+    o.add({other, "a", Record::DATABASE, 1024, 1});
+    OrphanSweep x(other);
+    auto run = [&] { return r.remove.runOrphan(other, x, checks, 100, 10); };
+    check(!run().wait(wait), "premature orphan mark");
+    auto a = o.revision(1);
+    a.revision = 2;
+    o.seed(a);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    o.publishing = &gate.promise;
+    {
+      auto purge = run();
+      check(!purge.poll(wait) && !o.publishing, "orphan notice not suspended");
+      gate.fulfiller->fulfill();
+      loop.run(turns);
+    }
+    if (!r.remove.pendingNamespace() || o.count("stop " + other)) continue;
+    std::string notice;
+    for (auto& [k, v]: o.data) if (k.starts_with(changesPrefix())) notice = k;
+    check(!notice.empty(), "no orphan notice");
+    o.data.erase(notice);
+    auto reads = o.count("get " + notice);
+    r.remove.resumePending().wait(wait);
+    r.remove.resumePending().wait(wait);
+    if (o.count("write " + notice) != 1 || o.count("get " + notice) != reads) continue;
+    check(!r.remove.pendingNamespace() && o.count("stop " + other) == 1,
+        "cancelled delivery prevented purge");
+    const std::string second(64, 'f');
+    a.tenantId = "b";
+    a.revision = 1;
+    a.databases.clear();
+    a.workers.clear();
+    o.data[key(TenantIdKey{"b", false})] = encodeRegistration(TenantRegistration{"b", 1});
+    o.seed(a);
+    o.add({second, "b", Record::CLASS, 1024, 1});
+    OrphanSweep y(second);
+    check(!r.remove.runOrphan(second, y, checks, 100, 10).wait(wait), "premature second mark");
+    a.revision = 2;
+    o.seed(a);
+    check(r.remove.runOrphan(second, y, checks, 100, 10).wait(wait), "blocked second tenant");
+    cancelled = true;
+  }
+  check(cancelled, "did not cover cancelled delivery after confirmation");
+}
+
+void independentRequests(kj::WaitScope& wait) {
+  Removal r(wait);
+  auto& o = r.o;
+  Checks checks(r);
+  auto m = o.revision(1);
+  m.databases["db"].status = "restoring";
+  m.databases["db"].restore = restoreIntent;
+  o.seed(m);
+  r.remove.resumeNamespace(db).wait(wait);
+  check(!o.data.contains(mark) && !o.count("stop " + db) && o.revision(1) == m,
+      "recovery marked a restoring database");
+
+  o.add({other, "a", Record::DATABASE, 1024, 1});
+  OrphanSweep sweep(other);
+  auto run = [&] { return r.remove.runOrphan(other, sweep, checks, 100, 10); };
+  failed(wait, r.remove.runOrphan(db, sweep, checks, 100, 10));
+  check(!r.remove.pendingNamespace() && !run().wait(wait), "accepted a mismatched sweep");
+  m.revision = 2;
+  o.seed(m);
+  auto name = key(NamespaceKey{other, true});
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  o.onUploads = [&] { o.checkingFeatures = &gate.promise; };
+  auto pending = run();
+  check(!pending.poll(wait) && !o.checkingFeatures, "orphan check did not wait");
+  o.onUploads = {};
+  r.remove.removeNamespace("a", Record::CLASS, cls).wait(wait);
+  check(!o.data.contains(name) && r.remove.pendingNamespace() == other &&
+      o.revision(4).workers.at("worker").namespaces.empty(), "independent request blocked");
+  o.beforeCreate = [&](auto k) { if (k == name) loseWrite(); };
+  gate.fulfiller->fulfill();
+  failed(wait, kj::mv(pending));
+  o.beforeCreate = {};
+  r.remove.resumePending().wait(wait);
+  check(!o.data.contains(name) && !o.count("stop " + other), "retried an uncertain orphan mark");
+  o.data[name] = encodeDeletion(NamespaceDeletion{other, 30});
+  o.uploads[snapshot(other)] = "late";
+  r.remove.resumeNamespace(other).wait(wait);
+  check(o.count("write " + name) == 1 && !o.uploads.contains(snapshot(other)) &&
+      o.count("stop " + other) == 1, "lost late orphan mark");
+}
+
 void cancelledOrphan(kj::WaitScope& wait) {
   for (bool beforeMark: {false, true}) {
     Removal r(wait);
@@ -405,9 +653,6 @@ void cancelledOrphan(kj::WaitScope& wait) {
 void pendingSystemMapping(kj::WaitScope& wait) {
   Removal tool(wait, MemberFeatures::TOOL, DEFAULT_TENANT);
   auto& o = tool.o;
-  o.failAbort = true;
-  failed(wait, tool.remove.removeNamespace(DEFAULT_TENANT, Record::DATABASE, db, 30));
-  o.failAbort = false;
   auto local = o.local;
   local.role = MemberFeatures::CONTROL_PLANE;
   BucketWriter<Objects> api(o, o.marker, local, {"entry.test", {}, 60000, ManifestLimits{}.encodedBytes,
@@ -415,10 +660,44 @@ void pendingSystemMapping(kj::WaitScope& wait) {
   api.check().wait(wait);
   BucketRemoval maintenance(api);
   auto retire = [&] { return maintenance.retireNamespace({db, 30}, 10, 20, 30); };
+  Checks checks(tool);
+  OrphanSweep system(db);
+  auto mapped = *api.read(DEFAULT_TENANT).wait(wait);
+  auto empty = mapped;
+  empty.databases.clear();
+  o.seed(empty);
+  check(!maintenance.runOrphan(db, system, checks, 100, 10).wait(wait), "early system purge");
+  mapped.revision = 2;
+  mapped.databases["db"] = {{db, 2, "active", 1024}, {}};
+  o.seed(mapped);
+  o.failAbort = true;
+  failed(wait, tool.remove.removeNamespace(DEFAULT_TENANT, Record::DATABASE, db, 30));
+  o.failAbort = false;
   auto before = o.data;
+  check(!maintenance.runOrphan(db, system, checks, 100, 10).wait(wait) &&
+      !maintenance.pendingNamespace(), "system mapping pinned the orphan sweep");
+  {
+    auto suspended = kj::newPromiseAndFulfiller<void>();
+    o.checkingFeatures = &suspended.promise;
+    auto interrupted = maintenance.runOrphan(db, system, checks, 100, 10);
+    check(!interrupted.poll(wait) && maintenance.pendingNamespace() == db, "lost system candidate");
+  }
+  maintenance.resumePending().wait(wait);
+  check(!maintenance.pendingNamespace(), "pending system mapping blocked recovery");
   maintenance.resumeNamespace(db).wait(wait);
   retire().wait(wait);
   check(o.data == before && !o.uploads.empty(), "control plane purged a mapped system id");
+  OrphanSweep next(other);
+  o.add({other, "b", Record::DATABASE, 1024, 1});
+  auto m = *api.read(DEFAULT_TENANT).wait(wait);
+  m.tenantId = "b";
+  m.revision = 1;
+  m.databases.clear();
+  m.workers.clear();
+  o.seed(m);
+  o.data[key(TenantIdKey{"b", false})] = encodeRegistration(TenantRegistration{"b", 1});
+  check(!maintenance.runOrphan(other, next, checks, 100, 10).wait(wait) &&
+      o.count("get " + key(NamespaceKey{other, false})), "blocked another tenant");
   tool.remove.resumeNamespace(db).wait(wait);
   retire().wait(wait);
   auto head = api.read(DEFAULT_TENANT).wait(wait);
@@ -430,6 +709,8 @@ void pendingSystemMapping(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  dispatchWindow(wait);
+  lateOrphanRelease(wait);
   recoverMapping(wait);
   attemptedRevision(wait);
   quotaAfterPurge(wait);
@@ -437,6 +718,8 @@ int main() try {
   tenantCleanup(wait);
   retirement(wait);
   interruptedOrphan(wait);
+  prunedNotice(loop, wait);
+  independentRequests(wait);
   cancelledOrphan(wait);
   pendingSystemMapping(wait);
   return 0;

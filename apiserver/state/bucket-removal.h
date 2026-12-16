@@ -35,7 +35,7 @@ public:
       // The conditional mark checks this id against every winning base.
       // Only the revision removing it after purge returns its quota. The
       // local stop hook and the earlier deletion notice cannot do so.
-      co_await state::deleteNamespace(names, *record, started);
+      co_await names.removeExact(*record, started);
     });
   }
 
@@ -60,10 +60,10 @@ public:
       if (!(co_await names.deleted(id))) {
         auto head = co_await names.tenants.read(owner);
         if (!head) co_return;
-        auto entry = mapping(*head, *record);
+        auto entry = Names::mapping(*head, *record);
         if (!entry || (head->status != "deleting" && entry->status != "deleting")) co_return;
       }
-      co_await state::deleteNamespace(names, *record, now);
+      co_await names.removeExact(*record, now);
     });
   }
 
@@ -75,13 +75,7 @@ public:
     return request([this, mark = std::move(mark), keep](Names& names) -> kj::Promise<void> {
       if (writer.servesApi()) {
         auto record = co_await names.registration(mark.namespaceId);
-        if (record && record->tenantId == DEFAULT_TENANT) {
-          // Only the tool can release this mapping. Let the explicit pass
-          // continue to the next id while the tool finishes its deletion.
-          auto head = co_await names.tenants.read(DEFAULT_TENANT);
-          requireStorage(head.has_value(), "system tenant unavailable during retirement");
-          if (mapping(*head, *record)) co_return;
-        }
+        if (record && (co_await names.toolPending(*record))) co_return;
       }
       co_await state::sweepNamespace(names, mark, Writer::nowUnixMs(), keep);
     });
@@ -97,7 +91,14 @@ public:
     busy = true;
     KJ_DEFER(busy = false);
     co_await writer.storage.checkWriter();
-    bool removed = co_await sweep.run(pending->stream->names, checks, ageMs, windowMs);
+    typename Names::Candidate candidate{pending->id};
+    bool removed;
+    try {
+      removed = co_await sweepCandidate(candidate, sweep, checks, ageMs, windowMs);
+    } catch (const kj::Exception&) {
+      if (candidate.mismatch) pending.reset();
+      throw;
+    }
     writer.requireReady();
     writer.idle.push_back(kj::mv(pending->stream));
     pending.reset();
@@ -115,9 +116,12 @@ public:
     busy = true;
     KJ_DEFER(busy = false);
     co_await writer.storage.checkWriter();
+    // A late revision is terminal for that publisher. Re-read the
+    // registration, mark and current tenant through a fresh operation.
+    if (pending->stream->names.uncertain) pending->stream = writer.take();
     auto& names = pending->stream->names;
     auto record = co_await names.registration(pending->id);
-    if (record && (co_await names.deleted(pending->id))) {
+    if (record && (co_await names.deleted(pending->id)) && !(co_await names.toolPending(*record))) {
       // Resume the original announcement position, including a lost
       // reply. Never repeat an unconfirmed mark without the orphan checks.
       co_await state::deleteNamespace(names, *record, Writer::nowUnixMs());
@@ -137,22 +141,56 @@ private:
   std::optional<Pending> pending;
   bool busy = false;
 
-  static const ManifestNamespace* mapping(const state::Manifest& head, const Record& record) {
-    auto matches = [&](const ManifestNamespace& entry, Record::Kind kind) {
-      if (entry.id != record.namespaceId) return false;
-      requireStorage(record.kind == kind && entry.shards == record.shards, "inconsistent namespace mapping");
-      return true;
+  // Retain the start of this pass through the last asynchronous writer
+  // check. A second pass gets a new sample and repeats all evidence.
+  struct Window final: state::OrphanChecks {
+    state::OrphanChecks& source;
+    uint64_t start = 0;
+    explicit Window(state::OrphanChecks& source): source(source) {}
+    uint64_t monotonicMs() const override { return source.monotonicMs(); }
+    uint64_t nowUnixMs() const override { return source.nowUnixMs(); }
+    kj::Promise<state::NamespaceBase> current(std::string id) override {
+      return source.current(std::move(id));
+    }
+    kj::Promise<uint64_t> ageMs(std::string id) override {
+      start = source.monotonicMs();
+      return source.ageMs(std::move(id));
+    }
+    kj::Promise<bool> dataEmpty(std::string id) override { return source.dataEmpty(std::move(id)); }
+    kj::Promise<bool> retainedReferences(std::string id) override {
+      return source.retainedReferences(std::move(id));
+    }
+  };
+
+  kj::Promise<bool> sweepCandidate(typename Names::Candidate& candidate, state::OrphanSweep& sweep,
+      state::OrphanChecks& checks, uint64_t ageMs, uint64_t windowMs) {
+    auto& names = pending->stream->names;
+    names.candidate = &candidate;
+    Window window(checks);
+    bool expired = false;
+    KJ_DEFER({
+      names.candidate = nullptr;
+      names.io.beforeCreate = {};
+    });
+    names.io.beforeCreate = [&] {
+      auto end = checks.monotonicMs();
+      expired = end < window.start || end - window.start > windowMs;
+      if (expired) failConflict("orphan observation expired before dispatch");
     };
-    for (const auto& [name, entry]: head.databases)
-      if (matches(entry, Record::DATABASE)) return &entry;
-    for (const auto& [worker, value]: head.workers)
-      for (const auto& [name, entry]: value.namespaces)
-        if (matches(entry, Record::CLASS)) return &entry;
-    return nullptr;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+      expired = false;
+      try {
+        co_return co_await sweep.run(names, window, ageMs, windowMs);
+      } catch (const kj::Exception&) {
+        if (candidate.deferred) co_return false;
+        if (!expired) throw;
+      }
+    }
+    co_return false;
   }
 
   kj::Promise<void> tenant(std::string id, uint64_t started, bool resume) {
-    KJ_REQUIRE(state::validTenantId(id) && id != DEFAULT_TENANT, "cannot remove this tenant");
+    KJ_REQUIRE(writer.servesApi() && state::validTenantId(id) && id != DEFAULT_TENANT, "cannot remove this tenant");
     return request([this, id = std::move(id), started, resume](Names& names) -> kj::Promise<void> {
       Registry registry(names, writer.markers, writer.expected, writer.local, started);
       if (resume && !(co_await registry.deleted(id))) {

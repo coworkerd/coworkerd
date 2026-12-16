@@ -18,10 +18,14 @@ struct NamespaceObjects {
   BucketTenantStorage<Objects>& storage;
   const state::MemberFeatures::Role role;
 
+  // Set only on the serial orphan stream, never on the shared reader.
+  std::function<void()> beforeCreate{};
+
   auto get(std::string name) { return objects.get(std::move(name)); }
 
   kj::Promise<CreateResult> createOnce(std::string name, std::string bytes) {
     co_await storage.checkWriter();
+    if (beforeCreate) beforeCreate();
     co_return co_await objects.createOnce(std::move(name), std::move(bytes));
   }
 
@@ -72,7 +76,7 @@ public:
   BucketNamespaces(NamespaceObjects<Objects>& io, state::ClaimStore& claims, state::ChangeStore& changes,
       state::ChangeKey revisions, state::ChangeKey notices, state::ManifestLimits limits,
       const state::ContentGraph& graph, Stop stop)
-      : Base(io), tenants(io.storage, *this, claims, changes, revisions, limits, graph),
+      : Base(this->io), tenants(io.storage, *this, claims, changes, revisions, limits, graph),
         io(io), limits(limits), changes(changes), next(std::move(notices)), stop(std::move(stop)) {
     KJ_REQUIRE(revisions.writer != next.writer && bool(this->stop),
         "missing independent namespace writer or stop hook");
@@ -86,18 +90,59 @@ public:
 
 private:
   template <typename> friend class BucketRegistry;
+  template <typename> friend class BucketRemoval;
   template <typename, typename> friend class BucketMaintenance;
+
+  static const ManifestNamespace* mapping(const state::Manifest& head, const Record& record) {
+    auto matches = [&](const ManifestNamespace& entry, Record::Kind kind) {
+      if (entry.id != record.namespaceId) return false;
+      requireStorage(record.kind == kind && entry.shards == record.shards, "inconsistent namespace mapping");
+      return true;
+    };
+    for (const auto& [name, entry]: head.databases)
+      if (matches(entry, Record::DATABASE)) return &entry;
+    for (const auto& [worker, value]: head.workers)
+      for (const auto& [name, entry]: value.namespaces)
+        if (matches(entry, Record::CLASS)) return &entry;
+    return nullptr;
+  }
+
+  struct Candidate {
+    const std::string& id;
+    bool mismatch = false, deferred = false;
+  };
+  Candidate* candidate = nullptr;
+
+  // OrphanSweep owns its immutable id. Validate it on the very first
+  // read, before retaining a recovery binding for a different id.
+public:
+  kj::Promise<std::optional<Record>> registration(std::string id) override {
+    if (candidate && candidate->id != id) {
+      candidate->mismatch = true;
+      KJ_FAIL_REQUIRE("wrong orphan candidate");
+    }
+    return Base::registration(std::move(id));
+  }
+
+private:
+  kj::Promise<bool> toolPending(const Record& record) {
+    if (record.tenantId != "default" || io.role == state::MemberFeatures::TOOL) co_return false;
+    auto head = co_await tenants.read(record.tenantId);
+    requireStorage(head.has_value(), "system tenant unavailable during maintenance");
+    co_return mapping(*head, record) != nullptr;
+  }
 
   // A late result is terminal for this operation even when rereading
   // fails. The caller can start a new decision against the current state.
-  kj::Promise<void> confirm(kj::Promise<CommitResult> write, const std::optional<Publication>& attempt) {
+  kj::Promise<state::Manifest> confirm(kj::Promise<CommitResult> write, const std::optional<Publication>& attempt) {
+    bool unresolved = attempt.has_value();
     CommitResult result;
     try {
       result = co_await write;
     } catch (kj::Exception& error) {
       // A failed hint after a confirmed PUT is uncertain to the caller
       // too. A failure before dispatch has no attempted key to report.
-      if (attempt && (attempt->confirmed || isWriteOutcomeUnknown(error))) {
+      if (attempt && (unresolved || attempt->confirmed || isWriteOutcomeUnknown(error))) {
         const auto& m = attempt->revision.manifest;
         state::markTenantRevisionUnknown(error, {m.tenantId, m.revision});
       }
@@ -113,13 +158,15 @@ private:
         throw;
       }
     }
+    co_return std::get<state::Manifest>(std::move(result));
   }
 
   void requireResolved() const {
     KJ_REQUIRE(!uncertain, "deletion outcome unknown");
   }
 
-  NamespaceObjects<Objects>& io;
+  // Each publisher owns its dispatch guard. The client and fence are shared.
+  NamespaceObjects<Objects> io;
   const state::ManifestLimits limits;
   state::ChangeStore& changes;
   state::ChangeKey next;
@@ -196,6 +243,12 @@ private:
   }
 
   kj::Promise<void> announceDeletion(Record record) override {
+    // The tool could have introduced and marked this id since discovery.
+    // Recheck after seeing the mark and before any notice, stop or purge.
+    if (candidate && (co_await toolPending(record))) {
+      candidate->deferred = true;
+      failConflict("tool still owns the system mapping");
+    }
     auto& work = bind(record);
     work.step = Step::MARK;
     co_await io.storage.checkWriter();
@@ -203,7 +256,10 @@ private:
       if (!work.notice) work.notice = position();
       state::Change change;
       change.deletedNamespaces.push_back(record.namespaceId);
-      co_await state::appendChange(changes, *work.notice, std::move(change));
+      // Confirmation can precede delivery to this coroutine. The hint
+      // may already have expired when the cancelled operation resumes.
+      if (!changes.locallyConfirmed(*work.notice))
+        co_await state::appendChange(changes, *work.notice, std::move(change));
       work.announced = true;
     }
     work.step = Step::ANNOUNCED;
@@ -238,6 +294,14 @@ private:
     co_return deleted;
   }
 
+  bool repairRelease = false;
+
+  kj::Promise<void> removeExact(Record record, uint64_t started) {
+    repairRelease = true;
+    KJ_DEFER(repairRelease = false);
+    co_await state::deleteNamespace(*this, std::move(record), started);
+  }
+
   kj::Promise<void> removeFromManifest(Record record) override {
     auto& work = bind(record);
     KJ_REQUIRE(work.step == Step::PURGED, "namespace purge incomplete");
@@ -254,7 +318,15 @@ private:
         for (const auto& [name, worker]: head->workers) released(worker.namespaces);
       }
     } else {
-      co_await confirm(tenants.removeAfterPurge(record, work.release), work.release);
+      auto current = co_await confirm(tenants.removeAfterPurge(record, work.release), work.release);
+      if (repairRelease && !work.release) {
+        // Another stream can lose the hint or the change after committing
+        // the release. Republish the verified winner without a second edit.
+        requireStorage(current.revision && !mapping(current, record), "namespace release unconfirmed");
+        state::Change change;
+        state::ChangeKey position{};
+        co_await tenants.publishReceipt(current, change, position);
+      }
     }
     pending.reset();
   }
