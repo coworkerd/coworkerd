@@ -204,6 +204,15 @@ test('the alarm journal case kills only its dedicated active writer', async () =
   }
 });
 
+test('a guarded clear reopens without injecting a pending marker', async () => {
+  const process = { fd: 3, pid: 1, waitForReady() {}, dispatch() {}, waitForExit() {},
+    reopen: { fd: 4, start() {}, waitForReady() {}, dispatch() {}, waitForExit() {}, cleared: true, blocked: true } };
+  await assert.rejects(oxFirstTerm('unused', 'unused', {
+    ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+    writerSockets: { process, confirmed() {} },
+  }), { code: 'ERR_ASSERTION', message: 'isolate the guarded clear from marker recovery' });
+});
+
 test('the split upload uses its own active writer', async () => {
   const base = { fd: 3, pid: 1, splitLogs: true };
   const active = { ...base, waitForReady() {}, dispatch() {}, waitForExit() {} };

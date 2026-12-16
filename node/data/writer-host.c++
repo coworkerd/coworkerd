@@ -226,6 +226,16 @@ struct WriterHost::Writer final: OwnerIO {
         [this] { return leased(); }, opening->space.shards, opening->revocations);
     co_await store->createOnce(std::move(hint));
   }
+  // Eviction carries the current byte charge into the next opening.
+  // The recoverable maximum can still include a larger pre-clear image.
+  void checkCharge() const {
+    const auto& end = stream->sizes().current();
+    auto charge = end.charge();
+    KJ_REQUIRE(charge.has_value() && end.database == opening->db() &&
+        host.growth.databaseBytes(end.database) == charge->currentBytes,
+        "settled owner size disagrees with its live charge");
+  }
+
   ObjectSizeHooks accounting() {
     ObjectSizeHooks h;
     h.current = [this](const Object& object, Term term, std::string_view tenant) {
@@ -556,6 +566,7 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
   co_await writer.receipts->drain();
   KJ_REQUIRE(writer.leased(), "owner lost during drain");
+  writer.checkCharge();
   auto through = writer.stream->sizes().current().through;
   growth.evictDatabase(expected->db());
   writer.retired = through;
@@ -595,6 +606,7 @@ kj::Promise<void> WriterHost::settlePrevious(std::shared_ptr<const TermRecord> p
     for (auto* writer: previousWriters) {
       KJ_REQUIRE(unused(*writer) && writer->writes->drainable() && !writer->stream->sizes().writesPending() &&
           !writer->stream->owner().pending().count, "previous writer needs exclusive reconciliation");
+      if (!writer->retired) writer->checkCharge();
     }
   }
   for (auto* writer: previousWriters) {

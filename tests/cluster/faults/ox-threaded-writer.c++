@@ -1,4 +1,6 @@
 // Direct threaded kernel process used only by the disposable-bucket fixture.
+#include <workerd/io/actor-sqlite.h>
+#include <workerd/io/io-gate.h>
 #include <workerd/server/factory/coworkerd-threaded-wal.h>
 #include <workerd/util/sqlite-metadata.h>
 #include "kernel-image.h"
@@ -29,7 +31,7 @@ int main(int argc, char** argv) {
   };
   timer.timeoutAfter(15 * kj::SECONDS, ready()).wait(io.waitScope);
   bool drain = false, shared = reopen, pair = false, split = false;
-  bool alarm = false, clear = false;
+  bool alarm = false, clear = false, erase = false;
   if (argc == 3) {
     // The process is ready, but the node has not yet dispatched an
     // invocation. This private fixture delivers it on stdin.
@@ -41,8 +43,9 @@ int main(int argc, char** argv) {
     split = event == "run-split";
     clear = event == "run-alarm-clear";
     alarm = clear || event == "run-alarm";
-    if (!reopen) shared = pair || split || alarm || event == "run-shared";
-    KJ_REQUIRE((reopen ? event == "read" : drain || shared || event == "run"));
+    erase = event == (reopen ? "read-clear" : "run-clear");
+    if (!reopen) shared = pair || split || alarm || erase || event == "run-shared";
+    KJ_REQUIRE((reopen ? erase || event == "read" : drain || shared || event == "run"));
   }
   DurableStorage storage(shared ? fs->getCurrent().openSubdir(kj::Path({"ox-stack", "do"}), kj::WriteMode::MODIFY)
                                 : fs->getCurrent().clone());
@@ -84,19 +87,50 @@ int main(int argc, char** argv) {
   KJ_REQUIRE(writer.database->hasWalAdmission());
   if (reopen) {
     KJ_REQUIRE(shipper.position().through == 2 && !shipper.position().frames);
-    auto row = writer.database->run("SELECT value, length(payload), count(*) FROM proof");
-    KJ_REQUIRE(row.getInt(0) == 42 && row.getInt(1) == 150000 && row.getInt(2) == 1);
+    if (erase) {
+      KJ_REQUIRE(writer.database->run("PRAGMA page_count").getInt(0) == 1 &&
+          writer.database->run("SELECT name FROM sqlite_schema").isDone());
+    } else {
+      auto row = writer.database->run("SELECT value, length(payload), count(*) FROM proof");
+      KJ_REQUIRE(row.getInt(0) == 42 && row.getInt(1) == 150000 && row.getInt(2) == 1);
+    }
     auto sum = coworkerd::data::kernelChecksum(shipper.snapshot());
     std::cout << "reopened 2 " << sum << std::endl;
     return 0;
   }
   KJ_REQUIRE(shipper.position().through == 0);
-  auto publish = [&](uint64_t number) {
-    shipper.onCommit().wait(io.waitScope);
+  auto confirmed = [&](uint64_t number) {
     KJ_REQUIRE(!shipper.hasPendingWrites() && shipper.position().through == number);
     auto sum = coworkerd::data::kernelChecksum(shipper.snapshot());
     std::cout << "confirmed " << number << ' ' << sum << std::endl;
   };
+  auto publish = [&](uint64_t number) {
+    shipper.onCommit().wait(io.waitScope);
+    confirmed(number);
+  };
+  if (erase) {
+    auto& db = *writer.database;
+    db.run("BEGIN; CREATE TABLE proof(value INTEGER, payload BLOB); "
+           "INSERT INTO proof VALUES(42,randomblob(150000)); COMMIT");
+    publish(1);
+    KJ_REQUIRE(db.run("PRAGMA page_count").getInt(0) > 1 &&
+        db.run("SELECT length(payload) FROM proof").getInt(0) == 150000);
+
+    // No facets in this case. Exercise the actor's implicit transaction
+    // and ordinary confirmation callback on the original open.
+    OutputGate gate;
+    ActorSqlite actor(kj::mv(writer.database), gate,
+        [owner = kj::mv(writer.shipper)](SpanParent) mutable { return owner->onCommit(); });
+    auto result = actor.deleteAll({}, nullptr);
+    KJ_REQUIRE_NONNULL(result.backpressure).wait(io.waitScope);
+    gate.wait(nullptr).wait(io.waitScope);
+    confirmed(2);
+    KJ_REQUIRE(db.run("PRAGMA page_count").getInt(0) == 1 &&
+        db.run("SELECT name FROM sqlite_schema").isDone());
+    shipper.onCheckpointAsked();
+    KJ_REQUIRE(!shipper.position().frames && shipper.position().through == 2);
+    return 0;
+  }
   if (alarm) {
     SqliteMetadata metadata(*writer.database);
     auto time = kj::UNIX_EPOCH + 1234 * kj::MILLISECONDS;

@@ -117,11 +117,18 @@ Product reads and writes build and parse names in one module (`common/state/keys
 Until the format number of 0.7.0 is stamped, names may still change there, for example
 if the fill test shows that a flat directory with millions of entries needs a fan-out level.
 
-The isolated fill benchmark may build names itself. On every change, CI compares
-the benchmark's names with the product builders' output for the same inputs.
+The isolated fill benchmark may build names itself. For each pull request
+that changes code, the [requested CI run](../CONTRIBUTING.md#asking-for-the-hosted-run)
+must compare the benchmark's names with the product builders' output for
+the same inputs on the trial merge of the submitted head with its base.
+An intermediate push does not trigger a run. A later head needs its own
+check before merge.
+
 Check [all six database keys](durable-data-format.md#database-keys-for-the-fill-test),
-complete tenant paths and the deletion marks at indices 9 and 19. A change to a
-product prefix alone must fail this check before any fill runs.
+complete tenant paths and the deletion marks at indices 9 and 19. Before
+any fill, including a manual one, run the comparison on the commit being
+measured. A change to a product prefix alone must stop the fill before
+the first write.
 
 ### 4.1 Tenant manifests and content
 
@@ -138,7 +145,7 @@ Each defined field occurs once.
 
 | Record | Fields |
 | --- | --- |
-| Manifest | `format`, `tenantId`, `revision`, `writer` (16 lowercase hex digits), `computation` (32 lowercase hex digits), `generation`, `createdAtUnixMs`, `updatedAtUnixMs`, `status`, optional `note`, `quotas`, `defaultLimits`, optional `outbound`, `privateNetwork`, optional `deletion` progress object, `hostnames`, `workers`, `databases` |
+| Manifest | `format`, `tenantId`, `revision`, `writer` (16 lowercase hex digits), `computation` (32 lowercase hex digits), `createdAtUnixMs`, `updatedAtUnixMs`, `status`, optional `note`, `quotas`, `defaultLimits`, optional `outbound`, `privateNetwork`, optional `deletion` progress object, `hostnames`, `workers`, `databases` |
 | Quotas (64-bit) | `workers`, `versionsPerWorker`, `packageBytes`, `assetFiles`, `assetBytes`, `secrets`, `secretBytes`, `hostnames`, `logLinesPerSecond`, `logBufferBytes`, `maxWorkerCpuMs`, `maxWorkerMemoryMiB`, `durableObjectNamespaces`, `durableObjectBytes` |
 | Limits (32-bit) and outbound | Limits have `cpuMs`, `memoryMiB`, `subrequests`, `d1Queries`. Outbound has `worker`, `entrypoint`, `params` (an object) |
 | Hostname by name | `number` (nonempty string without NUL), `sequence` (positive 64-bit), including pending attempts |
@@ -750,7 +757,9 @@ Only the internal tool changes the system tenant's manifest.
   however many shards it owns.
   Keep pending alarms and withhold event delivery while paused. On resume,
   recheck the active class, namespace and term before dispatch. Never
-  acquire a shard of a deleting namespace or a restoring database.
+  acquire a shard of a deleting namespace. While a database is restoring,
+  only the eligible destination owner may acquire its shard, solely for
+  the reserved restore under section 9.
 - Cache hits and callers joining an existing load spend no miss allowance.
   Check tenant capacity only when a new slot is known to be needed.
   If a lookup starts with a tenant id that needs a slot and none is
@@ -980,8 +989,20 @@ operation id, destination id and resolved position.
 A retry of the same operation and request resumes with the same destination.
 While a reservation or receipt exists, reject use of that operation id for another
 name or request in the tenant. Refuse another intent under the reserved name.
-Nodes never serve an entry marked as restoring. Activation
-removes that mark after verification. Abandonment follows the deletion flow above.
+
+The destination owner may acquire the shard for this operation alone
+under a live reservation and matching grant (section 7.2). The usual term,
+lease and cut rules apply. Record the owner's epoch in the restore head.
+Only that owner may publish the first snapshot through the uploader,
+with its term in the file name. Before publication require the recorded
+epoch to match the owner's current epoch. A retry that finds the first
+file verifies it without copying it again.
+
+Until activation the term admits no other write and serves no request.
+A lookup of the restoring database returns `NOT_FOUND`. If the reservation
+or grant is lost while restoring, release the term and publish nothing.
+Activation after verification removes the restoring mark and the term
+becomes an ordinary one. Abandonment follows the deletion flow above.
 
 A bookmark request and the resolved position in the reservation must agree on the source
 namespace, object, database number, commit, checksum and `imageSha256`. The last
@@ -1121,19 +1142,27 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
   A verified winner settles the local request but blocks a delayed conditional
   create only while the key is occupied. Pruning keeps the newest two
   registrations. After epoch 4 replaces 3 as the newest, a late create can
-  restore the pruned key for 2. Readers still take the highest epoch and a
-  registration without a heartbeat is not live. The next registration cleans
-  up the old key. After retirement a late key may remain, but readers ignore
-  the retired id (section 12).
+  restore the pruned key for 2. The highest epoch identifies the current
+  registration. For peer liveness use the newest epoch with a live heartbeat
+  ([cluster state](cluster-state.md)). A registration alone neither makes its epoch live nor
+  hides a live peer. While 4 awaits its first heartbeat and 3 is still within
+  grace, the peer is 3. If 4 beats first, the peer becomes 4. If 3 expires
+  first, there is no peer until 4 beats. The late registration of 2 changes
+  neither result. The next registration cleans up the old key. After
+  retirement readers ignore the id even if a key returns (section 12).
 - Every program checks the marker at start and periodically while it runs, and stops when the marker is absent,
   changed, of a format it does not know, or when one of the markers of 0.6 (`cluster/format/1`,
   `cluster/format/do-root-1`) appears. In the same rounds it reads the registered features and stops on a
   must-understand feature it does not know. For a valid marker compare the format number and cluster id.
   Changes to unknown fields alone leave the identity unchanged.
 - A feature is one object `cluster/features/<feature>`, created once, of one of two kinds: may-ignore or
-  must-understand. Members list the features they know in their membership records. Registration requires
-  a complete membership check including the control plane and every participating internal tool,
-  even before the first node joins. Every member must support the new feature. Identify the issuing
+  must-understand. Members list the features they know in their membership records.
+  No command registers a feature in 0.7.0. The first command to do so must
+  publish the issuing tool's record at `members/tool-<id>` (section 4)
+  before the final membership check. A reserved name alone supplies no record.
+  Registration requires a complete membership check including the control
+  plane and every participating internal tool, even before the first node
+  joins. Every member must support the new feature. Identify the issuing
   tool by its cluster id, tool role and member id, regardless of list order. Exactly one record must
   identify it. Membership publication uses the same three fields. A node and a tool
   with equal member ids occupy separate entries. The issuer's advertised capabilities
@@ -1349,8 +1378,17 @@ If a store read fails or times out, fail the entire history request with
 the store-unavailable error. This includes a page, an authoritative reread,
 a node listing or a retention check. Return no hours, even those already
 proven. Discard the partial result so the caller can retry from the start.
-If an authoritative reread confirms absence, continue reconciliation
-with the tie unresolved.
+If an authoritative reread of a legacy hour confirms absence, continue
+reconciliation with the tie unresolved.
+
+When the highest listed replacement for a node, tenant and hour is
+confirmed absent, list that share's revisions afresh. Read the highest
+successor found, then check retention. Never fall back to an earlier
+revision or a legacy count. For example, the last page lists a row for 6
+requests. Before the reader fetches it, the writer confirms a successor
+for 7 and prunes the row for 6. A fresh listing finds the successor. If
+the hour is retained, count 7 even if the legacy count of 5 has proof.
+If the final retention check shows the hour has expired, suppress that share.
 
 Before delivering any count for a node and hour, the inventory source
 reconciles all its pages in this order.

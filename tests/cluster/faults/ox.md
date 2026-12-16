@@ -538,8 +538,9 @@ to the SQLite comparison.
 
 ### One threaded writer on the inherited process connection
 
-Use the [matching threaded WAL factory](https://github.com/coworkerd/workerd/pull/88)
-with [ox-threaded-writer.c++](./ox-threaded-writer.c++) and the LTX library.
+Use the [matching threaded WAL factory](https://github.com/coworkerd/workerd/pull/89)
+with [ox-threaded-writer.c++](./ox-threaded-writer.c++), the fork's
+ActorSqlite and OutputGate implementations, and the LTX library.
 Give this child one end of a single Unix socket pair as its only argument.
 Run it in a fresh directory. Supply the other end and the child pid as
 `writerSockets.process = { fd, pid }` with the usual checksum callback.
@@ -683,6 +684,16 @@ for all its databases.
   `reopened 2 <checksum>` as a BigInt. Compare it with both the second
   confirmation and the independently replayed image. The kernel also
   checks that the single SQL row has value 42 and a 150000-byte payload.
+
+For the guarded clear case set `reopen.cleared` to true and leave
+`reopen.blocked` unset. Dispatch `run-clear` and then `read-clear` to the
+respective generations. Commit 1 creates and fills the table. Commit 2
+calls `ActorSqlite::deleteAll()` on the same root without descendants.
+Require two confirmations, a final one-page WAL marker, a one-page
+charge at eviction and one ordinary small log covering [1, 2].
+The second child checks for an empty schema and returns the checksum
+at 2. Independently check integrity, page count and the empty schema
+in the replay from the listed bucket keys.
 
 Hold the first request open across process exit. The next reservation
 must wait for that hold, and a wrong tenant cannot retire the owner.
