@@ -384,6 +384,36 @@ void published(kj::AsyncIoContext& io) {
         saved && saved->endpoint->key == file && saved->position == ok->candidate->position &&
         record.cursor(*stack, db, boot, [] {}) == backfill);
   }
+
+  // Optional publication verification never restarts a changed read.
+  // Keep the newer physical cursor and the older logical receipt intact.
+  auto saved = record.run(*stack, db, boot, [] {});
+  KJ_REQUIRE(saved.has_value() && saved->position.through == 2);
+  auto wal3 = wal;
+  wal3.tip.through = 3;
+  ++wal3.tip.frames;
+  record.cursor(*stack, db, boot, [] {}, wal3);
+  FileKey third{db, {File::SMALL_LOG, 3, 3, old}};
+  auto& changed = t.source.files[key(third)];
+  auto format = ltx::codec().outputFormat();
+  ltx::codec().write({format.version, format.flags, 4096, 100, 3, 3, sum, 1003}, sum,
+      [&](const ltx::Page& page) {
+    for (uint32_t i = 1; i <= 100; ++i)
+      page(i, std::string_view(t.source.expected).substr((i - 1) * 4096, 4096));
+  }, [&](auto bytes) { changed.bytes += bytes; });
+  auto check = base;
+  check.publishedCursor = wal3;
+  check.position->save = LocalCheckpoint{{old, 3, sum},
+      VerifiedEndpoint{third, changed.tag(), changed.bytes.size(), sum, 4096, 100}};
+  changed.changes = 1;
+  auto scans = t.source.scans;
+  auto miss = t.submit(std::make_shared<const ReplayJob>(check)).wait(io.waitScope);
+  auto retained = record.run(*stack, db, boot, [] {});
+  KJ_REQUIRE(!changed.changes && changed.heads == 1 && changed.starts == 1 && scans == t.source.scans &&
+      !miss->candidate && !miss->staging && !miss->verified && !miss->cursor && retained.has_value() &&
+      retained->position == saved->position && retained->endpoint->key == saved->endpoint->key &&
+      retained->endpoint->etag == saved->endpoint->etag && record.cursor(*stack, db, boot, [] {}) == wal3,
+      "changed optional read returned evidence or restarted");
 }
 void testReturn(kj::AsyncIoContext& io, std::string_view check) {
   auto name = (std::filesystem::temp_directory_path() / "opening-image-XXXXXX").string();

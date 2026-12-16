@@ -357,6 +357,10 @@ struct Uploader::State {
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
   bool openingSweep = false;
+  // Avoid preparing the same growing image on every timer when neither
+  // its position nor the selected log bytes have advanced.
+  struct DeferredImage { uint64_t through, logBytes; };
+  std::optional<DeferredImage> deferred;
 
   // Publication is settled by an exact lookup. Keep the discard alive
   // independently and cancel it before destroying the outstanding ids.
@@ -1149,10 +1153,13 @@ struct Uploader::State {
       read = true;
       if (mode == SnapshotEnd::AT_LEAST) {
         const uint64_t bytes = uint64_t{h.pageCount} * h.pageSize;
-        if (measure(bytes, h.last, 0).selectedLogBytes < std::max(bytes, policy.snapshotFloorBytes)) {
+        auto eligible = measure(bytes, h.last, 0, h.last).selectedLogBytes;
+        if (eligible < std::max(bytes, policy.snapshotFloorBytes)) {
+          deferred = DeferredImage{h.last, eligible};
           due = false;
           return;
         }
+        deferred.reset();
       }
       // tick() may have awaited a log while the kernel committed more
       // writes. Freeze the key, checksum and hint boundary together here.
@@ -1187,7 +1194,8 @@ struct Uploader::State {
     co_return due;
   }
 
-  UploadState measure(uint64_t databaseBytes, uint64_t committed, uint64_t written) const {
+  UploadState measure(uint64_t databaseBytes, uint64_t committed, uint64_t written,
+      std::optional<uint64_t> pinned = {}) const {
     auto now = source.monotonicMs();
     UploadState st{};
     st.databaseBytes = databaseBytes;
@@ -1196,12 +1204,11 @@ struct Uploader::State {
     st.dirty = committed > plan.through;
     st.mergeOrSnapshotActive = compacting;
     auto add = [](uint64_t& total, uint64_t value) { total += std::min(UINT64_MAX - total, value); };
-    // Charge the full encoded size of each replay input, even when
-    // replay starts partway through it. A partner's first PUT can
-    // arrive late just like a retry. Neither counts if replay skips it.
+    // A crossing input belongs to a later snapshot. Merge thresholds
+    // still count the full file, including a partially replayed suffix.
     for (auto& file : plan.logs) {
       auto size = files.at(fileName(file)).size;
-      add(st.selectedLogBytes, size);
+      if (!pinned || file.end <= *pinned) add(st.selectedLogBytes, size);
       if (file.kind == File::SMALL_LOG) {
         ++st.smallCount;
         add(st.smallBytes, size);
@@ -1210,6 +1217,8 @@ struct Uploader::State {
         add(st.mergedBytes, size);
       }
     }
+    if (!pinned && deferred && std::max(committed, plan.through) <= deferred->through &&
+        st.selectedLogBytes == deferred->logBytes) st.selectedLogBytes = 0;
     return st;
   }
 };
