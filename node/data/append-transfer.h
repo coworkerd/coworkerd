@@ -102,7 +102,7 @@ public:
     // on LOG until the operation has finished or the caller goes away.
     std::function<kj::Promise<kj::Own<void>>(PartnerPosition, std::optional<uint64_t>)> prepare = {};
     // A completed flush is durable even if its sender lost admission.
-    std::function<kj::Promise<bool>(PartnerPosition)> admitted = {};
+    std::function<kj::Promise<bool>(PartnerPosition, PartnerReply::Status)> admitted = {};
   };
 
   // The partner log outlives its receivers. Only standalone tests supply

@@ -211,7 +211,7 @@ struct AppendReceiver::Sink final: rpc::DataLogSink::Server {
     if (answer.status == PartnerReply::FLUSHED || answer.status == PartnerReply::OUT_OF_ORDER) {
       auto source = current(position);
       if (source && source->hooks.admitted) {
-        auto check = source->hooks.admitted(position);
+        auto check = source->hooks.admitted(position, answer.status);
         source.reset();
         admitted = co_await check;
       }
