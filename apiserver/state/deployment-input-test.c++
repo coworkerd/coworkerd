@@ -78,7 +78,7 @@ void roundTrip(const Revision& edit, const VersionPin& pin) {
 
 // Read the same on-disk format as the launchers. The conversion outlives
 // this directory. The other files must never appear in the proposal.
-DeploymentVersion unpack(bool single, std::string packageName = "first.json") {
+DeploymentVersion unpack(bool single, std::string packageName = "first.json", std::string id = "org") {
   auto pattern = (fs::temp_directory_path() / "deployment-input-XXXXXX").string();
   check(mkdtemp(pattern.data()) != nullptr, "temporary directory");
   fs::path dir(pattern);
@@ -106,19 +106,26 @@ DeploymentVersion unpack(bool single, std::string packageName = "first.json") {
   std::ofstream(dir / "manifest.json") <<
       R"({"compatibilityDate":"2025-01-01","workers":[{"workerId":"app","activeVersion":"v1",)"
       R"("versions":[{"versionId":"v1","mainModule":"main.js","contentHash":")" << hash << '"' << extra << "}]}]}";
-  auto input = readDeploymentManifest(dir / "manifest.json", "org");
+  auto input = readDeploymentManifest(dir / "manifest.json", id);
   auto files = readDeploymentCode(input, dir);
-  auto& original = *input.versions.at("org/app@v1");
+  auto& original = *input.versions.at(id + "/app@v1");
   if (!single) check(original.packagePath == (packageName.empty() ? fs::path{} : root / packageName),
       "wrong package path");
   files.objects.emplace("modules/" + std::string(64, 'f'), "not reachable");
-  auto result = DeploymentVersion::prepare("org", "app", "v1", original, files);
+  auto result = DeploymentVersion::prepare(id, "app", "v1", original, files);
   check(result.pin().contentHash != hash && result.pin().definitionHash != original.definitionHash,
       "old digest leaked into stored version");
   return result;
 }
 
 void fromFiles() {
+  for (std::string id: {"routes", "generation"}) {
+    auto input = unpack(true, {}, id);
+    check(workerFullName(input.pin().workerId) && input.pin().workerId == id + "/app", "lost upload tenant");
+    roundTrip(stage(input, tenant(id)), input.pin());
+  }
+  check(!tenantName("a-") && !workerFullName("a-/app") && apiName("a-"), "tenant and API name rules mixed");
+  refused([] { unpack(true, {}, "a-"); }, "invalid upload tenant");
   for (bool single: {true, false}) {
     auto prepared = unpack(single);
     auto edit = stage(prepared, tenant());

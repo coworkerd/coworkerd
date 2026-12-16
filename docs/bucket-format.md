@@ -78,7 +78,8 @@ do/<namespace id>/...                         object data and ownership (durable
 A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
 order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
-Node epoch registrations and state summaries have no `format` field (section 12).
+Node epoch registrations, control plane and tool member records, and state summaries have no
+`format` field (section 12).
 The objects under `tenants/<tenant id>/modules/` are raw module or asset bytes, without a wrapper.
 Definitions and package directories are JSON. Verify the digest of the bytes as stored, then
 validate their fields. Equivalent JSON escapes can give different hashes. A reader need not
