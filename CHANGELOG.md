@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-- Plan a fresh bucket and new node directories for 0.7.0. A zero `usage.retentionHours`
-  will select 744 hours. Export older history before the move. See the
-  [tenant operations notes](docs/releases/0.7.0.md).
-
 - The Compose `storage` entrypoint now passes `-master.peers=none` to SeaweedFS,
   enabling single-master fast resume so restarting the bundled object store
   reopens S3 in a couple of seconds instead of waiting a 10–20 s Raft election

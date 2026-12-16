@@ -438,8 +438,8 @@ with a tenant token and never needs bucket access.
 
 For each node replace the 0.6 tenant grants in the SeaweedFS example or RustFS template.
 Remove `cluster/tenants/` and the top-level `definitions/`, `packages/`, `modules/` and `bundles/`.
-The following table gives the tenant and cluster checks for a node. Read includes checking
-object metadata. List applies to the indicated directory and the required subdirectories.
+The following table covers ordinary node operation. Read includes checking object metadata.
+List applies to the indicated directory and the required subdirectories.
 
 | Object or prefix | Node access | Purpose |
 | --- | --- | --- |
@@ -453,7 +453,15 @@ object metadata. List applies to the indicated directory and the required subdir
 | `tenants/` | Read and list | Read a tenant's hint and content and list its manifest revisions. |
 | `credentials/` | None | Deny reads, listings and writes, including revocations. |
 
-Give the node **no writes to any row above**. Preserve the separate membership and data grants.
+**Permanent retirement** has one narrow exception. A departing node uses its own identity to
+create `cluster/retired-nodes/<its own id>` once. It first closes admission, settles outstanding
+work, releases its live shards and persists the decision locally. Grant no overwrite, delete or
+prefix-wide write. For a lost node, the operator must prevent the id from running again and
+wait for all its leases to expire before retiring it. Keep that exclusion through an uncertain
+outcome. In both cases, verify the retirement record's exact key, format and node id before
+cleanup. See [restart and leaving](../durable-data-format.md#64-restart-and-leaving).
+
+Preserve the separate membership and data grants.
 Read and list `members/` and `nodes/` across nodes. Restrict writes there to `members/<nodeId>/`
 and `nodes/<nodeId>/`, including deletion of the node's own expired usage. Keep the final slash
 so `node-1` cannot write for `node-10`. The flat control-plane advertisement
@@ -464,7 +472,8 @@ reserved. Tools publish no such record in 0.7.0.
 policies. Run `coworkerd check storage` with the deploy and node identities and
 `COWORKERD_READ_NODE_ID` as above. Inspect the individual results. A successful 0.6 check
 against `cluster/credentials/current` says nothing about access to `credentials/`.
-The released examples and probe do not cover the full 0.7 table.
+The released examples and probe do not cover the full 0.7 table. In particular, the RustFS
+example alone does not establish the multipart permissions needed for snapshot recovery.
 
 - Verify a node can read the marker, follow a change, list a tenant's revisions and read its
   module. The signed content probe uses the system tenant's module prefix.
@@ -838,6 +847,16 @@ marker even for offline and retired nodes. Restarting, rolling back the clock or
 cannot reopen a sealed hour. After an increase, history starts at the existing bound and grows
 from there. A late charge for an expired hour is logged and discarded.
 
+For example, shorten retention to 24 hours, then restart with 48 hours the next day.
+Each row follows a successful sweep on the same node. Times are UTC.
+
+| Sweep time | Configured hours | First retained hour |
+| --- | --- | --- |
+| 2026-05-04 12:30 | 48 | 2026-05-02 12:00 |
+| 2026-05-04 13:30 | 24 | 2026-05-03 13:00 |
+| 2026-05-05 01:30 | 48 | 2026-05-03 13:00 |
+| 2026-05-05 14:30 | 48 | 2026-05-03 14:00 |
+
 **Export within 31 days** or within the shorter period you set. Allow time for retries. For example,
 with the default period, export yesterday's completed UTC hours daily and revisit recent hours for
 late writes. Keep the results outside the cluster. Use aligned Unix millisecond boundaries with an
@@ -858,7 +877,11 @@ Check both `rows` and `total` against the [usage reply rules](../control-plane-a
 - If a store read fails, retry the whole range after recovery. The usage endpoint returns
   `503 STORAGE_UNAVAILABLE`. A tenant record can still be read with `usageLast24h: null` if
   only the usage lookup failed. For `422 USAGE_TENANT_REQUIRED` on the administrator's
-  `GET /v1/usage`, request each tenant separately.
+  `GET /v1/usage`, request each live tenant separately.
+
+**Export before deleting a tenant.** If 65,537 tenants use one node in an hour, the default
+all-tenant limit can force the individual queries above. After deletion the tenant's own
+usage endpoint can return 404 even while its hourly objects are still within retention.
 
 The same counters and flags apply to `usageLast24h` on `GET /v1/tenants/{id}` for the same
 24 hours and observations. Preserve the integer counts (`requests`, `logLines` and `egressBytes`)
@@ -1144,10 +1167,17 @@ for a trial load before deploying. Only `tool init` creates the marker. See [fre
 
 ### Tenant state and routes in 0.7
 
-Use the tenant id when checking a deployment. For example, the latest numbered revision under
-`tenants/acme/manifest/` gives the state of `acme`. The `tenants/acme/current` object is a hint.
-Check the numbered revisions even if the hint exists. Definitions, package directories and module
-or asset bytes live under `tenants/acme/definitions/`, `tenants/acme/packages/` and
+Check a tenant in this order, even when `tenants/acme/current` names a revision.
+
+1. Verify the registration `tenant-ids/acme` and check for `tenant-ids/acme.deleted`.
+2. Read the candidate revision under `tenants/acme/manifest/`, then list later names to the end.
+   Follow any higher revision and repeat. Without a usable hint, list the whole manifest directory.
+3. Check `tenant-ids/acme.deleted` again after the final listing. The mark overrides every
+   revision, including a delayed write that appeared after deletion. A `deleting` revision
+   already stops service before the permanent mark exists.
+
+Definitions, package directories and module or asset bytes live under
+`tenants/acme/definitions/`, `tenants/acme/packages/` and
 `tenants/acme/modules/` respectively. Even a single-file Worker uses tenant storage. Never fall
 back to a shared hash directory or another tenant's copy.
 
@@ -1159,19 +1189,19 @@ unchanged if the name remains. A node's list of active versions answers a differ
   `credentials/acme/<key id>` and its `.revoked` mark by name and verifies the active tenant.
   A key with the same suffix for another tenant is independent. Invalid or revoked credentials
   give 401, insufficient scope gives 403 and inability to verify storage gives 503.
-- To find a tenant, check `tenant-ids/acme` and `tenant-ids/acme.deleted`. During deletion, a
-  `deleting` revision stops service before the permanent mark exists. Resume interrupted deletion
-  through the control plane. The registration and mark survive directory cleanup. Never reuse
-  the id. An unreferenced content report alone gives no authority to delete a hash.
+- Resume interrupted deletion through the control plane. The registration and mark survive
+  directory cleanup. Never reuse the id. An unreferenced content report alone gives no authority
+  to delete a hash.
 - Only the internal tool changes the manifest of `default`. Administrators can read its record
   and usage. It cannot be deleted or issued tenant credentials.
 
 **Choosing the host.** The default host `*` is a routing convention. It cannot be registered
 as a hostname. If `shop.example` belongs to `acme`, only `acme` can match there. A route miss
-is final. For an unclaimed hostname the node checks routes under `*` for the tenant in the
-first path segment and for `default`. A prefix of `/acme` matches `/acme/orders` but misses
-`/acme-corp`. The longest matching prefix wins, then an exact host over `*`. For an equal
-match, `default` wins.
+is final. For an unclaimed hostname the node considers only the tenant in the first path
+segment and `default`. Check both exact host and `*` routes. A prefix of `/acme` matches
+`/acme/orders` but misses `/acme-corp`. The longest matching prefix wins, then an exact host
+over `*`, then `default` for an equal match. For instance, on an unclaimed `public.example`,
+the system route `public.example/acme` beats the tenant's `*/acme`.
 
 With `control.pathRouting` set to `false` the writers reject an ordinary tenant's default-host
 path in a route change or activation, even when submitted unchanged. Nodes keep serving stored
@@ -1238,7 +1268,9 @@ A tenant sees `confirmed` and `unconfirmed` counts. Only an administrator also s
 `confirmedNodes` and `unconfirmedNodes`. Wait for `complete: true`. If membership is unknown,
 even two zero counts cannot establish completion. A cold node can confirm without loading
 `acme`. A wait timeout leaves the published change in place. The 0.7 `cowctl` wait budget
-is 15 seconds unless skipped with `--no-wait`.
+is 15 seconds unless skipped with `--no-wait`. For example, if a refresh stalls for 20 seconds
+after publication, the wait can time out with one node unconfirmed. Query the same position
+again once the node has caught up.
 
 For `503 DEPLOYMENT_OUTCOME_UNKNOWN`, the write may have committed. Read the tenant's current
 state before deciding whether to retry. When the reply includes `tenantId` and `attemptedRevision`,
@@ -1256,15 +1288,18 @@ is null. Read `deployment.progress` in the [member summary](../cluster-state.md#
   `writersCut` still permits using a position that is present.
 - A pending first read or refresh for this tenant blocks confirmation. With `pendingCut: true`
   the 256 KiB summary omitted part of the list, so that node cannot confirm any tenant.
-  A missing or stale summary also leaves the node unconfirmed.
+  A missing or stale summary also leaves the node unconfirmed. For example, if all 256 default
+  catalog slots wait for refresh, 255 ids of 63 bytes plus `default` fit with 245,206 other
+  summary bytes. One more byte cuts the list.
 
 **Inspect one node** with the management token. `GET /__coworkerd/deployment` reports poll
 health under `deployment` through `watchConnected`, `watchLastError` and `pollFailures`.
 For a tenant, use `GET /__coworkerd/state` instead. In its `deployment` object check
 `residentTenants` and `failedRefreshes` together. A failed refresh can leave the last verified
 view serving. The full view lists up to 256 active Workers under `activeVersions` and
-`activeVersionDetails`. If `activeVersionsTruncated` is true, absence from those maps is
-inconclusive.
+`activeVersionDetails`. Three resident tenants with 100, 100 and 57 active Workers reach
+257 within the default quotas. With `activeVersionsTruncated` true, the last Worker is
+absent from those maps even though it is active.
 
 Nodes start with `default` resident and load ordinary tenants on demand. If storage fails,
 a verified resident can still serve while a cold tenant, hostname or required policy lookup
