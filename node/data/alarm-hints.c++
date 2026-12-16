@@ -593,21 +593,22 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
     try {
       page = co_await store.list(shard, cursor.probeFirst ? std::string{} : continuation);
     } catch (const kj::Exception& error) {
-      // Only an HTTP answer to a continuation warrants a first-page
-      // probe. A lost reply leaves the cursor intact. If the probe also
-      // fails, retry the saved token, including its split-object state.
-      if (!resumable || continuation.empty() ||
-          (!cursor.probeFirst && describeObjectCreateFailure(error).status == 0)) throw;
-      cursor.probeFirst = !cursor.probeFirst;
-      if (sharedError == kj::none) {
-        KJ_IF_SOME(first, ctx.firstError) { sharedError = kj::mv(first); }
-        else { sharedError = kj::getCaughtExceptionAsKj(); }
+      if (!resumable || continuation.empty()) throw;
+      // A failed probe goes back to the saved token. Lost replies (even
+      // after 2xx headers) must retry the current token, which may already
+      // belong to a new pass started during this visit.
+      const auto status = describeObjectCreateFailure(error).status;
+      cursor.probeFirst = !cursor.probeFirst && status != 0 && (status < 200 || status >= 300);
+      auto failure = kj::getCaughtExceptionAsKj();
+      KJ_IF_SOME(prior, ctx.firstError) {
+        failure.wrapContext(__FILE__, __LINE__, kj::str("earlier alarm failure: ", prior.getDescription()));
       }
+      sharedError = kj::mv(failure);
       co_return cursor;
     }
     if (cursor.probeFirst) {
       cursor.probeFirst = false;
-      cursor.catchingUp = true;
+      cursor.resumePast = std::exchange(cursor.lastName, {});
       currentObject.reset();
       currentMinDue = 0;
       cycleState = {};
@@ -647,14 +648,14 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
       break;
     }
     continuation = std::move(page.nextToken);
-    if (!page.objects.empty() && page.objects.back().key > cursor.lastName) {
+    if (!page.objects.empty()) {
       cursor.lastName = page.objects.back().key;
-      cursor.catchingUp = false;
+      if (cursor.resumePast && cursor.lastName > *cursor.resumePast) cursor.resumePast.reset();
     }
-    if ((pagesScanned >= maxPages && !cursor.catchingUp) || (schedule && ctx.firstError != kj::none)) {
-      // A later failed LIST must not mask a scheduling error or replay
-      // the rejected object before the pending one. Return both the
-      // error and the completed page's split-object cursor together.
+    // Outside catch-up, report an object failure before another LIST.
+    // During catch-up, even a persistently failing object cannot stop
+    // every restart on the same page.
+    if (!cursor.resumePast && (pagesScanned >= maxPages || (resumable && ctx.firstError != kj::none))) {
       KJ_IF_SOME(err, ctx.firstError) {
         if (sharedError == kj::none) sharedError = kj::mv(err);
       }
