@@ -96,6 +96,14 @@ DeploymentVersion DeploymentVersion::prepare(const std::string& tenant, const st
 
 std::variant<Revision, TenantRefusal> DeploymentVersion::propose(
     const state::Manifest& base, std::optional<uint64_t> archiveBytes) const {
+  Revision edit{base};
+  if (auto error = appendTo(edit, archiveBytes)) return *error;
+  return edit;
+}
+
+std::optional<TenantRefusal> DeploymentVersion::appendTo(
+    Revision& edit, std::optional<uint64_t> archiveBytes) const {
+  auto& base = edit.manifest;
   KJ_REQUIRE(tenantOf(stored.workerId) == base.tenantId, "deployment for a different tenant");
   KJ_REQUIRE(!base.readOnly, "cannot rewrite a tenant with unknown fields");
   if (!base.revision || base.status != "active") failConflict("deployment requires an active tenant");
@@ -109,8 +117,7 @@ std::variant<Revision, TenantRefusal> DeploymentVersion::propose(
   auto worker = workerNameOf(stored.workerId);
   const auto workerCount = base.workers.size() + (base.workers.contains(worker) ? 0 : 1);
   if (workerCount > q.workers) return quota("workers", workerCount, q.workers);
-  Revision edit{base};
-  auto& versions = edit.manifest.workers[worker].versions;
+  auto& versions = base.workers[worker].versions;
   auto [at, added] = versions.try_emplace(stored.versionId, ManifestVersion{stored.definitionHash, base.revision + 1});
   if (!added && at->second.definitionHash != stored.definitionHash) {
     try {
@@ -125,8 +132,8 @@ std::variant<Revision, TenantRefusal> DeploymentVersion::propose(
 
   // On a duplicate upload preserve the first upload position. The same
   // bytes can still be needed to stage a trial or repair missing content.
-  edit.content = content;
-  return edit;
+  edit.content.insert(edit.content.end(), content.begin(), content.end());
+  return {};
 }
 
 }  // namespace coworkerd::control

@@ -850,6 +850,34 @@ constexpr File snapshot{File::SNAPSHOT, 1, 2, term};
 
 std::string name(File file) { return key(FileKey{db, file}); }
 
+void restoreFirstFile(kj::WaitScope& wait) {
+  Fixture f;
+  RestoreUploader writer(f.store, f.codec, f.sums);
+  Pages image{{1, std::string(pageSize, 'a')}, {2, std::string(pageSize, 'b')}};
+  ltx::Pages pages = [&](const ltx::Page& sink) {
+    for (auto& [n, page] : image) sink(n, page);
+  };
+  ltx::Header header{0, 0, pageSize, 2, 1, 2, 0, 410};
+  bool current = false;
+  unsigned checks = 0;
+  RestoreUploader::Access access{"tenant", [&] { return current; },
+      [&]() -> kj::Promise<void> { ++checks; co_await kj::evalLater([] {}); },
+      [](auto work) { return kj::evalLater(std::move(work)); }};
+  auto publish = [&](uint64_t sum) {
+    writer.publish({db, snapshot}, header, sum, pages, access).wait(wait);
+  };
+  rejects([&] { publish(checksum(image)); });
+  current = true;
+  rejects([&] { publish(checksum(image) ^ 1); });
+  KJ_REQUIRE(!f.store.begins && !checks);
+  publish(checksum(image));
+  const auto& first = f.image(snapshot);
+  KJ_REQUIRE(first.header.first == 1 && first.header.last == 2 && !first.header.preChecksum &&
+      first.header.timestampMs == 410 && first.pages == image && first.post == checksum(image));
+  KJ_REQUIRE(checks == 3 && f.store.completes == 1 && f.source.publishedFiles.empty() &&
+      f.source.history.commits.empty());
+}
+
 void packing(kj::WaitScope& wait) {
   Fixture f;
   auto& h = f.source.history;
@@ -3432,6 +3460,7 @@ kj::Promise<void> removeFacet(PruningContext s) {
 int main() {
   thresholds();
   auto io = kj::setupAsyncIo();
+  restoreFirstFile(io.waitScope);
   coveredRetry(io.waitScope);
   coveredFacet(io.waitScope);
   listedBeforeAnswer(io.waitScope);

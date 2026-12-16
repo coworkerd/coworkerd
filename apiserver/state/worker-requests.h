@@ -162,6 +162,23 @@ public:
     return removeEntry(std::move(target), std::move(name), maxRetries + 1);
   }
 
+  // The proposed definitions have been staged. Check the same active
+  // closure as GET even for --no-trial. Only an invalid retained Worker
+  // requires reading its previous view to decide whether it regressed.
+  kj::Promise<void> checkDeployment(const state::Manifest& base, const state::Manifest& next,
+      const std::set<std::string>& submitted) {
+    KJ_REQUIRE(!writer.servesApi() && next.tenantId == base.tenantId, "expected a tenant deployment");
+    auto problems = activeWorkerProblems(co_await removalSnapshot(next, {}, false), keys);
+    std::optional<std::map<std::string, std::string>> previous;
+    for (const auto& [name, reason]: problems) {
+      if (!submitted.contains(name)) {
+        if (!previous) previous = activeWorkerProblems(co_await removalSnapshot(base, {}, false), keys);
+        if (previous->contains(name)) continue;
+      }
+      failConflict("deployment would invalidate Worker " + workerFullId(next.tenantId, name) + ": " + reason);
+    }
+  }
+
   // Read only the definitions that could still bind a removed Worker.
   // For secret deletion only the Worker's own definition matters.
   kj::Promise<WorkerSnapshot> removalSnapshot(state::Manifest head, std::set<std::string> names, bool secret) {

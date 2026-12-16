@@ -109,6 +109,14 @@ public:
       state::RestoreIntent, int64_t firstFileMs) = 0;
 };
 
+// The destination owner receives an existing reservation. It can read
+// the live tenant and verify the copy, but cannot reserve or activate.
+// Return the first file's verified timestamp only for this pending copy.
+// An already active entry must be resolved by the tenant writer.
+using ReadRestoreManifest = std::function<kj::Promise<state::Manifest>(std::string tenantId)>;
+kj::Promise<int64_t> verifyReservedRestore(RestoreCopy&, state::NamespaceReader&, ReadRestoreManifest,
+    RestoreCall, RestoreIO::Reservation, std::function<int64_t()> wallClockMs);
+
 // Reserve, then answer only from the live entry. A receipt matching the call,
 // destination and resolved position exactly completes a retry without copying
 // once activate has published it. Otherwise take a grant, then read the staged

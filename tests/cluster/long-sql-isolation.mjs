@@ -4,7 +4,7 @@ import { appendFile, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Cluster, eventually } from './cluster.mjs';
+import { Cluster } from './cluster.mjs';
 import { matchesKernelPin, readKernelPin } from './kernel-provenance.mjs';
 
 const [kernel, output, ...extra] = process.argv.slice(2);
@@ -28,11 +28,12 @@ const [owner] = cluster.nodes;
 const objectClass = 'IsolationProbe';
 
 async function provisionDatabase(tenant, name) {
-  const { database, revision } = await cluster.api(`${tenant.path}/databases/${name}`, {
+  const { database, change } = await cluster.api(`${tenant.path}/databases/${name}`, {
     method: 'POST', token: tenant.token,
   });
+  await cluster.waitForChange(tenant.path, change);
   return { path: `${tenant.path}/databases/${name}/query`, namespace: database.namespaceId.slice(0, 12),
-    token: tenant.token, revision, name };
+    token: tenant.token, name };
 }
 
 async function seed({ path, token, name }) {
@@ -140,10 +141,6 @@ async function run() {
   const blocking = await provisionDatabase(first, 'blocking');
   const sameTenant = await provisionDatabase(first, 'same-tenant');
   const otherTenant = await provisionDatabase(second, 'other-tenant');
-  await eventually('the threaded owner has applied the three database catalogs', async () => {
-    const { storage } = await cluster.state(owner);
-    assert.ok(Number(storage.appliedTenantsRevision) >= otherTenant.revision);
-  });
   for (const db of [blocking, sameTenant, otherTenant]) await seed(db);
   await cluster.deploy(first, 'object', `
     export class ${objectClass} { fetch() { return new Response('object'); } }

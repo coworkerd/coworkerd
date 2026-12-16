@@ -273,6 +273,35 @@ NodeRestoreSelector nodeRestoreSelector(OpenRestoreSource open, uint64_t retenti
   };
 }
 
+kj::Promise<int64_t> copyReservedDatabase(state::NamespaceReader& names, ReadRestoreManifest read,
+    std::string tenant, std::string name, std::string destination, std::string operation,
+    OpenRestoreCopy open, std::function<int64_t()> wallClockMs) {
+  auto manifest = co_await read(tenant);
+  auto it = manifest.databases.find(name);
+  KJ_REQUIRE(manifest.tenantId == tenant && manifest.status == "active" && it != manifest.databases.end(),
+      "restore tenant or database unavailable");
+  auto& db = it->second;
+  KJ_REQUIRE(db.id == destination && db.status == "restoring" && db.restore && !db.restoreReceipt &&
+      db.restore->operationId == operation, "restore reservation changed");
+  const auto& saved = *db.restore;
+  auto& pos = saved.resolved;
+  Database source{{saved.sourceNamespaceId, state::databaseRootId(saved.sourceNamespaceId)}, 0};
+  KJ_REQUIRE(source.object.objectId == pos.objectId && !pos.database && saved.sourceNamespaceId != destination,
+      "incorrect restore root");
+  Bookmark point{source, pos.through, pos.checksum, pos.imageSha256};
+  RestoreCall call{std::move(tenant), std::move(name), std::move(operation), std::move(source), point};
+  if (auto time = std::get_if<int64_t>(&saved.requested)) {
+    call.requested = *time;
+  } else {
+    KJ_REQUIRE(std::get<state::RestorePosition>(saved.requested) == pos, "restore bookmark changed");
+  }
+  RestoreIO::Reservation reservation{{{destination, state::databaseRootId(destination)}, 0}, std::move(point)};
+  auto copy = open(call, reservation);
+  KJ_REQUIRE(copy.get() != nullptr, "missing restore copy");
+  co_return co_await verifyReservedRestore(*copy, names, std::move(read), std::move(call),
+      std::move(reservation), std::move(wallClockMs));
+}
+
 kj::Promise<Database> restoreDatabase(RestoreIO& tenant, RestoreActivation& activation,
     state::NamespaceReader& names, RestoreCall call, OpenRestoreCopy open,
     std::function<int64_t()> wallClockMs) {

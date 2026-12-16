@@ -29,15 +29,11 @@ export async function tenantLogDelivery(cluster) {
   };
 
   await cluster.deploy(tenant, 'worker', workerSource);
-  await cluster.api(`${tenant.path}/workers/worker`, {
+  const { change } = await cluster.api(`${tenant.path}/workers/worker`, {
     token: tenant.token, method: 'PATCH', body: { limits: { cpuMs: 100 } },
   });
-  await eventually('the log delivery Worker has applied its CPU limit', async () => {
-    const status = await cluster.api('/v1/status');
-    const state = await cluster.state(node);
-    assert.equal(String(state.storage.appliedTenantsRevision), String(status.storage.tenantsRevision));
-    await ready();
-  });
+  await cluster.waitForChange(tenant.path, change);
+  await eventually('the log delivery Worker is ready with its CPU limit', ready);
 
   // Intercept only this Worker's log POSTs inside the disposable test cluster.
   const proxy = cluster.project + '-log-source';

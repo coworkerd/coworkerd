@@ -29,6 +29,7 @@ const TermRecord owner{shard, term.number, local, "left", std::string(32, 'd'), 
 const std::string cursor("a\0b", 3);
 const Term previous{WRITE_GENERATION, 5};
 struct Notices {
+  AppendReceiver* receiver = nullptr;
   unsigned incomingFinish = 0;
   std::vector<std::string> pages;
   bool stall = false;
@@ -81,6 +82,10 @@ struct Service final: rpc::DataPeer::Server {
   kj::Promise<void> openDataLog(OpenDataLogContext context) override {
     auto from = context.getParams().getOwner();
     KJ_REQUIRE(from.getDestinationEpoch() == other.nodeEpoch && from.getClusterId() == bucket.clusterId.c_str());
+    if (notices.receiver) {
+      context.getResults().setSink(notices.receiver->open(from));
+      return kj::READY_NOW;
+    }
     context.getResults().setSink(kj::heap<Sink>(notices, notices.pieces.size()));
     notices.pieces.emplace_back();
     return kj::READY_NOW;
@@ -145,7 +150,7 @@ struct Fixture {
   coworkerd::Member& target() { return table.members.at(other.nodeId); }
   coworkerd::Member& self() { return table.members.at(local.nodeId); }
 
-  explicit Fixture(uint32_t generation = 2) {
+  explicit Fixture(uint32_t generation = INTER_NODE_GENERATION) {
     table.members[local.nodeId] = {"owner", "a", "23", 1, "active", 0, 0, 1, "left", 0, generation};
     table.members[other.nodeId] = {"peer", "b", "41", 2, "active", 0, 0, 1, "right", 0, generation};
     delivered = registrations.update(table);
@@ -193,9 +198,11 @@ void registration(kj::WaitScope& wait) {
   ++wrong.epoch;
   reject(f.peers->connect(wrong), wait);
   reject(f.peers->connect({{local.nodeId, bucket.clusterId, {}}, local.nodeEpoch}), wait);
-  f.target().interNodeGeneration = 3;
+  f.target().interNodeGeneration = 1;
   reject(f.peers->connect(remote), wait);
-  f.target().interNodeGeneration = 2;
+  f.target().interNodeGeneration = INTER_NODE_GENERATION + 1;
+  reject(f.peers->connect(remote), wait);
+  f.target().interNodeGeneration = INTER_NODE_GENERATION;
   f.target().durableProcesses = 0;
   reject(f.peers->connect(remote), wait);
   f.target().durableProcesses = 1;
@@ -382,6 +389,92 @@ void transfer(kj::WaitScope& wait) {
   }
 }
 
+// Run both ends of the append protocol over one NodeSessions connection.
+// Pause the first reply after the journal confirms position 6. The retry
+// sees that same durable position. A send skipping 7 gets a gap instead.
+struct PausedJournal {
+  struct Attempt {
+    bool closed = false;
+    void abandon() { closed = true; }
+  };
+  Attempt* pending = nullptr;
+  unsigned opens = 0, appends = 0, notices = 0;
+
+  kj::Promise<PartnerReply> append(rpc::Append::Reader part, uint64_t, Attempt* attempt) {
+    KJ_REQUIRE(!attempt->closed && !part.getPrefixInBucket() &&
+        part.getOffset() == 0 && part.getFrames().size() == part.getTotalBytes());
+    PartnerPosition durable{db, shard.number, term, 6};
+    if (++appends == 1) pending = attempt;
+    else KJ_REQUIRE(pending != attempt, "reused an outstanding attempt");
+    if (part.getPosition().getCommit() == 8) {
+      return PartnerReply{PartnerReply::OUT_OF_ORDER, {}, durable};
+    }
+    KJ_REQUIRE(part.getPosition().getCommit() == 6);
+    return PartnerReply{PartnerReply::FLUSHED, durable};
+  }
+  kj::Promise<void> uploaded(PartnerPosition p, uint64_t) {
+    KJ_REQUIRE(p.database == db && p.shard == shard.number && p.term == term && p.through == 6);
+    ++notices;
+    return kj::READY_NOW;
+  }
+};
+
+void overlappingTransfers(kj::WaitScope& wait) {
+  for (bool withdraw: {false, true}) {
+    PausedJournal journal;
+    auto release = kj::newPromiseAndFulfiller<void>();
+    unsigned checks = 0;
+    auto receiver = AppendReceiver::bind<PausedJournal::Attempt>(journal, {
+      bucket, {{local.nodeId, bucket.clusterId, {}}, local.nodeEpoch},
+      [&](rpc::Sender::Reader sender) {
+        ++journal.opens;
+        return sender.getDestinationEpoch() == other.nodeEpoch && sender.getInstance() == "left";
+      },
+      [](const PartnerPosition& p) { return p.database == db && p.shard == shard.number && p.term == term; },
+      [] { return 27; }, {2, 2}, {},
+      [&](PartnerPosition p, PartnerReply::Status result) -> kj::Promise<bool> {
+        KJ_REQUIRE(result == (p.through == 6 ? PartnerReply::FLUSHED : PartnerReply::OUT_OF_ORDER));
+        if (++checks == 1) co_await release.promise;
+        co_return true;
+      }
+    });
+    Delivery f;
+    f.notices.receiver = &receiver;
+    auto record = std::make_shared<const Commit>(Commit{db, shard.number, term, 6, 11, 12,
+        {123, 4096, std::string(4096 + 24, 'x')}});
+    f.request.message = OwnerTransfer::Append{record, false};
+    auto first = f.send();
+    KJ_REQUIRE(!first.poll(wait) && checks == 1, "first reply was not held");
+    auto original = std::exchange(f.attempt, std::make_shared<const uint8_t>(1));
+    f.gate.attempt = f.attempt;
+    auto retry = f.send().wait(wait);
+    KJ_REQUIRE(retry.current() && retry.kind == TransferReply::CONFIRMED && retry.through == 6,
+        "retry lost its confirmation");
+    auto later = std::make_shared<const Commit>(Commit{db, shard.number, term, 8, 13, 14,
+        {125, 4096, std::string(4096 + 24, 'y')}});
+    f.request.message = OwnerTransfer::Append{later, false};
+    auto gap = f.send().wait(wait);
+    KJ_REQUIRE(gap.current() && gap.kind == TransferReply::RESUME && gap.through == 6,
+        "gap was acknowledged");
+    f.request.message = PartnerPosition{db, shard.number, term, 6};
+    auto notice = f.send().wait(wait);
+    KJ_REQUIRE(notice.current() && notice.kind == TransferReply::NONE && !notice.through &&
+        journal.notices == 1 && journal.appends == 3 && checks == 3 && journal.opens == 4 && f.changes.size() == 1,
+        "notice shared a sink or acknowledged the append");
+    KJ_REQUIRE(!first.poll(wait), "another send completed the paused append");
+    if (withdraw) original.reset();
+    release.fulfiller->fulfill();
+    if (withdraw) {
+      reject(kj::mv(first), wait);
+    } else {
+      auto ack = first.wait(wait);
+      KJ_REQUIRE(ack.current() && ack.kind == TransferReply::CONFIRMED && ack.through == 6,
+          "late confirmation crossed sends");
+    }
+    KJ_REQUIRE(retry.current() && gap.current() && notice.current(), "a retired attempt closed the shared connection");
+  }
+}
+
 void relay(kj::WaitScope& wait) {
   Delivery f;
   auto commit = Commit{db, shard.number, term, 6, 11, 12, {123, 4096, std::string(4096 + 24, 'x')}};
@@ -394,15 +487,21 @@ void relay(kj::WaitScope& wait) {
   bool fail = false;
   auto retry = kj::newPromiseAndFulfiller<void>();
   auto notified = kj::newPromiseAndFulfiller<void>();
+  auto both = kj::newPromiseAndFulfiller<void>();
+  auto failedNotice = kj::newPromiseAndFulfiller<void>();
   OwnerDelivery delivery(db, owner, bucket, {
     [&](const std::string& name) { KJ_REQUIRE(name == other.nodeId); return resolved; },
     [&](bool admitting) { return serving && (!admitting || accepting); },
     [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
       if (auto append = std::get_if<OwnerTransfer::Append>(&job->message)) {
         copies.push_back(append->record);
+        if (copies.size() == 2) both.fulfiller->fulfill();
       } else {
         notices.push_back(std::get<PartnerPosition>(job->message).through);
-        if (fail) KJ_FAIL_REQUIRE("lost upload notice");
+        if (fail) {
+          failedNotice.fulfiller->fulfill();
+          KJ_FAIL_REQUIRE("lost upload notice");
+        }
       }
       auto result = co_await f.peers->transfer(job, f.gate, [&] { return f.held; });
       if (afterAnswer) afterAnswer();
@@ -437,8 +536,16 @@ void relay(kj::WaitScope& wait) {
   ++wrong.shard;
   reject(delivery.send(other.nodeId, wrong, true), wait);
   KJ_REQUIRE(copies.empty());
+  // A process writer resolves the registered peer on CONTROL. Its
+  // opening must still admit the append when that answer reaches LOG.
+  auto stale = send();
+  accepting = false;
+  reject(kj::mv(stale), wait);
+  KJ_REQUIRE(copies.empty());
+  accepting = true;
   auto first = send();
   auto second = delivery.send(other.nodeId, commit, false);
+  both.promise.wait(wait);
   KJ_REQUIRE(copies.size() == 2 && !copies[0].expired() && copies[0].lock() == copies[1].lock());
   first.wait(wait);
   second.wait(wait);
@@ -475,6 +582,7 @@ void relay(kj::WaitScope& wait) {
   delivery.uploaded(other.nodeId, db, term, 7);
   delivery.uploaded(other.nodeId, db, term, 9);
   delivery.uploaded(other.nodeId, db, term, 8);
+  failedNotice.promise.wait(wait);
   KJ_REQUIRE(notices == std::vector<uint64_t>{7});
   fail = false;
   retry.fulfiller->fulfill();
@@ -640,5 +748,6 @@ int main() {
   coworkerd::data::finish(wait);
   coworkerd::data::notify(wait);
   coworkerd::data::transfer(wait);
+  coworkerd::data::overlappingTransfers(wait);
   coworkerd::data::relay(wait);
 }

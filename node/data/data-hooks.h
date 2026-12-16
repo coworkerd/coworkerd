@@ -11,11 +11,13 @@ namespace coworkerd {
 class DurableShards;
 class DurableLogPort;
 class AlarmSchedule;
-namespace catalog { class NamespaceDispatch; class TenantAccess; }
+namespace catalog { class NamespaceDispatch; class TenantAccess; class CatalogSource; }
 
 namespace data {
 
 class NodeGrant;
+class RestoreGrant;
+class RestoreWorkers;
 class NodeFinishReceiver;
 class NamespaceRevocations;
 class LocalPartner;

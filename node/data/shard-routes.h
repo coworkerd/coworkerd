@@ -13,6 +13,7 @@ struct RouteInputs {
   // Same recorded registrations and recovered departure intent as startup.
   std::shared_ptr<state::NodeDirectory> directory = {};
   std::shared_ptr<const VoluntaryDepartureController> departure = {};
+  std::function<kj::Promise<void>()> refreshMembers = {};
 };
 
 }  // namespace coworkerd::data

@@ -101,12 +101,13 @@ void intercept(const std::string& mode, bool wire = false) {
   unsigned calls = 0, debits = 0;
   bool cancelled = false;
   EgressService service(config, "fixture", network, timer, table, [] { return std::vector<std::string>{}; }, process,
-      [&](const EgressInvocation& invocation) {
-        KJ_REQUIRE(invocation.execution.worker == "customer/api" && invocation.execution.version == "v2");
-        ++debits;
-        return EgressDebit::charged;
-      }, {}, {}, {}, [&](const EgressInvocation&) {
+      [&](const EgressInvocation&) {
         EgressRoute route;
+        route.charge = [&](const EgressInvocation& invocation) {
+          KJ_REQUIRE(invocation.execution.worker == "customer/api" && invocation.execution.version == "v2");
+          ++debits;
+          return EgressDebit::charged;
+        };
         route.policyWorker = "platform/policy";
         route.attachmentRevision = 37;
         route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge&) -> EgressPolicyDispatch {
@@ -239,11 +240,12 @@ void reservation(bool background) {
   };
   EgressService service(config, "fixture", network, timer, table, [] { return std::vector<std::string>{}; }, process,
       [&](const EgressInvocation& invocation) {
-        if (invocation.execution.worker == "customer/api") ++customerDebits;
-        else ++policyDebits;
-        return EgressDebit::charged;
-      }, {}, {}, {}, [&](const EgressInvocation& invocation) {
         EgressRoute route;
+        route.charge = [&](const EgressInvocation& caller) {
+          if (caller.execution.worker == "customer/api") ++customerDebits;
+          else ++policyDebits;
+          return EgressDebit::charged;
+        };
         if (invocation.execution.worker == "platform/policy") {
           route.operation = operation;
           route.privateNetwork = true;
@@ -287,8 +289,12 @@ void privateGrant(bool enabled) {
   config.defaultPolicy = "deny";
   EgressService service(config, "fixture", network, io.provider->getTimer(), table,
       [] { return std::vector<std::string>{}; }, process,
-      [](const EgressInvocation&) { return EgressDebit::charged; }, {}, {}, {},
-      [enabled](const EgressInvocation&) { EgressRoute route; route.privateNetwork = enabled; return route; });
+      [enabled](const EgressInvocation&) {
+        EgressRoute route;
+        route.charge = [](const EgressInvocation&) { return EgressDebit::charged; };
+        route.privateNetwork = enabled;
+        return route;
+      });
   auto updates = service.run().eagerlyEvaluate(nullptr);
   auto headers = sourceHeaders(table, false);
   kj::NullStream body;
@@ -316,11 +322,12 @@ void expiredEvent() {
       [](const std::string& token) -> std::optional<EgressSource> {
         if (token == "fixture") return EgressSource{"copy", 1, true};
         return std::nullopt;
-      }, [&](const EgressInvocation& invocation) {
-        KJ_REQUIRE(lease.hasActiveBudget(100) && !lease.live(100));
-        return debitEgressEvent(invocation, &lease, true, false, 100);
-      }, {}, {}, {}, [&](const EgressInvocation&) -> EgressRoute {
+      }, [&](const EgressInvocation&) {
         EgressRoute route;
+        route.charge = [&](const EgressInvocation& invocation) {
+          KJ_REQUIRE(lease.hasActiveBudget(100) && !lease.live(100));
+          return debitEgressEvent(invocation, &lease, true, false, 100);
+        };
         route.policyWorker = "platform/policy";
         route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge&) -> EgressPolicyDispatch {
           ++policySelections;
@@ -472,14 +479,15 @@ void actorBudget() {
           [](const std::string& token) -> std::optional<EgressSource> {
             if (token == "fixture") return EgressSource{"copy", 1, true};
             return std::nullopt;
-          }, [&](const EgressInvocation& invocation) {
-            admission = debitEgressActor(invocation, kind == "missing" ? nullptr : &lease,
-                attached, false, 100, attached ? std::optional(InvocationBudget{3, 0}) : std::nullopt);
-            // End the event between debit and dispatch. Its payer must not change.
-            lease.expiresAtMonotonicMs = 99;
-            return *admission;
-          }, {}, {}, {}, [&](const EgressInvocation&) {
+          }, [&](const EgressInvocation&) {
             EgressRoute route;
+            route.charge = [&](const EgressInvocation& invocation) {
+              admission = debitEgressActor(invocation, kind == "missing" ? nullptr : &lease,
+                  attached, false, 100, attached ? std::optional(InvocationBudget{3, 0}) : std::nullopt);
+              // End the event between debit and dispatch. Its payer must not change.
+              lease.expiresAtMonotonicMs = 99;
+              return *admission;
+            };
             if (attached) {
               route.policy = [&](std::shared_ptr<OutboundEgressOperation>, double, const EgressCharge& charged) {
                 ++policies;
@@ -543,7 +551,7 @@ void sourceOwnership() {
         [&](const std::string& token) -> std::optional<EgressSource> {
           if (token == "fixture") return EgressSource{"copy", 1, test.durable};
           return std::nullopt;
-        }, [](const EgressInvocation&) -> EgressDebit {
+        }, [](const EgressInvocation&) -> EgressRoute {
           KJ_FAIL_REQUIRE("mode-off must not debit or dispatch");
         });
     kj::HttpHeaders headers(table);

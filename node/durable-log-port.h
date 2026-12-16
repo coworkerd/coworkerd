@@ -191,11 +191,8 @@ public:
       std::string processId, uint64_t generation, std::string definition);
   // Keeps the object with the process that serves one of its WebSockets, until it is dropped.
   kj::Own<void> holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation);
-  // What a WAL frame may take (DurableLog::sqlWalFrameLimitBytes). It follows from the settings alone, so it is no
-  // question.
-  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const {
-    return DurableLog::sqlWalFrameLimitBytes(config, storage);
-  }
+  // SQLite must reject a transaction too large for its journal before commit.
+  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const;
   // A request to the object failed (DurableLog::objectFailed).
   void objectFailed(std::string namespaceId, std::string objectId, uint64_t shardEpoch, std::string kind, std::string reason);
   kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> authorizeSocketOpen(DurableLog::ObjectIdentity object,

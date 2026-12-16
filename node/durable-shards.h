@@ -97,6 +97,10 @@ public:
   // pending operations belong to this shard service and end before it.
   kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard);
 
+  // On CONTROL. Only a definite non-owner result before copying is empty.
+  kj::Promise<std::optional<int64_t>> restoreDatabase(catalog::CatalogSource&, data::RestoreWorkers&,
+      std::string tenant, std::string database, std::string destination, std::string operation);
+
   // Where a request to an object of shard `shard` goes, decided at the node where its caller runs. `retry`: the first
   // attempt went to `failedNode` and was refused, or could not be sent -- the shard is read from the store again (its
   // epochs listed) and its owner's liveness checked against the store. `designated`: the first attempt asked
@@ -179,12 +183,14 @@ private:
   struct Routes {
     virtual ~Routes() noexcept(false) = default;
     virtual kj::Promise<ShardRoute> resolve(Key) = 0;
+    virtual kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant>) = 0;
     virtual uint64_t current(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
   };
   struct Registered;
   std::unique_ptr<Routes> routes;
+  std::set<std::string> restoring;
   static std::string termNonce();
   void useDataRoutes();
   kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming);
@@ -229,7 +235,7 @@ private:
   kj::Promise<ShardRoute> acquireNow(std::string namespaceId, uint32_t shard, Latest latest, std::string reason, bool repairHint = true);
   kj::Promise<ShardRoute> waitForAtomic();
   void remember(const Key& key, const Latest& latest);
-  void writeHint(const std::string& namespaceId, uint32_t shard, const ShardEpoch& record, bool released);
+  void writeHint(const data::Shard& shard, uint64_t epoch, const data::Member& owner, bool released);
   ShardRoute forwardTo(const ShardEpoch& record, const std::string& source);
   kj::Promise<void> refreshRestartForward(std::string namespaceId, uint32_t shard, std::string nodeId, uint64_t nodeEpoch);
   void log(const std::string& event, const std::string& namespaceId, uint32_t shard, const std::string& fields);

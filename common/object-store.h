@@ -199,8 +199,7 @@ ObjectCreateFailure describeObjectCreateFailure(const kj::Exception& error);
 
 // Credentials are never included in diagnostics. This client deliberately uses
 // only path addressing and signed, single-chunk payloads, without an AWS SDK.
-// Keys: content by hash under bundles/, definitions/, modules/ and packages/ (lower-case hexadecimal paths), and
-// the cluster's state under members/, cluster/, tenants/, tenant-ids/, hostnames/, credentials/,
+// Keys: tenant code and cluster state under members/, cluster/, tenants/, tenant-ids/, hostnames/, credentials/,
 // namespaces/, nodes/, do/ and alarm-wake/by-owner/
 // (and check/, `coworkerd check`'s probes): '/'-separated segments of letters,
 // digits, '.', '_' and '-', none of them "." or "..". Only the S3 backend keeps state: create, list and remove
@@ -241,8 +240,7 @@ public:
   kj::Promise<MultipartPage> listMultipartPage(std::string prefix,
       std::string keyMarker = {}, std::string uploadIdMarker = {}, uint32_t maxUploads = 1000);
 
-  // An overwrite, on the lane's connections. Only a PUT whose code-object key is the SHA-256 of its bytes can be
-  // resent after a 503.
+  // A single overwrite on the lane's connections. A failed PUT is never replayed here.
   kj::Promise<ObjectResponse> put(std::string key, std::string bytes, ObjectStoreLane lane = ObjectStoreLane::SHARED);
   kj::Promise<ObjectResponse> get(std::string key);
   // A conditional GET uses one previously observed strong entity tag.

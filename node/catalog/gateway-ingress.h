@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../asset-layer.h"
 #include "../selected-ingress.h"
 #include "../request-lease.h"
 #include "availability.h"
@@ -37,18 +38,28 @@ struct AdmittedIngress {
   }
 };
 
-// Both listener handoffs and direct HTTP calls enter accept() on CONTROL
-// after management, draining and memory checks. A missing result means
-// the catalog already answered (assets or a refusal).
+// Select once on CONTROL after the management, drain and resource checks.
+// Direct HTTP has a response already. Native preparation only has metadata.
 class GatewayIngress {
 public:
   virtual ~GatewayIngress() noexcept(false) = default;
-  virtual kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod method,
+  using Resolution = kj::OneOf<AdmittedIngress, kj::Own<PreparedHttpReply>>;
+  virtual kj::Promise<Resolution> resolve(kj::HttpMethod method, kj::StringPtr url,
+      const kj::HttpHeaders& headers, double deadline) = 0;
+
+  kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod method,
       kj::StringPtr url, const kj::HttpHeaders& headers, kj::HttpService::Response& response,
-      double deadline) = 0;
+      double deadline) {
+    auto result = co_await resolve(method, url, headers, deadline);
+    if (result.is<AdmittedIngress>()) co_return kj::mv(result.get<AdmittedIngress>());
+    co_await result.get<kj::Own<PreparedHttpReply>>()->send(response);
+    co_return std::nullopt;
+  }
 
   using PreparedBinding = std::variant<std::shared_ptr<const WorkerSource>, Refusal>;
   virtual kj::Promise<PreparedBinding> bindPolicy(std::shared_ptr<const WorkerSource> child) = 0;
+  virtual std::shared_ptr<const WorkerSource> actorSource(
+      const std::string& worker, const std::string& version) = 0;
 
   // A normal service call made by a policy Worker can wait for another
   // tenant. The pending call ends with its caller or its original lease.
@@ -121,14 +132,18 @@ public:
     return receive(std::move(worker), std::move(pins)).exclusiveJoin(kj::mv(timeout));
   }
 
-  // Keep the wait and memory reservations through the HTTP handoff.
-  // The gateway exchanges the wait for its active count without yielding.
-  static PreparedIngressResult prepare(SelectedIngressOwner& owner,
-      std::shared_ptr<const SelectedIngressRequest> selected) {
+  static void checkRequest(SelectedIngressOwner& owner,
+      const std::shared_ptr<const SelectedIngressRequest>& selected) {
     KJ_REQUIRE(owner.selectsIngressOnControl() && selected != nullptr && selected->http.has_value());
     KJ_REQUIRE(selected->memory != nullptr && selected->memory->isAcquired(), "missing ingress memory");
     KJ_REQUIRE(!selected->selection.version && !selected->selection.pins &&
         !selected->assetRouteDeadline && !selected->mayServeAssets, "catalog request was already routed");
+  }
+
+  // Keep the wait and memory reservations through the HTTP handoff.
+  static PreparedIngressResult prepare(SelectedIngressOwner& owner,
+      std::shared_ptr<const SelectedIngressRequest> selected) {
+    checkRequest(owner, selected);
     return PreparedIngressHttp{kj::heap<Handoff>(owner, std::move(selected))};
   }
 

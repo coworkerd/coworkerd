@@ -10,6 +10,7 @@
 #include "object-state.h"
 #include "sql-http-cancellation.h"
 #include "state/bucket-removal.h"
+#include "state/periodic-maintenance.h"
 #include "state/control-admission.h"
 #include "state/deployment-input.h"
 #include "state/worker-requests.h"
@@ -18,6 +19,7 @@
 #include "state/deployment-status.h"
 #include "state/inventory-requests.h"
 #include "state/namespace-requests.h"
+#include "state/restore-requests.h"
 #include "state/tenant-patch.h"
 #include "state/usage-response.h"
 #include "state/usage-retention.h"
@@ -395,8 +397,23 @@ public:
       ControlAdmission& admission, TenantWriter& writer, const coworkerd::SecretsKey& secretsKey)
       : settings(settings), storage(storage), timer(timer), network(network), headerTable(headerTable),
         memberDirectory(settings.memberTtlSeconds, settings.memberGraceMs), admission(admission), writer(writer),
+        maintenance(writer, reports, timer, settings.serverTimeoutMs * kj::MILLISECONDS, settings.cleanupGraceMs),
         credentials(writer), inventory(writer, reports, settings.cleanupGraceMs),
         workers(writer, storage, {&secretsKey, 1}, settings.pathRouting) {}
+
+  kj::Promise<void> maintainTenants() {
+    for (;;) {
+      co_await timer.afterDelay(settings.pollIntervalMs * kj::MILLISECONDS);
+      if (!admission.active()) continue;
+      try {
+        co_await maintenance.tick();
+      } catch (const kj::Exception& error) {
+        if (writer.isStopped()) throw;
+        std::cerr << "[control] tenant maintenance interrupted: "
+                  << cleanReason(error.getDescription().cStr()) << std::endl;
+      }
+    }
+  }
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
@@ -508,6 +525,7 @@ private:
       co_return co_await fail(response, 400, "INVALID_REQUEST", "expected a lowercase DNS label as the tenant id");
     if (!caller.mayAct(tenant))
       co_return co_await fail(response, 403, "FORBIDDEN", "a credential of tenant " + caller.tenant + " cannot act on tenant " + tenant);
+    maintenance.observe(tenant);
     if (n == 3) {
       if (is(kj::HttpMethod::GET)) co_return co_await send(response, co_await inventory.summary(caller, tenant, started));
       if (!caller.admin) co_return co_await adminOnly();
@@ -563,6 +581,29 @@ private:
     if (area == "usage" && n == 4) {
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
       co_return co_await usage(caller, tenant, query, response);
+    }
+    if (area == "database-restores" && n == 5) {
+      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+      co_return co_await send(response, co_await coworkerd::control::readRestoreProgress(
+          writer, caller, tenant, segments[4]));
+    }
+    if (area == "databases" && n == 6 && segments[5] == "query") {
+      if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+      co_return co_await sqlQuery(caller, tenant, segments[4], query, body, response);
+    }
+    if (area == "databases" && n == 7 && segments[5] == "time-travel" &&
+        (segments[6] == "info" || segments[6] == "restore")) {
+      std::optional<std::string> input;
+      if (segments[6] == "restore") {
+        if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+        input = co_await readBody(body, response);
+        if (!input) co_return;
+      } else if (!is(kj::HttpMethod::GET)) {
+        co_return co_await methodNotAllowed(response, "GET");
+      }
+      coworkerd::control::RestoreRequests<coworkerd::ObjectStore> restore(writer,
+          [this](std::string path, std::string body) { return restorePeer(std::move(path), std::move(body)); });
+      co_return co_await send(response, co_await restore.handle(caller, tenant, segments[4], rawQuery, std::move(input)));
     }
     if (area == "databases" && n <= 5) {
       if (is(kj::HttpMethod::GET)) {
@@ -658,13 +699,7 @@ private:
       if (auto it = query.find("activate"); it != query.end()) activate = it->second;
       co_return co_await send(response, co_await upload(caller, tenant, segments[4], segments[6], activate, body));
     }
-    if (area == "workers" || area == "databases" || area == "database-restores")
-      co_return co_await unavailable(response);
     co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
-  }
-
-  kj::Promise<void> unavailable(ControlResponse& response) {
-    return fail(response, 503, "STORAGE_UNAVAILABLE", "operation unavailable during state cutover");
   }
 
   kj::Promise<std::optional<std::string>> readBody(kj::AsyncInputStream& body, ControlResponse& response,
@@ -800,6 +835,13 @@ private:
         auto files = unpackPackage(archive.bytes.asPtr(), directory, worker, version);
         archive.bytes = nullptr;
         auto input = coworkerd::readDeploymentManifest(directory / "manifest.json", tenant);
+        if (!input.limits.empty()) {
+          if (!archive.activate) co_return ApiAnswer::error(400, "INVALID_REQUEST",
+              "an upload without activation takes no limits");
+          const auto id = coworkerd::workerFullId(tenant, worker);
+          if (input.limits.size() != 1 || !input.limits.contains(id))
+            co_return ApiAnswer::error(400, "INVALID_REQUEST", "the package's limits may only name Worker " + id);
+        }
         request = WorkerUpload::parse(input, tenant, worker, version, archive.activate, settings.pathRouting, size, files);
         auto code = coworkerd::readDeploymentCode(input, directory);
         prepared = DeploymentVersion::prepare(tenant, worker, version, *input.versions.begin()->second, code);
@@ -870,9 +912,101 @@ private:
     co_return result;
   }
 
-  // A POST whose answer the caller reads (the SQL statements): the status and the body, or why it did not answer.
+  // Keep one namespace and one deadline across all pre-execution refusals.
+  // An older peer parses the extra path segment as an invalid database name.
+  kj::Promise<void> sqlQuery(Caller caller, const std::string& tenant, const std::string& database,
+      const std::map<std::string, std::string>& query, kj::AsyncInputStream& body, ControlResponse& response) {
+    const auto deadline = timer.now() + coworkerd::SQL_DEADLINE_MS * kj::MILLISECONDS;
+    auto exceeded = [&]() {
+      return fail(response, 503, "SQL_LIMIT_EXCEEDED", coworkerd::SQL_DEADLINE_REASON);
+    };
+    auto asked = query.find("resultsFormat");
+    std::string format = asked == query.end() ? "ARRAY_OF_OBJECTS" : asked->second;
+    if (format != "ARRAY_OF_OBJECTS" && format != "ROWS_AND_COLUMNS")
+      co_return co_await fail(response, 400, "INVALID_REQUEST", "resultsFormat is ARRAY_OF_OBJECTS or ROWS_AND_COLUMNS");
+    auto target = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, database)
+        .exclusiveJoin(timer.atTime(deadline).then([] { return coworkerd::control::NamespaceAnswer{}; }));
+    if (timer.now() >= deadline) co_return co_await exceeded();
+    if (target.response.status != 200) co_return co_await send(response, std::move(target.response));
+    if (!target.activeId) co_return co_await fail(response, 409, "CONFLICT", "database is not active");
+    auto path = "/__coworkerd/databases/" + tenant + "/" + database + "/" + *target.activeId +
+        "/query?resultsFormat=" + format;
+    auto text = co_await readBody(body, response, 1 << 20, "a statement is at most 1 MiB")
+        .exclusiveJoin(timer.atTime(deadline).then([] { return std::optional<std::string>(); }));
+    if (!text) {
+      if (!response.status) co_await exceeded();
+      co_return;
+    }
+    auto list = co_await members().exclusiveJoin(timer.atTime(deadline).then([] { return std::vector<Member>(); }));
+    std::optional<Fetched> refused;
+    for (const auto& member: list) {
+      if (timer.now() >= deadline) co_return co_await exceeded();
+      if (member.state != "active") continue;
+      auto answer = co_await ask(member.address, path, *text, deadline, true);
+      if (!answer.ok) {
+        if (answer.connected)
+          co_return co_await fail(response, 503, "RESULT_UNCERTAIN", "the SQL request was sent but its response was lost");
+        continue;
+      }
+      if (answer.status >= 400 && refusedBeforeSql(answer.body)) {
+        refused = std::move(answer);
+        continue;
+      }
+      co_return co_await sendJson(response, answer.status, answer.body);
+    }
+    if (timer.now() >= deadline) co_return co_await exceeded();
+    if (refused) co_return co_await sendJson(response, refused->status, refused->body);
+    co_return co_await fail(response, 503, "STORAGE_UNAVAILABLE", "no active node answered the SQL request");
+  }
+
+  static bool refusedBeforeSql(const std::string& body) {
+    try {
+      capnp::MallocMessageBuilder message;
+      auto value = message.initRoot<capnp::JsonValue>();
+      capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), value);
+      auto code = coworkerd::json::text(value.asReader(), "code");
+      auto reason = coworkerd::json::text(value.asReader(), "reason");
+      return code == "PEER_UNAVAILABLE" || code == "SERVER_DRAINING" ||
+          (code == "DO_UNAVAILABLE" && !reason.empty() && reason != coworkerd::SQL_RESET_REASON) ||
+          code == "DO_OWNER_EXPIRED" || code == "DO_OWNER_DRAINING" || code == "DO_SHARD_EPOCH_MISMATCH";
+    } catch (const kj::Exception&) {
+      return false;
+    }
+  }
+
+  kj::Promise<std::optional<std::string>> restorePeer(std::string path, std::string body) {
+    // Only the destination copy has an empty body. Share the normal CLI
+    // restore budget across members, including explicit non-owner replies.
+    const bool copy = body.empty();
+    const auto deadline = timer.now() + 600 * kj::SECONDS;
+    for (const auto& member: co_await coworkerd::readStoreMembers(storage, settings.memberTtlSeconds,
+        settings.memberGraceMs, &memberDirectory.recordsCache())) {
+      if (timer.now() >= deadline || !admission.active() || writer.isStopped()) break;
+      if (member.state != "active" || !controlName(member.id)) continue;
+      auto answer = co_await ask(member.address, path, body, deadline, false);
+      if (!answer.ok) {
+        if (copy && answer.connected) break;
+        continue;
+      }
+      if (answer.status == 200) co_return std::move(answer.body);
+      if (answer.status == 409 || answer.status == 404) {
+        capnp::MallocMessageBuilder message;
+        auto root = message.initRoot<capnp::JsonValue>();
+        KJ_REQUIRE(coworkerd::state::decodeRecordJson(answer.body, root).has_value(), "invalid restore refusal");
+        auto value = coworkerd::json::field(root, "code");
+        KJ_REQUIRE(value.isString(), "missing restore response code");
+        auto code = value.getString();
+        if (copy && answer.status == 409 && code == "RESTORE_NOT_OWNER") continue;
+        if (!copy && answer.status == 404 && code == "RESTORE_POINT_NOT_FOUND") co_return std::nullopt;
+      }
+      if (copy) break;
+    }
+    coworkerd::failStorage("no storage member confirmed the restore request");
+  }
+
+  // A management POST returns the status and body or the dispatch boundary.
   kj::Promise<Fetched> ask(std::string address, std::string path, std::string body,
-      kj::TimePoint sqlDeadline) {
+      kj::TimePoint deadline, bool sql) {
     Fetched result;
     try {
       auto work = [&]() -> kj::Promise<void> {
@@ -880,7 +1014,7 @@ private:
         // no SQL was sent; a lost response after it must never replay a potentially committed write.
         auto target = co_await network.parseAddress(address.c_str());
         auto stream = co_await target->connect();
-        if (timer.now() >= sqlDeadline) co_return;
+        if (timer.now() >= deadline) co_return;
         // An abandoned SQL relay must signal a full disconnect to its peer.
         // A normal TCP FIN would let the peer continue writing its reply.
         auto reset = kj::defer([&] {
@@ -889,7 +1023,7 @@ private:
             (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &resetOnClose, sizeof(resetOnClose));
           }
         });
-        const auto remaining = (sqlDeadline - timer.now()) / kj::MILLISECONDS;
+        const auto remaining = (deadline - timer.now()) / kj::MILLISECONDS;
         result.connected = true;
         auto client = kj::newHttpClient(headerTable, *stream);
         kj::HttpHeaders headers(headerTable);
@@ -897,17 +1031,17 @@ private:
         headers.setPtr(kj::HttpHeaderId::CONNECTION, "close");
         headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
         if (!settings.token.empty()) headers.addPtr("Authorization", kj::str("Bearer ", settings.token.c_str()));
-        headers.addPtr(coworkerd::SQL_REMAINING_HEADER, kj::str(remaining));
+        if (sql) headers.addPtr(coworkerd::SQL_REMAINING_HEADER, kj::str(remaining));
         auto call = client->request(kj::HttpMethod::POST, path.c_str(), headers, body.size());
-        co_await call.body->write(kj::arrayPtr(body.data(), body.size()).asBytes());
+        if (!body.empty()) co_await call.body->write(kj::arrayPtr(body.data(), body.size()).asBytes());
         call.body = nullptr;
         auto answer = co_await call.response;
         auto text = co_await answer.body->readAllText(8 << 20);
         result.status = answer.statusCode;
-        result.body = text.cStr();
+        result.body.assign(text.begin(), text.size());
         reset.cancel();
       };
-      co_await timer.timeoutAt(sqlDeadline + settings.sqlReplyGraceMs * kj::MILLISECONDS, work());
+      co_await timer.timeoutAt(deadline + (sql ? settings.sqlReplyGraceMs : 0) * kj::MILLISECONDS, work());
       result.ok = result.status != 0;
       if (!result.ok) result.error = "no answer";
     } catch (const kj::Exception& error) {
@@ -1183,6 +1317,7 @@ private:
   ControlAdmission& admission;
   TenantWriter& writer;
   ControlReports reports;
+  coworkerd::control::PeriodicMaintenance<coworkerd::ObjectStore, ControlReports> maintenance;
   coworkerd::control::CredentialRequests<coworkerd::ObjectStore> credentials;
   coworkerd::control::InventoryRequests<coworkerd::ObjectStore, ControlReports> inventory;
   coworkerd::control::WorkerRequests<coworkerd::ObjectStore> workers;
@@ -1433,6 +1568,7 @@ int runControlPlane(const std::vector<std::string>& args) {
   server.listenHttp(*listener).exclusiveJoin(stop.ignoreResult()).exclusiveJoin(runLogClock(timer))
       .exclusiveJoin(renewControlPlaneForever(admission, timer))
       .exclusiveJoin(pruneControlPlanesForever(storage, timer, admission, writer))
+      .exclusiveJoin(service.maintainTenants())
       .exclusiveJoin(checkBucketForever(writer, timer, settings.pollIntervalMs)).wait(io.waitScope);
   writer.stop();
   try {

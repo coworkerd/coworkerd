@@ -119,7 +119,6 @@ void fields(F& f, Record<F, Manifest>& m) {
   f("revision", m.revision);
   f("writer", m.writer);
   f("computation", m.computation);
-  f("generation", m.generation);
   f("createdAtUnixMs", m.createdAtUnixMs);
   f("updatedAtUnixMs", m.updatedAtUnixMs);
   f("status", m.status);

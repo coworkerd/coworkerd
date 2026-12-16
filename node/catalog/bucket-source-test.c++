@@ -2865,6 +2865,9 @@ void deploymentReport(kj::WaitScope& wait) {
   n.tenant.revision = 2;
   n.tenant.computation[0] = 2;
   n.store.publish(n.tenant);
+  auto head = n.live.restoreSource().read("a").wait(wait);
+  check(head && head->revision == 2 && std::get<Tenant>(n.live.tenants().byId("a").wait(wait)) == held,
+      "restore must read the fresh head without replacing the resident view");
   n.source.now = 10;
   n.live.recheckDue().wait(wait);
   auto refreshed = inspect(2, "a:2\ndefault:1\n");
@@ -3012,6 +3015,34 @@ void generationDemand() {
   check(first.check(14, 128, published, false) == Placement::REFUSE &&
       quarantine.spawnCap(14, published) == 128 && !quarantine.needed(14, 128, published),
       "stale trial still authorized a generation");
+}
+
+void restoreBeforePoll(kj::WaitScope& wait) {
+  Node n(wait);
+  const std::string source(64, 'b'), destination(64, 'c');
+  for (const auto& id: {source, destination})
+    n.store.data[key(NamespaceKey{id, false})] = encodeRegistration({id, "a", NamespaceRegistration::DATABASE, 1024, 1});
+  n.tenant.databases["original"] = {{source, n.tenant.revision}, {}};
+  n.store.publish(n.tenant);
+  auto preview = std::get<Tenant>(n.live.tenants().byId("a").wait(wait));
+  ++n.tenant.revision;
+  ++n.tenant.computation[0];
+  auto& copy = n.tenant.databases["copy"];
+  copy.id = destination;
+  copy.createdRevision = n.tenant.revision;
+  copy.status = "restoring";
+  RestorePosition point{databaseRootId(source), 0, 2, uint64_t{1} << 63, std::string(64, 'd')};
+  copy.restore = RestoreIntent{"Restore-00000001", source, point, point};
+  n.store.publish(n.tenant);
+  auto fresh = n.live.restoreSource().read("a").wait(wait);
+  auto lookup = n.live.restoreBase("a", fresh.value().revision).wait(wait);
+  check(std::holds_alternative<Tenant>(lookup), "restore did not refresh a resident tenant");
+  auto base = std::get<Tenant>(lookup);
+  check(n.live.tenants().isCurrent(base) && base->manifest.databases.at("copy") == copy &&
+      !preview->manifest.databases.contains("copy"), "restore missed the reservation or changed the preview");
+  auto missing = n.live.restoreBase("a", n.tenant.revision + 1).wait(wait);
+  check(std::get<LookupError>(missing) == LookupError::STORAGE_UNAVAILABLE,
+      "restore accepted a revision below its minimum");
 }
 
 void trialBeforePoll(kj::WaitScope& wait) {
@@ -3518,6 +3549,63 @@ void trialSources(kj::WaitScope& wait) {
       "trial followed references after node stop");
 }
 
+void detachedActorSource(kj::WaitScope& wait) {
+  for (bool attached: {false, true}) {
+    Node n(wait);
+    n.tenant.privateNetwork = true;
+    VersionDefinition actor;
+    actor.versionId = "live";
+    actor.mainModule = "main.js";
+    actor.compatibilityDate = "2025-01-01";
+    actor.contentHash = package("a", n.contents).key.hash;
+    actor.assets = true;
+    actor.assetsNotFoundHandling = "none";
+    actor.declaredClasses = {"Owner"};
+    auto code = definition("a", "actor", actor);
+    n.store.put(code);
+    auto& w = n.tenant.workers["actor"];
+    w.versions["live"] = {code.key.hash, 1};
+    w.active = ManifestPointer{"live", code.key.hash, {}};
+    const std::string ns(64, 'a');
+    w.namespaces["Owner"] = {ns, 1, "active", 1024};
+    n.store.data[key(NamespaceKey{ns, false})] = encodeRegistration({ns, "a", NamespaceRegistration::CLASS, 1024, 1});
+    Fixture b("b");
+    if (attached) {
+      n.tenant.outbound = TenantOutbound{"b/policy", "authorize"};
+      b.add("policy", "first", package("b", b.contents));
+      n.store.data.merge(b.store.data);
+      n.store.publish(b.tenant);
+    }
+    n.store.publish(n.tenant);
+    Gateway gateway(n);
+    auto source = [&] { return gateway.ingress.actorSource("a/actor", "live"); };
+    check(!source(), "cold actor borrowed an unrelated tenant");
+    auto initial = std::get<RuntimeRequest>(n.route(wait)).views().source;
+    n.source.now = 10;
+    n.live.recheckDue().wait(wait);
+    n.live.drain().wait(wait);
+    check(!n.live.tenants().isCurrent(initial), "missed resident recheck");
+    auto reads = n.store.reads;
+    auto selected = source();
+    check(selected && selected->tenant()->manifest.privateNetwork && !selected->needsPolicy() &&
+        bool(selected->attached()) == attached && !gateway.ingress.actorSource("a/actor", "other") &&
+        !gateway.ingress.actorSource("a/site", "one") && n.store.reads == reads,
+        "detached operation lost its Worker, grant or required policy");
+    if (attached) {
+      auto target = selected->policyTarget(*selected->attached());
+      check(target && target->source->version().workerId == "b/policy", "wrong detached policy");
+      b.tenant.revision = 2;
+      b.tenant.computation[0] = 2;
+      b.tenant.status = "deleting";
+      n.store.publish(b.tenant);
+      n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"b", 2}};
+      n.live.poll(8, false, false).wait(wait);
+      n.live.drain().wait(wait);
+      check(!source(), "withdrawn policy allowed direct egress");
+    }
+  }
+}
+
 void policySources(kj::WaitScope& wait) {
   Node n(wait);
   n.tenant.outbound = TenantOutbound{"b/policy", "authorize", R"({"mode":"check"})"};
@@ -3634,6 +3722,8 @@ void policySources(kj::WaitScope& wait) {
       parent->startFixed(0 * kj::SECONDS);
       return PreparedBinding{std::move(child)};
     }
+    std::shared_ptr<const WorkerSource> actorSource(
+        const std::string&, const std::string&) override { KJ_UNREACHABLE; }
     const RuntimeConsumers& installedRuntime() const override { KJ_UNREACHABLE; }
     const ResidentSecrets& currentSecrets() const override { KJ_UNREACHABLE; }
     DeploymentStatus deploymentStatus(bool) const override { KJ_UNREACHABLE; }
@@ -3643,8 +3733,7 @@ void policySources(kj::WaitScope& wait) {
     bool trialCurrent(const PendingPlacement&) const override { KJ_UNREACHABLE; }
     kj::Promise<bool> verifyTrial(const PendingPlacement&) override { KJ_UNREACHABLE; }
     kj::Promise<Received> receive(std::string, SharedVersionPins) override { KJ_UNREACHABLE; }
-    kj::Promise<std::optional<AdmittedIngress>> accept(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
-        kj::HttpService::Response&, double) override { KJ_UNREACHABLE; }
+    kj::Promise<Resolution> resolve(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&, double) override { KJ_UNREACHABLE; }
   } probe;
   probe.parent = std::make_shared<RequestLease>(nested.timer);
   auto run = [&](auto caller) {
@@ -4064,8 +4153,9 @@ void dispatchPlans() {
   v.assets = true;
   v.assetsNotFoundHandling = "none";
   v.bindings = {{"NEXT", "a/child", "run"}, {"STATIC", "", "", true}};
-  v.declaredClasses = {"Owner"};
-  v.durableObjects = {{"OBJECT", "Owner", ""}, {"DB", DATABASE_CLASS_NAME, "orders"}};
+  v.declaredClasses = {"Owner", "Sibling"};
+  v.durableObjects = {{"OBJECT", "Owner", ""}, {"DB", DATABASE_CLASS_NAME, "orders"},
+      {"SIBLING", "Sibling", ""}};
   v.secrets = {"CONFIG"};
   auto code = definition("a", "site", v);
   auto selected = versionPin(readDefinition(code));
@@ -4075,8 +4165,9 @@ void dispatchPlans() {
   w.secrets["CONFIG"] = {"aaaaaaaaaaaa", {"nonce", "first-sealed-value", 19}};
   std::string ns(64, 'b'), db(64, 'c'), object(64, 'd');
   w.namespaces["Owner"] = {ns, 1};
+  std::string sibling(64, 'e');
+  w.namespaces["Sibling"] = {sibling, 1};
   f.tenant.databases["orders"].id = db;
-  f.tenant.generation = 37;
   auto objects = std::make_shared<const std::vector<CodeObject>>(
       std::vector{directory, f.asset, f.script, code, child});
   auto bind = [&] {
@@ -4107,7 +4198,7 @@ void dispatchPlans() {
   auto selection = json::field(descriptor, "rootSelection");
   auto versions = json::field(selection, "serviceVersions");
   auto spaces = json::field(selection, "durableObjectBindings");
-  check(json::boolean(selection, "activePlan") && json::field(selection, "catalogGeneration").getNumber() == 37 &&
+  check(json::boolean(selection, "activePlan") && !wire.contains("\"catalogGeneration\"") &&
       json::text(json::field(versions, "NEXT"), "definitionHash") == child.key.hash &&
       json::text(json::field(versions, "STATIC"), "contentHash") == selected.contentHash &&
       json::text(json::field(spaces, "OBJECT"), "namespaceId") == ns &&
@@ -4121,10 +4212,19 @@ void dispatchPlans() {
       root->fingerprint != updated.rootDispatch(7, 128, ns, object, 12, 0, 0).value().fingerprint,
       "same-time secret change reused a running isolate");
   w.namespaces.at("Owner").status = "deleting";
+  WorkerSource removed(bind(), selected);
+  auto remaining = removed.plainDispatch(7, 128);
+  auto siblingRoot = removed.rootDispatch(7, 128, sibling, object, 12, 0, 0);
+  check(removed.loadRevision() != updated.loadRevision() && !remaining.plan.contains("\"OBJECT\"") &&
+      !remaining.selection.contains("\"OBJECT\"") && remaining.selection.contains(sibling) &&
+      remaining.selection.contains(db) && siblingRoot && !siblingRoot->plan.contains("\"OBJECT\"") &&
+      siblingRoot->plan.contains(sibling) && siblingRoot->plan.contains(db),
+      "deleted class leaked into the environment or removed a live binding");
   f.tenant.databases.at("orders").status = "restoring";
   WorkerSource closing(bind(), selected);
   auto stale = closing.plainDispatch(7, 128);
   check(closing.namespaceId("Owner").empty() && !closing.rootDispatch(7, 128, ns, object, 12, 0, 0) &&
+      !stale.plan.contains("\"DB\"") && !stale.selection.contains("\"DB\"") &&
       !stale.selection.contains(db) && !stale.selection.contains(ns), "inactive namespace still bound");
   check(source.plainDispatch(7, 128).descriptor(base) == wire &&
       source.rootDispatch(7, 128, ns, object, 12, 44, 3)->plan == root->plan,
@@ -4149,6 +4249,19 @@ void dispatchPlans() {
   refuse([&] { describe(version, nullptr, nullptr, "", ""); });
   refuse([&] { describe(version, nullptr, &files, "", ""); });
   files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("file", 19)}}, false, 1);
+  // The old file catalog still invalidates a cached plan on either
+  // counter. Neither counter is part of the dispatch selection.
+  PlainPlanCache cache;
+  auto legacy = [&] { return preparePlainDispatch(files, version, {}, 7, 128, &cache); };
+  auto original = legacy();
+  check(cache.plans.size() == 1 && !original.selection.contains("catalogGeneration"), "legacy selection");
+  for (auto counter: {&cache.generation, &cache.revision}) {
+    cache.plans.begin()->second = "stale";
+    check(legacy().plan == "stale", "legacy cache missed a matching catalog");
+    counter->reset();
+    check(legacy().plan == original.plan && cache.generation == files.generation() &&
+        cache.revision == files.revision(), "legacy cache retained stale plan");
+  }
   describe(version, nullptr, &files, "file", selected.contentHash);
   describe(version, &source, nullptr, "original", source.loaderPin().contentHash);
   describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);
@@ -4255,12 +4368,14 @@ int main(int argc, char** argv) {
   httpAdmission(wait);
   workerSources(wait);
   peerSources(wait);
+  detachedActorSource(wait);
   policySources(wait);
   consoleQuotas(wait);
   pendingBudget();
   deploymentReport(wait);
   deploymentStatus(wait);
   generationDemand();
+  restoreBeforePoll(wait);
   trialBeforePoll(wait);
   trialPlacement(wait);
   poolLimits(wait);

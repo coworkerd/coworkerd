@@ -55,7 +55,6 @@ struct Fixture {
     m.tenantId = "a";
     m.status = "active";
     m.revision = 9007199254740995ull;
-    m.generation = 11;
     m.updatedAtUnixMs = 700;
     m.hostnames["example.org"] = {claims.front().number, 4};
     add("app", "z", 2);
@@ -105,6 +104,9 @@ void inspect() {
   auto record = message.initRoot<json::Json>();
   capnp::JsonCodec().decodeRaw(kj::arrayPtr(list.body.data(), list.body.size()), record);
   auto workers = json::field(record, "workers").getArray();
+  for (auto field: record.getObject()) {
+    check(field.getName() != "generation", "Workers list printed generation");
+  }
   check(list.status == 200 && json::integer(record, "revision") == f.m.revision &&
       workers.size() == 2 && json::text(workers[0], "workerId") == "a/app", "wrong tenant list");
   auto app = workers[0];
@@ -359,6 +361,82 @@ void namedWorkers() {
   check(f.refusal->reason.empty(), "secret refusal retained the reason");
   f.refused(putWorkerSecret(old, "X", key, "other string", f.refusal), 422, "QUOTA_EXCEEDED",
       "unrelated reason suppressed", "secretBytes");
+}
+
+void releaseName() {
+  for (bool secretFirst: {false, true}) {
+    Fixture f;
+    f.m.workers.clear();
+    f.m.quotas.workers = 1;
+    f.add("app", "v", 1);
+    auto put = [&](std::string name) {
+      return putWorkerSecret({"a", name, 800}, "X", f.keys.front(), "value", f.refusal);
+    };
+    f.m = put("app")(f.m)->manifest;
+    auto remove = removeWorker(f.target, f.view, f.refusal, f.stale);
+    auto dropSecret = deleteWorkerSecret(f.target, "X", f.view, f.refusal, f.stale);
+    auto dropVersion = deleteWorkerVersion(f.target, "v", f.refusal);
+    f.m = (secretFirst ? dropSecret : dropVersion)(f.m)->manifest;
+    f.refused(remove, 404, "WORKER_NOT_FOUND", "removed the last version or secret");
+    f.refused(put("new"), 422, "QUOTA_EXCEEDED", "inactive name not counted", "workers");
+    f.m = (secretFirst ? dropVersion : dropSecret)(f.m)->manifest;
+    check(f.m.workers.at("app") == Worker{}, "last field released the name");
+    f.refused(put("new"), 422, "QUOTA_EXCEEDED", "unreleased name not counted", "workers");
+    auto winner = f.m;
+    ++winner.revision;
+    check(!remove(winner) && f.stale && !f.refusal, "erased a newer name");
+    f.target.nowUnixMs = 1100;
+    auto result = removeWorker(f.target, f.view, f.refusal, f.stale)(f.m);
+    auto expected = f.m;
+    expected.workers.erase("app");
+    expected.updatedAtUnixMs = 1100;
+    check(result && result->manifest == expected && !f.refusal && !f.stale, "empty DELETE failed");
+    f.m = result->manifest;
+    f.refused(remove, 404, "WORKER_NOT_FOUND", "repeated empty DELETE succeeded");
+    auto created = put("new")(f.m);
+    check(created && created->manifest.workers.size() == 1 &&
+        created->manifest.workers.contains("new"), "name still counted after DELETE");
+  }
+}
+
+void namespaceName() {
+  Fixture f;
+  f.m.quotas.workers = 1;
+  f.m.workers.erase("other");
+  auto& w = f.m.workers.at("app");
+  w.active.reset();
+  w.routes.clear();
+  w.versions.clear();
+  w.secrets.clear();
+  auto remove = removeWorker(f.target, f.view, f.refusal, f.stale);
+  auto create = putWorkerSecret({"a", "new", 800}, "X", f.keys.front(), "value", f.refusal);
+  f.refused(remove, 404, "WORKER_NOT_FOUND", "removed namespace-only entry");
+  f.refused(create, 422, "QUOTA_EXCEEDED", "namespace name not counted", "workers");
+  w.namespaces.clear();
+  f.refused(create, 422, "QUOTA_EXCEEDED", "namespace cleanup released name", "workers");
+  auto erased = remove(f.m);
+  check(erased && erased->manifest.workers.empty(), "namespace cleanup blocked explicit DELETE");
+}
+
+void invalidBinder() {
+  Fixture f;
+  f.add("other", "bound", 8, {"TOKEN", "MISSING"}, {{"SERVICE", "a/app"}});
+  f.activate("other", "bound");
+  WorkerTarget other{"a", "other", 900};
+  auto remove = removeWorker(f.target, f.view, f.refusal, f.stale);
+  auto drop = deleteWorkerSecret(other, "TOKEN", f.view, f.refusal, f.stale);
+  for (bool fixed: {false, true}) {
+    if (fixed) f.m = putWorkerSecret(other, "MISSING", f.keys.front(), "now set", f.refusal)(f.m)->manifest;
+    auto detail = inspectWorkers(f.view, f.keys, f.routes, "other");
+    check(detail.body.contains(fixed ? R"("valid":true)" : R"("valid":false)"), "wrong binder validity");
+    f.refused(remove, 422, "DEPLOYMENT_REFUSED", "ignored active binder");
+    f.refused(drop, 422, "SECRET_REFUSED", "ignored active declaration");
+  }
+  f.m.workers.at("app") = {};
+  f.refused(remove, 422, "DEPLOYMENT_REFUSED", "removed an empty bound name");
+  f.m.workers.at("other").active.reset();
+  f.m.workers.at("other").routes.clear();
+  check(drop(f.m) && remove(f.m), "inactive binder blocked removal");
 }
 
 void rejection() {
@@ -692,6 +770,9 @@ int main() try {
   versionsAndLimits();
   secretChanges();
   namedWorkers();
+  releaseName();
+  namespaceName();
+  invalidBinder();
   rejection();
   boundaries();
   bindingClosure();
