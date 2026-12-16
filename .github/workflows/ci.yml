@@ -1,7 +1,8 @@
 name: CI
 
 # A pull request is checked on request, not on a push: adding the `run-ci` label starts one run on the current head,
-# and the run takes the label off again. CONTRIBUTING.md says when to ask for one. `main` is checked after every merge.
+# and the run takes the label off again. CONTRIBUTING.md says when to ask for one. `main` is checked after a merge;
+# when several merges land while one run is under way, the next run checks the newest of them.
 on:
   pull_request:
     types: [labeled]
@@ -13,7 +14,8 @@ permissions:
 
 concurrency:
   # Any other label starts a run in which every job is skipped. It gets a group of its own, so that it neither cancels
-  # a requested run of the same pull request nor waits behind one.
+  # a requested run of the same pull request nor waits behind one. The last job says why such a run must not carry
+  # the name of the required check.
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && format('-other-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -57,11 +59,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+          REQUESTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
+          # The run tests the head it was asked for, and a push does not replace it. The list below is the pull
+          # request's list at this moment, so it is used only while the head is still the requested one. The head is
+          # read after the list: a push before the list shows here, and a push after it leaves the list right.
           code=true
           if [[ "${{ github.event_name }}" == pull_request ]] &&
              files=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/files" --paginate --jq '.[] | [.filename, (.previous_filename // .filename)] | @tsv') &&
-             [[ -n "$files" && $(wc -l <<< "$files") -eq "$CHANGED_FILES" ]]; then
+             [[ -n "$files" && $(wc -l <<< "$files") -eq "$CHANGED_FILES" ]] &&
+             head=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}" --jq .head.sha) &&
+             [[ "$head" == "$REQUESTED_HEAD" ]]; then
             code=false
             # A renamed file counts under both of its names.
             while IFS=$'\t' read -r file previous; do
@@ -341,8 +349,10 @@ jobs:
           if-no-files-found: error
 
   linux-required:
-    # This name is the required status check in the main ruleset.
-    name: Build and unit tests (linux-x86_64)
+    # `Build and unit tests (linux-x86_64)` is the required status check in the main ruleset, and a ruleset reads a
+    # skipped check as a pass. A run that another label started skips this job too, so there it has another name:
+    # otherwise any label added after a failed run, or on a head that was never checked, would satisfy the ruleset.
+    name: ${{ (github.event_name != 'pull_request' || github.event.label.name == 'run-ci') && 'Build and unit tests (linux-x86_64)' || 'Not a requested run' }}
     needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04

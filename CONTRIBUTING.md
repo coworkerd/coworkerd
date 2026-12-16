@@ -259,7 +259,8 @@ gh pr edit <number> --add-label run-ci
 - An author adds it when the work cannot go on without the Linux or cluster result, for example when a unit of a long
   draft is settled. Say in the pull request what the run is for. Do not ask for one after each push: all pull requests
   share the hosted machines, and a full run takes about three hours of them.
-- For a pull request from a fork a maintainer adds the label.
+- For a pull request from a fork a maintainer adds the label. The run cannot take it off there, so the maintainer
+  removes it before asking again.
 
 ## Taking an issue
 
