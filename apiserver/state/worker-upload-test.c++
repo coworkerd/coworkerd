@@ -82,6 +82,98 @@ struct Fixture {
   }
 };
 
+struct Body final: kj::AsyncInputStream {
+  std::string data;
+  size_t at = 0;
+  unsigned reads = 0;
+  kj::Maybe<uint64_t> length;
+  std::function<void()> onRead;
+
+  kj::Maybe<uint64_t> tryGetLength() override { return length; }
+  kj::Promise<size_t> tryRead(void* dst, size_t, size_t max) override {
+    ++reads;
+    if (onRead) onRead();
+    auto n = std::min(max, data.size() - at);
+    data.copy(static_cast<char*>(dst), n, at);
+    at += n;
+    co_return n;
+  }
+};
+
+void reception(kj::WaitScope& wait) {
+  Fixture f(wait);
+  Body body;
+  auto receive = [&](size_t cap, std::optional<std::string> activate = {}, std::string tenant = "a",
+                     std::string worker = "app", std::string label = "v") {
+    body.at = body.reads = 0;
+    return receiveUpload(f.api, f.caller, tenant, worker, label, activate, cap, body).wait(wait);
+  };
+  auto error = [](auto result) { return std::get<ApiAnswer>(std::move(result)); };
+  f.o.events.clear();
+  Objects tool(MemberFeatures::TOOL);
+  BucketWriter<Objects> offline(tool, tool.marker, tool.local,
+      {"*", {}, 60000, ManifestLimits{}.encodedBytes, [] { return true; },
+          [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }});
+  check(error(receiveUpload(offline, f.caller, "a", "app", "v", {}, 1, body).wait(wait)).status == 403,
+      "tool writer served HTTP upload");
+  check(error(receive(1, {}, "aa")).status == 403, "read foreign upload");
+  f.caller.admin = true;
+  check(error(receive(1, {}, "default")).status == 403, "system upload");
+  check(error(receive(1, "yes")).status == 400 && error(receive(1, "")).status == 400, "invalid activation");
+  check(error(receive(1, {}, "A")).status == 400 && error(receive(1, {}, "a", "A")).status == 400 &&
+      error(receive(1, {}, "a", "app", "bad/name")).status == 400 &&
+      error(receive(1, {}, "a", "app", std::string(256, 'v'))).status == 400 &&
+      f.o.events.empty() && !body.reads, "read before target validation");
+  check(error(receive(1, {}, "absent")).status == 404 && !body.reads, "absent tenant upload");
+  f.caller.admin = false;
+  body.data = std::string(65536, 'a') + std::string("b\0c", 3);
+  for (bool known: {true, false}) {
+    if (known) body.length = body.data.size();
+    else body.length = kj::none;
+    for (auto activate: std::vector<std::optional<std::string>>{{}, "false", "true"}) {
+      auto archive = std::get<UploadArchive>(receive(body.data.size(), activate));
+      check(archive.activate == (activate == "true") &&
+          archive.bytes.asPtr() == kj::asBytes(body.data.data(), body.data.size()),
+          "changed activation or archive at exact limit");
+    }
+    auto shortBody = std::get<UploadArchive>(receive(body.data.size() + 97));
+    check(shortBody.bytes.size() == body.data.size(), "padded short archive");
+    auto excess = error(receive(5));
+    check(excess.status == 413 && excess.code == "PACKAGE_TOO_LARGE" && body.at == (known ? 0 : 6),
+        "missing control cap or excessive read");
+  }
+  body.length = body.data.size() + 1;
+  check(error(receive(body.data.size() + 1)).status == 400, "accepted short request");
+  body.length = kj::none;
+  body.onRead = [] { failStorage("stream interrupted"); };
+  auto interrupted = failed(wait, receiveUpload(f.api, f.caller, "a", "app", "v", {}, 100, body));
+  check(isStorageFailure(interrupted), "stream error reported as excess");
+  body.onRead = {};
+  auto base = f.o.revision(1);
+  base.revision = 2;
+  base.quotas.packageBytes = 5;
+  f.o.seed(base);
+  auto quota = error(receive(6));
+  check(quota.status == 422 && quota.code == "QUOTA_EXCEEDED" && body.at == 6, "missing tenant cap");
+  check(error(receive(5)).status == 413, "wrong equal cap precedence");
+  base.revision = 3;
+  base.status = "deleting";
+  f.o.seed(base);
+  check(error(receive(6)).status == 409 && !body.reads, "read upload for closing tenant");
+  base.revision = 4;
+  base.status = "active";
+  f.o.seed(base);
+  body.data = "abcde";
+  body.onRead = [&] { f.api.stop(); };
+  check(error(receive(6)).status == 503 && body.reads == 1, "accepted body or probed after stop");
+  check(error(receive(6)).status == 503 && !body.reads, "read with unavailable writer");
+  Fixture other(wait);
+  body.data.assign(65537, 'z');
+  body.onRead = [&] { other.api.stop(); };
+  auto stopped = receiveUpload(other.api, other.caller, "a", "app", "v", {}, 65537, body).wait(wait);
+  check(error(std::move(stopped)).status == 503 && body.reads == 1, "read another chunk after stop");
+}
+
 void upload(kj::WaitScope& wait) {
   Fixture f(wait);
   auto activated = f.request();
@@ -180,6 +272,7 @@ void input(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  reception(wait);
   input(wait);
   upload(wait);
   failure(wait);

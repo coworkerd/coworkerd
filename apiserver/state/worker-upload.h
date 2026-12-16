@@ -4,7 +4,72 @@
 #include "tenant-trial.h"
 #include "state/route-rule.h"
 
+#include <kj/vector.h>
+
 namespace coworkerd::control {
+
+inline bool validUploadTarget(const std::string& tenant, const std::string& worker, const std::string& label) {
+  return state::validTenantId(tenant) && apiName(worker) && deploymentSafeName(label) && label.size() <= 255;
+}
+
+struct UploadArchive {
+  bool activate;
+  kj::Vector<kj::byte> bytes;
+};
+
+// Bound the HTTP body before opening a directory. Do not carry a manifest
+// through the read. Publication checks quotas again on each winning base.
+template <typename Objects>
+kj::Promise<std::variant<UploadArchive, ApiAnswer>> receiveUpload(BucketWriter<Objects>& writer,
+    Caller caller, std::string tenant, std::string worker, std::string label, std::optional<std::string> activate,
+    uint64_t maxUploadBytes, kj::AsyncInputStream& body) {
+  if (!writer.servesApi() || tenant == DEFAULT_TENANT || !caller.mayAct(tenant))
+    co_return ApiAnswer::error(403, "FORBIDDEN", "wrong tenant scope");
+  if (!validUploadTarget(tenant, worker, label))
+    co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid upload target");
+  if (activate && *activate != "true" && *activate != "false")
+    co_return ApiAnswer::error(400, "INVALID_REQUEST", "activate=true or activate=false");
+  uint64_t quota;
+  try {
+    auto base = co_await writer.read(tenant);
+    if (!base) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "there is no tenant " + tenant);
+    if (base->status != "active") co_return ApiAnswer::error(409, "CONFLICT", "tenant is closing");
+    quota = base->quotas.packageBytes;
+  } catch (const kj::Exception&) {
+    co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "tenant state unavailable");
+  }
+  auto tooLarge = [&]() {
+    if (quota < maxUploadBytes)
+      return ApiAnswer::error(422, "QUOTA_EXCEEDED", "packageBytes: the package exceeds the tenant quota of " +
+          std::to_string(quota) + " bytes");
+    return ApiAnswer::error(413, "PACKAGE_TOO_LARGE", "the package exceeds control.maxUploadBytes");
+  };
+  auto limit = std::min(maxUploadBytes, quota);
+  auto expected = body.tryGetLength();
+  KJ_IF_SOME(length, expected) {
+    if (length > limit) co_return tooLarge();
+  }
+  // Read exactly up to the limit, then probe EOF. A stream failure
+  // propagates separately from a proven excess byte.
+  kj::Vector<kj::byte> bytes;
+  while (bytes.size() < limit && !writer.isStopped()) {
+    auto at = bytes.size();
+    auto size = std::min<uint64_t>(64 * 1024, limit - at);
+    bytes.resize(at + size);
+    auto n = co_await body.tryRead(bytes.begin() + at, size, size);
+    if (n < size) {
+      bytes.truncate(at + n);
+      break;
+    }
+  }
+  kj::byte extra;
+  if (bytes.size() == limit && !writer.isStopped() && co_await body.tryRead(&extra, 1, 1)) co_return tooLarge();
+  if (writer.isStopped()) co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "control writer stopped");
+  KJ_IF_SOME(length, expected) {
+    if (bytes.size() != length) co_return ApiAnswer::error(400, "INVALID_REQUEST", "incomplete upload");
+  }
+  co_return UploadArchive{activate == "true", kj::mv(bytes)};
+}
 
 // PUT of one unpacked version. The activation options belong to the request,
 // never to the hashed definition. Keep only the parts needed after unpacking.
@@ -17,8 +82,7 @@ struct WorkerUpload {
 
   static WorkerUpload parse(const DeploymentInput& input, std::string tenant, std::string worker,
       std::string label, bool activate, bool pathRouting, uint64_t archiveBytes, uint64_t files) {
-    KJ_REQUIRE(state::validTenantId(tenant) && apiName(worker) && deploymentSafeName(label) &&
-        label.size() <= 255, "invalid upload identity");
+    KJ_REQUIRE(validUploadTarget(tenant, worker, label), "invalid upload identity");
     auto id = workerFullId(tenant, worker);
     auto source = input.versions.find(id + "@" + label);
     KJ_REQUIRE(input.versions.size() == 1 && source != input.versions.end() && source->second.get() != nullptr &&
