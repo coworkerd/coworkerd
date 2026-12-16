@@ -90,7 +90,19 @@ private:
 
   // A late result is terminal for this operation even when rereading
   // fails. The caller can start a new decision against the current state.
-  kj::Promise<void> confirm(CommitResult result) {
+  kj::Promise<void> confirm(kj::Promise<CommitResult> write, const std::optional<Publication>& attempt) {
+    CommitResult result;
+    try {
+      result = co_await write;
+    } catch (kj::Exception& error) {
+      // A failed hint after a confirmed PUT is uncertain to the caller
+      // too. A failure before dispatch has no attempted key to report.
+      if (attempt && (attempt->confirmed || isWriteOutcomeUnknown(error))) {
+        const auto& m = attempt->revision.manifest;
+        state::markTenantRevisionUnknown(error, {m.tenantId, m.revision});
+      }
+      throw;
+    }
     if (auto late = std::get_if<LateRevision>(&result)) {
       uncertain = true;
       try {
@@ -153,7 +165,7 @@ private:
         if (!match(db)) continue;
         // The tenant mark already closes every mapping. Still verify
         // identity before allowing §9 to stop and purge this namespace.
-        if (base.status == "deleting") return std::nullopt;
+        if (base.status == "deleting" || db.status == "deleting") return std::nullopt;
         db.status = "deleting";
         db.restore.reset();
         db.restoreReceipt.reset();
@@ -164,7 +176,7 @@ private:
       for (auto& [name, worker]: edit.manifest.workers) {
         for (auto& [cls, entry]: worker.namespaces) {
           if (!match(entry)) continue;
-          if (base.status == "deleting") return std::nullopt;
+          if (base.status == "deleting" || entry.status == "deleting") return std::nullopt;
           entry.status = "deleting";
           return edit;
         }
@@ -178,9 +190,8 @@ private:
         "only the tool may mark a system namespace");
     auto& work = bind(record);
     if (work.marked) co_return;
-    auto result = co_await tenants.commit(record.tenantId,
-        [record](const state::Manifest& base) { return deleting(base, record); }, work.mark);
-    co_await confirm(std::move(result));
+    co_await confirm(tenants.commit(record.tenantId,
+        [record](const state::Manifest& base) { return deleting(base, record); }, work.mark), work.mark);
     work.marked = true;
   }
 
@@ -243,8 +254,7 @@ private:
         for (const auto& [name, worker]: head->workers) released(worker.namespaces);
       }
     } else {
-      auto result = co_await tenants.removeAfterPurge(record, work.release);
-      co_await confirm(std::move(result));
+      co_await confirm(tenants.removeAfterPurge(record, work.release), work.release);
     }
     pending.reset();
   }

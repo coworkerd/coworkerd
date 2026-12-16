@@ -185,14 +185,13 @@ private:
       KJ_REQUIRE(*closed == id, "different tenant deletion");
       co_return;
     }
-    auto result = co_await namespaces.tenants.commit(id, [](const state::Manifest& base) -> std::optional<Revision> {
+    co_await namespaces.confirm(namespaces.tenants.commit(id, [](const state::Manifest& base) -> std::optional<Revision> {
       KJ_REQUIRE(base.revision, "missing tenant during deletion");
       if (base.status == "deleting") return std::nullopt;
       Revision edit{base};
       state::markTenantDeleting(edit.manifest);
       return edit;
-    }, closing);
-    co_await namespaces.confirm(std::move(result));
+    }, closing), closing);
     closed = std::move(id);
   }
 
