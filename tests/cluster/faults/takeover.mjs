@@ -12,17 +12,22 @@ function lastOpen(history) {
 
 // Enumerate possible minimum confirmation sets. This checks the intersection
 // property without using the successor's answer-count arithmetic.
-export function covers(old, answers) {
+export function covers(old, answers, retired = new Set()) {
   if (old.released) return true;
-  if (!old.partners.length) return answers.has(old.owner);
-  function misses(from, needed) {
-    if (needed === 0) return true;
+  if (!old.partners.length) return answers.has(old.owner) || retired.has(old.owner);
+  // An uncovered set matters if at least one confirming partner survives.
+  // A retired member of that set cannot cover a surviving member's copy.
+  function misses(from, needed, hasSurvivor) {
+    if (needed === 0) return hasSurvivor;
     for (let i = from; i <= old.partners.length - needed; ++i) {
-      if (!answers.has(old.partners[i]) && misses(i + 1, needed - 1)) return true;
+      const node = old.partners[i];
+      const live = !retired.has(node);
+      if (live && answers.has(node)) continue;
+      if (misses(i + 1, needed - 1, hasSurvivor || live)) return true;
     }
     return false;
   }
-  return !misses(0, old.confirmations);
+  return !misses(0, old.confirmations, false);
 }
 
 function dueNow(hints, candidate) {
@@ -35,7 +40,8 @@ function dueNow(hints, candidate) {
 export function checkOpening({ history, candidate, asked, answers, retired = [], confirmed, bucket, hints,
   copies = new Map(), laterFlushes, published, releasedAtCheck, releaseSeenByOpen, returningHolder }) {
   const old = lastOpen(history);
-  const votes = new Set(retired);
+  const lost = new Set(retired);
+  const votes = new Set();
   // A successor may observe the marker after asking but before OPEN.
   // Its mere presence in the final bucket does not prove that later read.
   const released = releasedAtCheck || releaseSeenByOpen;
@@ -43,7 +49,7 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
   if (returningHolder) {
     assert.equal(old.partners.length, 0);
     assert.equal(returningHolder.node, old.owner);
-    assert.ok(!votes.has(old.owner), 'retired holder returned');
+    assert.ok(!lost.has(old.owner), 'retired holder returned');
     assert.equal(returningHolder.uploadedTerm, old.number);
     if (candidate.owner === old.owner) {
       assert.equal(candidate.number, old.number + 1, 'intervening term');
@@ -64,7 +70,7 @@ export function checkOpening({ history, candidate, asked, answers, retired = [],
       if (db.number === 0) assert.ok(due.has(db.object), 'missing takeover hint for ' + db.object);
     }
   }
-  assert.ok(covers({ ...old, released }, votes), 'uncovered confirmation set');
+  assert.ok(covers({ ...old, released }, votes, lost), 'uncovered confirmation set');
   // Keep the confirming disks separate from subsequent durable receipts.
   // A completed upload is evidence even if the final bucket omits the file.
   const holders = old.partners.length ? old.partners : [old.owner];
@@ -95,16 +101,17 @@ export function checkPages(pages, required, candidate, hints) {
 
 // Compare both observations with the bucket and the independently completed
 // finish calls. An error and a status entry can agree and both be stale.
-export function checkWaiting({ old, candidate, completed, status, response, writes }) {
-  const holders = old.partners.length ? old.partners : [old.owner];
+export function checkWaiting({ old, candidate, completed, retired = [], status, response, writes }) {
+  const lost = new Set(retired);
+  const holders = old.partners.length ? old.partners.filter(node => !lost.has(node)) : [old.owner];
   const missing = holders.filter(node => !completed.has(node)).sort();
-  assert.ok(!covers(old, completed), 'already enough answers');
+  // Quorum permits OPEN. Until OPEN wins, even zero of zero is a wait.
   for (const view of [status, response.body]) {
     assert.equal(view.namespaceId, old.namespaceId);
     assert.equal(view.shard, old.shard);
     assert.equal(view.candidateTerm, String(candidate.number));
     assert.equal(view.lastOpenTerm, String(old.number));
-    assert.equal(view.requiredAnswers, old.partners.length - old.confirmations + 1);
+    assert.equal(view.requiredAnswers, Math.min(old.partners.length - old.confirmations + 1, holders.length));
     assert.equal(view.receivedAnswers, holders.length - missing.length);
     assert.deepEqual([...view.missingPartners].sort(), missing);
   }

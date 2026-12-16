@@ -115,9 +115,10 @@ void validatePreviousTerm(const TermRecord& previous) {
   }
 }
 
-uint32_t requiredAnswersFor(const TermRecord& previous) {
+uint32_t requiredAnswersFor(const TermRecord& previous, size_t remaining) {
   if (previous.partners.empty()) return 1;
-  return static_cast<uint32_t>(previous.partners.size() - previous.confirmations + 1);
+  return answersNeeded({static_cast<uint32_t>(previous.partners.size()), previous.confirmations},
+      static_cast<uint32_t>(previous.partners.size() - remaining));
 }
 
 std::vector<std::string> expectedHoldersFor(const TermRecord& previous) {
@@ -129,7 +130,8 @@ void validateWaitingShard(const WaitingShard& wait) {
   validateShard(wait.shard);
   requireArg(wait.lastOpen > 0, "lastOpen term must be positive");
   requireArg(wait.candidate > wait.lastOpen, "candidate term must exceed lastOpen term");
-  requireArg(wait.required > 0, "required answers must be positive");
+  requireArg(wait.required > 0 || (wait.received == 0 && wait.missing.empty()),
+      "zero required answers must have no remaining partners");
   requireArg(wait.received >= wait.required || !wait.missing.empty(),
       "waiting shard below required answers must list missing partners");
   std::set<std::string> seen;
@@ -522,11 +524,14 @@ std::optional<WaitingShard> waiting(const TermRecord& previous, const Takeover& 
   requireArg(takeover.lastOpen == previous.number, "takeover lastOpen does not match previous term");
   requireArg(takeover.candidate > previous.number, "takeover candidate term must exceed lastOpen");
 
-  const uint32_t required = requiredAnswersFor(previous);
+  auto holders = expectedHoldersFor(previous);
+  auto removed = std::erase_if(holders, [&](const auto& id) { return takeover.retiredPartners.contains(id); });
+  requireArg(removed == takeover.retiredPartners.size() && removed <= previous.partners.size(),
+      "retired partner not in previous term");
+  const uint32_t required = requiredAnswersFor(previous, holders.size());
   requireArg(takeover.required == 0 || takeover.required == required,
       "takeover required answer count disagrees with previous term");
 
-  const auto holders = expectedHoldersFor(previous);
   std::set<std::string_view> waitingSet;
   for (const auto& id : takeover.waitingFor) waitingSet.insert(id);
 
@@ -543,7 +548,10 @@ std::optional<WaitingShard> waiting(const TermRecord& previous, const Takeover& 
   }
 
   const uint32_t answered = static_cast<uint32_t>(holders.size() - missing.size());
-  requireArg(answered < required, "waiting takeover lacks enough missing partners from previous term");
+  // A retirement during the last read can satisfy the threshold while
+  // OPEN is still absent. In that case require an exact live view.
+  requireArg(answered < required || (takeover.received == answered && missing.size() == waitingSet.size()),
+      "waiting at quorum requires exact missing partners");
   requireArg(takeover.received >= answered, "takeover waitingFor omitted missing partners from previous term");
   // Never credit unrelated partner answers above recorded holders who answered.
   return WaitingShard{previous.shard, takeover.candidate, previous.number, required, answered, std::move(missing)};
@@ -1551,6 +1559,15 @@ bool ShardWaitTracker::Entry::countOnce(const std::string& nodeId) {
   return true;
 }
 
+void ShardWaitTracker::Entry::retire(const std::string& nodeId) {
+  if (soleHolder) {
+    countOnce(nodeId);
+  } else if (std::erase(holders, nodeId)) {
+    std::erase(answered, nodeId);
+    required = requiredAnswersFor(previous, holders.size());
+  }
+}
+
 void ShardWaitTracker::observeNamespaceDeleted(std::string_view namespaceId) {
   (void)namespacePrefix(namespaceId);
   deletedNamespaces.emplace(namespaceId);
@@ -1604,6 +1621,19 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   // The bucket can prove replacement, VOID or release even when the
   // reporting lease has expired. Local authority never crosses epochs.
   if (takeover.closedThrough) closeThrough(clearedThrough, takeover.closedThrough);
+  // A delayed result may be stale for this term but its verified
+  // retirements still apply to every pending shard on the node.
+  auto wait = waiting(previous, takeover);
+  if (!takeover.retiredPartners.empty()) {
+    requireArg(takeover.lastOpen == previous.number, "retirement for unrelated previous term");
+    for (const auto& id : takeover.retiredPartners) {
+      requireArg(std::ranges::find(previous.partners, id) != previous.partners.end(),
+          "retired partner not in previous term");
+    }
+    for (const auto& id : takeover.retiredPartners) observeRetirement(id);
+    if (retiredSelf) return std::nullopt;
+  }
+
   if (expired || takeover.localEpoch != localEpoch) return waitingFor(shard);
   if (takeover.status == Takeover::UNCHANGED) return waitingFor(shard);
   if (takeover.status == Takeover::INELIGIBLE && takeover.lastOpen == 0) return waitingFor(shard);
@@ -1641,35 +1671,28 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
       ? takeover.candidate
       : std::max(highIt->second, takeover.candidate);
 
-  if (takeover.status == Takeover::WAITING) {
-    auto wait = waiting(previous, takeover);
+  if (wait) {
     if (auto openIt = opened.find(shard); openIt != opened.end() && openIt->second >= wait->candidate) {
       return std::nullopt;
     }
     opened.erase(shard);
-    if (auto cur = pending.find(shard); cur != pending.end() && cur->second.candidate == wait->candidate &&
-        cur->second.previous.number == previous.number) {
-      // Preserve monotonic progress for answers already observed on this candidate term.
-      for (const auto& holder : cur->second.holders) {
-        if (std::find(wait->missing.begin(), wait->missing.end(), holder) == wait->missing.end()) {
-          (void)cur->second.countOnce(holder);
-        }
-      }
-      return cur->second.snapshot();
+    auto& entry = pending[shard];
+    if (entry.candidate != wait->candidate || entry.previous.number != previous.number) {
+      entry = Entry{};
+      entry.previous = previous;
+      entry.candidate = wait->candidate;
+      entry.required = wait->required;
+      entry.soleHolder = previous.partners.empty();
+      entry.holders = expectedHoldersFor(previous);
+      for (const auto& id : takeover.retiredPartners) entry.retire(id);
     }
-    Entry entry;
-    entry.previous = previous;
-    entry.candidate = wait->candidate;
-    entry.required = wait->required;
-    entry.soleHolder = previous.partners.empty();
-    entry.holders = expectedHoldersFor(previous);
+    // An older update cannot restore a retired partner or discard a live answer.
     for (const auto& holder : entry.holders) {
       if (std::find(wait->missing.begin(), wait->missing.end(), holder) == wait->missing.end()) {
-        entry.answered.push_back(holder);
+        entry.countOnce(holder);
       }
     }
-    pending[shard] = std::move(entry);
-    return pending[shard].snapshot();
+    return entry.snapshot();
   }
 
   if (takeover.status == Takeover::OPEN) {
@@ -1721,18 +1744,19 @@ kj::Promise<bool> ShardWaitTracker::applyVerifiedRetirement(
   validateNodeId(nodeId);
   if (!(co_await store.retired(nodeId))) co_return false;
 
+  observeRetirement(nodeId);
+  co_return true;
+}
+
+void ShardWaitTracker::observeRetirement(const std::string& nodeId) {
   if (nodeId == localId) {
     retiredSelf = true;
     pending.clear();
     opened.clear();
-    co_return true;
+    return;
   }
-  if (!recovered || retiredSelf || departing) co_return true;
-
-  for (auto& [shard, entry] : pending) {
-    (void)entry.countOnce(nodeId);
-  }
-  co_return true;
+  if (!recovered || retiredSelf || departing) return;
+  for (auto& [shard, entry] : pending) entry.retire(nodeId);
 }
 
 bool ShardWaitTracker::readyToOpen(const Shard& shard, uint64_t candidateTerm) const {
