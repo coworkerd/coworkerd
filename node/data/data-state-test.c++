@@ -89,11 +89,15 @@ void accounting() {
   auto changed = open.front();
   ++changed.term.number;
   emit("replaced", std::array{changed}, log);
-  SizeHistory latest({{root, 11}, changed.term, 3, 2, 4096, 3});
-  SizeHistory::Change(latest, 4096, 1).commit();
+  auto inherited = history.current();
+  inherited.term = changed.term;
+  inherited.answeredCut = inherited.through + 1;
+  SizeHistory latest(inherited);
+  SizeHistory::Change(latest, 4096, 2).commit();
   DataAccounting newer;
   newer.addRetained(latest, 1024, 2);
   emit("newerLog", open, newer);
+  emit("currentLog", std::array{changed}, newer);
 }
 
 void siblings() {

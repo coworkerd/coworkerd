@@ -53,8 +53,10 @@ function describe(data, filter) {
   for (const wait of data.waiting) {
     check(decimal(wait.candidateTerm) && decimal(wait.lastOpenTerm) && wait.lastOpenTerm !== "0" &&
         BigInt(wait.candidateTerm) > BigInt(wait.lastOpenTerm) && count(wait.receivedAnswers) &&
-        count(wait.requiredAnswers) && wait.requiredAnswers > 0 && Array.isArray(wait.missingPartners) &&
+        count(wait.requiredAnswers) && Array.isArray(wait.missingPartners) &&
         wait.missingPartners.every(holder) && new Set(wait.missingPartners).size === wait.missingPartners.length);
+    // Once all partners retire no answer is required or supplied.
+    if (wait.requiredAnswers === 0) check(wait.receivedAnswers === 0 && !wait.missingPartners.length);
     const ready = wait.receivedAnswers >= wait.requiredAnswers;
     check(ready || wait.missingPartners.length > 0);
     row(wait, `candidate ${wait.candidateTerm} after open term ${wait.lastOpenTerm}` +

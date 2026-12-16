@@ -42,6 +42,9 @@ test("only matching pending histories count, including a facet with no shrink", 
   ]);
   assert.deepEqual(samples.replaced.pending, []);
   assert.deepEqual(samples.newerLog.pending, []);
+  assert.deepEqual(samples.currentLog.pending, [{
+    ...position, openTerm: "18446744073709551614", databases: "1", heldBytes: "0",
+  }]);
   assert.match(output(samples.pending, "--namespace", a), /databases awaiting confirmation 2  bytes held after shrink 8192$/);
   assert.match(output(samples.replaced), /^No matching/);
 });
@@ -55,6 +58,9 @@ test("filters keep exact terms and distinguish missing holders from a pending OP
   assert.equal(output(samples.unavailable, "--shard", "4"),
       `Pending write accounting unavailable\n${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting OPEN`);
   assert.equal(output(state, "--shard", "4"), `${a} shard 4  candidate 9 after open term 8  answers 1/1  awaiting OPEN`);
+  const retired = { ...state.waiting[1], receivedAnswers: 0, requiredAnswers: 0, missingPartners: [] };
+  assert.equal(output({ ...state, waiting: [retired] }, "--shard", "4"),
+      `${a} shard 4  candidate 9 after open term 8  answers 0/0  awaiting OPEN`);
 });
 
 test("missing state, rounded terms and invalid filters cannot produce a clean report", () => {
@@ -87,7 +93,8 @@ test("a fenced selection can be stale even with an eligible replacement", () => 
 test("a filter cannot hide an impossible saved row", () => {
   for (const invalid of [
     { shard: 1024 }, { candidateTerm: "1", lastOpenTerm: "2" }, { lastOpenTerm: "0" },
-    { missingPartners: [".."] }, { missingPartners: ["x", "x"] }, { requiredAnswers: 0 },
+    { missingPartners: [".."] }, { missingPartners: ["x", "x"] },
+    { requiredAnswers: 0, receivedAnswers: 0 }, { requiredAnswers: 0, missingPartners: [] },
   ]) {
     const state = structuredClone(samples.mixed);
     Object.assign(state.waiting[0], invalid);

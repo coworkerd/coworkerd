@@ -28,8 +28,10 @@ void beginRow(std::ostringstream& out, const OpenDataState& entry) {
 }  // namespace
 
 void DataAccounting::PendingWrites::include(uint64_t excess) {
-  // Both fields are exact uint64 decimals in node state. Never let a
-  // corrupt or duplicate input wrap a busy shard to an empty one.
+  // Ordinary traffic cannot reach either bound. Each counted database
+  // needs its own in-memory history. Holding nearly 16 EiB of shrink
+  // debt on one shard would exceed the default 10 GiB tenant quota.
+  // Still reject wraparound with raised limits or duplicate inputs.
   KJ_REQUIRE(heldBytes <= UINT64_MAX - excess && databases != UINT64_MAX);
   ++databases;
   heldBytes += excess;

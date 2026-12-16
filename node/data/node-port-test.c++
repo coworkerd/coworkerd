@@ -397,6 +397,8 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::UPLOAD_FAILED &&
       !shortfall->localFlushAlone && !stream.owner().drained() && !dispatches && !created);
   KJ_REQUIRE(binding->propose(std::string(32, 'f'), 3) == first);
+  KJ_REQUIRE(binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::UPLOAD_FAILED,
+      "retry lost upload failure");
   refused(binding->change(), wait);
   KJ_REQUIRE(worker.uploads == 2 && !dispatches && !created &&
       stream.owner().unuploaded(0, 1).empty() && !stream.owner().drained());
@@ -420,6 +422,8 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   join("after").wait(wait);
   binding->refresh().wait(wait);
   KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
+  KJ_REQUIRE(binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::OPENING,
+      "retry lost opening progress");
   auto attempt = binding->change().fork();
   beforeLocator(wait, objects, grant, locator, attempt, *second);
   KJ_REQUIRE(binding->active() && !initial.writerCurrent() && initial.holder->owns(db, prior));
@@ -477,9 +481,13 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   table.grantedTtlSeconds = 60;
   table.livenessGraceMs = 1000;
   PartnerLinks links(old, table, [] { return 6; }, [] {});
-  NodeClaim claim{registry, [&](const TermRecord& record) { return record.instance != old.instance; }};
-  unsigned dispatches = 0;
   std::optional<TermRecord> expected;
+  bool checking = false;
+  NodeClaim claim{registry, [&](const TermRecord& record) {
+    if (expected && record == *expected) checking = true;
+    return record.instance != old.instance;
+  }};
+  unsigned dispatches = 0;
   claim.waitToDispatch = [&]() -> kj::Promise<void> {
     ++dispatches;
     KJ_REQUIRE(dispatches == 1 && expected.has_value());
@@ -527,7 +535,16 @@ void contest(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant,
   expected = binding->propose(std::string(32, 'f'), 7);
   KJ_REQUIRE(expected.has_value() && expected->number == 3 && expected->nonce != stale->nonce &&
       expected->partners != stale->partners && !reopened.writerCurrent());
+  KJ_REQUIRE(!checking && binding->snapshot().value().shortfall.value().blocker == PartnerBlocker::CHECKING,
+      "fresh proposal still waiting for selection");
   auto attempt = binding->change().fork();
+  // The new proposal passed the fence check. Do not yield this loop to
+  // complete the first bucket LIST until we have inspected the binding.
+  state = binding->snapshot();
+  KJ_REQUIRE(checking && !worker.uploads && !dispatches && state.has_value() &&
+      state->shortfall.has_value() && state->shortfall->blocker == PartnerBlocker::CHECKING,
+      "fresh selection is checking the latest term");
+  KJ_REQUIRE(binding->propose(std::string(32, 'a'), 8) == expected);
   if (voidStart) {
     beforeLocator(wait, objects, grant, locator, attempt, *expected);
     KJ_REQUIRE(binding->active());
