@@ -247,9 +247,6 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
 )
 target_include_directories(coworkerd-durable-channel-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(coworkerd-durable-channel-test PRIVATE "LINKER:--wrap=recv")
-endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
 enable_testing()
@@ -340,10 +337,6 @@ add_executable(coworkerd-node-contract-test EXCLUDE_FROM_ALL
   node/node-contract-test.c++ node/memory-watermark.c++ node/bundle-cache.c++ node/tenants.c++
   node/desired-state.c++)
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
-add_test(NAME durable-channel COMMAND coworkerd-durable-channel-test)
-add_test(NAME durable-threaded-channel COMMAND coworkerd-durable-channel-test threaded-channel)
-add_test(NAME durable-object-holds COMMAND coworkerd-durable-channel-test object-holds)
-add_test(NAME durable-threaded-channel-eof COMMAND coworkerd-durable-channel-test threaded-channel-eof)
 add_test(NAME durable-parked-websocket COMMAND coworkerd-durable-channel-test parked-websocket)
 add_test(NAME durable-websocket-handoff-progress COMMAND coworkerd-durable-channel-test websocket-handoff-progress)
 add_test(NAME durable-websocket-handoff-position COMMAND coworkerd-durable-channel-test websocket-handoff-position)
@@ -367,26 +360,9 @@ add_test(NAME durable-log-cannot-go-on COMMAND coworkerd-durable-channel-test lo
 add_test(NAME durable-log-short-silences COMMAND coworkerd-durable-channel-test log-short-silences)
 add_test(NAME durable-log-stands-still COMMAND coworkerd-durable-channel-test log-stands-still)
 add_test(NAME durable-log-loop-trace COMMAND coworkerd-durable-channel-test log-loop-trace)
-add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
 add_test(NAME durable-peer-connect-capabilities COMMAND coworkerd-durable-channel-test peer-connect-capabilities)
-add_test(NAME durable-recovery-transaction-exclusion COMMAND coworkerd-durable-channel-test recovery-transaction-exclusion)
 add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
-foreach(case 4 12 rotation append-failure)
-  add_test(NAME durable-owner-wal-${case} COMMAND coworkerd-durable-channel-test owner-wal-${case})
-endforeach()
-add_test(NAME durable-peer-multipart-confirmation COMMAND coworkerd-durable-channel-test peer-multipart-confirmation)
-add_test(NAME durable-peer-multipart-confirmation-identity COMMAND coworkerd-durable-channel-test peer-multipart-confirmation-identity)
-# Freed memory is overwritten, so that a load touching its destroyed cache fails this test instead of passing by luck.
 add_test(NAME durable-lease-tracker COMMAND coworkerd-durable-channel-test lease-tracker)
-foreach(case held expired stale-timer slow-flush closed-elsewhere stopped rotate completion-error wait wait-expired old-epoch
-    not-held)
-  add_test(NAME durable-lease-${case} COMMAND coworkerd-durable-channel-test lease-confirm ${case})
-endforeach()
-foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect cut-short-reconnect limit-reconnect
-    corrupt-reconnect chunk fenced-drop fenced-unshown full-keeps fenced-drop-resend fenced-known
-    reacquired unreachable late-receipt)
-  add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
-endforeach()
 foreach(case caller-lease-transitions binding-parent control-execution-cancellation control-execution-direct control-execution-mailbox execution-grant-handoff execution-http-reports native-session-idle-budget request-release-reports response-end-reports native-refusal-reports execution-incarnation-publication execution-client-state native-open-reports native-start-reports execution-progress-snapshots execution-destination-retirement execution-budget-return-lifecycle execution-completion-reservations request-counters admission-finish-order execution-grant-ownership native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
     cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit)
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})

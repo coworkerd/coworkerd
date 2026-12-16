@@ -609,6 +609,8 @@ kj::Promise<void> WriterHost::install(Opening input) {
           log.threadedHomeCheckpointMaxWalBytes = std::max(log.threadedHomeCheckpointMaxWalBytes, bytes);
         },
         .confirmed = [this](uint64_t commits, double ms) { log.recordConfirmations(commits, ms); },
+        .confirmationFailed = [this] { ++log.confirmFailures; },
+        .recordLimitRefused = [this] { ++log.recordLimitRefusals; },
         .quotaRefused = [this] { ++log.quotaRefusals; },
         .reopen = [this, weak = std::weak_ptr<Writer>(streams.at(key))](std::weak_ptr<const IdleClose> idle)
             -> kj::Promise<std::optional<NodeImage>> {

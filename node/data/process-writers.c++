@@ -154,6 +154,13 @@ struct ProcessWriters::Slot {
     if (reports.beginMaintenance) reports.beginMaintenance();
   }
 
+  void checkDeliveryBytes(uint64_t queued, uint64_t bytes) const {
+    auto pending = receiver->pendingBytes();
+    if (queued <= pending && bytes <= pending - queued) return;
+    if (reports.recordLimitRefused) reports.recordLimitRefused();
+    KJ_FAIL_REQUIRE("unreserved writer frames");
+  }
+
   uint8_t admit(Action action, Input& in) {
     using Result = admission::Action;
     KJ_REQUIRE(receiver.get() && !closed);
@@ -380,9 +387,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         auto keySize = route.objectName.size() + 1 + std::to_string(route.facet).size();
         offset = 1 + 6 * 8 + 8 * 4 + 4 * 2 + keySize +
             route.objectName.size() + route.storageId.size() + route.name.size();
-        auto pending = authority->receiver->pendingBytes();
-        KJ_REQUIRE(!lane.closing && !lane.recording && length > offset && lane.queued <= pending &&
-            length - offset - 1 <= 32 + pending - lane.queued, "unreserved writer frames");
+        KJ_REQUIRE(!lane.closing && !lane.recording && length > offset);
+        // Allow for an optional WAL header until the flag is available.
+        size_t payload = length - offset - 1;
+        authority->checkDeliveryBytes(lane.queued, payload > 32 ? payload - 32 : 0);
       } else {
         // A page batch carries up to 256 KiB. SELECT and OPEN carry
         // at most four u16 strings plus fixed metadata.
@@ -404,8 +412,8 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           auto overhead = offset + 1 + (body[offset] ? 32 : 0);
           KJ_REQUIRE(length > overhead);
           bytes = length - overhead;
-          auto available = slot.receiver->pendingBytes();
-          KJ_REQUIRE(bytes >= 512 + 24 && lane.queued <= available && bytes <= available - lane.queued);
+          KJ_REQUIRE(bytes >= 512 + 24);
+          slot.checkDeliveryBytes(lane.queued, bytes);
           lane.queued += bytes;
         } else {
           lane.closing = true;
@@ -922,7 +930,9 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     out.byte(1);
     out.id(request);
     out.byte(slot.unconfirmed ? ACK_TIMEOUT : 0);
-    if (!slot.unconfirmed && slot.reports.confirmed) {
+    if (slot.unconfirmed) {
+      if (slot.reports.confirmationFailed) slot.reports.confirmationFailed();
+    } else if (slot.reports.confirmed) {
       const auto elapsed = kj::systemPreciseMonotonicClock().now() - started;
       slot.reports.confirmed(slot.receiver->position() - before, (elapsed / kj::MICROSECONDS) / 1000.0);
     }

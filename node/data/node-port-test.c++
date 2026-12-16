@@ -2778,6 +2778,10 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
 }
 
 void nodePortTest(std::string_view mode) {
+  if (mode == "process-end") {
+    auto io = kj::setupAsyncIo();
+    return processExit(io);
+  }
   if (mode == "data-port") activeRootTest();
   const bool remote = mode == "data-port-remote";
   const bool autonomous = mode == "data-port-recover";
@@ -2824,7 +2828,6 @@ void nodePortTest(std::string_view mode) {
     config.backend = "directory";
     if (!boundary) {
       processHello(wait);
-      processExit(io);
       partnerDiskTest(io, std::filesystem::path(root) / "peer");
     }
     config.directory = std::filesystem::path(root) / "objects";

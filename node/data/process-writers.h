@@ -52,6 +52,9 @@ public:
     std::function<void(uint64_t elapsedNs, uint64_t walBytes)> checkpointed;
     // Count confirmed commits when LOG prepares success. Socket delivery can still fail.
     std::function<void(uint64_t commits, double elapsedMs)> confirmed;
+    std::function<void()> confirmationFailed;
+    // A shipped batch exceeded the bytes reserved for this open.
+    std::function<void()> recordLimitRefused;
     // The local gate decides this before any grant leaves LOG.
     std::function<void()> quotaRefused;
     // An idle CLOSE can race an already reserved root dispatch. Only
