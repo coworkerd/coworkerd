@@ -376,6 +376,8 @@ public:
         appendPeerJournal;
     // Takes the log's lines. Without it they go to the standard output.
     std::function<void(std::string line)> line;
+    // The existing channel-loss fixture names one exact process generation.
+    std::function<std::optional<uint32_t>(const std::string&)> cutWriterForTest;
   };
   DurableLog(Settings settings, const ObjectStoreConfig& store, kj::Network& network, kj::Timer& timer,
       kj::LowLevelAsyncIoProvider& lowLevel, MemberTable membership, Hooks hooks);
@@ -534,6 +536,7 @@ public:
   // step, so that another request cannot prepare these files for another generation in between.
   ObjectReservation reserveObject(const ObjectIdentity& identity, const std::string& processId,
       uint64_t generation, std::string_view definition = {});
+  static uint64_t recordLimitBytes(const DurableLogConfig& config);
   // The most that the frames of one record may take of a database's WAL.
   static uint64_t sqlWalFrameLimitBytes(const DurableLogConfig& config, const RootStorageRef& storage);
   // What became of the process's attempts to give the node an object's sockets and to take them back. It lasts as long
@@ -610,7 +613,7 @@ public:
 
   // The state endpoint's "durableLog" section. The alarm schedule's part of it is shown there too: `alarms`, and the
   // two counts of its tables among the memory's.
-  std::string json(const std::string& alarms) const;
+  std::string json(const std::string& alarms, uint64_t unconfirmed = 0, uint64_t unconfirmedBytes = 0) const;
   std::string memoryJson(size_t reportedAlarms, size_t scheduledAlarms) const;
   bool enabled() const { return store.has_value(); }
   // The same, before there is a log.
@@ -960,7 +963,7 @@ private:
   // ---- the channel to a durable process ----
   friend class data::LocalPartner;
   friend class data::WriterHost;
-  kj::Promise<void> prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening);
+  kj::Promise<void> prepareWriterImage(std::shared_ptr<const data::WriterOpening> opening);
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();
@@ -1051,7 +1054,6 @@ private:
   kj::Promise<void> writeLogBatch(std::vector<LogAppend>, bool flush);
   void failLogWrites(const std::string& reason);
   void sendAppendedRecords(uint64_t from, uint64_t through);
-  static uint64_t recordLimitBytes(const DurableLogConfig& config);
   void takeRecord(Channel& channel, LogRecord&& record, uint64_t request);
   void sendOne(PeerStream& peer, uint64_t sequence, const std::string& encoded);
   void sendRecord(PeerStream& peer, uint64_t sequence, const std::shared_ptr<const std::string>& encoded);

@@ -380,6 +380,9 @@ void reacquire(kj::WaitScope& wait) {
       holder.answered(cut, t5);
       holder.partnersChanged(t5, {1, 6});
       holder.partnersChanged({1, 6}, {1, 7});
+      ShardOpenings tree(shard, 4, {1, 7});
+      tree.attachFacet(holder, facet, {1, 7});
+      expect(tree.answeredCut(facet) == cut.file, "tree lost the stream's verified original cut");
       expect(holder.cutAnswered(facet, t5) && holder.cutAnswered(facet, {1, 7}) &&
           !holder.cutAnswered(facet, t4) && !holder.cutAnswered(facet, {1, 6}) &&
           !holder.cutAnswered(root, t5), "trusted a different or pruned boundary");
@@ -977,7 +980,10 @@ void refusedClear(kj::WaitScope& wait) {
   // The selected database is already empty, the only data is cold.
   f.tree.evict(original);
   f.growth.evictDatabase(original->database);
-  f.tree.clear(root, []() -> kj::Promise<ClearResult> { return ClearResult::CONFIRMED; }).wait(wait);
+  auto held = f.tree.beginClear(root).wait(wait);
+  expect(held && held == f.tree.clearing() && store.sends.empty(), "preflight marked before a write");
+  reject(f.tree.bind(root, 3, "child", FacetAccess::CREATE), wait);
+  f.tree.reconcile(held, ClearResult::CONFIRMED).wait(wait);
   expect(f.marked(child) && !f.stored(child), "empty root skipped a stored descendant");
 }
 

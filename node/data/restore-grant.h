@@ -7,7 +7,7 @@ namespace coworkerd::data {
 // A restoring database is absent from ordinary namespace dispatch. A
 // private owner can pin the tenant for exactly this reservation. The pin
 // keeps the slot resident, never the authority to use an older revision.
-class RestoreGrant {
+class RestoreGrant final: private catalog::TenantAccess::WithdrawalObserver {
 public:
   static kj::Promise<std::shared_ptr<RestoreGrant>> bind(state::NamespaceReader& reader,
       catalog::TenantAccess& tenants, catalog::CatalogSource& source, std::string tenant,
@@ -44,7 +44,9 @@ public:
     return {seed.destination, shardOf(state::databaseRootId(seed.destination), record.shards)};
   }
 
-  bool current() const { return tenants.isCurrent(ticket); }
+  bool current() const {
+    return !revoked && (republished || tenants.isCurrent(ticket));
+  }
 
   // Read both the registration and the latest published manifest. The
   // owner must also check its local grant at each actual send.
@@ -88,10 +90,30 @@ public:
   }
 
 private:
+  // The change feed can reinstall the exact immutable revision loaded
+  // for a warm reservation. Only the catalog's synchronous publication
+  // can replace pointer identity, and no later view can revive a fence.
+  void withdrawn(const std::string& id) noexcept override {
+    if (id == seed.tenant) revoked = true;
+  }
+  void replaced(const state::Manifest& m) noexcept override {
+    if (revoked || m.tenantId != seed.tenant) return;
+    auto& original = ticket->manifest;
+    auto it = m.databases.find(seed.database);
+    if (m.status != "active" || m.revision != original.revision || m.computation != original.computation ||
+        it == m.databases.end() || it->second.status != "restoring" || it->second.id != seed.destination ||
+        it->second.shards != record.shards || it->second.restore != seed.intent || it->second.restoreReceipt) {
+      revoked = true;
+      return;
+    }
+    republished = true;
+  }
+
   RestoreGrant(state::NamespaceReader& reader, catalog::TenantAccess& tenants,
       catalog::CatalogSource& source, catalog::Tenant ticket, state::NamespaceRegistration record,
       catalog::RuntimeSeed seed)
-      : record(std::move(record)), seed(std::move(seed)), reader(reader), tenants(tenants), source(source),
+      : WithdrawalObserver(tenants), record(std::move(record)), seed(std::move(seed)),
+        reader(reader), tenants(tenants), source(source),
         ticket(std::move(ticket)) {
     tenants.pin(this->ticket);
   }
@@ -99,6 +121,7 @@ private:
   catalog::TenantAccess& tenants;
   catalog::CatalogSource& source;
   catalog::Tenant ticket;
+  bool republished = false, revoked = false;
 };
 
 }  // namespace coworkerd::data

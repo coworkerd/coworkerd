@@ -639,6 +639,27 @@ void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) 
   }
 }
 
+void publishedFacet(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto space = Reader{}.record;
+  auto ticket = std::make_shared<const Member>(Member{"owner", 1});
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  RecoveryJournal journal(*dir, facet, term);
+  OwnerFileJob job{*ticket, ticket, space, facet, term, shardOf(facet.object.objectId, space.shards),
+      FacetKey{facet, true}};
+  job.verify(job.run(path));  // No writer in this term.
+  journal.registered(space);
+  journal.expose(1);
+  reject([&] { job.run(path); });
+  auto before = OwnerFileReply{journal.read()};
+  reject([&] { job.verify(before); });
+  journal.published({facet, {File::SMALL_LOG, 1, 1, term}});
+  job.verify(job.run(path));
+  auto saved = journal.read();
+  expect(saved.settled == 1 && saved.deletion == DeletionBasis::FACET, "missing terminal facet position");
+  job.action = FacetKey{facet, false};
+  reject([&] { job.run(path); });
+}
+
 void settledInstall(const kj::Directory& stack, const std::filesystem::path& path, kj::WaitScope& wait) {
   auto space = Reader{}.record;
   auto shard = shardOf(facet.object.objectId, space.shards);
@@ -1215,6 +1236,8 @@ int main() {
       std::filesystem::path(temp) / "unwritten");
   stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "trim");
+  publishedFacet(*dir->openSubdir(kj::Path({"deleted"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "deleted");
   settledInstall(*dir->openSubdir(kj::Path({"installed"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "installed", wait);
   retainedSizes(*dir->openSubdir(kj::Path({"sizes"}), kj::WriteMode::CREATE),

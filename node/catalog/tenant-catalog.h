@@ -209,6 +209,8 @@ public:
   state::Cursor applied() const;
   // For MISS_LIMIT. Zero if the node can already admit another miss.
   uint64_t missRetryAfterMs() const;
+  // Synchronous admission without a load or a change to the eviction order.
+  Tenant resident(const std::string& id) const;
   bool isCurrent(const Tenant&) const override;
   // Pin per owned shard until the last release. If all slots are pinned,
   // report CACHE_FULL rather than evicting a pinned tenant.

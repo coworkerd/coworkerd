@@ -2,8 +2,37 @@
 
 The helpers in [ox.mjs](ox.mjs) run with the [shared barriers](README.md).
 The isolated native worker exercises first open and a single-owner write.
-The running daemon still needs the service and partner hooks. Results from
-this worker alone cannot establish takeover or recovery after a host restart.
+Results from this worker alone cannot establish takeover or recovery after
+a host restart.
+
+## Cold facet deletion and clear in the daemon
+
+Deploy `coldFacetWorker` from [ox-facets.mjs](ox-facets.mjs) on a fresh
+single storage node with one durable process. Bind `NOTES` to the SQLite
+class `Note`. Keep `Page` as an exported class for the two child facets.
+Wait for this deployment's writer and sequence, then read the namespace
+id of `Note` from the tenant API. The node and the threaded kernel must
+both speak private WAL revision 5.
+
+Call `checkColdFacets({ url, namespaceId, admin, restart, getObject })`
+with the public Worker URL without a trailing slash. Supply three
+operations from the isolated fixture.
+
+- `admin(path, method)` returns the parsed management response for the
+  path under `/__coworkerd/`, defaulting to GET.
+- `restart()` stops the node cleanly, waits for exit, then starts the
+  same node on its original directory and addresses.
+- `getObject(key)` reads the exact bucket key independently and returns
+  the HTTP response, including its body on a missing key.
+
+Both roots write their own value and two different child values. After
+process rotation, the first root deletes just the left name and the
+second clears its storage. Neither opens a child before the operation.
+The helper checks the permanent marks after each response and before
+the restart. In the new node epoch the first root and its right child
+must retain their values. The second root and all deleted children must
+read empty. Each empty child writes its first new value only after that
+read, so the helper can verify a higher registration number.
 
 ## Takeover from the local partner journal
 
@@ -563,7 +592,7 @@ The fixture registers a root after opening it on the selected term. It
 rejects an absent registration, a different namespace, storage id, facet
 name or parent, a repeated selection, an early attach and a foreign
 binding. None may consume the real slot. The real child negotiates
-revision 4, receives the empty selection and attaches one shipper.
+revision 5, receives the empty selection and attaches one shipper.
 Creating a table and inserting a row use one admission reply each.
 The settlement precedes FRAMES without waiting for another reply.
 Require two frame confirmations, then a durable WAL receipt and its
@@ -606,7 +635,7 @@ Pass `dispatch` after the descriptor to the fixture child. Give it a
 private stdin pipe and add these callbacks to `writerSockets.process`.
 Use a bounded outer timeout.
 
-- `waitForReady()` consumes the child's `ready` line after revision 4
+- `waitForReady()` consumes the child's `ready` line after revision 5
   negotiation. The node uses the same launch callback as the process
   pool, with the actual pid, generation and inherited socket supplied
   by the fixture. Only after READY does this fixture request service.
@@ -631,7 +660,9 @@ registered namespaces. Red opens first, reports an unset alarm and sends
 an actor reset. Leave it attached. Blue must then open, report its own
 unset alarm, commit twice and checkpoint on the same connection. Require
 the notifications on their original tenant and epochs, a separate term,
-OPEN, locator and cut per namespace, and only one small log, for blue.
+OPEN, locator and root cut per namespace, and only one small log, for
+blue. Only blue has a registered empty facet. Root admission must leave a
+cut at 1 under its database number without dispatching a facet request.
 Release red while blue still holds its grant. Replay blue and check the
 second checksum and SQL row as above.
 
@@ -646,7 +677,15 @@ before drain. Observe the successful hint PUT before the first small-log
 PUT. Expect only the setter's hint and a [1,2] log. After replay check
 `_cf_METADATA` key 1 for 1234000000 nanoseconds or NULL respectively.
 
-The private child binding rejects revision 3 at HELLO. Revision 4 adds a
+The private child binding rejects revision 4 at HELLO. Revision 5 sends
+DELETE_FACET (10) with the exact child name on the attached parent.
+BEGIN_CLEAR (11) holds the subtree before SQLite mutates it. Its little-endian
+u64 ticket follows the ordinary proposal fields on PROPOSE_CLEAR (12).
+CANCEL_CLEAR (13) returns an unused ticket without a reply. After admission
+the matching SQLite attempt settles it. The FRAMES reply waits for both
+the original commit and all required permanent marks.
+
+Both proposal kinds carry the revision 4 alarm fields. There is a
 one-byte presence flag to PROPOSE, then a little-endian u64 Unix time in
 milliseconds only for an alarm setter. Zero is a valid time. A post-ACK
 live report can be lost and cannot substitute for this commit field.

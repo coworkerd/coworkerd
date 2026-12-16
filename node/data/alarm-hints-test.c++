@@ -2011,7 +2011,7 @@ public:
 class CyclingHintStore final: public HintStore {
 public:
   uint64_t listCalls = 0;
-  size_t cycleLength = 2;  // 2 => A -> B -> A; > 1024 tests Brent's cycle detector
+  size_t cycleLength = 2;  // 2 => A -> B -> A
 
   kj::Promise<void> createOnce(AlarmHint) override { co_return; }
   kj::Promise<ObjectListingPage> list(Shard, std::string continuation) override {
@@ -2159,7 +2159,7 @@ void testSparseScanResumptionAndCycleDetection(kj::WaitScope& wait) {
   }
 
   // 4. Short cycle (A->B->A) in wakeDue, resumed wakeDuePage(maxPages=1), reconcileHints,
-  //    discoverLostOwnerLocators, AND long cycle (length 5000 > 4096) via Brent's detector!
+  //    and discoverLostOwnerLocators. Long empty runs must also stop on the first repeat.
   {
     FakeAlarmSource source;
     source.ownedTerm = t1;
@@ -2186,19 +2186,30 @@ void testSparseScanResumptionAndCycleDetection(kj::WaitScope& wait) {
     }
     {
       CyclingHintStore longCyclic;
-      longCyclic.cycleLength = 5000;  // Exceeds 4096 sliding window; caught by Brent in O(1) memory!
+      longCyclic.cycleLength = 5000;
       KJ_REQUIRE(throwsStorageFailure([&] {
         wakeDue(longCyclic, source, SHARD_A, t1, 1000, SHARD_COUNT).wait(wait);
       }));
+      KJ_REQUIRE(longCyclic.listCalls == longCyclic.cycleLength + 1, longCyclic.listCalls);
     }
     {
+      // A saved token supplied without a history still belongs to this scan (§12).
       CyclingHintStore cyclic;
-      cyclic.cycleLength = 2;
+      WakeScanCursor saved;
+      saved.continuation = "tok-1";
+      KJ_REQUIRE(throwsStorageFailure([&] {
+        wakeDuePage(cyclic, source, SHARD_A, t1, 1000, SHARD_COUNT, std::move(saved), 2).wait(wait);
+      }), "ignored the starting token");
+      KJ_REQUIRE(cyclic.listCalls == 2);
+    }
+    for (size_t length: {2u, 65537u}) {
+      CyclingHintStore cyclic;
+      cyclic.cycleLength = length;
       KJ_REQUIRE(throwsStorageFailure([&] {
         reconcileHints(cyclic, source, SHARD_A, Object{NS_A, OBJ_1}, t1,
             AlarmState{1, std::nullopt, false}, SHARD_COUNT).wait(wait);
       }));
-      KJ_REQUIRE(cyclic.listCalls == 3);
+      KJ_REQUIRE(cyclic.listCalls == length + 1, cyclic.listCalls);
     }
     {
       CyclingLocatorStore cyclic;

@@ -644,7 +644,8 @@ void withdrawnReply(kj::WaitScope& wait) {
     log.hold = true;
     auto gate = kj::newPromiseAndFulfiller<bool>();
     unsigned checks = 0;
-    log.admitted = [&](PartnerPosition pos) {
+    log.admitted = [&](PartnerPosition pos, PartnerReply::Status result) {
+      KJ_REQUIRE(result == PartnerReply::FLUSHED);
       ++checks;
       KJ_REQUIRE(pos.database == db && pos.term == term && pos.through == 2);
       return kj::mv(gate.promise);
@@ -683,6 +684,11 @@ void sessionIdentity(kj::WaitScope& wait) {
 void partnerReplies(kj::WaitScope& wait) {
   using R = rpc::AppendResult;
   Partner log;
+  std::optional<PartnerReply::Status> replyKind;
+  log.admitted = [&](PartnerPosition, PartnerReply::Status result) -> kj::Promise<bool> {
+    replyKind = result;
+    return true;
+  };
   auto receiver = log.receiver();
   log.accept = false;
   reject(kj::evalLater([&] { open(receiver); }), wait);
@@ -694,7 +700,8 @@ void partnerReplies(kj::WaitScope& wait) {
   PartnerPosition pos{db, shard.number, term, 0};
   log.reply = PartnerReply{PartnerReply::OUT_OF_ORDER, {}, pos};
   auto resume = open(receiver);
-  expect(piece(resume, "1", 0).wait(wait) == R::RESUME_FROM, "treated a gap as a vote");
+  expect(piece(resume, "1", 0).wait(wait) == R::RESUME_FROM && replyKind == PartnerReply::OUT_OF_ORDER,
+      "treated a gap as a vote");
   auto invalid = [&](PartnerReply reply) {
     log.reply = reply;
     auto sink = open(receiver);

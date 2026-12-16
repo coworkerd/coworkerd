@@ -84,6 +84,20 @@ void OwnerFiles::published(const FileKey& accepted, uint64_t previous) {
   directory.sync();
 }
 
+void OwnerFiles::settlePublishedFacet(const FacetKey& mark) {
+  KJ_REQUIRE(mark.deleted && mark.database == db && db.number, "foreign facet mark");
+  auto saved = journal.read();
+  KJ_REQUIRE(saved.exposed <= saved.published &&
+      (saved.published == UINT64_MAX || !directory.exists(path(saved.published + 1))),
+      "facet still has unpublished records");
+  // A cold descendant need never have had a writer in this term.
+  // Only a nonempty handover stream has a position to settle.
+  if (saved.published) {
+    KJ_REQUIRE(saved.registered);
+    journal.settle(saved.published, DeletionBasis::FACET);
+  }
+}
+
 std::optional<uint64_t> OwnerFiles::inspect(const FlushCheck& check) const {
   KJ_REQUIRE(bool(check) && check->database == db && check->term == epoch && check->number &&
       check->recordBytes > OWNER_HEADER + OWNER_DIGEST, "foreign interrupted flush");
@@ -117,6 +131,8 @@ OwnerFileReply OwnerFileJob::run(const std::filesystem::path& stack) const {
     records.append(*record);
   } else if (auto proof = std::get_if<OwnerCoverage>(&action)) {
     records.published(proof->accepted, proof->previous);
+  } else if (auto mark = std::get_if<FacetKey>(&action)) {
+    records.settlePublishedFacet(*mark);
   } else if (auto get = std::get_if<RetainedCommit>(&action)) {
     auto state = records.evidence();
     KJ_REQUIRE(state.registered && !state.settled && get->number > state.published &&
@@ -156,6 +172,14 @@ void OwnerFileJob::verify(const OwnerFileReply& answer) const {
   }
   auto& receipt = answer.evidence;
   receipt.requireStream(db, term);
+  if (auto mark = std::get_if<FacetKey>(&action)) {
+    KJ_REQUIRE(mark->deleted && mark->database == db && db.number &&
+        !answer.checked && !answer.bytes && !answer.retained &&
+        receipt.exposed <= receipt.published && receipt.published == receipt.settled &&
+        (receipt.settled ? receipt.registered && receipt.deletion == DeletionBasis::FACET
+                         : receipt.deletion == DeletionBasis::NONE), "unsettled published facet");
+    return;
+  }
   KJ_REQUIRE(receipt.registered && !receipt.settled, "inactive owner journal");
   if (auto get = std::get_if<RetainedCommit>(&action)) {
     auto& entry = answer.retained;

@@ -67,10 +67,10 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{WRITE_GENERATION, 1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { IDLE_CLOSE, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {IDLE_CLOSE, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { IDLE_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {IDLE_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
-    bool exiting = order != IDLE_CLOSE && order != NODE_TIMEOUT && order != CHILD_TIMEOUT && order != LATE_PARTNER;
+    bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     auto budget = makeNodeUploadBudget((order == LATE_PARTNER ? 3 : 2) * bytes);
     Root a, b;
     ProcessWriters channel(123, 7);
@@ -91,14 +91,19 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       timer.timeoutAfter(kj::SECONDS, pipe.ends[0]->read(kj::arrayPtr(data.data(), data.size()).asBytes())).wait(wait);
       KJ_REQUIRE(data.starts_with(prefix));
     };
-    send(le(1, 1) + le(123, 4) + le(11, 8) + le(4, 4) + le(7, 8));
-    read(le(5, 1) + le(4, 4) + le(7, 8));
+    send(le(1, 1) + le(123, 4) + le(11, 8) + le(5, 4) + le(7, 8));
+    read(le(5, 1) + le(5, 4) + le(7, 8));
     uint64_t index = 0;
     auto action = [&](Root& root, uint8_t kind, std::string payload, uint8_t status = 0) {
       auto cmd = le(++index, 8) + le(root.id + 10, 8) + le(kind, 1);
       send(le(12, 1) + cmd + payload);
-      if (kind != 6) read(le(9, 1) + cmd + le(status, 1), kind == 1 ? 176 : 0);
+      if (kind != 6 && kind != 7 && kind != 13) read(le(9, 1) + cmd + le(status, 1), kind == 1 ? 176 : 0);
     };
+    auto selection = kj::newPromiseAndFulfiller<void>();
+    unsigned started = 0, cancelled = 0;
+    auto sealing = kj::newPromiseAndFulfiller<void>();
+    auto sealed = kj::newPromiseAndFulfiller<void>();
+    std::vector<std::string> deleted;
     auto attach = [&](Root& root, uint64_t id, Database base, std::string tenant) {
       root.id = id;
       auto& obj = base.object;
@@ -144,21 +149,51 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         .skippedGrant = [&root](WriteCheck check) {
           KJ_REQUIRE(!root.skipped);
           root.skipped = std::move(check);
+        },
+        .openFacet = [&](uint32_t slot, std::string name) {
+          KJ_REQUIRE(slot == 7 && name == "page");
+          return kj::mv(selection.promise);
+        },
+        .beginMaintenance = [&] { ++started; },
+        .deleteFacet = [&](std::string name) -> kj::Promise<void> {
+          KJ_REQUIRE(name != "busy");
+          deleted.push_back(std::move(name));
+          co_return;
+        },
+        .beginClear = [&]() -> kj::Promise<ProcessWriters::FinishClear> {
+          co_return ProcessWriters::FinishClear([&](bool confirmed) -> kj::Promise<void> {
+            if (!confirmed) {
+              ++cancelled;
+              co_return;
+            }
+            KJ_REQUIRE(a.guard->history.current().through == 1 && !a.guard->history.writesPending());
+            sealing.fulfiller->fulfill();
+            co_await kj::mv(sealed.promise);
+          });
         }
       });
       auto name = text(route.objectName);
       auto storage = text(route.storageId) + le(0, 8) + text("");
+      auto before = started;
       action(root, 1, name + text(route.uniqueKey) + storage);
       action(root, 3, {});
       send(le(3, 1) + le(id, 8) + text(route.objectName + "/0") + name + storage + std::string(44, 0));
       read(le(7, 1) + le(id, 8) + le(0, 1));
+      KJ_REQUIRE(started == before, "timer before verified attachment");
       action(root, 4, le(id, 8) + le(0, 4));
+      KJ_REQUIRE(started == before + 1, "missing stream maintenance");
     };
     attach(a, 21, db, "blue");
     if (order == IDLE_CLOSE) {
-      KJ_REQUIRE(!channel.detachClosed(a.route));
-      send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
+      auto cmd = le(++index, 8) + le(73, 8) + le(1, 1);
+      send(le(12, 1) + cmd + text(a.route.objectName) + text(a.route.uniqueKey) +
+          text(a.route.storageId) + le(7, 4) + le(0, 4) + text("page"));
       attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
+      KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id) && selection.fulfiller->isWaiting());
+      selection.fulfiller->reject(KJ_EXCEPTION(FAILED, "no verified image"));
+      read(le(9, 1) + cmd + le(1, 1));
+      KJ_REQUIRE(channel.active() == 2 && started == 2 && !channel.detachClosed(a.route));
+      send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
       auto wrong = a.route;
       wrong.storageId = b.route.storageId;
@@ -265,6 +300,35 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(8, 1) + le(id, 8) + le(request, 8) + text(route.objectName + "/0") + le(42, 8));
     };
     auto ack = [&](uint64_t request, uint8_t status) { read(le(1, 1) + le(request, 8) + le(status, 1)); };
+    if (order == FACET_CLEAR) {
+      action(a, 10, text("busy"), 1);
+      action(a, 10, text("Cold/leaf"));
+      KJ_REQUIRE(deleted == std::vector<std::string>{"Cold/leaf"});
+      auto begin = [&] {
+        auto ticket = le(++index, 8);
+        action(a, 11, ticket);
+        return ticket;
+      };
+      action(a, 13, begin());
+      auto first = begin();
+      action(a, 12, attempt(a, 1) + offer + le(0, 1) + first);
+      action(a, 7, attempt(a, 1));
+      auto second = begin();
+      KJ_REQUIRE(cancelled == 2 && a.guard->history.current().through == 0);
+      action(a, 12, attempt(a, 2) + offer + le(0, 1) + second);
+      action(a, 6, attempt(a, 2));
+      ship(a, 31, 1, frame(1, 1, 0xee24d765, 0xf2c5e6da));
+      a.disk.landed.fulfiller->fulfill();
+      timer.timeoutAfter(kj::SECONDS, kj::mv(sealing.promise)).wait(wait);
+      // Another binding can answer before the clear's permanent marks.
+      action(b, 10, text("other"));
+      KJ_REQUIRE(deleted.back() == "other" && !running.poll(wait));
+      sealed.fulfiller->fulfill();
+      ack(31, 0);
+      pipe.ends[0]->shutdownWrite();
+      kj::mv(running).wait(wait);
+      continue;
+    }
     if (order == LATE_PARTNER) {
       // Two settled commits, one timed-out reply. The first position
       // needs two pages. The shrink can release one only at position 2.
