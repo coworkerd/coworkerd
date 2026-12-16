@@ -722,7 +722,14 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       KJ_REQUIRE(found != routes.end() && !bindings.contains(binding), "unregistered WAL selection");
       auto& slot = *found->second;
       KJ_REQUIRE(route == slot.route, "wrong dispatched database");
-      KJ_REQUIRE(!slot.binding, "writer selected before its previous binding retired", slot.closed);
+      // A home can evict this root after dispatch but before SELECT.
+      // Refuse the stale selection alone. Its old image cannot be reused,
+      // and the next reservation must observe CLOSE and reinstall it.
+      if (slot.closed || (slot.open && running && running->deliveries[slot.open].closing)) {
+        out.bytes.back() = 1;
+        co_return std::move(out.bytes);
+      }
+      KJ_REQUIRE(!slot.binding, "writer selected before its previous binding retired");
       slot.select(out);
       slot.binding = binding;
       slot.last = id;

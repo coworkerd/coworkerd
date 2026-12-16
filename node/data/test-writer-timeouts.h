@@ -213,7 +213,13 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(!parked.poll(wait) && channel.attached(b.route, b.id));
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       kj::mv(parked).wait(wait);
-      KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
+      // A request dispatched before eviction can SELECT after CLOSE.
+      // It gets no image or binding and the other home keeps its channel.
+      auto stale = le(++index, 8) + le(74, 8) + le(1, 1);
+      send(le(12, 1) + stale + text(a.route.objectName) + text(a.route.uniqueKey) +
+          text(a.route.storageId) + le(0, 8) + text(""));
+      read(le(9, 1) + stale + le(1, 1));
+      KJ_REQUIRE(!running.poll(wait) && !channel.available(a.route) && channel.attached(b.route, b.id));
       auto wrong = a.route;
       wrong.storageId = b.route.storageId;
       KJ_REQUIRE(!channel.detachClosed(wrong) && channel.detachClosed(a.route) &&
