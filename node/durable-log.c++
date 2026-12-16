@@ -11,7 +11,6 @@
 #include "durable-transaction.h"
 #include "event-loop-trace.h"
 #include "background-value.h"
-#include "recovery-history.h"
 #include "durable-shards.h"
 #include "peer-journal-worker.h"
 
@@ -65,7 +64,7 @@ std::string wide(uint64_t value, size_t digits = REVISION_DIGITS) {
   return text.size() >= digits ? text : std::string(digits - text.size(), '0') + text;
 }
 
-// Little-endian reading and writing of the record and segment formats.
+// Little-endian reading and writing of local log records.
 void putU8(std::string& out, uint8_t value) { out.push_back(char(value)); }
 void putU32(std::string& out, uint32_t value) {
   for (int i = 0; i < 4; i++) out.push_back(char((value >> (8 * i)) & 0xff));
@@ -308,9 +307,26 @@ std::string hexOf(std::string_view bytes) {
   return out;
 }
 
-constexpr const char* SEGMENT_MAGIC = "CWSEG001";
-constexpr size_t SEGMENT_DIGEST = 32;
-
+constexpr uint32_t RECOVERY_SYNC_THREADS = 128;
+auto recoverySyncThreads = std::make_shared<std::atomic<uint32_t>>(0);
+kj::Promise<bool> synchronizeRecoveryFile(int fd) {
+  auto counter = recoverySyncThreads;
+  if (counter->fetch_add(1) >= RECOVERY_SYNC_THREADS) { counter->fetch_sub(1); co_return false; }
+  auto permit = std::shared_ptr<int>(new int(0), [counter](int* value) { delete value; counter->fetch_sub(1); });
+  const int copy = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
+  if (copy < 0) co_return false;
+  auto file = std::shared_ptr<int>(new int(copy), [](int* fd) { ::close(*fd); delete fd; });
+  auto pair = kj::newPromiseAndCrossThreadFulfiller<bool>();
+  auto fulfiller = std::make_shared<kj::Own<kj::CrossThreadPromiseFulfiller<bool>>>(kj::mv(pair.fulfiller));
+  try {
+    std::thread([file, fulfiller, permit]() {
+      const bool synced = ::fsync(*file) == 0;
+      (*fulfiller)->fulfill(bool(synced));
+    }).detach();
+  } catch (const std::system_error&) { co_return false; }
+  permit.reset();
+  co_return co_await kj::mv(pair.promise);
+}
 }  // namespace
 
 uint32_t crc32c(std::string_view bytes) {
@@ -320,35 +336,6 @@ uint32_t crc32c(std::string_view bytes) {
   return crc ^ 0xffffffffu;
 }
 
-std::string nodeLogPrefix(const std::string& nodeId) { return "nodes/" + nodeId + "/wal/"; }
-std::string nodeLogEpochPrefix(const std::string& nodeId, uint64_t nodeEpoch) {
-  return nodeLogPrefix(nodeId) + wide(nodeEpoch) + "/";
-}
-std::string nodeSegmentKey(const std::string& nodeId, uint64_t nodeEpoch, uint64_t segment) {
-  return nodeLogEpochPrefix(nodeId, nodeEpoch) + wide(segment);
-}
-std::string objectPrefix(const std::string& namespaceId, const std::string& objectId) {
-  return "do/" + namespaceId + "/objects/" + objectId + "/";
-}
-std::string objectManifestPrefix(const std::string& namespaceId, const std::string& objectId) {
-  return objectPrefix(namespaceId, objectId) + "manifest";
-}
-std::string objectManifestKey(const std::string& namespaceId, const std::string& objectId, uint64_t revision) {
-  return revisionKey(objectManifestPrefix(namespaceId, objectId), revision);
-}
-std::string objectManifestHintKey(const std::string& namespaceId, const std::string& objectId) {
-  return objectManifestPrefix(namespaceId, objectId) + "/current";
-}
-std::string objectSnapshotPrefix(const std::string& namespaceId, const std::string& objectId, uint64_t sequence) {
-  return objectPrefix(namespaceId, objectId) + "snapshot/" + wide(sequence) + "/";
-}
-std::string objectSnapshotIndexKey(const std::string& namespaceId, const std::string& objectId, uint64_t sequence) {
-  return objectSnapshotPrefix(namespaceId, objectId, sequence) + "index";
-}
-std::string objectSnapshotPartKey(const std::string& namespaceId, const std::string& objectId, uint64_t sequence,
-    uint32_t facetId, uint64_t part) {
-  return objectSnapshotPrefix(namespaceId, objectId, sequence) + wide(facetId) + "-" + wide(part);
-}
 std::string nodeDurableUsageKey(const std::string& nodeId) { return state::key(state::DurableUsageKey{nodeId}); }
 
 std::string durableHostId(const std::string& uniqueKey, const std::string& name) {
@@ -623,199 +610,6 @@ kj::Promise<std::vector<std::string_view>> startupFrames(std::string_view bytes,
 }
 }  // namespace
 
-template <typename Records>
-static std::string encodeSegmentWithRecords(const SegmentHeader& header, const Records& records) {
-  std::ostringstream index;
-  index << "{\"nodeId\":" << quote(header.nodeId) << ",\"nodeEpoch\":\"" << header.nodeEpoch << "\",\"segment\":\""
-        << header.segment << "\",\"firstSeq\":\"" << header.firstSeq << "\",\"lastSeq\":\"" << header.lastSeq
-        << "\",\"records\":\"" << header.records << "\",\"bytes\":\"" << header.bytes << "\",\"sealedAtUnixMs\":"
-        << header.sealedAtUnixMs << ",\"reason\":" << quote(header.reason) << ",\"objects\":[";
-  bool first = true;
-  for (const auto& entry : header.objects) {
-    if (!first) index << ",";
-    first = false;
-    index << "{\"object\":" << quote(entry.objectName) << ",\"facet\":" << entry.facetId << ",\"records\":\""
-          << entry.records << "\",\"firstTxn\":\"" << entry.firstTxn << "\",\"lastTxn\":\"" << entry.lastTxn << "\"}";
-  }
-  index << "]}";
-  const auto text = index.str();
-  std::string out = SEGMENT_MAGIC;
-  putU32(out, uint32_t(text.size()));
-  out += text;
-  for (const auto& record : records) putBytes(out, record);
-  out += sha256Bytes(out);
-  return out;
-}
-
-std::string encodeSegment(const SegmentHeader& header, const std::vector<std::string>& records) {
-  return encodeSegmentWithRecords(header, records);
-}
-
-namespace {
-template <typename Segment, typename Decode>
-std::optional<Segment> decodeSegmentRecords(const std::string& bytes, std::string* error, Decode decode) {
-  const auto fail = [&](const char* reason) -> std::optional<Segment> {
-    if (error != nullptr) *error = reason;
-    return std::nullopt;
-  };
-  const size_t magic = std::strlen(SEGMENT_MAGIC);
-  if (bytes.size() < magic + 4 + SEGMENT_DIGEST) return fail("too short");
-  if (bytes.compare(0, magic, SEGMENT_MAGIC) != 0) return fail("magic");
-  const auto body = std::string_view(bytes).substr(0, bytes.size() - SEGMENT_DIGEST);
-  if (sha256Bytes(body) != std::string_view(bytes).substr(body.size())) return fail("digest");
-  Reader in{body.substr(magic)};
-  const auto headerText = in.blockView(in.u32());
-  if (!in.ok) return fail("header length");
-  Segment contents;
-  try {
-    capnp::MallocMessageBuilder message;
-    auto value = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(headerText.data(), headerText.size()), value);
-    auto reader = value.asReader();
-    contents.header.nodeId = json::text(reader, "nodeId");
-    contents.header.nodeEpoch = decimal(json::text(reader, "nodeEpoch"));
-    contents.header.segment = decimal(json::text(reader, "segment"));
-    contents.header.firstSeq = decimal(json::text(reader, "firstSeq"));
-    contents.header.lastSeq = decimal(json::text(reader, "lastSeq"));
-    contents.header.records = decimal(json::text(reader, "records"));
-    contents.header.reason = json::text(reader, "reason");
-  } catch (const kj::Exception&) {
-    return fail("header");
-  }
-  while (in.at < in.bytes.size()) {
-    const auto encoded = in.blockView(in.u32());
-    if (!in.ok) return fail("a record is cut short");
-    auto record = decode(encoded, nullptr);
-    if (!record) return fail("a record does not check out");
-    contents.records.push_back(std::move(*record));
-  }
-  if (contents.records.size() != contents.header.records) return fail("record count");
-  return contents;
-}
-}  // namespace
-
-std::optional<SegmentContents> decodeSegment(const std::string& bytes, std::string* error) {
-  return decodeSegmentRecords<SegmentContents>(bytes, error, decodeLogRecord);
-}
-
-std::optional<TransactionSegment> decodeTransactionSegment(const std::string& bytes, std::string* error) {
-  return decodeSegmentRecords<TransactionSegment>(bytes, error, decodeTransactionRecord);
-}
-
-std::string objectManifestJson(const ObjectManifest& manifest) {
-  std::ostringstream out;
-  out << "{\"namespaceId\":" << quote(manifest.namespaceId) << ",\"objectId\":" << quote(manifest.objectId)
-      << ",\"revision\":\"" << manifest.revision << "\",\"shard\":" << manifest.shard << ",\"shardEpoch\":\""
-      << manifest.shardEpoch << "\",\"writer\":{\"nodeId\":" << quote(manifest.writerNodeId) << ",\"nodeEpoch\":\""
-      << manifest.writerNodeEpoch << "\",\"instance\":" << quote(manifest.instance) << ",\"nonce\":"
-      << quote(manifest.nonce) << "},\"writtenAtUnixMs\":" << manifest.writtenAtUnixMs << ",\"databaseBytes\":\""
-      << manifest.databaseBytes << "\",\"snapshot\":";
-  if (manifest.hasSnapshot) {
-    out << "{\"sequence\":\"" << manifest.snapshotSequence << "\",\"parts\":\"" << manifest.snapshotParts
-        << "\",\"bytes\":\"" << manifest.snapshotBytes << "\",\"atUnixMs\":" << manifest.snapshotAtUnixMs
-        << ",\"nodeId\":" << quote(manifest.snapshotNodeId) << ",\"nodeEpoch\":\"" << manifest.snapshotNodeEpoch
-        << "\",\"shardEpoch\":\"" << manifest.snapshotShardEpoch << "\",\"facets\":[";
-    bool first = true;
-    for (const auto& facet : manifest.facets) {
-      if (!first) out << ",";
-      first = false;
-      out << "{\"facet\":" << facet.facetId << ",\"parent\":" << facet.parentFacetId << ",\"name\":"
-          << quote(facet.name) << ",\"bytes\":\"" << facet.bytes << "\",\"parts\":\"" << facet.parts
-          << "\",\"upToSeq\":\"" << facet.upToSeq << "\",\"sha256\":" << quote(facet.sha256) << "}";
-    }
-    out << "]}";
-  } else {
-    out << "null";
-  }
-  out << ",\"segments\":[";
-  bool first = true;
-  for (const auto& segment : manifest.segments) {
-    if (!first) out << ",";
-    first = false;
-    out << "{\"nodeId\":" << quote(segment.nodeId) << ",\"nodeEpoch\":\"" << segment.nodeEpoch << "\",\"segment\":\""
-        << segment.segment << "\",\"firstSeq\":\"" << segment.firstSeq << "\",\"lastSeq\":\"" << segment.lastSeq
-        << "\",\"shardEpoch\":\"" << segment.shardEpoch << "\"}";
-  }
-  out << "],\"isolated\":[";
-  first = true;
-  for (const auto& [shardEpoch, sequence] : manifest.isolated) {
-    if (!first) out << ",";
-    first = false;
-    out << "{\"shardEpoch\":\"" << shardEpoch << "\",\"nodeSeq\":\"" << sequence << "\"}";
-  }
-  out << "]}";
-  return out.str();
-}
-
-std::optional<ObjectManifest> parseObjectManifest(const std::string& bytes) {
-  try {
-    capnp::MallocMessageBuilder message;
-    auto value = message.initRoot<capnp::JsonValue>();
-    capnp::JsonCodec().decodeRaw(kj::arrayPtr(bytes.data(), bytes.size()), value);
-    auto reader = value.asReader();
-    ObjectManifest manifest;
-    manifest.namespaceId = json::text(reader, "namespaceId");
-    manifest.objectId = json::text(reader, "objectId");
-    manifest.revision = decimal(json::text(reader, "revision"));
-    if (auto shard = json::field(reader, "shard"); shard.isNumber()) manifest.shard = uint32_t(shard.getNumber());
-    manifest.shardEpoch = decimal(json::text(reader, "shardEpoch"));
-    if (auto writer = json::field(reader, "writer"); writer.isObject()) {
-      manifest.writerNodeId = json::text(writer, "nodeId");
-      manifest.writerNodeEpoch = decimal(json::text(writer, "nodeEpoch"));
-      manifest.instance = json::text(writer, "instance");
-      manifest.nonce = json::text(writer, "nonce");
-    }
-    if (auto at = json::field(reader, "writtenAtUnixMs"); at.isNumber()) manifest.writtenAtUnixMs = uint64_t(at.getNumber());
-    manifest.databaseBytes = json::integer(reader, "databaseBytes");
-    if (auto snapshot = json::field(reader, "snapshot"); snapshot.isObject()) {
-      manifest.hasSnapshot = true;
-      manifest.snapshotSequence = decimal(json::text(snapshot, "sequence"));
-      manifest.snapshotParts = decimal(json::text(snapshot, "parts"));
-      manifest.snapshotBytes = decimal(json::text(snapshot, "bytes"));
-      if (auto at = json::field(snapshot, "atUnixMs"); at.isNumber()) manifest.snapshotAtUnixMs = uint64_t(at.getNumber());
-      manifest.snapshotNodeId = json::text(snapshot, "nodeId");
-      manifest.snapshotNodeEpoch = decimal(json::text(snapshot, "nodeEpoch"));
-      manifest.snapshotShardEpoch = decimal(json::text(snapshot, "shardEpoch"));
-      if (auto facets = json::field(snapshot, "facets"); facets.isArray()) {
-        for (auto facet : facets.getArray()) {
-          ManifestFacet entry;
-          auto number = json::field(facet, "facet");
-          entry.facetId = number.isNumber() ? uint32_t(number.getNumber()) : 0;
-          auto parent = json::field(facet, "parent");
-          entry.parentFacetId = parent.isNumber() ? uint32_t(parent.getNumber()) : 0;
-          entry.name = json::text(facet, "name");
-          entry.bytes = decimal(json::text(facet, "bytes"));
-          entry.parts = decimal(json::text(facet, "parts"));
-          entry.upToSeq = decimal(json::text(facet, "upToSeq"));
-          entry.sha256 = json::text(facet, "sha256");
-          manifest.facets.push_back(std::move(entry));
-        }
-      }
-    }
-    if (auto segments = json::field(reader, "segments"); segments.isArray()) {
-      for (auto segment : segments.getArray()) {
-        ManifestSegment entry;
-        entry.nodeId = json::text(segment, "nodeId");
-        entry.nodeEpoch = decimal(json::text(segment, "nodeEpoch"));
-        entry.segment = decimal(json::text(segment, "segment"));
-        entry.firstSeq = decimal(json::text(segment, "firstSeq"));
-        entry.lastSeq = decimal(json::text(segment, "lastSeq"));
-        entry.shardEpoch = decimal(json::text(segment, "shardEpoch"));
-        manifest.segments.push_back(std::move(entry));
-      }
-    }
-    if (auto isolated = json::field(reader, "isolated"); isolated.isArray()) {
-      for (auto entry : isolated.getArray()) {
-        manifest.isolated.emplace_back(decimal(json::text(entry, "shardEpoch")), decimal(json::text(entry, "nodeSeq")));
-      }
-    }
-    if (manifest.namespaceId.empty() || manifest.objectId.empty() || !manifest.revision) return std::nullopt;
-    return manifest;
-  } catch (const kj::Exception&) {
-    return std::nullopt;
-  }
-}
-
 // ---- Replaying records into a database file ----
 
 DatabaseReplay::DatabaseReplay(std::filesystem::path pathParam, bool fromEmpty, bool validateOnlyParam)
@@ -1024,15 +818,6 @@ constexpr size_t RECORD_BYTES_LIMIT = 256u << 20;
 // The production peer clients/servers use default ReaderOptions. Reserve space
 // for the RPC/result structs, the record length and word alignment.
 constexpr uint64_t TAIL_RPC_HEADROOM_BYTES = 4096;
-// common/object-store.c++ reads at most 64 MiB. Count the whole envelope,
-// including each record's length, the JSON index and the final digest.
-constexpr uint64_t STORE_SEGMENT_BYTES = 64u << 20;
-uint64_t segmentEnvelopeBudget(const std::string& nodeId, const std::string& reason) {
-  return 1024 + quote(nodeId).size() + quote(reason).size();
-}
-uint64_t segmentEntryBudget(const LogRecord& record) {
-  return 256 + quote(record.objectName).size();
-}
 uint64_t tailRecordBytes() {
   const auto rpcBytes = capnp::ReaderOptions().traversalLimitInWords * sizeof(capnp::word);
   return std::min<uint64_t>(rpcBytes, RECORD_BYTES_LIMIT) - TAIL_RPC_HEADROOM_BYTES;
@@ -1094,60 +879,6 @@ double percentile(std::vector<double> values, double fraction) {
 uint64_t encodedLogRecordSize(const LogRecord& record) {
   return 116 + record.objectName.size() + record.storageId.size() + record.facetName.size() +
       (record.header.empty() ? 0 : 32) + record.frameBytes.size();
-}
-
-TransactionSegmentBuilder::TransactionSegmentBuilder(SegmentHeader identity, uint64_t targetBytes)
-    : header(std::move(identity)), targetBytes(targetBytes), wireBytes(segmentEnvelopeBudget(header.nodeId, header.reason)) {}
-
-bool TransactionSegmentBuilder::add(const LogRecord& record, std::optional<TransactionPart> part) {
-  const auto size = part ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
-  return add(record, size, [&] {
-    return std::make_shared<const std::string>(part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
-  });
-}
-
-bool TransactionSegmentBuilder::addEncoded(const LogRecord& record, std::shared_ptr<const std::string> bytes) {
-  const auto size = bytes->size();
-  return add(record, size, [&] { return std::move(bytes); });
-}
-
-bool TransactionSegmentBuilder::canAdd(const LogRecord& record, uint64_t size) const {
-  const auto extra = size + 4 + (index.contains({record.objectName, record.facetId}) ? 0 : segmentEntryBudget(record));
-  if (!encoded.empty() && (header.bytes + size > targetBytes || wireBytes + extra > STORE_SEGMENT_BYTES)) return false;
-  KJ_REQUIRE(wireBytes + extra <= STORE_SEGMENT_BYTES, "a record cannot fit a readable store segment");
-  return true;
-}
-
-bool TransactionSegmentBuilder::add(const LogRecord& record, uint64_t size,
-    kj::FunctionParam<std::shared_ptr<const std::string>()> retain) {
-  const auto key = std::make_pair(record.objectName, record.facetId);
-  const auto extra = size + 4 + (index.contains(key) ? 0 : segmentEntryBudget(record));
-  if (!canAdd(record, size)) return false;
-  auto bytes = retain();
-  wireBytes += extra;
-  if (encoded.empty()) header.firstSeq = record.nodeSeq;
-  header.lastSeq = record.nodeSeq;
-  header.bytes += size;
-  ++header.records;
-  encoded.push_back(std::move(bytes));
-  auto& entry = index[key];
-  entry.objectName = record.objectName;
-  entry.facetId = record.facetId;
-  if (!entry.records) entry.firstTxn = record.txn;
-  entry.lastTxn = record.txn + (record.commits ? record.commits - 1 : 0);
-  ++entry.records;
-  return true;
-}
-
-std::string TransactionSegmentBuilder::finish() {
-  header.objects.clear();
-  for (const auto& [key, entry] : index) header.objects.push_back(entry);
-  std::vector<std::string_view> records;
-  records.reserve(encoded.size());
-  for (const auto& bytes : encoded) records.emplace_back(*bytes);
-  auto bytes = encodeSegmentWithRecords(header, records);
-  KJ_REQUIRE(bytes.size() <= STORE_SEGMENT_BYTES, "the encoded segment exceeds the store's read ceiling");
-  return bytes;
 }
 
 // Jobs run in order and own their inputs even if a caller stops waiting.
@@ -1459,7 +1190,7 @@ kj::Promise<void> DurableLog::rotateNodeEpoch(uint64_t epoch) {
     });
   }
   // Sequence numbers will be reused. Fail pending requests under their old identity, but keep confirmed bytes
-  // for the existing earlier-epoch uploader until its segment and manifests are durable.
+  // indexed by the original epoch. Registration alone never proves bucket coverage.
   std::set<std::string> pending;
   for (const auto& [sequence, flight] : inFlight) pending.insert(flight.shipperKey);
   for (const auto& key : pending) {
@@ -1870,7 +1601,7 @@ kj::Promise<void> DurableLog::readRecovery(bool slice) {
   }
 }
 
-// ---- Startup: this machine's files, and the records no segment covers ----
+// ---- Startup: local files and retained records ----
 
 kj::Promise<void> DurableLog::start() {
   if (!enabled()) co_return;
@@ -1931,9 +1662,7 @@ kj::Promise<void> DurableLog::start() {
     co_await readPositions(slice);
   }
   if (recoveryWriteFailed) co_return;
-  co_await classifyEarlier(slice);
   startupPeakRssBytes = peakResidentBytes();
-  if (recoveryWriteFailed) co_return;
   if (!diskTrusted) {
     // Do not turn an old boot into a same-boot cache while its invalid files
     // still exist. A crash before this point must repeat untrusted cleanup.
@@ -1967,9 +1696,8 @@ kj::Promise<void> DurableLog::start() {
           "\",\"peers\":" + std::to_string(settings.config.peers));
 }
 
-// Reads the log files this node left and retains the possible writes after the last
-// segment marker. Cache admission runs before prepareOpen() may truncate a WAL:
-// unlogged frames may already have reached the database through a checkpoint.
+// Keep all records after the last local seal. A namespace listing cannot
+// prove that any of these records are part of a verified database image.
 kj::Promise<void> DurableLog::readOwnLog(bool slice) {
   predecessorLogs.clear();
   co_await readRecovery(slice);
@@ -2163,159 +1891,6 @@ kj::Promise<void> DurableLog::readOwnLog(bool slice) {
           ",\"unsealed\":" + std::to_string(kept) + ",\"objects\":" + std::to_string(objects.size()) +
           ",\"cutShort\":" + std::to_string(broken));
   co_return;
-}
-
-kj::Promise<void> DurableLog::classifyEarlier(bool slice) {
-  StartupSlice budget(slice);
-  const auto started = monotonicTimeMs();
-  if (!store || earlier.empty()) co_return;
-  using Position = std::pair<uint64_t, uint64_t>;
-  using SegmentKey = std::tuple<std::string, uint64_t, uint64_t, uint64_t>;
-  struct Candidate { std::string name, digest; uint64_t epoch, sequence, shardEpoch, bytes; uint32_t facet; };
-  struct Receipt { std::string object, digest; Position position; uint32_t facet; };
-  struct Cached { std::vector<Receipt> receipts; bool incomplete = false; uint64_t shardEpoch = 0; };
-  std::map<std::string, std::vector<Candidate>> groups;
-  std::set<std::tuple<std::string, uint64_t, uint64_t>> targets;
-  for (const auto& [epoch, pending] : earlier) for (const auto& [sequence, record] : pending) {
-    if (budget.elapsed()) { co_await timer.afterDelay(0 * kj::MILLISECONDS); budget.reset(); }
-    const auto part = earlierParts.find({epoch, sequence});
-    const auto disk = ownerWalParts.find({epoch, sequence});
-    const auto bytes = disk != ownerWalParts.end() ? std::string() :
-        part == earlierParts.end() ? encodeLogRecord(record) : encodeTransactionPart(record, part->second);
-    groups[record.objectName].push_back({hostNameOf(record),
-        disk == ownerWalParts.end() ? sha256Hex(bytes) : disk->second.digest, epoch, sequence, record.shardEpoch,
-        disk == ownerWalParts.end() ? bytes.size() : disk->second.size, record.facetId});
-    targets.emplace(record.objectName, record.shardEpoch, record.nodeSeq);
-  }
-  constexpr uint64_t MAX_SEGMENT_READS = 256, MAX_OLD_MANIFEST_READS = 256, RECEIPT_BYTES = 64ull << 20;
-  uint64_t segmentReads = 0, oldReads = 0, receiptBytes = 0;
-  std::map<SegmentKey, Cached> cache;
-  auto segmentKey = [](const ManifestSegment& ref) { return SegmentKey{ref.nodeId, ref.nodeEpoch, ref.firstSeq, ref.lastSeq}; };
-  auto load = [&](const ManifestSegment& ref) -> kj::Promise<void> {
-    const auto key = segmentKey(ref);
-    if (cache.contains(key)) co_return;
-    const uint64_t keyBytes = sizeof(Cached) + sizeof(SegmentKey) + ref.nodeId.size() * 2 + 128;
-    if (cache.size() >= MAX_SEGMENT_READS || receiptBytes + keyBytes > RECEIPT_BYTES) co_return;
-    receiptBytes += keyBytes;
-    auto& saved = cache[key];
-    saved.shardEpoch = ref.shardEpoch;
-    if (!ref.firstSeq || ref.lastSeq < ref.firstSeq) { saved.incomplete = true;co_return; }
-    if (segmentReads >= MAX_SEGMENT_READS) { saved.incomplete = true;co_return; }
-    ++segmentReads;++startupSegmentReads;
-    try {
-      auto response = co_await timer.timeoutAfter(std::max(settings.peerTimeoutMs, settings.config.confirmTimeoutMs) * kj::MILLISECONDS,
-          store->get(nodeSegmentKey(ref.nodeId, ref.nodeEpoch, ref.segment)));
-      requireStorage(response.status == 200, "a classification segment is unreadable");
-      auto contents = decodeSegment(response.bytes);
-      requireStorage(contents && contents->header.nodeId == ref.nodeId && contents->header.nodeEpoch == ref.nodeEpoch &&
-          contents->header.segment == ref.segment && contents->header.firstSeq == ref.firstSeq && contents->header.lastSeq == ref.lastSeq,
-          "a classification segment does not match its reference");
-      for (const auto& record : contents->records) {
-        if (!targets.contains({record.objectName, record.shardEpoch, record.nodeSeq})) continue;
-        const uint64_t charge = 2 * (sizeof(Receipt) + record.objectName.size() + 64 + 128);
-        if (receiptBytes + charge > RECEIPT_BYTES) { saved.incomplete = true;continue; }
-        receiptBytes += charge;
-        saved.receipts.push_back({record.objectName, sha256Hex(encodeLogRecord(record)), {record.shardEpoch, record.nodeSeq}, record.facetId});
-      }
-    } catch (const kj::Exception&) { saved.incomplete = true; }
-  };
-  struct Summary { uint64_t first = 0, last = 0, records = 0, bytes = 0;std::string digests; };
-  for (const auto& [wanted, candidates] : groups) {
-    std::optional<ObjectManifest> manifest;
-    bool fallback = false;
-    try { manifest = co_await readManifest(wanted.substr(0,64), wanted.substr(65)); }
-    catch (const kj::Exception&) { fallback = true; }
-    std::set<std::tuple<uint64_t, uint64_t, std::string>> found;
-    std::map<SegmentKey, std::set<uint64_t>> currentRefs;
-    if (manifest) for (const auto& ref : manifest->segments) currentRefs[segmentKey(ref)].insert(ref.shardEpoch);
-    auto covered = [&](const Receipt& record) {
-      if (!manifest || !manifest->hasSnapshot) return false;
-      if (record.position.first < manifest->snapshotShardEpoch) return true;
-      if (record.position.first != manifest->snapshotShardEpoch) return false;
-      auto facet = std::find_if(manifest->facets.begin(), manifest->facets.end(), [&](const ManifestFacet& f) { return f.facetId == record.facet; });
-      return facet != manifest->facets.end() && record.position.second <= facet->upToSeq;
-    };
-    auto scan = [&](const ObjectManifest& version, bool historical) -> kj::Promise<void> {
-      std::map<SegmentKey, uint64_t> visited;
-      for (const auto& ref : version.segments) {
-        const auto key = segmentKey(ref);
-        auto [seen, added] = visited.emplace(key, ref.shardEpoch);
-        if (!added) { if (seen->second != ref.shardEpoch) fallback = true;continue; }
-        auto current = currentRefs.find(key);
-        if (historical && current != currentRefs.end() && current->second.contains(ref.shardEpoch)) continue;
-        co_await load(ref);
-        auto cached = cache.find(key);
-        if (cached == cache.end()) { fallback = true;continue; }
-        const auto& saved = cached->second;fallback = fallback || saved.incomplete;
-        // Recovery groups can reuse a publisher's sequence range for another
-        // source shard epoch. That is ambiguous evidence, not a byte receipt
-        // for the different reference; retain the record as unpublished.
-        if (saved.shardEpoch != ref.shardEpoch) { fallback = true;continue; }
-        for (const auto& receipt : saved.receipts)
-          if (receipt.object == wanted && (!historical || covered(receipt)))
-            found.emplace(receipt.position.first, receipt.position.second, receipt.digest);
-      }
-    };
-    if (manifest) {
-      co_await scan(*manifest, false);
-      auto missing = [&]() {
-        return std::any_of(candidates.begin(), candidates.end(), [&](const Candidate& c) {
-          return covered(Receipt{wanted, c.digest, {c.shardEpoch, c.sequence}, c.facet}) &&
-              !found.contains({c.shardEpoch, c.sequence, c.digest});
-        });
-      };
-      for (uint64_t revision = manifest->revision; revision > 1 && manifest->hasSnapshot && missing();) {
-        if (oldReads >= MAX_OLD_MANIFEST_READS) { fallback = true;break; }
-        --revision;++oldReads;++startupOldManifestReads;
-        try {
-          auto response = co_await timer.timeoutAfter(std::max(settings.peerTimeoutMs, settings.config.confirmTimeoutMs) * kj::MILLISECONDS,
-              store->get(objectManifestKey(wanted.substr(0,64), wanted.substr(65), revision)));
-          auto old = response.status == 200 ? parseObjectManifest(response.bytes) : std::nullopt;
-          requireStorage(old && old->revision == revision && old->namespaceId + "/" + old->objectId == wanted,
-              "an old classification manifest is unreadable");
-          co_await scan(*old, true);
-        } catch (const kj::Exception&) { fallback = true; }
-      }
-    }
-    std::map<std::tuple<uint32_t, uint64_t, std::string, uint64_t>, Summary> summaries;
-    for (const auto& candidate : candidates) {
-      const auto object = objects.find(candidate.name);
-      const bool history = found.contains({candidate.shardEpoch, candidate.sequence, candidate.digest});
-      const bool fenced = !history && !fallback && manifest && object != objects.end() && manifest->shardEpoch > object->second.shardEpoch;
-      const uint32_t kind = history ? 0 : fenced ? 1 : 2;
-      auto& summary = summaries[{kind, candidate.epoch, candidate.name, candidate.shardEpoch}];
-      if (!summary.first) summary.first = candidate.sequence;
-      summary.last = candidate.sequence;++summary.records;summary.bytes += candidate.bytes;summary.digests += candidate.digest;
-      if (history) ++startupHistoryRecords;
-      else if (fenced) { ++startupFencedRecords;continue; }
-      else { ++startupAdoptRecords;if (fallback) ++startupReadFallbackRecords;continue; }
-      auto epoch = earlier.find(candidate.epoch);
-      if (epoch == earlier.end()) continue;
-      auto record = epoch->second.find(candidate.sequence);
-      if (record == epoch->second.end()) continue;
-      noteEarlierRetired(candidate.epoch, record->second);
-      unindexEarlierRecord({candidate.epoch, candidate.sequence}, record->second);
-      epoch->second.erase(record);
-      if (epoch->second.empty()) earlier.erase(epoch);
-    }
-    for (const auto& [key, summary] : summaries) {
-      const auto kind = std::get<0>(key);
-      const auto fields = "\"classification\":" + quote(kind == 0 ? "already-history" : kind == 1 ? "higher-shard-fenced" : "adopt-reseal") +
-          ",\"object\":" + quote(std::get<2>(key)) + ",\"sourceNodeEpoch\":\"" + std::to_string(std::get<1>(key)) +
-          "\",\"sourceEpoch\":\"" + std::to_string(std::get<3>(key)) + "\",\"firstSeq\":\"" + std::to_string(summary.first) +
-          "\",\"lastSeq\":\"" + std::to_string(summary.last) + "\",\"records\":" + std::to_string(summary.records) +
-          ",\"bytes\":\"" + std::to_string(summary.bytes) + "\",\"sha256\":" + quote(sha256Hex(summary.digests)) +
-          ",\"readFallback\":" + (fallback ? "true" : "false");
-      log("restored-startup-classified", fields);
-    }
-  }
-  co_await persistEarlierSealsAsync();
-  startupClassificationMs = monotonicTimeMs() - started;
-  log("startup-classification-complete", "\"history\":" + std::to_string(startupHistoryRecords) +
-      ",\"fenced\":" + std::to_string(startupFencedRecords) + ",\"adopt\":" + std::to_string(startupAdoptRecords) +
-      ",\"readFallback\":" + std::to_string(startupReadFallbackRecords) + ",\"segmentReads\":" + std::to_string(segmentReads) +
-      ",\"oldManifestReads\":" + std::to_string(oldReads) + ",\"receiptBytes\":" + std::to_string(receiptBytes) +
-      ",\"ms\":" + std::to_string(startupClassificationMs));
 }
 
 // Cuts a database's WAL back to `lastFrame` of the generation the log names and removes its shared memory, so that
@@ -3236,7 +2811,7 @@ uint64_t DurableLog::sqlWalFrameLimitBytes(const DurableLogConfig& config, const
 }
 
 // Append the record to the local log and send it to the object's shard peers. Confirmation waits for peer
-// acknowledgments or, if no peers were selected, a local log flush. It can complete before segment upload.
+// acknowledgments or, if no peers were selected, a local log flush.
 void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t request) {
   if (stopped || recoveryWriteFailed || (startupAttempted && !startupReady)) {
     if (request) answer(channel, request, ACK_UNAVAILABLE);
@@ -3380,8 +2955,7 @@ void DurableLog::takeRecord(Channel& channel, LogRecord&& record, uint64_t reque
   const auto bytes = encoded.size();
   auto payload = std::make_shared<const std::string>(std::move(encoded));
   records.emplace(record.nodeSeq, payload);
-  // The frames live in `records` alone: what is kept beside them is the record without its bytes, for the segments'
-  // index and for the answers (a rebuild decodes the ones it needs).
+  // Keep one payload and a separate metadata index.
   {
     // Drop payload capacity as well as size before retaining metadata.
     std::string().swap(record.frameBytes);
@@ -4144,27 +3718,6 @@ void DurableLog::markObjectGone(Object& object) {
   ++object.ownershipLossGeneration;
 }
 
-// The object's latest manifest: the revisions are listed and the largest read (the design leaves the `current` hint
-// out of this path -- a reader lists, and only when it rebuilds, which is the cheaper of the two).
-kj::Promise<std::optional<ObjectManifest>> DurableLog::readManifest(std::string namespaceId, std::string objectId) {
-  const auto prefix = objectManifestPrefix(namespaceId, objectId);
-  const auto revision = latestRevision(co_await store->list(prefix + "/"), prefix);
-  if (!revision) co_return std::nullopt;
-  co_return co_await readManifestRevision(std::move(namespaceId), std::move(objectId), revision);
-}
-
-kj::Promise<ObjectManifest> DurableLog::readManifestRevision(std::string namespaceId, std::string objectId, uint64_t revision) {
-  auto object = co_await store->get(objectManifestKey(namespaceId, objectId, revision));
-  requireStorage(object.status == 200, "the listed Durable Object manifest could not be read");
-  auto manifest = parseObjectManifest(object.bytes);
-  if (!manifest || manifest->revision != revision || manifest->namespaceId != namespaceId || manifest->objectId != objectId) {
-    log("manifest-unreadable", "\"object\":" + quote(namespaceId + "/" + objectId) + ",\"revision\":\"" +
-            std::to_string(revision) + "\"");
-    failStorage("the latest Durable Object manifest is invalid");
-  }
-  co_return std::move(*manifest);
-}
-
 void DurableLog::rememberParsedRecord(const LogRecord& record) {
   parsed[record.nodeSeq] = record;
   unsealedByObject[record.objectName].insert(record.nodeSeq);
@@ -4252,21 +3805,6 @@ kj::Promise<void> DurableLog::housekeeping() {
   }
 }
 
-void DurableLog::noteEarlierRetired(uint64_t epoch, const LogRecord& record) {
-  auto& info = predecessorLogs[epoch];
-  info.retiredTo = std::max(info.retiredTo, record.nodeSeq);
-  const auto key = std::make_pair(record.objectName.substr(0, record.objectName.find('/')), record.shard);
-  auto held = info.unpublishedShards.find(key);
-  if (held != info.unpublishedShards.end() && held->second && --held->second == 0)
-    info.unpublishedShards.erase(held);
-  auto object = info.unpublishedObjects.find(record.objectName);
-  if (object != info.unpublishedObjects.end() && object->second && --object->second == 0)
-    info.unpublishedObjects.erase(object);
-  auto tracked = info.unpublishedTracked.find(key);
-  if (tracked != info.unpublishedTracked.end() && tracked->second && --tracked->second == 0)
-    info.unpublishedTracked.erase(tracked);
-}
-
 void DurableLog::noteEarlierUnpublished(PredecessorLog& info, const LogRecord& record) {
   const auto shard = std::make_pair(record.objectName.substr(0, record.objectName.find('/')), record.shard);
   ++info.unpublishedShards[shard];
@@ -4289,7 +3827,7 @@ bool DurableLog::restoredObjectPending(const PredecessorLog& info, uint64_t epoc
 
 kj::Promise<void> DurableLog::cleanupClosedEpoch() {
   if (recoveryWriteFailed || recoveryReadIncomplete || !nodeEpoch || (startupAttempted && !startupReady) ||
-      persistingSeals || cleaningEpoch) co_return;
+      cleaningEpoch) co_return;
   cleaningEpoch = true;
   const auto cleaning = kj::defer([this]() { cleaningEpoch = false; });
   for (auto& [epoch, info] : predecessorLogs) {
@@ -4382,75 +3920,6 @@ kj::Promise<void> DurableLog::cleanupClosedEpoch() {
   }
 }
 
-kj::Promise<void> DurableLog::persistEarlierSealsAsync() {
-  if (recoveryWriteFailed || persistingSeals) co_return;
-  struct Seal { uint64_t epoch, through; std::string path, framed; };
-  std::vector<Seal> seals;
-  for (auto& [epoch, info] : predecessorLogs) {
-    if (epoch == nodeEpoch || !info.complete || info.sealFailures >= 5) continue;
-    auto through = info.retiredTo;
-    if (auto pending = earlier.find(epoch); pending != earlier.end() && !pending->second.empty())
-      through = std::min(through, pending->second.begin()->first - 1);
-    if (auto pending = earlierExcluded.find(epoch); pending != earlierExcluded.end() && !pending->second.empty())
-      through = std::min(through, pending->second.begin()->first - 1);
-    if (through <= info.sealedTo) continue;
-    LogRecord marker;marker.kind = LogRecordKind::SEAL;marker.nodeEpoch = epoch;marker.nodeSeq = through;
-    seals.push_back({epoch, through, (logDirectory() / (wide(epoch) + ".log")).string(), frameRecords({encodeLogRecord(marker)})});
-  }
-  if (seals.empty()) co_return;
-  persistingSeals = true;
-  const auto done = kj::defer([this]() { persistingSeals = false; });
-  struct Outcome { int openErrno = 0; size_t written = 0; bool synced = false; };
-  auto outcomes = co_await backgroundValue([seals]() {
-    std::vector<Outcome> out;
-    for (const auto& seal : seals) {
-      Outcome outcome;
-      const int fd = ::open(seal.path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
-      if (fd < 0) { outcome.openErrno = errno; out.push_back(outcome); continue; }
-      while (outcome.written < seal.framed.size()) {
-        const auto n = ::write(fd, seal.framed.data() + outcome.written, seal.framed.size() - outcome.written);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        outcome.written += size_t(n);
-      }
-#ifdef __APPLE__
-      outcome.synced = outcome.written == seal.framed.size() && ::fsync(fd) == 0;
-#else
-      outcome.synced = outcome.written == seal.framed.size() && ::fdatasync(fd) == 0;
-#endif
-      ::close(fd);
-      out.push_back(outcome);
-    }
-    return out;
-  });
-  for (size_t i = 0; i < seals.size(); ++i) {
-    auto found = predecessorLogs.find(seals[i].epoch);
-    if (found == predecessorLogs.end()) continue;
-    auto& info = found->second;
-    const auto& outcome = outcomes[i];
-    if (outcome.openErrno) {
-      ++info.sealFailures;
-      log("earlier-log-seal-failed", "\"epoch\":\"" + std::to_string(seals[i].epoch) +
-          "\",\"errno\":" + std::to_string(outcome.openErrno));
-      continue;
-    }
-    if (!outcome.synced) {
-      ++info.sealFailures;
-      info.complete = false;
-      log("earlier-log-seal-failed", "\"epoch\":\"" + std::to_string(seals[i].epoch) +
-          "\",\"partialBytes\":\"" + std::to_string(outcome.written) + "\"");
-      continue;
-    }
-    info.sealedTo = std::max(info.sealedTo, seals[i].through);
-    info.sealFailures = 0;
-    log("earlier-log-sealed", "\"epoch\":\"" + std::to_string(seals[i].epoch) +
-        "\",\"through\":\"" + std::to_string(seals[i].through) + "\"");
-  }
-}
-
-// This machine's files are a cache: when they take more than their share, the objects nothing has asked for in the
-// longest time and whose changes are all in a segment lose theirs. The object is rebuilt from its history when it
-// is asked for again.
 void DurableLog::accountCacheSize(Object& object) {
   std::error_code code;
   uint64_t bytes = 0;
@@ -6809,10 +6278,7 @@ std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, ui
       << ",\"localRecovery\":{\"writeFailed\":" << (recoveryWriteFailed ? "true" : "false")
       << ",\"writeFailures\":" << recoveryWriteFailures << ",\"startupReady\":" << ((!startupAttempted || startupReady) ? "true" : "false")
       << ",\"startupMarkerFailures\":" << startupMarkerFailures << ",\"startupCleanupFailures\":" << startupCleanupFailures << "}"
-      << ",\"startupClassification\":{\"history\":" << startupHistoryRecords << ",\"fenced\":" << startupFencedRecords
-      << ",\"adopt\":" << startupAdoptRecords << ",\"readFallback\":" << startupReadFallbackRecords
-      << ",\"segmentReads\":" << startupSegmentReads << ",\"oldManifestReads\":" << startupOldManifestReads
-      << ",\"ms\":" << startupClassificationMs << ",\"logReadMs\":" << startupLogReadMs
+      << ",\"startup\":{\"logReadMs\":" << startupLogReadMs
       << ",\"logReadPeakRssBytes\":\"" << startupLogPeakRssBytes << "\",\"peakRssBytes\":\"" << startupPeakRssBytes << "\"}"
       << ",\"peers\":{\"want\":" << peerCount() << ",\"configured\":" << settings.config.peers << ",\"streams\":[";
   bool first = true;

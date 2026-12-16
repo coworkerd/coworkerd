@@ -46,8 +46,6 @@ struct OwnerIndexReply;
 }
 class DurableRootGuard;
 
-struct SegmentReadStats;  // node/recovery-history.h
-class SegmentDecodeCache;  // node/recovery-history.h
 class PeerJournalWorker;
 namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class GrowthAccount; }
 struct TransactionPart {
@@ -56,23 +54,6 @@ struct TransactionPart {
   bool final;
   bool operator==(const TransactionPart&) const = default;
 };
-
-// ---- The objects of the store ----
-//   nodes/<nodeId>/wal/<nodeEpoch>/<segment>           a segment of the node's log (immutable, 20 digits wide)
-//   do/<ns>/objects/<id>/manifest/<rev> (+ /current)   the object's manifest (immutable revisions, created only if absent)
-//   do/<ns>/objects/<id>/snapshot/<seq>/index          a snapshot's index, written after all of its parts
-//   do/<ns>/objects/<id>/snapshot/<seq>/<part>         one part of a snapshot (immutable)
-std::string nodeLogPrefix(const std::string& nodeId);                                    // nodes/<id>/wal/
-std::string nodeLogEpochPrefix(const std::string& nodeId, uint64_t nodeEpoch);
-std::string nodeSegmentKey(const std::string& nodeId, uint64_t nodeEpoch, uint64_t segment);
-std::string objectPrefix(const std::string& namespaceId, const std::string& objectId);   // do/<ns>/objects/<id>/
-std::string objectManifestPrefix(const std::string& namespaceId, const std::string& objectId);
-std::string objectManifestKey(const std::string& namespaceId, const std::string& objectId, uint64_t revision);
-std::string objectManifestHintKey(const std::string& namespaceId, const std::string& objectId);
-std::string objectSnapshotPrefix(const std::string& namespaceId, const std::string& objectId, uint64_t sequence);
-std::string objectSnapshotIndexKey(const std::string& namespaceId, const std::string& objectId, uint64_t sequence);
-std::string objectSnapshotPartKey(const std::string& namespaceId, const std::string& objectId, uint64_t sequence,
-    uint32_t facetId, uint64_t part);
 
 // The id of an object's local storage, as workerd derives it from the namespace's unique key and the name
 // (src/workerd/server/actor-id-impl.c++): HMAC-SHA256 of the key over the name, its first 16 bytes, then the HMAC of
@@ -147,62 +128,8 @@ std::string frameRecords(const std::vector<std::string>& encoded);
 std::vector<std::string> splitRecords(std::string_view bytes, std::string* error = nullptr);
 uint32_t crc32c(std::string_view bytes);
 
-// ---- Segments ----
-// "CWSEG001" | UInt32 header length | the header as JSON | (UInt32 length + record) x N | SHA-256 of all of it.
-struct SegmentIndexEntry {
-  std::string objectName;
-  uint32_t facetId = 0;
-  uint64_t records = 0, firstTxn = 0, lastTxn = 0;
-};
-struct SegmentHeader {
-  std::string nodeId, reason;
-  uint64_t nodeEpoch = 0, segment = 0, firstSeq = 0, lastSeq = 0, records = 0, bytes = 0, sealedAtUnixMs = 0;
-  std::vector<SegmentIndexEntry> objects;
-};
-std::string encodeSegment(const SegmentHeader& header, const std::vector<std::string>& records);
 // encodeLogRecord(record).size(), without encoding the record.
 uint64_t encodedLogRecordSize(const LogRecord& record);
-// The records of a segment, with its header; none when the magic, the length or the digest do not hold.
-struct SegmentContents {
-  SegmentHeader header;
-  std::vector<LogRecord> records;
-};
-std::optional<SegmentContents> decodeSegment(const std::string& bytes, std::string* error = nullptr);
-
-// ---- Manifests ----
-struct ManifestFacet {
-  uint32_t facetId = 0, parentFacetId = 0;
-  std::string name, sha256;
-  uint64_t bytes = 0, parts = 0;
-  // The node sequence of the snapshot's own shard epoch this database already holds: the records up to it were in
-  // the file when it was copied, and a rebuild replays only what follows.
-  uint64_t upToSeq = 0;
-};
-struct ManifestSegment {
-  std::string nodeId;
-  uint64_t nodeEpoch = 0, segment = 0, firstSeq = 0, lastSeq = 0, shardEpoch = 0;
-};
-struct ObjectManifest {
-  std::string namespaceId, objectId;
-  uint64_t revision = 0, shardEpoch = 0;
-  uint32_t shard = 0;
-  // The snapshot every segment below follows, if there is one.
-  bool hasSnapshot = false;
-  uint64_t snapshotSequence = 0, snapshotParts = 0, snapshotBytes = 0, snapshotAtUnixMs = 0;
-  std::string snapshotNodeId;
-  uint64_t snapshotNodeEpoch = 0, snapshotShardEpoch = 0;
-  std::vector<ManifestFacet> facets;
-  std::vector<ManifestSegment> segments;
-  // Records this object's owner isolated: never confirmed, never in a segment, and left out of a rebuild even when a
-  // peer still holds them.
-  std::vector<std::pair<uint64_t, uint64_t>> isolated;  // (shardEpoch, nodeSeq)
-  // Who wrote this revision: the node, its membership epoch, the process and a random value of the write, so that a
-  // create whose answer was lost is decided by reading the bytes back.
-  std::string writerNodeId, instance, nonce;
-  uint64_t writerNodeEpoch = 0, writtenAtUnixMs = 0, databaseBytes = 0;
-};
-std::string objectManifestJson(const ObjectManifest& manifest);
-std::optional<ObjectManifest> parseObjectManifest(const std::string& bytes);
 
 // ---- Replaying records into database files ----
 // Replay writes WAL frames at their database page offsets and truncates the file to the size in each commit frame,
@@ -890,7 +817,6 @@ private:
   bool markCrossedBoot(uint64_t epoch);
   // The records this node's own log files hold, and each database cut back to the position they name.
   kj::Promise<void> readOwnLog(bool slice);
-  kj::Promise<void> classifyEarlier(bool slice);
   std::optional<std::string> cutBackWal(const Object& object, uint32_t facetId, uint32_t salt1, uint32_t salt2, uint32_t pageSize,
       uint32_t lastFrame);
 
@@ -1044,9 +970,7 @@ private:
   kj::Promise<void> forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before);
   void scheduleIdleCheckpoint(Object& object);
   kj::Promise<void> checkpointIdleObjects(double now);
-  void noteEarlierRetired(uint64_t epoch, const LogRecord& record);
   // Append and synchronize seal markers in predecessor logs.
-  kj::Promise<void> persistEarlierSealsAsync();
   kj::Promise<void> cleanupClosedEpoch();
   kj::Promise<void> dropColdFiles();
   void accountCacheSize(Object& object);
@@ -1082,8 +1006,6 @@ private:
   kj::Promise<void> usageLoop();
   kj::Promise<void> publishUsage();
   kj::Promise<void> readUsage();
-  kj::Promise<std::optional<ObjectManifest>> readManifest(std::string namespaceId, std::string objectId);
-  kj::Promise<ObjectManifest> readManifestRevision(std::string namespaceId, std::string objectId, uint64_t revision);
   template <typename Function>
   auto runRebuildFileJob(const std::string& objectName, Function work);
 
@@ -1092,7 +1014,7 @@ private:
   kj::Own<DurableRootGuard> rootGuard;
   // The store's configuration, for the clients of worker threads.
   ObjectStoreConfig workerStoreConfig;
-  bool persistingSeals = false, cleaningEpoch = false;
+  bool cleaningEpoch = false;
   kj::Network& network;
   kj::Timer& timer;
   kj::LowLevelAsyncIoProvider& lowLevel;
@@ -1150,12 +1072,11 @@ private:
   std::set<uint64_t> restoredEpochs;
   struct PredecessorLog {
     bool complete = false;
-    uint64_t sealedTo = 0, retiredTo = 0, maxSeq = 0;
+    uint64_t sealedTo = 0, maxSeq = 0;
     bool closed = false;
     std::set<std::string> objects;
     std::map<std::string, uint64_t> objectEpochs;
     std::set<std::pair<std::string, uint32_t>> shards;
-    uint32_t sealFailures = 0;
     // Immutable startup observation, including records subsequently published.
     std::set<std::pair<std::string, uint64_t>> startupUnsealed;
     // Publication is tracked per shard, independently of the current batch.
@@ -1261,9 +1182,6 @@ private:
   bool recoveryReadIncomplete = false;
   uint64_t startupMarkerFailures = 0;
   uint64_t startupCleanupFailures = 0;
-  uint64_t startupHistoryRecords = 0, startupFencedRecords = 0, startupAdoptRecords = 0, startupReadFallbackRecords = 0;
-  uint64_t startupSegmentReads = 0, startupOldManifestReads = 0;
-  double startupClassificationMs = 0;
   double startupLogReadMs = 0;
   uint64_t startupLogPeakRssBytes = 0, startupPeakRssBytes = 0;
   double startupRetryAfterMs = 0;

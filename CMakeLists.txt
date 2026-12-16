@@ -157,7 +157,6 @@ add_library(coworkerd-node OBJECT
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/alarm-schedule.c++
-  node/recovery-history.c++
   node/root-objects.c++
   node/platform-definition.c++
   node/bundle-cache.c++
@@ -235,7 +234,6 @@ capnp_generate_cpp(DURABLE_TAIL_TEST_SOURCES DURABLE_TAIL_TEST_HEADERS
 add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/durable-channel-test.c++
   node/durable-tail-test.c++
-  node/durable-segment-test.c++
   node/durable-transaction-test.c++
   node/peer-journal-test.c++
   node/forwarding-loop.c++
@@ -253,7 +251,6 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/alarm-schedule.c++
-  node/recovery-history.c++
   node/root-objects.c++
   node/durable-shards.c++
   node/membership.c++
@@ -400,9 +397,6 @@ add_test(NAME durable-peer-connect-capabilities COMMAND coworkerd-durable-channe
 add_test(NAME durable-persistent-peer-multipart-ingress COMMAND coworkerd-durable-channel-test persistent-peer-multipart-ingress)
 add_test(NAME durable-persistent-peer-append-queue-limit COMMAND coworkerd-durable-channel-test persistent-peer-append-queue-limit)
 add_test(NAME durable-recovery-transaction-exclusion COMMAND coworkerd-durable-channel-test recovery-transaction-exclusion)
-add_test(NAME durable-segment-equivalence COMMAND coworkerd-durable-channel-test segment)
-add_test(NAME durable-segment-negative-controls COMMAND coworkerd-durable-channel-test segment-negative)
-add_test(NAME durable-segment-cache COMMAND coworkerd-durable-channel-test segment-cache)
 add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
 foreach(case 4 12 rotation append-failure)
   add_test(NAME durable-owner-wal-${case} COMMAND coworkerd-durable-channel-test owner-wal-${case})
@@ -412,7 +406,6 @@ add_test(NAME durable-peer-multipart-confirmation-identity COMMAND coworkerd-dur
 add_test(NAME durable-restored-tail COMMAND coworkerd-durable-channel-test restored-tail)
 add_test(NAME durable-restored-tail-negative-controls COMMAND coworkerd-durable-channel-test restored-tail-negative)
 # Freed memory is overwritten, so that a load touching its destroyed cache fails this test instead of passing by luck.
-set_tests_properties(durable-segment-cache PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=165")
 add_test(NAME durable-lease-tracker COMMAND coworkerd-durable-channel-test lease-tracker)
 foreach(case held expired stale-timer slow-flush closed-elsewhere stopped rotate completion-error wait wait-expired old-epoch
     not-held)

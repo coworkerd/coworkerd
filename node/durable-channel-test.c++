@@ -17,7 +17,6 @@
 #include "parked-websocket.h"
 #include "managed-websocket-delivery.h"
 #include "websocket-handoff-progress.h"
-#include "recovery-history.h"
 
 #include "support.h"
 #include "json.h"
@@ -4545,7 +4544,6 @@ struct DurableLogChannelTest {
         r.shardEpoch = 1; r.objectName = objects[i].name; r.dataEpoch = 1; r.txn = sequence;
         log.earlier[EPOCH][sequence] = r;
         log.indexEarlierRecord({EPOCH, sequence}, r);
-        log.noteEarlierUnpublished(info, r);
         objects[i].sequences.push_back(sequence++);
       }
     }
@@ -4556,7 +4554,6 @@ struct DurableLogChannelTest {
       r.shardEpoch = 1; r.objectName = objects[6].name; r.dataEpoch = 2; r.txn = sequence;
       log.earlier[EPOCH][sequence] = r;
       log.indexEarlierRecord({EPOCH, sequence}, r);
-      log.noteEarlierUnpublished(info, r);
       ++sequence;  // Leave epoch 2 out of the retired epoch 1 sequence list.
     }
     for (size_t i = 0; i < objects.size(); ++i) {
@@ -4566,7 +4563,6 @@ struct DurableLogChannelTest {
         r.shardEpoch = 1; r.objectName = objects[i].name; r.dataEpoch = 1; r.txn = sequence;
         log.earlier[EPOCH][sequence] = r;
         log.indexEarlierRecord({EPOCH, sequence}, r);
-        log.noteEarlierUnpublished(info, r);
         objects[i].sequences.push_back(sequence++);
       }
       if (objects[i].excluded) {
@@ -4574,7 +4570,6 @@ struct DurableLogChannelTest {
         r.kind = LogRecordKind::RESET; r.nodeEpoch = EPOCH; r.nodeSeq = sequence; r.shard = objects[i].shard;
         r.shardEpoch = 1; r.objectName = objects[i].name; r.dataEpoch = 1; r.txn = sequence;
         log.earlierExcluded[EPOCH][sequence] = r;
-        log.noteEarlierUnpublished(info, r);
         excludedRecords[sequence++] = {i, r};
       }
     }
@@ -4587,7 +4582,6 @@ struct DurableLogChannelTest {
         for (auto sequence: object.sequences) {
           if (sequence > upTo) break;
           auto record = log.earlier.at(EPOCH).extract(sequence);
-          log.noteEarlierRetired(EPOCH, record.mapped());
           log.unindexEarlierRecord({EPOCH, sequence}, record.mapped());
         }
         if (object.state == PARTIAL && upTo < object.sequences.front()) object.state = UNTOUCHED;
@@ -4595,12 +4589,14 @@ struct DurableLogChannelTest {
       if (object.state == PUBLISHED && object.excluded && (i == 5 || random() % 2 == 0)) excludedLeft[i] = true;
       else if (object.state == PUBLISHED && object.excluded) {
         for (auto it = log.earlierExcluded[EPOCH].begin(); it != log.earlierExcluded[EPOCH].end();) {
-          if (it->second.objectName == object.name) { log.noteEarlierRetired(EPOCH, it->second); it = log.earlierExcluded[EPOCH].erase(it); }
+          if (it->second.objectName == object.name) it = log.earlierExcluded[EPOCH].erase(it);
           else ++it;
         }
       }
       truth[i] = object.state != PUBLISHED || excludedLeft[i] || i == 6;
     }
+    for (const auto* records : {&log.earlier[EPOCH], &log.earlierExcluded[EPOCH]})
+      for (const auto& [_, record] : *records) log.noteEarlierUnpublished(info, record);
     auto ask = [&](uint32_t shard, const std::string& id) {
       DurableTailAsk out;
       out.namespaceId = ns; out.shard = shard; out.shardEpoch = 2; out.ownerNodeId = "peer"; out.ownerNodeEpoch = EPOCH;
@@ -4686,10 +4682,6 @@ struct DurableLogChannelTest {
       }
       auto bytes = co_await body.readAllBytes();
       std::string text(bytes.asChars().begin(), bytes.size());
-      if (!measuredSegmentPrefix.empty() && key.starts_with(measuredSegmentPrefix)) {
-        ++segmentUploads[key];
-        segmentUploadBytes += text.size();
-      }
       if (!hold.empty() && key.find(hold) != std::string::npos) {
         ++held;
         if (parked) parked->fulfill();
@@ -4709,9 +4701,6 @@ struct DurableLogChannelTest {
       co_await send(response, 200, "");
     }
     std::map<std::string, std::string> objects;
-    std::string measuredSegmentPrefix;
-    std::map<std::string, uint64_t> segmentUploads;
-    uint64_t segmentUploadBytes = 0;
     std::set<std::string> unreadable;
     std::map<std::string, uint64_t> listCalls, listedKeys, getCalls;
     std::map<std::string, kj::ForkedPromise<void>> reads;
@@ -5078,7 +5067,17 @@ struct DurableLogChannelTest {
   }
 
   static void ownerWalPaging(const std::filesystem::path& disk, kj::AsyncIoContext& io, const ObjectStoreConfig& config,
-      MembershipView& membership, const std::string& ns, std::string_view mode) {
+      MembershipView& membership, const std::string& ns, std::string_view mode, const HeldStore& store) {
+    auto noOldKeys = [&] {
+      auto retired = [](const auto& entry) {
+        const auto& key = entry.first;
+        return key.starts_with("nodes/owner/wal/") || key.find("/manifest/") != std::string::npos ||
+            key.find("/snapshot/") != std::string::npos;
+      };
+      return std::none_of(store.objects.begin(), store.objects.end(), retired) &&
+          std::none_of(store.listCalls.begin(), store.listCalls.end(), retired) &&
+          std::none_of(store.getCalls.begin(), store.getCalls.end(), retired);
+    };
     auto& timer = io.provider->getTimer();
     const std::string id(64, '1'), neighbor(64, '2'), page(64u << 10, 'p');
     const auto name = ns + "/" + id;
@@ -5417,7 +5416,7 @@ struct DurableLogChannelTest {
     std::filesystem::rename(path, saved);
     const auto missing = log.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
     KJ_REQUIRE(refusedWithoutEvidence(missing));
-    KJ_REQUIRE(log.ownerWalParts.size() == parts && !log.readManifest(ns, id).wait(io.waitScope));
+    KJ_REQUIRE(log.ownerWalParts.size() == parts && noOldKeys());
     std::filesystem::copy_file(saved, path);
     const auto replaced = log.readRemoteTailPage(ask, pageLimit).wait(io.waitScope);
     KJ_REQUIRE(refusedWithoutEvidence(replaced));
@@ -5493,9 +5492,8 @@ struct DurableLogChannelTest {
     }
     const auto reads = log.ownerWalReadBytes;
     log.stop().wait(io.waitScope);
-    KJ_REQUIRE(log.ownerWalReadBytes == reads && log.ownerWalParts.size() == parts &&
-        !log.readManifest(ns, id).wait(io.waitScope) && !log.readManifest(ns, neighbor).wait(io.waitScope),
-        "stopping the log must not publish node-wide segments or object manifests");
+    KJ_REQUIRE(log.ownerWalReadBytes == reads && log.ownerWalParts.size() == parts && noOldKeys(),
+        "the log must neither read nor publish node segments, manifests or snapshot parts");
     std::cerr << "owner-wal parts=" << parts << " unsealed-multipart-bytes=" << payloadBytes
         << " resident-multipart-bytes=0 parsed-metadata-bytes=" << parsedBytes
         << " earlier-records-bytes=" << restoredMetadataBytes << " peer-queue-peak-bytes=" << received.queued
@@ -5524,7 +5522,7 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
-    ownerWalPaging(temp, io, config, membership, ns, mode);
+    ownerWalPaging(temp, io, config, membership, ns, mode, store);
   }
   static void restoredTail(bool negativeControls) {
     using Control = DurableLog::RestoredTailControl;
@@ -6098,8 +6096,6 @@ void withDataListener(kj::AsyncIoContext& io,
 }
 }
 namespace coworkerd { void runDurableTailTests(bool negativeControls); }
-namespace coworkerd { void runDurableSegmentTests(bool negativeControls); }
-namespace coworkerd { void runDurableSegmentCacheTests(); }
 namespace coworkerd { void runDurableTransactionTests(); }
 namespace coworkerd { void runPeerJournalTests(); }
 namespace coworkerd { void runPeerJournalControlTests(); }
@@ -6150,8 +6146,6 @@ int main(int argc, char* argv[]) {
   else if (mode == "persistent-peer-append") coworkerd::DurableLogChannelTest::persistentPeerAppend();
   else if (mode == "persistent-peer-multipart-ingress") coworkerd::DurableLogChannelTest::persistentPeerMultipartIngress();
   else if (mode == "persistent-peer-append-queue-limit") coworkerd::DurableLogChannelTest::persistentPeerAppendQueueLimit();
-  else if (mode == "segment" || mode == "segment-negative") coworkerd::runDurableSegmentTests(mode == "segment-negative");
-  else if (mode == "segment-cache") coworkerd::runDurableSegmentCacheTests();
   else if (mode == "transaction-boundaries") {
     coworkerd::runDurableTransactionTests();
     coworkerd::DurableLogChannelTest::continuedWal();
