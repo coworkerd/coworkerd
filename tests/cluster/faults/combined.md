@@ -37,7 +37,7 @@ node tests/cluster/faults/combined-database.mjs "$kernel"
   compares the new row and the unmodified sibling. It checks the
   unknown-operation response without starting a restore.
 
-The alarm and partner probes also need the native reader from the same build.
+The preview, alarm and partner probes also need the native reader from the same build.
 Set `COWORKERD_CLUSTER_BIN_DIR` to the directory containing the daemons
 and the reader. The reader decodes keys from the relay without receiving
 bucket credentials.
@@ -45,6 +45,7 @@ bucket credentials.
 ```sh
 cmake --build build --target coworkerd-data-ox-keys
 export COWORKERD_CLUSTER_BIN_DIR="$PWD/build"
+node tests/cluster/faults/combined-preview.mjs "$kernel"
 node tests/cluster/faults/combined-alarm.mjs "$kernel"
 node tests/cluster/faults/combined-alarm.mjs "$kernel" --publish-only
 node tests/cluster/faults/combined-alarm.mjs "$kernel" --published
@@ -53,6 +54,14 @@ node tests/cluster/faults/combined-partner.mjs "$kernel" --forwarded
 node tests/cluster/faults/combined-partner.mjs "$kernel" --tenant
 ```
 
+* The preview case needs the public D1 time travel info route. After
+  a single SQL write, restart the node and confirm the tenant starts
+  cold. The relay independently decodes the first LTX file and computes
+  the ordered page digest. Derive the expected bookmark from that image
+  before querying the public API. One millisecond before the first file
+  must miss. Latest, the exact bookmark and the inclusive timestamp
+  must all match that image. Check the source row again on the same
+  instance. This case never requests a restore.
 * The alarm probe checks the owner's locator before the start and the
   exact alarm hint before every file covering its commit. The relay
   records a boundary while the node is stopped, so an upload during
