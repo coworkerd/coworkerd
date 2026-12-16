@@ -87,16 +87,15 @@ std::variant<VerifiedHistory, ReadFailure> VerifiedHistory::resolve(
     FileKey id{db, file};
     auto name = key(id);
     auto item = std::ranges::lower_bound(capture, name, {}, &ListedObject::key);
-    requireStorage(item != capture.end() && item->key == name, "missing selected file");
+    requireStorage(item != capture.end() && item->key == name && item->size && !item->etag.empty(),
+        "missing selected file or LIST metadata");
     auto selected = *item;
     if (pin) {
       auto head = pin(name);
-      requireStorage(head && head->key == name && head->size &&
-          ObjectStore::strongETag(head->etag) && (!item->size || item->size == head->size) &&
-          (item->etag.empty() || item->etag == head->etag ||
+      requireStorage(head && head->key == name && item->size == head->size &&
+          ObjectStore::strongETag(head->etag) && (item->etag == head->etag ||
            item->etag == std::string_view(head->etag).substr(1, head->etag.size() - 2)),
           "selected file changed after listing");
-      selected.size = head->size;
       selected.etag = std::move(head->etag);
     }
     KJ_REQUIRE(selected.size && ObjectStore::strongETag(selected.etag), "missing pinned file");

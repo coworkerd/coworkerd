@@ -229,18 +229,28 @@ void pinSelected() {
   auto item = listed(snapshot);
   item.etag = "listed";  // S1 returns the opaque LIST token without quotes.
   std::vector<ListedObject> capture{item};
+  unsigned heads = 0;
   auto verify = [&](std::optional<ListedObject> head) {
     return VerifiedHistory::resolve(db, capture, [&](const FileKey&, const ListedObject& pinned) {
       expect(pinned.etag == "\"listed\"" && pinned.size == 2 && pinned.lastModifiedUnixMs == 10,
           "changed LIST clock or unpinned selected file");
       return AppliedFile{{true, 0, 42, 42}, 512, 1, 1};
     }, [&](const std::string& name) {
+      ++heads;
       expect(name == item.key, "probed a different file");
       return head;
     });
   };
   auto matched = listed(snapshot);
   matched.lastModifiedUnixMs = 11;
+  // A matching HEAD cannot supply either field if LIST omitted it.
+  capture.front().etag.clear();
+  reject([&] { verify(matched); });
+  capture.front() = item;
+  capture.front().size = 0;
+  reject([&] { verify(matched); });
+  expect(!heads, "asked HEAD to complete a selected LIST row");
+  capture.front() = item;
   expect(std::get<VerifiedHistory>(verify(matched)).checksum() == 42 &&
       capture.front().etag == "listed", "changed original directory");
   reject([&] { verify({}); });

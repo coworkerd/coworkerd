@@ -964,7 +964,7 @@ struct FinishDisk final: PartnerIO {
   kj::Promise<void> closeDeleted(PartnerPosition) override { KJ_UNREACHABLE; }
   kj::Promise<void> settleDeleted(PartnerPosition) override { KJ_UNREACHABLE; }
   kj::Promise<PartnerListingPage> listDatabase(Database, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<std::string>) override {
+  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<PartnerListedFile>) override {
     KJ_UNREACHABLE;
   }
   kj::Promise<void> discardDeleted(PartnerPosition) override { KJ_FAIL_REQUIRE("unexpected deletion"); }

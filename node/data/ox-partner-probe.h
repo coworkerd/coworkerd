@@ -31,22 +31,22 @@ public:
     PartnerListingPage result;
     for (auto& object: page.objects) {
       KJ_REQUIRE(object.key.starts_with(prefix));
-      result.names.push_back(object.key.substr(prefix.size()));
+      result.files.push_back({object.key.substr(prefix.size()), std::move(object.etag), object.size});
     }
     continuation = result.next = std::move(page.nextToken);
     co_return result;
   }
 
   kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition pos,
-      std::vector<std::string> names) override {
+      std::vector<PartnerListedFile> files) override {
     KJ_REQUIRE(pos.database == entry.database && pos.shard == entry.shard &&
         pos.term == entry.term && pos.through == entry.number - 1);
     auto pair = kj::newPromiseAndCrossThreadFulfiller<std::optional<PartnerImage>>();
-    kj::Thread worker([config = config, pos = std::move(pos), names = std::move(names),
+    kj::Thread worker([config = config, pos = std::move(pos), files = std::move(files),
         done = kj::mv(pair.fulfiller)]() mutable {
       try {
         auto point = readPartnerPrefix(std::move(config), std::filesystem::current_path(),
-            pos.database, pos.term, pos.through, names, [] {});
+            pos.database, pos.term, pos.through, files, [] {});
         std::optional<PartnerImage> image;
         if (point) image = PartnerImage{point->image.through, point->checksum, point->image.pageSize};
         done->fulfill(std::move(image));
