@@ -159,12 +159,20 @@ struct PartnerPage {
 // Supply the successor's term for its pre-OPEN hints, not the records' term.
 using DatabaseSink = std::function<kj::Promise<void>(Shard, Term successor, std::vector<Database>)>;
 struct Takeover {
+  // INELIGIBLE refuses a proposal before dispatch and consumes no term
+  // number (§6.1). On a refused partner change, lastOpen names the
+  // old term only if fenced. SUPERSEDED revokes local authority.
+  // Only verified bucket evidence revokes it across local epochs.
   // UNCHANGED and DRAINING come only from changePartners(); see there.
   enum Status { OPEN, WAITING, SUPERSEDED, INELIGIBLE, NAMESPACE_GONE, UNCHANGED, DRAINING };
   Status status;
   uint64_t candidate, lastOpen;
   uint32_t required, received;
   std::vector<std::string> waitingFor;
+  // Scope of the local authority decision. A different epoch may reuse
+  // a number that was never created. Bucket facts survive that change.
+  uint64_t localEpoch;
+  uint64_t closedThrough = 0;  // a later term exists, or a release/VOID won
   // Neither missing nor answered. Preserve identities across WAITING updates.
   std::set<std::string> retiredPartners = {};
 };

@@ -966,6 +966,9 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
 
   bool retryingOwnNext = false;
   if (sameTermIdentity(*cur, oldTerm)) {
+    // Fresh creates require the complete planning snapshot and a final
+    // synchronous plan check. A recorded winner needs neither on retry.
+    if (!guards.checkPartners || guards.expectedMembers.empty()) co_return out;
     retryingOwnNext = false;
   } else if (exactSameProposal(*cur, nextTerm)) {
     retryingOwnNext = true;
@@ -1007,25 +1010,21 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   co_await store.checkMarker();
   if (!stillAuthorized()) co_return out;
 
-  // 4. For a fresh dispatch, check oldTerm release first, then make proposal
-  //    revalidation the VERY LAST asynchronous check right before createTerm(nextTerm)
-  //    (followed only by synchronous lease/local-release check per §§4.1, 6.3).
+  // 4. A partner may disconnect or restart its stable interval during
+  //    the membership read. Check synchronously after the last wait and
+  //    again on requeue. An exact retry already won its create (§4.1).
   if (!retryingOwnNext) {
     if ((co_await store.release(oldTerm.shard, oldTerm.number)).has_value()) co_return out;
     if (!stillAuthorized()) co_return out;
     if (!co_await guards.revalidateProposal(nextTerm)) co_return out;
     if (!stillAuthorized()) co_return out;
-    if (!guards.expectedMembers.empty() &&
-        !(co_await store.membershipCurrent(nextTerm.shard, guards.expectedMembers))) {
-      co_return out;
-    }
-    if (!stillAuthorized()) co_return out;
-
+    if (!(co_await store.membershipCurrent(nextTerm.shard, guards.expectedMembers))) co_return out;
     const std::span<const Member> expectedSpan(guards.expectedMembers);
-    TermStore::CheckPartners partnerCheck = [&, cb = guards.checkPartners]() -> bool {
-      if (!stillAuthorized()) return false;
-      return !cb || cb();
+    TermStore::CheckPartners partnerCheck = [&] {
+      // Computing the plan can outlast the lease even without a yield.
+      return stillAuthorized() && guards.checkPartners() && stillAuthorized();
     };
+    if (!partnerCheck()) co_return out;
     const auto created = co_await store.createTerm(nextTerm,
         std::optional<std::span<const Member>>(expectedSpan), std::move(partnerCheck));
     if (!stillAuthorized()) co_return out;

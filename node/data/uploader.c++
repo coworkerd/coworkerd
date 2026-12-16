@@ -388,7 +388,7 @@ struct Uploader::State {
     if (!replan) return;
     auto kept = files;
     std::erase_if(kept, [](const auto& entry) { return entry.second.removed; });
-    requireStorage(select(kept, Selection::PRUNED), "pruning left a gap");
+    requireStorage(!select(kept, Selection::PRUNED), "pruning left a gap");
     files = std::move(kept);
     replan = false;
   }
@@ -412,7 +412,7 @@ struct Uploader::State {
     directory[relative] = {item.size, item.lastModifiedUnixMs, item.pageDateUnixMs};
   }
 
-  std::optional<ReadPlan> replay(const Directory& directory, std::string_view omit = {}) {
+  std::variant<ReadPlan, ReadFailure> replay(const Directory& directory, std::string_view omit = {}) {
     auto planner = rules.newPlanner();
     enum class Pass { BOUNDARIES, LOGS, ALL };
     auto feed = [&](Pass pass) {
@@ -442,9 +442,8 @@ struct Uploader::State {
       if (!omit.empty() && failure->reason == ReadFailure::LIMIT) openingSweep = false;
       requireCapacity(failure->reason != ReadFailure::LIMIT, "upload plan exceeds record limit");
       KJ_REQUIRE(failure->reason == ReadFailure::GAP, "invalid upload directory");
-      return std::nullopt;
     }
-    return std::get<ReadPlan>(std::move(result));
+    return result;
   }
 
   // A wide partner log can hide several shorter merges. Reserve the
@@ -464,7 +463,8 @@ struct Uploader::State {
       postDeleteRecords = plan.through - base + plan.excluded.size();
       return {};
     }
-    auto surviving = replay(files, fileName(file));
+    auto result = replay(files, fileName(file));
+    auto surviving = std::get_if<ReadPlan>(&result);
     requireStorage(surviving && surviving->through == plan.through, "pruning would leave a gap");
     // A PUT already admitted may still be invisible to the listing.
     if (pendingSmall && records(*surviving) == MAX_PLANNING_RECORDS) {
@@ -472,14 +472,15 @@ struct Uploader::State {
       requireCapacity(false, "pending upload needs the last replay record");
     }
     postDeleteRecords = records(*surviving);
-    return surviving;
+    return std::move(*surviving);
   }
 
-  bool select(const Directory& directory, Selection reason = Selection::PUBLICATION) {
+  // Return the stop position if the directory cannot replace the installed plan.
+  std::optional<uint64_t> select(const Directory& directory, Selection reason = Selection::PUBLICATION) {
     auto selected = replay(directory);
-    if (!selected) return false;
-    auto& next = *selected;
-    if (reason == Selection::LISTING && next.through < plan.through) return false;
+    if (auto gap = std::get_if<ReadFailure>(&selected)) return gap->through;
+    auto& next = std::get<ReadPlan>(selected);
+    if (reason == Selection::LISTING && next.through < plan.through) return next.through;
     if (reason == Selection::PRUNED)
       requireStorage(next.through == plan.through, "pruning changed the replay endpoint");
     if (reason == Selection::LISTING && next.through > plan.through) {
@@ -505,7 +506,7 @@ struct Uploader::State {
     }
     plan = std::move(next);
     if (reason != Selection::PUBLICATION) postDeleteRecords = 0;
-    return true;
+    return std::nullopt;
   }
 
   void remember(const FileKey& file, uint64_t size) {
@@ -520,7 +521,7 @@ struct Uploader::State {
     }
     if (!plan.snapshot || file.file.end > plan.snapshot->end || file.file.kind == File::SNAPSHOT)
       files[name] = {size};
-    KJ_REQUIRE(select(files), "publication left a gap");
+    KJ_REQUIRE(!select(files), "publication left a gap");
     if (pendingSmall && plan.through >= pendingSmall->file.file.end) pendingSmall.reset();
     source.published(file);
   }
@@ -956,7 +957,17 @@ struct Uploader::State {
   kj::Promise<void> sweep() {
     openingSweep = true;
     auto prefix = databasePrefix(db);
-    for (unsigned attempt = 0;; ++attempt) {
+    // Either planner can find the gap. Compare only the last commit reached,
+    // never the later file that exposed it. A moved gap leaves the sweep
+    // pending for the next tick instead of starting a third walk here.
+    std::optional<uint64_t> previousGap;
+    auto retry = [&](uint64_t through, const char* message) {
+      requireStorage(previousGap != through, message);
+      if (previousGap) return false;
+      previousGap = through;
+      return true;
+    };
+    for (;;) {
       auto planner = rules.newPlanner();
       CoverageState boundaries;
       PruningProgress progress;
@@ -1001,7 +1012,8 @@ struct Uploader::State {
       auto result = planner->finish();
       if (auto failure = std::get_if<ReadFailure>(&result)) {
         requireCapacity(failure->reason != ReadFailure::LIMIT, "upload plan exceeds record limit");
-        requireStorage(attempt == 0 && failure->reason == ReadFailure::GAP, "invalid upload directory");
+        requireStorage(failure->reason == ReadFailure::GAP, "invalid upload directory");
+        if (!retry(failure->through, "invalid upload directory")) co_return;
         continue;
       }
       auto& observed = std::get<ReadPlan>(result);
@@ -1036,8 +1048,8 @@ struct Uploader::State {
         for (const auto& entry : files)
           if (parseFileName(entry.first)->end > initial) directory.insert(entry);
       }
-      if (!select(directory, Selection::LISTING)) {
-        requireStorage(attempt == 0, "gap after fresh upload listing");
+      if (auto gap = select(directory, Selection::LISTING)) {
+        if (!retry(*gap, "gap after fresh upload listing")) co_return;
         continue;
       }
       for (const auto& [name, entry] : files) {
@@ -1257,6 +1269,7 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
   }
   if (s.openingSweep && !s.compacting && !s.paused && !s.deleted && next() != UploadAction::SNAPSHOT) {
     co_await s.sweepOpening();
+    if (s.openingSweep) co_return;
     st = s.measure(databaseBytes, committed, written);
   }
   if (s.paused || s.deleted) co_return;
