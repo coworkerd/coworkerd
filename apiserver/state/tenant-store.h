@@ -244,6 +244,8 @@ private:
 
 // Implemented in tenant-maintenance.c++ (T8M) with its own private state.
 // Neither module needs to link the other in order to test its operations.
+class RevisionPrune;
+
 class TenantMaintenance {
 public:
   TenantMaintenance(TenantStorage&, TenantMaintenanceStorage&, state::NamespaceStore&,
@@ -254,6 +256,8 @@ public:
   // Confirm the preceding one is gone before the next delete. No unordered
   // batch and no writer-side cleanup after failed confirmation.
   kj::Promise<void> prune(std::string tenantId, uint64_t keep);
+  // One listing page and at most limit removals. True ends the pass.
+  kj::Promise<bool> prunePage(RevisionPrune&, uint32_t limit);
   // Administrative pages only. Filter deleted registrations. Restore hints
   // from facts. Return the next continuation, empty at the end.
   kj::Promise<std::string> repair(std::string tenantId, std::string continuation, uint32_t limit);
@@ -266,7 +270,12 @@ public:
   // empty data prefix and no retained reference, in order.
   // Measure from the start of the age check using monotonicMs. If outside
   // sweepWindowMs restart this candidate. Send the mark once and follow §9.
-  kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit);
+  // A driver can isolate the publication stream for each candidate while
+  // keeping the observations of other registrations in this job.
+  using OrphanRunner = std::function<kj::Promise<bool>(std::string, state::OrphanSweep&,
+      state::OrphanChecks&, uint64_t ageMs, uint64_t windowMs)>;
+  kj::Promise<std::string> sweep(std::string tenantId, std::string continuation, uint32_t limit,
+      OrphanRunner run = {});
 
 private:
   struct State;

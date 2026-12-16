@@ -357,7 +357,8 @@ struct TenantMaintenance::State {
   // §6.1: observe the registration, then the tenant revision, and leave
   // marking to the T5 sweep once a later revision or the permanent tenant
   // mark is visible. A registration with a mark belongs to the §9 flow.
-  kj::Promise<void> orphan(const std::string& tenantId, const std::string& id, const Tenant& tenant) {
+  kj::Promise<void> orphan(const std::string& tenantId, const std::string& id, const Tenant& tenant,
+      OrphanRunner& run) {
     if (tenant.latest && refers(*tenant.latest, id)) {
       forget(id);
       co_return;
@@ -389,7 +390,9 @@ struct TenantMaintenance::State {
       ++it->second.visits;
       sweep = it->second.sweep;
     }
-    if (co_await sweep->run(namespaces, checks, storage.sweepAgeMs(), maintenance.sweepWindowMs())) {
+    auto age = storage.sweepAgeMs();
+    auto window = maintenance.sweepWindowMs();
+    if (co_await (run ? run(id, *sweep, checks, age, window) : sweep->run(namespaces, checks, age, window))) {
       if (auto done = orphans.find(id); done != orphans.end() && done->second.sweep == sweep) drop(done);
     }
   }
@@ -401,39 +404,46 @@ TenantMaintenance::TenantMaintenance(TenantStorage& storage, TenantMaintenanceSt
 TenantMaintenance::~TenantMaintenance() = default;
 
 kj::Promise<void> TenantMaintenance::prune(std::string id, uint64_t keep) {
-  KJ_REQUIRE(state::validTenantId(id), "invalid tenant id");
-  KJ_REQUIRE(keep >= 2, "pruning keeps the latest two revisions");
+  RevisionPrune cursor(std::move(id), keep);
+  while (!(co_await prunePage(cursor, 1000))) {}
+}
+
+kj::Promise<bool> TenantMaintenance::prunePage(RevisionPrune& cursor, uint32_t limit) {
+  auto& id = cursor.tenant;
+  KJ_REQUIRE(state::validTenantId(id) && limit && limit <= 1000, "invalid prune page");
+  KJ_REQUIRE(cursor.keep >= 2, "pruning keeps the latest two revisions");
   auto& s = *state;
   auto tenant = co_await check(s.storage, id);
-  if (tenant.status != Tenant::LIVE || !tenant.latest || tenant.latest->revision <= keep) co_return;
-  // Later commits only add above the latest, so this bound stays safe.
-  auto keepFrom = tenant.latest->revision - keep + 1;
+  if (tenant.status != Tenant::LIVE || !tenant.latest || tenant.latest->revision <= cursor.keep) co_return true;
+  // Never chase new commits on this pass. A fresh admission after a
+  // suspension can only narrow the range eligible for removal.
+  auto keepFrom = tenant.latest->revision - cursor.keep + 1;
+  if (!cursor.keepFrom || keepFrom < cursor.keepFrom) cursor.keepFrom = keepFrom;
   co_await s.storage.checkWriter();
-  ListingProgress progress(ListingProgress::Scope::INCREMENTAL);
-  std::string cursor;
-  uint64_t removed = 0;
-  for (;;) {
-    auto page = co_await s.storage.listRevisions(id, 0, cursor);
-    progress.advance(page.nextToken);
-    for (auto& object: page.objects) {
-      auto parsed = parseKey(object.key);
-      if (!parsed) continue;
-      auto key = std::get_if<ManifestKey>(&*parsed);
-      if (!key || key->tenantId != id || !key->revision) continue;
-      auto n = *key->revision;
-      if (n >= keepFrom) co_return;
-      requireStorage(n > removed, "revision listing out of order");
-      // One request each, upward, and the next only once this one is gone.
-      co_await s.maintenance.removeRevision(id, n);
-      requireStorage(!(co_await s.storage.ageMs(ManifestKey{id, n})).has_value(), "pruned revision still listed");
-      removed = n;
-    }
-    cursor = std::move(page.nextToken);
-    if (cursor.empty()) co_return;
-    // Each further page is admitted by a fresh check of the tenant.
-    auto again = co_await check(s.storage, id);
-    if (again.status != Tenant::LIVE) co_return;
+  if (!cursor.page) {
+    auto page = co_await s.storage.listRevisions(id, 0, cursor.token);
+    cursor.progress.advance(page.nextToken);
+    cursor.page.emplace(std::move(page));
+    cursor.index = 0;
   }
+  auto& page = *cursor.page;
+  for (; cursor.index < page.objects.size(); ++cursor.index) {
+    auto parsed = parseKey(page.objects[cursor.index].key);
+    if (!parsed) continue;
+    auto key = std::get_if<ManifestKey>(&*parsed);
+    if (!key || key->tenantId != id || !key->revision) continue;
+    auto n = *key->revision;
+    if (n >= cursor.keepFrom) co_return true;
+    requireStorage(n > cursor.removed, "revision listing out of order");
+    if (!limit) co_return false;
+    --limit;
+    co_await s.maintenance.removeRevision(id, n);
+    requireStorage(!(co_await s.storage.ageMs(ManifestKey{id, n})).has_value(), "pruned revision still listed");
+    cursor.removed = n;
+  }
+  cursor.token = std::move(page.nextToken);
+  cursor.page.reset();
+  co_return cursor.token.empty();
 }
 
 kj::Promise<std::string> TenantMaintenance::repair(std::string id, std::string continuation, uint32_t limit) {
@@ -458,7 +468,8 @@ kj::Promise<std::string> TenantMaintenance::repair(std::string id, std::string c
   co_return std::string();
 }
 
-kj::Promise<std::string> TenantMaintenance::sweep(std::string id, std::string continuation, uint32_t limit) {
+kj::Promise<std::string> TenantMaintenance::sweep(std::string id, std::string continuation, uint32_t limit,
+    OrphanRunner run) {
   KJ_REQUIRE(state::validTenantId(id) && limit > 0, "invalid sweep page");
   auto& s = *state;
   auto scan = s.take(id, continuation);
@@ -491,7 +502,7 @@ kj::Promise<std::string> TenantMaintenance::sweep(std::string id, std::string co
       }
       co_await s.content(*code);
     } else if (auto ns = std::get_if<NamespaceKey>(&entry.key); ns && !ns->deleted) {
-      co_await s.orphan(id, ns->namespaceId, tenant);
+      co_await s.orphan(id, ns->namespaceId, tenant, run);
     }
   }
   scan.token = page.continuation;
