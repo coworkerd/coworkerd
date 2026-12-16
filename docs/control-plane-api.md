@@ -545,7 +545,7 @@ Requests that need an unavailable object store can return `503 STORAGE_UNAVAILAB
 
 Class namespaces are created by deploying migrations, not by a separate create endpoint. `GET /v1/tenants/{t}/workers/{w}/namespaces` lists them; `GET .../namespaces/{class}` reports the namespace, shard owners and approximate live object / byte totals from the nodes; `DELETE .../namespaces/{class}` marks it deleting. `cowctl do list` and `cowctl do inspect <class>` use these endpoints.
 
-`POST /v1/tenants/{t}/databases/{d}` creates a tenant-scoped database (an already active database is returned unchanged). `GET` of that path reads its record, `GET .../databases` lists records, and `DELETE` marks it deleting. `POST .../databases/{d}/query` routes SQL to its object; bodies and answers use the D1 SQL protocol with row objects. `/execute` is not a public route, and `resultsFormat` is ignored. See the [database guide](guide/databases.md). The namespace quota includes databases and deleting namespaces. In 0.7 deletion begins the purge immediately. Wait for it to complete before reusing the database name.
+`POST /v1/tenants/{t}/databases/{d}` creates a tenant-scoped database (an already active database is returned unchanged). `GET` of that path reads its record, `GET .../databases` lists records, and `DELETE` marks it deleting. `POST .../databases/{d}/query` uses D1 request and response bodies. The default `resultsFormat` is `ARRAY_OF_OBJECTS`. Set it to `ROWS_AND_COLUMNS` for ordered columns and row arrays. Other formats return 400. There is no public `/execute` route. See the [database guide](guide/databases.md). The namespace quota includes databases and deleting namespaces. In 0.7 deletion begins the purge immediately. Wait for it to complete before reusing the database name.
 
 Database creation and deletion return the tenant manifest `revision` as a decimal string
 and a `change` for [deployment confirmation](#deployment-confirmation-in-07).
@@ -562,8 +562,15 @@ The reply identifies the current tenant revision and a fresh writer position.
 | Non-atomic conditional-create store | 503 `DO_UNSUPPORTED_STORE` | Durable Objects cannot be served on this store |
 | Confirmation / storage failure | 503 `STORAGE_UNAVAILABLE` | A failed call can have changed local state; inspect before retrying non-idempotent operations |
 
-A SQL statement error is a D1 `{success:false,error}` answer, not necessarily an HTTP error. The public SQL route only forwards status-200 node answers; after a non-200 answer or transport error it tries other members, then answers `503 STORAGE_UNAVAILABLE` if none succeeds. This collapses platform codes and can repeat a non-idempotent statement after an uncertain result. HTTP SQL uses the caller's admin or tenant credential and cannot cross the tenant boundary. `/v1` retains its existing fields and adds these endpoints / fields for 0.5.
+The API checks the tenant credential or administrator, the active database and its registration.
+It sends the confirmed namespace id to the node with each statement or batch. A delayed request
+cannot be redirected to a new database under the same name. Nodes reject internal queries missing that id.
 
+A SQL statement error can be a D1 `{success:false,error}` answer with HTTP 200.
+The API preserves the node's response status and body. It tries another node only if connection
+establishment failed or the node [refused before execution](guide/errors.md). Requests share one
+30-second SQL deadline across those attempts. A lost response after connecting returns
+`503 RESULT_UNCERTAIN`. Check the database before repeating a write.
 
 ## Database time travel
 

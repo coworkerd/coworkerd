@@ -852,7 +852,7 @@ async function threadedDatabasePlacement(cluster) {
     return [node, `http://${address}`];
   })));
   const sqlAt = async (ingress, db, body) => json(await request(peerUrls.get(ingress),
-    `/__coworkerd/databases/${tenant.name}/${db.name}/query`,
+    `/__coworkerd/databases/${tenant.name}/${db.name}/${db.namespaceId}/query`,
     { method: 'POST', token: cluster.management, body, timeout: 15000 }), 200, `${ingress} SQL to ${db.name}`);
   const publicSql = (db, body) => cluster.api(`${db.path}/query`, {
     method: 'POST', token: tenant.token, body, timeout: 35000,
@@ -3128,7 +3128,7 @@ async function threadedSqlColdRegistration(cluster) {
   const peerAddress = await cluster.compose(['port', owner, '8934']);
   assert.match(peerAddress, /^127\.0\.0\.1:\d+$/);
   const ownerControl = `http://${peerAddress}`;
-  const path = `/__coworkerd/databases/${tenant.name}/${db.name}/query`;
+  const path = `/__coworkerd/databases/${tenant.name}/${db.name}/${db.namespaceId}/query`;
   const query = sql => request(ownerControl, path, {
     method: 'POST', token: cluster.management, body: { sql }, timeout: 35000,
   });

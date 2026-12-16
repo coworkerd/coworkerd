@@ -58,7 +58,7 @@ async function databases(tenant, total) {
 }
 
 async function query(node, database, sql, retries = 0) {
-  const path = `/__coworkerd/databases/${tenantName}/${database.name}/query`;
+  const path = `/__coworkerd/databases/${tenantName}/${database.name}/${database.namespace}/query`;
   const options = { method: 'POST', token: cluster.management, timeout: 35000, body: { sql } };
   let response = await request(peerUrls[node], path, options);
   for (let remaining = retries; remaining > 0 && response.status === 503; --remaining) {

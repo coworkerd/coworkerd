@@ -8630,9 +8630,9 @@ private:
 };
 
 // One SQL statement on a tenant's database, defined with the other requests the node makes of an object (below).
-kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCore& server,
+kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, std::string tenant,
-    std::string database, std::string body, std::string resultsFormat, double sqlDeadline);
+    std::string database, std::string namespaceId, std::string body, std::string resultsFormat, double sqlDeadline);
 
 class PeerRpcService final: public kj::HttpService {
 public:
@@ -8711,7 +8711,7 @@ public:
     return response.sendError(404, "Cap'n Proto CONNECT required", headerTable);
   }
 
-  // POST /__coworkerd/databases/<tenant>/<database>/query, with the management token: the statement's body goes to
+  // POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query, with the management token: the statement's body goes to
   // the database's object (the control plane has already checked the caller's credential and the tenant).
   kj::Promise<void> sqlQuery(kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) {
@@ -8744,22 +8744,20 @@ public:
     path = path.substr(std::string("/__coworkerd/databases/").size());
     if (!path.ends_with("/query")) {
       co_await sendJson(response, 404, "Not Found",
-          "{\"code\":\"NOT_FOUND\",\"reason\":\"POST /__coworkerd/databases/<tenant>/<database>/query\"}");
+          "{\"code\":\"NOT_FOUND\",\"reason\":\"POST /__coworkerd/databases/<tenant>/<database>/<namespaceId>/query\"}");
       co_return;
     }
     path.resize(path.size() - std::string("/query").size());
     const auto slash = path.find('/');
-    if (slash == std::string::npos || slash == 0 || slash + 1 == path.size()) {
-      co_await sendJson(response, 400, "Bad Request",
-          "{\"code\":\"INVALID_REQUEST\",\"reason\":\"the path names a tenant and a database\"}");
-      co_return;
-    }
-    const auto tenant = path.substr(0, slash), database = path.substr(slash + 1);
-    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database)) {
-      co_await sendJson(response, 400, "Bad Request",
-          "{\"code\":\"INVALID_REQUEST\",\"reason\":\"a tenant and a database are named [a-z0-9][a-z0-9-]{0,62}\"}");
-      co_return;
-    }
+    const auto last = path.rfind('/');
+    if (slash == last)
+      co_return co_await sendJson(response, 400, "Bad Request",
+          R"({"code":"INVALID_REQUEST","reason":"expected tenant, database and namespace id"})");
+    const auto tenant = path.substr(0, slash), database = path.substr(slash + 1, last - slash - 1);
+    const auto namespaceId = path.substr(last + 1);
+    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database) || !validSha256(namespaceId))
+      co_return co_await sendJson(response, 400, "Bad Request",
+          R"({"code":"INVALID_REQUEST","reason":"invalid SQL target"})");
     kj::Maybe<kj::String> text;
     try { text = co_await body.readAllText(LIMIT + 1); } catch (const kj::Exception&) {}
     if (text == kj::none || KJ_ASSERT_NONNULL(text).size() > LIMIT) {
@@ -8767,7 +8765,7 @@ public:
           "{\"code\":\"REQUEST_TOO_LARGE\",\"reason\":\"a statement is at most 1 MiB\"}");
       co_return;
     }
-    auto answer = co_await queryDatabase(durable, server, factory, headerTable, tenant, database,
+    auto answer = co_await queryDatabase(durable, factory, headerTable, tenant, database, namespaceId,
         std::string(KJ_ASSERT_NONNULL(text).cStr(), KJ_ASSERT_NONNULL(text).size()), resultsFormat, sqlDeadline);
     co_await sendJson(response, answer.status ? answer.status : 503,
         answer.status == 200 ? "OK" : "Error",
@@ -9945,21 +9943,15 @@ kj::Promise<DurableSocketResult> deliverDurableSocket(
 
 // One SQL statement on a database's object (POST /v1/tenants/{t}/databases/{d}/query, forwarded by the control
 // plane to any node, which sends it on to the shard's owner).
-kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable, ServerCore& server,
+kj::Promise<CollectedResponse> queryDatabase(DurableDispatch& durable,
     capnp::HttpOverCapnpFactory& factory, const kj::HttpHeaderTable& headerTable, std::string tenant,
-    std::string database, std::string body, std::string resultsFormat, double sqlDeadline) {
-  CollectedResponse refusal;
-  const auto* space = server.database(tenant, database);
-  if (space == nullptr || space->status != "active") {
-    refusal.status = 404;
-    refusal.body = std::string("{\"code\":\"NOT_FOUND\",\"reason\":\"tenant ") + tenant + " has no database " +
-        database + (space != nullptr ? " (it is being deleted)" : "") + "\"}";
-    co_return kj::mv(refusal);
-  }
+    std::string database, std::string namespaceId, std::string body, std::string resultsFormat, double sqlDeadline) {
+  // The dispatcher checks this exact root against the active tenant and
+  // database. Resolving the name again could redirect a delayed statement.
   DurableDispatch::Request request;
   request.workerId = tenant + "/" + coworkerd::DATABASE_WORKER_NAME;
-  request.target.namespaceId = space->id;
-  request.target.objectId = coworkerd::durableObjectIdFromName(space->id, coworkerd::DATABASE_OBJECT_NAME);
+  request.target.namespaceId = std::move(namespaceId);
+  request.target.objectId = coworkerd::durableObjectIdFromName(request.target.namespaceId, coworkerd::DATABASE_OBJECT_NAME);
   request.target.className = coworkerd::DATABASE_CLASS_NAME;
   request.target.tenant = tenant;
   request.target.database = database;

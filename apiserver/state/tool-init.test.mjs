@@ -23,6 +23,7 @@ test('settle competing proposals before control admission and serve only the sco
   const writes = [], requests = [];
   let delayed, trials = 0, rejectTrial = false;
   const batchTrials = [];
+  const statements = [];
   let failure;
   const server = createServer(async (req, res) => {
     try {
@@ -61,6 +62,14 @@ test('settle competing proposals before control admission and serve only the sco
           .map(([k, v]) => '<Contents><Key>' + k + '</Key><Size>' + v.length + '</Size><LastModified>' +
             new Date().toISOString() + '</LastModified></Contents>').join('');
         return reply(200, '<ListBucketResult><IsTruncated>' + more + '</IsTruncated>' + tail + entries + '</ListBucketResult>');
+      }
+      if (req.method === 'POST' && url.pathname.startsWith('/__coworkerd/databases/')) {
+        const remaining = Number(req.headers['x-coworkerd-sql-remaining-ms']);
+        assert.ok(remaining > 0 && remaining <= 30000);
+        const body = JSON.parse(Buffer.concat(chunks));
+        statements.push({ url: req.url, body });
+        if (body.sql === 'INSERT INTO books VALUES (1)') return req.socket.destroy();
+        return reply(200, JSON.stringify({ success: true, results: [{ value: 17 }] }));
       }
       if (req.method === 'POST' && req.url === '/__coworkerd/trial-load') {
         trials++;
@@ -563,6 +572,19 @@ test('settle competing proposals before control admission and serve only the sco
     assert.equal(final.workers.app.active.versionId, 'v');
     assert.equal(final.workers.service.active, null);
     assert.ok(final.workers.service.versions.v);
+    const bookPath = 'tenants/a/databases/books';
+    const { database } = await request('POST', bookPath, key.credential);
+    const read = { sql: 'SELECT ? AS value', params: [17] };
+    await request('POST', bookPath + '/query?resultsFormat=BAD', key.credential, read, 400);
+    await request('POST', bookPath.replace('/a/', '/idle/') + '/query', key.credential, read, 403);
+    assert.deepEqual(await request('POST', bookPath + '/query', key.credential, read),
+      { success: true, results: [{ value: 17 }] });
+    const target = '/__coworkerd/databases/a/books/' + database.namespaceId + '/query?resultsFormat=';
+    assert.deepEqual(statements, [{ url: target + 'ARRAY_OF_OBJECTS', body: read }]);
+    const insert = { sql: 'INSERT INTO books VALUES (1)' };
+    const uncertain = await request('POST', bookPath + '/query?resultsFormat=ROWS_AND_COLUMNS', key.credential, insert, 503);
+    assert.equal(uncertain.code, 'RESULT_UNCERTAIN');
+    assert.deepEqual(statements.slice(1), [{ url: target + 'ROWS_AND_COLUMNS', body: insert }]);
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
     const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));
@@ -642,9 +664,13 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
   // Keep the node's Unix socket addresses short even with a long TMPDIR.
   const stack = await mkdtemp('/tmp/catalog-');
   try {
+    const peer = createServer();
+    peer.listen(0, '127.0.0.1');
+    await once(peer, 'listening');
+    const peerListenAddress = '127.0.0.1:' + peer.address().port;
     const config = join(stack, 'node.json');
     await writeFile(config, JSON.stringify({
-      nodeId: 'cold', management: { token: admin }, secrets: { keyFile }, storage,
+      nodeId: 'cold', peerListenAddress, management: { token: admin }, secrets: { keyFile }, storage,
       membership: { backend: 'file' }, desiredState: { backend: 'objectStore', pollIntervalMs: 60000 },
       processPool: { count: 1 }, durableObjects: { processes: 0 }, quarantineProcesses: 0,
       sandbox: { mode: 'off', syscalls: { mode: 'off' } }, hostCheck: { intervalMs: 0 },
@@ -654,6 +680,7 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
     await once(reservation, 'listening');
     const address = '127.0.0.1:' + reservation.address().port;
     await new Promise(resolve => reservation.close(resolve));
+    await new Promise(resolve => peer.close(resolve));
     requests.length = 0;
     const node = spawn(process.argv[3], [join(stack, 'workers/manifest.json'), '/usr/bin/false',
       address, 'unused', 'unused', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -700,6 +727,12 @@ async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, 
       assert.equal(await readFile(join(stack, 'cluster-id'), 'utf8'), proposal.clusterId);
       await state();
       assert.ok(!requests.some(k => / tenants\/(?!default\/)/.test(k)), 'eager ordinary tenant load');
+      const unbound = await fetch('http://' + peerListenAddress + '/__coworkerd/databases/a/books/query', {
+        method: 'POST', body: JSON.stringify({ sql: 'SELECT 1' }),
+        headers: { authorization: 'Bearer ' + admin }, signal: AbortSignal.timeout(3000),
+      });
+      assert.equal(unbound.status, 400, 'the peer must reject a name-only SQL request');
+      assert.equal((await unbound.json()).code, 'INVALID_REQUEST');
       for (const tenant of tenants) {
         requests.length = 0;
         const result = await fetch('http://' + address + '/' + tenant + '/app/file.txt',
