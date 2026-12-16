@@ -469,14 +469,29 @@ qualifies again and 7 is still the latest, it can compete for 8. A successful
 open and the authority checks above allow it to proceed. A delayed report
 of an earlier open cannot restore authority after release or replacement.
 
-For example, C queues a proposal for term 8 and its membership epoch
-expires. C registers a higher membership epoch while 7 is still the latest
-term. The queued proposal is refused before dispatch because its epoch
-expired. C's fresh proposal wins 8 and C verifies the open under its new
-lease. Reporting the refusal before or after the verified open can neither
-cancel the fresh attempt's wait nor close 8. The expired epoch has no
-authority. If 8 is then released or replaced by 9, a delayed report of
-the open for 8 cannot enable service again.
+Within a process, keep one tracker per shard across changes of the local
+membership epoch. A new process rebuilds its tracker from the bucket.
+Each takeover outcome carries the local membership epoch of the attempt
+and its candidate term number. Callers pass every outcome to the same
+tracker in arrival order without filtering. The tracker checks the epoch.
+
+In the same decision that expires the local epoch, the tracker fences
+all terms opened or awaited under it. None can enable service afterwards.
+An outcome from another epoch changes no authority. It cannot enable
+service, cancel a current wait, close a term opened under the current
+epoch or consume a term number. Whatever the reporting epoch, the tracker
+keeps verified facts from the bucket. A term seen created, released or
+replaced stays so.
+
+For example, C queues a proposal for 8 and its membership epoch expires
+before dispatch. With 7 still latest, C registers a higher epoch and wins
+8. The old proposal's refusal can arrive before the new wait, during it
+or after C verifies the open. In all three orders C can wait for the
+required answers and serve once it verifies the open.
+
+In the return case in section 6.4, A sees 4 released while B is present
+and declines to compete for 5. A delayed report of the open for 4 cannot
+revive 4. Term 5 remains available.
 
 ### 6.2 Who takes over
 
