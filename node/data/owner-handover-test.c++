@@ -204,6 +204,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
         [&](const ltx::Page& visit) { visit(1, initial); },
         [&](auto bytes) { bucket.files[key(first)] += bytes; });
   }
+  auto sample = [](uint64_t number) { return int64_t(1000 + 7 * number); };
   uint64_t total = 0;
   for (uint64_t n = base + 1; n <= end; ++n) {
     uint32_t size = which == Case::SPLIT && n > base + 2 ? 1024 : 512;
@@ -213,7 +214,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
     frame[3] = frame[7] = 1;
     frame += page;
     total += ownerRecordBytes(frame.size());
-    records.append({db, 0, term, n, pre, post, {1000, size, frame, n == end ? 0 : n}});
+    records.append({db, 0, term, n, pre, post, {sample(n), size, frame, n == end ? 0 : n}});
     pre = post;
   }
 
@@ -301,6 +302,14 @@ void recover(kj::AsyncIoContext& io, Case which) {
       budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
   auto logs = which == Case::SPLIT || which == Case::WINDOW ? 2u : 1u;
   KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == end - base, "lost upload batching");
+  for (auto& [name, bytes]: bucket.files) {
+    if (name == key(cut) || name == key(first)) continue;
+    auto log = std::get<FileKey>(*parseKey(name));
+    auto encoded = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t size) {
+      return bytes.substr(offset, size);
+    }, [](auto, auto) {});
+    KJ_REQUIRE(encoded.header.timestampMs == sample(log.file.end), "resampled retained commit");
+  }
   if (which != Case::RETRY && which != Case::MISMATCH) {
     KJ_REQUIRE(captures == 2 && bucket.reads == 2 * base + logs, "replayed prefix per commit");
   }
