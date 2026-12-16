@@ -677,7 +677,9 @@ void systemSetup(kj::WaitScope& wait) {
       }
       if (k == first && (mode == "confirmed" || mode == "interrupt")) {
         if (mode == "interrupt") o.beforeRead = [](auto) { failStorage("interrupted confirmation"); };
-        failStorage("lost after first manifest");
+        auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost after first manifest"));
+        markWriteOutcomeUnknown(error);
+        kj::throwFatalException(kj::mv(error));
       }
       if (k.starts_with(changesPrefix()) && mode == "postcheck")
         o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
