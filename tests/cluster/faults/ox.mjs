@@ -442,6 +442,7 @@ export async function oxFirstTerm(binary, keys, {
   if (split) assert.ok(logWriter && !closeWriter && !reopen && !pair, 'split the live writer alone');
   if (pair) assert.ok(logWriter && !closeWriter && !reopen, 'two tenants share one active generation');
   if (reopen) {
+    assert.ok(!(reopen.cleared && reopen.blocked), 'isolate the guarded clear from marker recovery');
     assert.ok(logWriter && !closeWriter && Number.isInteger(reopen.fd) &&
       reopen.fd >= 3 && reopen.fd !== processWriter.fd);
     for (const callback of ['start', 'waitForReady', 'dispatch', 'waitForExit'])
@@ -499,7 +500,8 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(logWriter && !introduced);
         await processWriter.waitForReady();
         introduced = true;
-        child.stdin.write(reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
+        child.stdin.write(reopen?.cleared ? 'reopen-clear\n' :
+          reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
           processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' :
           pair ? 'pair\n' : split ? 'split\n' : alarm ? alarm + '\n' : 'ready\n');
         continue;
@@ -620,6 +622,17 @@ export async function oxFirstTerm(binary, keys, {
     await closed.catch(() => {});
   }
 
+  if (reopen?.cleared) {
+    const { DatabaseSync } = await import('node:sqlite');
+    const empty = new DatabaseSync(resolve(imageDirectory, 'opened.sqlite'), { readOnly: true });
+    try {
+      assert.equal(empty.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+      assert.equal(empty.prepare('PRAGMA page_count').get().page_count, 1);
+      assert.equal(empty.prepare('SELECT name FROM sqlite_schema').get(), undefined);
+    } finally {
+      empty.close();
+    }
+  }
   const rows = await oxKeys(keys, await list(), { signal: stop });
   const records = rows.filter(row => row.key.startsWith('do/') || row.key.startsWith('alarm-wake/'));
   // Deletion races may deliberately land an old file in this namespace.

@@ -1089,7 +1089,8 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   std::getline(std::cin, line);
   bool maintenance = line == "namespace";
   bool marker = line == "reopen-blocked";
-  bool reopen = marker || line == "reopen";
+  bool erase = line == "reopen-clear";
+  bool reopen = marker || erase || line == "reopen";
   bool pair = line == "pair";
   bool split = line == "split";
   bool clear = line == "alarm-clear";
@@ -1346,6 +1347,20 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   KJ_REQUIRE(first->payload.alarmDueUnixMs == (clear ? std::optional<uint64_t>(1234) : std::nullopt) &&
       second->payload.alarmDueUnixMs == (setter && !clear ? std::optional<uint64_t>(1234) : std::nullopt),
       "alarm metadata on the wrong journal entry");
+  if (erase) {
+    // A clear is an ordinary WAL commit at the next position. Check
+    // the final page count directly in each retained commit marker.
+    auto pages = [](const CommitFrames& entry) {
+      auto width = size_t(entry.pageSize) + 24;
+      KJ_REQUIRE(entry.frames.size() >= width && !(entry.frames.size() % width));
+      uint32_t n = 0;
+      auto offset = entry.frames.size() - width + 4;
+      for (size_t i = 0; i < 4; ++i) n = n * 256 + uint8_t(entry.frames[offset + i]);
+      return n;
+    };
+    KJ_REQUIRE(pages(first->payload) > 1 && pages(second->payload) == 1 &&
+        first->postChecksum != second->postChecksum, "missing guarded shrink");
+  }
   // Borrow the exact remaining node allowance. These holds account
   // bytes without allocating a record or writing to the fixture.
   auto budget = grant.uploadBudget();
@@ -1361,7 +1376,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     std::getline(std::cin, line);
     auto next = uint32_t(std::stoul(line));
     auto bytes = std::filesystem::file_size(storage.databasePath(stack, 0));
-    KJ_REQUIRE(bytes > 0);
+    KJ_REQUIRE(bytes > 0 && (!erase || bytes == second->payload.pageSize));
     KJ_REQUIRE(channel.launch("durable-8", 8, next, kj::OwnFd(4)) == "3");
     std::cout << "ox-restarting" << std::endl;
     std::getline(std::cin, line);
@@ -1385,6 +1400,8 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
           std::filesystem::file_size(storage.databasePath(stack, 0)) == debris.size());
       KJ_REQUIRE(std::filesystem::remove(storage.databasePath(stack, 0, "-wal-pending")));
     }
+    // Reinstall on the same node. The evicted charge from the first
+    // writer must agree with the recovered size, also after a clear.
     auto read = reserve(object, 8);
     KJ_REQUIRE(read.ready, read.code.c_str(), read.reason.c_str());
     KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) == bytes &&
@@ -1417,6 +1434,12 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
         listing.back().size == logical->endpoint->bytes &&
         image.image->history.boundary()->pageCount == logical->endpoint->pageCount &&
         image.image->history.checksum() == second->postChecksum);
+    if (erase) {
+      KJ_REQUIRE(logical->endpoint->pageCount == 1 &&
+          listing.front().key == key(FileKey{db, {File::SMALL_LOG, 1, 2, term}}) &&
+          image.image->reader()->stat().size == logical->endpoint->pageSize,
+          "clear did not replay to a one-page database");
+    }
     if (split) {
       KJ_REQUIRE(listing.front().key == key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}) &&
           listing.back().key == key(FileKey{db, {File::SMALL_LOG, 2, 2, term}}) &&
