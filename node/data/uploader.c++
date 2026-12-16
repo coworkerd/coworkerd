@@ -643,6 +643,7 @@ struct Uploader::State {
     if (postDeleteRecords) ++postDeleteRecords;
     source.cacheLog(file, std::move(bytes));
     remember(file, size);
+    co_await source.saveCoverage();
   }
 
   kj::Promise<void> small(FileKey file) {
@@ -1059,6 +1060,7 @@ struct Uploader::State {
       }
       files = std::move(directory);
       replan = false;
+      co_await source.saveCoverage();
       // Smaller directories always fit a single victim. Larger ones
       // must also admit every narrowed query before any page is applied.
       if (covers.size() > MAX_PLANNING_RECORDS)
@@ -1256,6 +1258,7 @@ kj::Promise<void> Uploader::State::compact(
   if (paused || deleted) co_return;
   checkLease();
   remember(file, size);
+  co_await source.saveCoverage();
   if (file.file.kind == File::MERGED_LOG) {
     // Keep cache retirement independent of retention and pruning I/O.
     for (const auto& old : inputs)
@@ -1276,6 +1279,9 @@ bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written) const {
   if (s.paused || s.deleted) return false;
   if (s.openingSweep && !s.compacting) return true;
   auto st = s.measure(bytes, committed, written);
+  // This is a timer eligibility check. Explicit publication never moves
+  // the periodic deadline.
+  st.sinceUploadMs = s.policy.intervalMs;
   return (s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st)) != UploadAction::NONE;
 }
 
@@ -1283,30 +1289,36 @@ kj::Promise<void> Uploader::uploadDue(uint64_t committed, std::optional<uint64_t
   auto& s = *state;
   if (s.uploading || committed <= s.plan.through || !s.canAppend()) co_return;
   auto now = s.source.monotonicMs();
-  if (now - std::min(now, s.lastUpload) < s.policy.intervalMs) co_return;
+  if (!scheduledAt && now - std::min(now, s.lastUpload) < s.policy.intervalMs) co_return;
   auto before = s.plan.through;
   FileKey key{s.db, {File::SMALL_LOG, before + 1, committed, s.term}};
   co_await upload(std::move(key), {});
-  // Measure successive timer intervals from dispatch. Otherwise a
-  // slower term lookup this time can suppress the entire next interval.
-  if (scheduledAt && s.plan.through > before) s.lastUpload = std::min(*scheduledAt, s.lastUpload);
 }
 
 kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written,
-    std::optional<uint64_t> scheduledAt) {
+    std::optional<uint64_t> scheduledAt, bool cleanup) {
   auto& s = *state;
-  auto st = s.measure(databaseBytes, committed, written);
+  auto sample = [&] {
+    s.source.resample(databaseBytes, committed, written);
+    auto current = s.measure(databaseBytes, committed, written);
+    if (scheduledAt) current.sinceUploadMs = s.policy.intervalMs;
+    return current;
+  };
+  auto st = sample();
   // At capacity, shrink the published prefix before admitting more logs.
   auto next = [&] { return s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st); };
   if (next() == UploadAction::SMALL_LOG) {
     if (s.uploading) co_return;
     co_await uploadDue(committed, scheduledAt);
-    st = s.measure(databaseBytes, committed, written);
+    st = sample();
   }
-  if (s.openingSweep && !s.compacting && !s.paused && !s.deleted && next() != UploadAction::SNAPSHOT) {
+  // Opening and periodic cleanup share one walk (and one retry). In
+  // particular, a moving gap defers all pruning until the next pass.
+  if ((s.openingSweep || cleanup) && !s.compacting && !s.paused && !s.deleted &&
+      next() != UploadAction::SNAPSHOT) {
     co_await s.sweepOpening();
     if (s.openingSweep) co_return;
-    st = s.measure(databaseBytes, committed, written);
+    st = sample();
   }
   if (s.paused || s.deleted) co_return;
   auto action = next();

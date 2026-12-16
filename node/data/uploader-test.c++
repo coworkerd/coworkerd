@@ -427,6 +427,13 @@ struct Source final: UploadSource {
   std::optional<Term> heldCut;
   bool released = true, prefixConfirmed = true;
   uint64_t uploadedThrough = 0;
+  std::optional<uint64_t> liveBytes;
+  void resample(uint64_t& bytes, uint64_t& committed, uint64_t&) const override {
+    if (liveBytes) {
+      bytes = *liveBytes;
+      committed = history.commits.size();
+    }
+  }
   std::vector<AlarmHint> hints;
   kj::Promise<void>* holdHint = nullptr;
   kj::Promise<void>* holdHintReply = nullptr;
@@ -2945,6 +2952,38 @@ void retiredHints(kj::WaitScope& wait) {
   }
 }
 
+void shrinkDuringListing(kj::WaitScope& wait) {
+  Fixture f;
+  auto& store = f.store;
+  store.pageSizeLimit = 128;
+  std::vector<coworkerd::ListedObject> logs;
+  for (unsigned i = 1; i <= 63; ++i) {
+    f.source.history.add(term, 1, 'a', 1);
+    File log{File::SMALL_LOG, i, i, term};
+    f.uploader.upload({db, log}, {}).wait(wait);
+    store.encodedSizes[name(log)] = i == 63 ? 256 * 1024 : 128 * 1024;
+    logs.push_back(store.metadata(name(log)));
+  }
+  f.uploader.firstOpen(logs, f.read());
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  store.afterPage = [&](auto&) -> kj::Promise<void> {
+    if (store.scan == 1) co_await gate.promise;
+  };
+  f.source.liveBytes = 128 * MiB;
+  auto pass = f.uploader.tick(*f.source.liveBytes, 63, 0);
+  KJ_REQUIRE(!pass.poll(wait) && store.scan == 1);
+  f.source.liveBytes = 4 * MiB;
+  f.source.history.add(term, 1, 'b', 1);
+  f.source.now += policy.intervalMs;
+  f.uploader.uploadDue(64, f.source.now).wait(wait);
+  KJ_REQUIRE(f.source.uploadedThrough == 64 && !store.begins);
+  gate.fulfiller->fulfill();
+  pass.wait(wait);
+  File chosen{File::SNAPSHOT, 1, 64, term};
+  KJ_REQUIRE(f.source.snapshots == 1 && store.begins == 1 && store.objects.contains(name(chosen)),
+      "stale size selected a merge after LIST");
+}
+
 void scheduledSnapshot(kj::WaitScope& wait) {
   auto p = policy;
   p.snapshotFloorBytes = pageSize;
@@ -3402,6 +3441,7 @@ int main() {
   largeFiles(io.waitScope);
   alarmHints(io.waitScope);
   snapshotAlarm(io.waitScope);
+  shrinkDuringListing(io.waitScope);
   scheduledSnapshot(io.waitScope);
   mergeAlarm(io.waitScope);
   retiredHints(io.waitScope);

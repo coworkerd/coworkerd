@@ -29,6 +29,8 @@ struct Store final: HintStore {
   std::function<void()> onMark;
   PartnerFacetReads<Store> reads{*this};
   kj::Promise<void>* hold = nullptr;
+  kj::Promise<void>* holdPut = nullptr;
+  kj::Promise<void>* holdProbe = nullptr;
   kj::Promise<ObjectResponse> get(std::string key) {
     ++marks;
     KJ_REQUIRE(key == facet && checks >= marks);
@@ -54,6 +56,7 @@ struct Store final: HintStore {
     KJ_REQUIRE(bytes == "wal");
     name = std::move(key);
     if (onCreate) onCreate();
+    if (holdPut) co_await *std::exchange(holdPut, nullptr);
     if (unknown || failed) {
       auto error = KJ_EXCEPTION(DISCONNECTED, "lost write");
       if (unknown) markWriteOutcomeUnknown(error);
@@ -65,6 +68,7 @@ struct Store final: HintStore {
     KJ_REQUIRE(key == name);
     ++probes;
     if (onHead) onHead();
+    if (holdProbe) co_await *std::exchange(holdProbe, nullptr);
     co_return present;
   }
   kj::Promise<ObjectListingPage> list(Shard, std::string) override { KJ_UNREACHABLE; }
@@ -80,7 +84,7 @@ struct Store final: HintStore {
   }
 };
 
-void liveCallbacks(kj::WaitScope& wait) {
+void liveCallbacks(kj::WaitScope& wait, bool hintFirst) {
   Store store;
   auto calls = std::make_shared<PartnerPublications>();
   auto hint = kj::newPromiseAndFulfiller<void>();
@@ -94,11 +98,31 @@ void liveCallbacks(kj::WaitScope& wait) {
   store.facet = key(FacetKey{facet.database, true});
   access.check = [&] { ++store.checks; return kj::mv(create.promise); };
   PartnerPublication<Store> child(store.reads, store, facet.database, shard, term, 3, access);
+  auto put = kj::newPromiseAndFulfiller<void>();
+  auto probe = kj::newPromiseAndFulfiller<void>();
+  if (hintFirst) {
+    store.holdPut = &put.promise;
+    store.holdProbe = &probe.promise;
+    store.result = {false, 409};
+    store.present = ListedObject{key(facet), 0, "\"exact\"", 5};
+  }
   auto a = root.ensureHint(due);
   auto b = child.createSmallLog(facet, "wal");
   auto joined = calls->join();
   KJ_REQUIRE(!joined.poll(wait) && !calls->idle(), "missing partner publication");
   create.fulfiller->fulfill();
+  if (hintFirst) {
+    hint.fulfiller->fulfill();
+    a.wait(wait);
+    KJ_REQUIRE(!joined.poll(wait) && !calls->idle() && store.creates == 1, "missed partner PUT");
+    put.fulfiller->fulfill();
+    KJ_REQUIRE(!joined.poll(wait) && !calls->idle() && store.probes == 1, "missed conflict probe");
+    probe.fulfiller->fulfill();
+    b.wait(wait);
+    joined.wait(wait);
+    KJ_REQUIRE(calls->idle());
+    return;
+  }
   b.wait(wait);
   KJ_REQUIRE(!joined.poll(wait) && !calls->idle() && store.creates == 1, "missed partner hint");
   hint.fulfiller->fulfill();
@@ -314,7 +338,8 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   boundaries(wait);
-  liveCallbacks(wait);
+  liveCallbacks(wait, false);
+  liveCallbacks(wait, true);
   authority(wait);
   deletedFacet(wait);
   overlapping(wait);

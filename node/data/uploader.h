@@ -87,6 +87,9 @@ public:
   // including new contiguous files found by a completed snapshot listing.
   // A late completion cannot confirm commits for a replaced owner.
   virtual void published(const FileKey&) = 0;
+  // A live owner can advance (or shrink) during any store request.
+  virtual void resample(uint64_t& bytes, uint64_t& committed, uint64_t& written) const {}
+  virtual kj::Promise<void> saveCoverage() { return kj::READY_NOW; }
   // Require positive evidence of expiry and inactivity for this exact id.
   virtual bool abandoned(const MultipartCandidate&) const = 0;
 };
@@ -161,7 +164,7 @@ public:
   // A second merge combines accumulated merged logs under the log1- prefix.
   bool due(uint64_t databaseBytes, uint64_t committedThrough, uint64_t lastWriteMonotonicMs) const;
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
-      uint64_t lastWriteMonotonicMs, std::optional<uint64_t> scheduledAt = {});
+      uint64_t lastWriteMonotonicMs, std::optional<uint64_t> scheduledAt = {}, bool cleanup = false);
   // A late snapshot, listing or cleanup must not block the next log.
   kj::Promise<void> uploadDue(uint64_t committedThrough, std::optional<uint64_t> scheduledAt = {});
   // Refresh the directory even when no further writes trigger compaction.

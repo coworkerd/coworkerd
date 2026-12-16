@@ -5,6 +5,8 @@
 #include "facet-registry.h"
 #include "replay-job.h"
 
+#include <deque>
+
 namespace coworkerd::data {
 
 // A registration check returns no binding during a retry. The immutable
@@ -105,10 +107,10 @@ class OwnerPublication final: public UploadSource {
 public:
   OwnerPublication(Database db, TermRecord record, std::optional<FacetName> name,
       const RecoveredDatabase& recovered, ShardOpenings& holder, OwnerLog& log, OwnerIO& io,
-      PublicationHooks hooks, std::function<void(const FileKey&, uint64_t)> accepted = {})
+      PublicationHooks hooks)
       : db(std::move(db)), term{WRITE_GENERATION, record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
-        through(recovered.through), end{recovered.pageSize, recovered.checksum}, accepted(std::move(accepted)) {
+        through(recovered.through), end{recovered.pageSize, recovered.checksum} {
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
 
@@ -145,12 +147,41 @@ public:
       if (last > through)
         co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
     }
+    co_await saveCoverage();
     KJ_REQUIRE(through == last && log.drained(), "incomplete owner drain");
   }
 
   uint64_t monotonicMs() const override { return io.monotonicMs(); }
   OwnerLog::Publication publication() const { return log.publication(); }
+  void resample(uint64_t& bytes, uint64_t& committed, uint64_t& written) const override {
+    auto state = publication();
+    bytes = state.databaseBytes;
+    committed = state.released;
+    written = state.lastWriteMs;
+  }
   bool ready() const { return prefixInBucket(db, term, through); }
+  // An idle reopened facet has no flush to initiate this verification.
+  kj::Promise<bool> ensureReady() {
+    if (name && cutAnswered(db, term) && !registered()) co_await io.ensureFacet(db, term);
+    co_return ready();
+  }
+
+  using Persist = std::function<kj::Promise<void>(const FileKey&, uint64_t)>;
+  void persistWith(Persist persist) { this->persist = std::move(persist); }
+  kj::Promise<void> saveCoverage() override {
+    // Keep the answer and all its charges until the file worker has
+    // synced both names. A concurrent publisher appends behind this one.
+    if (saving) co_return;
+    saving = true;
+    KJ_DEFER(saving = false);
+    while (!pending.empty()) {
+      auto& [file, previous] = pending.front();
+      co_await persist(file, previous);
+      KJ_REQUIRE(leaseValid(term), "lost owner during coverage sync");
+      log.uploaded(file);
+      pending.pop_front();
+    }
+  }
   bool cleanupEnabled() const { return bool(hooks.abandoned); }
   kj::Promise<bool> current() { return latest(term); }
   bool cutAnswered(const Database& scope, Term epoch) const override {
@@ -251,9 +282,9 @@ public:
       // flushed WAL position, which may be several commits ahead.
       next = {last.front().payload.pageSize, last.front().postChecksum};
     }
-    log.uploaded(file);
+    if (persist) pending.emplace_back(file, through);
+    else log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
-    if (accepted) accepted(file, through);
     end = next;
     through = f.end;
   }
@@ -276,7 +307,9 @@ private:
     uint64_t checksum;
   };
   ChainEnd end;
-  std::function<void(const FileKey&, uint64_t)> accepted;
+  Persist persist;
+  bool saving = false;
+  std::deque<std::pair<FileKey, uint64_t>> pending;
   bool opened = false;
 
   bool registered() const {

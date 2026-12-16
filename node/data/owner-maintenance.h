@@ -13,9 +13,8 @@ class OwnerMaintenance final: private kj::TaskSet::ErrorHandler {
 public:
   using Report = std::function<void(kj::Exception&&)>;
 
-  OwnerMaintenance(OwnerPublication& source, Uploader& writer, UploadPolicy policy,
-      std::function<kj::Promise<void>()> save)
-      : source(source), writer(writer), policy(policy), save(std::move(save)) {}
+  OwnerMaintenance(OwnerPublication& source, Uploader& writer, UploadPolicy policy)
+      : source(source), writer(writer), policy(policy) {}
   KJ_DISALLOW_COPY_AND_MOVE(OwnerMaintenance);
 
   OwnerMaintenance& start(kj::Timer& timer, Report report) {
@@ -60,7 +59,6 @@ private:
   OwnerPublication& source;
   Uploader& writer;
   UploadPolicy policy;
-  std::function<kj::Promise<void>()> save;
   Report report;
   uint64_t cleaned = 0;
   bool stopped = false, maintaining = false, uploading = false;
@@ -93,8 +91,9 @@ private:
     busy = true;
     KJ_DEFER(busy = false);
     auto started = source.monotonicMs();
-    co_await save();
-    if (stopped || !source.ready()) co_return;
+    co_await source.saveCoverage();
+    if (stopped) co_return;
+    if (!co_await source.ensureReady() || stopped) co_return;
     auto state = source.publication();
     bool cleanup = !smallOnly &&
         started - std::min(started, cleaned) >= std::max(policy.intervalMs, policy.idleMs);
@@ -105,17 +104,15 @@ private:
     if (smallOnly) {
       co_await writer.uploadDue(state.released, started);
     } else {
-      co_await writer.tick(state.databaseBytes, state.released, state.lastWriteMs, started);
+      co_await writer.tick(state.databaseBytes, state.released, state.lastWriteMs, started, cleanup);
     }
-    co_await save();
+    co_await source.saveCoverage();
     if (!cleanup || stopped || !source.ready()) co_return;
 
     // Revisit aged replacements and late partner objects even on an
     // idle stream. A monotonic deadline starts a pass. Only the store
     // timestamps in a fresh listing can establish retention or expiry.
-    co_await writer.sweep();
-    co_await save();
-    if (!stopped && source.ready() && source.cleanupEnabled()) co_await writer.expire();
+    if (source.cleanupEnabled()) co_await writer.expire();
     cleaned = started;
   }
 };

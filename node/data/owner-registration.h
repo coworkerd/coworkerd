@@ -48,6 +48,19 @@ public:
 
   kj::Promise<void> ensureFacet(Database requested, Term epoch) override {
     KJ_REQUIRE(requested == db && epoch == term && name.has_value() && current());
+    auto pending = checking.lock();
+    if (!pending) {
+      pending = std::make_shared<kj::ForkedPromise<void>>(verifyFacet().fork());
+      checking = pending;
+    }
+    co_await pending->addBranch();
+  }
+
+private:
+  // Only callers own the check. Cancelling one branch does not invalidate
+  // a concurrent flush, and the next independent check reads fresh proof.
+  std::weak_ptr<kj::ForkedPromise<void>> checking;
+  kj::Promise<void> verifyFacet() {
     verified = false;
     auto cut = holder.answeredCut(db);
     KJ_REQUIRE(cut.has_value(), "facet without an answered cut");
@@ -95,6 +108,7 @@ public:
     verified = true;
   }
 
+public:
   uint64_t checksumAt(uint64_t through) const {
     KJ_REQUIRE(through && through == flushed);
     return checksum;
