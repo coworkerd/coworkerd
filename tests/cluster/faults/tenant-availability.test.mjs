@@ -7,7 +7,7 @@ import { checkTenantOutage } from './tenant-availability.mjs';
 
 // Use real HTTP for the client and a controlled status reader and storage
 // process. Neither paused request gets a response until both arrive.
-async function exercise(fault) {
+async function exercise(fault, priorFailures = 0) {
   let phase = 'ready', loaded = false;
   let warmAfterRecovery = false;
   // A pending sample describes the previous poll. Residency is current.
@@ -112,6 +112,7 @@ async function exercise(fault) {
       if (down && fault === 'missing-error') delete deployment.watchLastError;
       if (stale && fault === 'recovery-watch') deployment.watchLastError = '';
       if (stale && fault === 'uncleared') deployment.watchConnected = true;
+      deployment.pollFailures += priorFailures;
       return { server, deployment };
     },
   };
@@ -215,6 +216,12 @@ test('wait for the failure count, error and recovery independently', async () =>
     const calls = await exercise(fault);
     assert.deepEqual(calls.filter(([at]) => at === 'before-poll'), [], fault);
   }
+});
+
+test('a disconnected watch with five past failures must wait for the sixth', async () => {
+  // The first paused sample already reports the error, but the count is still five.
+  const calls = await exercise('count', 5);
+  assert.deepEqual(calls.filter(([at]) => at === 'before-poll'), []);
 });
 
 test('a successful poll returned after the fixture deadline is too late', async () => {
