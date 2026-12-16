@@ -158,8 +158,12 @@ ConditionalEdit removeWorkers(std::string tenant, std::set<std::string> names, u
     }
     for (const auto& name: names) {
       auto w = findWorker(m, name);
-      if (!w || (!w->active && (role != state::MemberFeatures::TOOL || w->routes.empty())))
-        reject(refusal, missingWorker(workerFullId(tenant, name)));
+      if (w && w->active) continue;
+      if (w && role == state::MemberFeatures::TOOL && !w->routes.empty()) continue;
+      // Only a tenant DELETE releases an empty name. Active bindings still protect it.
+      if (w && role == state::MemberFeatures::CONTROL_PLANE && w->versions.empty() &&
+          w->secrets.empty() && w->namespaces.empty()) continue;
+      reject(refusal, missingWorker(workerFullId(tenant, name)));
     }
     for (auto& [name, w]: m.workers) {
       if (!w.active || names.contains(name)) continue;
@@ -172,6 +176,10 @@ ConditionalEdit removeWorkers(std::string tenant, std::set<std::string> names, u
     Revision edit{m};
     for (const auto& name: names) {
       auto& worker = edit.manifest.workers.at(name);
+      if (!worker.active && role == state::MemberFeatures::CONTROL_PLANE) {
+        edit.manifest.workers.erase(name);
+        continue;
+      }
       worker.active.reset();
       worker.routes.clear();
     }
