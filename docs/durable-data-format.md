@@ -158,11 +158,13 @@ A disconnect after dispatch leaves the winning term's list and count intact.
 
 - A write that will be refused is refused before it commits: over quota, object too large, commit too large. A refused request has certainly not written.
 - A commit is first written on the owner's own disk.
-- The owner samples its wall clock once per commit, when it settles that
-  commit locally. If the settlement notice was lost, sample when recovery
-  first verifies the commit. The sample precedes confirmation. Flush it with
-  the owner's record before sending that record to a partner or to the
-  bucket. Keep the time unchanged on every retry and upload.
+- The owner samples its wall clock once at local settlement or, if the notice
+  was lost, when recovery first verifies the commit. The first durable owner
+  record fixes the commit's time. If a crash loses the sample before that
+  flush, recovery may take a new sample only if it verifies the commit and
+  proves that nothing left the owner. Never resample if exposure is possible.
+  Flush the sample with the record before confirmation or any send to a
+  partner or the bucket. Keep the time unchanged on every retry and upload.
   A restarted owner reads it from the surviving record. A successor takes
   it with the record it recovers.
 
@@ -290,7 +292,7 @@ database of this object. The check needs no scan of other objects.
 | Rule | When | What |
 | --- | --- | --- |
 | Upload | Every 30 seconds | For every database written in that time, the new commits become one small log, or several when they do not fit one request. Databases not written get none |
-| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from its local copies, uploads it and prunes eligible files under sections 5 and 10 |
+| Merge | Replay selects at least 64 small logs or at least 32 MiB of small logs | Unless a snapshot is due, the owner builds one merged log from the selected inputs (section 4.4), uploads it and prunes eligible files under sections 5 and 10 |
 | Snapshot | The logs not covered by a snapshot reach max(database size, 4 MiB) | The owner uploads a new snapshot and prunes eligible files under sections 5 and 10 |
 
 - If a snapshot and a merge are both due, take the snapshot first.
@@ -327,7 +329,7 @@ database of this object. The check needs no scan of other objects.
 - The snapshot threshold measures replay bytes. It places no limit on the number of names or cut and snapshot terms in the directory. Retention and late arrivals can leave many names even with an empty replay tail. Deletion follows sections 5 and 10.
 - A sender that still has the encoded small log in the same term may retry its conditional PUT with the same range, name and bytes. Even in one term, the owner may upload 64 and 65 separately while a partner's first PUT of [64,65] is still in flight. That log can arrive after merges [1,64] and [65,128]. Section 10 applies even then. It also applies to a late log from an earlier term if the log survives the cuts and snapshots in section 3.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
-- The owner keeps each database's unmerged small logs in memory. It lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
+- The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
 - The snapshot rule bounds the total upload: when a snapshot is written, at least as many bytes of logs as the database is large were uploaded since the last one.
 - After a database goes idle, the owner merges the remaining logs or writes
@@ -405,7 +407,12 @@ For clients there are two kinds of failure, with different errors: refused befor
 
 ### 4.4 Local copies
 
-The owner keeps a local copy of each uploaded small log until the next merge or snapshot; a merge reads these, not the bucket. The copies count against the node's existing disk budget; under pressure they are dropped before database files are evicted, and a merge fetches what is missing from the bucket.
+A node that may run the next merge can cache its uploaded small logs until
+that merge or snapshot, even across a failed release. On confirmed release
+the former owner drops all such copies. Cached logs count against the node's
+disk budget. Under pressure, evict them before database files. A merge fetches
+missing inputs from the bucket and checks every input against the chain,
+including cached copies.
 
 ## 5. Deleting
 
@@ -734,8 +741,11 @@ restarts before that update is durable, it may revisit the upload.
 Proof that the same record is already in the bucket settles it without
 another PUT.
 
-When answering `finish`, complete the uploads before the first answer
-page. For a deleted namespace apply section 10 instead, without a vote.
+Before the first `finish` page the refusal must be durable. For each record
+the partner must also prove publication or complete the required settlement.
+It need not wait for local trim or its reply. Keep frames until coverage is durable
+and revisit them on restart if necessary. Local settlement supplies no vote.
+For a deleted namespace apply section 10.
 
 For example, after an owner restart the successor gets enough answers
 from T's other partners to open U without P. U's cut supersedes a record
@@ -984,11 +994,16 @@ transition whenever they encounter it.
   byte length from the listing that selected it. A missing value is a
   storage error before replay. HEAD must agree with both and cannot fill
   an omission. A different length under one validator is a storage error.
-  Pin each range to that validator with `If-Match`. Each file key gets
-  one restart per attempt. On the first validator change, discard the file's
-  staged bytes, obtain fresh evidence and read it again from byte zero.
+  Pin each range to that validator with `If-Match`. For required reads,
+  each file key gets one restart per attempt. On the first validator change,
+  discard the file's staged bytes, obtain fresh evidence and read it again
+  from byte zero.
   A second change of the same key ends the attempt with empty staging
   and no publication. Never mix versions of a file.
+
+  For an optional check of a local receipt, the first validator change
+  ends the check as a cache miss. Discard the staged bytes, leave the
+  logical receipt unchanged and grant no credit.
 
   Keep each key's count through replay under the same answered cut, through
   a restore lookup and within a merge pass. A later independent attempt
@@ -1180,7 +1195,9 @@ Local files; the protocol and the tail log between owner and partners, which onl
   For example, SQLite publishes a single commit at 10. The owner settles it
   at 30, or the notice is lost and recovery first verifies it at 30. In
   either order a restore at 20 excludes the commit and one at 30 includes
-  it, given a retained one-commit log.
+  it, given a retained one-commit log. The same holds if a sample at 10
+  was lost before flush and recovery first records 30 after proving the
+  commit stayed local. Recovery may instead discard that unconfirmed tail.
   After checking the complete history, admit snapshots
   and logs whose last commit time is at or before the requested time. Select the
   highest eligible end by commit number and require an unbroken replay to it under

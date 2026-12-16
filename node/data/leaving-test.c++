@@ -91,7 +91,7 @@ struct SharedBucket {
   std::map<std::tuple<std::string, uint32_t, uint64_t>, Start> starts;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> releases;
   std::map<std::string, uint64_t> restartDeadlines;
-  std::set<std::string> retiredNodes;
+  std::set<std::string> retiredNodes, seenRetirements;
   std::set<std::string> deletedNamespaces;
   std::set<std::string> uploadedCommits;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> publishedHints;
@@ -965,13 +965,17 @@ public:
     co_return inserted ? Creation::MATCH : Creation::CONFLICT;
   }
 
-  kj::Promise<Start> createStart(Shard s, uint64_t term, Start desired) override {
+  kj::Promise<std::optional<Start>> createStart(
+      Shard s, uint64_t term, Start desired, CheckOpen checkOpen = {}) override {
     ++createStartCalls;
     timeline.push_back("createStart:" + std::to_string(term));
     if (holdCreateStart) {
       auto paf = kj::newPromiseAndFulfiller<void>();
       heldCreateStarts.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
+    }
+    if (!bucket.starts.contains({s.namespaceId, s.number, term}) && checkOpen && !checkOpen()) {
+      co_return std::nullopt;
     }
     const Start winner = bucket.createStartOnce(s, term, desired);
     if (onAfterCreateStart) onAfterCreateStart();
@@ -1025,7 +1029,12 @@ public:
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
-    co_return bucket.retiredNodes.contains(nodeId);
+    if (!bucket.retiredNodes.contains(nodeId)) co_return false;
+    bucket.seenRetirements.insert(nodeId);
+    co_return true;
+  }
+  bool retirementSeen(const std::string& nodeId) const override {
+    return bucket.seenRetirements.contains(nodeId);
   }
 };
 
@@ -1660,7 +1669,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   //    (b2b) Item 30 exact scenario: A confirms an alarm through partner B and crashes!
   //          B performs permanent departure: leaving.c++ MUST publish partner due-now hints
   //          BEFORE uploading partner logs (and fail retirement if partner hint publish fails!),
-  //          then retire -> successor C sees retired B (empty answer), opens term 2 without
+  //          then retire -> successor C sees retired B (no partners left), opens term 2 without
   //          writing a takeover hint, and STILL finds B's partner due-now hint to wake the cold object!
   {
     SharedBucket bucket;
@@ -1691,7 +1700,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     KJ_REQUIRE(bucket.publishedPartnerHints.contains({NS_A, 1, 1, "cold-alarm-obj"}),
         "retired partner B must have published partner due-now hint before uploading/retiring (§11)");
 
-    // Successor C takes over: sees B retired (empty answer), opens term 2 with NO successor hint,
+    // Successor C takes over: sees B retired (no partners left), opens term 2 with NO successor hint,
     // and wakes cold-alarm-obj strictly from B's partner due-now hint in bucket.publishedPartnerHints!
     const auto term2OfC = makeTerm(SHARD_1, 2, NODE_C, {}, 0, "nonce-c2", 1);
     KJ_REQUIRE(bucket.createTermOnce(term2OfC));
