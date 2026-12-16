@@ -481,8 +481,23 @@ remaining whole-node performance gates by themselves.
 
 ### Static assets
 
-The accepting loop routes and writes public ingress, Service Binding and
-`ASSETS` responses using the pinned Worker version. One package I/O owner
+For a bucket deployment, CONTROL resolves the hostname and path, checks the
+Worker and its bindings, and admits the verified tenant package. An
+`ASSETS` call identifies the caller by its loader manifest. The node also
+checks the stored package pin on that same caller's live lease.
+
+For public path routes without an outbound policy, CONTROL shares the
+admitted asset readers with the accepting loops. Each resident path tenant
+retains at most one hostname proof and one reader per admitted asset Worker.
+An accepting loop compares the path tenant and the system tenant under the
+normal route rule. A cached hostname miss keeps its original expiry and
+loses authority as soon as the catalog drops it. Replacing or withdrawing
+either tenant invalidates the selection. A stopped bucket admits no new
+asset reads. A hit uses the selected package and verifies the file bytes on
+the accepting loop. Worker fallbacks and requests without a current proof
+go through CONTROL.
+
+For a file deployment, one package I/O owner
 maintains the verified manifest cache and shares its immutable indexes across
 loops. That owner also runs package/code prefetch, module reads and cache disk
 I/O, so an asset wait or disk read does not hold up an accepting loop.

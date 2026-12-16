@@ -15892,7 +15892,8 @@ int run(Launch launch) {
       std::move(listenPlan), forwardingCount, server.placementConfig().ingressKeepalive, invocationSockets,
       runtime.invocationMemoryBudget(), &bindingRpc, bindingLoopAddresses, std::move(peerConfig),
       environmentUnsigned("COWORKERD_FORWARDING_HEADER_FOR_TEST", 0, 1) == 1,
-      coworkerd::ForwardingAssetConfig{server.assetReader(), server.assetStatistics(), server.assetTtlMs()},
+      coworkerd::ForwardingAssetConfig{server.assetReader(), server.assetStatistics(), server.assetTtlMs(),
+          deployment ? &deployment->catalog().residentAssets() : nullptr},
       server.webSockets().frameBudget());
   peerForwarder.setExtraMessageCounts([&forwarding]() {
     return std::pair{forwarding->peerMessagesSent(), forwarding->peerMessagesReceived()};

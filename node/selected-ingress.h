@@ -371,8 +371,8 @@ public:
   // Fixed before listener threads start. Compatibility-only owners keep their
   // existing pipelined path and do not reserve unused grant-return records.
   virtual bool usesNativeIngressPreparation() const { return false; }
-  // A catalog owner must prepare a result for every public request. No
-  // published route or accepting-loop asset lookup precedes that decision.
+  // Never use file routing for catalog ingress. Only a still-valid asset
+  // publication from the catalog itself can answer before CONTROL.
   virtual bool selectsIngressOnControl() const { return false; }
   // CONTROL only. nullopt means no admission/preparation side effects: the
   // caller may use the returned compatibility HTTP service exactly once.

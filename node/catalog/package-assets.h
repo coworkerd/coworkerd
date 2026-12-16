@@ -29,6 +29,10 @@ public:
     index = std::move(result);
   }
 
+  bool answers(const VersionDefinition& version, const std::string& path, bool navigate) const {
+    return index && routeAsset(version, *index, path, navigate).target != AssetRoute::Target::WORKER;
+  }
+
   kj::Promise<AssetIndexRead> readAssetIndex(std::string hash, double) override {
     if (hash != package) co_return AssetIndexRead{nullptr, "unselected package"};
     if (!index) co_return AssetIndexRead{nullptr, "missing selected package"};

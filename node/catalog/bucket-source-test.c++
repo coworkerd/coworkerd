@@ -2441,6 +2441,32 @@ void gatewayHandoff(kj::WaitScope& wait) {
   released();
 }
 
+void residentAssetAdmission(kj::WaitScope& wait) {
+  Node n(wait);
+  n.contents.assets = {{"/a/file", n.asset.key.hash, "text/plain", n.asset.bytes.size()}};
+  n.add("site", "two", package("a", n.contents), true);
+  n.tenant.workers.at("site").routes = {{"*", "/a"}};
+  n.store.publish(n.tenant);
+  Gateway gateway(n);
+  const auto& assets = n.live.residentAssets();
+  const char* host = "unclaimed.test";
+  check(!assets.select(host, "/a/file", 0), "cold asset escaped tenant admission");
+  auto first = gateway.fetch(kj::HttpMethod::GET, "/a/file", host).wait(wait);
+  auto selected = assets.select(host, "/a/file", 99);
+  check(first.status == 200 && first.bytes == n.asset.bytes && selected &&
+      selected->reader->answers(*selected->version, "/a/file", false) &&
+      !selected->reader->answers(*selected->version, "/a/miss", false) &&
+      !assets.select("other.test", "/a/file", 99) && !assets.select(host, "/a/file", 100),
+      "resident asset lost its package, Worker fallback or hostname expiry");
+  n.feed.records[key(ChangeKey{n.feed.a, 2})].claimedHostnames = {host};
+  n.live.poll(8, false, false).wait(wait);
+  check(!assets.select(host, "/a/file", 1), "claim announcement retained a path asset");
+  gateway.fetch(kj::HttpMethod::GET, "/a/file", "entry.test").wait(wait);
+  check(assets.select("entry.test", "/a/file", 1).has_value(), "default host asset was not admitted");
+  n.bucket.stop();
+  check(!assets.select("entry.test", "/a/file", 1), "fenced node admitted a new asset request");
+}
+
 void httpAdmission(kj::WaitScope& wait) {
   Node n(wait, {2, 8, 100, 32, 2500, 10});
   n.add("child", "child-v1", package("a", {{{"main.js", "esm", n.script.key.hash, n.script.bytes.size()}}, {}}));
@@ -4375,6 +4401,7 @@ int main(int argc, char** argv) {
   openCatalog(wait);
   interruptedFallback(wait);
   gatewayHandoff(wait);
+  residentAssetAdmission(wait);
   httpAdmission(wait);
   workerSources(wait);
   peerSources(wait);
