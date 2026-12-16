@@ -22,7 +22,7 @@ std::string databasePrefix(const Database& db) {
 
 std::string fileName(const File& f) {
   auto prior = f.previousCut.value_or(Term{});
-  // cut, log/0, log/1, snapshot. Keep every numeric field fixed-width.
+  // cut-, log0-, log1-, snapshot-. Keep every numeric field fixed-width.
   constexpr std::array kinds{'s', 'm', 'l', 'c'};
   return std::format("{}{:016x}{:016x}{:08x}{:016x}{:08x}{:016x}", kinds.at(f.kind),
       f.start, f.end, f.term.generation, f.term.number, prior.generation, prior.number);
