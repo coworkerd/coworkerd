@@ -1,6 +1,7 @@
 #include "bucket-writer.h"
 #include "bucket-test-support.h"
 #include "registration-response.h"
+#include "../../node/catalog/bucket-reader.h"
 
 template class coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
 template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::getTenant(
@@ -593,6 +594,95 @@ void recheck(kj::WaitScope& wait) {
   }
 }
 
+void systemSetup(kj::WaitScope& wait) {
+  struct Reservation final: integration::SetupExclusion<Objects> {
+    explicit Reservation(Objects& owner): owner(owner) {}
+    Objects& owner;
+    bool heldFor(const Objects& target) const override { return &owner == &target; }
+  };
+  const auto id = key(TenantIdKey{"default", false});
+  const auto first = key(ManifestKey{"default", 1});
+  const auto hint = key(ManifestKey{"default", {}});
+  for (const std::string mode: {"fresh", "resume", "lost", "absent", "unreadable", "failed", "api", "marker",
+      "fence", "taken", "marked", "confirmed", "interrupt", "postcheck"}) {
+    Objects o(MemberFeatures::TOOL);
+    Reservation reserved(o);
+    integration::SetupStore<Objects> setup(o, reserved);
+    check(!integration::setup(setup, o.local).wait(wait) && o.data.size() == 1 && o.data.contains(markerName),
+        "setup must write only the marker");
+    auto member = o.local;
+    if (mode == "api") member.role = MemberFeatures::CONTROL_PLANE;
+    Writer init(o, o.marker, member, options(o));
+    init.check().wait(wait);
+    if (mode == "resume") o.data[id] = encodeRegistration(TenantRegistration{"default", 37});
+    if (mode == "marked") o.data[key(TenantIdKey{"default", true})] =
+        encodeDeletion(TenantDeletion{"default", 50});
+    if (mode == "marker") o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
+    o.afterCreate = [&](auto k) {
+      if (k == id) {
+        if (mode == "fence") o.writerAllowed = false;
+        if (mode == "absent") o.data.erase(k);
+        if (mode == "unreadable") o.beforeRead = [](auto) { failStorage("cannot inspect reservation"); };
+        if (mode == "lost" || mode == "absent" || mode == "unreadable" || mode == "failed") {
+          auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("reservation failed"));
+          if (mode != "failed") markWriteOutcomeUnknown(error);
+          kj::throwFatalException(kj::mv(error));
+        }
+      }
+      if (k == first && (mode == "confirmed" || mode == "interrupt")) {
+        if (mode == "interrupt") o.beforeRead = [](auto) { failStorage("interrupted confirmation"); };
+        failStorage("lost after first manifest");
+      }
+      if (k.starts_with(changesPrefix()) && mode == "postcheck")
+        o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
+    };
+    o.beforeCreate = [&](auto k) {
+      if (mode == "taken" && k == first) seed(o, "default");
+    };
+    if (mode == "fresh" || mode == "resume" || mode == "lost" || mode == "confirmed") {
+      init.initializeSystemTenant().wait(wait);
+      auto head = catalog::BucketReader<Objects>(o, ManifestLimits{}.encodedBytes).read("default").wait(wait);
+      auto registration = decodeTenantRegistration(o.data.at(id));
+      check(head && registration && head->revision == 1 && head->status == "active" &&
+          head->createdAtUnixMs == registration->createdUnixMs && head->updatedAtUnixMs &&
+          head->deletion == "null" && head->workers.empty() && head->hostnames.empty() &&
+          !head->outbound && !head->privateNetwork && head->databases.empty(), "invalid system tenant");
+      auto notice = key(ChangeKey{head->writer, 1});
+      auto published = decodeChange(o.data.at(notice));
+      check(o.data.size() == 5 && o.data.contains(first) && decodeCurrentHint(CurrentHint::TENANT, o.data.at(hint)) == 1 &&
+          published && published->revisions == Cursor{{"default", 1}}, "missing system publication");
+      check(o.count("write " + id) == (mode == "resume" ? 0 : 1) && o.count("write " + first) == 1,
+          "repeated reservation or first manifest");
+      auto edit = init.publish("default", update).wait(wait);
+      auto saved = o.data;
+      Writer restart(o, o.marker, member, options(o));
+      restart.check().wait(wait);
+      restart.initializeSystemTenant().wait(wait);
+      check(o.data == saved && edit.manifest.note == "updated" && o.count("write " + id) <= 1,
+          "setup changed a deployed system tenant");
+      continue;
+    }
+    auto failure = kj::runCatchingExceptions([&] { init.initializeSystemTenant().wait(wait); });
+    KJ_REQUIRE(failure != kj::none, "expected system setup failure", mode.c_str());
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    if (mode == "interrupt") {
+      auto attempt = tenantWriteAttempt(error);
+      check(attempt && attempt->tenantId == "default" && attempt->revision == 1 && isWriteOutcomeUnknown(error),
+          "lost first revision identity");
+    }
+    if (mode == "absent" || mode == "unreadable")
+      check(isWriteOutcomeUnknown(error), "lost reservation uncertainty");
+    if (mode == "taken" || mode == "interrupt" || mode == "postcheck") {
+      check(o.data.contains(first) && o.count("write " + first) == 1 &&
+          !o.data.contains(key(ManifestKey{"default", 2})), "rewrote the winner");
+      if (mode != "postcheck") check(!o.data.contains(hint), "announced unconfirmed initialization");
+    } else {
+      check(!o.data.contains(first), "unverified system tenant");
+      if (mode == "api" || mode == "marker" || mode == "marked") check(!o.data.contains(id), "unauthorized reservation");
+    }
+  }
+}
+
 void admission(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   seed(o, "default");
@@ -639,6 +729,7 @@ int main() try {
   interruptions(wait);
   recheck(wait);
   admission(wait);
+  systemSetup(wait);
   return 0;
 } catch (const kj::Exception& e) {
   std::cerr << e.getDescription().cStr() << '\n';

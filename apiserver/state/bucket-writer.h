@@ -69,6 +69,51 @@ public:
     co_return std::move(result);
   }
 
+  // Second phase of tool init after setup or a read-only check of the
+  // original proposal. A node needs an active default at its first read.
+  // Ordinary creation continues to reject this reserved id for both roles.
+  kj::Promise<void> initializeSystemTenant() {
+    KJ_REQUIRE(local.role == state::MemberFeatures::TOOL, "only the tool initializes default");
+    auto current = co_await read(DEFAULT_TENANT);
+    if (!current) {
+      const auto now = nowUnixMs();
+      BucketRegistry<Objects> registry(reader.names, markers, expected, local, now);
+      KJ_REQUIRE(!(co_await registry.deleted(DEFAULT_TENANT)), "system tenant marked deleted");
+      auto registration = co_await registry.registration(DEFAULT_TENANT);
+      if (!registration) {
+        std::optional<kj::Exception> uncertain;
+        try {
+          co_await registry.registerOnce({DEFAULT_TENANT, now});
+        } catch (const kj::Exception& error) {
+          if (!isWriteOutcomeUnknown(error)) throw;
+          uncertain.emplace(error.clone());
+        }
+        // A conflict may be an in-flight create. The exact registration
+        // must exist before even a resumed setup can use revision one.
+        try {
+          registration = co_await registry.registration(DEFAULT_TENANT);
+        } catch (kj::Exception& error) {
+          if (uncertain) markWriteOutcomeUnknown(error);
+          throw;
+        }
+        if (!registration && uncertain) kj::throwFatalException(kj::mv(*uncertain));
+        requireStorage(registration.has_value(), "unconfirmed system tenant registration");
+      }
+      co_await publish(DEFAULT_TENANT, [&](const state::Manifest& base) -> Revision {
+        // No edit, claim repair or notice on behalf of a competing winner.
+        if (base.revision) failConflict("system tenant initialized concurrently");
+        Revision edit{base};
+        edit.manifest.status = "active";
+        edit.manifest.createdAtUnixMs = registration->createdUnixMs;
+        edit.manifest.updatedAtUnixMs = now;
+        edit.manifest.deletion = "null";
+        return edit;
+      });
+      current = co_await read(DEFAULT_TENANT);
+    }
+    requireStorage(current && current->status == "active", "system tenant not active");
+  }
+
   kj::Promise<RegistrationResult> create(TenantRegistrationRequest request) {
     auto stream = take();
     std::set<std::string> seen;
