@@ -540,13 +540,17 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   auto key = databasePrefix(expected->db());
   auto& writer = *streams.at(key);
   KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
-      writer.child.expired() && !writer.requests && writer.leased(), "owner still bound or unavailable");
+      writer.child.expired() && !writer.requests && writer.relays.use_count() == 1 &&
+      writer.leased(), "owner still bound or unavailable");
   if (writer.retired) co_return *writer.retired;
   writer.draining = true;
   KJ_DEFER(writer.draining = false);
   writer.stream->stop();
-  KJ_REQUIRE(writer.writes->empty() && !writer.writes->fenced(),
-      "writer needs exclusive reconciliation");
+  co_await settleWriterExit(*writer.writes, writer.skippedGrant, [&] {
+    return writer.opening == expected && writer.leased() && writer.child.expired() &&
+        !writer.requests && !writer.checkpoint->saving;
+  });
+  KJ_REQUIRE(writer.leased() && !writer.checkpoint->saving, "expired writer settlement");
   co_await writer.stream->drain();
   KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
   co_await writer.receipts->drain();
@@ -562,28 +566,40 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
 // refer to the slot. Validate every old writer before detaching any.
 // Confirmed, unuploaded records stay charged on the shared node account.
 // OwnerRestart will read the journal again and prove coverage before OPEN.
-void WriterHost::settlePrevious(const TermRecord& previous) {
-  for (auto& [_, slot]: streams) {
-    auto& writer = *slot;
+kj::Promise<void> WriterHost::settlePrevious(std::shared_ptr<const TermRecord> previous,
+    std::function<bool()> current) {
+  auto unused = [&](const Writer& writer) {
     auto& input = *writer.opening;
-    if (input.winner.shard != previous.shard) continue;
-    KJ_REQUIRE(input.winner == previous && !input.start.current() && input.owner.expired() &&
-        input.admission.expired() && !writer.installing && !writer.draining &&
-        writer.child.expired() && !writer.requests && writer.relays.use_count() == 1,
-        "previous writer still in use");
-    KJ_REQUIRE(writer.writes->empty() && !writer.writes->fenced() && !writer.checkpoint->saving &&
-        !writer.stream->sizes().writesPending() && !writer.stream->owner().pending().count,
-        "previous writer needs exclusive reconciliation");
+    return current() && input.winner == *previous && !input.start.current() && input.owner.expired() &&
+        input.admission.expired() && !writer.installing && writer.child.expired() && !writer.requests &&
+        writer.relays.use_count() == 1 && !writer.checkpoint->saving;
+  };
+  // Pin the entire set before the first wait. A cancelled attempt can
+  // retry a settled prefix, but must never erase a later registration.
+  std::vector<Writer*> previousWriters;
+  for (auto& [_, slot]: streams) {
+    if (slot->opening->winner.shard != previous->shard) continue;
+    KJ_REQUIRE(!slot->draining && unused(*slot), "previous writer still in use");
+    previousWriters.push_back(slot.get());
   }
-  for (auto it = streams.begin(); it != streams.end();) {
-    auto& writer = *it->second;
-    if (writer.opening->winner != previous) {
-      ++it;
-      continue;
+  {
+    for (auto* writer: previousWriters) writer->draining = true;
+    KJ_DEFER(for (auto* writer: previousWriters) writer->draining = false);
+    for (auto* writer: previousWriters) {
+      writer->stream->stop();
+      co_await settleWriterExit(*writer->writes, writer->skippedGrant, [&, writer] { return unused(*writer); });
+      co_await writer->receipts->drain();
     }
-    writer.stream->stop();
-    if (!writer.retired) growth.evictDatabase(writer.opening->db());
-    it = streams.erase(it);
+    KJ_REQUIRE(current(), "previous writer settlement expired");
+    for (auto* writer: previousWriters) {
+      KJ_REQUIRE(unused(*writer) && writer->writes->drainable() && !writer->stream->sizes().writesPending() &&
+          !writer->stream->owner().pending().count, "previous writer needs exclusive reconciliation");
+    }
+  }
+  for (auto* writer: previousWriters) {
+    auto& db = writer->opening->db();
+    if (!writer->retired) growth.evictDatabase(db);
+    streams.erase(databasePrefix(db));
   }
 }
 
@@ -592,7 +608,8 @@ void WriterHost::settlePrevious(const TermRecord& previous) {
 // its entry. An unanswered drain can be asked again.
 void WriterHost::forget(Opening expected) {
   auto it = streams.find(databasePrefix(expected->db()));
-  if (it == streams.end() || it->second->opening != expected || it->second->installing) return;
+  if (it == streams.end() || it->second->opening != expected || it->second->installing ||
+      it->second->draining) return;
   if (!it->second->retired) {
     KJ_REQUIRE(expected->owner.expired() && !expected->served->load(), "lost live writer registration");
     if (auto child = it->second->child.lock(); child && child->connection)
@@ -626,11 +643,13 @@ kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) co
   SessionStart start{node->peers.bucket(), local, node->peers.ticket(local)};
   co_await port.end.ask<void>(port.shared.toLog, [](DurableLogPort::LogSide& side,
       SessionStart start, std::shared_ptr<const TermRecord> previous) {
-    KJ_REQUIRE(side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
-        !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
-        side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers,
-        "expired owner settlement");
-    side.writers->settlePrevious(*previous);
+    auto current = [&side, start] {
+      return side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
+          !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
+          side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers;
+    };
+    KJ_REQUIRE(current(), "expired owner settlement");
+    return side.writers->settlePrevious(std::move(previous), std::move(current));
   }, start, prior);
   KJ_REQUIRE(current() && start.current() && node->priorWriters.at(key) == prior,
       "obsolete owner settlement");
