@@ -134,7 +134,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
           meta->header.pageSize != endpoint.pageSize || meta->header.pageCount != endpoint.pageCount ||
           meta->trailer.postChecksum != endpoint.checksum) return reply;
       live();
-      request.run(*stack, job.db, boot, live);
+      reply->candidate = request.run(*stack, job.db, boot, live, job.publishedCursor);
     } else if (job.storeCursor) {
       reply->cursor = request.cursor(*stack, job.db, boot, live, job.storeCursor);
     } else {

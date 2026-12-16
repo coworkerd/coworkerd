@@ -68,16 +68,18 @@ std::string readReceipt(const kj::Directory& stack, const kj::Path& path,
   return {};
 }
 
-void writeReceipt(const kj::Directory& stack, const kj::Path& path,
-    std::string data, const std::function<void()>& live) {
+bool writeReceipt(const kj::Directory& stack, const kj::Path& path,
+    std::string data, const std::function<void()>& live, const std::function<bool()>& matches = {}) {
   data += sha256Hex(data);
   KJ_REQUIRE(data.size() <= MAX_RECEIPT);
   auto replacement = stack.replaceFile(path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
   replacement->get().writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
   replacement->get().sync();
+  if (matches && !matches()) return false;
   live();
   replacement->commit();
   stack.sync();
+  return true;
 }
 
 bool valid(const WalTip& tip) {
@@ -152,7 +154,9 @@ std::optional<WalCursor> CachedPosition::cursor(const kj::Directory& stack, cons
 }
 
 std::optional<LocalCheckpoint> CachedPosition::run(const kj::Directory& stack, const Database& db,
-    std::string_view currentBoot, const std::function<void()>& live) const {
+    std::string_view currentBoot, const std::function<void()>& live,
+    const std::optional<WalCursor>& published) const {
+  KJ_REQUIRE(!published || save.has_value());
   live();
   if (currentBoot.empty()) return {};
   auto prefix = "COWPOS01\n" + scope(db, currentBoot);
@@ -170,7 +174,13 @@ std::optional<LocalCheckpoint> CachedPosition::run(const kj::Directory& stack, c
   auto data = prefix + fileName(file) + "\n" + endpoint.etag + "\n" + std::to_string(endpoint.bytes) +
       "\n" + std::to_string(endpoint.checksum) + "\n" + std::to_string(endpoint.pageSize) +
       "\n" + std::to_string(endpoint.pageCount) + "\n";
-  if (data.size() <= MAX_RECEIPT - 64) writeReceipt(stack, path, std::move(data), live);
+  if (data.size() > MAX_RECEIPT - 64) return {};
+  auto matches = [&] {
+    return !published || (file.term == serving && file.end == published->tip.through &&
+        endpoint.pageSize == published->tip.pageSize && endpoint.checksum == published->checksum &&
+        cursor(stack, db, currentBoot, live) == published);
+  };
+  if (writeReceipt(stack, path, std::move(data), live, matches) && published) return save;
   return {};
 }
 
