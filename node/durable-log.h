@@ -13,6 +13,7 @@
 #include <kj/async-io.h>
 #include <kj/refcount.h>
 
+#include <atomic>
 #include <cstdint>
 #include <chrono>
 #include <deque>
@@ -540,13 +541,16 @@ public:
   // The most that the frames of one record may take of a database's WAL.
   static uint64_t sqlWalFrameLimitBytes(const DurableLogConfig& config, const RootStorageRef& storage);
   // What became of the process's attempts to give the node an object's sockets and to take them back. It lasts as long
-  // as the object's files stay open. Only the socket control reads and writes it, never the log.
+  // as the object's files stay open. The socket control owns the replay records.
   struct SocketTransitions {
     struct Attempt {
       uint64_t attempt = 0;
       bool accepted = false;
     };
     Attempt park, adopt;
+    // An accepted park commits the Home to retirement. LOG checks the exact
+    // open when it reserves the writer for a subsequent event.
+    std::atomic<uint64_t> parkedOpen{0};
   };
   struct SocketOpenAuthority {
     std::string process;

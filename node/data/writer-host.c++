@@ -619,7 +619,8 @@ kj::Maybe<kj::Promise<void>> WriterHost::pendingClose(const DurableLog::ObjectId
   auto child = writer.child.lock();
   if (!child || child->ending || child->draining || !writer.matches(object) || !writer.leased() ||
       writer.opening->process.processId != processId || child->generation != generation) return kj::none;
-  KJ_IF_SOME(closing, child->connection->pendingClose(writer.opening->route())) {
+  const auto parkedOpen = writer.sockets ? writer.sockets->parkedOpen.load(std::memory_order_acquire) : 0;
+  KJ_IF_SOME(closing, child->connection->pendingClose(writer.opening->route(), parkedOpen)) {
     return timer.timeoutAfter(log.settings.config.confirmTimeoutMs * kj::MILLISECONDS, kj::mv(closing));
   }
   return kj::none;

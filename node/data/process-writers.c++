@@ -74,11 +74,11 @@ struct ProcessWriters::Slot {
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false, unconfirmed = false;
   bool openingFacet = false;
-  struct Reset {
+  struct Retirement {
     kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
     kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
   };
-  std::optional<Reset> reset;
+  std::optional<Retirement> retirement;
   struct Clear {
     uint64_t ticket;
     FinishClear finish;
@@ -333,7 +333,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(reply.empty());
       lane.closed = true;
       asked.erase(slot.open);
-      if (slot.reset) slot.reset->done.fulfiller->fulfill();
+      if (slot.retirement) slot.retirement->done.fulfiller->fulfill();
       checkDrained();
       co_return;
     }
@@ -477,7 +477,7 @@ bool ProcessWriters::available(const WriterRoute& route) const {
   return it != routes.end() && it->second->route == route && !it->second->closed;
 }
 
-kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& route) {
+kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& route, uint64_t parkedOpen) {
   if (!ready() || !running || running->ended || running->draining) return kj::none;
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   if (it == routes.end()) return kj::none;
@@ -486,8 +486,9 @@ kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& rou
   auto lane = running->deliveries.find(slot.open);
   if (lane != running->deliveries.end() && lane->second.closing) {
     if (!lane->second.closed) return lane->second.tail.addBranch();
-  } else if (slot.reset && !slot.closed) {
-    return slot.reset->closed.addBranch();
+  } else if (!slot.closed && (slot.retirement || slot.open == parkedOpen)) {
+    if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
+    return slot.retirement->closed.addBranch();
   }
   return kj::none;
 }
@@ -518,9 +519,9 @@ kj::Promise<void> ProcessWriters::retire(WriterRoute route) {
   if (!slot.closed) {
     KJ_REQUIRE(!route.facet && slot.receiver.get() && !slot.openingFacet && !slot.clear,
         "incomplete writer attachment or facet operation");
-    if (!slot.reset) slot.reset.emplace(Slot::Reset{});
+    if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
     running->askClose(slot);
-    co_await slot.reset->closed.addBranch();
+    co_await slot.retirement->closed.addBranch();
   }
   KJ_REQUIRE(detachClosed(route), "writer still bound after close");
 }
@@ -905,7 +906,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       auto code = in.text();
       in.end();
       if (object == name) {
-        if (!slot.reset) slot.reset.emplace(Slot::Reset{});
+        if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
         if (slot.reports.reset) slot.reports.reset(code);
       }
     }

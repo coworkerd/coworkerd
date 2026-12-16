@@ -59,8 +59,9 @@ public:
   bool failed() const;
   std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
-  // An actor reset starts retirement. Only the ordered CLOSE can end it.
-  kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&);
+  // An actor reset or an accepted socket park starts retirement. Only the
+  // ordered CLOSE can end it.
+  kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
   // Release only the exact binding whose ordered MSG_CLOSED reached
   // the end of its delivery lane. Other opens stay on the channel.
   bool detachClosed(const WriterRoute&);

@@ -10583,6 +10583,7 @@ public:
       prepared.push_back({relay, std::move(snapshot)});
     }
     if (!eligible) co_return;
+    current->authority.transitions->parkedOpen.store(open.getWalOpenId(), std::memory_order_release);
     for (auto& entry : prepared) {
       entry.relay->park(open.getGeneration(), std::move(entry.snapshot),
           entry.relay->facetId() == 0 ? nullptr : starts);
