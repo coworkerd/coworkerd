@@ -5,6 +5,9 @@
 #include "node-finish.h"
 #include "../durable-shards.h"
 #include "../durable-log-port.h"
+#include "../alarm-schedule.h"
+
+#include <deque>
 
 #include <cstdlib>
 
@@ -13,7 +16,15 @@ namespace coworkerd {
 // These objects never leave CONTROL. The holder of a successful OPEN
 // lives in NodeControl, not in a route cache or in a waiting request.
 struct DurableShards::Registered final: Routes {
-  explicit Registered(DurableShards& owner): service(owner) {}
+  explicit Registered(DurableShards& owner): service(owner) {
+    auto control = service.dataControl.lock();
+    KJ_REQUIRE(bool(control));
+    control->alarms.useRegisteredAlarms(
+        [this](uint32_t concurrency) { return discover(concurrency); },
+        [this](std::string ns, uint32_t number, uint64_t term) {
+          return scanHints({std::move(ns), number}, term);
+        });
+  }
 
   uint64_t current(const Key& key) const override {
     auto control = service.dataControl.lock();
@@ -95,6 +106,86 @@ private:
     return state;
   }
 
+  std::unique_ptr<data::BucketMembers> readMembers(data::NodeControl& control, const data::Member& self) {
+    const auto& view = service.membership;
+    const auto& inputs = *control.routes;
+    auto ttl = view.grantedTtlSeconds ? view.grantedTtlSeconds : service.settings.ttlSeconds;
+    auto grace = view.grantedTtlSeconds ? view.livenessGraceMs : service.settings.livenessGraceMs;
+    return std::make_unique<data::BucketMembers>(
+        *service.store, control.peers.bucket().format, self, ttl, grace,
+        [this] { return anchor(); },
+        [observe = inputs.observeListing](const ObjectListing& listing)
+            -> kj::Promise<std::vector<data::RestartMark>> {
+      if (observe) co_await observe(listing);
+      co_return data::readRestartMarks(listing);
+    }, view.instance, control.retirements);
+  }
+
+  kj::Promise<void> scanHints(data::Shard shard, uint64_t epoch) {
+    auto grant = co_await service.dataGrant(shard);
+    if (current({shard.namespaceId, shard.number}) == epoch)
+      co_await grant->scanAlarmHints({data::WRITE_GENERATION, epoch});
+  }
+
+  kj::Promise<void> follow(data::AlarmLocator clue, data::Member self, data::LocatorStore& locators) {
+    auto control = service.dataControl.lock();
+    KJ_REQUIRE(bool(control) && control->routes);
+    auto grant = co_await service.dataGrant(clue.shard);
+    data::TermChecks checks;
+    checks.live = [&] { return service.ownEpoch() == self.nodeEpoch; };
+    auto terms = grant->terms(std::move(checks));
+    co_await terms.checkMarker();
+    auto members = readMembers(*control, self);
+    auto ordered = co_await members->read(clue.shard);
+    data::LocatorRecovery<decltype(terms)> recovery(terms, {
+      [&](const data::Member& owner) { return data::ownerLost(ordered, owner); },
+      [&](data::TermRecord latest) -> kj::Promise<void> {
+        // The clue confers no rights. Use the normal route, including
+        // directory receipts, predecessor finish and OPEN verification.
+        if (grant->live()) co_await service.background(latest.shard.namespaceId, latest.shard.number, 0);
+      },
+      [&](data::AlarmLocator name) { return locators.locatorPresent(std::move(name)); }
+    });
+    co_await recovery.follow(std::move(clue), self);
+  }
+
+  kj::Promise<void> discover(uint32_t concurrency) {
+    KJ_REQUIRE(service.eligible(), "alarm discovery requires live membership");
+    const data::Member self{service.settings.nodeId, service.ownEpoch()};
+    std::weak_ptr<const uint8_t> original = session;
+    auto live = [&] { return !original.expired() && service.eligible() && service.ownEpoch() == self.nodeEpoch; };
+    auto locators = data::makeLocatorStore(*service.store, live);
+    std::set<Key> seen;
+    std::deque<data::AlarmLocator> queue;
+    uint32_t active = 0;
+    auto drain = [&]() -> kj::Promise<void> {
+      ++active;
+      KJ_DEFER(--active);
+      while (!queue.empty() && live()) {
+        auto clue = std::move(queue.front());
+        queue.pop_front();
+        try {
+          co_await follow(std::move(clue), self, *locators);
+        } catch (kj::Exception& error) {
+          service.taskFailed(kj::mv(error));
+        }
+      }
+    };
+    kj::TaskSet jobs(service);
+    co_await data::discoverLostOwnerLocators(*locators,
+        [&](const std::string& id, uint64_t epoch) {
+      auto it = service.membership.members.find(id);
+      return live() && (it == service.membership.members.end() || it->second.state != "active" ||
+          it->second.epoch != std::to_string(epoch));
+    }, [&](data::AlarmLocator clue) {
+      Key key{clue.shard.namespaceId, clue.shard.number};
+      if (current(key) || !seen.insert(key).second) return;
+      queue.push_back(std::move(clue));
+      if (active < concurrency) jobs.add(drain());
+    });
+    if (!jobs.isEmpty()) co_await jobs.onEmpty();
+  }
+
   ShardRoute forward(const data::Member& selected, uint64_t term) const {
     auto& table = service.membership.members;
     auto entry = table.find(selected.nodeId);
@@ -122,6 +213,7 @@ private:
     auto& reason = proposal.reason;
     service.held[key] = {proposal.number, proposal.number, self.nodeEpoch, proposal.acquiredAtUnixMs, reason};
     ++service.takeovers[reason];
+    if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, reason);
     ShardRoute route;
     route.kind = ShardRoute::Kind::LOCAL;
     route.nodeId = self.nodeId;
@@ -176,16 +268,7 @@ private:
     }
     auto grant = co_await service.dataGrant(shard);
     KJ_REQUIRE(live() && grant->live());
-    auto ttl = view.grantedTtlSeconds ? view.grantedTtlSeconds : service.settings.ttlSeconds;
-    auto grace = view.grantedTtlSeconds ? view.livenessGraceMs : service.settings.livenessGraceMs;
-    auto members = std::make_unique<data::BucketMembers>(
-        *service.store, control->peers.bucket().format, self, ttl, grace,
-        [this] { return anchor(); },
-        [observe = inputs.observeListing](const ObjectListing& listing)
-            -> kj::Promise<std::vector<data::RestartMark>> {
-      if (observe) co_await observe(listing);
-      co_return data::readRestartMarks(listing);
-    }, instance, control->retirements);
+    auto members = readMembers(*control, self);
     data::NodeClaim claim{control->revocations,
         [this, key, live, self, instance](const data::TermRecord& candidate) {
       auto fence = service.ownerFenceThrough.find(key);

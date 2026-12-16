@@ -115,7 +115,14 @@ void evidence(kj::WaitScope& wait) {
   auto recovery = h.restart();
   h.lost = false;
   recovery.follow(old).wait(wait);
+  recovery.follow(old, second.owner).wait(wait);
+  auto returning = second.owner;
+  ++returning.nodeEpoch;
+  recovery.follow(old, Member{first.owner.nodeId, returning.nodeEpoch}).wait(wait);
   expect(!h.attempts, "attempted to replace a live owner");
+  recovery.follow(old, returning).wait(wait);
+  expect(h.attempts == 1, "missed the local owner's return under a new registration");
+  h.attempts = 0;
   h.released = true;
   recovery.follow(old).wait(wait);
   expect(h.attempts == 1, "lost a released shard with a live member");
