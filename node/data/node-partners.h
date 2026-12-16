@@ -48,6 +48,16 @@ struct IdleDispatch {
   TermRecord latest;
   std::optional<Release> release;
   std::vector<Member> members;
+  std::optional<Start> start;
+  // Set only after checking this registration's retained proposal or
+  // in-flight acquisition. A missing start alone cannot prove ownership.
+  bool localPending = false;
+};
+
+struct IdleAcquisition {
+  Takeover outcome;
+  // The exact OPEN record read at result.lastOpen, absent for zero.
+  std::optional<TermRecord> lastOpen;
 };
 
 // One CONTROL task per shard and local registration. The service owns
@@ -63,8 +73,8 @@ public:
     std::function<kj::Promise<std::optional<IdleDispatch>>(Shard)> lookup;
     // Join foreground acquisition. The term store still checks the live
     // lease, selection and fence at the conditional write itself.
-    std::function<kj::Promise<Takeover>(IdleDispatch)> take;
-    std::function<void(TermRecord, Takeover, uint64_t)> report;
+    std::function<kj::Promise<IdleAcquisition>(IdleDispatch)> take;
+    std::function<void(std::optional<TermRecord>, Takeover, uint64_t)> report;
     std::function<kj::Promise<void>(std::optional<uint64_t>)> wait;
     std::function<std::string()> nonce;
     std::function<uint64_t()> now;
@@ -81,13 +91,13 @@ public:
 
   void wake() {
     refresh = true;
-    peerChanged();
+    notify();
   }
 
   // Also wire pending-stream and timer changes through links.changed().
   void peerChanged() {
-    dirty = true;
-    if (sleeper.get() != nullptr && sleeper->isWaiting()) sleeper->fulfill();
+    notify();
+    if (resample && resample->isWaiting()) resample->fulfill();
   }
 
   // A LocatorRecovery sink only queues work. Never keep a page, infer a
@@ -126,8 +136,8 @@ public:
         auto signal = kj::newPromiseAndFulfiller<void>();
         sleeper = kj::mv(signal.fulfiller);
         KJ_DEFER(sleeper = nullptr);
-        if (retry || held) {
-          auto delay = held ? held->links->nextCheckMs() : std::nullopt;
+        auto delay = held ? held->links->nextCheckMs() : std::nullopt;
+        if (retry || delay) {
           co_await signal.promise.exclusiveJoin(hooks.wait(delay));
         } else {
           co_await signal.promise;
@@ -144,8 +154,12 @@ public:
       bool read = std::exchange(refresh, false);
       try {
         if (held && !held->binding->active()) held.reset();
-        if (held) retry = co_await drive(*held, read);
-        else retry = co_await idle();
+        if (held) {
+          auto owner = *held;
+          retry = co_await drive(owner, read).exclusiveJoin(deadlines(owner));
+        } else {
+          retry = co_await idle();
+        }
       } catch (const kj::Exception& error) {
         if (!hooks.current()) break;
         hooks.failed(error);
@@ -164,11 +178,36 @@ private:
   const Member local;
   Hooks hooks;
   std::optional<Owned> held;
-  kj::Own<kj::PromiseFulfiller<void>> sleeper;
+  kj::Own<kj::PromiseFulfiller<void>> sleeper, resample;
   uint64_t floor = 0;
   bool dirty = false, refresh = false, running = false;
 
-  bool selected(const IdleDispatch& d) {
+  void notify() {
+    dirty = true;
+    if (sleeper && sleeper->isWaiting()) sleeper->fulfill();
+  }
+
+  // Keep the synchronous coverage fence live across membership and
+  // change I/O. Peer updates can move the earliest deadline either way.
+  kj::Promise<bool> deadlines(Owned owner) {
+    while (hooks.current() && owner.binding->active() && held && held->binding == owner.binding) {
+      auto changed = kj::newPromiseAndFulfiller<void>();
+      resample = kj::mv(changed.fulfiller);
+      KJ_DEFER(resample = nullptr);
+      if (auto delay = owner.links->nextCheckMs()) {
+        co_await changed.promise.exclusiveJoin(hooks.wait(delay));
+        if (hooks.current() && owner.binding->active() && held && held->binding == owner.binding &&
+            owner.links->nextCheckMs() == 0) owner.links->changed();
+      } else {
+        co_await changed.promise;
+      }
+    }
+    // Losing authority must not discard a late retirement observation.
+    co_await kj::Promise<void>(kj::NEVER_DONE);
+    KJ_UNREACHABLE;
+  }
+
+  std::optional<uint64_t> selected(const IdleDispatch& d) {
     const auto& term = d.latest;
     KJ_REQUIRE(term.shard == shard && term.number && term.number >= floor, "stale dispatch");
     if (d.release) {
@@ -176,44 +215,59 @@ private:
           d.release->owner == term.owner, "unrelated release");
     }
     floor = term.number;
-    // Only a new registration can inherit its own released term (§6.2).
-    if (term.owner.nodeId == local.nodeId && term.owner.nodeEpoch >= local.nodeEpoch) return false;
-    if (term.number == UINT64_MAX || !includesOwner(d.members, local)) return false;
+    if (!includesOwner(d.members, local)) return {};
+    if (term.owner == local) {
+      if (d.localPending && !d.start && !d.release) return term.number;
+      return {};
+    }
+    if (term.number == UINT64_MAX) return {};
+    if (term.owner.nodeId == local.nodeId && term.owner.nodeEpoch >= local.nodeEpoch) return {};
+    // Joining an existing proposal is also possible before its create
+    // becomes visible. Never infer the proposal from the latest number.
+    if (d.localPending) return term.number + 1;
     bool lost = ownerLost(d.members, term.owner);
-    if (!lost && !d.release) return false;  // Includes protected returns under another epoch.
+    if (!lost && !d.release) {
+      // Only the returning owner may use its protected disk. The
+      // acquisition path still verifies identity, authority and start.
+      if (term.owner.nodeId == local.nodeId) return term.number + 1;
+      return {};
+    }
     std::vector<std::string> ids;
     for (auto& m: d.members) ids.push_back(m.nodeId);
     if (lost) ids.push_back(term.owner.nodeId);
     auto order = rendezvousOrder(shard.namespaceId + "/" + std::to_string(shard.number), ids);
-    return successor(order, term.owner.nodeId, d.members) == local;
+    if (successor(order, term.owner.nodeId, d.members) == local) return term.number + 1;
+    return {};
   }
 
   kj::Promise<bool> idle() {
     auto first = co_await hooks.lookup(shard);
-    if (!hooks.current() || dirty || held || !first || !selected(*first)) co_return false;
-    auto previous = std::move(first->latest);
-    if (hooks.fenced(previous.number + 1)) co_return false;
-
-    // Loss is only a trigger. Re-resolve the dispatch before invoking
-    // acquisition and never use the first selection for the new request.
+    if (!hooks.current() || held || !first) co_return false;
+    auto candidate = selected(*first);
+    if (!candidate || hooks.fenced(*candidate)) co_return false;
+    // A wake schedules another pass. It does not invalidate a complete
+    // read. The final dispatch and live fences still decide eligibility.
     auto final = co_await hooks.lookup(shard);
-    if (!hooks.current() || dirty || held || !final) co_return false;
-    bool eligible = selected(*final);
-    if (final->latest != previous) co_return true;
-    if (!eligible || hooks.fenced(previous.number + 1)) co_return false;
+    if (!hooks.current() || held || !final) co_return false;
+    auto checked = selected(*final);
+    if (final->latest != first->latest || checked != candidate) co_return checked.has_value();
+    if (hooks.fenced(*checked)) co_return false;
     auto result = co_await hooks.take(std::move(*final));
-    co_return observe(std::move(previous), std::move(result));
+    KJ_REQUIRE(result.lastOpen.has_value() == (result.outcome.lastOpen != 0) &&
+        (!result.lastOpen || (result.lastOpen->shard == shard &&
+            result.lastOpen->number == result.outcome.lastOpen)), "unverified takeover predecessor");
+    co_return observe(std::move(result.lastOpen), std::move(result.outcome));
   }
 
   kj::Promise<bool> drive(Owned owner, bool read) {
     auto& binding = *owner.binding;
     if (read) {
       co_await binding.refresh();
-      if (!hooks.current() || !binding.active() || !held || held->binding != owner.binding || refresh)
+      if (!hooks.current() || !binding.active() || !held || held->binding != owner.binding)
         co_return false;
       // refresh() synchronously delivers the complete view, including
       // events received while reading. Consume that notification once.
-      dirty = false;
+      dirty = refresh;
     }
     if (!hooks.current() || !binding.active() || owner.open.number < floor ||
         owner.open.number == UINT64_MAX ||
@@ -227,7 +281,7 @@ private:
     co_return observe(std::move(owner.open), std::move(result));
   }
 
-  bool observe(TermRecord prior, Takeover result) {
+  bool observe(std::optional<TermRecord> prior, Takeover result) {
     // Even a delayed result can carry a permanent retirement. The shared
     // tracker, not this task, checks the originating epoch for authority.
     auto status = result.status;

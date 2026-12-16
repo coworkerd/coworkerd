@@ -8,6 +8,7 @@
 
 #include <kj/debug.h>
 
+#include <algorithm>
 #include <set>
 
 namespace coworkerd::data {
@@ -32,25 +33,42 @@ struct NodeFinish {
 // change after a callback invalidates the whole scratch image. Keep a
 // separate restart budget per key across scratch reconstructions, within
 // this one verification. A different error never spends a restart.
-// The binding supplies the pinned reader and the agreed directory, and
-// keeps both alive until this call completes or is cancelled. Preserve
-// the complete LIST evidence, including validators, across attempts.
-template <class Bucket, class Marks, class Entry>
+// Refresh one selected key from LIST under the same authority. Retain
+// the new evidence when a different file restarts the chain.
+using RenewPartnerFile = std::function<kj::Promise<std::optional<PartnerListedFile>>(FileKey)>;
+
+template <class Bucket, class Marks>
 kj::Promise<std::optional<PartnerImage>> verifyFinishChain(Marks& marks,
-    typename Bucket::Read read, PartnerPosition position, std::vector<Entry> files,
-    std::function<bool()> current) {
-  KJ_REQUIRE(bool(read) && current, "missing finish verification input");
+    typename Bucket::Read read, PartnerPosition position, std::vector<PartnerListedFile> files,
+    std::function<bool()> current, RenewPartnerFile renew) {
+  KJ_REQUIRE(bool(read) && current && renew, "missing finish verification input");
+  auto validator = [](const std::string& etag) {
+    auto tag = ObjectStore::strongETag(etag) ? etag : '"' + etag + '"';
+    requireStorage(tag.size() > 2 && ObjectStore::strongETag(tag), "invalid partner LIST validator");
+    return tag;
+  };
+  for (size_t i = 1; i < files.size(); ++i)
+    requireStorage(files[i - 1].name < files[i].name, "unordered finish listing");
+  auto listed = [&](const FileKey& file) -> PartnerListedFile& {
+    auto name = fileName(file.file);
+    auto it = std::ranges::lower_bound(files, name, {}, &PartnerListedFile::name);
+    requireStorage(file.database == position.database && it != files.end() && it->name == name && it->size,
+        "missing selected partner file");
+    return *it;
+  };
   std::set<std::string> restarted;
   for (;;) {
     KJ_REQUIRE(current(), "withdrawn finish verification");
-    std::optional<std::string> changed;
+    std::optional<FileKey> changed;
     Bucket bucket(marks, [&](FileKey file, ListedObject item, const ltx::Codec& codec,
                             ltx::Page page) -> kj::Promise<std::optional<ltx::Metadata>> {
-      KJ_REQUIRE(current() && file.database == position.database && item.key == key(file),
-          "unrelated finish input");
+      KJ_REQUIRE(current() && !changed && item.key == key(file), "unrelated finish input");
+      auto& expected = listed(file);
+      requireStorage(item.size == expected.size && validator(item.etag) == validator(expected.etag),
+          "changed selected LIST evidence");
       auto result = co_await read(file, std::move(item), codec, std::move(page));
       KJ_REQUIRE(current(), "lost finish during read");
-      if (!result) changed = key(file);
+      if (!result) changed = file;
       co_return result;
     });
     try {
@@ -58,8 +76,16 @@ kj::Promise<std::optional<PartnerImage>> verifyFinishChain(Marks& marks,
       KJ_REQUIRE(current() && !changed, "stale finish image");
       co_return image;
     } catch (const kj::Exception& error) {
-      if (!changed || !isStorageFailure(error) || !restarted.insert(*changed).second) throw;
+      if (!changed || !isStorageFailure(error) || !restarted.insert(key(*changed)).second) throw;
     }
+    KJ_REQUIRE(current(), "lost finish before renewal");
+    auto entry = co_await renew(*changed);
+    KJ_REQUIRE(current(), "lost finish during renewal");
+    auto& prior = listed(*changed);
+    requireStorage(entry && entry->name == prior.name && entry->size &&
+        (validator(entry->etag) != validator(prior.etag) || entry->size == prior.size),
+        "invalid renewed partner listing");
+    prior = std::move(*entry);
   }
 }
 
