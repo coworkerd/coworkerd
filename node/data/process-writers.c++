@@ -65,6 +65,7 @@ struct ProcessWriters::Slot {
   std::function<void()> beforeProposal;
   kj::Own<kj::PromiseFulfiller<void>> attached;
   Reports reports;
+  std::optional<WriteAttempt> queuedGrant;
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false, unconfirmed = false;
@@ -156,6 +157,7 @@ struct ProcessWriters::Slot {
       return status(result);
     }
     in.end();
+    queuedGrant.reset();  // An explicit settlement never proves a skipped reply.
     switch (action) {
       case Action::COMMITTED: return status(gate.answer(Result::COMMITTED, attempt, false));
       case Action::ROLLED_BACK: return status(gate.answer(Result::ROLLED_BACK, attempt, false));
@@ -269,6 +271,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       KJ_REQUIRE(!authority || (!authority->closed && authority->image.writerCurrent()),
           "writer fenced before answer");
     }
+    // The grant is no longer provably unsent from this line on. Even
+    // synchronous failure of write() cannot put it back in the queue.
+    if (authority && reply[0] == 9 && reply[17] == char(Action::PROPOSE))
+      authority->queuedGrant.reset();
     try {
       co_await io.wrap(socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes()));
     } catch (kj::Exception& error) {
@@ -313,7 +319,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       auto length = head.word();
       auto type = head.byte();
       auto id = head.id();
-      KJ_REQUIRE(length >= 9);
+      KJ_REQUIRE(length >= 9, "short writer command");
       size_t offset = 0;
       Slot* authority = nullptr;
       if (type == 2) {
@@ -359,10 +365,12 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         tasks.add(lane.tail.addBranch());
       } else {
         uint64_t binding = 0;
+        std::optional<WriteAttempt> proposal;
         if (type == 12) {
           Input action{std::string_view(body).substr(9)};
           binding = action.id();
           auto op = static_cast<Action>(action.byte());
+          if (op == Action::PROPOSE) proposal = WriteAttempt{action.id(), action.id()};
           if (op == Action::SELECT) {
             if (ended || broken) continue;
             KJ_REQUIRE(!draining, "writer channel is closing");
@@ -382,7 +390,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           }
         }
         auto reply = co_await process.receive(std::move(body), deadline());
-        if (type == 12 && !reply.empty() && reply[18] == 0) authority = process.bindings.at(binding);
+        if (type == 12 && !reply.empty() && reply[18] == 0) {
+          authority = process.bindings.at(binding);
+          if (proposal) authority->queuedGrant = proposal;
+        }
         if (type == 3) authority = process.opens.at(id);
         bool attached = type == 12 && authority && reply[17] == char(Action::ATTACH);
         co_await send(authority, std::move(reply));
@@ -408,6 +419,7 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
   running = &channel;
   KJ_DEFER(running = nullptr);
   co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+  readComplete = true;
 }
 
 bool ProcessWriters::available(const WriterRoute& route) const {
@@ -445,6 +457,19 @@ bool ProcessWriters::failed() const {
 
 void ProcessWriters::reaped() {
   if (running) running->reaped();
+  exited = true;
+}
+
+void ProcessWriters::reportExit() {
+  KJ_REQUIRE(exited && stopped && !running, "writer exit tail not settled");
+  if (!readComplete) return;  // No exit proof after an interrupted reader.
+  for (auto& [_, slot]: bindings) {
+    auto attempt = std::exchange(slot->queuedGrant, {});
+    if (!attempt || !slot->reports.skippedGrant) continue;
+    auto check = slot->writes.interrupted();
+    if (check && check->offer.attempt == *attempt)
+      slot->reports.skippedGrant(std::move(check));
+  }
 }
 
 void ProcessWriters::drain(std::function<void()> closed) {

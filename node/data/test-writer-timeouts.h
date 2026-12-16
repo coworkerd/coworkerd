@@ -4,6 +4,9 @@
 #include "process-writers.h"
 #include "../root-objects.h"
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 namespace coworkerd::data::probe {
 
 // Run the actual framing and admission loops. Only the disk completion
@@ -38,6 +41,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     std::shared_ptr<ShardOpenings> holder;
     std::unique_ptr<OwnerStream> stream;
     std::unique_ptr<GuardedWrite> guard;
+    WriteCheck skipped;
     uint64_t id;
   };
   auto& wait = io.waitScope;
@@ -51,11 +55,19 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{WRITE_GENERATION, 1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  for (bool childFirst: {false, true}) {
+  enum Order { NODE_TIMEOUT, CHILD_TIMEOUT, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NODE_TIMEOUT, CHILD_TIMEOUT, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+    bool childFirst = order == CHILD_TIMEOUT;
+    bool exiting = order != NODE_TIMEOUT && order != CHILD_TIMEOUT;
     auto budget = makeNodeUploadBudget(2 * bytes);
     Root a, b;
     ProcessWriters channel(123, 7);
     auto pipe = kj::newTwoWayPipe();
+    int fd[2];
+    if (exiting) {
+      KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+      for (auto n: {0, 1}) pipe.ends[n] = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[n]));
+    }
     auto running = channel.run(*pipe.ends[1], [] { return 1000; }).eagerlyEvaluate(nullptr);
     auto send = [&](std::string data) {
       auto body = le(data.size(), 4) + data;
@@ -99,7 +111,12 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
         return &root.stream->sizes() == &h && &root.stream->owner() == &log;
       };
       channel.registerWriter(route, image, root.guard->writes, root.guard->history,
-          root.guard->sizes, root.stream->owner());
+          root.guard->sizes, root.stream->owner(), {}, {}, {
+        .skippedGrant = [&root](WriteCheck check) {
+          KJ_REQUIRE(!root.skipped);
+          root.skipped = std::move(check);
+        }
+      });
       auto name = text(route.objectName);
       auto storage = text(route.storageId) + le(0, 8) + text("");
       action(root, 1, name + text(route.uniqueKey) + storage);
@@ -112,6 +129,55 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
     auto attempt = [&](Root& r, uint64_t n) { return le(r.id, 8) + le(n, 8); };
     auto offer = le(512, 4) + le(0, 4) + le(1, 4) + le(1, 4) + le(1, 4);
+    if (exiting) {
+      // B has received a grant but never settles it. A's command is
+      // captured at exit or encounters an actual socket write failure.
+      action(b, 5, attempt(b, 1) + offer + le(0, 1));
+      auto command = le(12, 1) + le(++index, 8) + le(a.id + 10, 8) + le(5, 1) +
+          attempt(a, 1) + offer + le(1, 1) + le(1234, 8);
+      auto frame = le(command.size(), 4) + command;
+      if (order == BAD_TAIL) frame += le(8, 4) + std::string(9, 0);
+      if (order == RECOVERY) {
+        auto outcome = le(12, 1) + le(++index, 8) + le(a.id + 10, 8) + le(8, 1) + attempt(a, 1);
+        frame += le(outcome.size(), 4) + outcome;
+      }
+      if (order == FAILED_SEND) { KJ_SYSCALL(::shutdown(fd[0], SHUT_RD)); }
+      KJ_REQUIRE(::write(fd[0], frame.data(), frame.size()) == ssize_t(frame.size()));
+      if (order == FAILED_SEND) {
+        pipe.ends[0]->shutdownWrite();
+        timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { channel.reportExit(); }) != kj::none,
+            "EOF established process exit");
+        channel.reaped();
+      } else {
+        channel.reaped();
+        KJ_REQUIRE(kj::runCatchingExceptions([&] { channel.reportExit(); }) != kj::none,
+            "reported before consuming the captured tail");
+        auto result = kj::runCatchingExceptions([&] {
+          timer.timeoutAfter(kj::SECONDS, kj::mv(running)).wait(wait);
+        });
+        if (order == BAD_TAIL) {
+          KJ_REQUIRE(KJ_ASSERT_NONNULL(result).getDescription().contains("short writer command"));
+        } else {
+          KJ_REQUIRE(result == kj::none);
+        }
+      }
+      KJ_REQUIRE(!a.skipped && !b.skipped);
+      channel.reportExit();
+      channel.reportExit();
+      auto check = a.guard->writes.interrupted();
+      KJ_REQUIRE(bool(check) && check->offer.attempt == (WriteAttempt{a.id, 1}) &&
+          check->offer.alarmDueUnixMs == 1234 && !check->before && check->term == term &&
+          check->offer.database == db);
+      if (order == EXIT_TAIL) {
+        KJ_REQUIRE(a.skipped == check, "lost original skipped grant");
+      } else {
+        KJ_REQUIRE(!a.skipped, "unsupported skipped grant", int(order));
+      }
+      KJ_REQUIRE(!b.skipped && bool(b.guard->writes.interrupted()) && !budget->reserve(db, term, 1),
+          "exit returned a credit or excluded a sent grant");
+      continue;
+    }
     auto commit = [&](Root& r, uint64_t request) {
       auto alarm = &r == &a ? le(1, 1) + le(childFirst ? 0 : 1234, 8) : le(0, 1);
       action(r, 5, attempt(r, 1) + offer + alarm);

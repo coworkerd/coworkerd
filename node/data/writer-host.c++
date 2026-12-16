@@ -102,6 +102,7 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<OwnerStream> stream;
   std::unique_ptr<ObjectSize> sizes;
   std::unique_ptr<OwnerWrites> writes;
+  WriteCheck skippedGrant;
   kj::PromiseFulfillerPair<void> handshake = kj::newPromiseAndFulfiller<void>();
   kj::ForkedPromise<void> attached = kj::mv(handshake.promise).fork();
   std::weak_ptr<Process> child;
@@ -369,7 +370,8 @@ kj::Promise<void> WriterHost::install(Opening input) {
         },
         .reset = [this, source](std::string_view code) {
           if (log.actorResetHook) log.actorResetHook(source, code);
-        }});
+        },
+        .skippedGrant = [&writer](WriteCheck check) { writer.skippedGrant = std::move(check); }});
   writer.installing = false;
   installed = true;
 }
@@ -399,6 +401,7 @@ kj::Promise<void> WriterHost::reaped(std::string channel) {
   // The log command watching the other branch reports reader errors.
   // A broken channel retains every unsettled charge for recovery.
   co_await child->reader.addBranch().catch_([](kj::Exception&&) {});
+  child->connection->reportExit();
   child->connection.reset();
   child->socket = nullptr;
   child->signal();
