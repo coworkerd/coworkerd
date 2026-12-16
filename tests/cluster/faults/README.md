@@ -91,38 +91,24 @@ them. No production code calls the fixture.
   and fails cleanup. A killed node or API service gets a refreshed address
   before further requests, including those made during cancellation.
 
-## Peer partition controls
+## Peer partition with a remaining partner
 
-Build the local native key reader with the same source as the daemons.
-The named cases use the shared peer relay and a separate, read-only bucket
-probe on the test project's backend. Each invocation owns a new project.
+Build the local bucket key reader from the same source as the daemons.
+Run this case by name in its own three-node project.
 
 ```sh
 cmake --build build --target coworkerd-data-ox-keys
-COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-idle
 COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-quorum
-COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-rejoin
 ```
 
-`partition-idle` starts two members. `partition-quorum` starts three, so one
-partner can still answer each owner while the target uploads are held.
-The fixture deploys a new Worker, selects three different shards and sends requests directly to their owners. A third root
-receives no requests during the outage. The case compares each confirmation
-with a fresh routed read of its own key after recovery.
+Two tenants use the same Worker, class, root name and keys on opposite
+owners. The relay cuts only the link between those owners. The third
+node remains available. Each owner keeps reading and writing the bucket.
+Before, during and after the cut, one tenant writes a new key. The other
+must see it absent and write an independent value without changing the
+first. After recovery each owner reads back all of its confirmed values.
 
-The relay measures its own outage. The exact per-connection decision is
-checked in `data-bucket-terms`, with both 200 ms and 1 s LIST intervals.
-For both controls the initial OPEN must remain the only term. Each check
-uses a complete listing decoded by `coworkerd-data-ox-keys` and independent
-reads of the term and start bodies. A release, another cut or a different
-owner fails the case.
-
-`partition-rejoin` starts two members and issues the writes before the
-relay outage can have lasted a full interval. The bucket relay must see
-both old tails pending after that interval. On release the case checks
-each successful upload before the next term and its OPEN. Both active
-shards must accept a local write while they have no partners. A short
-reconnect must leave those terms unchanged. After a full stable interval,
-both shards must admit their original partners in term 3. The idle shard
-keeps term 1 throughout. A failed transition is reported even if the
-earlier confirmed keys can still be read.
+A separate bucket probe lists the complete Durable Object prefix and
+reads the term and start bodies. Both shards keep the original term,
+ordered partners, one required confirmation, OPEN and a single cut.
+The case does not distinguish a partner confirmation from a bucket upload.

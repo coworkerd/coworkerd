@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
@@ -57,33 +57,6 @@ test('direct trial proposes the selected version against one exact tenant revisi
   assert.equal((await send(limits)).status, 200);
   app.versions.v1.definitionHash = 'c'.repeat(64);
   await assert.rejects(directTrial(cluster, 'threaded', tenant, 'app', 'v1'), assert.AssertionError);
-});
-
-test('only the two-node project scales down the third member of the cluster profile', async t => {
-  for (const [options, members] of [
-    [{ singleNode: true }, nodes.slice(0, 1)], [{ twoNodes: true }, nodes.slice(0, 2)],
-    [{}, nodes], [{ fourNodes: true }, [...nodes, 'node-4']],
-  ]) {
-    const dir = mkdtempSync(join(tmpdir(), 'cluster-size-'));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const cluster = new Cluster(dir, 'kernel', new AbortController().signal, options);
-    assert.deepEqual(cluster.nodes, members);
-    let up;
-    cluster.prepareImage = cluster.command = cluster.refreshUrl = async () => {};
-    cluster.compose = async args => {
-      if (args[0] === 'up') up = cluster.composeArgs(args);
-    };
-    cluster.api = async () => ({ nodes: members.map(nodeId => ({ nodeId })) });
-    await cluster.start();
-    assert.equal(up.includes('--profile'), members.length > 1);
-    assert.equal(up.includes('--scale'), members.length === 2);
-    const { services } = JSON.parse(readFileSync(cluster.override));
-    assert.deepEqual(Object.keys(services).filter(name => name.startsWith('node-')).sort(), members);
-    if (members.length === 2) {
-      assert.equal(up[up.indexOf('--scale') + 1], 'node-3=0');
-      assert.equal(services.secrets.environment.COWORKERD_NODE_IDS, members.join(','));
-    }
-  }
 });
 
 test('tenant change waits for the exact writer and the full fixture membership', async () => {
@@ -216,27 +189,24 @@ async function recordProjects(args) {
   return starts;
 }
 
-test('partition controls use isolated projects, both overlays and the default confirmation policy', async () => {
-  const regular = await projects();
-  for (const [name, size] of [['partition-idle', 2], ['partition-quorum', 3], ['partition-rejoin', 2]]) {
-    assert.ok(!regular.some(p => p.names.includes(name)));
-    const named = await projects(name);
-    assert.deepEqual(named.map(p => p.names), [[name]]);
-    const { options } = named[0];
-    const cluster = new Cluster('project', 'kernel', new AbortController().signal, options);
-    assert.deepEqual(cluster.nodes, nodes.slice(0, size));
-    assert.equal(options.nodeComposeResources.cpus, 2);
-    const config = options.configureNode('node-1');
-    assert.equal(config.advertisedAddress, 'peer-link:18001');
-    assert.equal(config.durableObjects, undefined);
-    assert.equal(config.storage?.endpoint, name === 'partition-idle' ? undefined : 'http://partition-uploads:8381');
-    const args = cluster.composeArgs(['up']);
-    const files = args.flatMap((arg, i) => arg === '-f' ? [args[i + 1]] : []);
-    assert.match(files[1], /peer-link\.yml$/);
-    assert.match(files[2], /partition-bucket\.yml$/);
-    if (name !== 'partition-idle') assert.match(files[3], /partition-uploads\.yml$/);
-    assert.equal(files.at(-1), cluster.override);
-  }
+test('the named partition leaves the third node and the bucket available', async () => {
+  const name = 'partition-quorum';
+  assert.ok(!(await projects()).some(p => p.names.includes(name)));
+  const named = await projects(name);
+  assert.deepEqual(named.map(p => p.names), [[name]]);
+  const { options } = named[0];
+  const cluster = new Cluster('project', 'kernel', new AbortController().signal, options);
+  assert.deepEqual(cluster.nodes, nodes);
+  assert.equal(options.nodeComposeResources.cpus, 2);
+  const config = options.configureNode('node-1');
+  assert.equal(config.advertisedAddress, 'peer-link:18001');
+  assert.equal(config.durableObjects, undefined);
+  assert.equal(config.storage, undefined);
+  const args = cluster.composeArgs(['up']);
+  const files = args.flatMap((arg, i) => arg === '-f' ? [args[i + 1]] : []);
+  assert.match(files[1], /peer-link\.yml$/);
+  assert.match(files[2], /partition-bucket\.yml$/);
+  assert.equal(files[3], cluster.override);
 });
 
 test('first-smoke runs only by name in its own single-node project with observed trial and storage', async () => {

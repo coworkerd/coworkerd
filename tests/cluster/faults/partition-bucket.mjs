@@ -19,7 +19,7 @@ const keys = process.argv.slice(2);
 if (keys.length) {
   console.log(JSON.stringify(await Promise.all(keys.map(async key => JSON.parse(await get(key))))));
 } else {
-  // The fresh bucket has just one worker and three roots. Never silently
+  // The fresh bucket has one root per tenant. Never silently
   // truncate a history if this fixture grows beyond a single page.
   const xml = await get('', { 'list-type': '2', 'max-keys': '1000', prefix: 'do/' });
   assert.match(xml, /<IsTruncated>false<\/IsTruncated>/);
