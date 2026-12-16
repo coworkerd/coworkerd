@@ -484,6 +484,16 @@ bool ProcessWriters::detachClosed(const WriterRoute& route) {
   return true;
 }
 
+kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {
+  KJ_REQUIRE(route.facet && running && ready());
+  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  KJ_REQUIRE(slot.route == route && !slot.clear && slot.open);
+  auto& lane = running->deliveries.at(slot.open);
+  KJ_REQUIRE(lane.closing, "facet is still in use");
+  co_await lane.tail.addBranch();
+  KJ_REQUIRE(detachClosed(route), "facet has outstanding work");
+}
+
 bool ProcessWriters::unconfirmed(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   return it != routes.end() && it->second->route == route && it->second->unconfirmed;

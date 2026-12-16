@@ -67,8 +67,10 @@ public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
-  using OpenFacet = std::function<kj::Promise<void>(Opening, uint32_t, std::string)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, OwnerDelivery::Lookup, OwnerDelivery::Submit);
+  using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
+  using StopFacet = std::function<kj::Promise<void>(Opening)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet,
+      OwnerDelivery::Lookup, OwnerDelivery::Submit);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
@@ -102,6 +104,7 @@ private:
   Latest latest;
   Measure measure;
   OpenFacet openFacet;
+  StopFacet stopFacet;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   GrowthAccount growth;

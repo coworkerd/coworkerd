@@ -58,6 +58,7 @@ public:
   // Release only the exact binding whose ordered MSG_CLOSED reached
   // the end of its delivery lane. Other opens stay on the channel.
   bool detachClosed(const WriterRoute&);
+  kj::Promise<void> detachFacet(WriterRoute);
   bool unconfirmed(const WriterRoute&) const;
   bool attached(const WriterRoute&, uint64_t openId) const;
   // Ask just this root to close. A broken channel needs process exit.

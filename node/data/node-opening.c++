@@ -854,12 +854,10 @@ ObjectSizeHooks NodeGrant::sizeHooks(const NodeImage& source, ObjectSizeHooks ho
   return hooks;
 }
 
-// Remain on CONTROL for the registration, deletion decision and cut.
-// The LOG loop receives only the verified charge inputs for this slot.
-// The process names a local slot, never a durable number. Use the
-// installed parent's bucket number even when its local slot differs.
-kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> parent,
-    uint32_t slot, std::string name) {
+// LOG serializes the facet tree. CONTROL verifies the same immutable
+// registration against the installed parent before deciding the first cut.
+// The process supplied only a name and a local slot.
+kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> parent, FacetRef handle) {
   auto held = node->openings.at({shard.namespaceId, shard.number});
   auto& db = parent->db();
   auto term = parent->term();
@@ -870,19 +868,20 @@ kj::Promise<void> NodeGrant::openFacet(std::shared_ptr<const WriterOpening> pare
         parent->served->load() && record == parent->space && held->cuts.answeredCut(db) == parent->cut &&
         it != held->writers.end() && it->second->opening == parent && it->second->current();
   };
-  KJ_REQUIRE(slot && record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
+  KJ_REQUIRE(bool(handle) && handle->local && handle->term == term && handle->parent == parent->route().facet &&
+      handle->database.object == db.object && handle->database.number > db.number &&
+      handle->binding && handle->binding->parent == db.number &&
+      record.kind == state::NamespaceRegistration::CLASS && current(), "inactive facet parent");
   auto store = terms({.live = current});
   co_await store.checkMarker();
   KJ_REQUIRE(co_await store.active(shard) && co_await store.start(shard, term.number) == Start::OPEN &&
       !co_await store.release(shard, term.number) && co_await store.latest(shard) == held->winner &&
       current(), "expired facet owner");
-  FacetName wanted{db.number, std::move(name)};
   FacetRegistry<ObjectStore> registry(objects, db.object, node->peers.bucket(), current);
-  auto number = co_await registry.resolve(wanted, FacetAccess::CREATE);
-  KJ_REQUIRE(number.has_value() && current(), "missing facet registration");
+  auto number = co_await registry.resolve(*handle->binding, FacetAccess::LOOKUP);
+  KJ_REQUIRE(number == handle->database && current(), "changed facet registration");
   auto target = std::make_shared<WriterDispatch>(parent->process);
-  target->facet = std::make_shared<FacetHandle>(FacetHandle{
-      *number, term, slot, parent->route().facet, std::move(wanted)});
+  target->facet = std::move(handle);
   co_await installProcess(*this, held, *number, term, std::move(target));
   KJ_REQUIRE(current(), "lost facet parent during first open");
 }
@@ -949,11 +948,14 @@ kj::Promise<void> NodeGrant::writerAttached(Database db, Term term) {
   KJ_REQUIRE(current());
 }
 
-kj::Promise<uint64_t> NodeGrant::drainWriter(Database db, Term term) {
+kj::Promise<uint64_t> NodeGrant::drainWriter(Database db, Term term,
+    std::shared_ptr<const WriterOpening> expected) {
   auto held = node->openings.at({shard.namespaceId, shard.number});
   OpeningKey key{db.object.objectId, db.number};
   KJ_REQUIRE(live() && held->winner.owner == local && held->cuts.owns(db, term) && !held->draining);
   auto pin = held->writers.at(key);
+  KJ_REQUIRE(!expected || (db.number && pin->opening == expected &&
+      expected->detached->load(std::memory_order_acquire)), "facet writer changed before drain");
   auto result = co_await pin->finish();
   KJ_REQUIRE(live() && held->cuts.owns(db, term) && !held->draining && held->writers.at(key) == pin);
   held->writers.erase(key);

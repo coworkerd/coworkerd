@@ -123,6 +123,7 @@ struct WriterHost::Writer final: OwnerIO {
   // can leave the dispatch map before the last child finishes draining.
   std::shared_ptr<Writer> parent;
   std::shared_ptr<ObjectSize> sizes;
+  std::unique_ptr<FacetTree<ObjectStore>> tree;  // Root only, on LOG.
   bool selecting = false;
   std::unique_ptr<OwnerWrites> writes;
   WriteCheck skippedGrant;
@@ -181,16 +182,101 @@ struct WriterHost::Writer final: OwnerIO {
     while (writer->parent) writer = writer->parent.get();
     return *writer;
   }
+  FacetRef handle() const {
+    return parent ? opening->process.facet : tree->root();
+  }
+  kj::Promise<bool> latest(Term term) {
+    KJ_REQUIRE(term == opening->term() && leased());
+    if (co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))
+      co_return false;
+    co_return leased() && co_await host.latest(opening);
+  }
+  FacetHooks facetHooks() {
+    FacetHooks h;
+    h.live = [this] { return accepting(); };
+    h.latest = [this](Term term) { return latest(term); };
+    h.open = [this](FacetRef handle) -> kj::Promise<void> {
+      auto source = host.streams.at(databasePrefix({handle->database.object, handle->binding->parent}));
+      KJ_REQUIRE(&source->root() == this && source->accepting() && source->handle()->local == handle->parent);
+      co_await host.openFacet(source->opening, handle);
+      auto writer = host.streams.at(databasePrefix(handle->database));
+      KJ_REQUIRE(writer->parent == source && writer->opening->process.facet == handle && writer->accepting(),
+          "unrelated facet installation");
+      cuts->attachFacet(*writer->cuts, handle->database, handle->term);
+    };
+    h.stop = [this](std::span<const Database> victims, FacetHooks::Detached detached) -> kj::Promise<void> {
+      // The child has stopped its local SQLite connections before asking
+      // for deletion. Join their ordered CLOSE deliveries, leaves first.
+      for (auto it = victims.rbegin(); it != victims.rend(); ++it) {
+        auto found = host.streams.find(databasePrefix(*it));
+        if (found == host.streams.end()) continue;  // Cold child.
+        auto writer = found->second;
+        auto input = writer->opening;
+        KJ_REQUIRE(&writer->root() == this && input->db() == *it && input->term() == opening->term() &&
+            !writer->installing && !writer->requests && writer->relays.use_count() == 1);
+        if (!input->detached->load(std::memory_order_acquire)) {
+          auto process = writer->child.lock();
+          KJ_REQUIRE(bool(process) && process == child.lock() && !process->ending);
+          co_await process->connection->detachFacet(input->route());
+          writer->child.reset();
+          input->detached->store(true, std::memory_order_release);
+        }
+        detached(*it);
+        co_await host.stopFacet(input);
+        host.forget(input);
+        KJ_REQUIRE(!host.streams.contains(databasePrefix(*it)), "unsettled facet writer");
+      }
+    };
+    h.settle = [this](Database db) -> kj::Promise<void> {
+      FacetKey mark{db, true};
+      KJ_REQUIRE(db.number && db.object == opening->db().object && accepting() &&
+          co_await facetMarkerPresent(objects(), key(mark)), "missing permanent facet mark");
+      KJ_REQUIRE(accepting() && !host.streams.contains(databasePrefix(db)));
+      auto& first = *opening;
+      auto job = std::make_shared<const OwnerFileJob>(OwnerFileJob{first.start.local, first.start.epoch,
+          first.space, db, first.term(), first.winner.shard.number, mark});
+      auto answer = co_await host.log.ownerFiles(job);
+      KJ_REQUIRE(accepting() && answer, "expired facet settlement");
+      job->verify(*answer);
+    };
+    return h;
+  }
   kj::Promise<void> selectFacet(uint32_t slot, std::string name) {
     auto& owner = root();
-    KJ_REQUIRE(!owner.selecting && accepting() && owner.accepting(), "busy or expired facet selection");
+    KJ_REQUIRE(!owner.selecting && accepting() && owner.tree, "busy or expired facet selection");
     owner.selecting = true;
     KJ_DEFER(owner.selecting = false);
-    // A conditional create can have landed even on a lost reply.
-    // Do not authorize growth against the pre-registration inventory.
-    sizes->bindingChanged();
-    co_await host.openFacet(opening, slot, std::move(name));
-    KJ_REQUIRE(accepting() && owner.accepting(), "facet selection expired");
+    KJ_REQUIRE(co_await latest(opening->term()) && accepting(), "expired facet parent");
+    auto selected = co_await owner.tree->bind(handle(), slot, std::move(name), FacetAccess::CREATE);
+    KJ_REQUIRE(accepting() && owner.tree->current(selected), "facet selection expired");
+  }
+  kj::Promise<void> removeFacet(std::string name) {
+    KJ_REQUIRE(accepting() && root().tree && co_await latest(opening->term()));
+    co_await root().tree->remove(handle(), std::move(name));
+    co_await sizes->prepare();
+  }
+  kj::Promise<ProcessWriters::FinishClear> beginClear() {
+    auto& owner = root();
+    KJ_REQUIRE(accepting() && owner.tree && co_await latest(opening->term()));
+    auto attempt = co_await owner.tree->beginClear(handle());
+    // A detached stream became a cold sibling. Reverify the charged
+    // inventory while the original subtree is still held for the write.
+    std::optional<kj::Exception> failure;
+    try {
+      co_await sizes->prepare();
+      KJ_REQUIRE(accepting() && sizes->prepared(opening->db()));
+    } catch (kj::Exception& e) {
+      failure.emplace(kj::mv(e));
+    }
+    if (failure) {
+      co_await owner.tree->reconcile(attempt, ClearResult::REFUSED);
+      kj::throwRecoverableException(kj::mv(*failure));
+      KJ_UNREACHABLE;
+    }
+    co_return ProcessWriters::FinishClear([this, attempt](bool confirmed) -> kj::Promise<void> {
+      co_await root().tree->reconcile(attempt, confirmed ? ClearResult::CONFIRMED : ClearResult::REFUSED);
+      co_await sizes->prepare();
+    });
   }
   bool accepting() const {
     if (closing || (parent && !parent->accepting())) return false;
@@ -321,12 +407,7 @@ struct WriterHost::Writer final: OwnerIO {
         [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     PublicationHooks hooks;
     hooks.tenantId = first.space.tenantId;
-    hooks.latest = [this](Term term) -> kj::Promise<bool> {
-      KJ_REQUIRE(term == opening->term() && leased());
-      if (co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))
-        co_return false;
-      co_return leased() && co_await host.latest(opening);
-    };
+    hooks.latest = [this](Term term) { return latest(term); };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
     auto& base = first.image->recovered.database;
     if (base.pageCount) preimage = first.image->reader();
@@ -355,6 +436,10 @@ struct WriterHost::Writer final: OwnerIO {
     else sizes = std::make_shared<ObjectSize>(first.db().object, first.term(), first.space.tenantId, accounting());
     co_await sizes->prepare();
     KJ_REQUIRE(accepting() && sizes->prepared(first.db()));
+    if (!parent && first.space.kind == state::NamespaceRegistration::CLASS) {
+      tree = std::make_unique<FacetTree<ObjectStore>>(objects(), first.db().object, first.term(),
+          first.start.expected, *cuts, *sizes, facetHooks());
+    }
     writes = std::make_unique<OwnerWrites>(stream->sizes(), *sizes, host.growth, stream->owner(),
         PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
         [this](uint64_t bytes) { return stream->recordBytes(bytes); },
@@ -364,7 +449,10 @@ struct WriterHost::Writer final: OwnerIO {
   NodeImage binding() {
     auto& first = *opening;
     NodeImage result{first.image, cuts, first.cut, first.winner, first.start.expected,
-        [this] { return accepting() && (installing || requests || dispatched); },
+        [this] {
+          return accepting() && (installing || requests || dispatched) &&
+              (installing || !parent || root().tree->current(handle()));
+        },
         [this] { return leased(); }};
     if (first.process.facet) result.facet = first.process.facet->binding;
     result.ownsWriter = [this](SizeHistory& history, OwnerLog& log) {
@@ -387,9 +475,9 @@ struct WriterHost::Writer final: OwnerIO {
 };
 
 WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
-    OpenFacet openFacet, OwnerDelivery::Lookup lookup, OwnerDelivery::Submit submit)
+    OpenFacet openFacet, StopFacet stopFacet, OwnerDelivery::Lookup lookup, OwnerDelivery::Submit submit)
     : log(log), timer(timer), latest(std::move(latest)), measure(std::move(measure)), openFacet(std::move(openFacet)),
-      lookup(std::move(lookup)), submit(std::move(submit)),
+      stopFacet(std::move(stopFacet)), lookup(std::move(lookup)), submit(std::move(submit)),
       growth(GrowthLimits{.objectBytes = log.settings.config.objectBytes}) {}
 WriterHost::~WriterHost() noexcept = default;
 
@@ -438,7 +526,9 @@ kj::Promise<void> WriterHost::install(Opening input) {
           // Only a verified ATTACH starts a clock. The stream remains
           // responsible for its prefix even after the child disconnects.
           writer.stream->startMaintenance(timer, [this](kj::Exception&& e) { log.taskFailed(kj::mv(e)); });
-        }});
+        },
+        .deleteFacet = [&writer](std::string name) { return writer.removeFacet(std::move(name)); },
+        .beginClear = [&writer] { return writer.beginClear(); }});
   writer.installing = false;
   installed = true;
 }
@@ -642,6 +732,10 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
       writer.child.expired() && !writer.requests && writer.relays.use_count() == 1 &&
       writer.leased(), "owner still bound or unavailable");
   if (writer.retired) co_return *writer.retired;
+  // Eviction cannot discard an unresolved clear or let a replacement
+  // process reuse a name while permanent marks remain outstanding.
+  KJ_REQUIRE(writer.parent != nullptr || !writer.cuts->pendingFacets(expected->db().object, expected->term()),
+      "facet deletion is still pending");
   writer.draining = true;
   KJ_DEFER(writer.draining = false);
   writer.stream->stop();
@@ -727,6 +821,7 @@ namespace coworkerd {
 
 template <> inline constexpr bool crossesLoops<data::DatabaseSize> = plainStruct<data::DatabaseSize>;
 template <> inline constexpr bool crossesLoops<data::WriterOpening> = plainStruct<data::WriterOpening>;
+template <> inline constexpr bool crossesLoops<data::FacetHandle> = plainStruct<data::FacetHandle>;
 
 template <> inline constexpr bool crossesLoops<data::TermRecord> = plainStruct<data::TermRecord>;
 
@@ -776,6 +871,7 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         auto grant = co_await control.shards.dataGrant(term.shard);
         if (!current() || grant->registration() != opening->space) co_return false;
         auto store = grant->terms({.live = current});
+        co_await store.checkMarker();
         if (!co_await store.active(term.shard) ||
             co_await store.start(term.shard, term.number) != data::Start::OPEN ||
             co_await store.release(term.shard, term.number)) co_return false;
@@ -791,14 +887,22 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         data::Database sibling{root->db().object, number};
         co_return co_await grant->measureSibling(std::move(root), std::move(sibling));
       }, std::move(input), db.number);
-    }, [this](data::WriterHost::Opening parent, uint32_t local, std::string name) {
+    }, [this](data::WriterHost::Opening parent, data::FacetRef handle) {
       return end.ask<void>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening input,
-          uint32_t local, std::string name) -> kj::Promise<void> {
+          data::FacetRef handle) -> kj::Promise<void> {
         auto& control = *port.dataControl;
         KJ_REQUIRE(input->owns() && control.peers.owns(input->start), "expired facet dispatch");
         auto grant = co_await control.shards.dataGrant(input->winner.shard);
-        co_await grant->openFacet(std::move(input), local, std::move(name));
-      }, std::move(parent), local, std::move(name));
+        co_await grant->openFacet(std::move(input), std::move(handle));
+      }, std::move(parent), std::move(handle));
+    }, [this](data::WriterHost::Opening child) {
+      return end.ask<void>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening input)
+          -> kj::Promise<void> {
+        auto& control = *port.dataControl;
+        KJ_REQUIRE(input->owns() && control.peers.owns(input->start), "expired facet drain");
+        auto grant = co_await control.shards.dataGrant(input->winner.shard);
+        co_await grant->drainWriter(input->db(), input->term(), input);
+      }, std::move(child));
     }, [this](const std::string& name) {
       return end.ask<std::optional<data::PeerIdentity>>(shared.toControl,
           [](DurableLogPort& port, std::string id) { return port.dataPeer(id); }, name);

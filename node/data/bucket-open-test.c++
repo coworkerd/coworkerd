@@ -380,6 +380,9 @@ void reacquire(kj::WaitScope& wait) {
       holder.answered(cut, t5);
       holder.partnersChanged(t5, {1, 6});
       holder.partnersChanged({1, 6}, {1, 7});
+      ShardOpenings tree(shard, 4, {1, 7});
+      tree.attachFacet(holder, facet, {1, 7});
+      expect(tree.answeredCut(facet) == cut.file, "tree lost the stream's verified original cut");
       expect(holder.cutAnswered(facet, t5) && holder.cutAnswered(facet, {1, 7}) &&
           !holder.cutAnswered(facet, t4) && !holder.cutAnswered(facet, {1, 6}) &&
           !holder.cutAnswered(root, t5), "trusted a different or pruned boundary");
