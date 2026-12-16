@@ -425,6 +425,20 @@ struct Inspection {
 };
 }  // namespace
 
+std::map<std::string, std::string> activeWorkerProblems(const WorkerSnapshot& view,
+    std::span<const SecretsKey> keys) {
+  WorkerRoutes none{};
+  Inspection read{view, keys, none};
+  std::map<std::string, std::string> problems;
+  for (const auto& [name, worker]: view.manifest.workers) {
+    if (!worker.active) continue;
+    Names missing;
+    auto reason = read.problem(name, missing);
+    if (!reason.empty()) problems.emplace(name, std::move(reason));
+  }
+  return problems;
+}
+
 ApiAnswer inspectWorkers(const WorkerSnapshot& view, std::span<const SecretsKey> keys, const WorkerRoutes& routes,
     std::optional<std::string> worker) {
   auto& m = view.manifest;
