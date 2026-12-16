@@ -55,6 +55,8 @@ using ScheduleRestore = std::function<kj::Promise<RestoreSelection>(Database, Re
 NodeRestoreSelector bucketRestoreSelector(ScheduleRestore);
 kj::Promise<bool> readRestoreSource(ScheduleRestore, RestoreWindow, Bookmark, RestorePages&);
 
+OpenRestoreCopy bucketRestoreCopy(ScheduleRestore, RestoreWindow, OpenRestoreTarget);
+
 // One pool shared by the tenant writer's selections and page reads.
 // A serial copy needs one slot at a time. Two slots allow an unrelated
 // copy to progress while one source is slow. Saturation is retryable and

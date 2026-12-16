@@ -318,6 +318,12 @@ kj::Promise<bool> readRestoreSource(ScheduleRestore run, RestoreWindow read, Boo
   co_return co_await streamRestore(std::move(result), std::move(point), sink, std::move(read));
 }
 
+OpenRestoreCopy bucketRestoreCopy(ScheduleRestore run, RestoreWindow read, OpenRestoreTarget open) {
+  return nodeRestoreCopy([run = std::move(run), read = std::move(read)](Bookmark point, RestorePages& sink) {
+    return readRestoreSource(run, read, std::move(point), sink);
+  }, std::move(open));
+}
+
 struct RestoreWorkers::Pool {
   const uint32_t concurrency;
   const Lookup lookup;

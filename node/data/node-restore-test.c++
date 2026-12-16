@@ -1,6 +1,7 @@
 #include "node-restore.h"
 #include "../../apiserver/state/restore-reservation.h"
 
+#include <map>
 #include <type_traits>
 
 #include <kj/debug.h>
@@ -193,6 +194,299 @@ struct Tenant final: RestoreIO, RestoreActivation, state::NamespaceReader {
   }
 };
 
+// Keep accepted requests independently of the initiating port. A pending
+// page or finish can still reach the owner after that port is destroyed.
+struct Destination {
+  using Head = RestoreTarget::Head;
+  struct Update {
+    Head expected, next;
+    std::string bytes;
+  };
+  enum Step { GRANT, PAGE, FINISH };
+  Tenant& tenant;
+  Request& r;
+  Head head;
+  std::map<uint32_t, std::string> data;
+  std::optional<Step> hold, lose;
+  std::optional<Update> queued;
+  unsigned refused = 0, commits = 0;
+  bool registered = true;
+  std::function<void()> onRead;
+
+  Destination(Tenant& t, Request& r): tenant(t), r(r) {}
+
+  bool apply(Update u) {
+    if (head != u.expected) {
+      ++refused;
+      return false;
+    }
+    auto& entry = tenant.m.databases.at(r.call.name);
+    if (!registered || entry.status != "restoring" || entry.id != r.reservation.target.object.namespaceId ||
+        entry.restore != r.intent) return false;
+    if (!u.bytes.empty()) {
+      data[head.next] = std::move(u.bytes);
+      ++r.stages;
+    }
+    if (!head.firstFileMs && u.next.firstFileMs) r.written = u.next.firstFileMs;
+    head = u.next;
+    ++commits;
+    return true;
+  }
+
+  struct Port final: RestoreTarget {
+    Destination& d;
+    explicit Port(Destination& d): d(d) {}
+    kj::Promise<Head> load() override { return d.head; }
+    kj::Promise<bool> replace(Head before, Head after, std::string page) override {
+      auto step = !page.empty() ? PAGE : after.grant != before.grant ? GRANT : FINISH;
+      Update u{before, after, std::move(page)};
+      if (d.hold == step) {
+        d.hold.reset();
+        d.queued = std::move(u);
+        return kj::NEVER_DONE;
+      }
+      auto ok = d.apply(std::move(u));
+      if (ok && d.lose == step) {
+        d.lose.reset();
+        return KJ_EXCEPTION(DISCONNECTED, "lost destination reply");
+      }
+      return ok;
+    }
+    kj::Promise<std::string> read(Head snapshot, uint32_t number) override {
+      KJ_REQUIRE(d.head == snapshot);
+      auto page = d.data.at(number);
+      if (snapshot.firstFileMs && number == 1) ++d.r.verified;
+      if (d.onRead) d.onRead();
+      return page;
+    }
+  };
+
+  OpenRestoreCopy factory() {
+    return nodeRestoreCopy([this](Bookmark point, RestorePages& sink) -> kj::Promise<bool> {
+      KJ_REQUIRE(point == r.reservation.resolved);
+      ++r.reads;
+      co_await sink.begin(r.image);
+      co_await sink.page(1, r.bytes);
+      co_return true;
+    }, [this](RestoreCall call, RestoreIO::Reservation binding) {
+      KJ_REQUIRE(call == r.call && binding == r.reservation);
+      ++r.opened;
+      return std::make_unique<Port>(*this);
+    });
+  }
+
+  auto restart() {
+    return restoreDatabase(tenant, tenant, tenant, r.call, factory(), [&t = tenant] { return ++t.clock; });
+  }
+};
+
+void stoppedWriter(kj::WaitScope& wait) {
+  for (auto step : {Destination::GRANT, Destination::PAGE, Destination::FINISH}) {
+    Tenant tenant;
+    auto& r = tenant.a;
+    Destination d(tenant, r);
+    d.hold = step;
+    {
+      auto stopped = d.restart();
+      KJ_REQUIRE(!stopped.poll(wait) && d.queued.has_value());
+    }
+    KJ_REQUIRE(d.restart().wait(wait) == r.reservation.target);
+    auto complete = d.head;
+    KJ_REQUIRE(complete.grant == (step == Destination::GRANT ? 2 : 3) &&
+        complete.firstFileMs == tenant.clock && r.stages == 1 && r.verified == 1);
+    d.data[1] = "subsequent user write";
+    KJ_REQUIRE(!d.apply(std::move(*d.queued)) && d.refused == 1, "late update was not fenced");
+    auto count = d.commits;
+    KJ_REQUIRE(d.restart().wait(wait) == r.reservation.target && d.commits == count &&
+        r.opened == 2 && d.head == complete && d.data.at(1) == "subsequent user write",
+        "receipt retry changed an active destination");
+  }
+}
+
+void appliedWithoutReply(kj::WaitScope& wait) {
+  for (auto step : {Destination::PAGE, Destination::FINISH}) {
+    Tenant tenant;
+    auto& r = tenant.a;
+    Destination d(tenant, r);
+    d.lose = step;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { d.restart().wait(wait); }) != kj::none);
+    KJ_REQUIRE(r.stages == 1 && tenant.m.databases.at(r.call.name).status == "restoring");
+    auto initialTime = r.written;
+    KJ_REQUIRE(d.restart().wait(wait) == r.reservation.target);
+    KJ_REQUIRE(r.reads == 1 && r.stages == 1 && r.written == 201 && d.head.grant == 3,
+        "settled copy was rewritten");
+    if (step == Destination::FINISH) {
+      KJ_REQUIRE(initialTime == r.written);
+    }
+  }
+}
+
+void guardTarget(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  auto& db = r.reservation.target;
+  Destination d(tenant, r);
+  auto copy = d.factory()(r.call, r.reservation);
+  auto grant = copy->fence(db).wait(wait);
+  auto fail = [&](auto fn) { KJ_REQUIRE(kj::runCatchingExceptions(fn) != kj::none); };
+  fail([&] { copy->fence(tenant.b.reservation.target).wait(wait); });
+  auto bad = r.image;
+  ++bad.through;
+  fail([&] { copy->stage(db, grant, bad, 1, r.bytes).wait(wait); });
+  KJ_REQUIRE(!copy->stage(db, grant + 1, r.image, 1, r.bytes).wait(wait), "wrong page grant");
+  KJ_REQUIRE(!copy->stage(db, grant, r.image, 1, "short").wait(wait), "wrong page size");
+  KJ_REQUIRE(!copy->finish(db, grant, r.image, 42).wait(wait), "finished a partial image");
+  KJ_REQUIRE(copy->stage(db, grant, r.image, 1, r.bytes).wait(wait));
+  KJ_REQUIRE(!copy->stage(db, grant, r.image, 1, r.bytes).wait(wait), "duplicate staged page");
+  KJ_REQUIRE(!copy->finish(db, grant + 1, r.image, 42).wait(wait), "wrong finish grant");
+  KJ_REQUIRE(!copy->finish(db, grant, r.image, 0).wait(wait), "missing first-file time");
+  auto other = d.factory()(r.call, r.reservation);
+  auto newer = other->fence(db).wait(wait);
+  fail([&] { copy->progress(db).wait(wait); });
+  KJ_REQUIRE(!copy->finish(db, grant, r.image, 10).wait(wait), "stale finish");
+  KJ_REQUIRE(other->finish(db, newer, r.image, 20).wait(wait));
+  KJ_REQUIRE(!other->finish(db, newer, r.image, 30).wait(wait) && d.head.firstFileMs == 20,
+      "changed first-file time");
+  d.head.grant = UINT64_MAX;
+  fail([&] { other->fence(db).wait(wait); });
+  KJ_REQUIRE(d.head.grant == UINT64_MAX, "restore grant wrapped");
+}
+
+void interruptedVerification(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  Destination d(tenant, r);
+  d.onRead = [&] { ++d.head.grant; };
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { d.restart().wait(wait); }) != kj::none,
+      "superseded read activated");
+  KJ_REQUIRE(tenant.m.databases.at(r.call.name).status == "restoring");
+}
+
+void racingGrant(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  auto& db = r.reservation.target;
+  Destination d(tenant, r);
+  auto a = d.factory()(r.call, r.reservation);
+  auto b = d.factory()(r.call, r.reservation);
+  auto first = a->fence(db).wait(wait);
+  d.hold = Destination::GRANT;
+  {
+    auto pending = b->fence(db);
+    KJ_REQUIRE(!pending.poll(wait) && d.queued.has_value());
+  }
+  // A page settles between the other port's read and conditional update.
+  KJ_REQUIRE(a->stage(db, first, r.image, 1, r.bytes).wait(wait));
+  KJ_REQUIRE(!d.apply(std::move(*d.queued)) && d.head.next == 2, "grant erased staged progress");
+  auto second = b->fence(db).wait(wait);
+  KJ_REQUIRE(second > first && b->progress(db).wait(wait).next == 2);
+  d.registered = false;
+  KJ_REQUIRE(!b->finish(db, second, r.image, 81).wait(wait), "unregistered destination finished");
+  d.registered = true;
+  KJ_REQUIRE(!b->finish(db, second, r.image, 82).wait(wait), "refused grant reused");
+  KJ_REQUIRE(!r.written);
+}
+
+void changedPrefix(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  Destination d(tenant, r);
+  auto& db = r.reservation.target;
+  auto a = d.factory()(r.call, r.reservation);
+  auto grant = a->fence(db).wait(wait);
+  KJ_REQUIRE(a->stage(db, grant, r.image, 1, r.bytes).wait(wait));
+  d.data.at(1)[1] ^= 1;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { d.restart().wait(wait); }) != kj::none);
+  KJ_REQUIRE(!r.written && !r.reads && tenant.m.databases.at(r.call.name).status == "restoring");
+  d.data.at(1).resize(100);
+  struct Inspect final: RestorePages {
+    kj::Promise<void> begin(const RestoreImage&) override { return kj::READY_NOW; }
+    kj::Promise<void> page(uint32_t, std::string_view) override { return kj::READY_NOW; }
+  } inspect;
+  a->fence(db).wait(wait);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { a->readTarget(db, 2, inspect).wait(wait); }) != kj::none,
+      "forwarded a short page");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { d.restart().wait(wait); }) != kj::none);
+  KJ_REQUIRE(!r.written);
+}
+
+void lockBoundary(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  auto& db = r.reservation.target;
+  Destination d(tenant, r);
+  auto copy = d.factory()(r.call, r.reservation);
+  const uint32_t width = 65536, lock = 0x40000000u / width + 1;
+  auto image = RestoreImage{width, lock + 1, r.image.through, r.image.checksum};
+  d.head = {27, image, lock - 1, 0};
+  auto grant = copy->fence(db).wait(wait);
+  std::string bytes(width, 'p');
+  KJ_REQUIRE(copy->stage(db, grant, image, lock - 1, bytes).wait(wait));
+  KJ_REQUIRE(d.head.next == lock + 1, "lock page staged");
+  KJ_REQUIRE(!copy->stage(db, grant, image, lock, bytes).wait(wait));
+  KJ_REQUIRE(copy->stage(db, grant, image, lock + 1, bytes).wait(wait));
+  KJ_REQUIRE(copy->finish(db, grant, image, 42).wait(wait));
+  KJ_REQUIRE(!d.data.contains(lock));
+}
+
+void clearedTarget(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  auto& db = r.reservation.target;
+  Destination d(tenant, r);
+  auto copy = d.factory()(r.call, r.reservation);
+  auto image = r.image;
+  image.pageCount = 0;
+  auto first = copy->fence(db).wait(wait);
+  KJ_REQUIRE(!copy->stage(db, first, image, 1, r.bytes).wait(wait), "staged nonexistent page");
+  KJ_REQUIRE(copy->finish(db, first, image, 150).wait(wait));
+  auto next = copy->fence(db).wait(wait);
+  auto p = copy->progress(db).wait(wait);
+  KJ_REQUIRE(p.image == image && p.complete && p.next == 1 && p.timestampMs == 150,
+      "lost empty destination");
+  KJ_REQUIRE(!copy->finish(db, next, image, 151).wait(wait), "refinished empty destination");
+}
+
+void lateReservation(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  Destination d(tenant, r);
+  auto& db = r.reservation.target;
+  auto stale = d.factory()(r.call, r.reservation);
+  auto first = stale->fence(db).wait(wait);
+  KJ_REQUIRE(d.restart().wait(wait) == db);
+  d.data[1] = "live";
+  KJ_REQUIRE(!stale->stage(db, first, r.image, 1, r.bytes).wait(wait) && d.refused == 1,
+      "old grant changed a live database");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { stale->fence(db).wait(wait); }) != kj::none,
+      "advanced grant after activation");
+  KJ_REQUIRE(d.data.at(1) == "live" && r.stages == 1);
+}
+
+void invalidProgress(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  Destination d(tenant, r);
+  auto& db = r.reservation.target;
+  auto copy = d.factory()(r.call, r.reservation);
+  auto reject = [&](RestoreTarget::Head head) {
+    d.head = head;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->fence(db).wait(wait); }) != kj::none &&
+        d.head == head, "accepted corrupt progress");
+  };
+  reject({1, {}, 2, 0});
+  reject({1, r.image, 1, 0});
+  reject({1, r.image, 3, 0});
+  auto image = r.image;
+  image.pageCount = 2;
+  reject({1, image, 2, 70});
+  image.pageSize = 513;
+  reject({1, image, 2, 0});
+  image = r.image;
+  image.pageCount = UINT32_MAX;
+  reject({1, image, 2, 0});
+}
+
 void selection(kj::WaitScope& wait) {
   Request r('b', 3, true);
   unsigned opened = 0;
@@ -249,4 +543,14 @@ int main() {
   kj::WaitScope wait(loop);
   selection(wait);
   overlap(wait);
+  stoppedWriter(wait);
+  appliedWithoutReply(wait);
+  guardTarget(wait);
+  racingGrant(wait);
+  changedPrefix(wait);
+  lockBoundary(wait);
+  interruptedVerification(wait);
+  clearedTarget(wait);
+  lateReservation(wait);
+  invalidProgress(wait);
 }

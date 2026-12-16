@@ -3,6 +3,8 @@
 
 #include <kj/debug.h>
 
+#include <bit>
+
 namespace coworkerd::data {
 namespace {
 
@@ -16,6 +18,119 @@ kj::Promise<std::optional<RestoreRequest>> select(OpenRestoreSource open, uint64
   co_return co_await selectRestore(*history, bucketReadRules(), std::move(source),
       std::move(requested), retentionMs);
 }
+
+uint32_t following(uint32_t number, uint32_t size) {
+  auto next = number + 1;
+  return next == 0x40000000u / size + 1 ? next + 1 : next;
+}
+
+class DestinationCopy final: public RestoreCopy {
+  using Head = RestoreTarget::Head;
+  RestoreIO::Reservation binding;
+  ReadRestorePoint source;
+  std::unique_ptr<RestoreTarget> target;
+  std::optional<Head> held;
+
+  void check(const Database& db) const {
+    KJ_REQUIRE(db == binding.target, "wrong restore destination");
+  }
+
+  void validate(const RestoreImage& image) const {
+    KJ_REQUIRE(image.through == binding.resolved.through && image.checksum == binding.resolved.checksum &&
+        image.pageSize >= 512 && image.pageSize <= 65536 && std::has_single_bit(image.pageSize) &&
+        image.pageCount < UINT32_MAX, "invalid restore declaration");
+  }
+
+  void validate(const Head& head) const {
+    if (!head.image) {
+      KJ_REQUIRE(head.next == 1 && !head.firstFileMs, "missing restore declaration");
+      return;
+    }
+    const auto& image = *head.image;
+    validate(image);
+    auto end = following(image.pageCount, image.pageSize);
+    KJ_REQUIRE(head.grant && head.next && head.next <= end &&
+        head.next != 0x40000000u / image.pageSize + 1 &&
+        (image.pageCount ? head.next > 1 : head.firstFileMs > 0) &&
+        (!head.firstFileMs || (head.firstFileMs > 0 && head.next == end)), "invalid restore prefix");
+  }
+
+  // Drop local permission before yielding. A cancellation or a lost reply
+  // leaves no cached permission to write from the old prefix.
+  kj::Promise<bool> write(Head next, std::string bytes) {
+    auto expected = *held;
+    held.reset();
+    if (!co_await target->replace(expected, next, std::move(bytes))) co_return false;
+    held = next;
+    co_return true;
+  }
+
+public:
+  DestinationCopy(RestoreIO::Reservation binding, ReadRestorePoint source,
+      std::unique_ptr<RestoreTarget> target)
+      : binding(std::move(binding)), source(std::move(source)), target(std::move(target)) {}
+
+  kj::Promise<Grant> fence(const Database& db) override {
+    check(db);
+    held.reset();
+    auto before = co_await target->load();
+    validate(before);
+    KJ_REQUIRE(before.grant < UINT64_MAX, "restore grant exhausted");
+    auto after = before;
+    ++after.grant;
+    KJ_REQUIRE(co_await target->replace(before, after, {}), "restore grant superseded");
+    held = after;
+    co_return after.grant;
+  }
+
+  kj::Promise<Progress> progress(const Database& db) override {
+    check(db);
+    KJ_REQUIRE(held.has_value(), "missing restore grant");
+    auto now = co_await target->load();
+    KJ_REQUIRE(held == now, "restore target changed");
+    co_return Progress{now.image, now.next, now.firstFileMs > 0, now.firstFileMs};
+  }
+
+  kj::Promise<bool> readSource(const Bookmark& point, RestorePages& sink) override {
+    KJ_REQUIRE(held.has_value() && point == binding.resolved, "unreserved restore point");
+    return source(point, sink);
+  }
+
+  kj::Promise<void> readTarget(const Database& db, uint32_t past, RestorePages& sink) override {
+    check(db);
+    KJ_REQUIRE(held.has_value() && held->image, "missing restore prefix");
+    auto snapshot = *held;
+    auto image = *snapshot.image;
+    KJ_REQUIRE(past == snapshot.next || (past == UINT32_MAX && snapshot.firstFileMs > 0),
+        "unavailable restore prefix");
+    co_await sink.begin(image);
+    for (uint32_t n = 1; n < snapshot.next; n = following(n, image.pageSize)) {
+      auto page = co_await target->read(snapshot, n);
+      KJ_REQUIRE(page.size() == image.pageSize, "short target page");
+      co_await sink.page(n, page);
+    }
+    KJ_REQUIRE((co_await target->load()) == snapshot, "restore changed during read");
+  }
+
+  kj::Promise<bool> stage(const Database& db, Grant grant, const RestoreImage& image,
+      uint32_t n, std::string_view bytes) override {
+    check(db);
+    validate(image);
+    if (!held || held->grant != grant || held->firstFileMs || n != held->next ||
+        n > image.pageCount || bytes.size() != image.pageSize ||
+        (held->image && *held->image != image)) return false;
+    return write({grant, image, following(n, image.pageSize), 0}, std::string(bytes));
+  }
+
+  kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image,
+      int64_t timestampMs) override {
+    check(db);
+    validate(image);
+    if (!held || held->grant != grant || held->firstFileMs || timestampMs <= 0 ||
+        held->next <= image.pageCount || (held->image && *held->image != image)) return false;
+    return write({grant, image, held->next, timestampMs}, {});
+  }
+};
 
 // restore() calls reserve internally. Capture its result in the same
 // coroutine frame as the copy so overlapping requests cannot rebind it.
@@ -89,6 +204,14 @@ private:
 };
 
 }  // namespace
+
+OpenRestoreCopy nodeRestoreCopy(ReadRestorePoint read, OpenRestoreTarget open) {
+  return [read = std::move(read), open = std::move(open)](RestoreCall call, RestoreIO::Reservation r) {
+    auto target = open(std::move(call), r);
+    KJ_REQUIRE(target.get() != nullptr, "missing restore destination");
+    return std::make_unique<DestinationCopy>(std::move(r), read, std::move(target));
+  };
+}
 
 NodeRestoreSelector nodeRestoreSelector(OpenRestoreSource open, uint64_t retentionMs) {
   // Return the promise directly. The lookup outlives a temporary selector.

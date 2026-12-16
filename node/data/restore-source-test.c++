@@ -238,6 +238,76 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
       empty.image == cleared->image && empty.bytes.empty() && reads == 4);
 }
 
+// Read the reserved bookmark through the worker adapter, then reopen the
+// target with a new port. Never select the original timestamp on a retry.
+void boundCopy(kj::WaitScope& wait, const kj::Directory& dir) {
+  Store store;
+  auto point = store.lookup(dir, int64_t{100}).wait(wait)->request.resolved;
+  auto id = std::string(64, 'b');
+  Database target{{id, state::databaseRootId(id)}, 0};
+  RestoreCall call{"tenant", "copy", std::string(16, 'c'), db, int64_t{100}};
+  RestoreIO::Reservation reserved{target, point};
+  struct State {
+    RestoreTarget::Head head;
+    std::string image;
+  } saved;
+  struct Port final: RestoreTarget {
+    State& state;
+    explicit Port(State& state): state(state) {}
+    kj::Promise<Head> load() override { return state.head; }
+    kj::Promise<bool> replace(Head expected, Head next, std::string bytes) override {
+      if (expected != state.head) return false;
+      state.image += bytes;
+      state.head = next;
+      return true;
+    }
+    kj::Promise<std::string> read(Head h, uint32_t n) override {
+      KJ_REQUIRE(h == state.head);
+      return state.image.substr((n - 1) * WIDTH, WIDTH);
+    }
+  };
+  unsigned lookups = 0;
+  auto open = bucketRestoreCopy([&](Database source, RestoreAddress pointOrTime) {
+    KJ_REQUIRE(source == db && pointOrTime == RestoreAddress(point), "source reselected");
+    ++lookups;
+    return store.lookup(dir, pointOrTime);
+  }, [](RestoreSelection s, uint32_t n) -> kj::Promise<std::string> {
+    co_await kj::evalLater([] {});
+    co_return s->read(n);
+  }, [&](RestoreCall c, RestoreIO::Reservation r) {
+    KJ_REQUIRE(c == call && r == reserved);
+    return std::make_unique<Port>(saved);
+  });
+  auto copy = open(call, reserved);
+  auto grant = copy->fence(target).wait(wait);
+  Sink input;
+  auto other = point;
+  ++other.through;
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->readSource(other, input).wait(wait); }) != kj::none &&
+      lookups == 0, "another bookmark reached the worker");
+  KJ_REQUIRE(copy->readSource(point, input).wait(wait) && lookups == 1 && input.bytes == store.image);
+  auto stage = [&](uint32_t n) {
+    return copy->stage(target, grant, input.image, n,
+        std::string_view(input.bytes).substr((n - 1) * WIDTH, WIDTH)).wait(wait);
+  };
+  for (uint32_t n = 1; n <= 64; ++n) KJ_REQUIRE(stage(n));
+  copy = open(call, reserved);
+  grant = copy->fence(target).wait(wait);
+  auto state = copy->progress(target).wait(wait);
+  KJ_REQUIRE(state.next == 65 && !state.complete && state.image == input.image, "wrong resume offset");
+  Sink prefix;
+  copy->readTarget(target, state.next, prefix).wait(wait);
+  KJ_REQUIRE(prefix.bytes == store.image.substr(0, 64 * WIDTH), "wrong stored prefix");
+  for (uint32_t n = state.next; n <= PAGES; ++n) KJ_REQUIRE(stage(n));
+  KJ_REQUIRE(copy->finish(target, grant, input.image, 700).wait(wait));
+  copy->fence(target).wait(wait);
+  state = copy->progress(target).wait(wait);
+  KJ_REQUIRE(state.complete && state.timestampMs == 700, "missing upload time");
+  Sink output;
+  copy->readTarget(target, UINT32_MAX, output).wait(wait);
+  KJ_REQUIRE(output.image == input.image && output.bytes == store.image && lookups == 1);
+}
+
 void failClosed(kj::WaitScope& wait, const kj::Directory& dir) {
   for (auto field : {&Store::missing, &Store::weak, &Store::forbidden, &Store::shortRead}) {
     Store s;
@@ -278,4 +348,5 @@ int main() {
       O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
   selectHistory(wait, *dir);
   failClosed(wait, *dir);
+  boundCopy(wait, *dir);
 }
