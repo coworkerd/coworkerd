@@ -485,6 +485,13 @@ void invalidProgress(kj::WaitScope& wait) {
   image = r.image;
   image.pageCount = UINT32_MAX;
   reject({1, image, 2, 0});
+
+  // A malformed first declaration has no prefix to validate on load.
+  d.head = {};
+  auto grant = copy->fence(db).wait(wait);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    copy->stage(db, grant, image, 1, r.bytes).wait(wait);
+  }) != kj::none && r.stages == 0, "unrepresentable page count");
 }
 
 void selection(kj::WaitScope& wait) {
@@ -543,8 +550,8 @@ int main() {
   kj::WaitScope wait(loop);
   selection(wait);
   overlap(wait);
-  stoppedWriter(wait);
   appliedWithoutReply(wait);
+  stoppedWriter(wait);
   guardTarget(wait);
   racingGrant(wait);
   changedPrefix(wait);

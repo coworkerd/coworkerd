@@ -268,8 +268,8 @@ void boundCopy(kj::WaitScope& wait, const kj::Directory& dir) {
   };
   unsigned lookups = 0;
   auto open = bucketRestoreCopy([&](Database source, RestoreAddress pointOrTime) {
-    KJ_REQUIRE(source == db && pointOrTime == RestoreAddress(point), "source reselected");
     ++lookups;
+    KJ_REQUIRE(source == db && pointOrTime == RestoreAddress(point), "source reselected");
     return store.lookup(dir, pointOrTime);
   }, [](RestoreSelection s, uint32_t n) -> kj::Promise<std::string> {
     co_await kj::evalLater([] {});
