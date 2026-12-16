@@ -165,7 +165,7 @@ export class Cluster {
       ...(this.nodes.length > 1 ? ['--profile', 'cluster'] : []),
       '-f', join(this.productRoot, 'docker/docker-compose.yml'),
       ...(this.launcherSandbox ? ['-f', join(this.productRoot, 'docker/docker-compose.sandbox.yml')] : []),
-      ...(this.composeOverlay ? ['-f', this.composeOverlay] : []),
+      ...[this.composeOverlay].flat().filter(Boolean).flatMap(file => ['-f', file]),
       '-f', this.override, ...args,
     ];
   }

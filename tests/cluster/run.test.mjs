@@ -189,6 +189,26 @@ async function recordProjects(args) {
   return starts;
 }
 
+test('the named partition leaves the third node and the bucket available', async () => {
+  const name = 'partition-quorum';
+  assert.ok(!(await projects()).some(p => p.names.includes(name)));
+  const named = await projects(name);
+  assert.deepEqual(named.map(p => p.names), [[name]]);
+  const { options } = named[0];
+  const cluster = new Cluster('project', 'kernel', new AbortController().signal, options);
+  assert.deepEqual(cluster.nodes, nodes);
+  assert.equal(options.nodeComposeResources.cpus, 2);
+  const config = options.configureNode('node-1');
+  assert.equal(config.advertisedAddress, 'peer-link:18001');
+  assert.equal(config.durableObjects, undefined);
+  assert.equal(config.storage, undefined);
+  const args = cluster.composeArgs(['up']);
+  const files = args.flatMap((arg, i) => arg === '-f' ? [args[i + 1]] : []);
+  assert.match(files[1], /peer-link\.yml$/);
+  assert.match(files[2], /partition-bucket\.yml$/);
+  assert.equal(files[3], cluster.override);
+});
+
 test('first-smoke runs only by name in its own single-node project with observed trial and storage', async () => {
   assert.ok(!(await projects()).some(p => p.names.includes('first-smoke')));
   const named = await projects('first-smoke');
