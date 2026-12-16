@@ -186,6 +186,7 @@ public:
   void pruneDepartedPeers(std::span<const Member> bucketMembers,
       std::span<const std::string> pinnedPartners = {});
   size_t trackedPeerCount() const;
+  // Additional partner records beyond the notice stored inline in each peer.
   size_t stopHistorySize() const;
 
   std::vector<Connection> snapshot(uint64_t nowMonotonicMs) const;

@@ -2057,14 +2057,21 @@ void testPartnerStopOrder() {
       }
       KJ_REQUIRE(tracker.evaluate(term, view.members, pending, 2, 100) == plan.change,
           "stop and membership drop in the wrong order", stopFirst, pending);
+      PartnerView observed{view.members, tracker.snapshot(2), pending, 100};
+      KJ_REQUIRE(planPartners(term, observed).change == plan.change,
+          "the snapshot lost the stop classification", stopFirst, pending);
     }
 
     // Recovery between evaluations ends even a decisive stop.
-    tracker.onMembership(term, std::vector<Member>{NODE_A, NODE_B, NODE_C, NODE_D});
-    tracker.onMembership(term, view.members);
+    tracker.pruneDepartedPeers(std::vector<Member>{NODE_A, NODE_B, NODE_C, NODE_D}, term.partners);
+    tracker.pruneDepartedPeers(view.members, term.partners);
     tracker.onStoppingNotice("node-b", notice, 3, 1);
     KJ_REQUIRE(tracker.evaluate(term, view.members, false, 3, 100) == PartnerChange::KEEP,
         "membership recovery or a duplicate revived a stop");
+    KJ_REQUIRE(tracker.trackedPeerCount() == 3, "dropped C is still pinned by the open term");
+    tracker.pruneDepartedPeers(view.members);
+    KJ_REQUIRE(tracker.trackedPeerCount() == 2 && tracker.stopHistorySize() <= 2,
+        "unpinning C retained its history");
   }
 }
 
