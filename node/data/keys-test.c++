@@ -36,18 +36,27 @@ void checkFillKeys(const char* path) {
   check(input.is_open(), "cannot open database key fixture");
   const Database db{{coworkerd::sha256Hex("bucket-fill namespace"), coworkerd::sha256Hex("object/7")}, 0};
   constexpr Term term{WRITE_GENERATION, 1};
-  constexpr File files[] = {
-    {File::SNAPSHOT, 1, 100, term},
-    {File::MERGED_LOG, 101, 164, term},
-    {File::SMALL_LOG, 165, 165, term},
-    {File::SMALL_LOG, 166, 166, term},
-    {File::SMALL_LOG, 167, 167, term},
-    {File::CUT, 1, 1, term},
+  struct Sample {
+    File file;
+    const char* formerDirectory;
   };
+  constexpr Sample samples[] = {
+    {{File::SNAPSHOT, 1, 100, term}, "snapshot/"},
+    {{File::MERGED_LOG, 101, 164, term}, "log/1/"},
+    {{File::SMALL_LOG, 165, 165, term}, "log/0/"},
+    {{File::SMALL_LOG, 166, 166, term}, "log/0/"},
+    {{File::SMALL_LOG, 167, 167, term}, "log/0/"},
+    {{File::CUT, 1, 1, term}, "cut/"},
+  };
+  const auto prefix = databasePrefix(db);
   std::string expected;
-  for (auto file : files) {
+  for (auto [file, formerDirectory] : samples) {
     check(bool(std::getline(input, expected)), "missing database key");
     roundTrip(FileKey{db, file}, expected);
+    const auto name = expected.substr(prefix.size());
+    check(fileName(file) == name && parseFileName(name) == file, "wrong file name " + name);
+    const auto old = formerDirectory + name.substr(name.find('-') + 1);
+    check(!parseFileName(old) && !parseKey(prefix + old), "accepted subdirectory key " + old);
   }
   check(!std::getline(input, expected) && input.eof(), "expected exactly six database keys");
 }
@@ -231,13 +240,6 @@ int main(int argc, char** argv) {
   roundTrip(FileKey{{facet.object, UINT32_MAX}, {File::CUT, UINT64_MAX, UINT64_MAX, {UINT32_MAX, UINT64_MAX}}},
       obj + "ffffffff/cut-ffffffffffffffff-ffffffff-ffffffffffffffff-00000000-0000000000000000");
 
-  // Well-formed fields in the former subdirectories must fail both parsers.
-  for (auto old : {"snapshot/" + tail, "log/0/000000000000000a-" + tail,
-           "log/1/0000000000000001-" + tail,
-           std::string("cut/0000000000000001-00000002-0000000000000001-00000000-0000000000000000")}) {
-    check(!parseFileName(old) && !parseKey(db + old), "accepted subdirectory key " + old);
-  }
-
   for (auto file : {small, merged, snapshot, cut}) {
     check(parseFileName(fileName(file)) == file, "relative name");
     check(key(FileKey{facet, file}).starts_with(filePrefix(facet, file.kind)), "listing prefix");
@@ -249,16 +251,14 @@ int main(int argc, char** argv) {
       check(!parseFileName(changed), "accepted " + changed);
     }
     check(!parseFileName(name + ".tmp"), "accepted extension");
+    // Locate the exact writer pair, leaving the position, separators and cut predecessor intact.
+    const auto pos = name.find(file.kind == File::CUT ? "00000002-0000000000000001" : "00000001-00000000000000af");
+    check(pos != std::string::npos, "missing writer term in " + name);
     auto zero = name;
-    // The writer's generation and term follow the end (start for cuts).
-    auto pos = name.find('-');  // kind
-    if (file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) pos = name.find('-', pos + 1);
-    pos = name.find('-', pos + 1);  // end
-    pos = name.find('-', pos + 1);  // generation
-    zero.replace(pos - 8, 8, "00000000");
+    zero.replace(pos, 8, "00000000");
     check(!parseFileName(zero), "zero generation");
     zero = name;
-    zero.replace(pos + 1, 16, "0000000000000000");
+    zero.replace(pos + 9, 16, "0000000000000000");
     check(!parseFileName(zero), "zero term");
     auto bad = file;
     bad.term.generation = 0;

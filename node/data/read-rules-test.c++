@@ -46,6 +46,29 @@ ReadPlan read(const std::vector<File>& files) {
   return std::get<ReadPlan>(scan(files));
 }
 
+void databaseListing() {
+  // The six fill keys in byte order put the small logs before the merge and the snapshot last.
+  auto fill = read({cut(1, t1), small(165, 165), small(166, 166), small(167, 167), merge(101, 164), image(100)});
+  check(fill.cutChain == std::vector{cut(1, t1)} && fill.snapshot == image(100) && fill.through == 167 &&
+      fill.logs == std::vector{merge(101, 164), small(165, 165), small(166, 166), small(167, 167)},
+      "mixed database listing did not replay through commit 167");
+
+  // A new merge level must still write log1-. Neither invented name can fill the gap before 65.
+  const auto next = fileName(small(65, 65));
+  const auto merged = fileName(merge(1, 64));
+  const auto range = merged.substr(merged.find('-') + 1);
+  for (auto unknown : {"log/2/" + range, "log2-" + range}) {
+    auto planner = newPlanner();
+    std::string_view page[]{next, unknown};
+    planner->add(page);
+    auto gap = std::get<ReadFailure>(planner->finish());
+    check(gap.reason == ReadFailure::GAP && gap.through == 0 && gap.file == small(65, 65),
+        "unknown merge level closed a gap");
+  }
+  for (auto files : {std::vector{small(65, 65), merge(1, 64)}, std::vector{merge(1, 64), small(65, 65)}})
+    check(read(files).through == 65, "fresh scan missed the merged log");
+}
+
 void choices() {
   check(read({}).through == 0, "empty directory");
   auto base = image(3, t2);
@@ -1683,6 +1706,7 @@ void writers() {
 int main() try {
   delayedSnapshotCut();
   singlePublication();
+  databaseListing();
   choices();
   lines();
   checksums();
