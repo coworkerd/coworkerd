@@ -1148,6 +1148,7 @@ kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
     result.record = failure.str();
     co_return result;
   }
+  result.loaded = !plan.trialLoaded.empty();
   result.record = R"({"operation":"activate")" + report.str() + '}';
   co_return result;
 }

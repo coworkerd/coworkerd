@@ -125,7 +125,7 @@ void sendTrial() {
   check(peer.trials == 1, "trial not dispatched");
   check(peer.authenticated, "trial did not authenticate");
   check(peer.received.has_value(), "invalid trial body");
-  check(!result.refusal, "valid trial refused");
+  check(!result.refusal && result.loaded, "valid trial refused or skipped");
   check(peer.received->target == versionPin(*target) && peer.received->routed &&
       peer.received->edit == proposed && result.record.find("\"trial\":") != std::string::npos,
       "trial failed to send exact proposal to admitted destination");
@@ -154,7 +154,8 @@ void sendTrial() {
   auto saved = base;
   base = proposed;
   base.workers["app"].versions.at("v1").uploadedRevision = 7;
-  check(!request(Peer::OK).refusal && peer.lists == before, "retried an unchanged active pointer");
+  auto skipped = request(Peer::OK);
+  check(!skipped.refusal && !skipped.loaded && peer.lists == before, "retried an unchanged active pointer");
   base = saved;
   proposed.computation.back() = 2;
   bool changed = false;
