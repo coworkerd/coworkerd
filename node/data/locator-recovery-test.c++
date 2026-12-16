@@ -395,7 +395,10 @@ void scanInterruptions(kj::WaitScope& wait) {
   f.store.names.insert(key(AlarmHint{shard, root.object.objectId, acquired, 1, 50}));
   f.store.names.insert(key(AlarmHint{shard, sibling.objectId, acquired, 1, 60}));
   auto gate = kj::newPromiseAndFulfiller<void>();
-  f.store.onList = [&] { return kj::mv(gate.promise); };
+  f.store.onList = [&]() -> kj::Promise<void> {
+    if (f.store.requests.size() == 1) return kj::mv(gate.promise);
+    return kj::READY_NOW;
+  };
   {
     auto pending = f.scanner.scan(f.source, f.scheduler());
     expect(!pending.poll(wait), "scan did not wait for listing");
