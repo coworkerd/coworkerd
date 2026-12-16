@@ -2712,6 +2712,8 @@ void bindingSources(kj::WaitScope& wait) {
       "wrong binding view or unexpected execution");
   check(!source.binding(next, false) && !source.binding(app, false) && !source.binding(target, true) &&
       !service->source->binding(target, true), "undeclared binding or sibling pin");
+  check(source.matchesLoopbackPin(source.loaderPin()) && !source.matchesLoopbackPin(app) &&
+      !source.matchesLoopbackPin(service->source->loaderPin()), "accepted a stored or sibling pin as a loopback");
   auto altered = target;
   altered.contentHash = source.loaderPin().contentHash;
   check(!source.binding(altered, false) && !service->assets->readAssetIndex(altered.contentHash, 0).wait(wait).index &&

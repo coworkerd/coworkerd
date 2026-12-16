@@ -1549,6 +1549,16 @@ public:
     return parent->workerSource->binding(pin, assetsOnly);
   }
 
+  std::optional<coworkerd::catalog::BoundTarget> loopbackTarget(
+      const std::string& parentId, const VersionPin& loaderPin) const {
+    auto* parent = leases.find(parentId);
+    if (!parent || !parent->workerSource || !parent->live(monotonicTimeMs())) return {};
+    const auto& source = parent->workerSource;
+    if (!source->matchesLoopbackPin(loaderPin) || !pinMatches(parent->pins, source->bound().pin)) return {};
+    return coworkerd::catalog::BoundTarget{
+        std::shared_ptr<const VersionDefinition>(source, &source->version()), source, nullptr};
+  }
+
   bool pinMatches(const SharedVersionPins& pins, const VersionPin& value) const {
     auto found = pins->find(value.workerId);
     return found != pins->end() && found->second == value;
@@ -10932,8 +10942,10 @@ public:
       allocation.nativeProps = std::move(nativeProps);
       allocation.fallbackProps = std::move(fallbackProps);
       pathMark(timing, "allocate-child");
-      if (!server.perCallForTest() && !server.pinMatches(allocation.pins,
-          {workerId, versionId, contentHash, definitionHash})) {
+      const VersionPin pin{workerId, versionId, contentHash, definitionHash};
+      auto loopback = server.loopbackTarget(parentInvocationId, pin);
+      const bool selfExport = loopback.has_value();
+      if (!selfExport && !server.perCallForTest() && !server.pinMatches(allocation.pins, pin)) {
         auto reason = "Binding version fields disagree with parent lease version pins";
         server.rejectPinMismatch(reason);
         server.observeLocalRefusal(server.refusal("VERSION_PIN_MISMATCH", reason, 409), "localBinding");
@@ -10945,8 +10957,8 @@ public:
       std::shared_ptr<const VersionDefinition> version;
       std::shared_ptr<coworkerd::AssetReader> reader;
       if (server.catalogIngress()) {
-        if (auto target = server.bindingTarget(parentInvocationId,
-                {workerId, versionId, contentHash, definitionHash}, false)) {
+        auto target = selfExport ? std::move(loopback) : server.bindingTarget(parentInvocationId, pin, false);
+        if (target) {
           version = std::move(target->version);
           allocation.workerSource = std::move(target->source);
           reader = std::move(target->assets);
@@ -10981,7 +10993,8 @@ public:
       }
       // Forwarding-loop RPC calls already have an accepting owner and go
       // straight to its Worker preparation. Only fetch needs asset routing.
-      if (version->assets && (awaitReady || !localOpen) && (entrypoint.empty() || entrypoint == "default")) {
+      if (!selfExport && version->assets && (awaitReady || !localOpen) &&
+          (entrypoint.empty() || entrypoint == "default")) {
         if (assetHandoff) {
           assetHandoff->publish({version, expiresAtMonotonicMs, false, std::move(reader)});
           auto open = [this, version = std::move(version), allocation = std::move(allocation),
