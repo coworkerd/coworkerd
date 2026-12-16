@@ -614,8 +614,19 @@ Before draining, read the two owner records, the exposure watermark
 and the final synced checkpoint from disk. Try to reserve one byte
 more than the remaining node upload allowance, then try the exact
 remainder. Only the latter should fit. After draining and checking
-the publication receipt, the full allowance should fit again. Replay
-from the fresh bucket and verify the checksum and SQL as above. This
+the publication receipt, the full allowance should fit again.
+
+Check the private receipts *before* any read-only reopen. Before
+publication expect only the physical WAL cursor. After drain the same
+cursor must remain and the logical position must identify the exact
+published file. The node lists that key and checks its conditional
+ranges on the recovery worker, once for the last small log. Compare the
+key, validator, size, pages and checksum with a separate replay. A
+changed validator or missing or mismatched WAL receipt leaves the old
+position alone. The returning node must still select the same endpoint
+and verify the reopened prefix.
+
+Replay from the fresh bucket and verify the checksum and SQL as above. This
 case covers a new root with no partners or existing siblings. The fixture
 supplies the process launch, lease and invocation. The node creates its
 own slot. Actual daemon launch and the first routed client result need

@@ -105,6 +105,7 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
   live();
   auto reply = std::make_shared<ReplayReply>();
   KJ_REQUIRE(!job.storeCursor || job.position);
+  KJ_REQUIRE(!job.publishedCursor || (job.position && job.position->save && !job.storeCursor));
   if (job.position) {
     KJ_REQUIRE(!job.input && !job.seed && !job.prior && !job.staging);
     auto& request = *job.position;
@@ -115,7 +116,26 @@ std::shared_ptr<const ReplayReply> replayDatabase(const ReplayJob& job, ObjectSt
         "different checkpoint owner");
     auto stack = kj::newDiskDirectory(KJ_SYSCALL_FD(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)));
     auto boot = CachedPosition::boot();
-    if (job.storeCursor) {
+    if (job.publishedCursor) {
+      // Only this final file needs a read. The local WAL position and
+      // the owner log's confirmed checksum are independent of its bytes.
+      const auto& cursor = *job.publishedCursor;
+      const auto& save = *request.save;
+      const auto& endpoint = save.endpoint.value();
+      const auto& file = endpoint.key.file;
+      KJ_REQUIRE(endpoint.key.database == job.db && file.term == job.term && file.kind == File::SMALL_LOG);
+      if (request.cursor(*stack, job.db, boot, live) != cursor || cursor.tip.through != file.end ||
+          cursor.tip.pageSize != endpoint.pageSize || cursor.checksum != endpoint.checksum) return reply;
+      auto io = kj::setupAsyncIo();
+      ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
+      ListedObject item{key(endpoint.key), 0, endpoint.etag, endpoint.bytes};
+      auto meta = readSelected(objects, endpoint.key, item, ltx::codec(), [](auto, auto) {}, io.waitScope, live);
+      if (!meta || meta->header.first != file.start || meta->header.last != file.end ||
+          meta->header.pageSize != endpoint.pageSize || meta->header.pageCount != endpoint.pageCount ||
+          meta->trailer.postChecksum != endpoint.checksum) return reply;
+      live();
+      request.run(*stack, job.db, boot, live);
+    } else if (job.storeCursor) {
       reply->cursor = request.cursor(*stack, job.db, boot, live, job.storeCursor);
     } else {
       reply->candidate = request.run(*stack, job.db, boot, live);

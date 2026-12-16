@@ -893,14 +893,22 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   auto saved = receipt.cursor(*root, db, CachedPosition::boot(), [] {});
   KJ_REQUIRE(saved.has_value() && !saved->tip.frames && saved->tip.through == 2 &&
       saved->checksum == second->postChecksum, "missing checkpoint receipt");
+  KJ_REQUIRE(!receipt.run(*root, db, CachedPosition::boot(), [] {}));
   KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2 &&
       disk.evidence().published == 2 && !disk.read(1) && !disk.read(2));
   KJ_REQUIRE(bool(budget->reserve(db, term, 4ull << 30)));
 
+  auto logical = receipt.run(*root, db, CachedPosition::boot(), [] {});
+  KJ_REQUIRE(logical.has_value() && logical->endpoint && logical->position == (LocalPosition{term, 2, saved->checksum}) &&
+      logical->endpoint->pageSize == saved->tip.pageSize && logical->endpoint->checksum == second->postChecksum &&
+      receipt.cursor(*root, db, CachedPosition::boot(), [] {}) == saved, "missing publication receipt");
   auto restored = std::make_shared<ProbeSlot>();
   restored->term = term;
   auto restore = [&](NodeImage image, auto listing) -> kj::Promise<void> {
     KJ_REQUIRE(image.image->history.plan().through == 2 && listing.size() == 1 &&
+        listing.front().key == key(logical->endpoint->key) && listing.front().etag == logical->endpoint->etag &&
+        listing.front().size == logical->endpoint->bytes &&
+        image.image->history.boundary()->pageCount == logical->endpoint->pageCount &&
         image.image->history.checksum() == second->postChecksum);
     auto copy = fs->getCurrent().openFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
     copy->writeAll(image.image->reader()->readAllBytes());

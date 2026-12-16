@@ -255,6 +255,102 @@ struct Test {
     KJ_REQUIRE(error != kj::none && !installs && !slot.served && !slot.recorded());
   }
 };
+// A published key and a physical checkpoint are independently obtained.
+// A mismatch on either side must leave both original receipts alone.
+void published(kj::AsyncIoContext& io) {
+  auto name = (std::filesystem::temp_directory_path() / "published-image-XXXXXX").string();
+  KJ_REQUIRE(mkdtemp(name.data()) != nullptr);
+  KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(name, ignored); });
+  Test t(io, true);
+  t.directory = name;
+  auto stack = kj::newDiskDirectory(KJ_SYSCALL_FD(open(name.c_str(), O_DIRECTORY | O_RDONLY)));
+  auto boot = CachedPosition::boot();
+  auto owner = *t.epoch;
+  auto attempt = std::make_shared<const Database>(db);
+  auto sum = t.source.post;
+  FileKey key1{db, {File::SMALL_LOG, 1, 1, old}}, key2{db, {File::SMALL_LOG, 2, 2, old}};
+  auto& first = t.source.files.at(key(key1));
+  auto& last = t.source.files.at(key(key2));
+  auto prior = t.source.firstSum;
+  CachedPosition record{t.bucket, owner, old, LocalCheckpoint{{old, 1, prior},
+      VerifiedEndpoint{key1, first.tag(), first.bytes.size(), prior, 4096, 100}}};
+  record.run(*stack, db, boot, [] {});
+  record.save.reset();
+  WalCursor wal{{std::string(64, 'd'), 17, 2, 4096, 12, {0x80, 0x01}}, sum};
+  ReplayJob base{db, old, owner, t.epoch, attempt};
+  base.position = CachedPosition{t.bucket, owner, old, LocalCheckpoint{{old, 2, sum},
+      VerifiedEndpoint{key2, last.tag(), last.bytes.size(), sum, 4096, 100}}};
+  base.publishedCursor = wal;
+  auto run = [&](ReplayJob job, uint64_t expected = 1) {
+    auto physical = record.cursor(*stack, db, boot, [] {});
+    t.submit(std::make_shared<const ReplayJob>(std::move(job))).wait(io.waitScope);
+    KJ_REQUIRE(record.cursor(*stack, db, boot, [] {}) == physical);
+    auto check = record.run(*stack, db, boot, [] {});
+    KJ_REQUIRE(check.has_value() && check->position.through == expected &&
+        check->endpoint->key == (expected == 1 ? key1 : key2));
+  };
+  run(base);  // Missing physical receipt.
+  auto other = wal;
+  ++other.tip.openId;
+  record.cursor(*stack, db, boot, [] {}, other);
+  run(base);
+  record.cursor(*stack, db, boot, [] {}, wal);
+  auto wrong = base;
+  wrong.publishedCursor->tip.frames++;
+  run(wrong);
+  wrong = base;
+  wrong.position->save->endpoint->pageSize *= 2;
+  run(wrong);
+  wrong = base;
+  wrong.position->save->endpoint->checksum ^= 1;
+  run(wrong);
+  wrong = base;
+  wrong.position->save->endpoint->key.file.end++;
+  run(wrong);
+  KJ_REQUIRE(!last.heads);
+  wrong = base;
+  wrong.position->save->endpoint->etag = "superseded";
+  run(wrong);
+  KJ_REQUIRE(!last.starts);
+  last.changes = 1;
+  run(base);
+  KJ_REQUIRE(last.starts == 1 && !last.changes);
+  base.position->save->endpoint->etag = last.tag();
+  wrong = base;
+  ++wrong.position->save->endpoint->pageCount;
+  run(wrong);
+  // A valid file can still be for a different range or database image.
+  auto& substituted = t.source.files[key(FileKey{db, {File::SMALL_LOG, 1, 2, old}})];
+  substituted.bytes = last.bytes;
+  substituted.revision = last.revision;
+  wrong = base;
+  wrong.position->save->endpoint->key.file.start = 1;
+  run(wrong);
+  auto& longer = t.source.files[key(FileKey{db, {File::SMALL_LOG, 2, 3, old}})];
+  longer.bytes = last.bytes;
+  longer.revision = last.revision;
+  wrong = base;
+  ++wrong.position->save->endpoint->key.file.end;
+  ++wrong.position->save->position.through;
+  ++wrong.publishedCursor->tip.through;
+  record.cursor(*stack, db, boot, [] {}, wrong.publishedCursor);
+  run(wrong);
+  wrong = base;
+  wrong.position->save->endpoint->pageSize *= 2;
+  wrong.publishedCursor->tip.pageSize *= 2;
+  record.cursor(*stack, db, boot, [] {}, wrong.publishedCursor);
+  run(wrong);
+  wrong = base;
+  wrong.position->save->endpoint->checksum ^= 1;
+  wrong.position->save->position.checksum ^= 1;
+  wrong.publishedCursor->checksum ^= 1;
+  record.cursor(*stack, db, boot, [] {}, wrong.publishedCursor);
+  run(wrong);
+  record.cursor(*stack, db, boot, [] {}, wal);
+  run(base, 2);
+  KJ_REQUIRE(!first.heads && last.starts == 5 && substituted.starts == 1 && longer.starts == 1,
+      first.heads, last.starts, substituted.starts, longer.starts);
+}
 void testReturn(kj::AsyncIoContext& io, std::string_view check) {
   auto name = (std::filesystem::temp_directory_path() / "opening-image-XXXXXX").string();
   KJ_REQUIRE(mkdtemp(name.data()) != nullptr);
@@ -376,6 +472,7 @@ void testReturn(kj::AsyncIoContext& io, std::string_view check) {
 int main() {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  published(io);
   {
     Test t(io);
     auto& first = t.source.files.begin()->second;
