@@ -648,10 +648,12 @@ export async function waitForDurableMembership(cluster, candidates = cluster.nod
 
 async function waitForWalPeers(cluster, owner) {
   const peers = cluster.nodes.filter(node => node !== owner);
-  await eventually('the database owner has both WAL confirmation streams', async () => {
+  // Each append gets its own sink. The signed LOG sessions survive
+  // between sends. Only the flushed replies below prove a write.
+  await eventually('the owner has both WAL peer connections', async () => {
     const { durableLog } = await cluster.state(owner);
     assert.equal(durableLog.peers.want, peers.length);
-    assert.ok(peers.every(peer => durableLog.peers.streams.some(stream => stream.nodeId === peer && stream.open)));
+    for (const peer of peers) assert.equal(durableLog.peerSessions[peer]?.connected, true, peer);
   });
   return peers;
 }
@@ -4043,11 +4045,9 @@ async function durablePeerAck(cluster) {
     assert.ok(!owners[0].released && cluster.nodes.includes(owners[0].nodeId));
     return owners[0].nodeId;
   });
-  const peers = cluster.nodes.filter(node => node !== owner);
   const warm = await workerCall(cluster, ingress, tenant, worker, { method: 'POST', body: 'warm' });
   assert.equal(json(warm, 200, 'warm write'), 'warm');
-  const before = await cluster.state(owner);
-  assert.equal(before.durableLog.peers.want, peers.length);
+  const peers = await waitForWalPeers(cluster, owner);
   const earlyResponses = [];
   for (const [suffix, value] of [['', 'http'], ['/rpc', 'rpc']]) {
     const early = await heldPeerWrite(cluster, peers, cluster.urls[ingress] + path + suffix, value, async () => {
@@ -4887,13 +4887,9 @@ async function durableThreadedFence(cluster) {
   const { namespaceId, owners: [old] } = await namespace();
   assert.ok(old && cluster.nodes.includes(old.nodeId));
   const objectId = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update('takeover').digest('hex');
-  const peers = cluster.nodes.filter(node => node !== old.nodeId);
+  const peers = await waitForWalPeers(cluster, old.nodeId);
+  assert.equal(peers.length, 2);
   const [ingress] = peers;
-  await eventually('both peers are reachable before the fence', async () => {
-    const { durableLog } = await cluster.state(old.nodeId);
-    assert.equal(durableLog.peers.want, 2);
-    assert.ok(peers.every(peer => durableLog.peers.streams.some(stream => stream.nodeId === peer && stream.open)));
-  });
   const child = await durableGeneration(cluster, old.nodeId);
   assert.equal(child.lifecycle?.durableServer, 'threaded');
   const { durableLog: before } = await cluster.state(old.nodeId);
