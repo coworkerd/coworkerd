@@ -4,7 +4,6 @@
 // Worker names in the deployment operations are full names, <tenant>/<worker>.
 #include "deployment.h"
 #include "json.h"
-#include "manifests.h"
 #include "object-store.h"
 #include "tenancy.h"
 
@@ -19,20 +18,6 @@
 #include <vector>
 
 namespace coworkerd {
-
-struct ControlContext {
-  ObjectStore& storage;
-  ManifestStore& state;
-  kj::Timer& timer;
-  kj::Network& network;
-  const kj::HttpHeaderTable& headers;
-  std::string token;  // the nodes' management token (trial loads)
-  // The members trial loads go to: the heartbeats under members/ in `storage`, live within ttlSeconds + livenessGraceMs
-  // of the listing's Date.
-  uint32_t memberTtlSeconds = 15, memberGraceMs = 10000;
-  // control.cleanupGraceMs: a deletion's cleanup removes only objects older than this (deployment-tool.c++).
-  uint64_t cleanupGraceMs = 3600000;
-};
 
 // ---- deployment-tool.c++ ----
 int runDeploymentTool(int argc, char** argv);
