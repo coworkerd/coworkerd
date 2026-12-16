@@ -388,7 +388,7 @@ void boundCopy(kj::WaitScope& wait, const kj::Directory& dir, bool expired) {
   }
   KJ_REQUIRE(found && state.image == input.image && input.bytes == store.image, "wrong retry source");
   for (uint32_t n = state.next; n <= PAGES; ++n) KJ_REQUIRE(stage(input, n));
-  KJ_REQUIRE(copy->finish(target, grant, input.image, 700).wait(wait));
+  KJ_REQUIRE(copy->finish(target, grant, input.image, [] { return 700; }).wait(wait));
   copy->fence(target).wait(wait);
   state = copy->progress(target).wait(wait);
   KJ_REQUIRE(state.complete && state.timestampMs == 700, "missing upload time");

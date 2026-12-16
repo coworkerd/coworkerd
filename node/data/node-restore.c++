@@ -135,16 +135,16 @@ public:
   }
 
   kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image,
-      int64_t timestampMs) override {
+      std::function<int64_t()> wallClockMs) override {
     check(db);
     validate(image);
-    if (!held || held->grant != grant || held->firstFileMs || timestampMs <= 0 ||
+    if (!held || held->grant != grant || held->firstFileMs || !wallClockMs ||
         held->next <= image.pageCount || (held->image && *held->image != image)) return false;
-    return publish(*held, image, timestampMs);
+    return publish(*held, image, std::move(wallClockMs));
   }
 
 private:
-  kj::Promise<bool> publish(Head expected, RestoreImage image, int64_t timestampMs) {
+  kj::Promise<bool> publish(Head expected, RestoreImage image, std::function<int64_t()> wallClockMs) {
     held.reset();
     auto attempt = co_await target->acquireForRestore(expected);
     if (!attempt) co_return false;
@@ -156,19 +156,30 @@ private:
           term.generation == WRITE_GENERATION && term.number, "invalid restore acquisition");
       auto complete = expected;
       complete.image = image;
-      complete.firstFileMs = timestampMs;
       complete.firstTerm = term;
       FileKey first{binding.target, {File::SNAPSHOT, 1, image.through, term}};
-      auto result = co_await attempt->publish(expected, complete, std::move(first));
-      if (result) {
-        KJ_REQUIRE(*result == complete, "unexpected restore publication result");
-        held = complete;
-        co_return true;
+      complete.firstFileMs = wallClockMs();
+      if (complete.firstFileMs > 0) {
+        auto result = co_await attempt->publish(expected, complete, std::move(first));
+        if (result) {
+          KJ_REQUIRE(*result == complete, "unexpected restore publication result");
+          held = complete;
+          co_return true;
+        }
       }
     } catch (...) {
       failure = kj::getCaughtExceptionAsKj();
     }
-    co_await attempt->release();
+    try {
+      co_await attempt->release();
+    } catch (...) {
+      KJ_IF_SOME(error, failure) {
+        auto releaseError = kj::getCaughtExceptionAsKj();
+        error.wrapContext(__FILE__, __LINE__, kj::str("restore release: ", releaseError.getDescription()));
+      } else {
+        throw;
+      }
+    }
     KJ_IF_SOME(error, failure) { kj::throwRecoverableException(kj::mv(error)); }
     co_return false;
   }
@@ -213,8 +224,8 @@ public:
     return writer(target, current, image).stage(target, current, image, number, bytes);
   }
   kj::Promise<bool> finish(const Database& target, Grant current, const RestoreImage& image,
-      int64_t timestampMs) override {
-    return writer(target, current, image).finish(target, current, image, timestampMs);
+      std::function<int64_t()> wallClockMs) override {
+    return writer(target, current, image).finish(target, current, image, std::move(wallClockMs));
   }
 
 private:

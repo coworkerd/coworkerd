@@ -79,9 +79,10 @@ public:
   // is staged, under the same rules as stage. The database then holds
   // exactly that image at that commit. An image without pages stages
   // nothing, so finish declares it. The grant stays open after finish. The
-  // first file's header carries timestampMs, the wall time at which the
-  // restore writes it, never the source commit's time (decision 131, §10).
-  virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&, int64_t timestampMs) = 0;
+  // owner samples wallClockMs after acquisition, just before it writes the
+  // first file. Recovery keeps the time in that header (decision 131, §10).
+  virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&,
+      std::function<int64_t()> wallClockMs) = 0;
 };
 
 // The activation adapter: the tenant writer and its reads.

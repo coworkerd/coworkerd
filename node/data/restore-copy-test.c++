@@ -180,7 +180,7 @@ struct Target {
   uint32_t next = 1;
   bool complete = false;
   int64_t timestampMs = 0;  // the first file's header time
-  int64_t finishedAt = 0;  // the clock when the finish was sent
+  int64_t finishedAt = 0;  // the clock at the first write
   std::optional<Bookmark> firstFile;  // the point the first file holds
   Image image() const {
     return {declared ? declared->pageSize : PAGE, declared ? declared->pageCount : 0, pages};
@@ -548,11 +548,11 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     co_return true;
   }
 
-  kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image, int64_t timestampMs) override {
+  kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image,
+      std::function<int64_t()> wallClockMs) override {
     addressed(db);
     auto id = db.object.namespaceId;
     auto declared = image;
-    auto sentAt = w.clock;
     co_await step("finish");
     if (!w.writable(id, grant)) co_return false;
     auto& t = w.targets[id];
@@ -567,8 +567,8 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
         "incomplete upload");
     KJ_REQUIRE(aggregate(t.image()) == declared.checksum, "upload checksum mismatch");
     t.complete = true;
-    t.timestampMs = timestampMs;
-    t.finishedAt = sentAt;
+    t.timestampMs = wallClockMs();
+    t.finishedAt = w.clock;
     t.firstFile = pointOf(declared.through, t.image(), db);
     ++w.finishes;
     w.log.push_back(who + " finished");
