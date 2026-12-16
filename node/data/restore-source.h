@@ -37,8 +37,11 @@ struct RestoreSnapshot {
 };
 
 using RestoreSelection = std::shared_ptr<const RestoreSnapshot>;
+// The worker checks growth before a write. Caller-owned direct lookups
+// can supply their own scratch reservation.
+using RestoreSize = std::function<void(uint64_t)>;
 kj::Promise<RestoreSelection> lookupRestore(RestoreBucket, const kj::Directory& scratch,
-    Database, std::variant<int64_t, Bookmark>, uint64_t retentionMs, std::function<bool()> current);
+    Database, std::variant<int64_t, Bookmark>, uint64_t retentionMs, std::function<bool()> current, RestoreSize reserve = {});
 
 // Keep the snapshot alive until the last page has been consumed. A missing
 // point never starts an image. Supply worker reads, even for the first page.
@@ -49,7 +52,7 @@ kj::Promise<bool> streamRestore(RestoreSelection, Bookmark, RestorePages&, Resto
 // cancellation and deadline checks there, including while the worker reads.
 using RestoreAddress = std::variant<int64_t, Bookmark>;
 RestoreSelection runRestoreLookup(ObjectStoreConfig, const std::filesystem::path&, Database,
-    RestoreAddress, uint64_t retentionMs, std::function<bool()> current);
+    RestoreAddress, uint64_t retentionMs, std::function<bool()> current, RestoreSize reserve = {});
 
 using ScheduleRestore = std::function<kj::Promise<RestoreSelection>(Database, RestoreAddress)>;
 NodeRestoreSelector bucketRestoreSelector(ScheduleRestore);
@@ -58,19 +61,25 @@ kj::Promise<bool> readRestoreSource(ScheduleRestore, RestoreWindow, Bookmark, Re
 OpenRestoreCopy bucketRestoreCopy(ScheduleRestore, RestoreWindow, OpenRestoreTarget);
 
 // One pool shared by the tenant writer's selections and page reads.
-// A serial copy needs one slot at a time. Two slots allow an unrelated
-// copy to progress while one source is slow. Saturation is retryable and
-// never queues more images or windows than the configured concurrency.
+// Worker concurrency bounds active I/O. Separately budget open images
+// and one read window per image until the last file reference is gone.
+// Bind schedule() to the authenticated tenant, across all its sources.
+// Leave room for transient listings and encoded input on each worker.
 class RestoreWorkers {
 public:
-  using Lookup = std::function<RestoreSelection(Database, RestoreAddress, std::function<bool()>)>;
-  RestoreWorkers(uint32_t concurrency, ObjectStoreConfig, std::filesystem::path scratch, uint64_t retentionMs);
-  RestoreWorkers(uint32_t concurrency, Lookup);
+  struct Limits {
+    uint32_t images, imagesPerTenant;
+    uint64_t bytes, bytesPerTenant;
+  };
+  using Lookup = std::function<RestoreSelection(Database, RestoreAddress, std::function<bool()>, RestoreSize)>;
+  RestoreWorkers(uint32_t concurrency, Limits, ObjectStoreConfig,
+      std::filesystem::path scratch, uint64_t retentionMs);
+  RestoreWorkers(uint32_t concurrency, Limits, Lookup);
   KJ_DISALLOW_COPY_AND_MOVE(RestoreWorkers);
 
   // The callbacks cannot extend the pool's lifetime. Dropping a pending
   // promise asks its worker to stop at the next I/O boundary.
-  ScheduleRestore schedule() const;
+  ScheduleRestore schedule(std::string tenantId) const;
   RestoreWindow window() const;
 
 private:

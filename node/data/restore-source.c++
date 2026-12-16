@@ -12,6 +12,7 @@
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
+#include <map>
 #include <mutex>
 #include <thread>
 
@@ -94,6 +95,7 @@ struct Lookup {
   const kj::Directory& dir;
   Database database;
   std::function<bool()> current;
+  RestoreSize reserve;
   std::string changed;
   RestoreImage image{};
   std::shared_ptr<const kj::OwnFd> file;
@@ -185,6 +187,7 @@ public:
         auto next = sums.pageChecksum(n, bytes);
         sum = sums.replacePage(sum, slots[n - 1], next);
         slots[n - 1] = next;
+        if (job.reserve) job.reserve(uint64_t(n) * bytes.size());
         file->write(uint64_t(n - 1) * bytes.size(), kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
       });
       auto& h = m.header;
@@ -206,6 +209,7 @@ public:
       }
       slots.resize(h.pageCount);
       KJ_REQUIRE(sum == post, "wrong restore database checksum");
+      if (job.reserve) job.reserve(uint64_t(h.pageSize) * h.pageCount);
       file->truncate(uint64_t(h.pageSize) * h.pageCount);
       prior.emplace(PageBoundary{db, part.file.term, part.file.end, h.pageSize, h.pageCount});
     }
@@ -229,10 +233,10 @@ public:
 
 kj::Promise<RestoreSelection> lookupRestore(RestoreBucket store, const kj::Directory& dir,
     Database db, std::variant<int64_t, Bookmark> requested, uint64_t retentionMs,
-    std::function<bool()> current) {
+    std::function<bool()> current, RestoreSize reserve) {
   std::set<std::string> restarted;
   for (;;) {
-    Lookup job{store, dir, db, current, {}, {}, {}};
+    Lookup job{store, dir, db, current, reserve, {}, {}, {}};
     auto select = nodeRestoreSelector([&](const Database&) { return std::make_unique<Source>(job); },
         retentionMs);
     try {
@@ -281,13 +285,14 @@ kj::Promise<bool> streamRestore(RestoreSelection selection, Bookmark point, Rest
 }
 
 RestoreSelection runRestoreLookup(ObjectStoreConfig config, const std::filesystem::path& scratch,
-    Database source, RestoreAddress requested, uint64_t retentionMs, std::function<bool()> current) {
+    Database source, RestoreAddress requested, uint64_t retentionMs, std::function<bool()> current,
+    RestoreSize reserve) {
   KJ_REQUIRE(current(), "cancelled before restore dispatch");
   auto io = kj::setupAsyncIo();
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
   auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(scratch.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
   return lookupRestore(RestoreBucket::from(objects), *directory, std::move(source), std::move(requested),
-      retentionMs, std::move(current)).wait(io.waitScope);
+      retentionMs, std::move(current), std::move(reserve)).wait(io.waitScope);
 }
 
 namespace {
@@ -325,6 +330,71 @@ OpenRestoreCopy bucketRestoreCopy(ScheduleRestore run, RestoreWindow read, OpenR
 }
 
 struct RestoreWorkers::Pool {
+  // Outlives the worker threads when the destination is still writing.
+  struct Budget {
+    explicit Budget(Limits limits): limits(limits) {
+      KJ_REQUIRE(limits.imagesPerTenant && limits.imagesPerTenant <= limits.images &&
+          limits.bytesPerTenant && limits.bytesPerTenant <= limits.bytes, "invalid restore budget");
+    }
+    struct Usage { uint32_t count = 0; uint64_t bytes = 0; };
+    const Limits limits;
+    std::mutex lock;
+    Usage total;
+    std::map<std::string, Usage> tenants;
+  };
+
+  struct Charge {
+    std::shared_ptr<Budget> budget;
+    std::string tenant;
+    uint64_t bytes = 0;
+
+    Charge(std::shared_ptr<Budget> state, std::string id)
+        : budget(std::move(state)), tenant(std::move(id)) {
+      std::lock_guard guard(budget->lock);
+      if (budget->total.count == budget->limits.images)
+        kj::throwFatalException(KJ_EXCEPTION(OVERLOADED, "restore image limit"));
+      auto& owner = budget->tenants[tenant];
+      if (owner.count == budget->limits.imagesPerTenant)
+        kj::throwFatalException(KJ_EXCEPTION(OVERLOADED, "tenant restore image limit"));
+      ++owner.count;
+      ++budget->total.count;
+    }
+    KJ_DISALLOW_COPY_AND_MOVE(Charge);
+
+    // Only the lookup thread grows a charge. Keep its high water mark
+    // across truncation and retries. The final handoff may shrink it.
+    void resize(uint64_t size, bool final = false) {
+      auto window = std::min(WINDOW, size);
+      KJ_REQUIRE(size <= UINT64_MAX - window);
+      auto next = size + window;
+      if (next == bytes || (!final && next < bytes)) return;
+      std::lock_guard guard(budget->lock);
+      auto& owner = budget->tenants.at(tenant);
+      auto& total = budget->total;
+      if (next > budget->limits.bytes - (total.bytes - bytes) ||
+          next > budget->limits.bytesPerTenant - (owner.bytes - bytes))
+        kj::throwFatalException(KJ_EXCEPTION(OVERLOADED, "restore scratch limit"));
+      total.bytes = total.bytes - bytes + next;
+      owner.bytes = owner.bytes - bytes + next;
+      bytes = next;
+    }
+
+    ~Charge() {
+      std::lock_guard guard(budget->lock);
+      auto& owner = budget->tenants.at(tenant);
+      budget->total.bytes -= bytes;
+      --budget->total.count;
+      owner.bytes -= bytes;
+      if (--owner.count == 0) budget->tenants.erase(tenant);
+    }
+  };
+
+  struct Retained {
+    std::shared_ptr<Charge> charge;
+    std::shared_ptr<const kj::OwnFd> file;
+  };
+
+  const std::shared_ptr<Budget> budget;
   const uint32_t concurrency;
   const Lookup lookup;
   std::atomic<bool> stopping = false;
@@ -334,7 +404,8 @@ struct RestoreWorkers::Pool {
   std::deque<kj::Function<void()>> queue;
   std::vector<std::thread> threads;
 
-  Pool(uint32_t concurrency, Lookup lookup): concurrency(concurrency), lookup(std::move(lookup)) {
+  Pool(uint32_t concurrency, Limits limits, Lookup lookup)
+      : budget(std::make_shared<Budget>(limits)), concurrency(concurrency), lookup(std::move(lookup)) {
     KJ_REQUIRE(concurrency && this->lookup, "invalid restore worker configuration");
     try {
       for (uint32_t n = 0; n < concurrency; ++n) threads.emplace_back([this] { run(); });
@@ -399,24 +470,37 @@ struct RestoreWorkers::Pool {
   }
 };
 
-RestoreWorkers::RestoreWorkers(uint32_t concurrency, Lookup lookup)
-    : workers(std::make_shared<Pool>(concurrency, std::move(lookup))) {}
+RestoreWorkers::RestoreWorkers(uint32_t concurrency, Limits limits, Lookup lookup)
+    : workers(std::make_shared<Pool>(concurrency, limits, std::move(lookup))) {}
 
-RestoreWorkers::RestoreWorkers(uint32_t concurrency, ObjectStoreConfig config,
+RestoreWorkers::RestoreWorkers(uint32_t concurrency, Limits limits, ObjectStoreConfig config,
     std::filesystem::path scratch, uint64_t retentionMs)
-    : RestoreWorkers(concurrency, [config = std::move(config), scratch = std::move(scratch), retentionMs]
-        (Database db, RestoreAddress requested, std::function<bool()> current) {
+    : RestoreWorkers(concurrency, limits, [config = std::move(config), scratch = std::move(scratch), retentionMs]
+        (Database db, RestoreAddress requested, std::function<bool()> current, RestoreSize reserve) {
       return runRestoreLookup(config, scratch, std::move(db), std::move(requested),
-          retentionMs, std::move(current));
+          retentionMs, std::move(current), std::move(reserve));
     }) {}
 
-ScheduleRestore RestoreWorkers::schedule() const {
-  return [weak = std::weak_ptr(workers)](Database source, RestoreAddress address) -> kj::Promise<RestoreSelection> {
+ScheduleRestore RestoreWorkers::schedule(std::string tenantId) const {
+  KJ_REQUIRE(!tenantId.empty(), "missing restore tenant");
+  return [weak = std::weak_ptr(workers), tenant = std::move(tenantId)](
+      Database source, RestoreAddress address) -> kj::Promise<RestoreSelection> {
     auto pool = weak.lock();
     if (!pool) return KJ_EXCEPTION(DISCONNECTED, "restore workers stopped");
-    return pool->submit<RestoreSelection>([owner = pool.get(), source = std::move(source),
-        address = std::move(address)](auto current) mutable {
-      return owner->lookup(std::move(source), std::move(address), current);
+    return pool->submit<RestoreSelection>([owner = pool.get(), tenant, source = std::move(source),
+        address = std::move(address)](auto current) mutable -> RestoreSelection {
+      auto charge = std::make_shared<Pool::Charge>(owner->budget, tenant);
+      auto selected = owner->lookup(std::move(source), std::move(address), current,
+          [charge](uint64_t bytes) { charge->resize(bytes); });
+      if (!selected) return {};
+      auto& image = selected->image;
+      charge->resize(uint64_t(image.pageSize) * image.pageCount, true);
+      // Alias the file itself so a queued window or a copied snapshot
+      // cannot keep the descriptor open without its reservation.
+      auto held = std::make_shared<Pool::Retained>(std::move(charge), selected->file);
+      auto file = std::shared_ptr<const kj::OwnFd>(held, held->file.get());
+      return std::make_shared<const RestoreSnapshot>(
+          RestoreSnapshot{selected->request, image, std::move(file)});
     });
   };
 }
