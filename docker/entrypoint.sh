@@ -290,8 +290,10 @@ secrets() {
     local b=$bucket id=$1 action out="" prefix
     # nodes/*: a node reads and lists every node's Durable Object log, because it rebuilds an object from the
     # segments of whoever owned its shard before (nodes/<id>/wal/...); writing stays its own prefix.
+    # SeaweedFS 4.48 only matches an object path as a prefix action
+    # ending in '*'. Keep the three marker stems separate from cluster/*.
     for prefix in cluster/bucket cluster/format/1 cluster/format/do-root-1; do
-      out+="\"Read:$b/$prefix\","
+      out+="\"Read:$b/$prefix*\","
     done
     for prefix in cluster/features cluster/changes cluster/retired-nodes tenant-ids namespaces hostnames tenants members do nodes; do
       out+="\"Read:$b/$prefix/*\","

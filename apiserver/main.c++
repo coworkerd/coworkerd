@@ -686,8 +686,6 @@ private:
       }
       const auto id = workerFullId(tenant, worker);
       requireStorage(target->workerId == id && target->versionId == version, "wrong stored version");
-      if (target->hasDurableObjects())
-        co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "namespace deployment unavailable");
       const auto pin = versionPin(*target);
       TrialService service{storage, timer, network, headerTable, settings.token, settings.memberTtlSeconds,
           settings.memberGraceMs, [this] { return admission.active() && !writer.isStopped(); }};
@@ -699,11 +697,15 @@ private:
             entry->second.versions.at(version).definitionHash != pin.definitionHash)
           failConflict("stored version changed during activation");
         Revision edit{base};
+        if (auto reason = workerNamespaces(edit, *target, true)) {
+          rejected = ApiAnswer::error(reason->status, reason->code, reason->reason);
+          failConflict("namespace edit refused");
+        }
         if (auto reason = request.activateIn(edit.manifest, pin, writer.defaultHostname())) {
           rejected = ApiAnswer::error(reason->status, reason->code, reason->reason);
           failConflict("activation refused");
         }
-        unchanged = edit.manifest.workers.at(worker).active == entry->second.active;
+        unchanged = edit.manifest.workers.at(worker) == entry->second;
         return edit;
       }, [&](const state::Manifest& base, const state::Manifest& proposal) -> kj::Promise<void> {
         auto verdict = co_await budget.run(proposal, worker,

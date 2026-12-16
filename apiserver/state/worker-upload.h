@@ -4,6 +4,7 @@
 #include "log-cleaning.h"
 #include "registration-response.h"
 #include "tenant-trial.h"
+#include "worker-namespaces.h"
 #include "state/route-rule.h"
 
 #include <kj/vector.h>
@@ -191,8 +192,6 @@ kj::Promise<ApiAnswer> publishUpload(BucketWriter<Objects>& writer, Caller calle
   auto pin = versionPin(input.definition());
   if (pin.workerId != workerFullId(request.tenant, request.worker) || pin.versionId != request.label)
     co_return ApiAnswer::error(400, "INVALID_REQUEST", "wrong deployment target");
-  if (input.definition().hasDurableObjects())
-    co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "namespace deployment unavailable");
   std::optional<TenantRefusal> refused;
   std::optional<ApiAnswer> rejected;
   try {
@@ -203,6 +202,8 @@ kj::Promise<ApiAnswer> publishUpload(BucketWriter<Objects>& writer, Caller calle
         failConflict("upload refused");
       }
       auto edit = std::get<Revision>(std::move(proposed));
+      refused = workerNamespaces(edit, input.definition(), request.activate);
+      if (refused) failConflict("namespace edit refused");
       if (request.activate) {
         refused = request.activateIn(edit.manifest, pin, writer.defaultHostname());
         if (refused) failConflict("activation refused");
