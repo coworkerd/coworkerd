@@ -386,20 +386,7 @@ private:
 using ControlAdmission = coworkerd::control::ControlAdmission<coworkerd::ObjectStore>;
 using TenantWriter = coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
 
-struct ControlReports {
-  void reportMissing(std::string, std::string, std::string, coworkerd::state::CodeKey) {
-    std::cerr << "[control] missing tenant content" << std::endl;
-  }
-  void reportDeleted(std::string, std::string) {
-    std::cerr << "[control] deleted namespace still referenced" << std::endl;
-  }
-  void reportUnreferenced(coworkerd::state::CodeKey, uint64_t) {
-    std::cerr << "[control] unreferenced tenant content" << std::endl;
-  }
-  void unprovenUsage(const coworkerd::state::HourlyUsageKey&, const std::string&) {
-    std::cerr << "[control] unproven usage contribution" << std::endl;
-  }
-};
+using coworkerd::control::ControlReports;
 
 class ControlService final: public kj::HttpService {
 public:
@@ -576,6 +563,14 @@ private:
     if (area == "usage" && n == 4) {
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
       co_return co_await usage(caller, tenant, query, response);
+    }
+    if (area == "databases" && n == 6 && segments[5] == "query") {
+      if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
+      auto target = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, segments[4]);
+      if (target.response.status != 200) co_return co_await send(response, std::move(target.response));
+      if (!target.activeId) co_return co_await fail(response, 409, "CONFLICT", "database is not active");
+      // The node must confirm this exact namespace before executing SQL.
+      co_return co_await unavailable(response);
     }
     if (area == "databases" && n <= 5) {
       if (is(kj::HttpMethod::GET)) {

@@ -1000,6 +1000,14 @@ kj::Promise<Lookup> TenantCatalog::byId(std::string id) {
   });
 }
 
+kj::Promise<Lookup> TenantCatalog::trialBase(std::string id, uint64_t minimum) {
+  auto it = state->residents.find(id);
+  // Only a resident can use refresh admission. Cold trials still share
+  // ordinary miss and capacity limits.
+  bool behind = it != state->residents.end() && it->second.tenant->manifest.revision < minimum;
+  return state->lookup({Name::ID, std::move(id)}, behind, minimum);
+}
+
 kj::Promise<Lookup> TenantCatalog::route(std::string hostname, std::string path) {
   // Candidate extraction and prefix ranking must see the same path.
   if (auto query = path.find('?'); query != std::string::npos) path.resize(query);

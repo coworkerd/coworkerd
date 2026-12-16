@@ -22,6 +22,7 @@ test('settle competing proposals before control admission and serve only the sco
   const objects = new Map();
   const writes = [], requests = [];
   let delayed, trials = 0, rejectTrial = false;
+  const batchTrials = [];
   let failure;
   const server = createServer(async (req, res) => {
     try {
@@ -64,6 +65,17 @@ test('settle competing proposals before control admission and serve only the sco
       if (req.method === 'POST' && req.url === '/__coworkerd/trial-load') {
         trials++;
         const [header, edit] = Buffer.concat(chunks).toString().split('\n').map(JSON.parse);
+        if (header.revision === 6) {
+          assert.equal(req.headers['content-type'], 'application/x-ndjson');
+          assert.ok(!objects.has('tenants/a/manifest/00000000000000000007'));
+          const { app, service } = edit.workers;
+          assert.equal(app.active.versionId, 'v');
+          assert.equal(service.active.versionId, 'v');
+          batchTrials.push(header.workerId);
+          const { definitionHash } = edit.workers[header.workerId.split('/')[1]].active;
+          return reply(200, JSON.stringify({ nodeId: 'fixture', workerId: header.workerId,
+            versionId: 'v', definitionHash, requestedRevision: '6', viewRevision: '6', ok: true }));
+        }
         assert.equal(header.workerId, 'a/app');
         const active = edit.workers.app.active;
         assert.equal(active.versionId, 'v');
@@ -482,6 +494,75 @@ test('settle competing proposals before control admission and serve only the sco
     checkPosition(repaired);
     assert.equal(trials, 2);
     assert.ok(!objects.has('tenants/a/manifest/00000000000000000004'));
+    const tool = async (...args) => {
+      const command = run(process.argv[2], ['tool', ...args, '--storage-endpoint', storage.endpoint,
+        '--storage-bucket', storage.bucket, '--secrets-key-file', keyFile], { env, timeout: 5000 });
+      if (args[0] === 'secret' && args[1] === 'put') command.child.stdin.end('sample-value\n');
+      return JSON.parse((await command).stdout);
+    };
+    requests.length = 0;
+    const focused = await tool('show', '--tenant', 'a');
+    assert.deepEqual(focused.tenants.map(t => [t.tenant, t.revision]), [['a', '3']]);
+    assert.equal(focused.tenants[0].workers[0].activeVersion, 'v');
+    assert.deepEqual((await tool('secret', 'list', 'app', '--tenant', 'a')).secrets, []);
+    assert.ok(!requests.some(k => k === 'LIST tenant-ids/' || / tenants\/(idle|default)\//.test(k)));
+    await assert.rejects(tool('show', '--tenant', 'BAD'), e => e.code === 1 && !e.stdout);
+    const inventory = await tool('show');
+    assert.deepEqual(inventory.tenants.map(t => t.tenant), ['a', 'default', 'idle']);
+    assert.deepEqual(inventory.tenants[0], focused.tenants[0]);
+    assert.ok(requests.filter(k => k === 'LIST tenant-ids/').length >= 3);
+    const secret = await tool('secret', 'put', 'app', 'TOKEN', '--tenant', 'a', '--max-retries', '0');
+    assert.equal(secret.created, true);
+    assert.equal(secret.declaredByActiveVersion, false);
+    assert.equal(secret.revision, '4');
+    const notice = 'cluster/changes/' + secret.change.writer + '/' + secret.change.sequence.padStart(20, '0');
+    assert.deepEqual(JSON.parse(objects.get(notice)).revisions, { a: '4' });
+    assert.ok(!objects.get('tenants/a/manifest/00000000000000000004').includes('sample-value'));
+    const metadata = await request('GET', 'tenants/a/workers/app/secrets', key.credential);
+    assert.deepEqual(metadata, await tool('secret', 'list', 'app', '--tenant', 'a'));
+    assert.equal(metadata.secrets[0].bytes, 12);
+    assert.equal((await tool('secret', 'delete', 'app', 'TOKEN', '--tenant', 'a')).revision, '5');
+    assert.deepEqual((await request('GET', 'tenants/a/workers/app/secrets', key.credential)).secrets, []);
+    await assert.rejects(tool('remove', '--tenant', 'a', '--worker', 'app', '--worker', 'missing'),
+      e => e.code === 1 && !e.stdout);
+    assert.ok(!objects.has('tenants/a/manifest/00000000000000000006'));
+    const removed = await tool('remove', '--tenant', 'a', '--worker', 'app', '--max-retries', '0');
+    assert.deepEqual(removed.removed, ['a/app']);
+    assert.equal(removed.revision, '6');
+    assert.ok(removed.change.writer && removed.change.sequence);
+    const before = JSON.parse(objects.get('tenants/a/manifest/00000000000000000005')).workers.app;
+    const after = JSON.parse(objects.get('tenants/a/manifest/00000000000000000006')).workers.app;
+    assert.deepEqual(after, { ...before, active: null, routes: [] });
+    // Both targets share one file and one trial view. A refused ordinary
+    // path must not reach the trial or create the next tenant revision.
+    const batchFile = join(dir, 'batch.json');
+    const service = { ...manifest.workers[0], workerId: 'service' };
+    await mkdir(join(dir, 'service', 'v'), { recursive: true });
+    await writeFile(join(dir, 'service', 'v', 'entry'), source);
+    await writeFile(batchFile, JSON.stringify({ ...manifest, workers: [...manifest.workers, service] }));
+    const batch = (command, file) => run(process.argv[2], ['tool', command, '--tenant', 'a',
+      '--manifest', batchFile, '--storage-endpoint', storage.endpoint, '--storage-bucket', storage.bucket,
+      '--trial-server', storage.endpoint], { env: { ...env, COWORKERD_CONFIG: file }, timeout: 5000 });
+    const disabled = join(dir, 'disabled.json');
+    await writeFile(disabled, JSON.stringify({ storage, secrets: { keyFile }, control: { pathRouting: false } }));
+    await assert.rejects(batch('upsert', disabled), /path routing disabled/);
+    await assert.rejects(batch('upsert', ''), /path routing disabled/);
+    assert.deepEqual(batchTrials, []);
+    const deployed = JSON.parse((await batch('upsert', config)).stdout);
+    assert.deepEqual(batchTrials, ['a/app', 'a/service']);
+    assert.equal(deployed.revision, '7');
+    assert.ok(deployed.change.writer && deployed.change.sequence);
+    assert.deepEqual(deployed.workers, batchTrials);
+    await assert.rejects(batch('upsert', disabled), /path routing disabled/);
+    await writeFile(batchFile, JSON.stringify(manifest));
+    const applied = JSON.parse((await batch('apply', config)).stdout);
+    assert.equal(applied.revision, '8');
+    assert.deepEqual(applied.removed, ['a/service']);
+    assert.deepEqual(applied.trial.versions, []);
+    const final = JSON.parse(objects.get('tenants/a/manifest/00000000000000000008'));
+    assert.equal(final.workers.app.active.versionId, 'v');
+    assert.equal(final.workers.service.active, null);
+    assert.ok(final.workers.service.versions.v);
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
     const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));

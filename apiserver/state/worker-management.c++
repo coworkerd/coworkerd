@@ -84,12 +84,16 @@ struct EditErrors {
 };
 const EditErrors defaults;
 
+bool validWorkerName(const std::string& name, state::MemberFeatures::Role role) {
+  return role == state::MemberFeatures::TOOL ? deploymentSafeName(name) : apiName(name);
+}
+
 void checkTarget(const Manifest& m, const WorkerTarget& target, Refusal& refusal,
-    const EditErrors& errors = defaults) {
+    const EditErrors& errors = defaults, state::MemberFeatures::Role role = state::MemberFeatures::CONTROL_PLANE) {
   refusal.reset();
-  if (target.tenant == DEFAULT_TENANT || target.tenant != m.tenantId)
+  if ((target.tenant == DEFAULT_TENANT && role != state::MemberFeatures::TOOL) || target.tenant != m.tenantId)
     reject(refusal, errors.scope);
-  if (!state::validTenantId(target.tenant) || !apiName(target.worker))
+  if (!state::validTenantId(target.tenant) || !validWorkerName(target.worker, role))
     reject(refusal, errors.target);
   if (!m.revision) reject(refusal, errors.missing);
   if (m.status != "active") reject(refusal, errors.closing);
@@ -141,40 +145,52 @@ void checkQuotas(const Manifest& m, const std::string& worker, const Worker& nex
 
 }  // namespace
 
-ConditionalEdit removeWorker(WorkerTarget target, const WorkerSnapshot& view, Refusal& refusal, bool& changedBase) {
-  return [target = std::move(target), &view, &refusal, &changedBase](const Manifest& m) -> std::optional<Revision> {
+ConditionalEdit removeWorkers(std::string tenant, std::set<std::string> names, uint64_t now,
+    state::MemberFeatures::Role role, const WorkerSnapshot& view, Refusal& refusal, bool& changedBase) {
+  return [tenant = std::move(tenant), names = std::move(names), now, role, &view, &refusal, &changedBase]
+      (const Manifest& m) -> std::optional<Revision> {
     changedBase = false;
-    checkTarget(m, target, refusal);
+    KJ_REQUIRE(!names.empty(), "missing Workers for removal");
+    for (const auto& name: names) checkTarget(m, {tenant, name, now}, refusal, defaults, role);
     if (m != view.manifest) {
       changedBase = true;
       return {};
     }
-    auto prior = findWorker(m, target.worker);
-    auto id = workerFullId(m.tenantId, target.worker);
-    if (!prior || (!prior->active && (!prior->versions.empty() ||
-        !prior->secrets.empty() || !prior->namespaces.empty())))
-      reject(refusal, missingWorker(id));
+    for (const auto& name: names) {
+      auto w = findWorker(m, name);
+      if (w && w->active) continue;
+      if (w && role == state::MemberFeatures::TOOL && !w->routes.empty()) continue;
+      // Only a tenant DELETE releases an empty name. Active bindings still protect it.
+      if (w && role == state::MemberFeatures::CONTROL_PLANE && w->versions.empty() &&
+          w->secrets.empty() && w->namespaces.empty()) continue;
+      reject(refusal, missingWorker(workerFullId(tenant, name)));
+    }
     for (auto& [name, w]: m.workers) {
-      if (!w.active || name == target.worker) continue;
+      if (!w.active || names.contains(name)) continue;
       auto v = verified(view, name, w.active->versionId);
       for (auto& b: v.bindings) {
-        if (!b.assets && b.workerId == id)
+        if (!b.assets && tenantOf(b.workerId) == tenant && names.contains(workerNameOf(b.workerId)))
           reject(refusal, ApiAnswer::error(422, "DEPLOYMENT_REFUSED", "Worker is bound by " + name));
       }
     }
-    // Only an explicit DELETE releases a name left empty by cleanup.
-    // An active binder still protects its target, including an empty one.
-    if (!prior->active) {
-      Revision edit{m};
-      edit.manifest.workers.erase(target.worker);
-      edit.manifest.updatedAtUnixMs = std::max(target.nowUnixMs, m.updatedAtUnixMs);
-      return edit;
+    Revision edit{m};
+    for (const auto& name: names) {
+      auto& worker = edit.manifest.workers.at(name);
+      if (!worker.active && role == state::MemberFeatures::CONTROL_PLANE) {
+        edit.manifest.workers.erase(name);
+        continue;
+      }
+      worker.active.reset();
+      worker.routes.clear();
     }
-    auto next = *prior;
-    next.active.reset();
-    next.routes.clear();
-    return changed(m, target, std::move(next));
+    edit.manifest.updatedAtUnixMs = std::max(now, m.updatedAtUnixMs);
+    return edit;
   };
+}
+
+ConditionalEdit removeWorker(WorkerTarget target, const WorkerSnapshot& view, Refusal& refusal, bool& changedBase) {
+  return removeWorkers(std::move(target.tenant), {target.worker}, target.nowUnixMs,
+      state::MemberFeatures::CONTROL_PLANE, view, refusal, changedBase);
 }
 
 ConditionalEdit deleteWorkerVersion(WorkerTarget target, std::string version, Refusal& refusal) {
@@ -210,18 +226,19 @@ ConditionalEdit setWorkerLimits(WorkerTarget target, WorkerLimits limits, Refusa
 }
 
 ConditionalEdit putWorkerSecret(WorkerTarget target, std::string name, const SecretsKey& key,
-    std::string value, Refusal& refusal, bool* created) {
+    std::string value, Refusal& refusal, bool* created, state::MemberFeatures::Role role) {
   // Seal once for this request. The edit borrows neither the key nor the
   // submitted value and keeps only an identity-bound sealed record.
   KJ_DEFER(std::fill(value.begin(), value.end(), '\0'));
   auto problem = secretValueProblem(value);
   std::optional<state::SealedSecret> sealed;
-  if (problem.empty() && state::validTenantId(target.tenant) && target.tenant != DEFAULT_TENANT &&
-      apiName(target.worker) && environmentName(name))
+  if (problem.empty() && state::validTenantId(target.tenant) &&
+      (target.tenant != DEFAULT_TENANT || role == state::MemberFeatures::TOOL) &&
+      validWorkerName(target.worker, role) && environmentName(name))
     sealed = state::seal(key, {target.tenant, target.worker, name}, value, target.nowUnixMs);
   return [target = std::move(target), name = std::move(name), sealed = std::move(sealed),
-      problem = std::move(problem), errors = EditErrors(value), &refusal, created](const Manifest& m) {
-    checkTarget(m, target, refusal, errors);
+      problem = std::move(problem), errors = EditErrors(value), &refusal, created, role](const Manifest& m) {
+    checkTarget(m, target, refusal, errors, role);
     checkName(name, refusal, errors);
     if (!problem.empty()) reject(refusal, ApiAnswer::error(422, "SECRET_REFUSED", problem));
     requireStorage(sealed.has_value(), "missing prepared Worker secret");
@@ -235,11 +252,11 @@ ConditionalEdit putWorkerSecret(WorkerTarget target, std::string name, const Sec
 }
 
 ConditionalEdit deleteWorkerSecret(WorkerTarget target, std::string name, const WorkerSnapshot& view,
-    Refusal& refusal, bool& changedBase) {
-  return [target = std::move(target), name = std::move(name), &view, &refusal, &changedBase]
+    Refusal& refusal, bool& changedBase, state::MemberFeatures::Role role) {
+  return [target = std::move(target), name = std::move(name), &view, &refusal, &changedBase, role]
       (const Manifest& m) -> std::optional<Revision> {
     changedBase = false;
-    checkTarget(m, target, refusal);
+    checkTarget(m, target, refusal, defaults, role);
     checkName(name, refusal);
     if (m != view.manifest) {
       changedBase = true;
@@ -416,6 +433,20 @@ struct Inspection {
 };
 }  // namespace
 
+std::map<std::string, std::string> activeWorkerProblems(const WorkerSnapshot& view,
+    std::span<const SecretsKey> keys) {
+  WorkerRoutes none{};
+  Inspection read{view, keys, none};
+  std::map<std::string, std::string> problems;
+  for (const auto& [name, worker]: view.manifest.workers) {
+    if (!worker.active) continue;
+    Names missing;
+    auto reason = read.problem(name, missing);
+    if (!reason.empty()) problems.emplace(name, std::move(reason));
+  }
+  return problems;
+}
+
 ApiAnswer inspectWorkers(const WorkerSnapshot& view, std::span<const SecretsKey> keys, const WorkerRoutes& routes,
     std::optional<std::string> worker) {
   auto& m = view.manifest;
@@ -436,8 +467,8 @@ ApiAnswer inspectWorkers(const WorkerSnapshot& view, std::span<const SecretsKey>
 }
 
 ApiAnswer inspectSecrets(const Manifest& m, std::span<const SecretsKey> keys, std::string worker,
-    std::optional<std::string> secret) {
-  if (!apiName(worker) || (secret && !environmentName(*secret)))
+    std::optional<std::string> secret, state::MemberFeatures::Role role) {
+  if (!validWorkerName(worker, role) || (secret && !environmentName(*secret)))
     return ApiAnswer::error(400, "INVALID_REQUEST", "invalid Worker or secret name");
   auto w = findWorker(m, worker);
   auto id = workerFullId(m.tenantId, worker);

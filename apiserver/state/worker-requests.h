@@ -41,28 +41,15 @@ public:
       if (!head) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "no such tenant");
       if (secrets) co_return inspectSecrets(*head, keys, *worker, secret);
 
-      WorkerSnapshot view{std::move(*head), {}};
-      std::set<std::string> hosts;
-      for (auto& [name, entry]: view.manifest.workers) {
-        if (worker && *worker != name) continue;
-        for (auto& [label, version]: entry.versions) co_await fetch(view, version.definitionHash);
-        for (auto& route: entry.routes) {
-          if (view.manifest.hostnames.contains(route.host)) hosts.insert(route.host);
-        }
-      }
-      if (worker) co_await dependencies(view, *worker);
-      state::BucketClaimDirectory<Objects> directory(objects);
-      std::vector<state::Claim> claims;
-      for (auto& host: hosts) {
-        auto fact = co_await state::largestClaim(directory, host);
-        if (fact && state::ownsHostname(*fact, view.manifest)) claims.push_back(std::move(*fact));
-      }
-      requireStorage(!writer.isStopped(), "control writer stopped during inspection");
-      WorkerRoutes routes{std::string(writer.defaultHostname()), claims, pathRouting};
-      co_return inspectWorkers(view, keys, routes, worker);
+      co_return co_await describe(WorkerSnapshot{std::move(*head), {}}, std::move(worker));
     } catch (const kj::Exception&) {
       co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot inspect tenant Worker state");
     }
+  }
+
+  kj::Promise<ApiAnswer> show(const state::Manifest& tenant) {
+    KJ_REQUIRE(!writer.servesApi(), "expected the deployment tool");
+    return describe(WorkerSnapshot{tenant, {}}, {});
   }
 
   kj::Promise<ApiAnswer> routes(Caller caller, WorkerTarget target, std::string body) {
@@ -155,13 +142,62 @@ public:
   }
 
   kj::Promise<ApiAnswer> putSecret(Caller caller, WorkerTarget target, std::string name, std::string value) {
-    if (auto error = scope(caller, target)) co_return std::move(*error);
+    if (auto error = scope(caller, target)) return std::move(*error);
+    return writeSecret(std::move(target), std::move(name), std::move(value), {});
+  }
+
+  kj::Promise<ApiAnswer> remove(Caller caller, WorkerTarget target, std::optional<std::string> secret = {}) {
+    if (auto error = scope(caller, target)) return std::move(*error);
+    return removeEntry(std::move(target), std::move(secret), {});
+  }
+
+  // The command has its own marker-bound TOOL writer. Never emulate
+  // an admin Caller, even on an ordinary tenant.
+  kj::Promise<ApiAnswer> toolSecret(WorkerTarget target, std::string name,
+      std::optional<std::string> value, unsigned maxRetries) {
+    if (writer.servesApi()) return ApiAnswer::error(403, "FORBIDDEN", "expected the deployment tool");
+    if (!state::validTenantId(target.tenant) || !deploymentSafeName(target.worker))
+      return ApiAnswer::error(400, "INVALID_REQUEST", "invalid Worker target");
+    if (value) return writeSecret(std::move(target), std::move(name), std::move(*value), maxRetries + 1);
+    return removeEntry(std::move(target), std::move(name), maxRetries + 1);
+  }
+
+  // The proposed definitions have been staged. Check the same active
+  // closure as GET even for --no-trial. Only an invalid retained Worker
+  // requires reading its previous view to decide whether it regressed.
+  kj::Promise<void> checkDeployment(const state::Manifest& base, const state::Manifest& next,
+      const std::set<std::string>& submitted) {
+    KJ_REQUIRE(!writer.servesApi() && next.tenantId == base.tenantId, "expected a tenant deployment");
+    auto problems = activeWorkerProblems(co_await removalSnapshot(next, {}, false), keys);
+    std::optional<std::map<std::string, std::string>> previous;
+    for (const auto& [name, reason]: problems) {
+      if (!submitted.contains(name)) {
+        if (!previous) previous = activeWorkerProblems(co_await removalSnapshot(base, {}, false), keys);
+        if (previous->contains(name)) continue;
+      }
+      failConflict("deployment would invalidate Worker " + workerFullId(next.tenantId, name) + ": " + reason);
+    }
+  }
+
+  // Read only the definitions that could still bind a removed Worker.
+  // For secret deletion only the Worker's own definition matters.
+  kj::Promise<WorkerSnapshot> removalSnapshot(state::Manifest head, std::set<std::string> names, bool secret) {
+    WorkerSnapshot view{std::move(head), {}};
+    for (const auto& [name, entry]: view.manifest.workers) {
+      if (entry.active && names.contains(name) == secret) co_await fetch(view, entry.active->definitionHash);
+    }
+    co_return std::move(view);
+  }
+
+private:
+  kj::Promise<ApiAnswer> writeSecret(WorkerTarget target, std::string name, std::string value,
+      std::optional<unsigned> remaining) {
     if (!environmentName(name))
       co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid secret name");
     KJ_REQUIRE(!keys.empty(), "missing secrets key");
     const auto length = value.size();
     bool created = false;
-    auto answer = co_await management.putSecret(target, name, keys.front(), std::move(value), &created);
+    auto answer = co_await management.putSecret(target, name, keys.front(), std::move(value), &created, remaining);
     if (auto error = std::get_if<ApiAnswer>(&answer)) co_return std::move(*error);
     const auto& result = std::get<PublishedTenant>(answer);
     // Use the pin in the published revision. A later tenant read could
@@ -191,26 +227,24 @@ public:
 
   // A secret deletion depends on this Worker's active definition. Taking
   // a Worker offline depends on the other active Workers that can bind it.
-  kj::Promise<ApiAnswer> remove(Caller caller, WorkerTarget target, std::optional<std::string> secret = {}) {
-    if (auto error = scope(caller, target)) co_return std::move(*error);
+  kj::Promise<ApiAnswer> removeEntry(WorkerTarget target, std::optional<std::string> secret,
+      std::optional<unsigned> remaining) {
     if (secret && !environmentName(*secret))
       co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid secret name");
     std::optional<ApiAnswer> refusal;
     try {
       // Same contention allowance as activation. A changed base means
       // the edit did not submit a revision. Never retry a failed publish.
-      for (unsigned attempt = 0; attempt < 9; ++attempt) {
+      const auto attempts = remaining.value_or(9);
+      for (unsigned attempt = 0; attempt < attempts; ++attempt) {
         auto head = co_await writer.read(target.tenant);
         if (!head) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "no such tenant");
-        WorkerSnapshot view{std::move(*head), {}};
-        for (auto& [name, entry]: view.manifest.workers) {
-          if (!entry.active || (secret ? name != target.worker : name == target.worker)) continue;
-          co_await fetch(view, entry.active->definitionHash);
-        }
+        auto view = co_await removalSnapshot(std::move(*head), {target.worker}, secret.has_value());
         bool changedBase = false;
-        auto edit = secret ? deleteWorkerSecret(target, *secret, view, refusal, changedBase)
+        auto role = writer.servesApi() ? state::MemberFeatures::CONTROL_PLANE : state::MemberFeatures::TOOL;
+        auto edit = secret ? deleteWorkerSecret(target, *secret, view, refusal, changedBase, role)
                            : removeWorker(target, view, refusal, changedBase);
-        auto result = co_await writer.publish(target.tenant, std::move(edit));
+        auto result = co_await management.publish(target.tenant, std::move(edit), remaining);
         if (changedBase) continue;
         co_return receipt(target, result, secret ? R"("operation":"secret delete","name":)" + json::quote(*secret)
                                                  : R"("operation":"remove")");
@@ -221,7 +255,6 @@ public:
     }
   }
 
-private:
   BucketWriter<Objects>& writer;
   Objects& objects;
   std::span<const SecretsKey> keys;
@@ -241,6 +274,27 @@ private:
     return ApiAnswer::ok("{" + fields + R"(,"workerId":)" + json::quote(workerFullId(target.tenant, target.worker)) +
         R"(,"revision":)" + json::quote(std::to_string(result.manifest.revision)) +
         R"(,"change":)" + result.changeJson() + "}");
+  }
+
+  kj::Promise<ApiAnswer> describe(WorkerSnapshot view, std::optional<std::string> worker) {
+    std::set<std::string> hosts;
+    for (auto& [name, entry]: view.manifest.workers) {
+      if (worker && *worker != name) continue;
+      for (auto& [label, version]: entry.versions) co_await fetch(view, version.definitionHash);
+      for (auto& route: entry.routes) {
+        if (view.manifest.hostnames.contains(route.host)) hosts.insert(route.host);
+      }
+    }
+    if (worker) co_await dependencies(view, *worker);
+    state::BucketClaimDirectory<Objects> directory(objects);
+    std::vector<state::Claim> claims;
+    for (auto& host: hosts) {
+      auto fact = co_await state::largestClaim(directory, host);
+      if (fact && state::ownsHostname(*fact, view.manifest)) claims.push_back(std::move(*fact));
+    }
+    requireStorage(!writer.isStopped(), "control writer stopped during inspection");
+    WorkerRoutes routes{std::string(writer.defaultHostname()), claims, pathRouting};
+    co_return inspectWorkers(view, keys, routes, worker);
   }
 
   kj::Promise<void> fetch(WorkerSnapshot& view, const std::string& hash) {

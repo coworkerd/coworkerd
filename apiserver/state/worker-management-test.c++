@@ -244,6 +244,18 @@ void removal() {
   f.activate("other", "bound");
   f.refused(removeWorker(f.target, f.view, f.refusal, f.stale), 422, "DEPLOYMENT_REFUSED", "removed a binding target");
   check(!f.stale, "stale signal survived refusal");
+  auto batch = removeWorkers("a", {"app", "other"}, 900, MemberFeatures::TOOL, f.view, f.refusal, f.stale);
+  auto removed = batch(f.m);
+  auto expected = f.m;
+  for (auto name: {"app", "other"}) {
+    expected.workers.at(name).active.reset();
+    expected.workers.at(name).routes.clear();
+  }
+  expected.updatedAtUnixMs = 900;
+  check(removed && !f.refusal && !f.stale && removed->manifest == expected,
+      "joint removal lost retained state or rejected an internal binding");
+  f.refused(removeWorkers("a", {"app", "missing"}, 900, MemberFeatures::TOOL, f.view, f.refusal, f.stale),
+      404, "WORKER_NOT_FOUND", "accepted incomplete removal batch");
   f.m.workers.at("app").active.reset();
   f.refused(removeWorker(f.target, f.view, f.refusal, f.stale), 404, "WORKER_NOT_FOUND", "removed inactive Worker");
 }

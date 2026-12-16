@@ -3014,6 +3014,39 @@ void generationDemand() {
       "stale trial still authorized a generation");
 }
 
+void trialBeforePoll(kj::WaitScope& wait) {
+  Node n(wait);
+  auto pin = versionPin(readDefinition(n.add("site", "one", package("a", n.contents), true)));
+  n.store.publish(n.tenant);
+  Gateway gateway(n);
+  GatewayIngress& ingress = gateway.ingress;
+  auto initial = n.tenant;
+  check(std::holds_alternative<Tenant>(n.live.tenants().byId("a").wait(wait)), "tenant did not load");
+  ++n.tenant.revision;
+  ++n.tenant.computation[0];
+  n.store.publish(n.tenant);
+  auto edit = n.tenant;
+  edit.workers.at("site").active->limits.memoryMiB = 256;
+  auto trial = ingress.trial(pin, edit).wait(wait);
+  auto resident = n.live.consumers().current("a");
+  check(std::holds_alternative<ReceivedWorker>(trial) && resident &&
+      resident->revision->view()->manifest == n.tenant, "trial missed the uploaded base or installed its edit");
+  auto old = ingress.trial(pin, initial).wait(wait);
+  check(std::get<Refusal>(old).status == 400, "older trial replaced the resident revision");
+  ++edit.computation[0];
+  auto wrong = ingress.trial(pin, edit).wait(wait);
+  check(std::get<Refusal>(wrong).code == "INVALID_TRIAL", "accepted a different computation");
+  ++edit.revision;
+  auto future = ingress.trial(pin, edit).wait(wait);
+  auto missing = std::get_if<Refusal>(&future);
+  check(missing && missing->status == 503 && missing->retryable && resident == n.live.consumers().current("a"),
+      "an unconfirmed newer base changed the installed Worker");
+  n.store.errors[key(TenantIdKey{"a", false})] = {503, {}};
+  auto failed = ingress.trial(pin, edit).wait(wait);
+  auto error = std::get_if<Refusal>(&failed);
+  check(error && error->status == 503 && error->retryable, "unreadable trial base was a permanent mismatch");
+}
+
 void trialPlacement(kj::WaitScope& wait) {
   Node n(wait);
   auto code = n.add("site", "one", package("a", n.contents), true);
@@ -3362,9 +3395,6 @@ void trialSources(kj::WaitScope& wait) {
   auto bad = proposed;
   bad.computation[0] ^= 1;
   check(refused(bad, pin).status == 400, "wrong trial computation");
-  bad = proposed;
-  ++bad.revision;
-  check(refused(bad, pin).status == 400, "wrong trial revision");
   bad = proposed;
   bad.status = "deleting";
   refused(bad, pin);
@@ -4231,6 +4261,7 @@ int main(int argc, char** argv) {
   deploymentReport(wait);
   deploymentStatus(wait);
   generationDemand();
+  trialBeforePoll(wait);
   trialPlacement(wait);
   poolLimits(wait);
   residentSecrets(wait);

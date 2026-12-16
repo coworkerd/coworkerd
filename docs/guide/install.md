@@ -1173,7 +1173,18 @@ writes the object store directly with the deploy identity, which it takes from t
 manifest (`docker/examples/hello/manifest.json`) and the code directory `<workerId>/<versionId>/<main module>`; `contentHash` is the main module's SHA-256.
 Without `--tenant` it acts on the **`default` tenant** (the Worker names in the manifest are names within the tenant, and the full name is `default/<name>`); the platform's tenants go through `cowctl`.
 It writes each tenant's manifest with the same protocol as the control plane and likewise asks a node
-for a trial load before deploying. Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
+for a trial load before deploying. A batch publishes one tenant revision after all required
+trials succeed. `upsert` replaces the routes of the Workers it activates. `apply` also takes
+unlisted Workers offline and retains their versions, secrets and namespace registrations.
+
+For an ordinary tenant's `*` routes, set `COWORKERD_CONFIG` to the API server configuration
+when running the tool directly. The endpoint and bucket must match the tool's target.
+The image uses the same configuration defaults for both commands. If you supply a custom
+configuration, mount it and set `COWORKERD_CONFIG` for both services. Without a configuration
+file the binary cannot authorize an ordinary tenant's `*` routes. Held hostnames and the
+system tenant do not need this path permission.
+
+Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
 
 ### Tenant state and routes in 0.7
 

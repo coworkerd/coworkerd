@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../deployment-limits.h"
 #include "deployment-input.h"
 #include "log-cleaning.h"
 #include "registration-response.h"
@@ -114,16 +115,10 @@ struct WorkerUpload {
   // upload, including kept routes on a submitted activation.
   std::optional<TenantRefusal> activateIn(state::Manifest& view, const VersionPin& pin,
       std::string_view defaultHost) const {
+    KJ_REQUIRE(pin.workerId == workerFullId(tenant, worker) && pin.versionId == label, "wrong activation target");
+    auto reason = activateWorker(view, pin, limits);
+    if (!reason.empty()) return TenantRefusal{422, "QUOTA_EXCEEDED", std::move(reason)};
     auto& target = view.workers.at(worker);
-    if (limits) {
-      TenantRecord policy;
-      policy.name = tenant;
-      policy.quotas = view.quotas;
-      auto reason = workerLimitsRefusal(policy, *limits);
-      if (!reason.empty()) return TenantRefusal{422, "QUOTA_EXCEEDED", std::move(reason)};
-    }
-    auto effective = limits.value_or(target.active ? target.active->limits : WorkerLimits{});
-    target.active = ManifestPointer{label, pin.definitionHash, effective};
     if (!routes.empty()) target.routes = routes;
     for (const auto& route: target.routes) {
       if (route.host == "*" || route.host == defaultHost) {
@@ -169,9 +164,7 @@ class ActivationBudget {
 public:
   template <typename Trial>
   kj::Promise<TrialResult> run(const state::Manifest& proposal, const std::string& worker, Trial trial) {
-    const auto& limits = proposal.workers.at(worker).active->limits;
-    WorkerLimits effective{limits.cpuMs ? limits.cpuMs : proposal.defaultLimits.cpuMs,
-        limits.memoryMiB ? limits.memoryMiB : proposal.defaultLimits.memoryMiB};
+    auto effective = activationTrialLimits(proposal, workerFullId(proposal.tenantId, worker));
     if (tried && *tried != effective) failConflict("activation limits changed during trial load");
     auto verdict = co_await trial();
     if (verdict.loaded) tried = effective;
