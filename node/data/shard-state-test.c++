@@ -3182,6 +3182,12 @@ int main() {
   auto io = kj::setupAsyncIo();
   auto& ws = io.waitScope;
 
+  // The object store counts its connection timeout from this loop's clock,
+  // which stands still while a test computes without waiting. Run the one
+  // test that opens connections before the CPU-only schedules, so their
+  // seconds are not charged to its first connection.
+  testObjectStoreIntegration(io);
+
   testPlacement();
   testWaitingAndFormatting();
   testRetirementCodec();
@@ -3191,7 +3197,6 @@ int main() {
   testVoluntaryRetirementRestartAndDeletedSettlement(ws);
   testTrackerRulesAndLifecycle(ws);
   testExhaustiveSchedules(ws);
-  testObjectStoreIntegration(io);
 
   std::cout << "shard-state tests passed\n";
   return 0;
