@@ -123,10 +123,17 @@ void inspect() {
       one.body.contains(std::string(64, 'd')), "wrong Worker detail");
   f.claims[0].sequence++;
   f.routes.pathRouting = false;
-  check(!inspectWorkers(f.view, f.keys, f.routes, "app").body.contains(R"("effective":true)"),
+  auto stored = inspectWorkers(f.view, f.keys, f.routes, "app").body;
+  check(stored.contains(R"("host":"*","pathPrefix":"/a/","effective":true)"), "hid a stored path route");
+  check(stored.contains(R"("host":"example.org","pathPrefix":"/","effective":false)"),
       "served an unverified route");
   check(inspectWorkers(f.view, f.keys, f.routes, "missing").code == "WORKER_NOT_FOUND", "missing detail");
   check(f.m == before, "inspection changed the tenant");
+  f.m.status = "deleting";
+  auto deleting = inspectWorkers(f.view, f.keys, f.routes, "app");
+  check(deleting.body.contains(R"("status":"deleting")") &&
+      inspectWorkers(f.view, f.keys, f.routes).body.contains(deleting.body) &&
+      w.namespaces.at("Counter").status == "active", "wrong deleting namespace projection");
 }
 
 void secretMetadata() {
@@ -160,8 +167,12 @@ void definitionIdentity() {
   auto& w = f.m.workers.at("app");
   auto version = w.versions.at("a");
   auto reject = [&] {
-    check(kj::runCatchingExceptions([&] { inspectWorkers(f.view, f.keys, f.routes, "app"); }) != kj::none,
-        "inspected a substituted definition");
+    auto error = kj::runCatchingExceptions([&] { inspectWorkers(f.view, f.keys, f.routes, "app"); });
+    KJ_IF_SOME(e, error) {
+      check(isStorageFailure(e) && !f.refusal, "definition error was not a storage failure");
+      return;
+    }
+    check(false, "inspected a substituted definition");
   };
   w.versions.at("a").definitionHash = w.active->definitionHash = f.m.workers.at("other").active->definitionHash;
   reject();
@@ -179,7 +190,27 @@ void definitionIdentity() {
   object.key.tenantId = "x";
   reject();
   object.key.tenantId = "a";
-  object.bytes += " ";
+  object.bytes[0] ^= 1;
+  reject();
+  object = saved;
+  f.add("other", "a", 5);
+  w.versions.at("a").definitionHash = w.active->definitionHash = f.m.workers.at("other").versions.at("a").definitionHash;
+  reject();
+  w.versions.at("a").definitionHash = w.active->definitionHash = w.versions.at("b").definitionHash;
+  reject();
+  w.versions.at("a") = version;
+  w.active->definitionHash = version.definitionHash;
+  auto inactive = w.versions.at("z");
+  w.versions.at("z").definitionHash = w.versions.at("b").definitionHash;
+  reject();
+  w.versions.at("z") = inactive;
+  versionData = readDefinition(saved);
+  versionData.definitionHash.clear();
+  versionData.format = "v2";
+  versionData.subrequestLimit = 0;
+  auto invalid = definition("a", "app", versionData);
+  w.versions.at("a").definitionHash = w.active->definitionHash = invalid.key.hash;
+  f.view.definitions.emplace(invalid.key.hash, invalid);
   reject();
 }
 
@@ -282,7 +313,31 @@ void secretChanges() {
       created->manifest.workers.at("new").secrets.contains("X"), "missing first secret");
   WorkerSnapshot snapshot{created->manifest};
   auto clear = deleteWorkerSecret(first, "X", snapshot, f.refusal, f.stale)(snapshot.manifest);
-  check(clear && clear->manifest.workers == f.m.workers, "empty Worker retained its slot");
+  check(clear && clear->manifest.workers.at("new") == Worker{}, "last secret removed Worker name");
+}
+
+void namedWorkers() {
+  Fixture f;
+  auto& key = f.keys.front();
+  f.m.workers.clear();
+  f.m.workers["old"] = {};
+  f.m.quotas.workers = 1;
+  auto create = putWorkerSecret({"a", "new", 800}, "X", key, "value", f.refusal);
+  f.refused(create, 422, "QUOTA_EXCEEDED", "empty sibling ignored", "workers");
+  WorkerTarget old{"a", "old", 900};
+  f.m = putWorkerSecret(old, "X", key, "value", f.refusal)(f.m)->manifest;
+  f.m = deleteWorkerSecret(old, "X", f.view, f.refusal, f.stale)(f.m)->manifest;
+  auto one = inspectWorkers(f.view, f.keys, f.routes, "old");
+  check(f.m.workers.size() == 1 && f.m.workers.at("old") == Worker{} &&
+      one.status == 200 && one.body.contains(R"("workerId":"a/old")") &&
+      inspectWorkers(f.view, f.keys, f.routes).body.contains(one.body), "lost named empty Worker");
+  f.refused(create, 422, "QUOTA_EXCEEDED", "last secret released Worker quota", "workers");
+  f.m.quotas.secretBytes = 39;
+  f.refused(putWorkerSecret(old, "X", key, "tenant quota", f.refusal), 422, "SECRET_REFUSED",
+      "quota refusal quoted submitted value");
+  check(f.refusal->reason.empty(), "secret refusal retained the reason");
+  f.refused(putWorkerSecret(old, "X", key, "other string", f.refusal), 422, "QUOTA_EXCEEDED",
+      "unrelated reason suppressed", "secretBytes");
 }
 
 void rejection() {
@@ -312,6 +367,31 @@ void rejection() {
   check(error != kj::none && !f.refusal, "rewrote unknown fields or misreported a storage failure");
 }
 
+void boundaries() {
+  Fixture f;
+  auto& key = f.keys.front();
+  WorkerTarget name{"a", std::string(63, 'w'), 900};
+  std::string value;
+  for (unsigned i = 0; i < 2560; ++i) value += "é";
+  auto put = putWorkerSecret(name, "X", key, value, f.refusal)(f.m);
+  check(put && value.size() == 5120 &&
+      sealedBytes(put->manifest.workers.at(name.worker).secrets.at("X")) == 5148, "rejected exact secret limit");
+  name.worker += 'w';
+  f.refused(putWorkerSecret(name, "X", key, value, f.refusal), 400, "INVALID_REQUEST", "accepted 64-byte name");
+  std::string label(255, 'v');
+  f.add("app", label, 5);
+  auto drop = deleteWorkerVersion(f.target, label, f.refusal)(f.m);
+  check(drop && !drop->manifest.workers.at("app").versions.contains(label), "rejected 255-byte label");
+  f.refused(deleteWorkerVersion(f.target, label + "v", f.refusal), 400, "INVALID_REQUEST", "accepted 256-byte label");
+  f.m.quotas.maxWorkerCpuMs = 70;
+  f.m.quotas.maxWorkerMemoryMiB = 128;
+  auto atLimit = setWorkerLimits(f.target, {70, 128}, f.refusal)(f.m);
+  check(atLimit && atLimit->manifest.workers.at("app").active->limits == WorkerLimits{70, 128},
+      "rejected both ceilings");
+  auto reset = setWorkerLimits(f.target, {}, f.refusal)(atLimit->manifest);
+  check(reset && reset->manifest.workers.at("app").active->limits.empty(), "retained overrides");
+}
+
 void bindingClosure() {
   Fixture f;
   f.add("other", "bound", 6, {}, {{"APP", "a/app"}});
@@ -326,6 +406,32 @@ void bindingClosure() {
   check(other().contains(R"("valid":true)"), "counted a cycle twice");
   f.m.workers.at("app").active.reset();
   check(other().contains(R"("valid":false)"), "binding to an inactive Worker");
+
+  VersionDefinition site;
+  site.versionId = "site";
+  site.format = "v2";
+  site.compatibilityDate = "2025-01-01";
+  site.assets = true;
+  site.assetsNotFoundHandling = "none";
+  site.contentHash = std::string(64, 'c');
+  auto assets = definition("a", "app", site);
+  f.view.definitions.emplace(assets.key.hash, assets);
+  f.m.workers.at("app").versions["site"] = {assets.key.hash, 8};
+  f.activate("app", "site");
+  check(other().contains("Binding target has no Worker code"), "bound to assets without code");
+
+  auto link = [&](unsigned from, unsigned to) {
+    auto name = "w" + std::to_string(from);
+    auto label = "to" + std::to_string(to);
+    f.add(name, label, 9, {}, {{"NEXT", "a/w" + std::to_string(to)}});
+    f.activate(name, label);
+  };
+  for (unsigned i = 0; i < 64; ++i) link(i, (i + 1) % 64);
+  auto first = [&] { return inspectWorkers(f.view, f.keys, f.routes, "w0").body; };
+  check(first().contains(R"("valid":true)"), "64 distinct Workers counted twice");
+  link(63, 64);
+  link(64, 0);
+  check(first().contains("deployment closure exceeds limit 64"), "accepted a 65th Worker");
 }
 
 // A conditional create loses to a real, encoded revision. The prepared
@@ -347,7 +453,8 @@ void competingPublication(kj::WaitScope& wait) {
     winner.revision = 2;
     winner.writer = writer;
     winner.quotas.workers = quota ? 1 : 2;
-    winner.workers["sibling"].secrets["X"] = seal(ring, {"a", "sibling", "X"}, "retained", 42);
+    auto& sibling = winner.workers["sibling"];
+    if (!quota) sibling.secrets["X"] = seal(ring, {"a", "sibling", "X"}, "retained", 42);
     objects.beforeCreate = [&](auto name) {
       if (name == key(ManifestKey{"a", 2})) objects.seed(winner);
     };
@@ -355,7 +462,8 @@ void competingPublication(kj::WaitScope& wait) {
     auto write = api.publish("a", putWorkerSecret({"a", "app", 42}, "X", ring, "new", refusal));
     if (quota) {
       auto error = kj::runCatchingExceptions([&] { write.wait(wait); });
-      check(error != kj::none && refusal && refusal->code == "QUOTA_EXCEEDED" && refusal->reason.contains("workers") &&
+      check(error != kj::none && refusal && refusal->status == 422 && refusal->code == "QUOTA_EXCEEDED" &&
+          refusal->reason.contains("workers") &&
           !objects.data.contains(key(ManifestKey{"a", 3})), "conflict ignored winner quota");
     } else {
       auto receipt = write.wait(wait);
@@ -369,6 +477,95 @@ void competingPublication(kj::WaitScope& wait) {
     }
   }
 }
+// Lose the publishing process at either side of the hint, including
+// all its in-memory receipt state. The client's PATCH is the only retry.
+void interruptedLimits(kj::WaitScope& wait) {
+  using Writer = BucketWriter<Objects>;
+  for (bool beforeHint: {true, false}) {
+    Objects objects{MemberFeatures::CONTROL_PLANE};
+    objects.data[key(Marker::BUCKET)] = encodeBucket(objects.marker);
+    Writer::Options options{"*", {}, 60000, ManifestLimits{}.encodedBytes, [&] { return objects.writerAllowed; },
+        [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }};
+    WorkerTarget app{"a", "app", 900};
+    std::optional<ApiAnswer> refusal;
+    auto current = [&] { return decodeCurrentHint(CurrentHint::TENANT, objects.data.at(directory)); };
+    auto notices = [&] {
+      size_t found = 0;
+      for (auto& [name, data]: objects.data)
+        if (name.starts_with(changesPrefix()) && decodeChange(data)->revisions == Cursor{{"a", 3}}) ++found;
+      return found;
+    };
+    {
+      Writer api(objects, objects.marker, objects.local, options);
+      api.check().wait(wait);
+      TenantRegistrationRequest request;
+      request.identity.id = "a";
+      std::get<PublishedTenant>(api.create(request).wait(wait));
+      api.publish("a", [](const Manifest& base) {
+        Revision edit{base};
+        auto script = module("a", "export default {}");
+        auto contents = package("a", {{{"entry", "esm", script.key.hash, script.bytes.size()}}});
+        VersionDefinition v;
+        v.versionId = "v";
+        v.compatibilityDate = "2025-01-01";
+        v.mainModule = "entry";
+        v.contentHash = contents.key.hash;
+        auto root = definition("a", "app", v);
+        auto& w = edit.manifest.workers["app"];
+        w.versions["v"] = {root.key.hash, 2};
+        w.active = ManifestPointer{"v", root.key.hash, {22, 128}};
+        edit.content = {script, contents, root};
+        return edit;
+      }).wait(wait);
+      WorkerManagement<Objects> workers(api);
+      if (beforeHint) objects.failHint = 3;
+      else objects.beforeCreate = [](auto name) {
+        if (name.starts_with(changesPrefix())) failStorage("interrupted before notice");
+      };
+      auto attempt = tenantWriteAttempt(failed(wait, workers.setLimits(app, {70, 128}, refusal)));
+      check(attempt && attempt->revision == 3 && !refusal && current() == (beforeHint ? 2 : 3) && !notices(),
+          "wrong interruption point");
+    }
+    auto committed = objects.revision(3);
+    check(committed.workers.at("app").active->limits == WorkerLimits{70, 128}, "lost committed limits");
+    objects.failHint = 0;
+    objects.beforeCreate = {};
+    Writer restarted(objects, objects.marker, objects.local, options);
+    restarted.check().wait(wait);
+    WorkerManagement<Objects> workers(restarted);
+    auto patch = [&] { return workers.setLimits(app, {70, 128}, refusal); };
+    auto result = patch().wait(wait);
+    check(current() == 3, "retry omitted current hint");
+    check(result.change && notices() == 1 && result.manifest == committed && !refusal &&
+        decodeChange(objects.data.at(key(*result.change)))->revisions == Cursor{{"a", 3}},
+        "retry omitted notice");
+    auto again = patch().wait(wait);
+    check(again.change && again.change->writer == result.change->writer &&
+        again.change->sequence == result.change->sequence + 1, "lost settled replay stream");
+    objects.afterPut = [&](auto name) { if (name == directory) objects.writerAllowed = false; };
+    auto stopped = tenantWriteAttempt(failed(wait, patch()));
+    check(stopped && stopped->revision == 3 && notices() == 2, "replay crossed writer fence");
+    objects.afterPut = {};
+    objects.writerAllowed = true;
+    auto resumed = patch().wait(wait);
+    check(resumed.change && resumed.change->writer != again.change->writer && notices() == 3,
+        "recycled uncertain replay stream");
+    check(!objects.data.contains(key(ManifestKey{"a", 4})) && objects.revision(3) == committed,
+        "retry created a new revision");
+
+    // Between accepting the matching edit and replay, another writer
+    // commits different limits. Do not publish the earlier match.
+    unsigned reads = 0;
+    objects.beforeRead = [&](auto name) {
+      if (name != dead || ++reads != 2) return;
+      auto newer = committed;
+      newer.revision = 4;
+      newer.workers.at("app").active->limits = {42, 128};
+      objects.seed(newer);
+    };
+    check(isWriteConflict(failed(wait, patch())) && notices() == 3, "replayed superseded limits");
+  }
+}
 }  // namespace
 
 int main() try {
@@ -380,9 +577,12 @@ int main() try {
   removal();
   versionsAndLimits();
   secretChanges();
+  namedWorkers();
   rejection();
+  boundaries();
   bindingClosure();
   competingPublication(wait);
+  interruptedLimits(wait);
   return 0;
 } catch (const kj::Exception& e) {
   std::cerr << e.getDescription().cStr() << '\n';

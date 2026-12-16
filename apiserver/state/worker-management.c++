@@ -22,13 +22,9 @@ ApiAnswer missingSecret(const std::string& name) {
   return ApiAnswer::error(404, "SECRET_NOT_FOUND", "secret " + name + " is not set");
 }
 
-bool empty(const Worker& w) {
-  return !w.active && w.versions.empty() && w.routes.empty() && w.secrets.empty() && w.namespaces.empty();
-}
-
 const Worker* findWorker(const Manifest& m, const std::string& name) {
   auto it = m.workers.find(name);
-  return it == m.workers.end() || empty(it->second) ? nullptr : &it->second;
+  return it == m.workers.end() ? nullptr : &it->second;
 }
 
 // An immutable lookup by the full content key. A definition with valid
@@ -44,7 +40,15 @@ VersionDefinition verified(const WorkerSnapshot& view, const std::string& name, 
   auto object = view.definitions.find(hash);
   state::CodeKey key{m.tenantId, state::CodeKey::DEFINITION, hash};
   requireStorage(object != view.definitions.end() && object->second.key == key, "missing Worker definition");
-  auto definition = state::readDefinition(object->second);
+  VersionDefinition definition;
+  try {
+    definition = state::readDefinition(object->second);
+    validateStoredWorkerSettings(definition);
+  } catch (const std::invalid_argument&) {
+    failStorage("invalid Worker definition");
+  } catch (const kj::Exception&) {
+    failStorage("invalid Worker settings");
+  }
   requireStorage(definition.workerId == workerFullId(m.tenantId, name) && definition.versionId == label,
       "definition identity mismatch");
   return definition;
@@ -59,14 +63,36 @@ VersionDefinition verified(const WorkerSnapshot& view, const std::string& name, 
   reject(refusal, ApiAnswer::error(422, "QUOTA_EXCEEDED", std::move(reason)));
 }
 
-void checkTarget(const Manifest& m, const WorkerTarget& target, Refusal& refusal) {
+// Compare the possible refusal messages while the submitted value is
+// still available. Retries keep only the prepared answers and the seal.
+struct EditErrors {
+  ApiAnswer scope = ApiAnswer::error(403, "FORBIDDEN", "wrong tenant scope");
+  ApiAnswer target = ApiAnswer::error(400, "INVALID_REQUEST", "invalid Worker target");
+  ApiAnswer missing = ApiAnswer::error(404, "TENANT_NOT_FOUND", "missing tenant");
+  ApiAnswer closing = ApiAnswer::error(409, "CONFLICT", "tenant is closing");
+  ApiAnswer name = ApiAnswer::error(400, "INVALID_REQUEST", "invalid secret name");
+  ApiAnswer workers = ApiAnswer::error(422, "QUOTA_EXCEEDED", "workers: above the tenant quota");
+  ApiAnswer secrets = ApiAnswer::error(422, "QUOTA_EXCEEDED", "secrets: above the tenant quota");
+  ApiAnswer bytes = ApiAnswer::error(422, "QUOTA_EXCEEDED", "secretBytes: above the tenant quota");
+
+  explicit EditErrors(std::string_view value = {}) {
+    if (value.size() < 8) return;
+    for (auto answer: {&scope, &target, &missing, &closing, &name, &workers, &secrets, &bytes}) {
+      if (answer->reason.contains(value)) *answer = ApiAnswer::error(422, "SECRET_REFUSED", {});
+    }
+  }
+};
+const EditErrors defaults;
+
+void checkTarget(const Manifest& m, const WorkerTarget& target, Refusal& refusal,
+    const EditErrors& errors = defaults) {
   refusal.reset();
   if (target.tenant == DEFAULT_TENANT || target.tenant != m.tenantId)
-    reject(refusal, ApiAnswer::error(403, "FORBIDDEN", "wrong tenant scope"));
+    reject(refusal, errors.scope);
   if (!state::validTenantId(target.tenant) || !apiName(target.worker))
-    reject(refusal, ApiAnswer::error(400, "INVALID_REQUEST", "invalid Worker target"));
-  if (!m.revision) reject(refusal, ApiAnswer::error(404, "TENANT_NOT_FOUND", "missing tenant"));
-  if (m.status != "active") reject(refusal, ApiAnswer::error(409, "CONFLICT", "tenant is closing"));
+    reject(refusal, errors.target);
+  if (!m.revision) reject(refusal, errors.missing);
+  if (m.status != "active") reject(refusal, errors.closing);
   requireStorage(!m.readOnly, "unsupported tenant manifest");
 }
 
@@ -74,8 +100,8 @@ std::optional<Revision> changed(const Manifest& m, const WorkerTarget& target, W
   auto prior = findWorker(m, target.worker);
   if (prior && *prior == next) return {};
   Revision edit{m};
-  if (empty(next)) edit.manifest.workers.erase(target.worker);
-  else edit.manifest.workers[target.worker] = std::move(next);
+  // The name itself counts. Clearing its last field does not delete it.
+  edit.manifest.workers[target.worker] = std::move(next);
   edit.manifest.updatedAtUnixMs = std::max(target.nowUnixMs, m.updatedAtUnixMs);
   return edit;
 }
@@ -86,29 +112,30 @@ const Worker& serving(const Manifest& m, const WorkerTarget& target, Refusal& re
   return *w;
 }
 
-void checkName(const std::string& name, Refusal& refusal) {
+void checkName(const std::string& name, Refusal& refusal, const EditErrors& errors = defaults) {
   if (!environmentName(name))
-    reject(refusal, ApiAnswer::error(400, "INVALID_REQUEST", "invalid secret name"));
+    reject(refusal, errors.name);
 }
 
 // Count the proposed state, including the tag and nonce. Subtraction
 // avoids integer wrap and gives a replacement credit for the old seal.
-void checkQuotas(const Manifest& m, const std::string& worker, const Worker& next, Refusal& refusal) {
+void checkQuotas(const Manifest& m, const std::string& worker, const Worker& next, Refusal& refusal,
+    const EditErrors& errors) {
   auto workers = m.quotas.workers;
   auto count = m.quotas.secrets;
   auto bytes = m.quotas.secretBytes;
   auto charge = [&](const Worker& w) {
-    if (!workers) quota(refusal, "workers: above the tenant quota");
+    if (!workers) reject(refusal, errors.workers);
     --workers;
-    if (w.secrets.size() > count) quota(refusal, "secrets: above the tenant quota");
+    if (w.secrets.size() > count) reject(refusal, errors.secrets);
     count -= w.secrets.size();
     for (auto& [name, secret]: w.secrets) {
       auto size = state::sealedBytes(secret);
-      if (size > bytes) quota(refusal, "secretBytes: above the tenant quota");
+      if (size > bytes) reject(refusal, errors.bytes);
       bytes -= size;
     }
   };
-  for (auto& [name, w]: m.workers) if (name != worker && !empty(w)) charge(w);
+  for (auto& [name, w]: m.workers) if (name != worker) charge(w);
   charge(next);
 }
 
@@ -181,15 +208,15 @@ ConditionalEdit putWorkerSecret(WorkerTarget target, std::string name, const Sec
       apiName(target.worker) && environmentName(name))
     sealed = state::seal(key, {target.tenant, target.worker, name}, value, target.nowUnixMs);
   return [target = std::move(target), name = std::move(name), sealed = std::move(sealed),
-      problem = std::move(problem), &refusal](const Manifest& m) {
-    checkTarget(m, target, refusal);
-    checkName(name, refusal);
+      problem = std::move(problem), errors = EditErrors(value), &refusal](const Manifest& m) {
+    checkTarget(m, target, refusal, errors);
+    checkName(name, refusal, errors);
     if (!problem.empty()) reject(refusal, ApiAnswer::error(422, "SECRET_REFUSED", problem));
     requireStorage(sealed.has_value(), "missing prepared Worker secret");
     auto prior = findWorker(m, target.worker);
     Worker next = prior ? *prior : Worker{};
     next.secrets[name] = *sealed;
-    checkQuotas(m, target.worker, next, refusal);
+    checkQuotas(m, target.worker, next, refusal, errors);
     return changed(m, target, std::move(next));
   };
 }
@@ -357,15 +384,19 @@ struct Inspection {
     out += R"(],"routes":[)";
     for (auto& route: w.routes) {
       if (out.back() != '[') out += ',';
+      // Disabling path routing restricts new routes. Stored prefixes still
+      // serve subject to the ordinary tenant path and ownership checks.
       bool effective = reason.empty() && state::activeRoute(m, route,
-          routes.defaultHost, routes.verified, routes.pathRouting);
+          routes.defaultHost, routes.verified, true);
       out += R"({"host":)" + quote(route.host) + R"(,"pathPrefix":)" + quote(route.pathPrefix) +
           R"(,"effective":)" + (effective ? "true" : "false") + "}";
     }
     out += R"(],"secrets":)" + secretArray(w, available(name), false) + R"(,"namespaces":{)";
     for (auto& [cls, ns]: w.namespaces) {
       if (out.back() != '{') out += ',';
-      out += quote(cls) + ":" + manifestNamespaceJson(ns);
+      auto visible = ns;
+      if (m.status == "deleting") visible.status = "deleting";
+      out += quote(cls) + ":" + manifestNamespaceJson(visible);
     }
     return out + "}}";
   }
@@ -385,7 +416,6 @@ ApiAnswer inspectWorkers(const WorkerSnapshot& view, std::span<const SecretsKey>
   auto out = R"({"tenant":)" + quote(m.tenantId) + R"(,"revision":)" + quote(std::to_string(m.revision)) +
       R"(,"generation":)" + std::to_string(m.generation) + R"(,"workers":[)";
   for (auto& [name, w]: m.workers) {
-    if (empty(w)) continue;
     if (out.back() != '[') out += ',';
     out += read.describe(name, w);
   }
