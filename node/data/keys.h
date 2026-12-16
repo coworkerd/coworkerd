@@ -7,7 +7,7 @@
 #include <string_view>
 #include <variant>
 
-// docs/durable-data-format.md §§2–3. Prefixes include the trailing slash.
+// docs/durable-data-format.md §§2–3. Directory prefixes end in a slash. File kind prefixes end in a hyphen.
 // Builders reject invalid identities and positions with std::invalid_argument.
 // Parsers return nullopt for unknown names. Callers must leave those keys alone.
 namespace coworkerd::data {

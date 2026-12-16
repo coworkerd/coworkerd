@@ -2,6 +2,7 @@
 
 #include "bucket-claims.h"
 #include "bucket-registry.h"
+#include "route-edit.h"
 #include "state/bucket-changes.h"
 
 #include <kj/debug.h>
@@ -38,8 +39,10 @@ public:
         transport{objects, storage, this->local.role} {
     KJ_REQUIRE(!this->local.memberId.empty() && (this->local.role == state::MemberFeatures::CONTROL_PLANE ||
         this->local.role == state::MemberFeatures::TOOL), "expected an admitted control writer");
-    KJ_REQUIRE(bool(this->options.canWrite) && bool(this->options.stopNamespace) &&
-        hostnameValid(this->options.defaultHost), "incomplete control writer");
+    KJ_REQUIRE(this->options.readBudget >= this->options.limits.encodedBytes,
+        "manifest read budget below write limit");
+    // reader's BucketClaims has already validated the configured default host.
+    KJ_REQUIRE(bool(this->options.canWrite) && bool(this->options.stopNamespace), "incomplete control writer");
   }
   KJ_DISALLOW_COPY_AND_MOVE(BucketWriter);
 
@@ -69,10 +72,56 @@ public:
     co_return std::move(result);
   }
 
-  kj::Promise<RegistrationResult> create(TenantRegistrationRequest request) {
+  // Second phase of tool init after setup or a read-only check of the
+  // original proposal. A node needs an active default at its first read.
+  // Ordinary creation continues to reject this reserved id for both roles.
+  kj::Promise<void> initializeSystemTenant() {
+    KJ_REQUIRE(local.role == state::MemberFeatures::TOOL, "only the tool initializes default");
+    auto current = co_await read(DEFAULT_TENANT);
+    if (!current) {
+      const auto now = nowUnixMs();
+      BucketRegistry<Objects> registry(reader.names, markers, expected, local, now);
+      KJ_REQUIRE(!(co_await registry.deleted(DEFAULT_TENANT)), "system tenant marked deleted");
+      auto registration = co_await registry.registration(DEFAULT_TENANT);
+      if (!registration) {
+        std::optional<kj::Exception> uncertain;
+        try {
+          co_await registry.registerOnce({DEFAULT_TENANT, now});
+        } catch (const kj::Exception& error) {
+          if (!isWriteOutcomeUnknown(error)) throw;
+          uncertain.emplace(error.clone());
+        }
+        // A conflict may be an in-flight create. The exact registration
+        // must exist before even a resumed setup can use revision one.
+        try {
+          registration = co_await registry.registration(DEFAULT_TENANT);
+        } catch (kj::Exception& error) {
+          if (uncertain) markWriteOutcomeUnknown(error);
+          throw;
+        }
+        if (!registration && uncertain) kj::throwFatalException(kj::mv(*uncertain));
+        requireStorage(registration.has_value(), "unconfirmed system tenant registration");
+      }
+      co_await publish(DEFAULT_TENANT, [&](const state::Manifest& base) -> Revision {
+        // No edit, claim repair or notice on behalf of a competing winner.
+        if (base.revision) failConflict("system tenant initialized concurrently");
+        Revision edit{base};
+        edit.manifest.status = "active";
+        edit.manifest.createdAtUnixMs = registration->createdUnixMs;
+        edit.manifest.updatedAtUnixMs = now;
+        edit.manifest.deletion = "null";
+        return edit;
+      });
+      current = co_await read(DEFAULT_TENANT);
+    }
+    requireStorage(current && current->status == "active", "system tenant not active");
+  }
+
+  kj::Promise<RegistrationResult> create(TenantRegistrationRequest request, uint64_t started = nowUnixMs()) {
     auto stream = take();
     std::set<std::string> seen;
-    KJ_REQUIRE(request.hostnames.size() <= request.quotas.hostnames, "hostname quota exceeded");
+    KJ_REQUIRE(request.hostnames.size() <= request.quotas.hostnames &&
+        request.hostnames.size() < state::MAX_CHANGE_ITEMS, "hostname quota or publication limit exceeded");
     for (const auto& host: request.hostnames) {
       KJ_REQUIRE(hostnameValid(host) && host != options.defaultHost && seen.insert(host).second,
           "invalid initial hostname");
@@ -80,11 +129,69 @@ public:
     if (request.outbound) co_await checkOutbound(*request.outbound);
     RegistrationResult result;
     {
-      BucketRegistry<Objects> registry(stream->names, markers, expected, local, nowUnixMs());
+      BucketRegistry<Objects> registry(stream->names, markers, expected, local, started);
       result = co_await registry.create(std::move(request));
     }
     if (!stopped) idle.push_back(kj::mv(stream));
     co_return std::move(result);
+  }
+
+  // A staged version can already be listed even though its original
+  // publication was interrupted. Validate the request on the winning
+  // base and keep the bytes for repair only if that base is unchanged.
+  kj::Promise<PublishedTenant> stageVersion(std::string id, Edit build) {
+    std::vector<state::CodeObject> content;
+    auto result = co_await publish(id, [&](const state::Manifest& base) -> std::optional<Revision> {
+      auto edit = build(base);
+      if (edit.manifest != base) return edit;
+      content = std::move(edit.content);
+      return {};
+    });
+    if (!result.change) {
+      co_await stageContent(id, content);
+      co_await announceVersion(result);
+    }
+    co_return std::move(result);
+  }
+
+  using Trial = std::function<kj::Promise<void>(const state::Manifest&, const state::Manifest&)>;
+
+  // The trial reads immutable content by its tenant keys. Only the exact
+  // base it saw may publish the proposal. A proven winner requires a new
+  // route check, proposal and trial. Never retry a failed publication.
+  kj::Promise<PublishedTenant> activate(std::string id, std::string worker, bool pathRouting,
+      Edit build, Trial trial) {
+    requireReady();
+    KJ_REQUIRE(bool(build) && bool(trial) && !worker.empty(), "missing activation input");
+    const auto role = servesApi() ? state::RouteWriter::API : state::RouteWriter::TOOL;
+    // Keep the API's nine attempts for a deployment racing other writers.
+    for (unsigned attempt = 0; attempt < 9; ++attempt) {
+      auto checked = co_await prepareRouteEdit(reader.claims, role, id, options.defaultHost,
+          pathRouting, std::ref(build), worker);
+      auto base = co_await read(id);
+      if (!base || base->status != "active") failConflict("activation requires an active tenant");
+      auto proposed = checked(*base);
+      auto& edit = proposed.manifest;
+      auto target = edit.workers.find(worker);
+      KJ_REQUIRE(target != edit.workers.end() && target->second.active.has_value() &&
+          edit.revision == base->revision && edit.computation == base->computation &&
+          edit.outbound == base->outbound, "invalid activation proposal");
+      co_await stageContent(id, proposed.content);
+      co_await storage.checkWriter();
+      co_await trial(*base, edit);
+      // TenantStore will verify the entire graph and recheck new references
+      // at commit. The synchronous edit can be called again after a conflict.
+      auto result = co_await publish(id, [&](const state::Manifest& current) -> std::optional<Revision> {
+        if (current != *base || edit == current) return {};
+        return proposed;
+      });
+      if (result.change) co_return result;
+      if (result.manifest == *base) {
+        co_await announceVersion(result);
+        co_return result;
+      }
+    }
+    failConflict("tenant changed during activation");
   }
 
   // One request, never an automatic replay. Only a completed operation
@@ -104,6 +211,7 @@ public:
 
 private:
   template <typename> friend class CredentialRequests;
+  template <typename> friend class BucketRemoval;
   template <typename, typename> friend class InventoryRequests;
   const state::Bucket expected;
   const state::MemberFeatures local;
@@ -126,6 +234,7 @@ private:
       claims.bind(names.tenants);
     }
     state::PagedChangeStore changes;
+    state::ChangeWriter confirmations{changes};
     BucketClaims<Objects> claims;
     BucketNamespaces<Objects> names;
   };
@@ -133,6 +242,30 @@ private:
   // or many simultaneous reads cannot allocate new publication streams.
   Stream reader{*this};
   std::vector<kj::Own<Stream>> idle;
+
+  kj::Promise<void> stageContent(const std::string& id, std::vector<state::CodeObject>& content) {
+    for (const auto& object: content)
+      KJ_REQUIRE(object.key.tenantId == id && state::verifyContent(object), "invalid deployment content");
+    for (auto& object: content) co_await storage.upload(std::move(object));
+    content.clear();
+  }
+
+  // A new request that found the exact version may be finishing another
+  // writer's work. Recheck after staging. Use our own position and discard
+  // the stream if interrupted. No manifest create was attempted here.
+  kj::Promise<void> announceVersion(PublishedTenant& result) {
+    auto stream = take();
+    const auto& id = result.manifest.tenantId;
+    auto current = co_await read(id);
+    if (!current || *current != result.manifest) failConflict("tenant changed during version repair");
+    state::ManifestKey hint{id, current->revision};
+    co_await storage.publishCurrent(hint);
+    // BucketChanges checks writer admission again on the conditional create.
+    state::Change change;
+    change.revisions.emplace(id, current->revision);
+    result.change = co_await stream->confirmations.append(std::move(change));
+    if (!stopped) idle.push_back(kj::mv(stream));
+  }
 
   void requireReady() const {
     KJ_REQUIRE(ready && !stopped, "control bucket is not active");

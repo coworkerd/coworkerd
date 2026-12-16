@@ -19,6 +19,10 @@ std::string tenantUsageField(ApiAnswer day);
 // add(). A retained contribution without evidence supplies just a mark.
 class UsageResponse {
 public:
+  // A proven sum outside the counter range fails the entire request,
+  // including a tenant GET that tolerates unreadable usage history.
+  static constexpr kj::Exception::DetailTypeId COUNTER_OVERFLOW_DETAIL = 0x636f776b2d73756dull;
+
   UsageResponse(std::optional<std::string> tenant, uint64_t from, uint64_t to,
       std::set<std::string> nodes);
   void add(const NodeUsageHour&);

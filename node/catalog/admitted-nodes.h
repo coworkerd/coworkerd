@@ -42,6 +42,13 @@ public:
     if (!reading) tasks.add(refresh());
   }
 
+  // Outstanding reads retain their old Row and fail the identity check
+  // even if a later subscription sees the same printed registration.
+  void clear() noexcept {
+    rows.clear();
+    dirty = false;
+  }
+
   std::optional<state::MemberFeatures> lookup(const state::NodeRegistration& key) const {
     auto it = rows.find(key.nodeId);
     if (!active() || it == rows.end() || it->second->key != key) return {};

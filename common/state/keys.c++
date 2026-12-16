@@ -96,6 +96,10 @@ std::string build(const ControlPlaneKey& plane) {
   require(plane.id.size() <= 128 && nodeIdName(plane.id));
   return controlPlanePrefix() + plane.id;
 }
+std::string build(const ToolKey& tool) {
+  require(tool.id.size() <= 128 && nodeIdName(tool.id));
+  return toolPrefix() + tool.id;
+}
 std::string build(const ProbeKey& probe) {
   require(validProbe(probe.area, probe.stamp));
   return (probe.area == ProbeKey::MEMBER ? memberProbePrefix(probe.nodeId) : nodePrefix(probe.nodeId)) +
@@ -189,6 +193,7 @@ std::string memberPrefix(const std::string& nodeId) {
 std::string memberEpochsPrefix(const std::string& nodeId) { return memberPrefix(nodeId) + "epochs/"; }
 std::string memberProbePrefix(const std::string& nodeId) { return memberPrefix(nodeId) + "probe/"; }
 std::string controlPlanePrefix() { return "members/control-plane-"; }
+std::string toolPrefix() { return "members/tool-"; }
 std::string nodesPrefix() { return "nodes/"; }
 std::string nodePrefix(const std::string& nodeId) {
   require(nodeIdName(nodeId));
@@ -284,10 +289,13 @@ std::optional<Key> parseKey(View name) {
   } else if (consume(name, retiredNodesPrefix())) {
     if (nodeIdName(std::string(name))) return RetiredNodeKey{std::string(name)};
   } else if (consume(name, membersPrefix())) {
-    // A node id may itself start with "control-plane-".
-    if (name.find('/') == View::npos && consume(name, "control-plane-")) {
-      if (name.size() <= 128 && nodeIdName(std::string(name))) return ControlPlaneKey{std::string(name)};
-      return std::nullopt;
+    // A node id may itself start with either prefix.
+    if (name.find('/') == View::npos) {
+      bool tool = consume(name, "tool-");
+      if (!tool && !consume(name, "control-plane-")) return std::nullopt;
+      if (name.size() > 128 || !nodeIdName(std::string(name))) return std::nullopt;
+      if (tool) return ToolKey{std::string(name)};
+      return ControlPlaneKey{std::string(name)};
     }
     auto node = component(name);
     if (!nodeIdName(node)) return std::nullopt;

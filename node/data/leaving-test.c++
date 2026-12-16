@@ -91,7 +91,7 @@ struct SharedBucket {
   std::map<std::tuple<std::string, uint32_t, uint64_t>, Start> starts;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> releases;
   std::map<std::string, uint64_t> restartDeadlines;
-  std::set<std::string> retiredNodes;
+  std::set<std::string> retiredNodes, seenRetirements;
   std::set<std::string> deletedNamespaces;
   std::set<std::string> uploadedCommits;
   std::set<std::tuple<std::string, uint32_t, uint64_t>> publishedHints;
@@ -871,6 +871,9 @@ public:
   uint64_t activeCalls = 0;
   uint64_t releasedCalls = 0;
   uint64_t latestCalls = 0;
+  bool requeueCreate = false;
+  std::function<kj::Promise<void>()> beforeAcceptance;
+  std::function<kj::Promise<bool>(std::span<const Member>)> readMembership;
   bool holdCheckMarker = false;
   bool holdCreateStart = false;
   std::optional<uint64_t> holdReleasedOnCallNumber;
@@ -932,17 +935,21 @@ public:
     co_return bound->second;
   }
 
-  kj::Promise<bool> membershipCurrent(Shard, std::span<const Member>) override {
-    co_return true;
+  kj::Promise<bool> membershipCurrent(Shard, std::span<const Member> expected) override {
+    if (readMembership) return readMembership(expected);
+    return true;
   }
 
   kj::Promise<Creation> createTerm(TermRecord t, std::optional<std::span<const Member>> expected,
       CheckPartners checkPartners) override {
+    // An immediate dispatch relies on the caller's check. Only requeueing
+    // repeats the membership read and partner check in the store (§4.1).
+    if (requeueCreate && expected) {
+      if (!co_await membershipCurrent(t.shard, *expected)) co_return Creation::STALE_MEMBERSHIP;
+      if (checkPartners && !checkPartners()) co_return Creation::STALE_PARTNERS;
+    }
     ++createTermCalls;
     timeline.push_back("createTerm:" + std::to_string(t.number));
-    if (checkPartners && !checkPartners()) {
-      co_return Creation::STALE_PARTNERS;
-    }
     if (!expected) {
       const auto it = bucket.terms.find({t.shard.namespaceId, t.shard.number});
       if (it != bucket.terms.end()) {
@@ -952,18 +959,23 @@ public:
       }
       co_return Creation::CONFLICT;
     }
+    if (beforeAcceptance) co_await beforeAcceptance();
     const bool inserted = bucket.createTermOnce(t);
     if (onAfterCreateTerm) onAfterCreateTerm();
     co_return inserted ? Creation::MATCH : Creation::CONFLICT;
   }
 
-  kj::Promise<Start> createStart(Shard s, uint64_t term, Start desired) override {
+  kj::Promise<std::optional<Start>> createStart(
+      Shard s, uint64_t term, Start desired, CheckOpen checkOpen = {}) override {
     ++createStartCalls;
     timeline.push_back("createStart:" + std::to_string(term));
     if (holdCreateStart) {
       auto paf = kj::newPromiseAndFulfiller<void>();
       heldCreateStarts.push_back(kj::mv(paf.fulfiller));
       co_await kj::mv(paf.promise);
+    }
+    if (!bucket.starts.contains({s.namespaceId, s.number, term}) && checkOpen && !checkOpen()) {
+      co_return std::nullopt;
     }
     const Start winner = bucket.createStartOnce(s, term, desired);
     if (onAfterCreateStart) onAfterCreateStart();
@@ -1017,7 +1029,12 @@ public:
   }
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
-    co_return bucket.retiredNodes.contains(nodeId);
+    if (!bucket.retiredNodes.contains(nodeId)) co_return false;
+    bucket.seenRetirements.insert(nodeId);
+    co_return true;
+  }
+  bool retirementSeen(const std::string& nodeId) const override {
+    return bucket.seenRetirements.contains(nodeId);
   }
 };
 
@@ -1652,7 +1669,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
   //    (b2b) Item 30 exact scenario: A confirms an alarm through partner B and crashes!
   //          B performs permanent departure: leaving.c++ MUST publish partner due-now hints
   //          BEFORE uploading partner logs (and fail retirement if partner hint publish fails!),
-  //          then retire -> successor C sees retired B (empty answer), opens term 2 without
+  //          then retire -> successor C sees retired B (no partners left), opens term 2 without
   //          writing a takeover hint, and STILL finds B's partner due-now hint to wake the cold object!
   {
     SharedBucket bucket;
@@ -1683,7 +1700,7 @@ void testPermanentDepartureHooksExclusionStalePlanCrashAndScale(kj::WaitScope& w
     KJ_REQUIRE(bucket.publishedPartnerHints.contains({NS_A, 1, 1, "cold-alarm-obj"}),
         "retired partner B must have published partner due-now hint before uploading/retiring (§11)");
 
-    // Successor C takes over: sees B retired (empty answer), opens term 2 with NO successor hint,
+    // Successor C takes over: sees B retired (no partners left), opens term 2 with NO successor hint,
     // and wakes cold-alarm-obj strictly from B's partner due-now hint in bucket.publishedPartnerHints!
     const auto term2OfC = makeTerm(SHARD_1, 2, NODE_C, {}, 0, "nonce-c2", 1);
     KJ_REQUIRE(bucket.createTermOnce(term2OfC));
@@ -2337,6 +2354,8 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
       .proposalNeeded = [needed = std::move(needed)](const TermRecord& next) {
         return needed ? needed(next) : true;
       },
+      .expectedMembers = {NODE_A, NODE_B, NODE_C, NODE_D, NODE_E},
+      .checkPartners = [] { return true; },
     };
   };
 
@@ -2422,6 +2441,10 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     missingNeeded.proposalNeeded = {};
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingNeeded).wait(wait).status ==
         PartnerSwitchResult::SUPERSEDED, "missing proposalNeeded guard must be refused");
+    auto missingCheck = makeGuards(bucket, leaseAlive, localRel);
+    missingCheck.checkPartners = {};
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, missingCheck).wait(wait).status ==
+        PartnerSwitchResult::SUPERSEDED, "missing dispatch guard must be refused");
     KJ_REQUIRE(drain.stopCalls == 0 && store.createTermCalls == 0 && !drain.partnerFence(t5));
   }
   for (const bool stepDownLocally : {true, false}) {
@@ -2479,8 +2502,8 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
   }
 
   // 4. Item 6 exact scenario: hold the post-upload store.released(oldTerm) read, let B leave
-  //    and C become eligible during that wait -> revalidateProposal runs LAST (after that
-  //    release read!) and rejects the stale proposal naming B with ZERO createTerm calls!
+  //    and C become eligible during that wait. Revalidation after the release read
+  //    rejects the stale proposal naming B before the membership check.
   {
     SharedBucket bucket;
     std::vector<std::string> timeline;
@@ -2516,6 +2539,171 @@ void testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(kj::WaitSco
     KJ_REQUIRE(p.wait(wait).status == PartnerSwitchResult::SUPERSEDED,
         "revalidation after release read must reject departed partner B");
     KJ_REQUIRE(revalCalls == 1 && store.createTermCalls == 0);
+  }
+
+  // A stale plan still names B when the bucket drops it during upload.
+  // An absent snapshot cannot substitute for the membership comparison.
+  for (bool empty : {true, false}) {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
+    const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-b"}, 1, {}, 5), NODE_A);
+    bucket.seedTerm(old, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false;
+    const std::vector<Member> planned{NODE_A, NODE_B};
+    auto current = planned;
+    auto eligible = [&](const TermRecord& proposal) {
+      PartnerView view{planned, {{"node-b", true, false, 100}}, false, 100};
+      auto plan = planPartners(old, view, drain.partnerFence(old));
+      return plan.partners == proposal.partners && plan.confirmations == proposal.confirmations;
+    };
+    auto guards = makeGuards(bucket, leaseAlive, localRel, eligible, eligible);
+    guards.checkPartners = [&] { return eligible(next); };
+    guards.expectedMembers = empty ? std::vector<Member>{} : planned;
+    unsigned reads = 0;
+    store.readMembership = [&](std::span<const Member> expected) -> kj::Promise<bool> {
+      ++reads;
+      co_return std::ranges::equal(expected, current);
+    };
+    drain.holdUpload = true;
+    auto task = switchPartnersWithoutRelease(store, drain, old, next, guards);
+    if (!task.poll(wait)) {
+      KJ_REQUIRE(!drain.heldUploads.empty());
+      current.pop_back();
+      KJ_REQUIRE(eligible(next), "connection and plan must still agree");
+      drain.releaseUploads();
+    }
+    KJ_REQUIRE(task.wait(wait).status == PartnerSwitchResult::SUPERSEDED && store.createTermCalls == 0 &&
+        store.createStartCalls == 0, "sent without a matching complete membership", empty);
+    if (empty) {
+      KJ_REQUIRE(!drain.stopCalls, "missing snapshot started a fresh drain");
+    } else {
+      KJ_REQUIRE(reads == 1 && drain.partnerFence(old) && !drain.canConfirmWrite(old));
+    }
+  }
+
+  // Hold the last membership read at immediate dispatch or on requeue.
+  enum class DuringRead { DISCONNECT, RECONNECT, EXPIRE, EXPIRE_IN_PLAN, EPOCH, FAILED, STEP_DOWN, FENCE, COUNT };
+  for (bool requeue : {false, true}) {
+    for (auto event : {DuringRead::DISCONNECT, DuringRead::RECONNECT, DuringRead::EXPIRE,
+             DuringRead::EXPIRE_IN_PLAN, DuringRead::EPOCH, DuringRead::FAILED,
+             DuringRead::STEP_DOWN, DuringRead::FENCE, DuringRead::COUNT}) {
+      SharedBucket bucket;
+      std::vector<std::string> timeline;
+      const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
+      const bool count = event == DuringRead::COUNT;
+      std::vector<std::string> partners{"node-b"};
+      if (count) partners.push_back("node-c");
+      const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, partners, 1, {}, 5), NODE_A);
+      bucket.seedTerm(old, Start::OPEN);
+      SwitchDrainFake drain(timeline);
+      SwitchTermStoreFake store(bucket, timeline);
+      store.sharedFence = &drain;
+      std::vector<Member> members{NODE_A, NODE_B};
+      if (count) members.push_back(NODE_C);
+      auto current = members;
+      uint32_t confirmations = 1;
+      PartnerTracker tracker(0);
+      tracker.onReachability("node-b", true, 0, 1);
+      if (count) tracker.onReachability("node-c", true, 0, 1);
+      uint64_t now = 100;
+      auto eligible = [&](const TermRecord& proposal) {
+        PartnerView view{members, tracker.snapshot(now), false, 100};
+        if (count) view.policy.confirmations = confirmations;
+        auto plan = planPartners(old, view, drain.partnerFence(old));
+        return plan.partners == proposal.partners && plan.confirmations == proposal.confirmations;
+      };
+      bool leaseAlive = true, localRel = false;
+      auto guards = makeGuards(bucket, leaseAlive, localRel, eligible, eligible);
+      guards.expectedMembers = members;
+      bool expireDuringPlan = false;
+      guards.checkPartners = [&] {
+        bool same = eligible(next);
+        if (expireDuringPlan) leaseAlive = false;
+        return same;
+      };
+      auto read = kj::newPromiseAndFulfiller<void>();
+      unsigned reads = 0;
+      store.requeueCreate = requeue;
+      store.readMembership = [&](std::span<const Member> expected) -> kj::Promise<bool> {
+        if (++reads == (requeue ? 2u : 1u)) {
+          co_await kj::mv(read.promise);
+          KJ_REQUIRE(event != DuringRead::FAILED, "injected uncertain membership");
+        }
+        co_return std::ranges::equal(expected, current);
+      };
+
+      auto attempt = switchPartnersWithoutRelease(store, drain, old, next, guards);
+      KJ_REQUIRE(!attempt.poll(wait) && read.fulfiller->isWaiting() && eligible(next));
+      switch (event) {
+        case DuringRead::EXPIRE: leaseAlive = false; break;
+        case DuringRead::EXPIRE_IN_PLAN: expireDuringPlan = true; break;
+        case DuringRead::EPOCH: ++current[1].nodeEpoch; break;
+        case DuringRead::FAILED: break;
+        case DuringRead::STEP_DOWN: localRel = true; break;
+        case DuringRead::FENCE: drain.stopConfirming(next); break;
+        case DuringRead::COUNT: confirmations = 2; break;
+        case DuringRead::DISCONNECT:
+        case DuringRead::RECONNECT:
+          tracker.onReachability("node-b", false, ++now, 1);
+          if (event == DuringRead::RECONNECT) tracker.onReachability("node-b", true, ++now, 1);
+          break;
+      }
+      read.fulfiller->fulfill();
+      if (event == DuringRead::FAILED) {
+        KJ_REQUIRE(throwsAny([&] { attempt.wait(wait); }), "uncertain membership was ignored");
+      } else {
+        KJ_REQUIRE(attempt.wait(wait).status == PartnerSwitchResult::SUPERSEDED);
+      }
+      KJ_REQUIRE(store.createTermCalls == 0 && store.createStartCalls == 0 && bucket.latestOf(SHARD_1) == old,
+          "sent a stale partner proposal after membership read", requeue, static_cast<int>(event));
+      KJ_REQUIRE(drain.partnerFence(old).has_value() && !drain.canConfirmWrite(old) && !bucket.isReleased(SHARD_1, 5),
+          "stale proposal must keep the old term fenced for replanning");
+      if (event != DuringRead::DISCONNECT && event != DuringRead::RECONNECT) continue;
+
+      // Resume the same drain after a full stable interval. Losing B once
+      // the create has gone out cannot change the winner, even on retry.
+      if (event == DuringRead::DISCONNECT) tracker.onReachability("node-b", true, ++now, 1);
+      now += 100;
+      guards.proposalNeeded = [](const TermRecord&) { return false; };  // Already fenced.
+      store.onAfterCreateTerm = [&] { tracker.onReachability("node-b", false, ++now, 1); };
+      KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, old, next, guards).wait(wait).status ==
+          PartnerSwitchResult::OPEN, "post-dispatch disconnect invalidated the winner");
+      KJ_REQUIRE(!eligible(next) && bucket.latestOf(SHARD_1) == next);
+      KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, old, next, guards).wait(wait).status ==
+          PartnerSwitchResult::OPEN, "exact retry must not revalidate dispatched partners");
+      KJ_REQUIRE(drain.stopCalls == 1 && store.createTermCalls == 1 && !bucket.isReleased(SHARD_1, 5));
+    }
+  }
+
+  // Drop B between dispatch and acceptance. A lost reply must be
+  // reconciled against the winning bytes even without a new plan check.
+  {
+    SharedBucket bucket;
+    std::vector<std::string> timeline;
+    const auto old = validTerm(makeTerm(SHARD_1, 5, NODE_A, {}, 0, {}, 4), NODE_C);
+    const auto next = validTerm(makeTerm(SHARD_1, 6, NODE_A, {"node-b"}, 1, {}, 5), NODE_A);
+    bucket.seedTerm(old, Start::OPEN);
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    bool leaseAlive = true, localRel = false, connected = true;
+    auto guards = makeGuards(bucket, leaseAlive, localRel);
+    guards.expectedMembers = {NODE_A, NODE_B};
+    guards.checkPartners = [&] { return connected; };
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    store.beforeAcceptance = [&] { return kj::mv(gate.promise); };
+    store.onAfterCreateTerm = [] { KJ_FAIL_REQUIRE("lost create reply"); };
+    auto attempt = switchPartnersWithoutRelease(store, drain, old, next, guards);
+    KJ_REQUIRE(!attempt.poll(wait) && store.createTermCalls == 1 && bucket.latestOf(SHARD_1) == old);
+    connected = false;
+    gate.fulfiller->fulfill();
+    KJ_REQUIRE(throwsAny([&] { attempt.wait(wait); }) && bucket.latestOf(SHARD_1) == next);
+    guards.checkPartners = {};
+    KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, old, next, guards).wait(wait).status ==
+        PartnerSwitchResult::OPEN && store.createTermCalls == 1 && bucket.isOpen(SHARD_1, 6),
+        "exact winner required a fresh dispatch guard");
   }
 
   // 5. Item 7 exact scenario: SEPARATE fixtures, NEVER overwriting VOID with OPEN,
@@ -2954,6 +3142,8 @@ void testMaintenanceLostReleasePartnerFailureAndPostOpenCases(kj::WaitScope& wai
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
       .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A, NODE_C},
+      .checkPartners = [] { return true; },
     };
     KJ_REQUIRE(switchPartnersWithoutRelease(store, drain, t5, t6, guards).wait(wait).status ==
         PartnerSwitchResult::SUPERSEDED,
@@ -3253,6 +3443,8 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
       .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     // Start A's switch: reads latest==1 and pauses inside uploadAll(1)!
@@ -3300,6 +3492,8 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
       .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);
@@ -3345,6 +3539,8 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
       .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     // Term 2 does NOT exist yet; A legitimately switches and obtains PartnerSwitchResult::OPEN!
@@ -3394,6 +3590,8 @@ void testExhaustiveLifecycleInterleavingsDFS(kj::WaitScope& wait) {
       .isTermOpen = [&](Shard s, uint64_t n) -> kj::Promise<bool> { co_return bucket.isOpen(s, n); },
       .revalidateProposal = [](const TermRecord&) -> kj::Promise<bool> { co_return true; },
       .proposalNeeded = [](const TermRecord&) { return true; },
+      .expectedMembers = {NODE_A},
+      .checkPartners = [] { return true; },
     };
 
     auto pA = switchPartnersWithoutRelease(storeA, drainA, t1, t2OfA, guards);

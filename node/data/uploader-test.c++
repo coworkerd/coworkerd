@@ -533,6 +533,7 @@ struct Store final: UploadStore {
   std::vector<std::pair<std::string, std::string>> discards;
   bool loseDiscard = false, wrongName = false;
   std::function<void()> changed, beginListing;
+  std::function<kj::Promise<void>(coworkerd::ObjectListingPage&)> afterPage;
   explicit Store(Source& source): source(source) { source.backend = this; }
 
   void mutate(std::string event) {
@@ -572,6 +573,7 @@ struct Store final: UploadStore {
       ++item;
     }
     if (item != objects.end()) page.nextToken = page.objects.back().key;
+    if (afterPage) co_await afterPage(page);
     co_return page;
   }
   kj::Promise<std::optional<coworkerd::ListedObject>> probe(FileKey file) override {
@@ -724,7 +726,7 @@ struct Planner final: ReadPlanner {
     for (auto name : page) {
       if (replaying) repeated.emplace_back(name);
       else {
-        KJ_REQUIRE(name.starts_with("log/") == logs);
+        KJ_REQUIRE((name.starts_with("log0-") || name.starts_with("log1-")) == logs);
         names.emplace_back(name);
       }
     }
@@ -3062,6 +3064,92 @@ void pagedGap(kj::WaitScope& wait) {
   }
 }
 
+void successiveGaps(kj::WaitScope& wait, bool moved) {
+  auto p = policy;
+  p.idleMs = 1;
+  Fixture f(p);
+  auto& store = f.store;
+  const File third{File::SMALL_LOG, 3, 3, term}, fourth{File::SMALL_LOG, 4, 4, term};
+  const File fifth{File::SMALL_LOG, 5, 5, term}, sixth{File::SMALL_LOG, 6, 6, oldTerm};
+  const auto behindTwo = name(second) + ".ignored", behindFive = name(fifth) + ".ignored";
+  store.objects[name(first)] = "one";
+  store.objects[behindTwo] = store.objects[behindFive] = store.objects[databasePrefix(db) + "z"] = "";
+  f.uploader.firstOpen(std::array{store.metadata(name(first))}, {{}, {first}, {}, {}, {}, 1});
+  f.source.uploadedThrough = 1;
+  f.source.now = p.idleMs;  // A merge would be due if the pass continued.
+  store.afterPage = [&](auto& page) -> kj::Promise<void> {
+    if (store.scan == 1 && page.nextToken == behindTwo) {
+      if (moved) store.objects[name(second)] = "behind the cursor";
+      store.objects[name(third)] = store.objects[name(fourth)] = "ahead";
+    }
+    if (store.scan == 2 && page.nextToken == behindTwo && !moved) {
+      // A different later file still proves the same gap after 1.
+      store.objects.erase(name(third));
+      store.objects.erase(name(fourth));
+    }
+    if (store.scan == 2 && page.nextToken == behindFive) {
+      if (moved) store.objects[name(fifth)] = "behind the cursor";
+      store.objects[name(sixth)] = "old tail";
+    }
+    co_return;
+  };
+  auto tick = [&] { f.uploader.tick(4096, 1, 0).wait(wait); };
+  if (moved) tick();
+  else {
+    auto failure = kj::runCatchingExceptions(tick);
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    KJ_REQUIRE(coworkerd::isStorageFailure(error) && error.getDescription().contains("invalid upload directory"));
+  }
+  KJ_REQUIRE(store.scan == 2 && !store.begins && f.source.publishedFiles.empty());
+  if (!moved) return;
+  store.objects[name({File::CUT, 6, 6, term})] = "cut";
+  f.uploader.tick(4096, 5, f.source.now).wait(wait);
+  const std::vector<File> suffix{second, third, fourth, fifth};
+  KJ_REQUIRE(store.scan == 3 && f.source.uploadedThrough == 5 && f.source.publishedFiles == suffix);
+}
+
+void sweepGaps(kj::WaitScope& wait, bool moved, bool publish) {
+  Fixture f;
+  auto& store = f.store;
+  store.pageSizeLimit = 1000;
+  std::vector<coworkerd::ListedObject> listed;
+  ReadPlan opened{};
+  for (uint64_t i = 1; i <= 7; ++i) {
+    f.source.history.add(term, 1, 'a', 1);
+    if (i > 5) continue;
+    File log{File::SMALL_LOG, i, i, term};
+    store.objects[name(log)] = "log";
+    listed.push_back(store.metadata(name(log)));
+    opened.logs.push_back(log);
+  }
+  opened.through = f.source.uploadedThrough = 5;
+  f.uploader.firstOpen(listed, opened);
+  store.afterPage = [&](auto& page) -> kj::Promise<void> {
+    if (store.scan > 2) co_return;
+    // Each listed prefix is contiguous. Only replay against the installed
+    // plan or a local PUT answered during this walk exposes the gap.
+    page.objects.resize(store.scan == 2 && moved ? 4 : 1);
+    if (publish) {
+      uint64_t end = 5 + store.scan;
+      co_await f.uploader.upload({db, {File::SMALL_LOG, end, end, term}}, {});
+    }
+  };
+  auto tick = [&] { f.uploader.tick(4096, 5, 0).wait(wait); };
+  if (moved) tick();
+  else {
+    auto failure = kj::runCatchingExceptions(tick);
+    auto& error = KJ_REQUIRE_NONNULL(failure);
+    KJ_REQUIRE(coworkerd::isStorageFailure(error) && error.getDescription().contains("gap after fresh upload listing"));
+  }
+  KJ_REQUIRE(store.scan == 2 && f.source.publishedFiles.size() == (publish ? 2 : 0));
+  if (!moved) return;
+  uint64_t end = publish ? 8 : 6;
+  File next{File::SMALL_LOG, end, end, term};
+  store.objects[name(next)] = "next";
+  f.uploader.tick(4096, end, 0).wait(wait);
+  KJ_REQUIRE(store.scan == 3 && f.source.uploadedThrough == end && f.source.publishedFiles.back() == next);
+}
+
 void rejectedContinuation(kj::WaitScope& wait) {
   for (bool completed : {false, true}) {
     Fixture f;
@@ -3248,6 +3336,11 @@ int main() {
   coveredRetry(io.waitScope);
   coveredFacet(io.waitScope);
   listedBeforeAnswer(io.waitScope);
+  for (bool moved : {true, false}) {
+    successiveGaps(io.waitScope, moved);
+    sweepGaps(io.waitScope, moved, true);
+    sweepGaps(io.waitScope, moved, false);
+  }
 #ifdef UPLOADER_REPLAY_TEST
   delayedSnapshot(io.waitScope);
   replayCapacity(io.waitScope);
