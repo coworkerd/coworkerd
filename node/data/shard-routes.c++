@@ -177,6 +177,9 @@ private:
   std::map<std::string, std::string> observed;
 
   void monitor(const Key& key, std::unique_ptr<data::NodeGrant> grant, const data::TermRecord& open) override {
+    // OwnerRestart can also OPEN a reserved copy. Only checkRoot can
+    // adopt the activated namespace and supply its serving grant.
+    if (grant->restoring()) return;
     auto node = service.dataControl.lock();
     KJ_REQUIRE(bool(node) && current(key) == open.number);
     serving[key] = std::make_unique<Serving>(*this, key, std::move(grant), open, std::move(node));
@@ -423,7 +426,6 @@ private:
       returning.erase(it);
     }
     std::unique_ptr<data::NodeGrant> grant;
-    const bool restoring = bool(restore);
     if (restore) grant = data::NodeGrant::forRestore(control, self, *service.store, live, std::move(restore));
     else grant = co_await service.dataGrant(shard);
     KJ_REQUIRE(live() && grant->live());
@@ -595,7 +597,7 @@ private:
     }
     auto answer = co_await grant->acquire(*members, std::move(claim), std::move(finish), proposal, inputs.policy);
     KJ_REQUIRE(live());
-    if (!restoring && answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
+    if (answer.status == data::Takeover::OPEN) monitor(key, std::move(grant), proposal);
     co_return opened(key, proposal, answer.status);
   }
 };

@@ -73,6 +73,7 @@ public:
   }
   state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
   const state::NamespaceRegistration& registration() const { return record; }
+  bool restoring() const { return bool(restore); }
   bool live() const {
     return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible() &&
         (!restore || restore->current());
