@@ -12506,6 +12506,8 @@ struct PreparedIngressLifetime {
     server.endThreadedColdRoute(coldRoute);
     server.ingressEnd();
   }
+  std::optional<coworkerd::catalog::RuntimeRequest> request;
+  std::shared_ptr<const WorkerSource> source;
   std::string coldRoute;
   ServerCore& server;
   SharedPathTiming timing;
@@ -13127,16 +13129,26 @@ private:
 class PreparedIngressResponseService final: public kj::HttpService {
 public:
   PreparedIngressResponseService(kj::Own<kj::HttpService> inner,
-      std::shared_ptr<PreparedIngressLifetime> life)
-      : inner(kj::mv(inner)), life(std::move(life)) {}
+      std::shared_ptr<PreparedIngressLifetime> life, bool catalogReply = false)
+      : inner(kj::mv(inner)), life(std::move(life)), catalogReply(catalogReply) {}
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
     KJ_DEFER(life->end());
-    co_await inner->request(method, url, headers, body, response);
+    auto send = inner->request(method, url, headers, body, response);
+    // A catalog reply may be a large asset. Drain rejections themselves
+    // must still be writable after the cutoff.
+    if (catalogReply) send = send.exclusiveJoin(life->server.ingressCutoff());
+    try {
+      co_await kj::mv(send);
+    } catch (const kj::Exception& error) {
+      if (ServerCore::drainCut(error)) life->server.countCutIngress();
+      throw;
+    }
   }
 private:
   kj::Own<kj::HttpService> inner;
   std::shared_ptr<PreparedIngressLifetime> life;
+  bool catalogReply;
 };
 
 class LocalIngressExecutionPolicy final: public coworkerd::IngressExecutionPolicy {
@@ -13384,29 +13396,29 @@ public:
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener* opener) {
     KJ_REQUIRE(selected != nullptr && selected->http.has_value());
-    // A catalog request carries charged metadata only. Return a definite
-    // HTTP handoff before inspecting any file deployment selection.
-    if (tenantIngress) co_return tenantIngress->prepare(*this, std::move(selected));
-    // Compatibility must be decided before any live admission/preparation.
-    // Default placement needs the accepting owner's per-candidate callback.
-    // Compatibility without that callback must precede admission side effects.
-    const auto& selection = selected->selection;
-    if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED ||
-        (selection.version->assets && !selected->assetRouteDeadline) || selected->path.starts_with("/__coworkerd/") ||
-        (!opener && server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)))
-      co_return std::nullopt;
     kj::HttpHeaders headers(headerTable);
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
-    // Service Binding upgrades have their own receiving-loop transport.
-    // Only a direct Durable Object call can offer this root a managed socket.
-    if (headers.isWebSocket() && !selected->socketReports) {
-      co_return std::nullopt;
+    // Decide compatibility before any admission side effects. The catalog
+    // only knows whether it needs a placement callback after selection.
+    if (tenantIngress) {
+      if (headers.isWebSocket() || selected->path.starts_with("/__coworkerd/") ||
+          (!opener && server.placementConfig().ingressPlacement))
+        co_return tenantIngress->prepare(*this, std::move(selected));
+      tenantIngress->checkRequest(*this, selected);
+    } else {
+      const auto& selection = selected->selection;
+      if (selection.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED ||
+          (selection.version->assets && !selected->assetRouteDeadline) || selected->path.starts_with("/__coworkerd/") ||
+          (!opener && server.placementConfig().ingressPlacement &&
+              !server.placementConfig().hasPlacement(selection.version->workerId)) ||
+          (headers.isWebSocket() && !selected->socketReports))
+        co_return std::nullopt;
     }
     auto life = std::make_shared<PreparedIngressLifetime>(server);
     selected->http->wait.finish();
     life->releasedAtNanos = selected->releasedAtNanos;
     try {
-      co_return co_await prepareLocalIngress(std::move(selected), life, opener).exclusiveJoin(
+      co_return co_await prepareLocalIngress(std::move(selected), life, opener, headers).exclusiveJoin(
           server.ingressCutoff().then([]() -> std::optional<coworkerd::PreparedIngressResult> {
         KJ_FAIL_REQUIRE("drain cutoff resolved without rejection");
       }));
@@ -13620,7 +13632,8 @@ private:
 
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareLocalIngress(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
-      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener) {
+      std::shared_ptr<PreparedIngressLifetime> life, coworkerd::IngressAttemptOpener* opener,
+      const kj::HttpHeaders& headers) {
     const auto deadline = selected->assetRouteDeadline.value_or(server.rootDeadline());
     const auto reject = [&](const InvocationRejection& failure) {
       server.observeLocalRefusal(failure, "localIngress");
@@ -13631,14 +13644,32 @@ private:
       co_return reject(server.drainingRefusal(true));
     }
     auto selection = selected->selection;
-    server.noteSelectedRoute(selection);
-    if (auto unavailable = server.selectedIngressRefusal(selection); !unavailable.first.empty())
-      co_return reject(server.refusal(unavailable.first, unavailable.second, 503, true));
-    if (auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selection.version->workerId)); !unavailable.empty())
-      co_return reject(server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true));
+    if (!tenantIngress) {
+      server.noteSelectedRoute(selection);
+      if (auto unavailable = server.selectedIngressRefusal(selection); !unavailable.first.empty())
+        co_return reject(server.refusal(unavailable.first, unavailable.second, 503, true));
+      if (auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selection.version->workerId)); !unavailable.empty())
+        co_return reject(server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true));
+    }
     if (server.requestDescriptorsOverBudget())
       co_return reject(server.nodeResourceRefusal("node descriptors", true));
-    life->coldRoute = server.beginThreadedColdRoute(*selection.version);
+    std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
+    if (tenantIngress) {
+      auto resolved = co_await tenantIngress->resolve(
+          selected->http->method, selected->http->url.c_str(), headers, deadline);
+      using Reply = kj::Own<coworkerd::PreparedHttpReply>;
+      if (resolved.is<Reply>()) {
+        co_return coworkerd::PreparedIngressHttp{kj::heap<PreparedIngressResponseService>(
+            kj::mv(resolved.get<Reply>()), life, true)};
+      }
+      // The request views outlive placement. Only the grant crosses loops.
+      auto& admitted = resolved.get<coworkerd::catalog::AdmittedIngress>();
+      life->source = admitted.takeSource();
+      life->request.emplace(std::move(admitted.request));
+      selection = std::move(admitted.selection);
+      placement = std::move(admitted.placement);
+    }
+    life->coldRoute = server.beginThreadedColdRoute(*selection.version, life->source.get());
     if (!life->coldRoute.empty()) {
       pathMark(life->timing, "cold-yield-start");
       co_await coworkerd::yieldForIngress(server.clock());
@@ -13670,6 +13701,7 @@ private:
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selection.version->workerId)) {
       KJ_REQUIRE(opener != nullptr);
       auto allocation = server.allocateRoot(selection.pins, deadline);
+      allocation.workerSource = life->source;
       allocation.webSocketUpgrade = upgrade;
       allocation.requestLease = life->lease; allocation.timing = life->timing;
       if (life->socket) life->socket->treeId = allocation.treeId;
@@ -13805,6 +13837,7 @@ private:
       std::string placedOn;
       auto dispatcher = co_await peerForwarder.place(selection.version, allocation, &proxy,
           upgrade ? &placedOn : nullptr, open, remoteOpen);
+      placement.reset();
       if (nativeOpened || peerOpened) {
         KJ_REQUIRE(!nativeOpened || !proxy);
         server.recordHttpForward(true);
@@ -13818,7 +13851,8 @@ private:
           kj::heap<PreparedPlacedHttp>(*this, std::move(dispatcher), life, selected->host,
               selection.version->key(), proxy)});
     }
-    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing, true);
+    auto localResult = co_await prepareLocalRoot(std::move(selection), deadline, life->lease, life->timing, true, life->source);
+    placement.reset();
     if (localResult.is<LocalRootFailure>()) {
       auto& failure = localResult.get<LocalRootFailure>();
       co_return preparedResponse(failure.status, std::move(failure.body), life);
