@@ -2252,6 +2252,9 @@ async function threadedSqlMemoryLimit(cluster) {
     return state;
   });
   assert.equal(before.threadedHomeIo.openSamples, 1);
+  assert.ok(before.threadedHomeIo.maxOpenNs > 0 && before.threadedHomeIo.maxCheckpointNs > 0);
+  // The failed batches below must leave a real, nonempty owner journal unchanged.
+  assert.ok(before.log.records > 0 && before.log.frames > 0 && BigInt(before.log.bytes) > 0n);
   assert.deepEqual((await query({ sql: 'SELECT length(value) AS bytes FROM checkpoint_probe' })).results,
     [{ bytes: 98304 }]);
   const committed = [{ id: 1, value: 'confirmed' }];

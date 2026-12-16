@@ -325,6 +325,9 @@ struct WriterHost::Writer final: OwnerIO {
   }
   kj::Promise<void> flush(const Commit& entry) override {
     KJ_REQUIRE(leased() && entry.database == opening->db() && entry.term == opening->term());
+    ++host.log.recordsTaken;
+    host.log.framesTaken += entry.payload.frames.size() / (entry.payload.pageSize + 24);
+    host.log.bytesTaken += recordBytes(entry.payload);
     return kj::READY_NOW;
   }
   std::string oldPage(uint64_t through, uint32_t number) override {
@@ -528,7 +531,17 @@ kj::Promise<void> WriterHost::install(Opening input) {
           writer.stream->startMaintenance(timer, [this](kj::Exception&& e) { log.taskFailed(kj::mv(e)); });
         },
         .deleteFacet = [&writer](std::string name) { return writer.removeFacet(std::move(name)); },
-        .beginClear = [&writer] { return writer.beginClear(); }});
+        .beginClear = [&writer] { return writer.beginClear(); },
+        .opened = [this](uint64_t ns) {
+          ++log.threadedHomeOpenSamples;
+          log.threadedHomeOpenMaxNs = std::max(log.threadedHomeOpenMaxNs, ns);
+        },
+        .checkpointed = [this](uint64_t ns, uint64_t bytes) {
+          ++log.checkpoints;
+          ++log.threadedHomeCheckpointSamples;
+          log.threadedHomeCheckpointMaxNs = std::max(log.threadedHomeCheckpointMaxNs, ns);
+          log.threadedHomeCheckpointMaxWalBytes = std::max(log.threadedHomeCheckpointMaxWalBytes, bytes);
+        }});
   writer.installing = false;
   installed = true;
 }

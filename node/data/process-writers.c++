@@ -776,10 +776,12 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       for (size_t i = 0; i < salts.size(); ++i)
         KJ_REQUIRE(uint8_t(salts[i]) == end[i ^ 3], "different WAL generation");
     }
-    in.take(32);  // File sizes and timings are not evidence of the selected position.
+    in.take(24);  // WAL size, database size and the child's monotonic clock.
+    const auto openNs = in.id();
     in.end();
     slot.open = id;
     opens.emplace(id, &slot);
+    if (slot.reports.opened) slot.reports.opened(openNs);
     out.byte(7);
     out.id(id);
     out.byte(0);
@@ -822,9 +824,12 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto& slot = *opens.at(id);
     KJ_REQUIRE(slot.receiver.get() && !slot.closed &&
         in.text() == slot.route.objectName + "/" + std::to_string(slot.route.facet));
-    in.take(48);
-    in.text();
-    in.id();
+    in.take(40);  // Generation, salts, frame counts, database size and start time.
+    const auto checkpointNs = in.id();
+    in.text();  // Checkpoint reason.
+    const auto walBytes = in.id();
+    in.end();
+    if (slot.reports.checkpointed) slot.reports.checkpointed(checkpointNs, walBytes);
   } else if (type == 9 || type == 11) {
     // Notifications are not evidence for a commit. A late callback
     // from a closed open cannot update its successor's alarm or relay.
