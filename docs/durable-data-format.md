@@ -8,8 +8,7 @@ It covers the data of Durable Objects (and of everything built on them, D1 inclu
 
 Ownership is kept per shard; data is kept per database. Every database has one directory in the bucket with three kinds of data files (snapshots, merged logs and small logs) and, beside them, cut markers (6.5). Reading a database means taking the newest snapshot and applying the logs after it.
 
-The fill test compares the layout in section 2 with
-[a proposal that puts the file kind in the name](#candidate-keys-for-the-fill-test).
+Each file name starts with its kind. The [six keys from the fill test](#database-keys-for-the-fill-test) show the layout for one database.
 
 Three policies write these files (the numbers are defaults):
 
@@ -59,10 +58,10 @@ do/<namespace>/
   objects/<object>/facets/<db>.delete-<generation>-<term>    this term's request to delete the facet
   objects/<object>/facets/<db>.deleted     permanent decision to delete this database number
   objects/<object>/<db>/
-      snapshot/<end>-<generation>-<term>.ltx          the whole database up to commit <end>
-      log/1/<start>-<end>-<generation>-<term>.ltx     a merged log
-      log/0/<start>-<end>-<generation>-<term>.ltx     a small log
-      cut/<start>-<generation>-<term>-<generation>-<term>
+      snapshot-<end>-<generation>-<term>.ltx          the whole database up to commit <end>
+      log1-<start>-<end>-<generation>-<term>.ltx      a merged log
+      log0-<start>-<end>-<generation>-<term>.ltx      a small log
+      cut-<start>-<generation>-<term>-<generation>-<term>
                                                       a cut marker (6.5): where a term starts on this database,
                                                       and the term of the cut marker before it (zeros: none)
 ```
@@ -82,12 +81,12 @@ do/<namespace>/
 - A file holding LTX content ends in `.ltx`. Other content, if it ever comes, gets another ending; a node skips names it does not recognise.
 - The generation is reserved for moving a namespace between clusters and is 1 in 0.7. "A higher term" below always means: compare the generation first, then the term.
 - There is no manifest, no directory per node, and no file that holds data of two databases.
-- Open until the fill test of the layout reports: whether the four sub-directories of a database become name prefixes in one directory. The names are frozen after that.
+- The four kinds share the database directory. A reader recognises only files directly under that directory and skips names in subdirectories.
 
-### Candidate keys for the fill test
+### Database keys for the fill test
 
-These six keys illustrate the proposed layout for the benchmark only. At index 7,
-the namespace and object ids are the lowercase hexadecimal SHA-256 digests of
+For the six keys at index 7, the fill test derives the namespace and object ids
+from the lowercase hexadecimal SHA-256 digests of
 `bucket-fill namespace` and `object/7`, respectively. Database 0 has a snapshot
 through commit 100, a merged log for 101–164, three small logs for 165–167 and
 a cut at 1. The small log prefix is `log0-`.
@@ -344,7 +343,7 @@ database of this object. The check needs no scan of other objects.
   Four files remain in the directory. The snapshot and the new merge
   meet the two-file replay target. Both older merges stay until a snapshot
   covers them and sections 5 and 10 permit deletion.
-- A large, busy database whose merged logs pile up merges them once more inside `log/1/`. Listings are paged.
+- A large, busy database whose merged logs pile up merges them once more under the `log1-` prefix. Listings are paged.
 
 **Planning a large directory.** A directory can have more than 65,536 names. In 0.7 the planner
 applies a working limit of 65,536 records separately to compact input, expanded logs plus
@@ -1258,7 +1257,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
 | --- | --- | --- |
 | Other intervals and thresholds | Configuration | Untouched |
 | More merge levels | One more level directory; reading does not look at levels | Untouched |
-| Small logs in another bucket, or an aggregation tier | Only the `log/0/` prefix goes elsewhere | Untouched |
+| Small logs in another bucket, or an aggregation tier | Only the `log0-` prefix goes elsewhere | Untouched |
 | Retention, restore to a point in time | Wait longer before deleting | Untouched |
 | Restoring single pages of a large database | The page index is in every file | Untouched |
 | Read replicas | Other nodes pull logs in name order | Untouched |

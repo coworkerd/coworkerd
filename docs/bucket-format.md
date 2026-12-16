@@ -105,13 +105,11 @@ Product reads and writes build and parse names in one module (`common/state/keys
 Until the format number of 0.7.0 is stamped, names may still change there, for example
 if the fill test shows that a flat directory with millions of entries needs a fan-out level.
 
-The isolated fill benchmark may generate both layouts in [durable data section 2](durable-data-format.md#2-layout)
-itself. Keep the experimental parser out of the product. On every change, CI compares the
-benchmark's names for the supported layout with the product builders' output for the same
-inputs. Check all six database keys, complete tenant paths and the deletion marks at indices
-9 and 19. A change to a product prefix alone must fail this check before any fill runs.
-Until the candidate layout has a builder, compare its output with the
-[six complete candidate keys](durable-data-format.md#candidate-keys-for-the-fill-test).
+The isolated fill benchmark may build names itself. On every change, CI compares
+the benchmark's names with the product builders' output for the same inputs.
+Check [all six database keys](durable-data-format.md#database-keys-for-the-fill-test),
+complete tenant paths and the deletion marks at indices 9 and 19. A change to a
+product prefix alone must fail this check before any fill runs.
 
 ### 4.1 Tenant manifests and content
 
