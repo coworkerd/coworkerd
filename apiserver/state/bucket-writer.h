@@ -236,6 +236,7 @@ private:
   template <typename> friend class BucketRemoval;
   template <typename> friend class WorkerManagement;
   template <typename, typename> friend class InventoryRequests;
+  template <typename, typename, typename> friend class MaintenanceDriver;
   const state::Bucket expected;
   const state::MemberFeatures local;
   const Options options;
