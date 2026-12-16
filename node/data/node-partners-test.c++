@@ -117,6 +117,7 @@ void protectedReturn(kj::WaitScope& wait) {
     d.drive.consider(old).wait(wait);
     check(!run.poll(wait) && d.takes == (scenario == 1) && d.errors == (scenario == 2 || scenario == 4),
         "lost protected restart or accepted bad membership");
+    if (scenario == 3) check(d.reads == 1, "retried under a different local epoch");
   }
   Driver d;
   for (unsigned n = 0; n < 100; ++n) {
@@ -170,7 +171,7 @@ void finalCheck(kj::WaitScope& wait) {
       case 0: d.fence = 2; break;
       case 1: d.live = false; break;
       case 2: d.dispatch->members.push_back(peer); break;
-      case 3: d.dispatch->latest = owned; break;
+      case 3: ++d.dispatch->latest.number; break;
       case 4: d.dispatch.reset(); break;
       case 5: d.drive.wake(); break;
       case 6: d.dispatch->members.push_back(peer); d.dispatch->release = Release{shard, 1, peer}; break;
