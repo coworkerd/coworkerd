@@ -420,6 +420,14 @@ kj::Promise<void> waitForRoot(const NodeControl& node, const DurableLog::ObjectI
   return route->opening.addBranch().attach(std::move(route));
 }
 
+// The live writer and retained publisher use the same single-request
+// limit as admission (format sections 4.2, 10 and 12).
+UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
+  auto retention = space.kind == state::NamespaceRegistration::DATABASE
+      ? 7ull * 24 * 60 * 60 * 1000 : 0ull;
+  return {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT};
+}
+
 // The process is chosen after openObject(). Only the selected, ready
 // generation can request this installation. Concurrent reservations
 // share one cut, one local slot and one set of LOG-side accounts.
@@ -445,12 +453,8 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
       if (!pin->second->opening->detached->load(std::memory_order_acquire)) co_return busy;
       previous = pin->second;
     }
-    // Format sections 4.2, 10 and 12. Use the same conditional limit
-    // in the precommit check and in the publisher.
-    auto retention = held->registration.kind == state::NamespaceRegistration::DATABASE
-        ? 7ull * 24 * 60 * 60 * 1000 : 0ull;
-    auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{processId, generation, target.dataEpoch,
-        {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT}});
+    auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{
+        processId, generation, target.dataEpoch, writerPolicy(held->registration)});
     Database db{{target.namespaceId, target.objectId}, 0};
     route = std::make_shared<RootRoute>(RootRoute{spec,
         installRoot(node, held, db, held->term, spec, std::move(previous)).fork()});

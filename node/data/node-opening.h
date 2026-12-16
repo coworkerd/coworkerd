@@ -5,6 +5,8 @@
 
 namespace coworkerd::data {
 
+UploadPolicy writerPolicy(const state::NamespaceRegistration&);
+
 // The uploader and writer keep this same holder alive after the first
 // request finishes. Release or epoch rotation revokes its cuts in place.
 struct NodeImage {

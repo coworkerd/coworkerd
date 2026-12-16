@@ -1662,9 +1662,11 @@ void previousBoot(const std::string& root, const state::Bucket& bucket, const Sh
       prior->endpoint->etag == saved->endpoint->etag && !receipt.run(*stack, db, boot, [] {}));
 }
 
+std::function<void(NodeGrant&)> routeRestartTest(kj::WaitScope&, ObjectStore&, const state::Bucket&,
+    std::filesystem::path, Shard, kj::LowLevelAsyncIoProvider&, DurableShards&, RouteInputs&,
+    std::function<void()>);
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
-    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained,
-    kj::LowLevelAsyncIoProvider*);
+    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained);
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
@@ -2501,14 +2503,48 @@ void nodePortTest(std::string_view mode) {
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
         DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {}, {&auth});
-        bindDataHooks(replacement, nextPort, alarms,
-            {expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry});
+        DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry};
+        std::function<void(NodeGrant&)> route;
+        if (mode == "data-port-resume") {
+          membership.instance = "two";
+          membership.grantedTtlSeconds = 60;
+          membership.livenessGraceMs = 1000;
+          routeProbe.afterDispatch = &namespaces.probe;
+          auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS, {},
+              [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
+          route = routeRestartTest(wait, objects, expected, root, scope, *io.lowLevelProvider,
+              replacement, *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; });
+          nextHooks.routes = std::move(inputs);
+        }
+        bindDataHooks(replacement, nextPort, alarms, std::move(nextHooks));
+        if (route) channel = writerChannels(nextPort);
         nextPort.start(2).wait(wait);
         auto fresh = replacement.dataGrant(scope).wait(wait);
+        if (route) {
+          route(*fresh);
+          // Re-register without replacing LOG. The old startup scan is
+          // no proof of settlement for work admitted by this daemon.
+          auto rotated = kj::newPromiseAndFulfiller<void>();
+          nextPort.listen({.epochWritten = [&](uint64_t n) {
+            if (n == 3) rotated.fulfiller->fulfill();
+          }});
+          auto again = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 3, 3, 3, 1, 0, 2});
+          KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 3), again).wait(wait).created);
+          KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 3), again).wait(wait).created);
+          registerNode(3);
+          nextPort.setNodeEpoch(3);
+          timer.timeoutAfter(5 * kj::SECONDS, kj::mv(rotated.promise)).wait(wait);
+          auto pending = replacement.route(scope.namespaceId, scope.number).wait(wait);
+          KJ_REQUIRE(pending.kind == ShardRoute::Kind::REFUSE && pending.code == "DO_SHARD_WAITING" &&
+              !objects.exists(key(EpochKey{scope, 3, EpochKey::TERM})).wait(wait),
+              "previous startup scan authorized a later registration", pending.reason.c_str());
+          nextPort.listen({});
+          KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
+          return;
+        }
         if (restart) {
           ownerRestartTest(wait, timer, objects, *fresh, expected, root, scope, freshRegistry,
-              mode == "data-port-release" || mode == "data-port-tail-release", retained,
-              mode == "data-port-resume" ? io.lowLevelProvider.get() : nullptr);
+              mode == "data-port-release" || mode == "data-port-tail-release", retained);
           KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
           return;
         }

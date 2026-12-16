@@ -770,7 +770,15 @@ They do not describe the daemon transport.
    writes a local SQLite row containing 99 without a node grant and exits
    without a checkpoint.
 2. Wait for exit before running the second kernel writer with `resume`
-   on the new pair. The port has to recover the original bucket endpoint
+   on the new pair. Route the first call under the replacement node epoch.
+   Before departure recovery and again without the old registration receipt,
+   require refusal with no new term or release. Lose the namespace check
+   after the term PUT. Temporarily withdraw the old receipt again. Require
+   no OPEN, then restore it and issue two calls together. Both must select
+   the original winning term, including its nonce in the actual locator.
+   Re-register once more after the write with the same log loop and no
+   new settlement proof. The startup scan alone must never authorize
+   term 3. The port has to recover the original bucket endpoint
    through the same-boot receipt and the selected chain. The new control
    socket first carries the node's saved open id, commit, page size, frame
    number, database checksum and 16-byte WAL boundary. The writer

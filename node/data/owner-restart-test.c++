@@ -5,6 +5,9 @@
 #include "owner-files.h"
 #include "test-bucket-replay.h"
 #include "writer-frames.h"
+#include "shard-routes.h"
+#include "../durable-shards.h"
+#include <iostream>
 
 #include <fstream>
 
@@ -209,10 +212,82 @@ void serveReturned(kj::WaitScope& wait, NodeGrant& grant, const TermRecord& winn
 
 }  // namespace
 
+// Keep the directory, departure state and membership reader alive for
+// every request, including a retry that outlives the first waiter.
+std::function<void(NodeGrant&)> routeRestartTest(kj::WaitScope& wait, ObjectStore& objects,
+    const state::Bucket& bucket, std::filesystem::path stack, Shard scope,
+    kj::LowLevelAsyncIoProvider& io, DurableShards& shards, RouteInputs& inputs,
+    std::function<void()> loseReply) {
+  struct Boot {
+    BucketMembers members;
+    Receipts directory;
+    std::unique_ptr<VoluntaryDepartureStore> disk;
+    VoluntaryDepartureController admission;
+
+    Boot(ObjectStore& objects, const state::Bucket& bucket, std::filesystem::path identity)
+        : members(objects, bucket.format, {"owner", 2}, 60, 1000, [] { return BucketMembers::Recovery{}; },
+              [](const ObjectListing& listing) -> kj::Promise<std::vector<RestartMark>> {
+            return readRestartMarks(listing);
+          }), directory(objects, members),
+          disk(makeDepartureStore(identity, bucket, "owner", [] { return true; })),
+          admission("owner", *disk) {}
+  };
+  auto identity = stack / "identity";
+  KJ_REQUIRE(std::filesystem::create_directory(identity));
+  std::ofstream(identity / "cluster-id") << bucket.clusterId;
+  auto boot = std::make_shared<Boot>(objects, bucket, identity);
+  inputs.directory = {boot, &boot->directory};
+  inputs.departure = {boot, &boot->admission};
+  auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 2, 2, 2, 1, 0, 2});
+  KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 2), record).wait(wait).created);
+  KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 2), record).wait(wait).created);
+
+  return [&, scope, boot, stack, loseReply = std::move(loseReply)](NodeGrant& grant) {
+    using Kind = ShardRoute::Kind;
+    auto terms = grant.terms({});
+    auto request = [&] { return shards.route(scope.namespaceId, scope.number); };
+    auto old = terms.latest(scope).wait(wait);
+    KJ_REQUIRE(old.has_value() && old->number == 1 && old->partners.empty());
+    auto refused = [&] {
+      KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE &&
+          !shards.heldShardEpoch(scope.namespaceId, scope.number) &&
+          !terms.release(scope, 1).wait(wait) && !terms.start(scope, 2).wait(wait));
+    };
+    // Neither an unrecovered departure nor just the new receipt authorizes a return.
+    refused();
+    boot->admission.recover().wait(wait);
+    refused();
+    KJ_REQUIRE(terms.latest(scope).wait(wait) == old);
+    boot->directory.original = true;
+    loseReply();
+    refused();
+    auto won = terms.latest(scope).wait(wait);
+    KJ_REQUIRE(won.has_value() && won->number == 2 && won->instance == "two" &&
+        won->owner == (Member{"owner", 2}) && won->previousOwner == old->owner &&
+        won->previousTerm == 1 && won->reason == "restart", "lost original return proposal");
+    // The term PUT alone does not let a new directory claim the retry.
+    boot->directory.original = false;
+    refused();
+    boot->directory.original = true;
+    auto first = request();
+    auto second = request();
+    for (auto* flight: {&first, &second}) {
+      auto route = kj::mv(*flight).wait(wait);
+      KJ_REQUIRE(route.kind == Kind::LOCAL && route.dataEpoch == 2 && route.epoch == 2 && route.nodeEpoch == 2,
+          route.reason.c_str());
+    }
+    KJ_REQUIRE(terms.latest(scope).wait(wait) == won && !terms.release(scope, 1).wait(wait) &&
+        terms.start(scope, 2).wait(wait) == Start::OPEN &&
+        shards.heldShardEpoch(scope.namespaceId, scope.number) == 2);
+    std::cout << "ox-return " << won->nonce << std::endl;
+    Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'f')}, 0};
+    serveReturned(wait, grant, *won, stack, db, 2, objects, &io);
+  };
+}
+
 void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& objects, NodeGrant& grant,
     const state::Bucket& bucket, const std::filesystem::path& stack, Shard scope,
-    std::shared_ptr<NamespaceRevocations> registry, bool successor, bool retained,
-    kj::LowLevelAsyncIoProvider* writer) {
+    std::shared_ptr<NamespaceRevocations> registry, bool successor, bool retained) {
   const uint64_t through = retained ? 3 : 2;
   Member local{"owner", 2};
   auto record = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 2, 2, 2, 1, 0, 2});
@@ -329,7 +404,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
     auto result = restart.run().wait(wait);
     KJ_REQUIRE(result.has_value() && result->status == Takeover::OPEN && result->lastOpen == 1 &&
         store.start(scope, 2).wait(wait) == Start::OPEN && !store.release(scope, 1).wait(wait));
-    serveReturned(wait, grant, next, stack, db, through, objects, writer);
+    serveReturned(wait, grant, next, stack, db, through, objects, nullptr);
   }
   KJ_REQUIRE(stops == 1 && settles == 1 && hints == (retained ? 3 : 1) && uploads == hints &&
       puts == (retained ? 1 : 0));

@@ -20,6 +20,8 @@ public:
     // The file worker can freeze the index only after every previously
     // admitted write has settled or can no longer reach disk.
     std::function<kj::Promise<void>(TermRecord)> settle;
+    // publishRoots() already writes each root hint before its conditional
+    // log PUT. An additional producer must provide both passes or neither.
     // The retained producer uses Holder::dispatch at each actual send.
     // Hints precede publication. Successful return alone proves nothing.
     using Publish = std::function<kj::Promise<void>(Holder&, const Handover&, TermRecord)>;

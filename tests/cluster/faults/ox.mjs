@@ -414,7 +414,7 @@ export async function oxFirstTerm(binary, keys, {
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
-  let winner;
+  let winner, returned;
   const logWriter = typeof processWriter?.waitForExit === 'function';
   if (logWriter) {
     assert.equal(typeof processWriter.waitForReady, 'function');
@@ -456,6 +456,11 @@ export async function oxFirstTerm(binary, keys, {
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {
+      if (line.startsWith('ox-return ')) {
+        assert.ok(resumed && !returned);
+        [, returned] = /^ox-return ([a-f0-9]{32})$/.exec(line);
+        continue;
+      }
       if (line.startsWith('ox-winner ')) {
         assert.ok(logWriter && !winner && !introduced);
         [, winner] = /^ox-winner ([a-f0-9]{32})$/.exec(line);
@@ -571,6 +576,7 @@ export async function oxFirstTerm(binary, keys, {
     if (reopen) assert.ok(restarted);
     if (writerSockets) assert.ok(replayed);
     else if (imageDirectory) assert.equal(turn, 8);
+    if (resumed) assert.ok(returned, 'missing registered return proposal');
     assert.ok(!race || operations.length === 0, 'missing term event');
   } finally {
     close();
@@ -606,7 +612,7 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'release', ...term });
     } else {
       expected.push({ kind: 'start', ...next },
-        { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '2', presence: 'c'.repeat(32) });
+        { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '2', presence: resumed ? returned : 'c'.repeat(32) });
     }
   }
   if (imageDirectory) {

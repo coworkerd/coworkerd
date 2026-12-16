@@ -67,6 +67,9 @@ struct NodeControl {
   // One node account across grants, databases and membership rotations.
   std::shared_ptr<NodeUploadBudget> uploads = {};
   std::shared_ptr<const OwnerInventory> retained = {};
+  // A new registration on this daemon retains the budget but must not
+  // use the previous startup scan to certify that its writers are gone.
+  std::weak_ptr<const Member> restoredAt = {};
   // A cold sibling lookup never walks another object's inventory.
   std::set<std::string> pendingSizes = {};
   bool rotate(uint64_t epoch);
