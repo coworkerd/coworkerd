@@ -751,8 +751,13 @@ namespace coworkerd::control {
 namespace {
 void accumulate(UsageCounts& sum, const UsageCounts& counts) {
   constexpr auto max = std::numeric_limits<uint64_t>::max();
-  requireStorage(counts.requests <= max - sum.requests && counts.logLines <= max - sum.logLines &&
-      counts.egressBytes <= max - sum.egressBytes && counts.cpuMs >= 0 && counts.isolateMs >= 0 &&
+  if (counts.requests > max - sum.requests || counts.logLines > max - sum.logLines ||
+      counts.egressBytes > max - sum.egressBytes) {
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("usage total exceeds the counter range"));
+    error.setDetail(UsageResponse::COUNTER_OVERFLOW_DETAIL, kj::heapArray<kj::byte>(0));
+    kj::throwFatalException(kj::mv(error));
+  }
+  requireStorage(counts.cpuMs >= 0 && counts.isolateMs >= 0 &&
       std::isfinite(sum.cpuMs + counts.cpuMs) && std::isfinite(sum.isolateMs + counts.isolateMs),
       "invalid usage total");
   sum.add(counts);

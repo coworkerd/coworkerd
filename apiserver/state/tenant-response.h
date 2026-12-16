@@ -32,16 +32,13 @@ kj::Promise<ApiAnswer> getTenant(BucketWriter<Objects>& writer, Caller caller, s
     auto view = co_await writer.read(id);
     if (!view) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "there is no tenant " + id);
     InventoryAccess access = caller.admin ? InventoryAccess{InventoryAdmin{}} : InventoryAccess{TenantScope{caller.tenant}};
-    uint64_t workers = 0, versions = 0, secrets = 0;
+    uint64_t versions = 0, secrets = 0;
     for (const auto& [name, worker]: view->workers) {
-      if (!worker.active && worker.versions.empty() && worker.routes.empty() &&
-          worker.secrets.empty() && worker.namespaces.empty()) continue;
-      ++workers;
       versions += worker.versions.size();
       secrets += worker.secrets.size();
     }
     reply = R"({"tenant":)" + tenantResponseRecord(*view, access) +
-        R"(,"counts":{"workers":)" + std::to_string(workers) +
+        R"(,"counts":{"workers":)" + std::to_string(view->workers.size()) +
         R"(,"versions":)" + std::to_string(versions) +
         R"(,"secrets":)" + std::to_string(secrets) + "}";
   } catch (const kj::Exception& e) {
@@ -52,7 +49,9 @@ kj::Promise<ApiAnswer> getTenant(BucketWriter<Objects>& writer, Caller caller, s
   ApiAnswer day;
   try {
     day = co_await usage(id);
-  } catch (const kj::Exception&) {
+  } catch (const kj::Exception& e) {
+    if (e.getDetail(UsageResponse::COUNTER_OVERFLOW_DETAIL) != kj::none)
+      co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "usage total exceeds the counter range");
     day.status = 503;
   }
   if (writer.isStopped()) co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "control writer stopped");

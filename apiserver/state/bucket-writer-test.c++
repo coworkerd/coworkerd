@@ -431,7 +431,7 @@ void summary(kj::WaitScope& wait) {
   check(own.status == 200 && own.body.find(R"("outbound":{"attached":true})") != std::string::npos &&
       own.body.find("provider/inspect") == std::string::npos && own.body.find("zone") == std::string::npos &&
       own.body.find(R"("privateNetwork":true)") != std::string::npos &&
-      own.body.find(R"("counts":{"workers":2,"versions":3,"secrets":1})") != std::string::npos &&
+      own.body.find(R"("counts":{"workers":3,"versions":3,"secrets":1})") != std::string::npos &&
       own.body.ends_with(R"("usageLast24h":{"bytes":9007199254740993}})"), "wrong scoped summary");
   auto ownAdmin = getTenant(api, admin, "a", usage).wait(wait);
   check(ownAdmin.status == 200 && ownAdmin.body.find("provider/inspect") != std::string::npos &&

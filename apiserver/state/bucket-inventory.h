@@ -85,6 +85,8 @@ public:
       } while (!token.empty());
       co_return result.finish(view);
     } catch (const kj::Exception& e) {
+      // Tenant details need the distinction before deciding whether to emit null.
+      if (view == UsageView::TOTAL && e.getDetail(UsageResponse::COUNTER_OVERFLOW_DETAIL) != kj::none) throw;
       if (isStorageFailure(e))
         co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot read usage history");
       if (!tenant && e.getDetail(TENANT_REQUIRED) != kj::none)
