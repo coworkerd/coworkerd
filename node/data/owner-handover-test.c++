@@ -23,7 +23,7 @@ struct Bucket final: kj::HttpService {
   std::map<std::string, std::string> files{{key(cut), "cut"}};
   std::vector<bool> visibility;
   unsigned lists = 0, reads = 0, puts = 0;
-  bool hideUploads = false;
+  unsigned hideThrough = 0;
   std::vector<uint64_t> hints;
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -37,7 +37,7 @@ struct Bucket final: kj::HttpService {
       std::string xml = "<ListBucketResult><IsTruncated>false</IsTruncated>";
       for (auto& [name, value]: files) {
         if (!visible && name == key(first)) continue;
-        if (hideUploads && name != key(first) && name != key(cut)) continue;
+        if (lists <= hideThrough && name != key(first) && name != key(cut)) continue;
         xml += "<Contents><Key>" + name + "</Key><LastModified>2026-03-01T12:34:00.987Z</LastModified>"
             "<Size>" + std::to_string(value.size()) + "</Size><ETag>v1</ETag></Contents>";
       }
@@ -282,12 +282,14 @@ void recover(kj::AsyncIoContext& io, Case which) {
         !budget->reserve(db, term, 1), "returned credit without durable proof");
   };
   if (which == Case::RETRY) {
-    bucket.hideUploads = true;
+    // Two scans before upload and two missing the PUT. On retry
+    // the new log arrives between scans five and six (A/B/B).
+    bucket.hideThrough = 5;
     blocked();
     KJ_REQUIRE(journal.read().published == base && bucket.puts == 1 && loseSave, "trusted PUT reply");
-    bucket.hideUploads = false;
     blocked();
-    KJ_REQUIRE(!loseSave && journal.read().published == end, "missed interrupted save");
+    KJ_REQUIRE(bucket.lists == 7 && bucket.puts == 1 && !loseSave && journal.read().published == end,
+        "missed late publication on settlement retry");
     // The journal is ahead of the refund. Even here, a different
     // replayed image cannot spend the original term's startup charge.
     blocked();
