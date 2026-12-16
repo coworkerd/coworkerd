@@ -68,9 +68,7 @@ members/control-plane-<id>                   control plane address and capabilit
 members/tool-<id>                            reserved for a participating tool
 
 members/...   nodes/<node id>/...             written by nodes (section 12)
-nodes/<node id>/usage/<hour>                 legacy total for a node and UTC hour
-nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   one absolute replacement
-nodes/<node id>/usage-proof/<tenant id>/<hour>             acknowledged legacy total
+nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   absolute counts for one node, tenant and UTC hour
 nodes/<node id>/usage-retention/<first retained hour>   create-only usage cutoff, ordered by UTC hour (section 12)
 do/<namespace id>/...                         object data and ownership (durable-data-format.md)
 ```
@@ -1251,7 +1249,7 @@ leaving. If the node stops without draining, accepted lines it has not
 yet sampled go uncounted, even if they reached disk. The history stays
 on the node. Recovering it after restart adds no usage.
 
-In 0.7.0 the maximum retention period for both forms of hourly usage is
+In 0.7.0 the maximum retention period for hourly usage is
 744 hours (31 days). The node treats zero and any value above 744 as
 744 hours and reports the effective period at startup. The configuration reference
 and release notes must explain that zero no longer means unlimited retention.
@@ -1274,12 +1272,12 @@ node has sealed no hour. An incomplete listing proves neither a bound nor
 its absence. Defer cleanup if the check fails.
 
 Before cleanup, use the later of the recorded bound and the configured
-cutoff for both forms across all pages of a sweep. If there is no marker,
+cutoff across all pages of a sweep. If there is no marker,
 use the configured cutoff.
 Keep the cutoff hour. An hour expires when its end is at or before the
 effective cutoff. Publish and verify the new marker before issuing the
 first deletion it permits. History excludes the expired hour as
-soon as its final check sees that bound, even if both forms still exist.
+soon as its final check sees that bound, even if some rows still exist.
 Prune only markers strictly older than a confirmed successor. A delayed
 older create cannot lower the bound. The greatest marker stays readable
 even after retirement. Reading the bound costs one prefix listing per node.
@@ -1292,130 +1290,88 @@ is outside retention. Neither write the charge nor move it to another hour.
 The configuration reference must explain that after an increase in retention,
 history starts at the existing bound and grows from there.
 
-Before seeding a replacement, exclude earlier writers of that node's hour and
-settle every outstanding write or fence it so it cannot land. A timeout, a restart
-or a quiet interval alone proves nothing. Read the legacy hour again after the
-fence. For each tenant prove that the final baseline includes every acknowledged
-charge exactly once, even after restart. An earlier write can land last after
-a later one succeeded. Waiting for both replies and reading the key again
-does not prove completeness. One way to establish it is to publish complete
-totals in order, ensuring that no older write can land after the final total.
-Without proof report that tenant's baseline as incomplete and do not seed it.
-The first absolute row includes the proven baseline and replaces only that
-tenant's share.
+Each node writes its counts for one tenant and UTC hour as a create-only
+JSON row at `nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>`.
+This node, tenant and hour form one share. The hour has the form
+`2026-01-02T03`. The first row has revision 1 and contains the node's own
+counts for that share. To find the prior revision, list only that share's
+revisions. The key uses 20 decimal digits for the revision, starting at
+`00000000000000000001`. Each row gives absolute counts. Never add
+revisions together.
 
-History also needs independent evidence for every legacy count it delivers.
-Verify that the writer published complete totals in order, or verify the count
-against a durable record of acknowledged totals for that same node, UTC hour
-and tenant. Keep this evidence readable for the retained hour independently
-of membership. A final read of 5 after an older write overwrote an acknowledged
-7 cannot prove the count. Some hours of a departed node on an older installation
-may therefore be incomplete.
+| JSON field | Value |
+| --- | --- |
+| `format` | The number 1 |
+| `nodeId`, `tenantId`, `hour` | Strings equal to their key components |
+| `revision` | The positive revision from the key, as an unpadded unsigned decimal string |
+| `requests`, `logLines`, `egressBytes` | Unsigned 64-bit counts as unpadded decimal strings, including `"0"` |
+| `cpuMs`, `isolateMs` | Finite nonnegative JSON numbers in milliseconds |
 
-Both the replacement and the independent proof are create-only JSON records.
-Use the same UTC hour as the legacy key, for example `2026-01-02T03`.
-The revision in the key has 20 decimal digits, starting at
-`00000000000000000001`. Scope a tenant read to that tenant's row prefix
-on each node. Fetch its proof by exact key when needed.
+Require every listed field exactly once. Apply section 5 rule 6 to the
+version and unknown fields.
 
-| JSON field | Record | Value |
-| --- | --- | --- |
-| `format` | Both | The number 1 |
-| `nodeId`, `tenantId`, `hour` | Both | Strings equal to their key components |
-| `revision` | Replacement | The positive revision in the key, as an unpadded unsigned decimal string |
-| `requests`, `logLines`, `egressBytes` | Both | Unsigned 64-bit counts as unpadded decimal strings, including `"0"` |
-| `cpuMs`, `isolateMs` | Both | Finite nonnegative JSON numbers in milliseconds |
-
-Require each listed field for its record exactly once. Reject a replacement's
-`revision` in a proof. Apply section 5 rule 6
-to the version and unknown fields. The proof records acknowledged counts
-established independently under the fence. A missing proof or counts that
-disagree with it cannot authorize a seed. Prove an empty baseline under
-the fence too. Keep the proof through the retained hour.
-
-Serialize replacements under the node writer fence. Advance by one from
-the greatest revision. An identical retry of the latest row succeeds.
-Reject a stale revision, a gap or different counts at the same revision.
-After a lost reply confirm the same key and counts before advancing.
+Serialize writes under the node writer fence. Exclude earlier writers
+and settle their outstanding creates and deletes or fence them so they
+cannot land. A timeout, restart or quiet interval alone proves nothing.
+Advance by one from the greatest revision. An identical retry of the latest
+row succeeds. Reject a stale revision, a gap or different counts at the same
+revision. After a lost reply confirm the same key and counts before advancing.
 Only after confirming revision r + 1 does the writer delete revision r.
 If the delete fails or a delayed create restores r, readers still select
-r + 1. The fence must cover outstanding deletes as well as creates.
-Retention cleanup removes all revisions and proof for each expired hour.
+r + 1. Retention cleanup removes all revisions of each expired share.
 With one flush per minute, a tenant active for 744 complete hours normally
-leaves 744 replacement objects per node, plus the current hour.
+leaves 744 rows per node, plus the current hour.
 
-If a store read fails or times out, fail the entire history request with
-the store-unavailable error. This includes a page, an authoritative reread,
-a node listing or a retention check. Return no hours, even those already
-proven. Discard the partial result so the caller can retry from the start.
-If an authoritative reread of a legacy hour confirms absence, continue
-reconciliation with the tie unresolved.
+A failed or timed-out store read fails the entire history request with
+the store-unavailable error. This includes a page, a row, a node listing
+or a retention check. Return no hours or total, even if some rows were
+read successfully. Discard the partial result.
 
-When the highest listed replacement for a node, tenant and hour is
-confirmed absent, list that share's revisions afresh. Read the highest
-successor found, then check retention. Never fall back to an earlier
-revision or a legacy count. For example, the last page lists a row for 6
-requests. Before the reader fetches it, the writer confirms a successor
-for 7 and prunes the row for 6. A fresh listing finds the successor. If
-the hour is retained, count 7 even if the legacy count of 5 has proof.
-If the final retention check shows the hour has expired, suppress that share.
+Reconcile each node's rows in this order.
 
-Before delivering any count for a node and hour, the inventory source
-reconciles all its pages in this order.
+1. For a single tenant, list only that tenant's row prefix on the node.
+   Across all pages select the highest revision of each share regardless
+   of page order. Read the selected row. Never fall back to an earlier
+   revision, even if a fresh listing shows only older rows.
+2. If the highest listed row is confirmed absent, list that share's
+   revisions afresh and read the highest. If that row too is confirmed
+   absent, repeat once. The limit is **two fresh listings per share per
+   request** after the original listing. The share is unresolved if a
+   fresh listing shows no revision at least as high as the missing one
+   or if the row is still missing after the second fresh listing.
+3. Start listing the node's retention markers only after its last relevant
+   page and any rereads. Finishing an earlier listing now can miss a marker
+   published between pages. Check the current bound even if the node has
+   left. Suppress every share before the bound, including unresolved ones.
+   Keep the hour at the bound.
+4. If any retained share remains unresolved, fail the whole request with
+   the store-unavailable error and return no hours or total. Otherwise
+   count each retained share once.
 
-1. Select the highest replacement revision for each tenant regardless of
-   page order. A proven replacement covers only that tenant. Count identical legacy
-   observations at the same `updatedAtUnixMs` once. If counts disagree at the
-   latest timestamp and no replacement resolves that tenant, read the
-   authoritative hour again. Collect the proof for all remaining legacy counts.
-2. Start listing the node's retention markers only after the last relevant
-   page and any rereads. Waiting until then for an earlier listing to finish can
-   miss a marker published between pages. Check the current bound as above,
-   even if the node has left. Suppress this node's counts for hours before
-   its bound. Keep the hour at the bound.
-3. For a retained hour, assess proof separately for each node and tenant.
-   If a tie remains unresolved or a legacy count lacks proof, exclude only
-   that contribution. Seed no replacement from uncertain evidence.
-   Deliver each proven contribution exactly once.
+For example, the last page lists a row for 6 requests. The writer confirms
+7 and prunes 6 before the read. The first fresh listing finds 7. The
+writer confirms 8 and prunes 7 before that read. The second fresh listing
+finds 8. If the reader gets 8 and the hour is retained, count 8. If 9
+replaces 8 and the read finds 8 gone, make no third listing. A retained
+hour then fails the request. If the final bound shows the hour expired,
+suppress this share and deliver the others.
 
-For example, a legacy hour contains 5 for X and a proven 4 for Y. Later revisions
-replace X with 6 and then 7. While the hour remains in retention, the summing
-visitor receives 7 for X and 4 for Y in every page order. If a scan sees 6
-and a sweep expires the hour and deletes 7 before the next page, the final
-bound check suppresses both X and Y. A check before paging could return 6.
+A busy share normally changes once a minute during its hour and once
+more just afterwards. Each fresh listing is followed immediately by its
+read. For both retries to miss, a flush must fall between each listing
+and read. This can happen when reads take about a flush interval.
 
-For a tenant's hourly total, each node contributes as observed during the
-query. The sum can mix observation times. It need not match the total at
-any single instant. Apply the proof, expiry, deduplication and completeness
-rules above separately for each node and UTC hour.
+Return hours in UTC order. For a tenant's hourly total, each node
+contributes as observed during the query. The sum can mix observation
+times and need not match the total at any single instant.
 
-After a complete read, return the hours in UTC order. If only some retained
-contributions for a tenant and hour have proof, return their sum marked
-incomplete. If the hour has retained contributions but none has proof, mark
-the hour unavailable and return no count for it, including zero. Keep the
-other hours.
-
-For example, suppose H has a proven count of 5 and H+1 has only a legacy
-count of 7 without proof. In either page order return 5 for H and mark
-H+1 unavailable. A proven replacement of 8 for H+1 gives 5 then 8.
-If instead both hours expire, omit both.
-
-For the same tenant and hour, suppose A's 5 lacks proof and B's 7 is
-proven. Return **7 marked incomplete**. Once A's count is proven, return
-12 if both contributions are retained and no other share is missing.
-
-For each hourly total, count every node whose `usage-retention/` prefix the query
-lists as a node read in the query. Include live, offline and
-retired nodes, with or without usage rows. If a retired node's only object
-is its marker, that marker still supplies its bound. Retention cleanup may
-remove an hour's rows and proof only when that node's marker permits it.
-Within a retained hour the writer may prune a replacement only after
-confirming its successor as described above. It keeps the highest revision
-and the proof.
+For each hour consider every node whose retention prefix the query lists.
+Include live, offline and retired nodes, even those without rows. A retired
+node's sole remaining marker still supplies its bound.
 
 The incomplete mark on an hourly total warns that it may be smaller than the
 amount recorded. It applies only when the query delivers at least one count
-for the tenant and hour. Also mark that total incomplete if the query suppresses
+for the tenant and hour. Mark that total incomplete if the query suppresses
 an expired contribution or the hour precedes any such node's first retained
 hour, even when cleanup already removed the row. If every contribution is
 expired or absent, omit the hour entirely. Return neither a zero nor an
@@ -1442,7 +1398,7 @@ counters and flags in both replies. Preserve integer counts exactly.
 
 If any required integer sum exceeds 2^64 − 1, fail the request and return
 no total. Apply this to an hour across nodes, a range across hours and
-tenant details alike. Never wrap, round, saturate or change a proof flag
+tenant details alike. Never wrap, round, saturate or change a flag
 to hide overflow. In either order, adding zero to 18446744073709551615
 returns that exact count and adding one fails. Ordinary usage stays well
 below this limit. Even 1 TiB of egress per node per hour on 1,000 nodes
@@ -1451,17 +1407,13 @@ for 24 hours totals 24,000 TiB.
 | Hours returned after a successful read | Total |
 | --- | --- |
 | All complete, at least one returned | `complete: true` with counters |
-| At least one count and any incomplete or unavailable hour | `complete: false` with the proven subtotal |
-| At least one hour, all unavailable | `complete: false`, `unavailable: true`, no usage counters |
+| At least one incomplete hour | `complete: false` with the sum of the delivered counts |
 | No hours | `complete: true`, no usage counters |
 
-A proven zero is a numeric count. Expired or absent hours add neither
-counts nor marks. A failed read supplies no total.
-
-For example, H returns 5 marked incomplete and H+1 is unavailable. In either
-page order the total is **5 marked incomplete**. A proven replacement of 8
-at H+1 brings it to 13, still incomplete. If the only missing contribution
-at H is then proven to be 2, the total is 15 and complete.
+A recorded zero is a numeric count. Omitted hours add neither counts nor
+marks. For example, if H delivers 5 marked incomplete and H+1 delivers
+8 complete, the total is 13 marked incomplete in either page order. If
+H is omitted because every share has expired, the total is 8 and complete.
 
 The source may revisit pages or set candidates aside by node, hour and tenant.
 It must state how much it holds during reconciliation and when ordinary traffic
