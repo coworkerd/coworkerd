@@ -72,6 +72,16 @@ public:
     co_return std::move(result);
   }
 
+  kj::Promise<bool> activeNamespace(const std::string& tenant, const ManifestNamespace& entry,
+      state::NamespaceRegistration::Kind kind) {
+    requireReady();
+    state::NamespaceReader& names = reader.names;
+    auto registered = co_await names.registration(entry.id);
+    if (!registered || registered->kind != kind || registered->shards != entry.shards) co_return false;
+    auto active = co_await names.confirm(entry.id, tenant, {}, std::move(registered));
+    co_return !stopped && active;
+  }
+
   // Second phase of tool init after setup or a read-only check of the
   // original proposal. A node needs an active default at its first read.
   // Ordinary creation continues to reject this reserved id for both roles.
@@ -136,10 +146,10 @@ public:
     co_return std::move(result);
   }
 
-  // A staged version can already be listed even though its original
+  // A staged version or database can already exist even though its original
   // publication was interrupted. Validate the request on the winning
   // base and keep the bytes for repair only if that base is unchanged.
-  kj::Promise<PublishedTenant> stageVersion(std::string id, Edit build) {
+  kj::Promise<PublishedTenant> publishOrAnnounce(std::string id, Edit build) {
     std::vector<state::CodeObject> content;
     auto result = co_await publish(id, [&](const state::Manifest& base) -> std::optional<Revision> {
       auto edit = build(base);
@@ -149,7 +159,7 @@ public:
     });
     if (!result.change) {
       co_await stageContent(id, content);
-      co_await announceVersion(result);
+      co_await announceCurrent(result);
     }
     co_return std::move(result);
   }
@@ -187,7 +197,7 @@ public:
       });
       if (result.change) co_return result;
       if (result.manifest == *base) {
-        co_await announceVersion(result);
+        co_await announceCurrent(result);
         co_return result;
       }
     }
@@ -250,14 +260,14 @@ private:
     content.clear();
   }
 
-  // A new request that found the exact version may be finishing another
+  // A new request that found the exact revision may be finishing another
   // writer's work. Recheck after staging. Use our own position and discard
   // the stream if interrupted. No manifest create was attempted here.
-  kj::Promise<void> announceVersion(PublishedTenant& result) {
+  kj::Promise<void> announceCurrent(PublishedTenant& result) {
     auto stream = take();
     const auto& id = result.manifest.tenantId;
     auto current = co_await read(id);
-    if (!current || *current != result.manifest) failConflict("tenant changed during version repair");
+    if (!current || *current != result.manifest) failConflict("tenant changed during publication repair");
     state::ManifestKey hint{id, current->revision};
     co_await storage.publishCurrent(hint);
     // BucketChanges checks writer admission again on the conditional create.

@@ -575,12 +575,35 @@ private:
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
       co_return co_await usage(caller, tenant, query, response);
     }
-    if (area == "databases" && n == 5 && is(kj::HttpMethod::DELETE))
-      co_return co_await send(response, co_await coworkerd::control::deleteTenantNamespace(
-          writer, caller, tenant, std::nullopt, segments[4], started));
-    if (area == "workers" && n == 7 && segments[5] == "namespaces" && is(kj::HttpMethod::DELETE))
-      co_return co_await send(response, co_await coworkerd::control::deleteTenantNamespace(
-          writer, caller, tenant, segments[4], segments[6], started));
+    if (area == "databases" && n <= 5) {
+      if (is(kj::HttpMethod::GET)) {
+        std::optional<std::string> name;
+        if (n == 5) name = segments[4];
+        auto result = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, name);
+        co_return co_await send(response, result.response);
+      }
+      if (n == 4) co_return co_await methodNotAllowed(response, "GET");
+      if (is(kj::HttpMethod::POST))
+        co_return co_await send(response, co_await coworkerd::control::createTenantDatabase(
+            writer, caller, tenant, segments[4], started));
+      if (is(kj::HttpMethod::DELETE))
+        co_return co_await send(response, co_await coworkerd::control::deleteTenantNamespace(
+            writer, caller, tenant, std::nullopt, segments[4], started));
+      co_return co_await methodNotAllowed(response, "GET, POST, DELETE");
+    }
+    if (area == "workers" && (n == 6 || n == 7) && segments[5] == "namespaces") {
+      if (n == 7 && is(kj::HttpMethod::DELETE))
+        co_return co_await send(response, co_await coworkerd::control::deleteTenantNamespace(
+            writer, caller, tenant, segments[4], segments[6], started));
+      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, n == 6 ? "GET" : "GET, DELETE");
+      std::optional<std::string> name;
+      if (n == 7) name = segments[6];
+      auto result = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, segments[4], name);
+      if (!result.activeId) co_return co_await send(response, result.response);
+      auto head = std::move(result.response.body);
+      head.pop_back();
+      co_return co_await send(response, co_await namespaceAnswer(tenant, std::move(head), *result.activeId));
+    }
     if (area == "workers" && n == 7 && segments[5] == "versions" && segments[6].ends_with(":activate")) {
       if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
       auto version = segments[6].substr(0, segments[6].size() - 9);
@@ -686,8 +709,6 @@ private:
       }
       const auto id = workerFullId(tenant, worker);
       requireStorage(target->workerId == id && target->versionId == version, "wrong stored version");
-      if (target->hasDurableObjects())
-        co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "namespace deployment unavailable");
       const auto pin = versionPin(*target);
       TrialService service{storage, timer, network, headerTable, settings.token, settings.memberTtlSeconds,
           settings.memberGraceMs, [this] { return admission.active() && !writer.isStopped(); }};
@@ -699,11 +720,15 @@ private:
             entry->second.versions.at(version).definitionHash != pin.definitionHash)
           failConflict("stored version changed during activation");
         Revision edit{base};
+        if (auto reason = workerNamespaces(edit, *target, true)) {
+          rejected = ApiAnswer::error(reason->status, reason->code, reason->reason);
+          failConflict("namespace edit refused");
+        }
         if (auto reason = request.activateIn(edit.manifest, pin, writer.defaultHostname())) {
           rejected = ApiAnswer::error(reason->status, reason->code, reason->reason);
           failConflict("activation refused");
         }
-        unchanged = edit.manifest.workers.at(worker).active == entry->second.active;
+        unchanged = edit.manifest.workers.at(worker) == entry->second;
         return edit;
       }, [&](const state::Manifest& base, const state::Manifest& proposal) -> kj::Promise<void> {
         auto verdict = co_await budget.run(proposal, worker,
