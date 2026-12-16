@@ -1,7 +1,10 @@
 #include "bucket-writer.h"
 #include "bucket-test-support.h"
+#include "registration-response.h"
 
 template class coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
+template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::registerTenant(
+    coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string);
 
 namespace {
 using namespace coworkerd;
@@ -225,6 +228,125 @@ void policy(kj::WaitScope& wait) {
   }
 }
 
+void post(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  o.data[markerName] = encodeBucket(o.marker);
+  Writer api(o, o.marker, o.local, options(o));
+  api.check().wait(wait);
+  auto before = o.events;
+  auto create = [&](std::string body) {
+    return registerTenant(api, Caller{true}, std::move(body)).wait(wait);
+  };
+  auto forbidden = registerTenant(api, Caller{false, "a", "key"}, "{").wait(wait);
+  check(forbidden.status == 403 && forbidden.code == "FORBIDDEN", "parsed before checking administrator");
+  for (auto body: {R"([])", R"({"id":"a","name":"b"})", R"({"name":"default"})",
+      R"({"note":"east","note":"west"})", R"({"note":"east","unknown":true})",
+      R"({"hostnames":["bad host"]})", R"({"hostnames":["one.test","one.test"]})",
+      R"({"hostnames":["entry.test"]})", R"({"hostnames":["one.test\u0000two"]})",
+      R"({"hostnames":[0]})", R"({"hostnames":false})", R"({"egress":{"privateNetwork":"no"}})",
+      R"({"quotas":{},"quotas":{}})", R"({"quotas":{"workers":18446744073709551616}})",
+      R"({"note":"},","quotas":{"secrets":29.999999999999999}})"}) {
+    auto result = create(body);
+    check(result.status == 400 && result.code == "INVALID_REQUEST", "accepted malformed tenant POST");
+  }
+  for (auto body: {R"({"quotas":{"hostnames":1},"hostnames":["one.test","two.test"]})",
+      R"({"defaultLimits":{"cpuMs":90},"quotas":{"maxWorkerCpuMs":80}})",
+      R"({"defaultLimits":{"memoryMiB":90},"quotas":{"maxWorkerMemoryMiB":80}})"}) {
+    auto result = create(body);
+    check(result.status == 422 && result.code == "QUOTA_EXCEEDED", "missed tenant POST quota");
+  }
+  check(o.events == before, "refusal touched the bucket");
+  auto body = R"({"name":"a","id":"a","note":"a\",}:[{","hostnames":["post.test"],
+      "outbound":{"worker":"p/policy","params":{"quotas":{"workers":4}}},
+      "qu\u006ftas":{"workers":9007199254740993,"secretBytes":18446744073709551615},
+      "defaultLimits":{"cpuMs":10},"egress":{"privateNetwork":true}})";
+  auto answer = create(body);
+  check(answer.status == 200, "valid tenant POST failed");
+  auto m = o.revision(1);
+  check(m.privateNetwork && m.outbound && m.outbound->worker == "p/policy" &&
+      m.note == "a\",}:[{" && m.defaultLimits.cpuMs == 10 && m.hostnames.contains("post.test") &&
+      m.quotas.workers == 9007199254740993ull && m.quotas.secretBytes == UINT64_MAX,
+      "changed exact tenant POST fields");
+  auto record = tenantApiJson(m, InventoryAdmin{});
+  record.pop_back();
+  check(answer.body == R"({"tenant":)" + record + R"(,"deletion":null},"revision":"1","change":{"writer":")" +
+      m.writer + R"(","sequence":"1"}})", "wrong administrator registration reply");
+  check(create(body).status == 409, "repeated POST adopted the live tenant");
+  o.data[dead] = encodeDeletion(TenantDeletion{"a", 10});
+  auto gone = create(body);
+  check(gone.status == 409 && gone.reason.find("deleted") != std::string::npos, "reused a deleted tenant id");
+}
+
+void refusedPost(kj::WaitScope& wait) {
+  for (bool tooLarge: {false, true}) {
+    Objects o(MemberFeatures::CONTROL_PLANE);
+    o.data[markerName] = encodeBucket(o.marker);
+    auto config = options(o);
+    if (tooLarge) config.limits.encodedBytes = 1;
+    Writer api(o, o.marker, o.local, std::move(config));
+    api.check().wait(wait);
+    o.writerAllowed = tooLarge;
+    auto result = registerTenant(api, Caller{true}, R"({"id":"a"})").wait(wait);
+    check(result.status == (tooLarge ? 413 : 503) &&
+        result.code == (tooLarge ? "MANIFEST_TOO_LARGE" : "STORAGE_UNAVAILABLE") &&
+        result.body.empty() && !o.data.contains(key(ManifestKey{"a", 1})),
+        "misclassified failure before first revision");
+  }
+}
+
+void competingPost(kj::WaitScope& wait) {
+  for (bool existing: {false, true}) {
+    Objects o(MemberFeatures::CONTROL_PLANE);
+    seed(o, "other");
+    Writer api(o, o.marker, o.local, options(o));
+    api.check().wait(wait);
+    const auto host = key(HostnameKey{"shop.test", 1});
+    const auto first = key(ManifestKey{"a", 1});
+    auto win = [&] {
+      const auto name = key(ManifestKey{"other", 1});
+      auto owner = decodeManifest(o.data.at(name), "other", 1);
+      owner.hostnames["shop.test"] = {"winner", 1};
+      o.seed(owner);
+      o.data[host] = encodeClaim({"shop.test", "other", "winner", 1});
+    };
+    if (existing) win();
+    else o.afterCreate = [&](auto k) { if (k == first) win(); };
+    auto answer = registerTenant(api, Caller{true}, R"({"id":"a","hostnames":["shop.test"]})").wait(wait);
+    check(answer.status == 409 && answer.code == "CONFLICT" && answer.body.empty() &&
+        o.data.contains(first) != existing && o.data.at(host) == encodeClaim({"shop.test", "other", "winner", 1}),
+        existing ? "misclassified existing hostname" : "misclassified competing hostname");
+    if (!existing) check(o.revision(2).hostnames.empty(), "losing claim still listed");
+  }
+}
+
+void lostPost(kj::WaitScope& wait) {
+  for (bool reserved: {false, true}) {
+    Objects o(MemberFeatures::CONTROL_PLANE);
+    o.data[markerName] = encodeBucket(o.marker);
+    Writer api(o, o.marker, o.local, options(o));
+    api.check().wait(wait);
+    std::string id;
+    unsigned registrations = 0;
+    o.afterCreate = [&](const auto& k) {
+      if (k.starts_with(tenantIdsPrefix())) {
+        id = std::get<TenantIdKey>(*parseKey(k)).tenantId;
+        ++registrations;
+        if (reserved) return;
+      } else if (!k.starts_with(changesPrefix())) return;
+      auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("lost POST"));
+      markWriteOutcomeUnknown(error);
+      kj::throwFatalException(kj::mv(error));
+    };
+    o.beforeRead = [](auto k) { if (k.starts_with(changesPrefix())) failStorage("read unavailable"); };
+    auto answer = registerTenant(api, Caller{true}, "{}").wait(wait);
+    check(registrations == 1 && !id.empty() && answer.status == 503 && answer.code == "DEPLOYMENT_OUTCOME_UNKNOWN" &&
+        answer.body.find(R"("tenantId":")" + id + "\"") != std::string::npos &&
+        (answer.body.find(R"("attemptedRevision":"1")") != std::string::npos) == reserved &&
+        answer.body.find("\"change\"") == std::string::npos &&
+        o.data.contains(key(ManifestKey{id, 1})) == reserved, "ambiguous POST returned a receipt or lost its id");
+  }
+}
+
 void sequence(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   seed(o, "a");
@@ -442,6 +564,10 @@ int main() try {
   registrationRace(wait);
   refusedRegistration(wait);
   policy(wait);
+  post(wait);
+  refusedPost(wait);
+  competingPost(wait);
+  lostPost(wait);
   sequence(wait);
   claim(wait);
   overlap(wait);

@@ -513,7 +513,7 @@ kj::Promise<bool> prepareClaims(ClaimStore& store, const Manifest& base, Revisio
       if (last) {
         auto owner = co_await store.current(last->tenantId);
         if (owner && ownsHostname(*last, *owner)) {
-          KJ_REQUIRE(last->tenantId == base.tenantId, "hostname taken");
+          if (last->tenantId != base.tenantId) failConflict("hostname taken");
           co_return false;  // Read the winning manifest and preserve its pair.
         }
         KJ_REQUIRE(last->sequence != UINT64_MAX && last->number != claim.number, "invalid next claim");
@@ -841,7 +841,7 @@ kj::Promise<CommitResult> TenantStore::commit(std::string id, ConditionalEdit ed
   if (change.claimedHostnames.size() != proposal.claims.size()) {
     auto repaired = co_await read(id);
     if (repaired) co_await s.publish(*repaired, change, position);
-    KJ_FAIL_REQUIRE("hostname taken");
+    failConflict("hostname taken");
   }
   co_await s.publish(proposal.manifest, change, position);
   co_return proposal.manifest;

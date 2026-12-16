@@ -50,6 +50,8 @@ public:
     ready = true;
   }
 
+  std::string_view defaultHostname() const { return options.defaultHost; }
+
   bool isStopped() const { return stopped; }
 
   void stop() {
