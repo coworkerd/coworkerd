@@ -412,32 +412,49 @@ cowctl d1 time-travel restore books --timestamp 2026-11-16T04:00:00Z --to books-
 cowctl d1 time-travel restore books --bookmark BOOKMARK --to books-restored --yes
 ```
 
-Without a timestamp, `info` returns the latest retained file end. A successful SQL write or import can
-return before its log is uploaded, so the latest point can still be earlier. A bookmark identifies the exact
-source image. By default D1 retains history for seven days.
+The latest point in `info` can lag a successful SQL write or import. Restore uses the ends
+of eligible logs and snapshots already in the bucket. While small logs are retained, points
+are typically about 30 seconds apart. There is no interpolation within a file. A copy can
+include a write whose caller never received confirmation, even one a later takeover excludes
+from the source.
 
-The restore command shows the source revision and its recorded time before asking for confirmation.
-`--yes` skips the question. `--timestamp` accepts ISO time with a timezone or Unix milliseconds.
-It selects the highest retained commit at an eligible file end with an unbroken history through that end.
-If the requested time splits a file, that file is excluded. See the [selection rules](../durable-data-format.md#10-deleting-namespaces-retention-restore-to-a-point-in-time).
+- A timestamp (ISO with a time zone or Unix milliseconds) includes that instant. Selection
+  uses the highest eligible commit number whose file ends at or before that **commit time**.
+  Upload time does not decide. If clocks differ across owners and the time filter leaves a
+  gap in replay to the selected point, lookup fails. Choose another time or an exact bookmark.
+- A bookmark identifies the source namespace, root object, database number 0, commit,
+  checksum and digest of the ordered page images. It cannot be transferred to another
+  database. A bookmark does not pin the history.
+- D1 retains history for seven days by default. Ordinary objects default to no extra retention.
+  The clock for a position starts at the earliest `LastModified` of its eligible
+  replacements in the bucket. For a multipart upload that can be the start of the upload.
+  A merge completed eight days after it started can therefore expire an interior D1
+  point immediately under the default policy.
+  An aged merge or snapshot can expire points inside its range even while older files
+  remain listed. Its own end can still be eligible. A late file cannot revive an expired point.
 
 The CLI saves its random operation id and **resolved bookmark**, without a credential, under
 `~/.cowctl/restore-operations/`. If interrupted, rerun the same command to resume; `--operation-id ID` can specify a
 stable id explicitly (16–128 letters/digits/hyphens). Keep the saved state when moving a retry to another machine.
 After showing a completed result, the CLI removes that command's local operation record. Running the same command
 again without an explicit id creates a new operation and is refused because the destination name already exists.
-The tenant manifest holds the reservation and then the receipt. A retry checks the receipt even if the source
-history has expired. A new restore needs a new operation id and an available destination name.
-The name counts against quota from reservation until deletion finishes.
 
-The CLI checks that progress still names the same destination and bookmark. If the binding disappears or changes,
-it stops. Check whether the destination was deleted before issuing another command. The operation id can be reused
-once deletion starts. See the [progress response](../control-plane-api.md#database-time-travel).
+The control plane reserves the new name and namespace with the original request, operation ID
+and resolved source point. A restoring database cannot serve requests. Source pruning
+continues. Activation requires verification of the complete destination image against the
+reserved point. Its history starts when the first destination file was written. Earlier
+timestamps are refused, even after that file is pruned.
 
-D1 restores become available only after the destination owner publishes and verifies the first snapshot.
-To export that fixed image, leave the new database unbound and avoid writes until export finishes.
+Retry with the same operation ID and request after interruption. If activation succeeded
+but the reply was lost, the active destination's receipt identifies the completed copy even
+after source expiry. A retry leaves subsequent writes to that destination intact. Reusing the
+ID for a different request fails while the reservation or receipt exists.
+
+For a consistent export, restore to an unbound database and leave it unwritten during export.
 
 ```bash
 cowctl d1 time-travel restore books --bookmark BOOKMARK --to books-export --yes
 cowctl d1 export books-export --output books-at-bookmark.sql
 ```
+
+There is no `export --bookmark` mode.

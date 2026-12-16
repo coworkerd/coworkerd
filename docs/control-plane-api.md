@@ -599,3 +599,5 @@ for timestamp selection and checksum verification.
 The receipt survives restarts, later writes to the destination and removal of source history.
 Marking the destination for deletion releases the operation id. When following a restore, check the
 destination name, namespace id and bookmark before accepting completion. Stop if the binding disappears.
+`cowctl` saves the resolved point and operation id before submitting the request. It uses the saved
+source time after checking the progress response. See [restoring a database](guide/databases.md#11-restore-to-a-published-point).
