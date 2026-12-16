@@ -1374,18 +1374,19 @@ void liveUploads(kj::WaitScope& wait) {
 // rewrite, followed by another commit while a pinned read is being
 // prepared. The read's actual page count and position decide eligibility.
 void clearThenWrite(kj::WaitScope& wait) {
-  enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE };
-  for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE}) {
+  enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR };
+  for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR}) {
     Stream s;
     Answers answers;
     LiveStore store(answers);
     auto policy = livePolicy;
-    policy.snapshotFloorBytes = 1;
+    if (mode != BELOW_FLOOR) policy.snapshotFloorBytes = 1;
     policy.retentionMs = 10000;
     auto hooks = s.disk.hooks();
     auto pin = kj::newPromiseAndFulfiller<void>();
     bool requested = false;
     auto cleared = Stream::payload(1);
+    cleared.unixMs = 1002;
     cleared.frames[24] ^= 1;
     auto later = Stream::payload(mode == GROW ? 2 : 1);
     later.unixMs = 1003;
@@ -1415,8 +1416,13 @@ void clearThenWrite(kj::WaitScope& wait) {
       s.disk.flushes.back()->fulfill();
       expect(answer.wait(wait) == Confirmation::CONFIRMED, "ordinary clear/write did not commit");
     };
-    append(Stream::payload(1), 1);
+    auto initial = Stream::payload(1);
+    initial.frames[7] = 0;
+    initial.frames += Stream::payload(2).frames;
+    append(std::move(initial), 2);
+    expect(source.publication().databaseBytes == 1024, "missing second database page");
     append(cleared, 1);
+    expect(source.publication().databaseBytes == 512, "clear retained the old page count");
     kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
     unsigned errors = 0;
     OwnerMaintenance task(source, writer, policy);
@@ -1429,7 +1435,23 @@ void clearThenWrite(kj::WaitScope& wait) {
     answers.first.fulfiller->fulfill();
     advance();
     FileKey prior{db, {File::SMALL_LOG, 1, 2, term}};
-    expect(requested && !errors && store.files.contains(key(prior)), "clear bypassed ordinary upload");
+    expect(!errors && store.files.contains(key(prior)), "clear bypassed ordinary upload");
+    auto& bytes = store.files.at(key(prior));
+    auto decoded = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t count) {
+      return bytes.substr(offset, count);
+    }, [&](uint32_t n, std::string_view page) {
+      expect(n == 1 && page == std::string_view(cleared.frames).substr(24), "clear lost schema page");
+    });
+    expect(decoded.header.last == 2 && decoded.header.pageCount == 1 && decoded.header.timestampMs == 1002 &&
+        bytes.size() >= 512 && bytes.size() < 1024 && source.prefixInBucket(db, term, 2),
+        "clear did not publish the reduced image");
+    if (mode == BELOW_FLOOR) {
+      expect(!requested && store.files.size() == 2, "clear forced a snapshot below the floor");
+      task.stop();
+      task.join().wait(wait);
+      continue;
+    }
+    expect(requested, "snapshot ignored the smaller database");
     append(later, mode == GROW ? 2 : 1);
     if (mode == ADVANCE) {
       answers.second.fulfiller->fulfill();
