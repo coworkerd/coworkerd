@@ -42,6 +42,12 @@ class DestinationCopy final: public RestoreCopy {
   }
 
   void validate(const Head& head) const {
+    if (head.firstFileMs) {
+      KJ_REQUIRE(head.ownerEpoch && head.firstTerm.generation == WRITE_GENERATION &&
+          head.firstTerm.number, "missing restore owner or file term");
+    } else {
+      KJ_REQUIRE(head.firstTerm == Term{}, "file term without a snapshot");
+    }
     if (!head.image) {
       KJ_REQUIRE(head.next == 1 && !head.firstFileMs, "missing restore declaration");
       return;
@@ -122,7 +128,10 @@ public:
     if (!held || held->grant != grant || held->firstFileMs || n != held->next ||
         n > image.pageCount || bytes.size() != image.pageSize ||
         (held->image && *held->image != image)) return false;
-    return write({grant, image, following(n, image.pageSize), 0}, std::string(bytes));
+    auto next = *held;
+    next.image = image;
+    next.next = following(n, image.pageSize);
+    return write(next, std::string(bytes));
   }
 
   kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image,
@@ -131,7 +140,37 @@ public:
     validate(image);
     if (!held || held->grant != grant || held->firstFileMs || timestampMs <= 0 ||
         held->next <= image.pageCount || (held->image && *held->image != image)) return false;
-    return write({grant, image, held->next, timestampMs}, {});
+    return publish(*held, image, timestampMs);
+  }
+
+private:
+  kj::Promise<bool> publish(Head expected, RestoreImage image, int64_t timestampMs) {
+    held.reset();
+    auto attempt = co_await target->acquireForRestore(expected);
+    if (!attempt) co_return false;
+    kj::Maybe<kj::Exception> failure;
+    try {
+      expected.ownerEpoch = attempt->acquired.ownerEpoch;
+      auto term = attempt->term;
+      KJ_REQUIRE(expected.ownerEpoch && attempt->acquired == expected &&
+          term.generation == WRITE_GENERATION && term.number, "invalid restore acquisition");
+      auto complete = expected;
+      complete.image = image;
+      complete.firstFileMs = timestampMs;
+      complete.firstTerm = term;
+      FileKey first{binding.target, {File::SNAPSHOT, 1, image.through, term}};
+      auto result = co_await attempt->publish(expected, complete, std::move(first));
+      if (result) {
+        KJ_REQUIRE(*result == complete, "unexpected restore publication result");
+        held = complete;
+        co_return true;
+      }
+    } catch (...) {
+      failure = kj::getCaughtExceptionAsKj();
+    }
+    co_await attempt->release();
+    KJ_IF_SOME(error, failure) { kj::throwRecoverableException(kj::mv(error)); }
+    co_return false;
   }
 };
 

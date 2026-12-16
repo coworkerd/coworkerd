@@ -289,10 +289,27 @@ void boundCopy(kj::WaitScope& wait, const kj::Directory& dir, bool expired) {
     RestoreTarget::Head head;
     std::string image;
   } saved;
+  struct Owner final: RestoreTarget::Attempt {
+    State& state;
+    explicit Owner(State& state): Attempt(state.head, {WRITE_GENERATION, 73}), state(state) {}
+    kj::Promise<std::optional<RestoreTarget::Head>> publish(RestoreTarget::Head expected,
+        RestoreTarget::Head next, FileKey first) override {
+      KJ_REQUIRE(expected == acquired && first.file.term == term && next.firstTerm == term);
+      if (expected != state.head) return std::optional<RestoreTarget::Head>{};
+      state.head = next;
+      return std::optional<RestoreTarget::Head>(next);
+    }
+    kj::Promise<void> release() override { return kj::READY_NOW; }
+  };
   struct Port final: RestoreTarget {
     State& state;
     explicit Port(State& state): state(state) {}
     kj::Promise<Head> load() override { return state.head; }
+    kj::Promise<std::unique_ptr<Attempt>> acquireForRestore(Head expected) override {
+      if (state.head != expected || expected.firstFileMs) co_return nullptr;
+      state.head.ownerEpoch = 51;
+      co_return std::make_unique<Owner>(state);
+    }
     kj::Promise<std::optional<Head>> replace(Head expected, Head next, std::string bytes) override {
       if (expected != state.head) return std::optional<Head>{};
       state.image += bytes;

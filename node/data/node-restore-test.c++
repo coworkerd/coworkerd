@@ -209,51 +209,120 @@ struct Destination {
   std::map<uint32_t, std::string> data;
   std::optional<Step> hold, lose, mismatch;
   std::optional<Update> queued;
-  unsigned refused = 0, commits = 0;
+  unsigned refused = 0, commits = 0, acquisitions = 0, releases = 0, uploads = 0;
+  unsigned requests = 0, offers = 0;
+  uint64_t ownerEpoch = 47;
+  Term current{};
+  std::optional<FileKey> file;
+  std::optional<Head> unresolved;
+  std::function<void()> beforePublish;
+  std::function<kj::Promise<void>()> beforeRelease;
+  std::function<void(Head&, Term&)> corrupt;
+
   bool registered = true;
   std::function<void()> onRead;
 
   Destination(Tenant& t, Request& r): tenant(t), r(r) {}
+
+  bool reserved() const {
+    auto& entry = tenant.m.databases.at(r.call.name);
+    return registered && entry.status == "restoring" && entry.id == r.reservation.target.object.namespaceId &&
+        entry.restore == r.intent;
+  }
 
   bool apply(Update u) {
     if (head != u.expected) {
       ++refused;
       return false;
     }
-    auto& entry = tenant.m.databases.at(r.call.name);
-    if (!registered || entry.status != "restoring" || entry.id != r.reservation.target.object.namespaceId ||
-        entry.restore != r.intent) return false;
+    if (!reserved()) return false;
     if (!u.bytes.empty()) {
       data[head.next] = std::move(u.bytes);
       ++r.stages;
     }
-    if (!head.firstFileMs && u.next.firstFileMs) r.written = u.next.firstFileMs;
+    if (!head.firstFileMs && u.next.firstFileMs) {
+      if (head.ownerEpoch != ownerEpoch || u.next.firstTerm != current) return false;
+      KJ_REQUIRE(!file && current.number);
+      file = FileKey{r.reservation.target, {File::SNAPSHOT, 1, u.next.image->through, current}};
+      r.written = u.next.firstFileMs;
+      ++uploads;
+    }
     head = u.next;
     ++commits;
     return true;
   }
 
+  kj::Promise<std::optional<Head>> update(Head before, Head after, std::string page) {
+    auto step = !page.empty() ? PAGE : after.grant != before.grant ? GRANT : FINISH;
+    Update u{before, after, std::move(page)};
+    if (hold == step) {
+      hold.reset();
+      queued = std::move(u);
+      return kj::NEVER_DONE;
+    }
+    auto ok = apply(std::move(u));
+    if (ok && lose == step) {
+      if (step == FINISH) {
+        // The upload and its header survived. The saved copy prefix
+        // still predates the unknown publication until the next load.
+        unresolved = head;
+        head = before;
+      }
+      lose.reset();
+      return KJ_EXCEPTION(DISCONNECTED, "lost destination reply");
+    }
+    if (!ok) return std::optional<Head>{};
+    auto settled = head;
+    if (mismatch == step) ++settled.next;
+    return std::optional<Head>(settled);
+  }
+
+  struct Owner final: RestoreTarget::Attempt {
+    Destination& d;
+    const Term token;
+    Owner(Destination& d, Head head, Term term): Attempt(head, term), d(d), token(d.current) {}
+    kj::Promise<std::optional<Head>> publish(Head before, Head after, FileKey first) override {
+      ++d.offers;
+      auto expected = FileKey{d.r.reservation.target, {File::SNAPSHOT, 1, d.r.image.through, term}};
+      KJ_REQUIRE(before == acquired && first == expected && after.firstTerm == term &&
+          after.ownerEpoch == before.ownerEpoch, "wrong restore publication");
+      if (d.beforePublish) d.beforePublish();
+      if (d.current != term) return std::optional<Head>{};
+      return d.update(before, after, {});
+    }
+    kj::Promise<void> release() override {
+      if (d.beforeRelease) co_await d.beforeRelease();
+      ++d.releases;
+      if (d.current == token && (!d.file || d.file->file.term != token)) d.current = {};
+    }
+  };
+
   struct Port final: RestoreTarget {
     Destination& d;
     explicit Port(Destination& d): d(d) {}
-    kj::Promise<Head> load() override { return d.head; }
+    kj::Promise<Head> load() override {
+      if (d.unresolved) {
+        KJ_REQUIRE(d.file.has_value() && d.file->file.term == d.unresolved->firstTerm &&
+            d.unresolved->firstFileMs == d.r.written, "unresolved restore file");
+        d.head = *d.unresolved;
+        d.unresolved.reset();
+      }
+      return d.head;
+    }
     kj::Promise<std::optional<Head>> replace(Head before, Head after, std::string page) override {
-      auto step = !page.empty() ? PAGE : after.grant != before.grant ? GRANT : FINISH;
-      Update u{before, after, std::move(page)};
-      if (d.hold == step) {
-        d.hold.reset();
-        d.queued = std::move(u);
-        return kj::NEVER_DONE;
-      }
-      auto ok = d.apply(std::move(u));
-      if (ok && d.lose == step) {
-        d.lose.reset();
-        return KJ_EXCEPTION(DISCONNECTED, "lost destination reply");
-      }
-      if (!ok) return std::optional<Head>{};
-      auto settled = d.head;
-      if (d.mismatch == step) ++settled.next;
-      return std::optional<Head>(settled);
+      KJ_REQUIRE(after.firstFileMs == before.firstFileMs && after.firstTerm == before.firstTerm &&
+          after.ownerEpoch == before.ownerEpoch, "published outside the owner");
+      return d.update(before, after, std::move(page));
+    }
+    kj::Promise<std::unique_ptr<Attempt>> acquireForRestore(Head expected) override {
+      ++d.requests;
+      if (!d.reserved() || d.head != expected || d.head.firstFileMs) co_return nullptr;
+      d.head.ownerEpoch = d.ownerEpoch;
+      d.current = {WRITE_GENERATION, 100 + ++d.acquisitions};
+      auto head = d.head;
+      auto term = d.current;
+      if (d.corrupt) d.corrupt(head, term);
+      co_return std::make_unique<Owner>(d, head, term);
     }
     kj::Promise<std::string> read(Head snapshot, uint32_t number) override {
       KJ_REQUIRE(d.head == snapshot);
@@ -315,13 +384,96 @@ void appliedWithoutReply(kj::WaitScope& wait) {
     KJ_REQUIRE(kj::runCatchingExceptions([&] { d.restart().wait(wait); }) != kj::none);
     KJ_REQUIRE(r.stages == 1 && tenant.m.databases.at(r.call.name).status == "restoring");
     auto initialTime = r.written;
+    if (step == Destination::FINISH) {
+      KJ_REQUIRE(d.unresolved.has_value() && d.file.has_value() && d.releases == 1);
+      ++d.ownerEpoch;
+    }
     KJ_REQUIRE(d.restart().wait(wait) == r.reservation.target);
     KJ_REQUIRE(d.head.grant == 3, "grant did not advance after a lost reply");
     KJ_REQUIRE(r.reads == 1 && r.stages == 1 && r.written == 201,
         "settled copy was rewritten");
     if (step == Destination::FINISH) {
-      KJ_REQUIRE(initialTime == r.written);
+      KJ_REQUIRE(initialTime == r.written && d.head.firstFileMs == initialTime &&
+          d.head.ownerEpoch == 47 && !d.unresolved && d.head.firstTerm == d.file->file.term &&
+          d.requests == 1 && d.uploads == 1, "replaced first snapshot on retry");
     }
+  }
+}
+
+void restoreAuthority(kj::WaitScope& wait) {
+  // Change one field after acquisition, at the uploader boundary.
+  for (auto loss : {"reservation", "grant", "epoch", "prefix", "delete"}) {
+    Tenant tenant;
+    auto& r = tenant.a;
+    auto& db = r.reservation.target;
+    Destination d(tenant, r);
+    auto copy = d.factory()(r.call, r.reservation);
+    auto grant = copy->fence(db).wait(wait);
+    KJ_REQUIRE(copy->stage(db, grant, r.image, 1, r.bytes).wait(wait));
+    d.beforePublish = [&] {
+      KJ_REQUIRE(d.current.number == 101 && d.head.ownerEpoch == 47 && d.head.grant == 1);
+      std::string_view what = loss;
+      if (what == "reservation") tenant.m.databases.at(r.call.name).restore = tenant.b.intent;
+      if (what == "grant") ++d.head.grant;
+      if (what == "epoch") ++d.head.ownerEpoch;
+      if (what == "prefix") ++d.head.next;
+      if (what == "delete") d.registered = false;
+    };
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    d.beforeRelease = [&] { return kj::mv(gate.promise); };
+    auto finish = copy->finish(db, grant, r.image, 61);
+    KJ_REQUIRE(!finish.poll(wait) && d.acquisitions == 1 && !d.uploads && !d.releases &&
+        !r.written && !d.file, "publication passed lost authority", loss);
+    gate.fulfiller->fulfill();
+    KJ_REQUIRE(!finish.wait(wait) && d.releases == 1 && !d.current.number &&
+        !copy->finish(db, grant, r.image, 62).wait(wait) && d.requests == 1,
+        "lost restore term or reused permission", loss);
+  }
+
+  // Delay one release across a successor's acquisition and publication.
+  Tenant tenant;
+  auto& r = tenant.a;
+  auto& db = r.reservation.target;
+  Destination d(tenant, r);
+  auto first = d.factory()(r.call, r.reservation);
+  auto grant = first->fence(db).wait(wait);
+  KJ_REQUIRE(first->stage(db, grant, r.image, 1, r.bytes).wait(wait));
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  d.beforePublish = [&] { ++d.ownerEpoch; };
+  d.beforeRelease = [&] { return kj::mv(gate.promise); };
+  auto late = first->finish(db, grant, r.image, 50);
+  KJ_REQUIRE(!late.poll(wait) && !d.file, "published after owner replacement");
+  d.beforePublish = {};
+  auto second = d.factory()(r.call, r.reservation);
+  grant = second->fence(db).wait(wait);
+  KJ_REQUIRE(second->finish(db, grant, r.image, 60).wait(wait));
+  gate.fulfiller->fulfill();
+  Term successor{WRITE_GENERATION, 102};
+  FileKey expected{db, {File::SNAPSHOT, 1, r.image.through, successor}};
+  KJ_REQUIRE(!late.wait(wait) && d.releases == 1 && d.current == successor && d.file == expected &&
+      d.head.firstTerm == successor && d.head.ownerEpoch == 48 && d.head.grant == 2 &&
+      d.head.firstFileMs == 60 && d.uploads == 1, "late release displaced successor");
+}
+
+void malformedAcquisition(kj::WaitScope& wait) {
+  for (auto change : {"epoch", "generation", "number", "grant", "image"}) {
+    Tenant tenant;
+    auto& r = tenant.a;
+    auto& db = r.reservation.target;
+    Destination d(tenant, r);
+    auto copy = d.factory()(r.call, r.reservation);
+    auto grant = copy->fence(db).wait(wait);
+    KJ_REQUIRE(copy->stage(db, grant, r.image, 1, r.bytes).wait(wait));
+    d.corrupt = [&](RestoreTarget::Head& head, Term& term) {
+      std::string_view what = change;
+      if (what == "epoch") head.ownerEpoch = 0;
+      if (what == "generation") ++term.generation;
+      if (what == "number") term.number = 0;
+      if (what == "grant") ++head.grant;
+      if (what == "image") ++head.image->checksum;
+    };
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->finish(db, grant, r.image, 55).wait(wait); }) != kj::none &&
+        !d.offers && !d.file && d.releases == 1 && !d.current.number, "accepted invalid restore acquisition", change);
   }
 }
 
@@ -530,6 +682,10 @@ void invalidProgress(kj::WaitScope& wait) {
     KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->fence(db).wait(wait); }) != kj::none &&
         d.head == head, "accepted corrupt progress");
   };
+  reject({1, r.image, 2, 70, 0, {WRITE_GENERATION, 29}});
+  reject({1, r.image, 2, 70, 17, {WRITE_GENERATION, 0}});
+  reject({1, r.image, 2, 70, 17, {WRITE_GENERATION + 1, 29}});
+  reject({1, r.image, 2, 0, 17, {WRITE_GENERATION, 29}});
   reject({1, {}, 2, 0});
   reject({1, r.image, 1, 0});
   reject({1, r.image, 3, 0});
@@ -606,6 +762,8 @@ int main() {
   kj::WaitScope wait(loop);
   selection(wait);
   overlap(wait);
+  restoreAuthority(wait);
+  malformedAcquisition(wait);
   appliedWithoutReply(wait);
   stoppedWriter(wait);
   guardTarget(wait);

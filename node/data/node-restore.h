@@ -27,19 +27,39 @@ public:
     std::optional<RestoreImage> image;
     uint32_t next = 1;
     int64_t firstFileMs = 0;
+    uint64_t ownerEpoch = 0;
+    Term firstTerm{};
     bool operator==(const Head&) const = default;
   };
 
+  // Resolve any uncertain publication before returning a writable prefix.
+  // Recover the original snapshot term and header time if it landed. Fail
+  // closed if its absence cannot be established, even on a replacement node.
   virtual kj::Promise<Head> load() = 0;
-  // Compare the entire durable head and check the current owner epoch,
-  // live reservation and deletion at the write boundary. Install the replacement
-  // together with the page at expected.next, or finish through the LTX uploader
-  // when firstFileMs becomes positive. A grant advance changes only grant.
-  // Before returning the settled head, settle or exclude all earlier
-  // admitted writes, including those of a stopped owner. A missing result
-  // means definite refusal with no effect. Throw on an unknown outcome.
+  // Grant advance or staging only. Compare the entire head, reservation
+  // and deletion at the write boundary. Settle or exclude older admitted
+  // operations before advancing the grant. Preserve a completed first file.
+  // Missing means definite refusal. Throw on an unknown outcome.
   virtual kj::Promise<std::optional<Head>> replace(Head expected, Head replacement,
       std::string page) = 0;
+
+  // One acquisition for this reservation and grant. Check eligibility,
+  // lease and cut as for ordinary ownership. Install only the owner epoch
+  // in the expected head. Until activation serve no requests or other
+  // writes. Cancellation leaves settlement with the owning service.
+  struct Attempt {
+    const Head acquired;
+    const Term term;
+    Attempt(Head acquired, Term term): acquired(std::move(acquired)), term(term) {}
+    virtual ~Attempt() = default;
+    // At the uploader boundary recheck authority and the entire acquired
+    // head, including ownerEpoch. Return the settled result as for replace.
+    virtual kj::Promise<std::optional<Head>> publish(Head expected, Head completed, FileKey first) = 0;
+    // Retire only this failed attempt. Settle unknown uploads first. Never
+    // revoke a successor, discard a completed file or undo activation.
+    virtual kj::Promise<void> release() = 0;
+  };
+  virtual kj::Promise<std::unique_ptr<Attempt>> acquireForRestore(Head expected) = 0;
   // Read staged bytes or the completed destination at exactly this head.
   virtual kj::Promise<std::string> read(Head, uint32_t number) = 0;
 };
