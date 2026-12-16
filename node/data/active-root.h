@@ -13,15 +13,14 @@ inline bool matchesObjectCaller(const catalog::WorkerSource& source, const Versi
   return caller == source.loaderPin() && stored != pins.end() && stored->second == source.bound().pin;
 }
 
-// ObjectInvocation has no version table. Select the owner's active pins
-// from one installed revision, including the services its Worker binds.
+// Select the active pins from one installed revision, including services.
 // The catalog still admits the closure, limits, secrets and outbound policy.
-inline SharedVersionPins forwardedRootPins(const catalog::RuntimeConsumers& runtime,
-    const catalog::NamespaceOwner& owner, const std::string& workerId, const std::string& className) {
-  if (!owner.version || owner.worker != workerId || owner.classOrDatabase != className) return {};
-  const auto& view = owner.tenant->manifest;
+inline SharedVersionPins activeRootPins(const catalog::RuntimeConsumers& runtime,
+    const catalog::Tenant& tenant, const VersionPin& root) {
+  const auto& workerId = root.workerId;
+  const auto& view = tenant->manifest;
   auto ticket = runtime.current(view.tenantId);
-  if (!ticket || ticket->revision != runtime.retain(owner.tenant)) return {};
+  if (!ticket || ticket->revision != runtime.retain(tenant)) return {};
   auto pins = std::make_shared<VersionPins>();
   std::vector<std::string> pending{workerId};
   while (!pending.empty()) {
@@ -38,8 +37,16 @@ inline SharedVersionPins forwardedRootPins(const catalog::RuntimeConsumers& runt
     for (const auto& edge: version->bindings)
       if (!edge.assets) pending.push_back(edge.workerId);
   }
-  if (pins->at(workerId) != *owner.version) return {};
+  if (pins->at(workerId) != root) return {};
   return pins;
+}
+
+// ObjectInvocation has no version table. Select the exact namespace owner.
+inline SharedVersionPins forwardedRootPins(const catalog::RuntimeConsumers& runtime,
+    const catalog::NamespaceOwner& owner, const std::string& workerId, const std::string& className) {
+  if (!owner.version || owner.worker != workerId || owner.classOrDatabase != className ||
+      owner.version->workerId != workerId) return {};
+  return activeRootPins(runtime, owner.tenant, *owner.version);
 }
 
 // Opening a shard and waiting for admission can span a catalog refresh.
@@ -103,6 +110,19 @@ inline std::optional<DeploymentState::NamespaceOwner> activeRootOwner(const cata
   if (space == worker->second.namespaces.end() || space->second.id != namespaceId ||
       space->second.status != "active" || !space->second.shards) return {};
   return DeploymentState::NamespaceOwner{current.tenantId, workerId, className, {}, "active", space->second.shards};
+}
+
+// An idle timer has no event pins. Its calling object must still belong
+// to this active Worker, independently of the target namespace check.
+inline SharedVersionPins idleActorPins(const catalog::RuntimeConsumers& runtime,
+    const catalog::WorkerSource& source, const std::string& callerNamespace) {
+  const auto& version = source.version();
+  for (const auto& name: version.declaredClasses) {
+    if (source.namespaceId(name) == callerNamespace &&
+        activeRootOwner(runtime, source, version.workerId, name, callerNamespace))
+      return activeRootPins(runtime, source.tenant(), source.bound().pin);
+  }
+  return {};
 }
 
 }  // namespace coworkerd::data

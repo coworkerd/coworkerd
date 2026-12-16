@@ -3380,10 +3380,17 @@ public:
   }
 
   std::optional<ChildAllocation> allocateActorChild(const std::string& treeId, const std::string& invocationId,
-      double presentedDeadline, bool database, std::shared_ptr<const WorkerSource>& eventSource,
-      SharedVersionPins& eventPins) {
+      double presentedDeadline, bool database, const VersionPin& caller, const std::string& callerNamespace,
+      std::shared_ptr<const WorkerSource>& eventSource, SharedVersionPins& eventPins) {
     auto* found = leases.find(invocationId);
     const auto now = monotonicTimeMs();
+    if (!found && !database && tenantCatalog) {
+      // The timer may still name an event whose lease has gone away.
+      // Admit its exact active Worker for a new bounded tree.
+      eventSource = tenantCatalog->actorSource(caller.workerId, caller.versionId);
+      if (eventSource) eventPins = coworkerd::data::idleActorPins(
+          tenantCatalog->installedRuntime(), *eventSource, callerNamespace);
+    }
     if (!found || !found->hasActiveBudget(now)) return std::nullopt;
     auto& parent = *found;
     if (parent.treeId != treeId || !parent.presents(presentedDeadline)) {
@@ -3392,10 +3399,10 @@ public:
       KJ_FAIL_REQUIRE(lastRejection.c_str());
     }
     debitBinding(parent.budget, database, treeId, invocationId);
-    if (!parent.live(now)) return std::nullopt;
-    if (!parent.requestLease) {
-      // A socket event has a live execution and a budget but can start
-      // a separate tree. Keep its admitted Worker and stored service pins.
+    if (!parent.live(now) || !parent.requestLease) {
+      // A finished event can still own the budget for a timer, and a
+      // socket event can have a budget without an ingress lease. Keep
+      // their admitted pins, but never inherit an expired tree.
       if (!database) {
         eventSource = parent.workerSource;
         eventPins = parent.pins;
@@ -11178,6 +11185,7 @@ public:
         } else {
           KJ_REQUIRE(callerNamespace.empty(), "invalid Durable Object call: a caller namespace without an object");
         }
+        const VersionPin caller{workerId, versionId, contentHash, definitionHash};
         const bool actor = !callerObject.empty();
         const bool namesEvent = !treeId.empty() || !parentInvocationId.empty();
         if (!actor || namesEvent) {
@@ -11189,7 +11197,8 @@ public:
           // Use the same event the runtime selected for the debit, including
           // a newer request that took over the actor's outstanding work.
           request.allocation = server.allocateActorChild(treeId, parentInvocationId,
-              expiresAtMonotonicMs, request.target.isDatabase(), request.eventSource, request.eventPins);
+              expiresAtMonotonicMs, request.target.isDatabase(), caller, callerNamespace,
+              request.eventSource, request.eventPins);
           expiresAtMonotonicMs = request.allocation ? request.allocation->expiresAtMonotonicMs : server.rootDeadline();
         } else {
           auto allocation = server.allocateChild(treeId, parentInvocationId, callSequence, orderSequence,
@@ -11200,7 +11209,6 @@ public:
         }
         if (!server.perCallForTest() && (!actor || (request.source() && !request.target.isDatabase()))) {
           const auto& pins = request.allocation ? request.allocation->pins : request.eventPins;
-          const VersionPin caller{workerId, versionId, contentHash, definitionHash};
           if (!pins || !(request.source()
               ? coworkerd::data::matchesObjectCaller(*request.source(), *pins, caller)
               : server.pinMatches(pins, caller))) {

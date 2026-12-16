@@ -2592,6 +2592,9 @@ static void activeRootTest() {
       {scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1}, stored.workerId, "Count", stored};
   auto forwarded = forwardedRootPins(runtime, owner, stored.workerId, "Count");
   KJ_REQUIRE(forwarded != nullptr && *forwarded == pins);
+  auto idle = idleActorPins(runtime, source, scope.namespaceId);
+  KJ_REQUIRE(idle != nullptr && *idle == pins && matchesObjectCaller(source, *idle, source.loaderPin()));
+  KJ_REQUIRE(!idleActorPins(runtime, source, otherScope.namespaceId));
   // A received actor issuing its own child call presents the loader
   // identity. The next invocation still inherits the stored closure.
   KJ_REQUIRE(matchesObjectCaller(source, *forwarded, source.loaderPin()));
@@ -2653,6 +2656,7 @@ static void activeRootTest() {
   KJ_REQUIRE(!activeDatabaseShards(runtime, "blue", "main", database.id, std::string(64, 'f')));
   KJ_REQUIRE(!bindsDatabase(source, "blue", "main", database.id));
   KJ_REQUIRE(!activeRootOwner(runtime, source, stored.workerId, "Count", scope.namespaceId));
+  KJ_REQUIRE(!idleActorPins(runtime, source, scope.namespaceId));
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
   owner.tenant = newer;
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Count"));
@@ -2662,6 +2666,9 @@ static void activeRootTest() {
   auto admitted = catalog::bindRuntime(next->revision, "work", {}, {}, *selected);
   KJ_REQUIRE(admitted.workers.at(stored.workerId).pin == *owner.version);
   KJ_REQUIRE(admitted.workers.at("blue/service").pin == selected->at("blue/service"));
+  catalog::WorkerSource current(std::make_shared<const catalog::RuntimeClosure>(std::move(admitted)), *owner.version);
+  auto nested = idleActorPins(runtime, current, scope.namespaceId);
+  KJ_REQUIRE(nested != nullptr && *nested == *selected);
 }
 
 void nodePortTest(std::string_view mode) {
