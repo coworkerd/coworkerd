@@ -7,14 +7,42 @@
 #include "object-store.h"
 
 #include <kj/debug.h>
+#include <kj/filesystem.h>
 
+#include <algorithm>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace coworkerd::data {
+
+// File worker only. The caller holds the exclusive eviction slot after
+// draining the image, RECORD and publication jobs. Use the exact names
+// written by CachedPosition::run and ::cursor. No directory sweep.
+inline void evictDatabaseReceipts(const kj::Directory& stack, const Database& db,
+    const std::function<bool()>& exclusive) {
+  auto name = databasePrefix(db);
+  std::replace(name.begin(), name.end(), '/', '-');
+  for (auto suffix: {"position", "wal-cursor"}) {
+    KJ_REQUIRE(exclusive(), "stale database eviction");
+    stack.tryRemove(kj::Path({kj::str(name.c_str(), suffix)}));
+  }
+  stack.sync();
+}
+
+// An in-memory obligation for one uninterrupted acquisition. It outlives
+// individual writers, their local images and the term of a partner set.
+// The registry alone cannot reconstruct it after an uncertain marker
+// reply, since the mark may have landed and hidden that registration.
+struct FacetBatch {
+  Database parent;
+  std::optional<std::string> name;  // explicit delete, otherwise deleteAll
+  std::vector<Database> remaining;
+  bool awaitingClear = true;
+};
 
 // One instance per shard on the holder's event loop. Both foreground
 // and cold opens borrow it. Losing the lease or releasing the shard
@@ -28,6 +56,7 @@ public:
   void release() {
     active = false;
     slots.clear();
+    batches.clear();
   }
   void acquire(Term next) {
     KJ_REQUIRE(!active && next.generation && next.number && next > current, "invalid acquisition");
@@ -45,6 +74,31 @@ public:
   FacetOwnership facet(const Database& db, Term epoch) {
     KJ_REQUIRE(db.number && owns(db, epoch), "foreign facet or stale owner");
     return {first, slots[{db.object.objectId, db.number}].deletion};
+  }
+
+  std::shared_ptr<FacetBatch> pendingFacets(const Object& object, Term term) const {
+    KJ_REQUIRE(owns({object, 0}, term));
+    auto it = batches.find(object.objectId);
+    return it == batches.end() ? nullptr : it->second;
+  }
+  void holdFacets(std::shared_ptr<FacetBatch> batch, Term term) {
+    auto& object = batch->parent.object;
+    KJ_REQUIRE(!pendingFacets(object, term));
+    batches.emplace(object.objectId, std::move(batch));
+  }
+  void deleting(const std::shared_ptr<FacetBatch>& batch, Term term) {
+    auto& object = batch->parent.object;
+    KJ_REQUIRE(pendingFacets(object, term) == batch);
+    for (auto& db: batch->remaining) {
+      KJ_REQUIRE(db.object == object && db.number);
+      facet(db, term).deletion = FacetIntentKey{db, term};
+    }
+    batch->awaitingClear = false;
+  }
+  void completed(const std::shared_ptr<FacetBatch>& batch, Term term) {
+    auto& object = batch->parent.object;
+    KJ_REQUIRE(pendingFacets(object, term) == batch && (batch->awaitingClear || batch->remaining.empty()));
+    batches.erase(object.objectId);
   }
 
   // The database can be evicted while the first conditional create is
@@ -103,6 +157,7 @@ private:
   Term first{}, current{};
   bool active = false;
   std::map<std::pair<std::string, uint32_t>, Slot> slots;
+  std::map<std::string, std::shared_ptr<FacetBatch>> batches;
 };
 
 // docs/durable-data-format.md §§2, 3, 6.5. Bind one lazy open to its
@@ -154,6 +209,9 @@ public:
     KJ_REQUIRE(!local.sentCut(term) && !openings.pendingCut(database, term) &&
         !openings.answeredCut(database), "cut already chosen");
     if (database.number == 0) co_return FacetOpening::MAY_CHOOSE_CUT;
+    auto batch = openings.pendingFacets(database.object, term);
+    KJ_REQUIRE(!batch || std::ranges::find(batch->remaining, database) == batch->remaining.end(),
+        "facet deletion batch is still pending");
     auto result = co_await resolveFacetBeforeCut(*this, database, term);
     checkLive();
     co_return result;

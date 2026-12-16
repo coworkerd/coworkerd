@@ -9,6 +9,7 @@
 
 #include <functional>
 #include <map>
+#include <set>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -47,6 +48,28 @@ public:
     std::vector<Database> result;
     result.reserve(scan.parents.size());
     for (auto& entry: scan.parents) result.push_back({object, entry.first});
+    co_return result;
+  }
+
+  // Parents are always allocated before their children. Build the
+  // transitive closure in number order, including cold databases with
+  // no local handle. Completing in reverse order leaves a live path to
+  // each unfinished child if a pass stops between permanent marks.
+  kj::Promise<std::vector<Database>> descendants(uint32_t parent) {
+    auto scan = co_await list();
+    std::set<uint32_t> below{parent};
+    std::vector<Database> result;
+    for (auto& [number, ancestor]: scan.parents) {
+      auto entry = decodeFacet(co_await read(number), format);
+      requireStorage(entry.has_value() && entry->parent < number, "invalid facet registration");
+      ancestor = entry->parent;
+      if (below.contains(ancestor)) {
+        below.insert(number);
+        result.push_back({object, number});
+      }
+    }
+    co_await checkPath(scan, parent);
+    checkLive();
     co_return result;
   }
 

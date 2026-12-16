@@ -174,6 +174,9 @@ struct ObjectSizeHooks {
   // advancement. Never add the committed growth a second time. Return
   // false if the slot is absent. Like the lease check this must not throw.
   std::function<bool(const Database&, DatabaseCharge)> update;
+  // Remove the exact resident or evicted charge in the same turn as
+  // accepting permanent deletion and local settlement.
+  std::function<void(const Database&)> remove = {};
 };
 
 // One per object on the owner's event loop. Prepare before entering the
@@ -286,6 +289,7 @@ public:
   void deleted(const Database& db, bool permanentMark, bool settled) {
     KJ_REQUIRE(db.object == state->object && permanentMark && settled);
     KJ_REQUIRE(state->deleting.contains(db.number));
+    if (state->hooks.remove) state->hooks.remove(db);
     state->deleting.erase(db.number);
     bindingChanged();
   }
