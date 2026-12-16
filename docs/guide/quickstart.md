@@ -118,7 +118,8 @@ After a successful activation, `cowctl deploy` waits up to 15 seconds for
 [confirmation](../control-plane-api.md#deployment-confirmation-in-07).
 If the wait expires, the command reports that confirmation is pending and keeps
 the successful exit status. `cowctl rollback` and `cowctl secret put` wait the same way.
-Use `--no-wait` to skip the wait.
+With `cowctl deploy --no-wait`, the last line says `published` and gives the writer and
+sequence so you can check confirmation separately.
 
 ```text
 $ curl http://127.0.0.1:18080/acme/hello-world

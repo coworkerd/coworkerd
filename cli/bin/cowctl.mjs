@@ -281,7 +281,7 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
 // Only the writer's own position can identify an acknowledged change. The
 // tenant revision, another writer's progress and local generations cannot.
 const WAIT_MS = 15000;
-async function waitForNodes(config, tenant, change, { quiet = false } = {}) {
+async function waitForNodes(config, tenant, change, { quiet = false, noWait = false } = {}) {
   if (change === null) return; // An unchanged operation published nothing.
   const report = quiet ? console.error : console.log;
   const { writer, sequence } = change ?? {};
@@ -292,6 +292,10 @@ async function waitForNodes(config, tenant, change, { quiet = false } = {}) {
     return;
   }
 
+  if (noWait) {
+    report(`  published (writer ${writer}, sequence ${sequence})`);
+    return;
+  }
   const path = tenantPath(tenant) + "/deployment?writer=" + writer + "&sequence=" + sequence;
   const started = performance.now();
   const deadline = started + WAIT_MS;
@@ -507,9 +511,9 @@ async function deploy(args) {
           { body, headers: { "content-type": "application/x-tar" }, deploymentWrite: true });
         report(config, `${tenant}/${worker}`, version, manifest, answer.json, { files, bytes: body.length, builtMs, totalMs: performance.now() - started,
           activated: !options["no-activate"], secrets: converted.record.secrets?.names ?? [] });
-        if (!options["no-activate"] && !options["no-wait"]) {
-          progress("wait-for-nodes");
-          await waitForNodes(config, tenant, answer.json?.change);
+        if (!options["no-activate"]) {
+          if (!options["no-wait"]) progress("wait-for-nodes");
+          await waitForNodes(config, tenant, answer.json?.change, { noWait: options["no-wait"] });
         }
         return;
       } catch (error) {

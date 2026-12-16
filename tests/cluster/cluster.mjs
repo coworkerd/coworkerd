@@ -57,6 +57,13 @@ export async function eventually(description, probe, { timeout = 30000, interval
   throw new Error(`${description} within ${timeout} ms: ${lastError.message}`, { cause: lastError });
 }
 
+// A published position identifies the write even with --no-wait.
+// Use waitForChange for confirmation by this fixture's exact members.
+export function deploymentPosition(report) {
+  const position = /^  (?:confirmed by \d+ nodes?|published) \(writer ([0-9a-f]{16}), sequence ([1-9][0-9]*)\)/m.exec(report);
+  if (position) return { writer: position[1], sequence: position[2] };
+}
+
 export class Cluster {
   constructor(directory, kernel, signal, {
     holdPeerAcks = false, objectDrainGate = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
@@ -499,8 +506,7 @@ export class Cluster {
     if (!activate) args.push('--no-activate');
     const report = await this.runCowctl(args, { cwd, token: tenant.token });
     console.log(report);
-    const position = /^  confirmed by \d+ nodes? \(writer ([0-9a-f]{16}), sequence (\d+)\)/m.exec(report);
-    if (position) return { writer: position[1], sequence: position[2] };
+    return deploymentPosition(report);
   }
 
   runCowctl(args, options = {}) {

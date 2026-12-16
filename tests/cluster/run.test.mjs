@@ -9,7 +9,7 @@ import { ingressPlacementDefault } from './ingress-placement.mjs';
 import { heldSocketDrain } from './held-socket-drain.mjs';
 import { assertReportedPosition } from './node-state-summary.mjs';
 import { outboundWorker } from './outbound-worker.mjs';
-import { Cluster } from './cluster.mjs';
+import { Cluster, deploymentPosition } from './cluster.mjs';
 import { main, runSuite } from './run.mjs';
 import { tenantLogDelivery } from './tenant-log-delivery.mjs';
 import { frameReservationCheck } from './websocket-maximum-message.mjs';
@@ -116,6 +116,13 @@ test('the last known summary must cover this writer even above the safe integer 
   check({ [writer]: '9007199254740994' });
   assert.throws(() => check({ [writer]: '9007199254740992' }), /behind/);
   assert.throws(() => check({ fedcba9876543210: sequence }), /missing position/);
+});
+
+test('a no-wait storage deployment retains its writer position without inferring confirmation', () => {
+  assert.deepEqual(deploymentPosition('deployed beta/app v2 (active)\n  published (writer 0123456789abcdef, sequence 9007199254740993)\n'),
+    { writer: '0123456789abcdef', sequence: '9007199254740993' });
+  assert.equal(deploymentPosition('  published (writer 0123456789abcdef, sequence 0)'), undefined);
+  assert.equal(deploymentPosition('  served by 3 nodes (tenant index revision 42)'), undefined);
 });
 
 test('tenant change uses the position confirmed by cowctl deploy', async t => {

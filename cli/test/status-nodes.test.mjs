@@ -265,7 +265,10 @@ test('deploy waits for the upload receipt only when activating with a wait', { t
   assert.deepEqual(calls.splice(0), [...activate,
     ['GET', tenant + '/deployment?writer=' + change.writer + '&sequence=' + change.sequence]]);
   for (const flag of ['--no-wait', '--no-activate']) {
-    assert.doesNotMatch((await deploy(flag)).stdout, /confirmed/);
+    const { stdout } = await deploy(flag);
+    assert.doesNotMatch(stdout, /confirmed/);
+    if (flag === '--no-wait') assert.match(stdout, /^  published \(writer 0123456789abcdef, sequence 9007199254740993\)$/m);
+    else assert.doesNotMatch(stdout, /published/);
     assert.deepEqual(calls.splice(0), flag === '--no-wait' ? activate : [['GET', worker], ['PUT', upload]]);
   }
 });
