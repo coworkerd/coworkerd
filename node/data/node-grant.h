@@ -197,9 +197,12 @@ public:
   // changes and settlements with ObjectSize.
   using LocalSlot = std::function<std::shared_ptr<LocalDatabase>(const Database&)>;
   ObjectSizeHooks sizeHooks(const NodeImage&, ObjectSizeHooks, LocalSlot, uint32_t emptyPageSize) const;
+  kj::Promise<DatabaseSize> measureSibling(std::shared_ptr<const WriterOpening>, Database);
   void release(Term term);
 
 private:
+  kj::Promise<DatabaseSize> measureSize(Database, Term, LocalSlot, uint32_t emptyPageSize,
+      std::function<bool()> allowed);
   friend class NodeFinishReceiver;
   friend class NodePartners;
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,

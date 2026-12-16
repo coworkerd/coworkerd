@@ -1168,6 +1168,10 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   DurableLog::ObjectIdentity red{otherScope.namespaceId, empty.object.objectId, "red", 1, 1, otherScope.number};
   std::unique_ptr<NodeGrant> other;
   if (pair) {
+    // Only blue has a registered cold sibling. Root admission must
+    // establish its cut and charge without opening a facet in the child.
+    FacetRegistry<ObjectStore> registry(*namespaces.bucket, db.object, bucket, [&] { return grant.live(); });
+    KJ_REQUIRE(registry.resolve({0, "cold"}, FacetAccess::CREATE).wait(wait) == (Database{db.object, 1}));
     catalog.other = Catalog::load(otherScope, red.tenant);
     auto& ns = namespaces.other.emplace(namespaces.record);
     ns.namespaceId = red.namespaceId;

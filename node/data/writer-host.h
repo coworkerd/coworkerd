@@ -66,7 +66,8 @@ class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, OwnerDelivery::Lookup, OwnerDelivery::Submit);
+  using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OwnerDelivery::Lookup, OwnerDelivery::Submit);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
@@ -98,6 +99,7 @@ private:
   kj::Timer& timer;
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
+  Measure measure;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   GrowthAccount growth;

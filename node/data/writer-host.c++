@@ -1,5 +1,6 @@
 #include "writer-host.h"
 #include "facet-registry-owner.h"
+#include "object-size-account.h"
 #include "node-grant.h"
 #include "shard-state.h"
 #include "../durable-log-port.h"
@@ -261,25 +262,14 @@ struct WriterHost::Writer final: OwnerIO {
     };
     h.facets = [this](Object object) -> kj::Promise<std::vector<Database>> {
       FacetRegistry<ObjectStore> registry(objects(), object, opening->start.expected, [this] { return accepting(); });
-      auto siblings = co_await registry.unmarked();
-      KJ_REQUIRE(siblings.empty(), "cold siblings need a verified size before first growth");
-      co_return siblings;
+      co_return co_await registry.unmarked();
     };
     h.local = [this](auto&) { return std::vector{stream->sizes().current()}; };
-    h.coldVersion = [this](auto& ns) { return host.growth.coldVersion(ns); };
-    h.install = [this](const Object& object, auto, uint64_t version, auto charges) {
-      auto& base = opening->image->recovered.database;
-      auto bytes = uint64_t(base.pageSize) * base.pageCount;
-      auto previous = host.growth.objectBytes(object);
-      KJ_REQUIRE(charges.size() == 1 && charges.contains(0) && charges.at(0).currentBytes == bytes &&
-          host.growth.coldVersion(object.namespaceId) == version && (!previous || previous == bytes));
-      host.growth.loadVerifiedObject(object, {{0, bytes}});
-      host.growth.reopenEvictedDatabase(opening->db(), bytes);
+    h.cold = [this](Database db, Term term) {
+      KJ_REQUIRE(accepting() && opening->term() == term && db.number && db.object == opening->db().object);
+      return host.measure(opening, std::move(db));
     };
-    h.update = [this](auto& db, auto charge) {
-      return opening->db() == db && host.growth.databaseBytes(db) == charge.currentBytes;
-    };
-    return h;
+    return bindGrowth(host.growth, std::move(h));
   }
 
   kj::Promise<void> prepare() {
@@ -353,9 +343,10 @@ struct WriterHost::Writer final: OwnerIO {
   }
 };
 
-WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest,
+WriterHost::WriterHost(DurableLog& log, kj::Timer& timer, Latest latest, Measure measure,
     OwnerDelivery::Lookup lookup, OwnerDelivery::Submit submit)
-    : log(log), timer(timer), latest(std::move(latest)), lookup(std::move(lookup)), submit(std::move(submit)),
+    : log(log), timer(timer), latest(std::move(latest)), measure(std::move(measure)),
+      lookup(std::move(lookup)), submit(std::move(submit)),
       growth(GrowthLimits{.objectBytes = log.settings.config.objectBytes}) {}
 WriterHost::~WriterHost() noexcept = default;
 
@@ -681,6 +672,7 @@ void WriterHost::forget(Opening expected) {
 
 namespace coworkerd {
 
+template <> inline constexpr bool crossesLoops<data::DatabaseSize> = plainStruct<data::DatabaseSize>;
 template <> inline constexpr bool crossesLoops<data::WriterOpening> = plainStruct<data::WriterOpening>;
 
 template <> inline constexpr bool crossesLoops<data::TermRecord> = plainStruct<data::TermRecord>;
@@ -719,8 +711,8 @@ template <> inline constexpr bool crossesLoops<data::TransferReply> = plainStruc
 
 data::WriterHost& DurableLogPort::LogSide::writerHost() {
   if (!writers) {
-    // Only an upload needs a fresh namespace and term read. Admission,
-    // settlement, file completion and the client ACK never ask CONTROL.
+    // Uploads and cold sibling opens use fresh authority. Synchronous
+    // admission, settlement and the client ACK never ask CONTROL.
     writers = std::make_shared<data::WriterHost>(log, timer, [this](data::WriterHost::Opening input) {
       return end.ask<bool>(shared.toControl, [](DurableLogPort& port, data::WriterHost::Opening opening)
           -> kj::Promise<bool> {
@@ -736,6 +728,16 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
             co_await store.release(term.shard, term.number)) co_return false;
         co_return co_await store.latest(term.shard) == term && current();
       }, std::move(input));
+    }, [this](data::WriterHost::Opening input, data::Database db) {
+      return end.ask<data::DatabaseSize>(shared.toControl,
+          [](DurableLogPort& port, data::WriterHost::Opening root, uint32_t number)
+              -> kj::Promise<data::DatabaseSize> {
+        auto& control = *port.dataControl;
+        KJ_REQUIRE(root->owns() && control.peers.owns(root->start), "expired root during size scan");
+        auto grant = co_await control.shards.dataGrant(root->winner.shard);
+        data::Database sibling{root->db().object, number};
+        co_return co_await grant->measureSibling(std::move(root), std::move(sibling));
+      }, std::move(input), db.number);
     }, [this](const std::string& name) {
       return end.ask<std::optional<data::PeerIdentity>>(shared.toControl,
           [](DurableLogPort& port, std::string id) { return port.dataPeer(id); }, name);

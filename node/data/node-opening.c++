@@ -834,32 +834,55 @@ ObjectSizeHooks NodeGrant::sizeHooks(const NodeImage& source, ObjectSizeHooks ho
   hooks.cold = [grant, object, term, allowed, slot = std::move(slot), emptyPageSize](
       Database db, Term epoch) -> kj::Promise<DatabaseSize> {
     KJ_REQUIRE(db.object == object && epoch == term && allowed(), "unrelated cold database");
-    KJ_REQUIRE(!grant->needsLocalSize(db), "missing local recovery size");
-    std::optional<FacetName> facet;
-    if (db.number) {
-      // Resolve the exact parent/name pair again in the normal first-open
-      // gate. A colliding name or an unconfirmed deletion cannot count as
-      // an empty sibling.
-      auto response = co_await grant->objects.get(key(FacetKey{db, false}));
-      KJ_REQUIRE(allowed() && response.status == 200, "missing cold facet registration");
-      facet = decodeFacet(response.bytes, grant->node->peers.bucket().format);
-      KJ_REQUIRE(facet.has_value() && facet->parent < db.number, "invalid cold facet binding");
-    }
-    auto local = slot(db);
-    KJ_REQUIRE(bool(local) && allowed(), "missing local slot for cold database");
-    NodeOpen request{db, term, emptyPageSize, std::move(local), std::move(facet), {}};
-    auto measured = co_await grant->measureDatabase(std::move(request));
-    KJ_REQUIRE(allowed() && measured.cut.term <= term, "expired cold inventory");
-    // A cold suffix is already independently recoverable in the bucket.
-    // Owners with any local debt must have contributed their SizeHistory
-    // through hooks.local. Never substitute this measurement for one.
-    DatabaseSize size{db, term, measured.cut.start, measured.position.through,
-        measured.position.through ? measured.pageSize : emptyPageSize, measured.pageCount,
-        uint64_t(measured.pageSize) * measured.pageCount};
-    KJ_REQUIRE(size.charge().has_value(), "unverified cold database size");
-    co_return size;
+    co_return co_await grant->measureSize(std::move(db), term, slot, emptyPageSize, allowed);
   };
   return hooks;
+}
+
+// Remain on CONTROL for the registration, deletion decision and cut.
+// The LOG loop receives only the verified charge inputs for this slot.
+kj::Promise<DatabaseSize> NodeGrant::measureSibling(
+    std::shared_ptr<const WriterOpening> root, Database db) {
+  auto held = node->openings.at({shard.namespaceId, shard.number});
+  auto allowed = [&] {
+    auto it = held->writers.find({db.object.objectId, 0});
+    return live() && !held->draining && held->winner == root->winner && record == root->space &&
+        root->owns() && !root->admission.expired() && it != held->writers.end() &&
+        it->second->opening == root && held->cuts.owns(db, root->term());
+  };
+  KJ_REQUIRE(bool(root) && db.number && !root->db().number && root->db().object == db.object && allowed(),
+      "unrelated process size inventory");
+  co_return co_await measureSize(db, root->term(), [held](const Database& other) {
+    return std::make_shared<FirstRoot>(held, other);
+  }, 4096, allowed);
+}
+
+kj::Promise<DatabaseSize> NodeGrant::measureSize(Database db, Term term,
+    LocalSlot slot, uint32_t emptyPageSize, std::function<bool()> allowed) {
+  KJ_REQUIRE(!needsLocalSize(db), "missing local recovery size");
+  std::optional<FacetName> facet;
+  if (db.number) {
+    // Resolve the exact parent/name pair again in the normal first-open
+    // gate. A colliding name or an unconfirmed deletion cannot count as
+    // an empty sibling.
+    auto response = co_await objects.get(key(FacetKey{db, false}));
+    KJ_REQUIRE(allowed() && response.status == 200, "missing cold facet registration");
+    facet = decodeFacet(response.bytes, node->peers.bucket().format);
+    KJ_REQUIRE(facet.has_value() && facet->parent < db.number, "invalid cold facet binding");
+  }
+  auto local = slot(db);
+  KJ_REQUIRE(bool(local) && allowed(), "missing local slot for cold database");
+  NodeOpen request{db, term, emptyPageSize, std::move(local), std::move(facet), {}};
+  auto measured = co_await measureDatabase(std::move(request));
+  KJ_REQUIRE(allowed() && measured.cut.term <= term, "expired cold inventory");
+  // A cold suffix is already independently recoverable in the bucket.
+  // Owners with any local debt must have contributed their SizeHistory
+  // through hooks.local. Never substitute this measurement for one.
+  DatabaseSize size{db, term, measured.cut.start, measured.position.through,
+      measured.position.through ? measured.pageSize : emptyPageSize, measured.pageCount,
+      uint64_t(measured.pageSize) * measured.pageCount};
+  KJ_REQUIRE(size.charge().has_value(), "unverified cold database size");
+  co_return size;
 }
 
 kj::Promise<void> NodeGrant::openDatabase(NodeOpen request) {
