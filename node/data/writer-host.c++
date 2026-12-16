@@ -1,4 +1,5 @@
 #include "writer-host.h"
+#include "facet-registry-owner.h"
 #include "node-grant.h"
 #include "shard-state.h"
 #include "../durable-log-port.h"
@@ -13,19 +14,31 @@ bool WriterOpening::owns() const {
   return start.current() && !owner.expired() && !revocations->isRevoked(winner.shard, term());
 }
 
+WriterRoute WriterDispatch::route(const Database& db, Term term) const {
+  KJ_REQUIRE(dataEpoch && bool(db.number) == bool(facet), "missing or misplaced facet handle");
+  auto ref = makeRootStorageRef(db.object.namespaceId, db.object.objectId, dataEpoch);
+  WriterRoute result{durableHostName(ref.namespaceId, ref.objectId, dataEpoch), ref.uniqueKey, ref.storageId};
+  if (facet) {
+    KJ_REQUIRE(facet->database == db && facet->term == term && facet->local && facet->parent != facet->local &&
+        facet->binding && facet->binding->parent < db.number && bool(facet->parent) == bool(facet->binding->parent),
+        "foreign facet dispatch");
+    result.facet = facet->local;
+    result.parent = facet->parent;
+    result.name = facet->binding->name;
+  }
+  return result;
+}
+
 WriterRoute WriterOpening::route() const {
-  auto& object = db().object;
-  KJ_REQUIRE(process.dataEpoch && !db().number);
-  auto ref = makeRootStorageRef(object.namespaceId, object.objectId, process.dataEpoch);
-  return {durableHostName(ref.namespaceId, ref.objectId, ref.dataEpoch), ref.uniqueKey, ref.storageId};
+  return process.route(db(), term());
 }
 
 // Only the owner of a reserved, unpublished slot can replace its files.
 // The source is O8's private verified image. No name from the channel
 // participates in directory or filename selection.
-void WriterOpening::installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const {
+void WriterOpening::installImage(const std::filesystem::path& stack, const std::function<bool()>& held) const {
   auto live = [&] {
-    KJ_REQUIRE(held() && owns() && !admission.expired() && !served->load(), "expired root installation");
+    KJ_REQUIRE(held() && owns() && !admission.expired() && !served->load(), "expired database installation");
   };
   live();
   auto target = route();
@@ -36,10 +49,14 @@ void WriterOpening::installRoot(const std::filesystem::path& stack, const std::f
   auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
   auto objects = root->openSubdir(kj::Path({"do"}), mode);
   auto folder = objects->openSubdir(kj::Path({target.uniqueKey.c_str()}), mode);
-  auto file = [&](const char* suffix) { return kj::Path({kj::str(target.storageId.c_str(), ".sqlite", suffix)}); };
+  auto ref = makeRootStorageRef(db().object.namespaceId, db().object.objectId, process.dataEpoch);
+  auto file = [&](const char* suffix) {
+    auto name = ref.databasePath({}, target.facet, suffix).filename().string();
+    return kj::Path({name.c_str()});
+  };
   // An interrupted K2 write requires exclusive reconciliation with its
   // original ticket. A successful bucket replay does not release it.
-  KJ_REQUIRE(!folder->exists(file("-wal-pending")), "unsettled root WAL");
+  KJ_REQUIRE(!folder->exists(file("-wal-pending")), "unsettled database WAL");
   auto discardTail = [&] {
     live();
     for (auto suffix: {"-wal", "-shm", "-journal"}) folder->tryRemove(file(suffix));
@@ -54,7 +71,7 @@ void WriterOpening::installRoot(const std::filesystem::path& stack, const std::f
     for (uint64_t offset = 0; offset < size;) {
       live();
       auto part = buffer.first(std::min<uint64_t>(buffer.size(), size - offset));
-      KJ_REQUIRE(source->read(offset, part) == part.size(), "short verified root");
+      KJ_REQUIRE(source->read(offset, part) == part.size(), "short verified database");
       replacement->get().write(offset, part);
       offset += part.size();
     }
@@ -363,7 +380,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
   });
   co_await writer.prepare();
   KJ_REQUIRE(!child.draining && !child.ending, "process ended during registration");
-  co_await log.prepareWriterRoot(input);
+  co_await log.prepareWriterImage(input);
   KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
   auto& object = input->db().object;
   DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,

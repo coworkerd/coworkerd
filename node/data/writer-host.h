@@ -10,6 +10,7 @@ namespace coworkerd::data {
 
 class NamespaceRevocations;
 struct NodeControl;
+struct FacetHandle;
 
 kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
     uint64_t nodeEpoch, bool requireWriter);
@@ -24,6 +25,10 @@ struct WriterDispatch {
   uint64_t generation;
   uint64_t dataEpoch;
   UploadPolicy policy;
+  // Only the registry owner supplies the association between the durable
+  // database number and this process's local SQLite slot.
+  std::shared_ptr<const FacetHandle> facet = {};
+  WriterRoute route(const Database&, Term) const;
 };
 
 // The selected image owns an immutable fd. No LocalDatabase, NodeImage,
@@ -51,7 +56,7 @@ struct WriterOpening {
   Term term() const { return {WRITE_GENERATION, winner.number}; }
   bool owns() const;
   WriterRoute route() const;
-  void installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const;
+  void installImage(const std::filesystem::path& stack, const std::function<bool()>& held) const;
 };
 
 // All borrows into the account, the size history, O5 and its uploader

@@ -9,6 +9,7 @@
 #include "writer-admission.h"
 #include "writer-frames.h"
 #include "writer-host.h"
+#include "facet-registry-owner.h"
 #include "writer-channels.h"
 #include "shard-routes.h"
 #include "ox-write-probe.h"
@@ -121,6 +122,21 @@ struct Catalog final: catalog::TenantAccess {
     --n;
   }
 };
+
+void facetDispatch() {
+  Object object{scope.namespaceId, std::string(64, 'e')};
+  Term term{WRITE_GENERATION, 4};
+  WriterDispatch target{"durable", 7, 1, {}};
+  auto root = target.route({object, 0}, term);
+  KJ_REQUIRE(!root.facet && !root.parent && root.name.empty());
+  Database db{object, 41};
+  target.facet = std::make_shared<const FacetHandle>(FacetHandle{db, term, 3, 2, FacetName{27, "page"}});
+  auto child = target.route(db, term);
+  KJ_REQUIRE(child.objectName == root.objectName && child.uniqueKey == root.uniqueKey &&
+      child.storageId == root.storageId && child.facet == 3 && child.parent == 2 && child.name == "page");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route({object, 3}, term); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route(db, {WRITE_GENERATION, 5}); }) != kj::none);
+}
 
 void restoreAdmission(kj::WaitScope& wait) {
   Reader reader;
@@ -2584,7 +2600,10 @@ void nodePortTest(std::string_view mode) {
   }
   ObjectStore objects(config, network, timer);
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
-  if (!bucket) restoreAdmission(wait);
+  if (!bucket) {
+    facetDispatch();
+    restoreAdmission(wait);
+  }
   if (!bucket) probe::writerTimeouts(io, objects, expected);
   Reader namespaces;
   Catalog catalog;
