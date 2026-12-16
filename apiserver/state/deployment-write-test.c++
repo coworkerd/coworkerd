@@ -85,6 +85,37 @@ void suspended(kj::WaitScope& wait) {
   check(done.change && done.change->sequence == 1 && done.manifest.revision == 2, "lost held publication");
 }
 
+void deniedCreate(kj::WaitScope& wait) {
+  for (bool uncertainFirst: {false, true}) {
+    Rig r;
+    r.seed();
+    auto& o = r.o;
+    unsigned edits = 0;
+    auto write = r.registry.beginDeployment("a", [&](const Manifest& base) {
+      ++edits;
+      return update(base);
+    });
+    bool lost = uncertainFirst;
+    o.beforeCreate = [&](auto k) {
+      if (k != rev(2)) return;
+      auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("manifest create failed"));
+      if (std::exchange(lost, false)) markWriteOutcomeUnknown(error);
+      kj::throwFatalException(kj::mv(error));
+    };
+    if (uncertainFirst) receipt(failed(wait, write.publish()));
+    auto refused = failed(wait, write.publish());
+    check(isStorageFailure(refused) && !o.data.contains(rev(2)) && o.changes.empty() && edits == 1,
+        "a refused create published or recomputed");
+    if (uncertainFirst) receipt(refused);
+    else check(!isWriteOutcomeUnknown(refused) && !tenantWriteAttempt(refused) && !o.count("get " + rev(2)),
+        "first refusal invented an uncertain revision");
+    o.beforeCreate = {};
+    auto done = write.publish().wait(wait);
+    check(done.change && done.manifest.revision == 2 && edits == (uncertainFirst ? 1 : 2),
+        "resumed a refused proposal or replaced an uncertain one");
+  }
+}
+
 void uncertain(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -241,6 +272,7 @@ int main() try {
   kj::WaitScope wait(loop);
   positions(wait);
   suspended(wait);
+  deniedCreate(wait);
   uncertain(wait);
   late(wait);
   corrected(wait);

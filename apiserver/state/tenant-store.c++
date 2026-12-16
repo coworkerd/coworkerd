@@ -135,13 +135,21 @@ kj::Promise<Outcome> resolve(TenantStorage& storage, const Publication& attempt,
 }
 
 kj::Promise<Outcome> create(TenantStorage& storage, const ManifestKey& key,
-    const Publication& attempt, bool retry) {
+    std::optional<Publication>& attempt, bool retry) {
   std::optional<kj::Exception> lost;
   CreatedRevision result{};
   try {
-    result = co_await storage.createRevision(key, attempt.bytes);
+    result = co_await storage.createRevision(key, attempt->bytes);
   } catch (const kj::Exception& error) {
-    if (!retry && !isWriteOutcomeUnknown(error) && isWriteConflict(error)) co_return Outcome::CONFLICT;
+    // A known first refusal leaves nothing to confirm or resume. On a
+    // retry the same refusal says nothing about the original request.
+    if (!retry && !isWriteOutcomeUnknown(error)) {
+      if (isWriteConflict(error)) co_return Outcome::CONFLICT;
+      if (isStorageFailure(error)) {
+        attempt.reset();
+        throw;
+      }
+    }
     lost.emplace(error.clone());
   }
   if (result.created && result.definitelyRejected) {
@@ -152,7 +160,7 @@ kj::Promise<Outcome> create(TenantStorage& storage, const ManifestKey& key,
   // Only direct evidence about the first PUT can skip the position
   // check. The conflict path checks deletion before the next edit.
   if (result.definitelyRejected && !retry) co_return Outcome::CONFLICT;
-  auto resolved = co_await resolve(storage, attempt, result.created);
+  auto resolved = co_await resolve(storage, *attempt, result.created);
   if (resolved == Outcome::ABSENT) {
     if (!lost) lost.emplace(KJ_EXCEPTION(FAILED, "cannot resolve manifest create"));
     markWriteOutcomeUnknown(*lost);
@@ -791,7 +799,7 @@ kj::Promise<std::optional<CommitResult>> TenantStore::State::write(const std::st
     // before dispatch must not let a retry adopt someone else's bytes.
     // A previous uncertain PUT, however, survives even failed preparation.
     if (prepared) attempt = std::move(prepared);
-    auto outcome = co_await create(s.storage, key, *attempt, retry);
+    auto outcome = co_await create(s.storage, key, attempt, retry);
     if (outcome == Outcome::LATE) co_return LateRevision{key};
     if (outcome == Outcome::CONFIRMED) {
       attempt->confirmed = true;
