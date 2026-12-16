@@ -1,0 +1,177 @@
+#pragma once
+
+#include "ox-write-probe.h"
+#include "process-writers.h"
+#include "../root-objects.h"
+
+namespace coworkerd::data::probe {
+
+// Run the actual framing and admission loops. Only the disk completion
+// and deadline are under the test's control. There are no timer races.
+inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const state::Bucket& bucket) {
+  struct Disk final: OwnerIO {
+    kj::PromiseFulfillerPair<void> started = kj::newPromiseAndFulfiller<void>();
+    kj::PromiseFulfillerPair<void> landed = kj::newPromiseAndFulfiller<void>();
+    kj::PromiseFulfillerPair<void> expired = kj::newPromiseAndFulfiller<void>();
+    ~Disk() noexcept override = default;
+    uint64_t now = 1;
+    uint64_t recordBytes(const CommitFrames& data) const override { return data.frames.size(); }
+    uint64_t monotonicMs() const override { return now; }
+    kj::Promise<void> waitUntil(uint64_t until) override {
+      KJ_REQUIRE(until == 1000);
+      return kj::mv(expired.promise);
+    }
+    kj::Promise<void> flush(const Commit& row) override {
+      KJ_REQUIRE(row.number == 1);
+      started.fulfiller->fulfill();
+      return kj::mv(landed.promise);
+    }
+    bool openAndLeased(const TermRecord&) const override { return true; }
+    std::string oldPage(uint64_t, uint32_t) override { KJ_UNREACHABLE; }
+    kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
+    kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_UNREACHABLE; }
+    void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
+  };
+  struct Root {
+    Disk disk;
+    WriterRoute route;
+    std::shared_ptr<ShardOpenings> holder;
+    std::unique_ptr<OwnerStream> stream;
+    std::unique_ptr<GuardedWrite> guard;
+    uint64_t id;
+  };
+  auto& wait = io.waitScope;
+  auto& timer = io.provider->getTimer();
+  auto le = [](uint64_t v, unsigned bytes) {
+    std::string out;
+    for (unsigned i = 0; i < bytes; ++i) out.push_back(char(v >> (i * 8)));
+    return out;
+  };
+  auto text = [&](const std::string& s) { return le(s.size(), 2) + s; };
+  const Term term{WRITE_GENERATION, 1};
+  const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
+  constexpr uint64_t bytes = 512 + 24;
+  for (bool childFirst: {false, true}) {
+    auto budget = makeNodeUploadBudget(2 * bytes);
+    Root a, b;
+    ProcessWriters channel(123, 7);
+    auto pipe = kj::newTwoWayPipe();
+    auto running = channel.run(*pipe.ends[1], [] { return 1000; }).eagerlyEvaluate(nullptr);
+    auto send = [&](std::string data) {
+      auto body = le(data.size(), 4) + data;
+      timer.timeoutAfter(kj::SECONDS, pipe.ends[0]->write(kj::arrayPtr(body.data(), body.size()).asBytes())).wait(wait);
+    };
+    auto read = [&](std::string expected, size_t extra = 0) {
+      auto prefix = le(expected.size() + extra, 4) + expected;
+      std::string data(prefix.size() + extra, 0);
+      timer.timeoutAfter(kj::SECONDS, pipe.ends[0]->read(kj::arrayPtr(data.data(), data.size()).asBytes())).wait(wait);
+      KJ_REQUIRE(data.starts_with(prefix));
+    };
+    send(le(1, 1) + le(123, 4) + le(11, 8) + le(3, 4) + le(7, 8));
+    read(le(5, 1) + le(3, 4) + le(7, 8));
+    uint64_t index = 0;
+    auto action = [&](Root& root, uint8_t kind, std::string payload, uint8_t status = 0) {
+      auto cmd = le(++index, 8) + le(root.id + 10, 8) + le(kind, 1);
+      send(le(12, 1) + cmd + payload);
+      if (kind != 6) read(le(9, 1) + cmd + le(status, 1), kind == 1 ? 176 : 0);
+    };
+    auto attach = [&](Root& root, uint64_t id, Database base, std::string tenant) {
+      root.id = id;
+      auto& obj = base.object;
+      auto ref = makeRootStorageRef(obj.namespaceId, obj.objectId, 1);
+      auto& route = root.route;
+      route = {durableHostName(obj.namespaceId, obj.objectId, 1), ref.uniqueKey, ref.storageId};
+      FileKey cut{base, {File::CUT, 1, 1, term}};
+      TermRecord winner{{obj.namespaceId, 3}, 1, {"owner", 1}, "one", std::string(32, 'd'), "first", 1, {}, 0, {}, 0};
+      auto& holder = root.holder;
+      holder = std::make_shared<ShardOpenings>(winner.shard, 1024, term);
+      holder->answered(cut, term);
+      std::vector<ListedObject> listing{{key(cut)}};
+      auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(base, listing, {}));
+      RecoveredImage empty{{0, 0, 512, 0}, {512, {}}};
+      auto replay = std::make_shared<ReplayResult>(history, empty, ReplayFd{});
+      NodeImage image{replay, holder, cut.file, winner, bucket, [] { return true; }, [] { return true; }};
+      auto policy = writerPolicy({obj.namespaceId, tenant, state::NamespaceRegistration::CLASS, 1024, 1});
+      root.stream = std::make_unique<OwnerStream>(history, winner, std::nullopt, *holder, objects,
+          bucket, root.disk, *budget, defaultPendingLimits(1000), policy, PublicationHooks{}, empty, listing);
+      root.guard = std::make_unique<GuardedWrite>(history, cut, *holder, *root.stream, policy, wait, tenant, false);
+      image.ownsWriter = [&root](SizeHistory& h, OwnerLog& log) {
+        return &root.stream->sizes() == &h && &root.stream->owner() == &log;
+      };
+      channel.registerWriter(route, image, root.guard->writes, root.guard->history,
+          root.guard->sizes, root.stream->owner());
+      auto name = text(route.objectName);
+      auto storage = text(route.storageId) + le(0, 8) + text("");
+      action(root, 1, name + text(route.uniqueKey) + storage);
+      action(root, 3, {});
+      send(le(3, 1) + le(id, 8) + text(route.objectName + "/0") + name + storage + std::string(44, 0));
+      read(le(7, 1) + le(id, 8) + le(0, 1));
+      action(root, 4, le(id, 8) + le(0, 4));
+    };
+    attach(a, 21, db, "blue");
+    attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
+    auto attempt = [&](Root& r, uint64_t n) { return le(r.id, 8) + le(n, 8); };
+    auto offer = le(512, 4) + le(0, 4) + le(1, 4) + le(1, 4) + le(1, 4);
+    auto commit = [&](Root& r, uint64_t request) {
+      action(r, 5, attempt(r, 1) + offer);
+      action(r, 6, attempt(r, 1));
+      // SQLite big-endian checksum vector. One committed zero page.
+      auto be = [&](uint32_t n) {
+        auto value = le(n, 4);
+        return std::string(value.rbegin(), value.rend());
+      };
+      auto header = be(0x377f0683) + be(3007000) + be(512) + std::string(12, 0) + be(0x1604cad7) + be(0xbcdda490);
+      auto frame = be(1) + be(1) + std::string(8, 0) + be(0xee24d765) + be(0xf2c5e6da) + std::string(512, 0);
+      send(le(2, 1) + le(r.id, 8) + le(request, 8) + text(r.route.objectName + "/0") +
+          text(r.route.objectName) + text(r.route.storageId) + le(0, 8) + text("") +
+          le(1, 8) + le(0, 8) + le(512, 4) + le(1, 4) + le(1, 4) + le(1, 4) +
+          std::string(24, 0) + le(1, 1) + header + frame);
+      timer.timeoutAfter(kj::SECONDS, kj::mv(r.disk.started.promise)).wait(wait);
+    };
+    auto lost = [&](uint64_t id, uint64_t request, const WriterRoute& route) {
+      send(le(8, 1) + le(id, 8) + le(request, 8) + text(route.objectName + "/0") + le(42, 8));
+    };
+    auto ack = [&](uint64_t request, uint8_t status) { read(le(1, 1) + le(request, 8) + le(status, 1)); };
+    commit(a, 31);
+    lost(a.id, 31, b.route);
+    lost(a.id, 32, a.route);
+    lost(99, 31, a.route);
+    lost(b.id, 31, b.route);
+    KJ_REQUIRE(!running.poll(wait) && channel.attached(a.route, a.id) && channel.attached(b.route, b.id));
+    if (childFirst) {
+      lost(a.id, 31, a.route);
+    } else {
+      a.disk.now = 1000;
+      a.disk.expired.fulfiller->fulfill();
+      ack(31, 255);
+    }
+    commit(b, 32);
+    KJ_REQUIRE(channel.unconfirmed(a.route) && !channel.attached(a.route, a.id) &&
+        channel.attached(b.route, b.id) && !channel.unconfirmed(b.route));
+    b.disk.landed.fulfiller->fulfill();
+    ack(32, 0);
+    KJ_REQUIRE(a.stream->owner().pending().count == 1 && a.guard->history.writesPending() &&
+        !b.stream->owner().pending().count && !b.guard->history.writesPending() && !budget->reserve(db, term, 1));
+    a.disk.landed.fulfiller->fulfill();
+    if (childFirst) ack(31, 255);
+    lost(a.id, 31, a.route);
+    action(a, 9, le(a.id, 8) + le(1, 8) + le(512, 4) + le(1, 4) + std::string(16, 0), 1);
+    KJ_REQUIRE(!running.poll(wait) && channel.ready() && channel.attached(b.route, b.id));
+    auto rows = a.stream->owner().unuploaded(0, 2);
+    KJ_REQUIRE(rows.size() == 1 && rows.front().number == 1 &&
+        rows.front().payload.frames.size() == bytes && !budget->reserve(db, term, 1));
+    a.stream->owner().uploaded({db, {File::SMALL_LOG, 1, 1, term}});
+    KJ_REQUIRE(!budget->reserve(db, term, bytes + 1) && bool(budget->reserve(db, term, bytes)));
+    // New capacity cannot make the failed opening eligible again.
+    action(a, 5, attempt(a, 2) + le(512, 4) + le(1, 4) + le(1, 4) + le(2, 4) + le(1, 4), 1);
+    // The ACK on the socket need not have reached the child's session
+    // before its deadline. Only the matching delivery can report a loss.
+    lost(b.id, 31, b.route);
+    KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
+    lost(b.id, 32, b.route);
+    KJ_REQUIRE(!running.poll(wait) && channel.unconfirmed(b.route));
+    pipe.ends[0]->shutdownWrite();
+    kj::mv(running).wait(wait);
+  }
+}
+}  // namespace coworkerd::data::probe

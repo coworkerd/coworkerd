@@ -472,6 +472,12 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
     refusal.generationMustClose = true;
     return refusal;
   }
+  // Refuse this open while its old write settles. Rotating the shared
+  // process here would interrupt healthy objects on the same channel.
+  if (child.connection->unconfirmed(opening.route())) {
+    child.connection->close(opening.route());
+    return refusal;
+  }
   if (!writer.accepting()) return stale();
   if (writer.definition && *writer.definition != definition) {
     refusal.generationMustClose = true;

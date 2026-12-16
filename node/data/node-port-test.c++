@@ -11,6 +11,7 @@
 #include "writer-channels.h"
 #include "shard-routes.h"
 #include "ox-write-probe.h"
+#include "test-writer-timeouts.h"
 #include "test-owner-recovery.h"
 #include "bucket-members.h"
 #include "../alarm-schedule.h"
@@ -2266,6 +2267,7 @@ void nodePortTest(std::string_view mode) {
   }
   ObjectStore objects(config, network, timer);
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
+  if (!bucket) probe::writerTimeouts(io, objects, expected);
   Reader namespaces;
   Catalog catalog;
   auto registry = std::make_shared<NamespaceRevocations>();

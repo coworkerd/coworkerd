@@ -40,6 +40,7 @@ public:
   kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
   bool failed() const;
   bool available(const WriterRoute&) const;
+  bool unconfirmed(const WriterRoute&) const;
   bool attached(const WriterRoute&, uint64_t openId) const;
   // Ask just this root to close. A broken channel needs process exit.
   bool close(const WriterRoute&);
