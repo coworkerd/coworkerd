@@ -155,6 +155,7 @@ private:
   kj::Promise<void> fireAlarm(std::string key, uint64_t token);
   void unindexAlarm(const std::string&, AlarmState&);
   void indexAlarm(const std::string&, AlarmState&);
+  void discardEarlierAlarm(const std::string& key, uint64_t epoch);
   bool eraseAlarm(const std::string&);
   using AlarmBucketKey = std::pair<std::string, std::string>; // tenant, durable process
   void refreshAlarmBucket(const AlarmBucketKey&);

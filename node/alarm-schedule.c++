@@ -104,10 +104,21 @@ kj::Promise<void> AlarmSchedule::discoverAlarms() {
   }
 }
 
+// Changing partners can advance the term without moving this shard.
+// The previous SQL report (or an old delivery in flight) must not mask
+// the new OPEN's hint. Reopen under the new term and ask SQL again.
+void AlarmSchedule::discardEarlierAlarm(const std::string& key, uint64_t epoch) {
+  auto it = alarms.find(key);
+  if (it == alarms.end() || it->second.shardEpoch >= epoch) return;
+  if (!it->second.objectName.empty()) reportedAlarms.erase(it->second.objectName);
+  eraseAlarm(key);
+}
+
 void AlarmSchedule::adoptHint(const std::string& ns, const std::string& object, uint32_t shard,
     uint64_t epoch, const std::string& tenant, uint64_t at) {
   if (stopped || (alarmHeld && alarmHeld(ns, shard) != epoch)) return;
   const auto key = ns + "/" + object + "/0";
+  discardEarlierAlarm(key, epoch);
   auto found = alarms.find(key);
   if (found != alarms.end()) {
     if (!found->second.fromHint || found->second.firing) return;
@@ -167,9 +178,10 @@ kj::Promise<void> AlarmSchedule::run() {
 // the lease is renewed and the lines are kept. A hint beside the shard's epochs names each object's next alarm, so
 // the node that takes the shard over knows which objects to wake; the object's own database then decides.
 void AlarmSchedule::alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs) {
-  if (atUnixMs && alarmHeld && alarmHeld(object.namespaceId, object.shard) != object.shardEpoch) return;
+  if (alarmHeld && alarmHeld(object.namespaceId, object.shard) != object.shardEpoch) return;
   const auto objectName = durableHostName(object.namespaceId, object.objectId, object.dataEpoch);
   const auto key = object.namespaceId + "/" + object.objectId + "/" + std::to_string(facetId);
+  discardEarlierAlarm(key, object.shardEpoch);
   const auto found = reportedAlarms.find(objectName);
   const uint64_t previous = found == reportedAlarms.end() ? 0 : found->second;
   if (atUnixMs) reportedAlarms[objectName] = atUnixMs;

@@ -1061,6 +1061,21 @@ struct DurableLogChannelTest {
     complete(AlarmOutcome::CLEARED);
     schedule.alarmOpening(identity);
     KJ_REQUIRE(schedule.alarms.empty());
+
+    // Same owner, new partner set. A warm SQL result wins over a hint
+    // only in its own term. The new delivery must reopen the object.
+    schedule.alarmReported(identity, 0, wall + 50);
+    schedule.adoptHint("namespace", "hinted", 0, 7, "tenant", 0);
+    KJ_REQUIRE(!schedule.alarms.at(hintedKey).fromHint);
+    schedule.alarmHeld = [](const std::string&, uint32_t) { return uint64_t(8); };
+    schedule.adoptHint("namespace", "hinted", 0, 8, "tenant", 0);
+    schedule.alarmReported(identity, 0, 0);
+    flush();
+    const auto& wake = attempts.back().alarm;
+    KJ_REQUIRE(wake.objectId == "hinted" && wake.shardEpoch == 8 && !wake.dataEpoch &&
+        schedule.alarmFireIsCurrent(wake) && !schedule.reportedAlarms.contains(hintedName));
+    complete(AlarmOutcome::NOT_DUE);
+    KJ_REQUIRE(schedule.alarms.empty());
   }
 
   // What the schedule needs of the node may be there before the schedule is, or come later and in parts.
