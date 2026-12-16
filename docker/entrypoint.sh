@@ -36,11 +36,11 @@
 #                               node's identity, which the store's container puts into the store's filer (weed shell
 #                               s3.configure) at each of its starts and whenever the file appears or changes, so that
 #                               any of them can be withdrawn without a restart: it reads what a node reads (the
-#                               cluster's marker, the tenant index and the manifests, definitions and code, the members)
+#                               cluster's marker, the tenant records, manifests and code, the members)
 #                               and writes its own members/<id>/ and nodes/<id>/ prefixes, shared DO metadata and
 #                               alarm-wake/by-owner/* across owners (successor marker cleanup) -- never another node's
 #                               members/ or nodes/ prefix,
-#                               never cluster/, the code or the credentials index (SeaweedFS's prefix actions, bucket
+#                               never cluster/, tenant code or credentials (SeaweedFS's prefix actions, bucket
 #                               COWORKERD_STORAGE_BUCKET, default coworkerd)
 #                  apiserver/   deploy.json (the deploy identity), secrets-key.json, management-token, admin-credential;
 #                               the tool service mounts it too
@@ -63,9 +63,8 @@
 #   init         At every start of the cluster: the bucket and a self-check -- written by the deploy identity, read
 #                back by a node's identity (the first node's), unsigned requests refused, the contract the membership
 #                needs (create-if-absent, a listing's Date and LastModified, the clock) and that node identity's prefix
-#                policy, reported (coworkerd check storage); the cluster's marker cluster/format/1 and empty indexes in
-#                the bucket when there are none yet (coworkerd-apiserver tool init: nodes and the control plane refuse
-#                to start on a bucket without the marker). Retries until the store answers.
+#                policy, reported by coworkerd check storage. The setup tool keeps its proposal outside the bucket
+#                and verifies cluster/bucket before the nodes and control plane can start.
 #   apiserver    Start the control plane (coworkerd-apiserver), the API cowctl uses. With COWORKERD_CONFIG,
 #                that file; otherwise one written to $COWORKERD_STACK_DIR/control.json from
 #                  COWORKERD_STORAGE_ENDPOINT (required), COWORKERD_STORAGE_BUCKET,
@@ -282,23 +281,22 @@ secrets() {
       printf '[secrets] {"event":"node-removed","node":"%s","file":"storage/hotload/%s.remove.weed","inNodeIds":%s}\n' "$2" "$2" "$listed" ;;
     *) fail "secrets takes no argument, rotate-cluster-key add|promote|retire, add-node ID or remove-node ID" ;;
   esac
-  # The object store's identities. deploy writes everything; each node's identity has SeaweedFS's prefix actions
-  # (Action:bucket/prefix*, the prefix ending in '/' so that node-1's never covers node-10's): it reads what a node reads --
-  # the cluster's marker, the tenant index and the manifests (and lists them when a hint is missing), the definitions
-  # and the code, the members (and lists them: liveness, the suspects), the Durable Object shards (and lists their
-  # epochs) -- and reads, writes and lists only its own members/<id>/ and nodes/<id>/ (heartbeats, epochs, the drain
-  # marker, its suspects; its usage); it also writes the shards' epochs, release markers and owner hints
-  # (do/<namespace>/shards/<shard>/...): any node may take a shard over. It never reads the credentials index or writes
-  # another node's members/ or nodes/ prefixes, cluster/, tenants/ or the code. It lists and writes
-  # alarm-wake/by-owner/* across owners so a successor can remove predecessor markers; it never reads their bodies.
+  # A node reads the bucket markers, change stream, registrations, tenant
+  # manifests and code. Credentials and revocations stay with the control plane.
+  # Keep the slash after the node id so node-1 cannot write for node-10.
+  # Successors can write shard and object metadata across owners and remove
+  # alarm markers. They have no read grant for alarm marker bodies.
   node_actions() {
     local b=$bucket id=$1 action out="" prefix
     # nodes/*: a node reads and lists every node's Durable Object log, because it rebuilds an object from the
     # segments of whoever owned its shard before (nodes/<id>/wal/...); writing stays its own prefix.
-    for prefix in cluster/format cluster/tenants tenants definitions packages modules bundles members do nodes; do
+    for prefix in cluster/bucket cluster/format/1 cluster/format/do-root-1; do
+      out+="\"Read:$b/$prefix\","
+    done
+    for prefix in cluster/features cluster/changes cluster/retired-nodes tenant-ids namespaces hostnames tenants members do nodes; do
       out+="\"Read:$b/$prefix/*\","
     done
-    for prefix in members cluster/tenants tenants do nodes; do out+="\"List:$b/$prefix/*\","; done
+    for prefix in members cluster/features cluster/changes hostnames tenants do nodes; do out+="\"List:$b/$prefix/*\","; done
     for prefix in "members/$id" "nodes/$id"; do
       for action in Read Write List; do out+="\"$action:$b/$prefix/*\","; done
     done

@@ -101,7 +101,7 @@ const store = createServer(async (request, response) => {
   }
   const reader = request.headers.authorization?.startsWith(`AWS4-HMAC-SHA256 Credential=${readerCredentials.accessKey}/`) ||
     searchParams.get('X-Amz-Credential')?.startsWith(`${readerCredentials.accessKey}/`);
-  if (reader && (key === 'cluster/credentials/current' || (request.method === 'PUT' &&
+  if (reader && (key.startsWith('credentials/') || (request.method === 'PUT' &&
       ['members/node-1x/', 'nodes/node-1x/', 'cluster/'].some(prefix => key.startsWith(prefix))))) {
     request.resume();
     return reply(response, 403, s3Error('AccessDenied'));
@@ -158,9 +158,11 @@ const store = createServer(async (request, response) => {
     return reply(response, 204);
   }
   if (searchParams.has('list-type')) {
-    const prefix = searchParams.get('prefix');
-    const contents = [...objects.keys()].filter(key => key.startsWith(prefix)).map(key =>
-      `<Contents><Key>${key}</Key><LastModified>${new Date().toISOString()}</LastModified></Contents>`).join('');
+    const prefix = searchParams.get('prefix') ?? '';
+    const after = searchParams.get('start-after') ?? '';
+    const contents = [...objects.keys()].filter(key => key.startsWith(prefix) && byteOrder(key, after) > 0)
+      .sort(byteOrder).map(key => `<Contents><Key>${xml(key)}</Key><LastModified>${new Date().toISOString()}</LastModified>` +
+        `<Size>${Buffer.byteLength(objects.get(key))}</Size></Contents>`).join('');
     return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`);
   }
   // Fault case forces a missing read-back to exercise exhaustion even when a different writer succeeds.
@@ -175,7 +177,18 @@ const store = createServer(async (request, response) => {
     if (scenario === 'committed-503-read-back' && confirmationReads === 1)
       return reply(response, 503, s3Error('SlowDown'));
   }
-  return objects.has(key) ? reply(response, 200, objects.get(key)) : reply(response, 404);
+  if (!objects.has(key)) return reply(response, 404, s3Error('NoSuchKey'));
+  const bytes = Buffer.from(objects.get(key));
+  const tag = '"' + createHash('sha256').update(bytes).digest('hex') + '"';
+  response.setHeader('etag', tag);
+  response.setHeader('last-modified', new Date().toUTCString());
+  if (request.headers.range) {
+    assert.equal(request.headers['if-match'], tag);
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range);
+    response.setHeader('content-range', `bytes ${start}-${end}/${bytes.length}`);
+    return reply(response, 206, bytes.subarray(Number(start), Number(end) + 1));
+  }
+  return reply(response, 200, bytes);
 });
 
 const env = {
@@ -235,14 +248,15 @@ try {
         });
         assert.equal(httpFailures, 10);
         assert.deepEqual([...busyPuts.values()], [4, 4]);
-        assert.equal(objects.has('cluster/format/1'), false);
+        assert.equal(objects.has('cluster/bucket'), false);
       } else {
         const { stdout } = await init;
         const probe = readNativeProbeOutput(stdout);
         checkNativeProbe({ ...probe, mode: 'direct', endpointMatches: true, diagnosis: summarizeDirectProbe(probe.concurrency) });
         assert.equal(probe.init.attempts, 1);
         assert.match(stdout, /"format":"created"/);
-        assert.equal(objects.has('cluster/format/1'), true);
+        assert.equal(objects.has('cluster/bucket'), true);
+        assert.equal(objects.has('cluster/format/1'), false);
         assert.equal(httpFailures, 1);
         assert.deepEqual([...busyPuts.values()], [2]);
         const line = stdout.split('\n').find(line => line.startsWith('[init] {"contract":'));
@@ -296,6 +310,11 @@ try {
     const { concurrency } = contract;
     assert.equal(contract.ok, expectedErrors.length === 0);
     assert.equal(contract.policy.ok, true);
+    assert.equal(contract.clusterFormat.key, 'cluster/bucket');
+    assert.deepEqual(contract.policy.items.filter(x => x.key?.startsWith('credentials/')).map(x => [x.key, x.status]), [
+      ['credentials/default/0000000000000000', 403],
+      ['credentials/default/0000000000000000.revoked', 403],
+    ]);
     assert.deepEqual(contract.failedStages, expectedErrors.length ? ['concurrency'] : []);
     assert.equal(contract.conditionalPutAtomic, scenario !== 'non-atomic');
     assert.deepEqual(concurrency.errors, expectedErrors);

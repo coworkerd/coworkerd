@@ -88,7 +88,7 @@ function contract(results) {
     listing: { objects: 1, dateHeader: true, lastModified: true },
     clock: { skewMs: 446, minSkewMs: -56, maxSkewMs: 947, toleranceMs: 2000, ok: true },
     readIdentityLists: { prefix: 'members/', objects: 0, ok: true },
-    clusterFormat: { key: 'cluster/format/1', present: false, status: 404 },
+    clusterFormat: { key: 'cluster/bucket', present: false, status: 404 },
     policy: { checked: false, reason: 'COWORKERD_READ_NODE_ID names no node' },
     conditionalPutAtomic: true,
     concurrency: { conditionalPutAtomic: true, writers: 8, rounds: 20, roundsWithExactlyOneCreated: 20,
