@@ -975,7 +975,8 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   bool marker = line == "reopen-blocked";
   bool reopen = marker || line == "reopen";
   bool pair = line == "pair";
-  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance || reopen || pair);
+  bool split = line == "split";
+  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance || reopen || pair || split);
   const Database empty{{otherScope.namespaceId, db.object.objectId}, 0};
   DurableLog::ObjectIdentity red{otherScope.namespaceId, empty.object.objectId, "red", 1, 1, otherScope.number};
   std::unique_ptr<NodeGrant> other;
@@ -1290,11 +1291,18 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   auto restored = std::make_shared<ProbeSlot>();
   restored->term = term;
   auto restore = [&](NodeImage image, auto listing) -> kj::Promise<void> {
-    KJ_REQUIRE(image.image->history.plan().through == 2 && listing.size() == 1 &&
-        listing.front().key == key(logical->endpoint->key) && listing.front().etag == logical->endpoint->etag &&
-        listing.front().size == logical->endpoint->bytes &&
+    KJ_REQUIRE(image.image->history.plan().through == 2 && listing.size() == (split ? 2 : 1) &&
+        listing.back().key == key(logical->endpoint->key) && listing.back().etag == logical->endpoint->etag &&
+        listing.back().size == logical->endpoint->bytes &&
         image.image->history.boundary()->pageCount == logical->endpoint->pageCount &&
         image.image->history.checksum() == second->postChecksum);
+    if (split) {
+      KJ_REQUIRE(listing.front().key == key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}) &&
+          listing.back().key == key(FileKey{db, {File::SMALL_LOG, 2, 2, term}}) &&
+          listing.front().size <= DEFAULT_ENCODED_SMALL_LOG_LIMIT &&
+          listing.back().size <= DEFAULT_ENCODED_SMALL_LOG_LIMIT &&
+          listing.front().size + listing.back().size > DEFAULT_ENCODED_SMALL_LOG_LIMIT);
+    }
     auto copy = fs->getCurrent().openFile(kj::Path({"opened.sqlite"}), kj::WriteMode::CREATE);
     copy->writeAll(image.image->reader()->readAllBytes());
     copy->sync();

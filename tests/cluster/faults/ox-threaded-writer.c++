@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
     while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
   };
   timer.timeoutAfter(15 * kj::SECONDS, ready()).wait(io.waitScope);
-  bool drain = false, shared = reopen, pair = false;
+  bool drain = false, shared = reopen, pair = false, split = false;
   if (argc == 3) {
     // The process is ready, but the node has not yet dispatched an
     // invocation. This private fixture delivers it on stdin.
@@ -36,7 +36,8 @@ int main(int argc, char** argv) {
     std::getline(std::cin, event);
     drain = event == "run-close";
     pair = event == "run-pair";
-    if (!reopen) shared = pair || event == "run-shared";
+    split = event == "run-split";
+    if (!reopen) shared = pair || split || event == "run-shared";
     KJ_REQUIRE((reopen ? event == "read" : drain || shared || event == "run"));
   }
   DurableStorage storage(shared ? fs->getCurrent().openSubdir(kj::Path({"ox-stack", "do"}), kj::WriteMode::MODIFY)
@@ -92,9 +93,23 @@ int main(int argc, char** argv) {
     auto sum = coworkerd::data::kernelChecksum(shipper.snapshot());
     std::cout << "confirmed " << number << ' ' << sum << std::endl;
   };
-  writer.database->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
-  publish(1);
-  writer.database->run("INSERT INTO proof VALUES(42,randomblob(150000))");
+  if (split) {
+    // Each transaction adds 40 MiB on distinct pages. The random
+    // payloads defeat compression without one oversized SQL value.
+    for (int value: {20, 22}) {
+      writer.database->run("BEGIN");
+      if (value == 20) writer.database->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
+      for (unsigned i = 0; i < 40; ++i) {
+        writer.database->run("INSERT INTO proof VALUES(?, randomblob(1048576))", i ? 0 : value);
+      }
+      writer.database->run("COMMIT");
+      if (value == 20) publish(1);
+    }
+  } else {
+    writer.database->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
+    publish(1);
+    writer.database->run("INSERT INTO proof VALUES(42,randomblob(150000))");
+  }
   publish(2);
   KJ_REQUIRE(writer.database->run("SELECT SUM(value) FROM proof").getInt(0) == 42);
   shipper.onCheckpointAsked();

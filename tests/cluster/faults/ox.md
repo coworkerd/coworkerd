@@ -623,6 +623,15 @@ OPEN, locator and cut per namespace, and only one small log, for blue.
 Release red while blue still holds its grant. Replay blue and check the
 second checksum and SQL row as above.
 
+For the default 68 MiB request limit set `writerSockets.process.splitLogs`
+to true and write `run-split` and a newline on dispatch. Use a fresh stack
+shared by the port and child without a second tenant, rotation callbacks
+or a replacement child. Each of two SQLite transactions adds forty rows
+of one MiB of random bytes. Check two confirmations and two single-commit
+files. Each fits the limit and their combined size exceeds it. Independent
+replay must agree with the child's final checksum. Check SQLite integrity
+and require 80 rows, the sum 42 and 83886080 bytes of payload.
+
 For a graceful rotation write `run-close` instead. Add
 `waitForCheckpoint()` to collect both confirmations and the subsequent
 `checkpointed` line. CONTROL resumes at this point and returns the

@@ -292,13 +292,6 @@ struct WriterHost::Writer final: OwnerIO {
     };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
     auto& base = first.image->recovered.database;
-    if (base.through) {
-      PublicationPoint point{{first.db(), first.term(), base.through, base.pageSize, base.pageCount}, base.checksum};
-      hooks.point = [point](uint64_t through) {
-        KJ_REQUIRE(through == point.image.through, "missing live publication position");
-        return point;
-      };
-    }
     if (base.pageCount) preimage = first.image->reader();
     stream = std::make_shared<OwnerStream>(first.image->history, first.winner, std::nullopt,
         *cuts, objects(), first.start.expected, *this, *host.budget,

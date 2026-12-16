@@ -424,7 +424,9 @@ export async function oxFirstTerm(binary, keys, {
   if (closeWriter) assert.equal(typeof processWriter.releaseExit, 'function');
   if (processWriter?.namespaceClose) assert.ok(closeWriter);
   const reopen = processWriter?.reopen;
+  const split = processWriter?.splitLogs === true;
   const pair = processWriter?.twoTenants === true;
+  if (split) assert.ok(logWriter && !closeWriter && !reopen && !pair, 'split the live writer alone');
   if (pair) assert.ok(logWriter && !closeWriter && !reopen, 'two tenants share one active generation');
   if (reopen) {
     assert.ok(logWriter && !closeWriter && Number.isInteger(reopen.fd) &&
@@ -474,7 +476,8 @@ export async function oxFirstTerm(binary, keys, {
         await processWriter.waitForReady();
         introduced = true;
         child.stdin.write(reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
-          processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' : pair ? 'pair\n' : 'ready\n');
+          processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' :
+          pair ? 'pair\n' : split ? 'split\n' : 'ready\n');
         continue;
       }
       if (line.startsWith('ox-second ')) {
@@ -652,8 +655,9 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'cut', ...database, term: '2', first: start, last: start,
         previousCut: { generation: 1, term: '1' } });
     }
-    expected.push({ kind: 'cut', ...database, last: '1', previousCut: null },
-      { kind: 'small-log', ...database, last: '2' });
+    expected.push({ kind: 'cut', ...database, last: '1', previousCut: null });
+    if (split) expected.push({ kind: 'small-log', ...database, last: '1' });
+    expected.push({ kind: 'small-log', ...database, first: split ? '2' : '1', last: '2' });
   }
   assert.equal(authority.length, expected.length, 'unexpected data keys after first term attempt');
   for (const entry of expected) {
