@@ -16,10 +16,12 @@ const policy = `export default { fetch(request, env) {
 
 // Follow the exact publication even when the version is already visible via
 // the API. Confirmation does not imply that the tenant is resident.
-async function confirm(cluster, tenant, { change }) {
+async function confirm(cluster, tenant, { change, revision, workerId }) {
+  assert.match(revision, /^[1-9][0-9]*$/);
   const { writer, sequence } = change;
   assert.match(writer, /^[0-9a-f]{16}$/);
   assert.match(sequence, /^[1-9][0-9]{0,19}$/);
+  assert.ok(BigInt(sequence) < 2n ** 64n, 'writer sequence overflow');
   const path = tenant.path + '/deployment?' + new URLSearchParams({ writer, sequence });
   const deadline = performance.now() + 30_000;
   for (;;) {
@@ -29,6 +31,7 @@ async function confirm(cluster, tenant, { change }) {
     assert.ok(performance.now() < deadline, 'deployment confirmation timed out');
     if (result.complete === true) {
       assert.deepEqual(result, { confirmed: 1, unconfirmed: 0, complete: true });
+      console.log('Confirmed change', { target: workerId ?? tenant.name, revision, writer, sequence });
       return;
     }
     assert.equal(result.complete, false);
