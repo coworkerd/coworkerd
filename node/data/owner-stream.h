@@ -1,6 +1,7 @@
 #pragma once
 
 #include "owner-registration.h"
+#include "owner-maintenance.h"
 #include "owner-delivery.h"
 #include "object-size.h"
 #include "open-boundary.h"
@@ -31,7 +32,8 @@ public:
           if (files) coverage.push_back({file, previous});
         }),
         writer(image.database(), {WRITE_GENERATION, record.number}, policy, *store, source,
-            ltx::codec(), bucketReadRules(), ltx::checksums()) {
+            ltx::codec(), bucketReadRules(), ltx::checksums()),
+        maintenance(source, writer, policy, [this] { return saveCoverage(); }) {
     const auto& position = recovered.database;
     KJ_REQUIRE(position.through == image.plan().through && image.checksum() == position.checksum,
         "different recovered history");
@@ -74,8 +76,13 @@ public:
         registered.matches(through, checksum);
   }
 
+  OwnerMaintenance& startMaintenance(kj::Timer& timer, OwnerMaintenance::Report report) {
+    return maintenance.start(timer, std::move(report));
+  }
+
   void stop() {
     stopped = true;
+    maintenance.stop();
     log.stopConfirming();
   }
 
@@ -83,9 +90,13 @@ public:
   // commits. Observe completion only after contiguous coverage reaches
   // this range's end, even when an earlier PUT reply was lost.
   kj::Promise<void> publish(FileKey file, OpenObserve observe = {}) {
-    KJ_REQUIRE(!stopped && !publishing, "overlapping or fenced owner upload");
-    publishing = true;
-    KJ_DEFER(publishing = false);
+    return maintenance.exclusive([this, file = std::move(file), observe = std::move(observe)] {
+      return publishRange(file, observe);
+    });
+  }
+
+private:
+  kj::Promise<void> publishRange(const FileKey& file, const OpenObserve& observe) {
     co_await saveCoverage();
     const auto& range = file.file;
     KJ_REQUIRE(range.kind == File::SMALL_LOG && range.start && range.start <= range.end &&
@@ -99,6 +110,7 @@ public:
     if (observe) co_await observe({"small-log-after", key(file), {}, 0, 0, range.end});
   }
 
+public:
   // A stopped log can still receive a settlement for a live grant.
   // Resample its endpoint on retry. An empty page is insufficient while
   // an admission, registration, flush or scheduled upload is outstanding.
@@ -106,6 +118,7 @@ public:
     KJ_REQUIRE(stopped && !publishing, "owner upload still active");
     publishing = true;
     KJ_DEFER(publishing = false);
+    co_await maintenance.join();
     co_await saveCoverage();
     auto last = history.current().through;
     co_await source.drain(writer, last);
@@ -121,6 +134,11 @@ private:
   // A request can split. Retain each exact accepted key across cancellation
   // and disk failures, even if the log has already freed the frames.
   kj::Promise<void> saveCoverage() {
+    // The small-log path can run during a snapshot. Only the first
+    // callback writes receipts. It also consumes any appended meanwhile.
+    if (saving) co_return;
+    saving = true;
+    KJ_DEFER(saving = false);
     while (!coverage.empty()) {
       co_await files(coverage.front());
       coverage.pop_front();
@@ -138,7 +156,7 @@ private:
         uint64_t(base.pageSize) * base.pageCount};
   }
 
-  bool stopped = false, publishing = false;
+  bool stopped = false, publishing = false, saving = false;
   WriteOwnerFile files;
   std::deque<OwnerCoverage> coverage;
   SizeHistory history;
@@ -147,6 +165,7 @@ private:
   OwnerLog log;
   OwnerPublication source;
   Uploader writer;
+  OwnerMaintenance maintenance;
 };
 
 }  // namespace coworkerd::data

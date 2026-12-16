@@ -713,6 +713,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   // Each prefix is cumulative. The tail includes confirmed entries until
   // the uploader verifies them. A pending flush is never uploadable.
   uint64_t bucket, confirmed, local;
+  uint64_t lastWriteMs = io.monotonicMs();
   uint64_t flushed;
   // A store answer can end past the flushed prefix. A snapshot includes
   // the unlogged tail (§11). Each later flush through this end settles.
@@ -1025,6 +1026,7 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
     throw std::invalid_argument("only the root database can set an alarm");
   }
   auto delta = changes(frames, s.cache, s.sums);
+  auto written = s.io.monotonicMs();
   auto checksum = postChecksum(s.cache, s.checksum, delta, s.sums);
   auto n = s.last() + 1;
   auto commit = std::make_shared<const Commit>(Commit{
@@ -1042,6 +1044,7 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   cache.resize(delta.count);
   for (auto [page, value] : delta.pages) cache[page - 1] = value;
   s.checksum = checksum;
+  s.lastWriteMs = written;
 
   // From here on, a timeout means possibly written. A client retry must
   // be idempotent. Neither the local operation nor replication belongs to
@@ -1098,6 +1101,11 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos, ResumeReason 
   if (through < s.bucket) s.notify(name, peer, true);
   peer.sent = cursor;
   s.send(name, peer, peer.retries);
+}
+
+OwnerLog::Publication OwnerLog::publication() const {
+  auto& s = *state;
+  return {s.local, s.confirmed, s.lastWriteMs, uint64_t{s.cache.pageSize} * s.cache.checksums.size()};
 }
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {

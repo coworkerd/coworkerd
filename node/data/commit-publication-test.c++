@@ -207,6 +207,59 @@ void rolling(kj::WaitScope& wait) {
   expect(installed, "never changed policy");
 }
 
+void jointInventory(kj::WaitScope& wait) {
+  enum Case { FIT, PARTIAL, RETAINED, LATE, DEBT };
+  for (auto mode: {FIT, PARTIAL, RETAINED, LATE, DEBT}) {
+    uint64_t revision = 1;
+    bool fenced = false, stopped = false, drained = false, installed = false;
+    bool debt = mode == DEBT;
+    auto late = kj::newPromiseAndFulfiller<void>();
+    auto scan = kj::newPromiseAndFulfiller<void>();
+    auto next = [] { return PublicationPolicy(ltxBlockEncoder({3, 0}, 696)); };
+    PublicationPath owners{
+      [](PublicationSwitch::Check check) -> kj::Promise<bool> { return check(600, 512, 536, false); },
+      [&] { fenced = true; },
+      [&] { expect(stopped, "owner settled before partner stop"); return kj::READY_NOW; },
+      [&] { drained = true; return kj::READY_NOW; },
+      [&] { return drained; }};
+    PublicationPath partners{
+      [&](PublicationSwitch::Check check) -> kj::Promise<bool> {
+        // The original reservation can exceed the current body size.
+        bool fits = check(mode == RETAINED ? 901 : 600, 512, 536, false);
+        expect(fits == (mode != RETAINED), "lost original partner reservation");
+        co_await scan.promise;
+        co_return mode != PARTIAL;
+      },
+      [&] { stopped = true; },
+      [&]() -> kj::Promise<void> {
+        if (!drained) co_await late.promise;
+      },
+      [] { return kj::READY_NOW; },
+      [&] { return !debt; }};
+    NodePublicationSwitch node([&] { return revision; }, std::move(owners), std::move(partners),
+        [&](PublicationPolicy, uint64_t limit) { installed = limit == 900; });
+    auto change = node.change(next(), 900);
+    expect(!change.poll(wait) && !installed && !fenced, "changed during partner inventory");
+    expect(kj::runCatchingExceptions([&] { node.change(next(), 900).wait(wait); }) != kj::none,
+        "accepted overlapping encoder change");
+    if (mode == LATE || mode == DEBT) ++revision;
+    scan.fulfiller->fulfill();
+    if (mode != FIT) {
+      expect(!change.poll(wait) && fenced && stopped && !drained, "missed joint publication fence");
+      late.fulfiller->fulfill();
+    }
+    if (debt) {
+      expect(kj::runCatchingExceptions([&] { change.wait(wait); }) != kj::none && !installed,
+          "installed with partner debt");
+      // A retry still owes the fence. A second scan would see no new admissions.
+      debt = false;
+      change = node.change(next(), 900);
+    }
+    change.wait(wait);
+    expect(installed && drained == (mode != FIT), "wrong joint publication decision");
+  }
+}
+
 void allWriters() {
   constexpr uint64_t wal = 4096 + 24;
   CommitEncoder larger{request + 1, [](uint32_t, uint64_t) -> std::optional<uint64_t> { return request + 1; }};
@@ -240,6 +293,7 @@ int main() {
   sharedLimit();
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  jointInventory(wait);
   switching(wait);
   rolling(wait);
 }

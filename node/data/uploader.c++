@@ -1076,10 +1076,10 @@ struct Uploader::State {
     co_await sweep();
   }
 
-  bool snapshot(File& target, Staged& output, SnapshotEnd mode) {
+  bool snapshot(File& target, Staged& output, SnapshotEnd mode, const UploadSource::Snapshot& pinned) {
     bool read = false;
     bool due = true;
-    source.snapshot(db, [&](ltx::Header h, const ltx::Pages& pages) {
+    pinned([&](ltx::Header h, const ltx::Pages& pages) {
       KJ_REQUIRE(!read && h.first == 1 && h.preChecksum == 0 && h.last >= target.end &&
           (mode == SnapshotEnd::AT_LEAST || h.last == target.end) && h.pageSize >= 512 &&
           h.pageSize <= 65536 && (h.pageSize & (h.pageSize - 1)) == 0, "wrong snapshot transaction");
@@ -1169,6 +1169,11 @@ void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& pla
   }
 }
 
+bool Uploader::active(const MultipartCandidate& candidate) const {
+  auto& s = *state;
+  return candidate.key.database == s.db && s.compacting && s.pending(fileName(candidate.key.file)) == candidate.id;
+}
+
 kj::Promise<void> Uploader::expire() {
   auto& s = *state;
   std::string keyMarker, idMarker;
@@ -1181,9 +1186,8 @@ kj::Promise<void> Uploader::expire() {
       const auto& file = candidate.key.file;
       if (candidate.key.database != s.db || file.term > s.term ||
           (file.kind != File::MERGED_LOG && file.kind != File::SNAPSHOT) ||
-          candidate.id.empty() || !s.source.abandoned(candidate)) continue;
+          candidate.id.empty() || active(candidate) || !s.source.abandoned(candidate)) continue;
       auto name = fileName(file);
-      if (s.compacting && s.pending(name) == candidate.id) continue;
       s.checkLease();
       bool aborted = co_await s.store.abort(candidate.key, candidate.id);
       if (!aborted) co_await s.store.probe(candidate.key);
@@ -1236,7 +1240,13 @@ kj::Promise<void> Uploader::State::compact(
   Staged output;
   if (file.file.kind == File::SNAPSHOT) {
     KJ_REQUIRE(inputs.empty(), "snapshot does not take log inputs");
-    if (!snapshot(file.file, output, mode)) co_return;
+    auto pinned = co_await source.prepareSnapshot(db, file.file.end);
+    if (!pinned) {
+      KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
+      co_return;
+    }
+    checkWrite();
+    if (!snapshot(file.file, output, mode, pinned)) co_return;
   } else {
     KJ_REQUIRE(file.file.start - 1 <= plan.through, "merge would leave a gap");
     co_await merge(file.file, inputs, output);
@@ -1256,15 +1266,41 @@ kj::Promise<void> Uploader::State::compact(
   co_await sweep();
 }
 
-kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written) {
+kj::Promise<void> Uploader::sweep() {
+  KJ_REQUIRE(!state->compacting, "overlapping directory sweep");
+  return state->sweepOpening();
+}
+
+bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written) const {
+  auto& s = *state;
+  if (s.paused || s.deleted) return false;
+  if (s.openingSweep && !s.compacting) return true;
+  auto st = s.measure(bytes, committed, written);
+  return (s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st)) != UploadAction::NONE;
+}
+
+kj::Promise<void> Uploader::uploadDue(uint64_t committed, std::optional<uint64_t> scheduledAt) {
+  auto& s = *state;
+  if (s.uploading || committed <= s.plan.through || !s.canAppend()) co_return;
+  auto now = s.source.monotonicMs();
+  if (now - std::min(now, s.lastUpload) < s.policy.intervalMs) co_return;
+  auto before = s.plan.through;
+  FileKey key{s.db, {File::SMALL_LOG, before + 1, committed, s.term}};
+  co_await upload(std::move(key), {});
+  // Measure successive timer intervals from dispatch. Otherwise a
+  // slower term lookup this time can suppress the entire next interval.
+  if (scheduledAt && s.plan.through > before) s.lastUpload = std::min(*scheduledAt, s.lastUpload);
+}
+
+kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written,
+    std::optional<uint64_t> scheduledAt) {
   auto& s = *state;
   auto st = s.measure(databaseBytes, committed, written);
   // At capacity, shrink the published prefix before admitting more logs.
   auto next = [&] { return s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st); };
   if (next() == UploadAction::SMALL_LOG) {
     if (s.uploading) co_return;
-    FileKey key{s.db, {File::SMALL_LOG, s.plan.through + 1, committed, s.term}};
-    co_await upload(std::move(key), {});
+    co_await uploadDue(committed, scheduledAt);
     st = s.measure(databaseBytes, committed, written);
   }
   if (s.openingSweep && !s.compacting && !s.paused && !s.deleted && next() != UploadAction::SNAPSHOT) {

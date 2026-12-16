@@ -32,6 +32,9 @@ struct PublicationHooks {
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
   std::function<bool(const MultipartCandidate&)> abandoned;
+  // Pin a confirmed position at or after the request. The actual read
+  // transaction may start later. Return an empty visitor to defer.
+  std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
 };
 
 // One source per open owner log. The holder, log and local I/O outlive
@@ -80,6 +83,10 @@ public:
   }
 
   uint64_t monotonicMs() const override { return io.monotonicMs(); }
+  OwnerLog::Publication publication() const { return log.publication(); }
+  bool ready() const { return prefixInBucket(db, term, through); }
+  bool cleanupEnabled() const { return bool(hooks.abandoned); }
+  kj::Promise<bool> current() { return latest(term); }
   bool cutAnswered(const Database& scope, Term epoch) const override {
     return opened && scope == db && leaseValid(term) && holder.cutAnswered(db, epoch);
   }
@@ -122,7 +129,28 @@ public:
   void snapshot(const Database& scope,
       const std::function<void(const ltx::Header&, const ltx::Pages&)>& visit) override {
     KJ_REQUIRE(prefixInBucket(scope, term, through), "snapshot before registration");
+    KJ_REQUIRE(bool(hooks.snapshot), "no snapshot provider");
     hooks.snapshot(visit);
+  }
+  kj::Promise<Snapshot> prepareSnapshot(const Database& scope, uint64_t minimum) override {
+    KJ_REQUIRE(scope == db && ready(), "snapshot outside open owner");
+    if (!hooks.point) co_return Snapshot{};
+    auto position = publication().confirmed;
+    if (position < minimum) co_return Snapshot{};
+    Snapshot pinned = hooks.snapshot;
+    if (hooks.prepareSnapshot) pinned = co_await hooks.prepareSnapshot(position);
+    if (!pinned) co_return Snapshot{};
+    co_return [this, position, pinned = std::move(pinned)](const Visit& visit) {
+      KJ_REQUIRE(ready(), "lost owner during snapshot preparation");
+      pinned([&](const ltx::Header& header, const ltx::Pages& pages) {
+        KJ_REQUIRE(header.last >= position && header.last <= publication().confirmed,
+            "unconfirmed snapshot position");
+        auto image = point(db, header.last).image;
+        KJ_REQUIRE(header.pageCount == image.pageCount &&
+            header.pageSize == image.pageSize, "different pinned snapshot");
+        visit(header, pages);
+      });
+    };
   }
   bool leaseValid(Term epoch) const override {
     return epoch == term && holder.owns(db, epoch) && io.openAndLeased(record);
@@ -164,7 +192,7 @@ public:
     through = f.end;
   }
   bool abandoned(const MultipartCandidate& candidate) const override {
-    return candidate.key.database == db && leaseValid(term) && hooks.abandoned(candidate);
+    return candidate.key.database == db && leaseValid(term) && hooks.abandoned && hooks.abandoned(candidate);
   }
 
 private:
@@ -187,6 +215,7 @@ private:
 
   bool registered() const {
     if (!name) return true;
+    if (!hooks.registration) return false;
     auto proof = hooks.registration();
     return proof && proof->database == db && proof->term == term && proof->name == *name;
   }

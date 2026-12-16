@@ -80,6 +80,33 @@ struct Store final: HintStore {
   }
 };
 
+void liveCallbacks(kj::WaitScope& wait) {
+  Store store;
+  auto calls = std::make_shared<PartnerPublications>();
+  auto hint = kj::newPromiseAndFulfiller<void>();
+  auto create = kj::newPromiseAndFulfiller<void>();
+  auto access = store.access();
+  access.publications = calls;
+  access.check = [&] { return kj::mv(hint.promise); };
+  PartnerPublication<Store> root(store.reads, store, db, shard, term, 3, access);
+  auto facet = file;
+  facet.database.number = 4;
+  store.facet = key(FacetKey{facet.database, true});
+  access.check = [&] { ++store.checks; return kj::mv(create.promise); };
+  PartnerPublication<Store> child(store.reads, store, facet.database, shard, term, 3, access);
+  auto a = root.ensureHint(due);
+  auto b = child.createSmallLog(facet, "wal");
+  auto joined = calls->join();
+  KJ_REQUIRE(!joined.poll(wait) && !calls->idle(), "missing partner publication");
+  create.fulfiller->fulfill();
+  b.wait(wait);
+  KJ_REQUIRE(!joined.poll(wait) && !calls->idle() && store.creates == 1, "missed partner hint");
+  hint.fulfiller->fulfill();
+  a.wait(wait);
+  joined.wait(wait);
+  KJ_REQUIRE(calls->idle() && store.hints == 1);
+}
+
 void boundaries(kj::WaitScope& wait) {
   Store store;
   using Writer = PartnerPublication<Store>;
@@ -287,6 +314,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   boundaries(wait);
+  liveCallbacks(wait);
   authority(wait);
   deletedFacet(wait);
   overlapping(wait);

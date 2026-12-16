@@ -36,6 +36,37 @@ private:
   std::map<std::string, Group> pending;
 };
 
+// Shared by the short-lived writers of a single LocalPartner. Stop new
+// admissions and settle disk work at the service before awaiting this
+// barrier. Idle callbacks alone say nothing about retained journal debt.
+class PartnerPublications {
+public:
+  bool idle() const { return active == 0; }
+  kj::Promise<void> join() {
+    while (active) {
+      if (!waiting) {
+        auto done = kj::newPromiseAndFulfiller<void>();
+        signal = kj::mv(done.fulfiller);
+        waiting.emplace(kj::mv(done.promise).fork());
+      }
+      co_await waiting->addBranch();
+    }
+  }
+
+private:
+  template <class> friend class PartnerPublication;
+  size_t active = 0;
+  kj::Own<kj::PromiseFulfiller<void>> signal;
+  std::optional<kj::ForkedPromise<void>> waiting;
+  void finish() {
+    if (!--active && waiting) {
+      signal->fulfill();
+      waiting.reset();
+      signal = nullptr;
+    }
+  }
+};
+
 // One stream under the partner's original node registration. Publication
 // can outlive the owner and its term. The caller supplies the checked
 // bucket, shared revocations and namespace registration for this stream.
@@ -48,6 +79,7 @@ public:
     // Synchronous decisions on the serving loop, including after a wait.
     std::function<bool()> registered;
     std::function<PartnerNamespace()> placement;
+    std::shared_ptr<PartnerPublications> publications = {};
   };
 
   PartnerPublication(PartnerFacetReads<Objects>& marks, HintStore& hints, Database db, Shard shard,
@@ -66,6 +98,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(PartnerPublication);
 
   kj::Promise<void> ensureHint(AlarmHint hint) {
+    auto pending = track();
     KJ_REQUIRE(!db.number && hint.commit && hint == due(hint.commit), "wrong partner alarm hint");
     auto through = hint.commit;
     ready.reset();
@@ -78,6 +111,7 @@ public:
   }
 
   kj::Promise<void> createSmallLog(FileKey file, std::string bytes) {
+    auto pending = track();
     const auto& range = file.file;
     KJ_REQUIRE(file.database == db && range.kind == File::SMALL_LOG && range.term == term &&
         range.start && range.end >= range.start && !range.previousCut && !bytes.empty() &&
@@ -128,6 +162,12 @@ private:
   Access access;
   uint32_t count;
   std::optional<uint64_t> ready;
+
+  auto track() {
+    auto& calls = access.publications;
+    if (calls) ++calls->active;
+    return kj::defer([calls] { if (calls) calls->finish(); });
+  }
 
   AlarmHint due(uint64_t through) const { return {shard, db.object.objectId, term, through, 0}; }
   void live() const {
