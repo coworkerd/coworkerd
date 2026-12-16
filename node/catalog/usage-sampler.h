@@ -21,6 +21,15 @@ public:
   kj::Promise<void> sample();
 
 private:
+  friend class UsageDriver;
+  // The management view holds only this process's observations for the
+  // current and previous hours. It never supplies a writer baseline.
+  void charge(const std::string&, const std::string&, UsageCounts);
+  void observed(const std::string&, const std::string&, UsageCounts);
+  std::string currentHour();
+  std::string hoursJson() const;
+  std::map<std::string, std::map<std::string, std::optional<UsageCounts>>> hours;
+  std::string previousHour;
   TenantAccounting& ledger;
   TenantUsage::Sources sources;
   const kj::MonotonicClock& clock;

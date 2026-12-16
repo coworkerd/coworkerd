@@ -1,4 +1,4 @@
-#include "usage-sampler.h"
+#include "usage-driver.h"
 #include "../worker-history.h"
 
 #include <kj/debug.h>
@@ -24,6 +24,7 @@ struct Store final: AccountingSource {
   std::map<UsageId, HourlyRow> rows;
   std::vector<UsageId> expired;
   std::string bound;
+  std::function<kj::Promise<bool>(const HourlyRow&)> send;
   kj::Promise<std::optional<UsagePage>> page(UsageQuery q, std::string) override {
     UsagePage page;
     auto it = rows.find({*q.node, q.firstHour, q.tenant});
@@ -32,6 +33,7 @@ struct Store final: AccountingSource {
   }
   bool confirmsLegacy(const UsageId&, const UsageCounts&) const override { KJ_UNREACHABLE; }
   kj::Promise<bool> replace(HourlyRow row) override {
+    if (send && !(co_await send(row))) co_return false;
     rows[row.id] = row;
     co_return true;
   }
@@ -55,14 +57,15 @@ struct Node {
   Counters cpu, isolates;
   std::string answer = R"({"tenants":{}})";
   kj::Promise<void>* gate = nullptr;
-  UsageSampler sampler{ledger, {
-    [&] { return std::exchange(cpu, {}); },
-    [&] { return isolates; },
-    [&]() -> kj::Promise<std::string> {
-      if (gate) co_await *std::exchange(gate, nullptr);
-      co_return answer;
-    }
-  }, timer, [&] { return now; }};
+  TenantUsage::Sources sources() {
+    return {[&] { return std::exchange(cpu, {}); },
+        [&] { return isolates; },
+        [&]() -> kj::Promise<std::string> {
+          if (gate) co_await *std::exchange(gate, nullptr);
+          co_return answer;
+        }};
+  }
+  UsageSampler sampler{ledger, sources(), timer, [&] { return now; }};
 
   void flush(kj::WaitScope& wait) {
     for (auto& id: ledger.flushBatch(10)) check(ledger.flush(id).wait(wait), "usage flush failed");
@@ -197,6 +200,206 @@ void sealed(kj::WaitScope& wait) {
       "late sample was lost, written or moved");
 }
 
+struct Writer {
+  Node node;
+  std::vector<uint64_t> sweeps;
+  bool failSweep = false;
+  TenantAccounting& ledger() { return node.ledger; }
+  kj::Promise<void> sweep(uint64_t now) {
+    sweeps.push_back(now);
+    KJ_REQUIRE(!std::exchange(failSweep, false), "sweep unavailable");
+    check((co_await node.ledger.beginSweep(now)).has_value(), "no seal");
+  }
+  UsageDriver driver{*this, {200, 1, 100}, node.sources(), node.timer, [&] { return node.now; }};
+  void advance(kj::WaitScope& wait, kj::Promise<void>& loop, unsigned ms) {
+    node.timer.advanceTo(node.timer.now() + ms * kj::MILLISECONDS);
+    check(!loop.poll(wait), "usage ended the daemon join");
+  }
+};
+
+void oneClock(kj::WaitScope& wait) {
+  Writer w;
+  auto& node = w.node;
+  UsageDriver driver(w, {200, 1, 100}, node.sources(), node.timer,
+      [now = boundary - 1]() mutable { return now++; });
+  auto loop = driver.run();
+  w.advance(wait, loop, 0);
+  driver.request("site");
+  driver.flushNow().wait(wait);
+  check(w.sweeps == std::vector{boundary - 1} && node.store.rows.contains({"n", next, "site"}),
+      "sampler and writer used different clocks");
+}
+
+void schedule(kj::WaitScope& wait) {
+  Writer w;
+  auto& n = w.node;
+  auto& driver = w.driver;
+  auto loop = driver.run();
+  w.advance(wait, loop, 0);
+  check(w.sweeps == std::vector{n.now} && !n.ledger.dirtyCount(), "startup sweep");
+  driver.request("site");
+  n.cpu = {{"site", 1500000}};
+  w.advance(wait, loop, 99);
+  check(!n.cpu.empty() && n.store.rows.empty(), "early sample or write");
+  w.advance(wait, loop, 1);
+  check(n.cpu.empty() && n.store.rows.empty(), "wrong sample interval");
+  n.now = boundary;
+  w.failSweep = true;
+  w.advance(wait, loop, 100);
+  auto row = n.store.rows.at({"n", first, "site"});
+  check(row.counts.cpuMs == 1.5 && row.counts.requests == 1 && w.sweeps.size() == 2 &&
+      driver.json().find(R"("pruneFailures":1)") != std::string::npos, "failed sweep blocked another row");
+  driver.egress("site", 9);
+  w.advance(wait, loop, 200);
+  check(w.sweeps.size() == 3 && w.sweeps.back() == boundary &&
+      n.store.rows.at({"n", next, "site"}).counts.egressBytes == 9, "sweep not retried");
+  auto status = driver.json();
+  check(status.find(R"("retentionHours":1)") != status.npos && status.find(first) != status.npos &&
+      status.find(next) != status.npos && status.find(R"("egressBytes":9)") != status.npos &&
+      driver.memoryJson().find("site") == status.npos, "bad usage diagnostics");
+  n.now = boundary - 1;
+  w.advance(wait, loop, 200);
+  check(w.sweeps.size() == 3, "rolled back sweep clock");
+  n.now = boundary + 3600001;
+  w.advance(wait, loop, 200);
+  check(w.sweeps.size() == 4 && driver.json().find(first) == status.npos, "old diagnostic hour retained");
+  driver.flushNow().wait(wait);
+  w.advance(wait, loop, 300);
+}
+
+void drain(kj::WaitScope& wait) {
+  Writer w;
+  auto& n = w.node;
+  auto& driver = w.driver;
+  auto loop = driver.run();
+  w.advance(wait, loop, 0);
+  driver.request("site");
+  auto put = kj::newPromiseAndFulfiller<void>();
+  std::vector<HourlyRow> attempted;
+  n.store.send = [&](const HourlyRow& row) -> kj::Promise<bool> {
+    attempted.push_back(row);
+    if (attempted.size() == 1) {
+      co_await put.promise;
+      co_return false;
+    }
+    co_return true;
+  };
+  w.advance(wait, loop, 200);
+  check(attempted.size() == 1 && attempted.front().counts.requests == 1, "missing first attempt");
+  // The log query and the PUT can both be outstanding at shutdown.
+  auto log = kj::newPromiseAndFulfiller<void>();
+  n.gate = &log.promise;
+  n.answer = R"({"epoch":"10","tenants":{"site":{"keptLines":2}}})";
+  driver.egress("site", 17);
+  w.advance(wait, loop, 100);
+  check(!n.gate, "slow writer blocked sampling");
+  n.cpu = {{"site", 2000000}};
+  auto closing = driver.flushNow();
+  check(!closing.poll(wait) && !n.cpu.empty(), "last sample overlapped the periodic sample");
+  driver.request("site");
+  driver.egress("site", 1);
+  log.fulfiller->fulfill();
+  check(!closing.poll(wait) && attempted.size() == 1 && !n.cpu.empty(), "drain abandoned a live write");
+  put.fulfiller->fulfill();
+  auto result = closing.wait(wait);
+  check(attempted.size() == 3 && attempted[1].revision == 1 && !attempted[1].counts.egressBytes &&
+      attempted[2].revision == 2 && result.find(R"("unwrittenRows":0)") != result.npos,
+      "drain lost the sample behind a frozen replacement");
+  auto total = n.store.rows.at({"n", first, "site"}).counts;
+  check(total.requests == 1 && total.egressBytes == 17 && total.cpuMs == 2 && total.logLines == 2,
+      "wrong final counts");
+  auto last = driver.json();
+  w.advance(wait, loop, 500);
+  check(driver.json() == last && attempted.size() == 3, "driver started again after drain");
+}
+
+void cancelledDrain(kj::WaitScope& wait) {
+  Writer w;
+  auto& n = w.node;
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  n.gate = &gate.promise;
+  n.cpu = {{"site", 1000000}};
+  {
+    auto first = w.driver.flushNow();
+    check(!first.poll(wait) && !n.gate && n.cpu.empty(), "missing final sample");
+  }
+  n.cpu = {{"site", 9000000}};
+  auto second = w.driver.flushNow();
+  check(!second.poll(wait) && !n.cpu.empty(), "cancelled waiter replaced the final sample");
+  gate.fulfiller->fulfill();
+  auto result = second.wait(wait);
+  check(w.driver.flushNow().wait(wait) == result && n.store.rows.at({"n", first, "site"}).counts.cpuMs == 1,
+      "cancelled drain lost or repeated work");
+}
+
+void lost(kj::WaitScope& wait) {
+  Writer w;
+  auto loop = w.driver.run();
+  w.advance(wait, loop, 0);
+  for (auto name: {"one", "two"}) w.driver.request(name);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  int attempts = 0;
+  w.node.store.send = [&](const HourlyRow&) -> kj::Promise<bool> {
+    if (!attempts++) co_await gate.promise;
+    co_return false;
+  };
+  w.advance(wait, loop, 200);
+  check(attempts == 1, "missing in-flight write");
+  w.driver.stop();
+  w.node.cpu = {{"one", 1000000}};
+  auto drain = w.driver.flushNow();
+  check(!drain.poll(wait), "released writer with a pending request");
+  gate.fulfiller->fulfill();
+  auto result = drain.wait(wait);
+  w.advance(wait, loop, 300);
+  check(!w.node.cpu.empty() && attempts == 1 && w.node.ledger.dirtyCount() == 2 &&
+      result.find(R"("stopped":true)") != result.npos,
+      "continued after identity loss");
+}
+
+void diagnostics(kj::WaitScope& wait) {
+  Writer w;
+  auto& node = w.node;
+  auto& driver = w.driver;
+  driver.egress("site", UINT64_MAX);
+  node.answer = R"({"epoch":"3","tenants":{"site":{"keptLines":9}}})";
+  auto loop = driver.run();
+  w.advance(wait, loop, 0);
+  w.advance(wait, loop, 100);
+  auto status = driver.json();
+  check(status.find(R"("logLines":9)") != status.npos &&
+      status.find(R"("egressBytes":18446744073709551615)") != status.npos, "rounded usage diagnostics");
+  w.advance(wait, loop, 100);
+  driver.egress("site", 1);
+  check(driver.json().find(R"("site":null)") != status.npos &&
+      node.store.rows.at({"n", first, "site"}).counts.egressBytes == UINT64_MAX && node.ledger.dirtyCount() == 1,
+      "diagnostic overflow affected publication");
+  node.answer = R"({"epoch":"2","tenants":{}})";
+  w.advance(wait, loop, 100);
+  check(driver.memoryJson().find(R"("lastKept":{"entries":0})") != status.npos, "old drainer cursors retained");
+  node.now = boundary + 7200000;
+  driver.request("another");
+  check(driver.json().find(first) == status.npos, "old process counts survived a clock jump");
+  driver.stop();
+  driver.flushNow().wait(wait);
+}
+
+void batches(kj::WaitScope& wait) {
+  Writer w;
+  for (unsigned i = 0; i < 1001; ++i) w.driver.request("t" + std::to_string(i));
+  w.node.answer = "invalid";
+  unsigned failed = 0;
+  w.node.store.send = [&](const HourlyRow& row) -> kj::Promise<bool> {
+    if (row.id.tenant != "t0") co_return true;
+    ++failed;
+    KJ_FAIL_REQUIRE("no storage");
+  };
+  auto result = w.driver.flushNow().wait(wait);
+  check(failed == 1 && w.node.store.rows.size() == 1000 && w.node.ledger.dirtyCount() == 1 &&
+      result.find(R"("sampled":false)") != result.npos && result.find(R"("unwrittenRows":1)") != result.npos &&
+      result.find(R"("flushFailures":1)") != result.npos, "failed row or sampler blocked the rest of the pass");
+}
+
 }  // namespace
 
 int main() {
@@ -206,4 +409,11 @@ int main() {
   history(wait);
   failures(wait);
   sealed(wait);
+  oneClock(wait);
+  schedule(wait);
+  drain(wait);
+  cancelledDrain(wait);
+  lost(wait);
+  diagnostics(wait);
+  batches(wait);
 }
