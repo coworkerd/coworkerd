@@ -1,4 +1,5 @@
 #include "bucket-restore.h"
+#include "bucket-maintenance.h"
 #include "bucket-test-support.h"
 
 namespace {
@@ -47,6 +48,58 @@ struct Complete final: data::RestoreCopy {
       int64_t) override { KJ_UNREACHABLE; }
 };
 
+void sweepSource(kj::WaitScope& wait, Rig& r, const data::RestoreCall& call, Complete& copy) {
+  struct Reports {
+    void reportMissing(std::string, std::string, std::string, CodeKey) { KJ_UNREACHABLE; }
+    void reportDeleted(std::string, std::string) { KJ_UNREACHABLE; }
+    void reportUnreferenced(CodeKey, uint64_t) { KJ_UNREACHABLE; }
+  } reports;
+  BucketMaintenance maintenance(r.names, reports, 500);
+  auto& o = r.o;
+  auto sweep = [&] {
+    std::string cursor;
+    do {
+      cursor = maintenance.jobs.sweep("a", cursor, 100).wait(wait);
+    } while (!cursor.empty());
+  };
+
+  // The source is now unmapped and empty. Its old mapping and the last
+  // outstanding reservation still protect it until pruning.
+  auto head = o.revision(5);
+  head.databases.erase("db");
+  o.data.erase(prefix + "data");
+  o.uploads.clear();
+  o.date = 101000;
+  head.revision = 6;
+  o.seed(head);
+  sweep();
+  head.revision = 7;
+  o.seed(head);
+  sweep();
+  check(o.data.contains(reg) && !o.data.contains(mark) && maintenance.retainedReferences(db).wait(wait),
+      "swept a retained source");
+  maintenance.jobs.prune("a", 2).wait(wait);
+  check(!o.data.contains(rev(4)) && !o.data.contains(rev(5)) && !maintenance.retainedReferences(db).wait(wait),
+      "receipt kept the source live");
+
+  auto retry = [&] {
+    o.events.clear();
+    BucketRestore service(r.names.tenants, r.names, {});
+    check(data::restore(service, copy, service, r.names, call, {}).wait(wait) == copy.target &&
+        copy.grants == 2 && !o.data.contains(rev(8)), "receipt did not return the original destination");
+    for (const auto& name: {reg, mark})
+      check(!o.count("get " + name) && !o.count("head " + name), "receipt looked up the source namespace");
+    check(!o.count("list " + prefix), "receipt searched source data");
+  };
+  retry();
+  sweep();
+  check(o.data.contains(reg) && o.data.contains(mark), "receipt blocked the orphan mark");
+  retry();
+  r.registry.sweepNamespaceMarks(10, 20, 30).wait(wait);
+  check(!o.data.contains(reg) && !o.data.contains(mark), "source did not retire");
+  retry();
+}
+
 void copies(kj::WaitScope& wait) {
   Rig r;
   r.seed();
@@ -89,6 +142,7 @@ void copies(kj::WaitScope& wait) {
       one.grants == 2 && !restart.o.data.contains(rev(6)) &&
       restart.o.data.at(directory) == encodeCurrentHint(CurrentHint::TENANT, 5) &&
       restart.o.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 5, "unpublished surviving receipt");
+  sweepSource(wait, r, x, one);
 }
 
 void seed(Rig& r) {
