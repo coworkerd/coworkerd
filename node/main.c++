@@ -5466,6 +5466,7 @@ public:
     // Keep the original pin without retaining the Worker source for the life of the socket.
     if (pin) managedPin = *pin;
     managedFacet = facet;
+    managedDatabase = durableLog->socketFacetDatabase(durableObject, nodeEpoch, processId, generation, facet);
     registry.accountReceive(*outer);
     innerBroken = true;
     innerWriter.reset();
@@ -5722,6 +5723,7 @@ public:
     return false;
   }
   uint32_t facetId() const { return managedFacet; }
+  uint32_t facetDatabase() const { return managedDatabase; }
   const FacetStarts* parkedFacetStarts() const { return facetStarts.get(); }
   void park(uint64_t generation, ManagedSocket::Snapshot snapshot, std::shared_ptr<FacetStarts> starts) {
     managed->parkOpen(managedOwner, generation, std::move(snapshot));
@@ -6265,7 +6267,7 @@ private:
   std::optional<Writer> innerWriter;
   std::optional<ManagedSocket> managed;
   std::shared_ptr<FacetStarts> facetStarts;
-  uint32_t managedFacet = 0;
+  uint32_t managedFacet = 0, managedDatabase = 0;
   ManagedSocket::Owner managedOwner{};
   DurableSocketDispatch dispatchManaged;
   std::shared_ptr<ManagedInput> managedInput;
@@ -15901,7 +15903,7 @@ int run(Launch launch) {
           for (auto* candidate : server.webSockets().managedObject(news.object.namespaceId, news.object.objectId)) {
             auto& relay = static_cast<WebSocketRelay&>(*candidate);
             if (!relay.belongsTo(news.object)) continue;
-            if (news.deletedFacets.contains(relay.facetId())) relay.goAway("facet-deleted");
+            if (news.deletedFacets.contains(relay.facetDatabase())) relay.goAway("facet-deleted");
             else if (news.reset) relay.actorReset(*news.reset);
           }
         }

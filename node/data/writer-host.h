@@ -29,6 +29,7 @@ struct WriterDispatch {
   // database number and this process's local SQLite slot.
   std::shared_ptr<const FacetHandle> facet = {};
   WriterRoute route(const Database&, Term) const;
+  std::optional<uint32_t> socketFacet(const std::string& process, uint64_t gen, uint32_t slot) const;
 };
 
 // The selected image owns an immutable fd. No LocalDatabase, NodeImage,

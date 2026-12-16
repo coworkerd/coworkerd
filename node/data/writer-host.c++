@@ -15,6 +15,11 @@ bool WriterOpening::owns() const {
   return start.current() && !owner.expired() && !revocations->isRevoked(winner.shard, term());
 }
 
+std::optional<uint32_t> WriterDispatch::socketFacet(const std::string& process, uint64_t gen, uint32_t slot) const {
+  if (!facet || !slot || facet->local != slot || generation != gen || processId != process) return {};
+  return facet->database.number;
+}
+
 WriterRoute WriterDispatch::route(const Database& db, Term term) const {
   KJ_REQUIRE(dataEpoch && bool(db.number) == bool(facet), "missing or misplaced facet handle");
   auto ref = makeRootStorageRef(db.object.namespaceId, db.object.objectId, dataEpoch);
@@ -124,9 +129,6 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<Writer> parent;
   std::shared_ptr<ObjectSize> sizes;
   std::unique_ptr<FacetTree<ObjectStore>> tree;  // Root only, on LOG.
-  // A managed socket names the child's local slot. Keep that slot
-  // through writer detach until the corresponding permanent deletion.
-  std::map<uint32_t, uint32_t> deletingSlots;
   bool selecting = false;
   std::unique_ptr<OwnerWrites> writes;
   WriteCheck skippedGrant;
@@ -206,10 +208,6 @@ struct WriterHost::Writer final: OwnerIO {
       KJ_REQUIRE(writer->parent == source && writer->opening->process.facet == handle && writer->accepting(),
           "unrelated facet installation");
       cuts->attachFacet(*writer->cuts, handle->database, handle->term);
-      // A refused clear can leave detached writers available for reopen.
-      std::erase_if(deletingSlots, [&](const auto& entry) {
-        return entry.first == handle->database.number || entry.second == handle->local;
-      });
     };
     h.stop = [this](std::span<const Database> victims, FacetHooks::Detached detached) -> kj::Promise<void> {
       // The child has stopped its local SQLite connections before asking
@@ -229,7 +227,6 @@ struct WriterHost::Writer final: OwnerIO {
           input->detached->store(true, std::memory_order_release);
         }
         detached(*it);
-        deletingSlots[it->number] = input->process.facet->local;
         co_await host.stopFacet(input);
         host.forget(input);
         KJ_REQUIRE(!host.streams.contains(databasePrefix(*it)), "unsettled facet writer");
@@ -246,12 +243,10 @@ struct WriterHost::Writer final: OwnerIO {
       auto answer = co_await host.log.ownerFiles(job);
       KJ_REQUIRE(accepting() && answer, "expired facet settlement");
       job->verify(*answer);
-      if (auto slot = deletingSlots.find(db.number); slot != deletingSlots.end()) {
-        if (host.log.facetDeletedHook) {
-          host.log.facetDeletedHook({db.object.namespaceId, db.object.objectId, first.space.tenantId,
-              first.process.dataEpoch, first.winner.number, first.winner.shard.number}, slot->second);
-        }
-        deletingSlots.erase(slot);
+      // A parked socket can outlive every local slot in this tree.
+      if (host.log.facetDeletedHook) {
+        host.log.facetDeletedHook({db.object.namespaceId, db.object.objectId, first.space.tenantId,
+            first.process.dataEpoch, first.winner.number, first.winner.shard.number}, db.number);
       }
     };
     return h;

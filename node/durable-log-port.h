@@ -145,6 +145,11 @@ public:
   std::optional<data::PeerIdentity> dataPeer(const std::string& node) const;
   void refreshDataPeers();
 
+  // Resolve a local slot once at socket admission. The socket retains
+  // the resulting deletion identity across parking and writer turnover.
+  uint32_t socketFacetDatabase(const DurableLog::ObjectIdentity&, uint64_t nodeEpoch,
+      const std::string& process, uint64_t generation, uint32_t slot) const;
+
   // ---- The objects ----
   // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
   // in that turn what only the node knows; everything else is judged by the log once more when the process opens the

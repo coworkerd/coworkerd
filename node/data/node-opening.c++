@@ -1301,3 +1301,28 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
 }
 
 }  // namespace coworkerd::data
+
+namespace coworkerd {
+
+uint32_t DurableLogPort::socketFacetDatabase(const DurableLog::ObjectIdentity& object, uint64_t nodeEpoch,
+    const std::string& process, uint64_t generation, uint32_t slot) const {
+  if (!slot || !writerChannels) return slot;
+  data::Shard shard{object.namespaceId, object.shard};
+  KJ_REQUIRE(object.shardEpoch && dataControl->heldTerm(shard) == object.shardEpoch, "expired socket shard");
+  auto& writers = dataControl->openings.at({object.namespaceId, object.shard})->writers;
+  for (auto it = writers.lower_bound({object.objectId, 1});
+       it != writers.end() && it->first.first == object.objectId; ++it) {
+    auto& input = *it->second->opening;
+    auto number = input.process.socketFacet(process, generation, slot);
+    if (!number) continue;
+    KJ_REQUIRE(*number == it->first.second && input.process.dataEpoch == object.dataEpoch &&
+        input.start.local.nodeEpoch == nodeEpoch && input.space.tenantId == object.tenant &&
+        input.winner.number == object.shardEpoch && input.owns() && !input.admission.expired() &&
+        input.served->load(std::memory_order_acquire) && !input.detached->load(std::memory_order_acquire),
+        "expired socket facet");
+    return *number;
+  }
+  KJ_FAIL_REQUIRE("unregistered socket facet");
+}
+
+}  // namespace coworkerd

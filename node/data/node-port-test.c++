@@ -136,6 +136,9 @@ void facetDispatch() {
   Database db{object, 41};
   target.facet = std::make_shared<const FacetHandle>(FacetHandle{db, term, 3, 2, FacetName{27, "page"}});
   auto child = target.route(db, term);
+  KJ_REQUIRE(target.socketFacet("durable", 7, 3) == 41);
+  KJ_REQUIRE(!target.socketFacet("durable", 7, 41) && !target.socketFacet("durable", 8, 3) &&
+      !target.socketFacet("other", 7, 3));
   KJ_REQUIRE(child.objectName == root.objectName && child.uniqueKey == root.uniqueKey &&
       child.storageId == root.storageId && child.facet == 3 && child.parent == 2 && child.name == "page");
   KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route({object, 3}, term); }) != kj::none);
