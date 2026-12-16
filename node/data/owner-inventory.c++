@@ -89,17 +89,20 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
 // Startup imports just the debt and terminal fences. A frozen handover
 // also needs journals for fully published streams, including evicted
 // databases. Walk the same files and validate the same suffix in both.
+enum class Scan { STARTUP, HANDOVER };
+
 template <typename Select, typename Visit>
-void scan(const std::filesystem::path& stack, bool required, Select select, Visit visit) {
+void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit visit) {
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
   auto path = kj::Path({"owner-records"});
   if (!root->exists(path)) {
-    KJ_REQUIRE(!required, "missing owner index");
+    KJ_REQUIRE(mode == Scan::STARTUP, "missing owner index");
     return;
   }
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
   struct Group {
     bool journal = false;
+    uint64_t trimThrough = 0;
     std::vector<uint64_t> numbers;
   };
   std::map<std::string, Group> groups;
@@ -122,6 +125,7 @@ void scan(const std::filesystem::path& stack, bool required, Select select, Visi
     KJ_REQUIRE(group.journal, "owner record without its recovery journal");
     auto saved = identify(*directory, stem);
     if (!select(saved)) continue;
+    group.trimThrough = saved.published;
     // Returning from a durable deletion restores the fence even if
     // cleanup already removed all local records.
     if (saved.settled) {
@@ -131,6 +135,7 @@ void scan(const std::filesystem::path& stack, bool required, Select select, Visi
       // The settlement cannot supply its own admission bound. Keep
       // possible exposure and independent publication evidence separate.
       auto through = std::max(saved.exposed, saved.published);
+      if (saved.settled == through) group.trimThrough = through;
       visit(OwnerInventory::Retained{std::move(saved), {}, {}}, through);
       continue;
     }
@@ -139,7 +144,7 @@ void scan(const std::filesystem::path& stack, bool required, Select select, Visi
     OwnerInventory::Retained retained{saved, {}, {}};
     std::optional<uint64_t> prior;
     for (auto n: group.numbers) {
-      if (n <= saved.published) continue;  // interrupted trim
+      if (n <= saved.published) continue;
       // The serialized writer may have installed one record before
       // syncing its watermark. A second unaccounted write is impossible.
       KJ_REQUIRE(saved.registered && n == through + 1 && through <= std::max(saved.published, saved.exposed),
@@ -155,13 +160,31 @@ void scan(const std::filesystem::path& stack, bool required, Select select, Visi
     KJ_REQUIRE(through >= saved.exposed, "missing exposed owner tail");
     visit(std::move(retained), through);
   }
+
+  // Only startup has exclusive access to all streams. A stop can leave
+  // the journal rename visible before the directory sync, or any subset
+  // of its covered records still on disk. Finish the sync first, then
+  // remove only names found in this scan. Keep the journal for handover.
+  if (mode == Scan::STARTUP) {
+    directory->sync();
+    bool removed = false;
+    for (auto& [stem, group]: groups) {
+      for (auto n: group.numbers) {
+        if (n <= group.trimThrough) {
+          directory->remove(kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit")));
+          removed = true;
+        }
+      }
+    }
+    if (removed) directory->sync();
+  }
 }
 
 }  // namespace
 
 OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
   OwnerInventory result;
-  scan(stack, false, [](const OwnerEvidence&) { return true; }, [&](Retained stream, uint64_t) {
+  scan(stack, Scan::STARTUP, [](const OwnerEvidence&) { return true; }, [&](Retained stream, uint64_t) {
     if (stream.evidence.settled || !stream.bytes.empty()) result.streams.push_back(std::move(stream));
   });
   return result;
@@ -179,7 +202,7 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
         shardOf(saved.database.object.objectId, space.shards) == shard.number;
   };
   bool found = false;
-  scan(stack, true, selected, [&](const OwnerInventory::Retained& stream, uint64_t through) {
+  scan(stack, Scan::HANDOVER, selected, [&](const OwnerInventory::Retained& stream, uint64_t through) {
     auto& saved = stream.evidence;
     KJ_REQUIRE(!stream.shard || *stream.shard == shard.number, "misplaced owner suffix");
     KJ_REQUIRE(saved.registered && (!saved.settled || saved.settled == through),

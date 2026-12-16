@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <variant>
 
@@ -502,6 +503,55 @@ void unwritten(const kj::Directory& stack, const std::filesystem::path& path) {
   reject([&] { freeze(); });
 }
 
+void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  for (unsigned step = 0; step < 3; ++step) {
+    Term epoch{term.generation, term.number + step};
+    pid_t pid;
+    KJ_SYSCALL(pid = fork());
+    if (!pid) {
+      try {
+        RecoveryJournal journal(*dir, root, epoch);
+        journal.registered(space);
+        OwnerFiles files(*dir, root, epoch, shard);
+        for (uint64_t n = 1; n <= 3; ++n) {
+          files.append({root, shard, epoch, n, n - 1, n, {0, 512, std::string(536, 'a')}});
+        }
+        if (step == 2) {
+          journal.settle(3, DeletionBasis::NAMESPACE);
+        } else {
+          if (step == 1) files.published({root, {File::SMALL_LOG, 1, 1, epoch}}, 0);
+          journal.published({root, {File::SMALL_LOG, 1, 2, epoch}});
+        }
+        _exit(0);  // Stop before unlinking, with no request to retry.
+      } catch (...) {
+        _exit(1);
+      }
+    }
+    int status = 0;
+    KJ_SYSCALL(waitpid(pid, &status, 0));
+    expect(WIFEXITED(status) && !WEXITSTATUS(status), "owner stop failed");
+    OwnerFiles files(*dir, root, epoch, shard);
+    auto saved = files.evidence();
+    expect(files.read(2) && files.read(3), "stop missed retained files");
+    for (unsigned boot = 0; boot < 2; ++boot) {
+      auto inventory = OwnerInventory::load(path);
+      expect(!files.read(1) && !files.read(2) && bool(files.read(3)) == (step != 2) &&
+          files.evidence() == saved, "restart left covered files or lost the live suffix");
+      auto budget = makeNodeUploadBudget((step == 0 ? 1 : 2) * ownerRecordBytes(536));
+      inventory.restore(*budget);
+      expect(!budget->reserve(facet, term, 1), "lost a retained term's charge");
+      if (step == 2) {
+        budget->covered({root, {File::SMALL_LOG, 3, 3, term}});
+        expect(!budget->reserve(root, epoch, 1) && budget->reserve(facet, term, 1),
+            "lost deletion fence or charged deleted files");
+      }
+    }
+  }
+}
+
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto load = [&] { return OwnerInventory::load(path); };
   expect(load().streams.empty(), "new stack owes owner bytes");
@@ -947,6 +997,8 @@ int main() {
   inspections(*dir->openSubdir(kj::Path({"inspections"}), kj::WriteMode::CREATE), wait);
   unwritten(*dir->openSubdir(kj::Path({"unwritten"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "unwritten");
+  stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "trim");
   inventory(*dir, temp);
   frozen(*dir->openSubdir(kj::Path({"frozen"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "frozen", wait);
