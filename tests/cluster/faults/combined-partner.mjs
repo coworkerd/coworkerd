@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { withBarriers } from './barriers.mjs';
-import { deployBook, requireDeleted } from './combined-root.mjs';
+import { deployBook, requireDeleted, runProbe } from './combined-root.mjs';
 import { oxKeys } from './ox.mjs';
 import { peerLink, peerLinkOptions } from './peer-link.mjs';
 
@@ -34,10 +32,17 @@ export function latePartner(events, { held, boundary, denied }, { node, namespac
     assert.ok(file.start > boundary && file.conditional && [200, 412].includes(file.status) &&
       p?.kind === 'small-log' && p.objectId === id && p.number === 0 && p.term === '1' && p.first === '1',
       'wrong partner file');
-    const hint = writes.find(e => e.client === item.node && e.parsed.kind === 'hint' &&
+    // Two partners can race for the same immutable hint. A 412 proves
+    // the second attempt only when the relay also saw the winning PUT.
+    const hint = events.find(e => e.client === item.node && e.method === 'PUT' && e.conditional &&
+      [200, 412].includes(e.status) && e.parsed?.kind === 'hint' && e.parsed.namespaceId === namespaceId &&
       e.parsed.dueUnixMs === '0' && e.parsed.objectId === id && e.parsed.shard === shard &&
       e.parsed.term === p.term && e.parsed.generation === p.generation && e.parsed.commit === p.last);
     assert.ok(hint && start.end < hint.start && hint.end <= item.order, 'missing due-now partner hint');
+    const winner = writes.find(e => e.key === hint.key && peers.includes(e.client) &&
+      e.digest && e.digest === hint.digest && e.end <= item.order);
+    assert.ok(winner && !events.some(e => e.method === 'DELETE' && e.key === hint.key &&
+      e.start >= winner.start && e.start <= item.order), 'partner hint absent at upload');
     files.push({ partner: item.node, hint: hint.end, received: item.order, stored: file.end, status: file.status });
   }
   assert.ok(files.some(f => f.status === 200), 'late upload did not land');
@@ -45,13 +50,14 @@ export function latePartner(events, { held, boundary, denied }, { node, namespac
   return { node, shard, epoch, start: start.end, deleted: mark.end, boundary, files };
 }
 
-async function run(cluster, barriers, parser) {
+async function run(cluster, barriers, parser, forwarded) {
   const command = async (operation, cleanup = false) => JSON.parse(await cluster.compose([
     'exec', '-T', 'partner-relay', 'node', '/combined-partner-relay.mjs', operation,
   ], { cleanup, timeout: 20000 }));
   const tenant = await cluster.tenant('smoke');
-  const book = await deployBook(cluster, tenant, barriers);
-  const { node, namespaceId, id } = book;
+  const book = await deployBook(cluster, tenant, barriers, { forwarded });
+  const { node, namespaceId, id, ingress } = book;
+  assert.equal(ingress !== node, forwarded);
   const peers = cluster.nodes.filter(n => n !== node);
   assert.equal(peers.length, 2);
   const link = await peerLink(cluster, barriers, ...peers);
@@ -62,7 +68,7 @@ async function run(cluster, barriers, parser) {
   assert.deepEqual(await command('arm/' + node + '/' + namespaceId + '/' + id), { owner: node });
   const row = await book.write();
   await book.read(row);
-  console.log('Partnered root', { node, epoch, shard: book.shard, peers });
+  console.log('Partnered root', { ingress, node, epoch, shard: book.shard, peers });
   const waiting = barriers.reach(step, await command('held'));
   const request = await gate.reached;
   assert.ok(peers.includes(request.node));
@@ -85,10 +91,9 @@ async function run(cluster, barriers, parser) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { runSuite } = await import('../run.mjs');
-  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
-  const name = 'combined-partner';
-  const probe = cluster => withBarriers(name, b => run(cluster, b, parser), { signal: cluster.signal });
+  const forwarded = process.argv[3] === '--forwarded';
+  assert.ok(process.argv.length === (forwarded ? 4 : 3), 'expected kernel directory and optional --forwarded');
+  const name = forwarded ? 'combined-forwarded' : 'combined-partner';
   const peer = peerLinkOptions();
   const options = {
     ...peer, composeOverlay: fileURLToPath(new URL('./combined-partner.yml', import.meta.url)),
@@ -100,5 +105,5 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       durableObjects: { segmentIntervalMs: 1000 },
     }),
   };
-  process.exitCode = await runSuite([[name, probe]], process.argv[2], new AbortController().signal, options);
+  await runProbe(name, options, (cluster, barriers, parser) => run(cluster, barriers, parser, forwarded));
 }

@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { withBarriers } from './barriers.mjs';
-import { deployBook, restartCold } from './combined-root.mjs';
+import { deployBook, restartCold, runProbe } from './combined-root.mjs';
 import { firstSmokeOptions } from './first-smoke.mjs';
 import { oxKeys } from './ox.mjs';
 
@@ -97,10 +95,5 @@ async function run(cluster, barriers, parser) {
 // The native key reader is built by check, separately from the daemons.
 // Run this named probe with its path beside the test binaries.
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { runSuite } = await import('../run.mjs');
-  const directory = process.argv[2];
-  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
-  const name = 'combined-alarm';
-  const probe = cluster => withBarriers(name, b => run(cluster, b, parser), { signal: cluster.signal });
-  process.exitCode = await runSuite([[name, probe]], directory, new AbortController().signal, firstSmokeOptions);
+  await runProbe('combined-alarm', firstSmokeOptions, run);
 }

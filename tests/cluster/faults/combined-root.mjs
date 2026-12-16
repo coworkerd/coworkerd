@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { withBarriers } from './barriers.mjs';
+import { fixtureProcesses } from './register.mjs';
 import { eventually, json, request } from '../cluster.mjs';
 
 const source = `
@@ -43,7 +46,7 @@ export function firstOwner(namespaceId, shards, nodes) {
   return { node, id, shard };
 }
 
-export async function deployBook(cluster, tenant, barriers) {
+export async function deployBook(cluster, tenant, barriers, { forwarded = false } = {}) {
   await cluster.deploy(tenant, 'caller', source, { wrangler: {
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Book'] }],
     durable_objects: { bindings: [{ name: 'BOOK', class_name: 'Book' }] },
@@ -52,16 +55,18 @@ export async function deployBook(cluster, tenant, barriers) {
   const { namespaceId, shards, status } = await cluster.api(path);
   assert.equal(status, 'active');
   const { node, id, shard } = firstOwner(namespaceId, shards, cluster.nodes);
+  const ingress = forwarded ? cluster.nodes.find(n => n !== node) : node;
+  assert.ok(ingress, 'a non-owner ingress requires multiple nodes');
   const value = randomUUID();
   const send = async (operation, options) => {
-    const reply = await request(cluster.urls[node], '/' + tenant.name + '/caller?root',
+    const reply = await request(cluster.urls[ingress], '/' + tenant.name + '/caller?root',
       { ...options, timeout: 20000 });
-    const step = barriers.step(node, operation, namespaceId, 1);
+    const step = barriers.step(ingress, operation, namespaceId, 1);
     barriers.clientResult(step, { status: reply.status });
     return reply;
   };
   return {
-    path, namespaceId, value, node, id, shard,
+    path, namespaceId, value, node, ingress, id, shard,
     async write(due = null) {
       const reply = await send('write', { method: 'POST', body: { value, due } });
       const row = json(reply, 200, 'confirmed root write');
@@ -88,9 +93,10 @@ export async function deployBook(cluster, tenant, barriers) {
       });
       assert.equal((await cluster.api(path, { status: 404 })).code, 'NOT_FOUND');
       const reply = await send('after-deletion');
-      const { code } = json(reply, reply.status, 'request after class deletion');
-      console.log('Deleted class response', { status: reply.status, code });
-      return { status: reply.status, code };
+      const { code, dispatched, retryable } = json(reply, reply.status, 'request after class deletion');
+      const outcome = { status: reply.status, code, dispatched, retryable };
+      console.log('Deleted class response', outcome);
+      return outcome;
     },
   };
 }
@@ -128,4 +134,24 @@ export async function restartCold(cluster, barriers, tenants) {
     startedAtUnixMs: state.server.startedAtUnixMs, residents: state.deployment.residentTenants,
   });
   return state;
+}
+
+// These probes own fresh projects. Only the probes inspecting object keys
+// use the separately built native reader. Preserve client outcomes on a
+// later assertion failure, without logging requests or Worker content.
+export async function runProbe(name, options, run) {
+  const { runSuite } = await import('../run.mjs');
+  const directory = process.argv[2];
+  assert.ok(directory, 'expected a kernel directory');
+  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
+  const probe = cluster => withBarriers(name, async barriers => {
+    try {
+      await run(cluster, barriers, parser);
+    } catch (error) {
+      console.error('Client outcomes', barriers.clientResults.map(({ step, detail }) =>
+        ({ node: step.node, operation: step.operation, ...detail })));
+      throw error;
+    }
+  }, { signal: cluster.signal, processes: fixtureProcesses(cluster) });
+  process.exitCode = await runSuite([[name, probe]], directory, new AbortController().signal, options);
 }

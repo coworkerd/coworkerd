@@ -3,9 +3,10 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 import test from 'node:test';
+import { withBarriers } from './barriers.mjs';
 import { latePartner } from './combined-partner.mjs';
 import { partnerRelay } from './combined-partner-relay.mjs';
-import { firstOwner, requireDeleted } from './combined-root.mjs';
+import { deployBook, firstOwner, requireDeleted } from './combined-root.mjs';
 
 const namespaceId = 'a'.repeat(64);
 const peers = ['node-1', 'node-2'];
@@ -77,6 +78,13 @@ test('the partner file already in flight may land after deletion, a new one may 
   assert.throws(() => check(events.map(e => e.key === 'hint'
     ? { ...e, parsed: { ...e.parsed, dueUnixMs: '1' } } : e)), /due-now/);
   assert.throws(() => latePartner(events, { ...release, denied: [release.boundary] }, expected), /owner still/);
+  const hint = events.find(e => e.key === 'hint');
+  const duplicate = { ...hint, status: 412 };
+  const conflict = events.map(e => e === hint ? duplicate : e);
+  assert.throws(() => check(conflict), /absent at upload/);
+  assert.throws(() => check([...conflict, { ...hint, client: peers[1], digest: 'different' }]), /absent at upload/);
+  check([...conflict, { ...hint, client: peers[1] }]);
+  assert.throws(() => check([...events, { ...hint, method: 'DELETE', start: held.order }]), /absent at upload/);
   const last = events.at(-1);
   assert.throws(() => check([...events, last]), /new write/);
   assert.throws(() => check([...events.slice(0, -1), { ...last, client: node }]), /never reached/);
@@ -92,4 +100,33 @@ test('a lost response, generic failure or successful fetch cannot establish dele
     assert.throws(() => requireDeleted({ status, code: 'RESULT_UNCERTAIN' }));
   }
   assert.throws(() => requireDeleted({ status: 503, code: 'STORAGE_UNAVAILABLE' }));
+});
+
+test('one non-owner receives both calls while ownership stays on the predicted shard', async t => {
+  const cluster = { nodes: [...peers, node], urls: {}, deploy: async () => {},
+    api: async () => ({ status: 'active', namespaceId, shards: 1024 }) };
+  const calls = [];
+  let value;
+  for (const ingress of cluster.nodes) {
+    const server = createServer(async (req, res) => {
+      calls.push([ingress, req.method, req.url]);
+      if (req.method === 'POST') value = JSON.parse(await text(req)).value;
+      res.end(JSON.stringify({ id, value, due: null, fired: null }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    t.after(() => server.close());
+    cluster.urls[ingress] = 'http://127.0.0.1:' + server.address().port;
+  }
+  for (const forwarded of [true, false]) {
+    const ingress = forwarded ? peers[0] : node;
+    await withBarriers('root', async b => {
+      const book = await deployBook(cluster, { name: 'smoke', path: '/v1/tenants/smoke' }, b, { forwarded });
+      assert.equal(book.node, node);
+      assert.equal(book.ingress, ingress);
+      await book.read(await book.write());
+      assert.deepEqual(b.clientResults.map(e => e.step.node), [ingress, ingress]);
+      assert.deepEqual(calls.splice(0), ['POST', 'GET'].map(m => [ingress, m, '/smoke/caller?root']));
+    });
+  }
 });
