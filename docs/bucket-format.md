@@ -988,6 +988,14 @@ A retry of the same operation and request resumes with the same destination.
 While a reservation or receipt exists, reject use of that operation id for another
 name or request in the tenant. Refuse another intent under the reserved name.
 
+All copy attempts for one destination share one durable restore head.
+Its grant orders those attempts across restarts and changes of owner.
+Losing a machine cannot reset the grant. Before advancing it, settle or
+fence earlier writes, including a first snapshot whose reply was lost.
+Compare the entire expected head after settlement. If the snapshot landed,
+preserve its term and original write time. If its outcome is still unknown,
+do not resume from an older, incomplete head.
+
 The destination owner may acquire the shard for this operation alone
 under a live reservation and matching grant (section 7.2). The usual term,
 lease and cut rules apply. Record the owner's epoch in the restore head.
