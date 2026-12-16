@@ -1479,6 +1479,36 @@ otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 
 accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
 after tens of millions of uncleaned epochs.
 
+### Control plane and tool membership
+
+The control plane advertises its address and capabilities together at
+`members/control-plane-<id>`. The name `members/tool-<id>` is reserved
+for a participating internal tool. No 0.7.0 command registers a feature,
+so tools do not publish this record in 0.7.0. Neither name has a slash
+after `members/`. An epoch under `members/tool-a/` belongs to the node
+`tool-a`. A tool record never supplies a control-plane address or a node
+for placement.
+
+| Field | Value |
+| --- | --- |
+| `clusterId` | The admitted bucket's 32 lowercase hexadecimal digits |
+| `role` | `control-plane` or `tool`, matching the prefix |
+| `memberId` | The exact `<id>` in the key |
+| `knownFeatures` | Array of distinct feature names in the form of section 4, possibly empty |
+| `instance` | Control plane only. The existing process instance string |
+| `addresses` | Control plane only. The existing array of host addresses |
+
+Each applicable field occurs once in the JSON object. An older address
+record alone supplies no evidence of feature support. Identify a member
+by cluster id, role and member id together. A node, a tool and a control
+plane may all use the same id.
+
+Both flat names use the existing control-plane id limit of 128 bytes.
+An id consists of one or more ASCII letters, digits, dots, hyphens or
+underscores, excluding `.` and `..`. A generated control-plane id uses
+32 lowercase hexadecimal digits. Ordinary starts stay below the limit.
+A descriptive id made from a long host and process name can reach it.
+
 ## 13. What is policy
 
 These can change without touching existing objects: how often a node reads the change list and rechecks its
