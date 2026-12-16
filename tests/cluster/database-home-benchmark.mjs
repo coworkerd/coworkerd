@@ -405,13 +405,19 @@ async function cpuSample() {
 
 async function recoveryLaps(since, expected) {
   const output = await cluster.compose(['logs', '--no-color', '--since', since, owner], { timeout: 30000 });
-  const prefix = '[do-log] {"event":"rebuilt"';
+  const prefix = '[do-log] {"event":"';
   const rebuilds = [];
   for (const line of output.split('\n')) {
     const start = line.indexOf(prefix);
-    if (start >= 0) rebuilds.push(JSON.parse(line.slice(start + '[do-log] '.length)));
+    if (start < 0) continue;
+    const entry = JSON.parse(line.slice(start + '[do-log] '.length));
+    if (entry.event === 'root-installed' || entry.event === 'rebuilt') rebuilds.push(entry);
   }
   assert.ok(rebuilds.length > 0 && rebuilds.length <= expected, 'rebuild telemetry belongs to this cold window');
+  if (rebuilds[0].event === 'root-installed') {
+    assert.ok(rebuilds.every(event => event.event === 'root-installed' && event.ms >= 0));
+    return { install: times(rebuilds.map(event => event.ms)) };
+  }
   return {
     rebuild: times(rebuilds.map(event => event.ms)),
     tailWait: times(rebuilds.map(event => event.laps.tailWaitMs)),
@@ -749,7 +755,8 @@ async function measureReopen(round, homes, samples) {
   const lastReadCompleted = performance.now();
   await eventually('all reopened databases are served on distinct homes', () => assertResident(databases.length));
   const { log: end } = await durable();
-  const rebuilds = end.objects.rebuilds - start.objects.rebuilds;
+  const metric = 'rootInstalls' in start.objects ? 'rootInstalls' : 'rebuilds';
+  const rebuilds = end.objects[metric] - start.objects[metric];
   const homeOpens = end.threadedHomeIo.openSamples - start.threadedHomeIo.openSamples;
   assert.equal(rebuilds, 0, 'same storage epoch with no rebuild');
   assert.equal(homeOpens, databases.length, 'one SQLite open per pair');

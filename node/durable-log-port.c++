@@ -487,21 +487,15 @@ kj::Promise<Answer> DurableLogPort::askAboutObject(Func func, Args... args) {
   return end.ask<Answer>(shared.toLog, func, std::move(args)...).exclusiveJoin(standsStill.addBranch().then(kj::cp(refused)));
 }
 
-kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
-    bool background, bool waitForRebuild) {
-  if (writerChannels) return data::checkRoot(dataControl, object, nodeEpoch, false);
-  return askAboutObject<DurableLog::ObjectReady>([](LogSide& side, DurableLog::ObjectIdentity object,
-      uint64_t nodeEpoch, bool background, bool waitForRebuild) -> kj::Promise<DurableLog::ObjectReady> {
-    if (!side.log.registeredAt(nodeEpoch)) return askedTooLate();
-    return side.log.openObject(std::move(object), false, background, waitForRebuild);
-  }, std::move(object), nodeEpoch, background, waitForRebuild);
+kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch) {
+  if (!writerChannels || !dataControl)
+    return DurableLog::ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the data service is unavailable"};
+  return data::checkRoot(dataControl, std::move(object), nodeEpoch, false);
 }
 
 kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity object) {
-  if (writerChannels) return data::waitForRoot(*dataControl, object);
-  return end.ask<void>(shared.toLog, [](LogSide& side, DurableLog::ObjectIdentity object) {
-    return side.log.waitForAlarmRebuild(object);
-  }, std::move(object));
+  KJ_REQUIRE(writerChannels && bool(dataControl), "the data service is unavailable");
+  return data::waitForRoot(*dataControl, object);
 }
 
 kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(DurableLog::ObjectIdentity object,

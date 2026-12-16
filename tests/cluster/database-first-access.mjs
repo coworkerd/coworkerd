@@ -88,10 +88,12 @@ async function hostSample(node) {
 
 async function scheduler(node) {
   const { membership, durableLog, durableShards, peerConnectBudget, processes } = await cluster.state(node);
-  const { entries, ...metrics } = durableLog.recovery.scheduler;
+  const { activeFileJobs, queuedFileJobs, rootInstalls } = durableLog.objects;
+  const { entries, ...metrics } = measureBaseline && durableLog.recovery.scheduler ||
+    { activeFileJobs, queuedFileJobs, rootInstalls };
   const durable = processes.entries.find(entry => entry.processClass === 'durable');
   return { ...metrics, leaseFences: membership.leaseFences, leaseLosses: durableLog.confirm.leaseLosses,
-    peakPeerConnect: peerConnectBudget?.peak, activeRebuilds: durableLog.objects.activeRebuilds,
+    peakPeerConnect: peerConnectBudget?.peak,
     durableGeneration: durable?.generation, durableExitCount: durable?.exitCount,
     durableLastExit: durable?.lastExitCategory, durableProbeFailures: durable?.probeFailures,
     durablePeakProbeMs: Math.max(0, ...(durable?.probeDelayMs ?? [])),
@@ -130,12 +132,11 @@ async function measureLogs(node, since, selected) {
   let additionalRebuilds = 0;
   const { entries, watchdog } = await logs(node, since);
   for (const entry of entries) {
-    if (entry.event === 'rebuild-started') {
-      const [namespace] = entry.object.split('/');
+    const namespace = entry.namespace ?? (measureBaseline ? entry.object?.split('/')[0] : undefined);
+    if (entry.event === 'root-install-started' || (measureBaseline && entry.event === 'rebuild-started')) {
       if (byNamespace.has(namespace)) starts.set(namespace, (starts.get(namespace) ?? 0) + 1);
     }
-    if (entry.event === 'rebuilt') {
-      const [namespace] = entry.object.split('/');
+    if (entry.event === 'root-installed' || (measureBaseline && entry.event === 'rebuilt')) {
       if (!byNamespace.has(namespace)) continue;
       rebuiltAt.push(entry.loggedAtMs);
       if (samples.has(namespace)) {
@@ -155,8 +156,14 @@ async function measureLogs(node, since, selected) {
   assert.equal(samples.size, selected.length, `${node} rebuilt all its assigned databases`);
   assert.equal(starts.size, selected.length, `${node} started all its assigned rebuilds`);
   for (const database of selected) {
-    database.tailWaitMs = samples.get(database.namespace).laps.tailWaitMs;
-    database.rebuildLoopDelayMs = samples.get(database.namespace).loopDelayMs;
+    const sample = samples.get(database.namespace);
+    if (sample.event === 'root-installed') {
+      assert.ok(Number.isFinite(sample.ms) && sample.ms >= 0);
+      database.installMs = sample.ms;
+    } else {
+      database.tailWaitMs = sample.laps.tailWaitMs;
+      database.rebuildLoopDelayMs = sample.loopDelayMs;
+    }
     database.rebuiltAtMs = samples.get(database.namespace).loggedAtMs;
     database.epochGateWaitMs = waits.get(database.namespace);
   }
@@ -187,7 +194,10 @@ async function runCold(databases, schedule) {
   await measureLogs(original, since, databases);
   for (const database of databases) write('cold-read', { schedule, ...database });
   write('cold-summary', { schedule, count, wallMs, latency: summarize(databases.map(db => db.elapsedMs)),
-    tailWait: summarize(databases.map(db => db.tailWaitMs)), before, after, hostBefore, hostAfter });
+    ...(databases[0].installMs !== undefined
+      ? { install: summarize(databases.map(db => db.installMs)) }
+      : { tailWait: summarize(databases.map(db => db.tailWaitMs)) }),
+    before, after, hostBefore, hostAfter });
 }
 
 async function runLoss(databases) {

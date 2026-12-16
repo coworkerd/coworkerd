@@ -50,6 +50,8 @@ public:
     // Child I/O measurements only. Neither report establishes a recoverable position.
     std::function<void(uint64_t elapsedNs)> opened;
     std::function<void(uint64_t elapsedNs, uint64_t walBytes)> checkpointed;
+    // Count confirmed commits when LOG prepares success. Socket delivery can still fail.
+    std::function<void(uint64_t commits, double elapsedMs)> confirmed;
     // The local gate decides this before any grant leaves LOG.
     std::function<void()> quotaRefused;
     // An idle CLOSE can race an already reserved root dispatch. Only

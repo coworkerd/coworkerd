@@ -103,6 +103,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
     };
     auto selection = kj::newPromiseAndFulfiller<void>();
     unsigned started = 0, cancelled = 0;
+    uint64_t confirmations = 0;
     auto sealing = kj::newPromiseAndFulfiller<void>();
     auto sealed = kj::newPromiseAndFulfiller<void>();
     std::vector<std::string> deleted;
@@ -173,6 +174,10 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
             sealing.fulfiller->fulfill();
             co_await kj::mv(sealed.promise);
           });
+        },
+        .confirmed = [&](uint64_t count, double elapsed) {
+          KJ_REQUIRE(count && elapsed >= 0);
+          confirmations += count;
         },
         .reopen = [image](std::weak_ptr<const IdleClose> idle) -> kj::Promise<std::optional<NodeImage>> {
           auto receipt = idle.lock();
@@ -373,6 +378,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(deleted.back() == "other" && !running.poll(wait));
       sealed.fulfiller->fulfill();
       ack(31, 0);
+      KJ_REQUIRE(confirmations == 1);
       pipe.ends[0]->shutdownWrite();
       kj::mv(running).wait(wait);
       continue;
@@ -407,6 +413,7 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(a.disk.pending && history.writesPending() && reserve() == 512 && log.confirmedThrough(db, term) == 1);
       answer(2);
       answer(1);  // A delayed prefix must not restore the reserve.
+      KJ_REQUIRE(confirmations == 0, "the process received a timeout");
       KJ_REQUIRE(!a.disk.pending && log.confirmedThrough(db, term) == 2 && !history.writesPending() && reserve() == 0,
           "late partner confirmation left a pending shrink");
       KJ_REQUIRE(channel.unconfirmed(a.route) && !budget->reserve(db, term, 1) &&

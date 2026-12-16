@@ -144,7 +144,7 @@ async function measure(kernelHashes) {
       assert.ok(resident, 'the durable process reported residency');
       return { child: { processId, pid, generation, binarySha256 },
         sandboxMode: sandbox.mode, cpuLimitMs: sandbox.defaultCpuLimitMs, resident,
-        webSockets: state.webSockets, rebuilds: state.durableLog.objects.rebuilds };
+        webSockets: state.webSockets, rootInstalls: state.durableLog.objects.rootInstalls };
     };
     const initial = await eventually('durable process telemetry', readState);
     await record('initial', { backend, ...initial });
@@ -251,7 +251,8 @@ async function measure(kernelHashes) {
     }
     await record('samples', { backend, child: initial.child, webSocket: socketRows, http: httpRows });
     const after = await onSameChild();
-    assert.equal(after.rebuilds, before.rebuilds);
+    assert.ok(Number.isInteger(before.rootInstalls));
+    assert.equal(after.rootInstalls, before.rootInstalls);
     const counters = { webSocket: summarize(socketRows), http: summarize(httpRows) };
     await record('backend-summary', { backend, ...after, ...counters });
     await hostSample(backend + '-after', cluster.project);

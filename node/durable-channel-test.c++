@@ -148,374 +148,6 @@ struct DurableLogChannelTest {
     }
   }
 
-  static void recoveryCompletion() {
-    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-completed-rebuild-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
-    auto io = kj::setupAsyncIo();
-    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
-    ObjectStoreConfig store;
-    store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
-    MembershipView membership;
-    DurableLog log({"node", "instance", temp, {}}, store, io.provider->getNetwork(), clock,
-        *io.lowLevelProvider, membership, {});
-    const DurableLog::ObjectIdentity identity{std::string(64, '1'), std::string(64, '2'), "tenant", 1, 1, 0};
-    const auto name = durableHostName(identity.namespaceId, identity.objectId, identity.dataEpoch);
-    auto& object = log.objects[name];
-    object.objectName = name;
-    object.shardEpoch = identity.shardEpoch;
-    object.state = DurableLog::ObjectState::REBUILDING;
-
-    auto completed = kj::newPromiseAndFulfiller<void>();
-    auto canceler = std::make_unique<kj::Canceler>();
-    auto pending = canceler->wrap(kj::mv(completed.promise)).fork();
-    log.rebuilding.emplace(name, kj::mv(pending));
-    log.rebuildCancelers.emplace(name, std::move(canceler));
-    auto firstOpen = log.openObject(identity, false).eagerlyEvaluate(nullptr);
-    KJ_REQUIRE(!firstOpen.poll(io.waitScope), "the first open waits for the rebuild");
-
-    // The rebuilt image is local, and the adapter still has to deliver the result to the waiter.
-    object.state = DurableLog::ObjectState::LOCAL;
-    log.settledRebuilds.insert(name);
-
-    auto cleanup = log.healLoop().eagerlyEvaluate(nullptr);
-    io.waitScope.poll();
-    clock.advanceTo(clock.now() + 100 * kj::MILLISECONDS);
-    io.waitScope.poll();
-    KJ_REQUIRE(!log.rebuilding.contains(name) && !log.rebuildCancelers.contains(name),
-        "the cleanup removes the settled rebuild");
-    completed.fulfiller->fulfill();
-    const auto result = firstOpen.wait(io.waitScope);
-    KJ_REQUIRE(result.ready, result.code.c_str(), result.reason.c_str());
-  }
-
-#ifdef __linux__
-  static void recoveryReplacement() {
-    using Step = DurableLog::RebuildFileStep;
-    auto scratch = (std::filesystem::temp_directory_path() / "coworkerd-recovery-files-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(scratch.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(scratch, ignored); });
-    const auto root = makeRootStorageRef(std::string(64, '1'), std::string(64, '2'), 1);
-    const auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
-    const std::string stage = ".rebuild-1-1";
-
-    const auto write = [](const std::filesystem::path& path, std::string_view bytes) {
-      std::ofstream file(path, std::ios::binary | std::ios::trunc);
-      file << bytes;
-      file.close();
-      KJ_REQUIRE(file.good(), path.c_str());
-    };
-    const auto initialize = [&](const std::filesystem::path& disk) {
-      std::filesystem::create_directories(root.directory(disk));
-      for (uint32_t id : {0, 1}) {
-        write(root.databasePath(disk, id), "old database");
-        write(root.databasePath(disk, id, "-wal"), "old WAL");
-        write(root.databasePath(disk, id, "-shm"), "old shared memory");
-      }
-      write(root.databasePath(disk, 2), "obsolete database");
-      write(root.facetIndexPath(disk), "old facet index");
-    };
-
-    const std::vector<std::string> expected = {"sync-0", "sync-1", "wal-0", "shm-0", "wal-1", "shm-1",
-      "install-0", "install-1", "obsolete-2", "index-open", "index-write", "index-sync"};
-    const auto run = [&](const std::filesystem::path& disk, bool audit, size_t crashAfter) {
-      auto io = kj::setupAsyncIo();
-      ObjectStoreConfig store;
-      store.backend = "directory"; store.directory = disk; store.endpoint = "unused";
-      MembershipView membership;
-      DurableLog log({"node", "instance", disk, {}}, store, io.provider->getNetwork(), io.provider->getTimer(),
-          *io.lowLevelProvider, membership, {});
-      const auto eventThread = std::this_thread::get_id();
-      size_t observed = 0;
-      auto step = [&](std::string operation) {
-        KJ_REQUIRE(std::this_thread::get_id() != eventThread, "recovery files must use the worker");
-        KJ_REQUIRE(observed < expected.size() && operation == expected[observed],
-            "unexpected recovery file order", observed, operation.c_str());
-        if (++observed == crashAfter) ::raise(SIGKILL);
-      };
-      KJ_DEFER(observeFsync = {});
-      if (audit) {
-        observeFsync = [&](int fd) {
-          // Observe the real syscall, so deleting an fsync cannot satisfy the sequence.
-          const auto path = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd));
-          if (path == root.databasePath(disk, 0, "", stage)) step("sync-0");
-          else if (path == root.databasePath(disk, 1, "", stage)) step("sync-1");
-          else if (path == root.facetIndexPath(disk)) step("index-sync");
-        };
-        log.observeRebuildFileStep = [&](Step kind, uint32_t id) {
-          switch (kind) {
-            case Step::WAL_REMOVED: step("wal-" + std::to_string(id)); break;
-            case Step::SHM_REMOVED: step("shm-" + std::to_string(id)); break;
-            case Step::DATABASE_INSTALLED: step("install-" + std::to_string(id)); break;
-            case Step::OBSOLETE_DATABASE_REMOVED: step("obsolete-" + std::to_string(id)); break;
-            case Step::INDEX_OPENED: step("index-open"); break;
-            case Step::INDEX_WRITTEN: step("index-write"); break;
-          }
-        };
-      }
-      // Simulate the same authoritative snapshot on every attempt. Force the
-      // WAL replayer to open and synchronize both files without changing them.
-      write(root.databasePath(disk, 0, "", stage), "confirmed root");
-      write(root.databasePath(disk, 1, "", stage), "confirmed facet");
-      std::vector<ManifestFacet> facets(2);
-      facets[1].facetId = 1;
-      facets[1].name = "facet";
-      std::vector<LogRecord> records(2);
-      for (uint32_t id : {0, 1}) {
-        records[id].kind = LogRecordKind::SEAL;
-        records[id].shardEpoch = 1;
-        records[id].nodeSeq = id + 1;
-        records[id].facetId = id;
-      }
-      auto rebuilt = log.replayRebuildFiles(name, root, 1, stage, std::move(records), std::move(facets), 1,
-          {}, [] {}, [](double) {}, {}, {}).wait(io.waitScope);
-      std::set<uint32_t> stagingFacets{0, 1};
-      const auto gap = log.replaceRebuiltFiles(name, root, stage, stagingFacets, rebuilt.facets).wait(io.waitScope);
-      KJ_REQUIRE(!gap && stagingFacets.empty() && log.pendingRebuildFiles.empty());
-      if (audit) KJ_REQUIRE(observed == expected.size(), observed);
-    };
-
-    const auto control = std::filesystem::path(scratch) / "control";
-    initialize(control);
-    run(control, true, 0);
-    const auto index = readFile(root.facetIndexPath(control));
-    for (size_t boundary = 1; boundary <= expected.size(); ++boundary) {
-      const auto disk = std::filesystem::path(scratch) / std::to_string(boundary);
-      initialize(disk);
-      const auto pid = ::fork();
-      KJ_REQUIRE(pid >= 0);
-      if (pid == 0) {
-        try { run(disk, true, boundary); } catch (const kj::Exception& error) {
-          std::cerr << error.getDescription().cStr() << std::endl;
-        }
-        ::_exit(1);
-      }
-      int status = 0;
-      KJ_REQUIRE(::waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL,
-          "child must die at the requested recovery boundary", boundary, status);
-      run(disk, false, 0);
-      KJ_REQUIRE(readFile(root.databasePath(disk, 0)) == "confirmed root");
-      KJ_REQUIRE(readFile(root.databasePath(disk, 1)) == "confirmed facet");
-      KJ_REQUIRE(readFile(root.facetIndexPath(disk)) == index);
-      KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, 2)));
-      for (uint32_t id : {0, 1}) {
-        KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, id, "-wal")));
-        KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, id, "-shm")));
-        KJ_REQUIRE(!std::filesystem::exists(root.databasePath(disk, id, "", stage)));
-      }
-    }
-  }
-#endif
-
-  struct HeldFileStep {
-    kj::PromiseCrossThreadFulfillerPair<void> entered = kj::newPromiseAndCrossThreadFulfiller<void>();
-    std::promise<void> resume;
-    std::future<void> resumed = resume.get_future();
-    bool released = false;
-
-    void block() {
-      entered.fulfiller->fulfill();
-      resumed.wait();
-    }
-    void release() {
-      if (released) return;
-      released = true;
-      resume.set_value();
-    }
-  };
-
-  static void recoveryFileShutdown() {
-    using Step = DurableLog::RebuildFileStep;
-    auto tmp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-stop-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(tmp.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(tmp, ignored); });
-    auto io = kj::setupAsyncIo();
-    auto& timer = io.provider->getTimer();
-    ObjectStoreConfig store;
-    store.backend = "directory"; store.directory = tmp; store.endpoint = "unused";
-    MembershipView membership;
-    DurableLog::Settings settings{"node", "instance", tmp, {}};
-    settings.config.rebuildConcurrency = 1;
-    const std::string stage = ".rebuild-1-1";
-    HeldFileStep installed;
-    DurableLog log(settings, store, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
-    KJ_DEFER(installed.release());
-    log.nodeEpoch = 1;
-    std::filesystem::create_directories(log.logDirectory());
-    KJ_REQUIRE(log.initializeRecovery());
-
-    auto prepare = [&](char digit) -> DurableLog::Object& {
-      const std::string ns(64, '1'), id(64, digit);
-      const auto name = durableHostName(ns, id, 1);
-      auto& object = log.objects[name];
-      object.objectName = name;
-      object.state = DurableLog::ObjectState::REBUILDING;
-      log.locate(object, ns, id, 1);
-      std::filesystem::create_directories(object.directory(tmp));
-      std::ofstream(object.databasePath(tmp, 0, "", stage)) << "new database";
-      return object;
-    };
-    auto& a = prepare('2');
-    auto& b = prepare('3');
-    std::ofstream(a.databasePath(tmp, 1, "", stage)) << "new facet";
-    std::ofstream(a.databasePath(tmp, 2)) << "obsolete";
-    a.facets.try_emplace(2);
-    log.accountCacheSize(a);
-    KJ_REQUIRE(a.cachedDiskBytes == 8);
-    log.observeRebuildFileStep = [&](Step step, uint32_t id) {
-      if (step == Step::DATABASE_INSTALLED && id == 0) installed.block();
-    };
-    std::map<uint32_t, DurableLog::Facet> rebuilt;
-    rebuilt.try_emplace(0);
-    rebuilt[1].facetName = "facet";
-    std::set<uint32_t> aStages{0, 1};
-    auto first = log.replaceRebuiltFiles(a.objectName, a, stage, aStages, rebuilt);
-    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(installed.entered.promise)).wait(io.waitScope);
-    auto firstFinished = log.pendingRebuildFiles.at(a.objectName).addBranch();
-    first = nullptr;
-    // Scan after the first rename but before the second one. The latter
-    // database must be counted once it appears, despite cancelling the waiter.
-    log.accountCacheSize(a);
-    KJ_REQUIRE(a.facets.empty() && a.cachedDiskBytes == 20);
-    log.observeRebuildFileStep = {};
-    rebuilt.erase(1);
-    std::set<uint32_t> bStages{0};
-    auto queued = log.replaceRebuiltFiles(b.objectName, b, stage, bStages, rebuilt);
-    KJ_REQUIRE(!queued.poll(io.waitScope));
-    timer.timeoutAfter(3 * kj::SECONDS, log.stop()).wait(io.waitScope);
-    KJ_REQUIRE(queued.poll(io.waitScope), "stop must discard queued file jobs while a worker is blocked");
-    KJ_REQUIRE(!queued.then([](std::optional<uint32_t>) { return true; }, [](kj::Exception&&) { return false; })
-        .wait(io.waitScope));
-    KJ_REQUIRE(!std::filesystem::exists(b.databasePath(tmp, 0)) &&
-        std::filesystem::exists(b.databasePath(tmp, 0, "", stage)));
-    KJ_REQUIRE(!firstFinished.poll(io.waitScope), "stop permits the running replacement to finish");
-    installed.release();
-    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(firstFinished)).wait(io.waitScope);
-    KJ_REQUIRE(log.dirtyCacheSizes.contains(a.objectName), "the cancelled replacement must schedule accounting");
-    log.accountCacheSize(a);
-    KJ_REQUIRE(a.facets.empty() && a.cachedDiskBytes == 21 && log.cachedObjectDiskBytes == 21);
-    KJ_REQUIRE(!std::filesystem::exists(a.databasePath(tmp, 2)));
-  }
-
-  static void recoveryLocalTailSlice() {
-    auto io = kj::setupAsyncIo();
-    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
-    MembershipView membership;
-    DurableLog log({"node", "instance", {}, {}}, {}, io.provider->getNetwork(), clock,
-        *io.lowLevelProvider, membership, {});
-    auto canceled = log.waitForLocalTailSlice();
-    auto pending = log.waitForLocalTailSlice();
-    KJ_REQUIRE(!canceled.poll(io.waitScope) && !pending.poll(io.waitScope),
-        "an exhausted slice must return control before servicing another page");
-    canceled = nullptr;
-    clock.advanceTo(clock.now() + 1 * kj::MICROSECONDS);
-    pending.wait(io.waitScope);
-    KJ_REQUIRE(!log.nextLocalTailSlice, "the shared timer is released after its last turn");
-  }
-
-  static void recoveryAdmission() {
-    auto io = kj::setupAsyncIo();
-    kj::TimerImpl clock(kj::origin<kj::TimePoint>());
-    RecoveryGate metadata(clock, 2, 16, 4);
-    auto advance = [&](kj::Duration by) { clock.advanceTo(clock.now() + by); io.waitScope.poll(); };
-    auto one = metadata.acquire().wait(io.waitScope);
-    auto two = metadata.acquire().wait(io.waitScope);
-    auto three = metadata.acquire();
-    auto four = metadata.acquire();
-    auto five = metadata.acquire();
-    KJ_REQUIRE(metadata.active() == 2 && !three.poll(io.waitScope));
-    one = nullptr;
-    two = nullptr;
-    KJ_REQUIRE(three.poll(io.waitScope) && four.poll(io.waitScope));
-    three = nullptr;
-    four = nullptr;
-    KJ_REQUIRE(metadata.started() == 4 && metadata.active() == 0 && !five.poll(io.waitScope));
-    advance(62499 * kj::MICROSECONDS);
-    KJ_REQUIRE(!five.poll(io.waitScope), "the fifth request must wait for the first refill");
-    advance(kj::MICROSECONDS);
-    KJ_REQUIRE(five.poll(io.waitScope) && metadata.started() == 5 && metadata.peakActive() == 2);
-    five = nullptr;
-    advance(kj::SECONDS);
-    for (int i = 0; i != 4; ++i) metadata.acquire().wait(io.waitScope) = nullptr;
-    KJ_REQUIRE(!metadata.acquire().poll(io.waitScope), "an idle bucket refills to four tokens");
-
-    RecoveryGate sharedMetadata(clock, 1, 16, 1);
-    auto held = sharedMetadata.acquire().wait(io.waitScope);
-    auto canceled = sharedMetadata.acquireCoordination();
-    auto bulkFirst = sharedMetadata.acquire();
-    auto bulkSecond = sharedMetadata.acquire();
-    auto discovery = sharedMetadata.acquireCoordination();
-    auto heartbeat = sharedMetadata.acquireCoordination();
-    canceled = nullptr;
-    held = nullptr;
-    KJ_REQUIRE(!discovery.poll(io.waitScope), "coordination waits for the same token bucket");
-    advance(62500 * kj::MICROSECONDS);
-    KJ_REQUIRE(discovery.poll(io.waitScope) && !bulkFirst.poll(io.waitScope));
-    discovery = nullptr;
-    advance(62500 * kj::MICROSECONDS);
-    KJ_REQUIRE(bulkFirst.poll(io.waitScope) && !bulkSecond.poll(io.waitScope) && !heartbeat.poll(io.waitScope));
-    bulkFirst = nullptr;
-    advance(62500 * kj::MICROSECONDS);
-    KJ_REQUIRE(heartbeat.poll(io.waitScope) && !bulkSecond.poll(io.waitScope));
-    heartbeat = nullptr;
-    advance(62500 * kj::MICROSECONDS);
-    KJ_REQUIRE(bulkSecond.poll(io.waitScope) && sharedMetadata.started() == 5 && sharedMetadata.peakActive() == 1);
-
-    RecoveryGate connections(clock, 4);
-    std::vector<kj::Own<RecoveryGate::Permit>> connecting;
-    for (const char* target : {"one", "two", "three", "four"})
-      connecting.push_back(connections.acquire(target).wait(io.waitScope));
-    auto repeat = connections.acquire("one");
-    auto fifth = connections.acquire("five");
-    KJ_REQUIRE(!repeat.poll(io.waitScope) && !fifth.poll(io.waitScope) && connections.active() == 4);
-    connecting.back() = nullptr;
-    KJ_REQUIRE(fifth.poll(io.waitScope) && !repeat.poll(io.waitScope), "a busy target cannot block a healthy target");
-    connecting.front() = nullptr;
-    KJ_REQUIRE(repeat.poll(io.waitScope) && connections.peakActive() == 4);
-    repeat = nullptr;
-    fifth = nullptr;
-    connecting.clear();
-    KJ_REQUIRE(connections.active() == 0, "abandoning a fulfilled promise returns its permit");
-
-    struct Transport {
-      explicit Transport(kj::Own<kj::AsyncIoStream> stream): stream(kj::mv(stream)) {}
-      uint64_t getGeneration() const { return 2; }
-      bool markTailFailed() { return !std::exchange(failed, true); }
-      bool canFetchTails() const { return !failed; }
-      kj::Own<kj::AsyncIoStream> stream;
-      bool failed = false;
-    };
-    auto pipe = io.provider->newTwoWayPipe();
-    PeerConnectionReuse<Transport> cached;
-    cached.memberIdentity = "holder#19";
-    cached.generation = 2;
-    cached.connection = kj::rc<Transport>(kj::mv(pipe.ends[0]));
-    auto replication = KJ_ASSERT_NONNULL(cached.connection).addRef();
-    KJ_REQUIRE(!cached.markStale("holder#18", 2) && !cached.markStale("holder#19", 1) && !cached.stale);
-    unsigned marks = 0;
-    auto tail = bindDurableTailConnection(DurableTailTarget{"holder", "holder", "19", ""},
-        replication.addRef(), [](auto, DurableTailAsk, std::string) -> kj::Promise<DurableTailAnswer> {
-      return KJ_EXCEPTION(DISCONNECTED, "a test tail request failed");
-    }, [&](uint64_t generation) {
-      if (cached.markStale("holder#19", generation)) ++marks;
-    });
-    char byte = 0, sent = 'v';
-    auto reading = replication->stream->tryRead(&byte, 1, 1).eagerlyEvaluate(nullptr);
-    try {
-      tail->page({}).wait(io.waitScope);
-      KJ_FAIL_REQUIRE("the test tail should fail");
-    } catch (const kj::Exception& error) {
-      KJ_REQUIRE(error.getType() == kj::Exception::Type::DISCONNECTED);
-      tail->failed();
-    }
-    tail->failed();
-    KJ_REQUIRE(marks == 1 && cached.stale && cached.connection != kj::none && !tail->usable());
-    cached.connection = kj::none;  // A replacement has removed the stale cache entry.
-    tail.reset();
-    pipe.ends[1]->write(kj::arrayPtr(&sent, 1).asBytes()).wait(io.waitScope);
-    KJ_REQUIRE(reading.wait(io.waitScope) == 1 && byte == sent, "the existing stream survives a tail failure");
-  }
-
   static void webSocketFrameBudget() {
     auto io = kj::setupAsyncIo();
     DurableSocketFrameBudget budget(16);
@@ -1348,9 +980,8 @@ struct DurableLogChannelTest {
       asked = laterOnLog(port, [&](DurableLog& log) {
         KJ_REQUIRE(log.registeredEpoch == 4 && log.nodeEpoch == 1 && log.epochChanging,
             "the log is still changing to the first of them");
-        opening = log.openObject({std::string(64, 'a'), std::string(64, '1'), "", 1, 1, 0}, false)
-            .then([&log](DurableLog::ObjectReady) {
-          KJ_REQUIRE(log.nodeEpoch == 4, "an object opened after the command is opened under the newest epoch");
+        opening = log.setNodeEpoch(log.registeredEpoch).then([&log]() {
+          KJ_REQUIRE(log.nodeEpoch == 4, "a waiter observes the latest registration");
         });
       });
     });
@@ -1426,8 +1057,8 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(quiet->stop(monotonicTimeMs()).wait(io.waitScope) && onLog(*quiet, stopped));
     }
     auto busy = port("busy");
-    // A recovery publication has not returned when the drain deadline expires.
-    onLog(*busy, [](DurableLog& log) { log.publishingRecovery = true; });
+    // A log write has not returned when the drain deadline expires.
+    onLog(*busy, [](DurableLog& log) { log.logWriting = true; });
     auto stop = busy->stop(monotonicTimeMs() + 1000);
     KJ_REQUIRE(onLog(*busy, stopped) && !stop.poll(io.waitScope), "from here on nothing is confirmed");
     const auto advance = [&](uint32_t ms) { clock.advanceTo(clock.now() + ms * kj::MILLISECONDS); io.waitScope.poll(); };
@@ -1437,7 +1068,8 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!stop.wait(io.waitScope), "there is no answer, and that is the answer");
     // The log's own stop was not given up with the question.
     busy->end.ask<void>(busy->shared.toLog, [](LogSide& side) {
-      side.log.publishingRecovery = false;
+      side.log.logWriting = false;
+      side.log.driveLogWrites();
       return KJ_ASSERT_NONNULL(side.stopping).addBranch();
     }).wait(io.waitScope);
     KJ_REQUIRE(busy->stop(monotonicTimeMs()).wait(io.waitScope) && onLog(*busy, stopped));
@@ -3254,7 +2886,7 @@ struct DurableLogChannelTest {
       kj::Maybe<kj::Promise<void>> taken;
       for (uint32_t i = 0; i < 20; ++i) {
         ask(port->memoryJson(0, 0));
-        ask(port->openObject(object, 1));
+        ask(port->stateJson("null"));
         ask(port->reserveObject(object, 1, "d0-1", 1, ""));
         connections.push_back(port->holdConnection(object, "d0-1", 1));
         port->setMembers({.heldEpochs = {"1"}});
@@ -3428,7 +3060,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(!refused(port->reserveObject(object, 1, "d0-1", 1, "").wait(io.waitScope)));
       pause();
       const auto began = monotonicTimeMs();
-      auto opening = port->openObject(object, 1);
+      auto second = port->reserveObject(object, 1, "d0-2", 2, "");
       auto reserving = port->reserveObject(object, 1, "d0-1", 1, "");
       // The state is asked once the control loop counts the turn that holds the log. From then on each of its intervals
       // adds to the count, and the first one is due long before the state's limit, however late the timers fire. What
@@ -3450,14 +3082,14 @@ struct DurableLogChannelTest {
       const auto answered = monotonicTimeMs();
       KJ_REQUIRE(answered - asked >= 990 && port->silent > counted && port->silent - counted < 1800, "the state waited",
           answered - asked, counted, port->silent);
-      KJ_REQUIRE(!opening.poll(io.waitScope) && !reserving.poll(io.waitScope), "nobody waits for the log");
-      KJ_REQUIRE(refused(opening.wait(io.waitScope)) && refused(reserving.wait(io.waitScope)));
+      KJ_REQUIRE(!second.poll(io.waitScope) && !reserving.poll(io.waitScope), "nobody waits for the log");
+      KJ_REQUIRE(refused(second.wait(io.waitScope)) && refused(reserving.wait(io.waitScope)));
       KJ_REQUIRE(port->silentMs() >= 2000 && monotonicTimeMs() - began >= 1800);
       // Nobody begins to wait now.
       auto state = port->stateJson("null"), memory = port->memoryJson(0, 0);
       KJ_REQUIRE(state.poll(io.waitScope) && state.wait(io.waitScope).starts_with(noAnswer));
       KJ_REQUIRE(memory.poll(io.waitScope) && memory.wait(io.waitScope).starts_with(noAnswer));
-      auto late = port->openObject(object, 1);
+      auto late = port->reserveObject(object, 1, "d0-2", 2, "");
       KJ_REQUIRE(late.poll(io.waitScope) && refused(late.wait(io.waitScope)));
       go = true;
       while (port->silentMs() != 0) timer.afterDelay(10 * kj::MILLISECONDS).wait(io.waitScope);
@@ -3752,9 +3384,8 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(object.state == DurableLog::ObjectState::REPAIR,
         "EOF with an open facet must mark the local image for repair");
     log.closeChannel("d0-7");  // The pool has reaped the old generation.
-    timer.timeoutAfter(5 * kj::SECONDS, log.rebuild(name, "repair after threaded EOF", false)).wait(io.waitScope);
-    KJ_REQUIRE(object.state == DurableLog::ObjectState::LOCAL && closeCalls == 0,
-        "repair after the generation exits must preserve the other durable processes");
+    KJ_REQUIRE(object.state == DurableLog::ObjectState::REPAIR && closeCalls == 0,
+        "losing one generation must preserve the other durable processes");
   }
 
   static void threadedChannel() {
@@ -4422,21 +4053,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(one.object.holders.empty(), "a returned RPC capability must not retain the object's dispatch hold");
       KJ_REQUIRE(reports.size() == 1 && !reports.take().has_value(), "the retained capability still owns its session");
 
-      // Run the full recovery path, including its real fallback hook. The
-      // retained RPC capability must not force a reset of unrelated objects.
-      unsigned fallbacks = 0;
-      log.hooks.closeObjects = [&](std::string) -> kj::Promise<void> { ++fallbacks; co_return; };
-      KJ_DEFER(log.hooks.closeObjects = {});
-      membership.heldEpochs.insert("1");
-      log.store->put(shardEpochKey(ns, one.object.shard, 1), shardEpochJson(
-          {ns, "node", "first", "instance", "nonce", "", one.object.shard, 1, 1, 1, 1})).wait(io.waitScope);
-      auto recovering = log.rebuild(one.object.objectName, "retained RPC capability fixture", false);
-      KJ_REQUIRE(!recovering.poll(io.waitScope));
       close(one.object, "d0-7");
-      clock.advanceTo(clock.now() + 10 * kj::MILLISECONDS);
-      io.provider->getTimer().timeoutAfter(5 * kj::SECONDS, kj::mv(recovering)).wait(io.waitScope);
-      KJ_REQUIRE(one.object.state == DurableLog::ObjectState::LOCAL && fallbacks == 0,
-          "targeted recovery must finish without resetting the other durable processes");
       KJ_REQUIRE(retained.callRequest().send().wait(io.waitScope).getResult().getAs<capnp::Text>() == "retained");
       retained = nullptr;
       io.waitScope.poll();
@@ -4693,7 +4310,9 @@ struct DurableLogChannelTest {
     };
 
     { // Both questions, and a request that is sent.
-      KJ_REQUIRE(port.openObject(identity, 1).wait(io.waitScope).ready && untouched(), "the first one promises nothing");
+      auto unavailable = port.openObject(identity, 1).wait(io.waitScope);
+      KJ_REQUIRE(!unavailable.ready && unavailable.status == 503 && untouched(),
+          "opening without a registered data service must leave the cache untouched");
       auto hold = reserve(7);
       KJ_REQUIRE(there([&](DurableLog&) { return object.holders.at("d0-7").requests == 1 && object.dispatchPending == 1; }));
       hold.sent();
@@ -4799,29 +4418,6 @@ struct DurableLogChannelTest {
       close("d0-7");
       fresh();
     }
-    { // A caller that does not want to wait for a rebuild asks for its end.
-      kj::Own<kj::PromiseFulfiller<void>> rebuilt;  // the log's
-      there([&](DurableLog& log) {
-        auto rebuild = kj::newPromiseAndFulfiller<void>();
-        object.state = DurableLog::ObjectState::REBUILDING;
-        log.rebuilding.insert({name, rebuild.promise.fork()});
-        rebuilt = kj::mv(rebuild.fulfiller);
-      });
-      auto waits = port.openObject(identity, 1);
-      KJ_REQUIRE(port.openObject(identity, 1, true, false).wait(io.waitScope).code == "DO_ALARM_REBUILDING");
-      auto ended = port.waitForAlarmRebuild(identity);
-      settle();
-      KJ_REQUIRE(!ended.poll(io.waitScope) && !waits.poll(io.waitScope));
-      there([&](DurableLog&) {
-        object.state = DurableLog::ObjectState::LOCAL;
-        rebuilt->fulfill();
-        rebuilt = nullptr;
-      });
-      ended.wait(io.waitScope);
-      KJ_REQUIRE(waits.wait(io.waitScope).ready);
-      there([&](DurableLog& log) { log.rebuilding.erase(name); });
-      port.waitForAlarmRebuild(identity).wait(io.waitScope);
-    }
     { // A namespace that is being deleted. What the answer says holds from the catalog on that was set before.
       const auto catalog = [&](const char* status) {
         port.setCatalog({std::make_shared<const DeploymentState::NamespaceOwners>(DeploymentState::NamespaceOwners{
@@ -4867,7 +4463,6 @@ struct DurableLogChannelTest {
       port.shardGone(ns, 0, 1, "test", 0);
       auto answer = ask(7).wait(io.waitScope);
       KJ_REQUIRE(!answer.ready && !answer.notReady && answer.code == "DO_SHARD_EPOCH_MISMATCH");
-      KJ_REQUIRE(port.openObject(identity, 1).wait(io.waitScope).code == "DO_SHARD_EPOCH_MISMATCH");
       hold.neverSent();
       KJ_REQUIRE(there([&](DurableLog&) { return object.holders.empty() && object.dispatchedChannel.empty(); }));
     }
@@ -4878,11 +4473,15 @@ struct DurableLogChannelTest {
       auto again = identity;
       again.shardEpoch = 2;
       port.setNodeEpoch(2);
-      KJ_REQUIRE(port.openObject(again, 1).wait(io.waitScope).code == "DO_SHARD_EPOCH_MISMATCH");
       auto answer = port.reserveObject(again, 1, "d0", 7, "").wait(io.waitScope);
       KJ_REQUIRE(!answer.ready && !answer.notReady && answer.code == "DO_SHARD_EPOCH_MISMATCH");
-      KJ_REQUIRE(port.openObject(again, 2).wait(io.waitScope).ready);
-      KJ_REQUIRE(port.reserveObject(again, 2, "d0", 7, "").wait(io.waitScope).ready);
+      duringLog(port, [](DurableLog& log) -> kj::Promise<void> {
+        if (log.epochChanging) co_await log.epochChange->addBranch();
+        KJ_REQUIRE(log.registeredAt(2));
+      }).wait(io.waitScope);
+      auto current = port.reserveObject(again, 2, "d0", 7, "").wait(io.waitScope);
+      KJ_REQUIRE(current.ready, current.code.c_str(), current.reason.c_str());
+      current.hold.neverSent();
       KJ_REQUIRE(untouched());
 
       // What is still out when the log ends does nothing.
@@ -5153,351 +4752,6 @@ struct DurableLogChannelTest {
     const kj::HttpHeaderTable& table;
     kj::HttpHeaderId ifNoneMatch;
   };
-
-#ifdef __linux__
-  static void recoverySnapshotSuperseded() {
-    auto tmp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-snapshot-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(tmp.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(tmp, ignored); });
-    auto io = kj::setupAsyncIo();
-    auto& timer = io.provider->getTimer();
-    const auto eventThread = std::this_thread::get_id();
-    kj::HttpHeaderTable::Builder builder;
-    auto ifNoneMatch = builder.add("If-None-Match");
-    auto table = builder.build();
-    HeldStore store(*table, ifNoneMatch);
-    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    kj::HttpServer server(timer, *table, store);
-    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-    ObjectStoreConfig config;
-    config.bucket = "b";
-    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-    config.accessKey = "test-only";
-    config.secretKey = "test-only";
-    MembershipView membership;
-    membership.heldEpochs.insert("1");
-    const std::string ns(64, 'a'), id(64, '1'), otherId(64, '2');
-    const size_t partBytes = 65536;
-    const std::string firstPart(partBytes, 'a'), secondPart = "snapshot second part";
-    const auto image = firstPart + secondPart;
-    const auto root = makeRootStorageRef(ns, id, 1);
-    const auto name = durableHostName(ns, id, 1);
-    const auto staged = root.databasePath(tmp, 0, "", ".rebuild-1-1");
-    ObjectManifest manifest;
-    manifest.namespaceId = ns;
-    manifest.objectId = id;
-    manifest.revision = 1;
-    manifest.shardEpoch = 1;
-    manifest.hasSnapshot = true;
-    manifest.snapshotSequence = 5;
-    manifest.snapshotParts = 2;
-    manifest.snapshotBytes = image.size();
-    manifest.snapshotNodeId = "node";
-    manifest.snapshotNodeEpoch = manifest.snapshotShardEpoch = 1;
-    manifest.facets.push_back({0, 0, "", objectSha256(image), image.size(), 2, 5});
-    store.objects[objectManifestKey(ns, id, 1)] = objectManifestJson(manifest);
-    store.objects[objectSnapshotPartKey(ns, id, 5, 0, 0)] = firstPart;
-    store.objects[objectSnapshotPartKey(ns, id, 5, 0, 1)] = secondPart;
-    store.objects[shardEpochKey(ns, 0, 1)] = shardEpochJson(
-        {ns, "node", "first", "instance", "nonce", "", 0, 1, 1, 1, 1});
-    store.objects[shardEpochKey(ns, 0, 2)] = shardEpochJson(
-        {ns, "node", "restart", "instance", "new-nonce", "node", 0, 2, 1, 1, 2, 1, 1});
-
-    HeldFileStep flushed;
-    KJ_DEFER(observeFsync = {});
-    DurableLog::Settings settings{"node", "instance", tmp, {}, true, 250, 100};
-    settings.config.rebuildConcurrency = 2;
-    settings.config.snapshotPartBytes = partBytes;
-    settings.config.recoverParallelism = 1;
-    DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, {});
-    KJ_DEFER(flushed.release());
-    log.nodeEpoch = 1;
-    std::filesystem::create_directories(log.logDirectory());
-    KJ_REQUIRE(log.initializeRecovery());
-    observeFsync = [&](int fd) {
-      const auto path = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd));
-      if (path != staged) return;
-      KJ_REQUIRE(std::this_thread::get_id() != eventThread, "the downloaded snapshot must be synced off-loop");
-      flushed.block();
-    };
-
-    const auto firstIdentity = DurableLog::ObjectIdentity{ns, id, "", 1, 1, 0};
-    auto first = log.openObject(firstIdentity, false).eagerlyEvaluate(nullptr);
-    timer.timeoutAfter(3 * kj::SECONDS, kj::mv(flushed.entered.promise)).wait(io.waitScope);
-    KJ_REQUIRE(readFile(staged) == image, "both snapshot parts must be at their respective offsets at fsync");
-    const auto generation = log.objects.at(name).rebuildGeneration;
-
-    auto nextIdentity = firstIdentity;
-    nextIdentity.shardEpoch = 2;
-    auto successor = log.openObject(nextIdentity, false).eagerlyEvaluate(nullptr);
-    auto independent = log.openObject({ns, otherId, "", 1, 1, 0}, false);
-    const auto other = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(independent)).wait(io.waitScope);
-    KJ_REQUIRE(other.ready, "another object can finish while the first object's file lane is held", other.reason.c_str());
-    KJ_REQUIRE(!successor.poll(io.waitScope) && log.objects.at(name).rebuildGeneration == generation,
-        "the newer generation must wait for the superseded worker before beginning");
-    KJ_REQUIRE(readFile(staged) == image, "cancelled staging cleanup must wait for the ongoing fsync job");
-
-    flushed.release();
-    const auto result = timer.timeoutAfter(3 * kj::SECONDS, kj::mv(successor)).wait(io.waitScope);
-    KJ_REQUIRE(result.ready, result.code.c_str(), result.reason.c_str());
-    KJ_REQUIRE(log.objects.at(name).rebuildGeneration != generation && log.objects.at(name).rebuilds == 1,
-        "only the successor may complete recovery");
-    KJ_REQUIRE(!first.wait(io.waitScope).ready);
-    KJ_REQUIRE(!std::filesystem::exists(staged) && readFile(root.databasePath(tmp, 0)) == image);
-  }
-#endif
-
-  static void recoveryRequeue() {
-    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-queue-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
-    auto io = kj::setupAsyncIo();
-    auto& timer = io.provider->getTimer();
-    kj::HttpHeaderTable::Builder builder;
-    auto ifNoneMatch = builder.add("If-None-Match");
-    auto table = builder.build();
-    HeldStore store(*table, ifNoneMatch);
-    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    kj::HttpServer server(timer, *table, store);
-    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-    ObjectStoreConfig config;
-    config.bucket = "b";
-    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-    config.accessKey = "test-only";
-    config.secretKey = "test-only";
-    MembershipView membership;
-    membership.heldEpochs.insert("9");
-    const std::string ns(64, 'a');
-    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
-        {ns, "new", "timeout", "new-instance", "nonce", "old", 1, 2, 9, 2, 1, 1, 7});
-    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
-        {ns, "old", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
-    store.objects[memberRegistrationKey("old", 7)] = memberRecordJson({"old", "old:8934", "active", "old-instance", 7});
-    auto owner = kj::newPromiseAndFulfiller<void>();
-    auto ownerReply = owner.promise.fork();
-    unsigned ownerCalls = 0;
-    DurableLog::Hooks hooks;
-    hooks.fetchTail = [&](std::string node, DurableTailAsk) -> kj::Promise<DurableTailAnswer> {
-      KJ_REQUIRE(node == "old");
-      ++ownerCalls;
-      co_await ownerReply.addBranch();
-      co_return DurableTailAnswer{.ownerConfirmed = true};
-    };
-    DurableLog::Settings settings{"new", "new-instance", temp, {}};
-    settings.config.rebuildConcurrency = 1;
-    DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, std::move(hooks));
-    log.nodeEpoch = 9;
-    std::filesystem::create_directories(log.logDirectory());
-    KJ_REQUIRE(log.initializeRecovery());
-
-    auto until = [&](const char* phase, auto predicate) {
-      auto end = timer.now() + 4 * kj::SECONDS;
-      while (!predicate() && timer.now() < end) timer.afterDelay(5 * kj::MILLISECONDS).wait(io.waitScope);
-      KJ_REQUIRE(predicate(), "rebuild did not reach the expected phase", phase, ownerCalls, log.json("{}").c_str());
-    };
-    auto id = [&](char digit) { return DurableLog::ObjectIdentity{ns, std::string(64, digit), "", 2, 2, 1}; };
-    auto name = [&](char digit) { return durableHostName(ns, id(digit).objectId, 2); };
-    auto open = [&](char digit, bool background) {
-      return log.openObject(id(digit), false, background, false).wait(io.waitScope);
-    };
-    auto holdManifest = [&](char digit) {
-      const auto prefix = objectManifestPrefix(ns, id(digit).objectId) + "/";
-      auto gate = kj::newPromiseAndFulfiller<void>();
-      store.reads.emplace(prefix, gate.promise.fork());
-      return std::pair(prefix, kj::mv(gate.fulfiller));
-    };
-    auto cancel = [&](char digit) { log.rebuildCancelers.at(name(digit))->cancel("fixture cancellation"); };
-    auto check = [&](uint32_t active, uint32_t background) {
-      KJ_REQUIRE(log.activeRebuilds == active && log.activeBackgroundRebuilds == background &&
-          background <= active && active <= settings.config.rebuildConcurrency);
-    };
-
-    // A new shard reads its first epoch under the preparation slot even
-    // while both waiting-recovery metadata permits are occupied.
-    const std::string newNs(64, 'b');
-    const auto newEpoch = shardEpochKey(newNs, 0, 1);
-    store.objects[newEpoch] = shardEpochJson(
-        {newNs, "new", "first", "new-instance", "nonce", "", 0, 1, 9, 1, 1});
-    {
-      auto busyOne = log.recoveryMetadata.acquire().wait(io.waitScope);
-      auto busyTwo = log.recoveryMetadata.acquire().wait(io.waitScope);
-      auto heldEpoch = kj::newPromiseAndFulfiller<void>();
-      store.reads.emplace(newEpoch, heldEpoch.promise.fork());
-      auto firstAccess = log.openObject({newNs, std::string(64, '1'), "", 1, 1, 0}, false)
-          .eagerlyEvaluate(nullptr);
-      until("first epoch read", [&] { return store.heldReads.contains(newEpoch); });
-      check(1, 0);
-      heldEpoch.fulfiller->fulfill();
-      KJ_REQUIRE(firstAccess.wait(io.waitScope).ready && log.recoveryMetadata.started() == 2 &&
-          log.waitingRecoveryPublication.started() == 0);
-      check(0, 0);
-    }
-
-    auto first = holdManifest('1');
-    KJ_REQUIRE(open('1', true).code == "DO_ALARM_REBUILDING");
-    until("initial manifest read", [&] { return store.heldReads.contains(first.first); });
-    check(1, 1);
-    KJ_REQUIRE(open('2', true).code == "DO_ALARM_REBUILDING");
-    KJ_REQUIRE(log.queuedRebuildIndex.contains(name('2')));
-    cancel('2');
-    check(1, 1);
-    KJ_REQUIRE(!log.queuedRebuildIndex.contains(name('2')));
-    first.second->fulfill();
-    until("tail wait", [&] { return ownerCalls == 1 && log.rebuildRuns.at(name('1'))->parkedAtMs != 0; });
-    check(0, 0);
-    KJ_REQUIRE(log.objectOf(name('1'))->state == DurableLog::ObjectState::REBUILDING);
-    KJ_REQUIRE(open('1', false).code == "DO_ALARM_REBUILDING");
-    KJ_REQUIRE(!log.rebuildRuns.at(name('1'))->background && log.backgroundRebuildMetadataBytes == 0);
-
-    auto blocker = holdManifest('3');
-    KJ_REQUIRE(open('3', false).code == "DO_ALARM_REBUILDING");
-    until("held foreground preparation", [&] { return store.heldReads.contains(blocker.first); });
-    check(1, 0);
-    owner.fulfiller->fulfill();
-    until("replay admission", [&] { return log.queuedRebuildIndex.contains(name('1')); });
-    KJ_REQUIRE(log.rebuildRuns.at(name('1'))->phase == DurableLog::RebuildPhase::RESUMING);
-    cancel('3');
-    check(1, 0);  // The waking rebuild owns the slot before its coroutine resumes.
-    cancel('1');
-    check(0, 0);
-    KJ_REQUIRE(log.rebuildRuns.empty() && log.queuedRebuildIndex.empty() && log.rebuildMetadataBytes == 0);
-
-    owner = kj::newPromiseAndFulfiller<void>();
-    ownerReply = owner.promise.fork();
-    KJ_REQUIRE(open('4', true).code == "DO_ALARM_REBUILDING");
-    until("second tail wait", [&] { return ownerCalls == 2; });
-    check(0, 0);
-    cancel('4');
-    check(0, 0);
-    KJ_REQUIRE(log.rebuildMetadataBytes == 0 && log.backgroundRebuildMetadataBytes == 0);
-
-    // A returning owner can release a waiting recovery with a complete proof.
-    // Its publication takes the same permit as a bounded cut.
-    const auto publications = log.waitingRecoveryPublication.started();
-    auto returning = log.openObject(id('b'), false).eagerlyEvaluate(nullptr);
-    until("waiting for the returning owner", [&] { return ownerCalls == 3 && log.rebuildRuns.at(name('b'))->parkedAtMs != 0; });
-    owner.fulfiller->fulfill();
-    KJ_REQUIRE(returning.wait(io.waitScope).ready && log.waitingRecoveryPublication.started() == publications + 1);
-    check(0, 0);
-
-    // Hold/cancel a real preparation after filling the background share with
-    // queued jobs. A request can still enter the foreground queue.
-    auto budgetBlocker = holdManifest('5');
-    log.rebuildMetadataLimit = 4 * DurableLog::REBUILD_ENTRY_BYTES;
-    for (char digit : {'5', '6', '7'}) KJ_REQUIRE(open(digit, true).code == "DO_ALARM_REBUILDING");
-    KJ_REQUIRE(open('8', true).code == "DO_RECOVERING");
-    KJ_REQUIRE(open('9', false).code == "DO_ALARM_REBUILDING" && log.queuedRebuildIndex.contains(name('9')));
-    for (char digit : {'9', '7', '6', '5'}) cancel(digit);
-    check(0, 0);
-
-    // Let entry admission succeed and exhaust the remaining bytes inside
-    // fetchTails. The real open must surface a retryable recovery refusal.
-    log.rebuildMetadataLimit = DurableLog::REBUILD_ENTRY_BYTES + 32;
-    const auto refused = log.openObject(id('a'), false).wait(io.waitScope);
-    KJ_REQUIRE(!refused.ready && refused.status == 503 && refused.code == "DO_RECOVERING" &&
-        log.rebuildMetadataRefusals == 2 && log.rebuildMetadataBytes == 0);
-
-    const auto memberKey = memberRegistrationKey("old", 7);
-    store.unreadable.insert(memberKey);
-    log.recoveryDiscoveryAtMs = 0;
-    const auto discovery = log.tailTargets().wait(io.waitScope);
-    KJ_REQUIRE(discovery->addresses.contains("old/7@old:8934") && discovery->unresolved.contains(memberKey),
-        "a failed later discovery preserves a previously known holder");
-
-    // A first epoch that names a remote owner needs that owner's proof.
-    // The rebuild parks and its discovery waits for a permit.
-    const std::string foreignNs(64, 'c'), foreignId(64, '1');
-    const auto foreignName = durableHostName(foreignNs, foreignId, 1);
-    store.objects[shardEpochKey(foreignNs, 0, 1)] = shardEpochJson(
-        {foreignNs, "old", "first", "old-instance", "nonce", "", 0, 1, 7, 1, 1});
-    log.rebuildMetadataLimit = DurableLog::REBUILD_METADATA_LIMIT;
-    log.recoveryDiscoveryAtMs = 0;
-    auto busyOne = log.recoveryMetadata.acquire().wait(io.waitScope);
-    auto busyTwo = log.recoveryMetadata.acquire().wait(io.waitScope);
-    const auto metadataStarts = log.recoveryMetadata.started();
-    auto heldDiscovery = kj::newPromiseAndFulfiller<void>();
-    store.reads.emplace(MEMBERS_PREFIX, heldDiscovery.promise.fork());
-    auto foreignAccess = log.openObject({foreignNs, foreignId, "", 1, 1, 0}, false).eagerlyEvaluate(nullptr);
-    until("foreign first epoch parks", [&] {
-      auto run = log.rebuildRuns.find(foreignName);
-      return run != log.rebuildRuns.end() && run->second->parkedAtMs != 0;
-    });
-    check(0, 0);
-    KJ_REQUIRE(!foreignAccess.poll(io.waitScope) && !store.heldReads.contains(MEMBERS_PREFIX) &&
-        log.recoveryMetadata.started() == metadataStarts);
-    busyOne = nullptr;
-    until("foreign first epoch discovery", [&] { return store.heldReads.contains(MEMBERS_PREFIX); });
-    KJ_REQUIRE(log.recoveryMetadata.started() == metadataStarts + 1 && !foreignAccess.poll(io.waitScope));
-    check(0, 0);
-    log.rebuildCancelers.at(foreignName)->cancel("fixture cancellation");
-    heldDiscovery.fulfiller->fulfill();
-    KJ_REQUIRE(!foreignAccess.wait(io.waitScope).ready);
-    busyTwo = nullptr;
-
-    // Exercise a real acquisition and reuse only the authority it read from
-    // the store for that shard and ownership epoch.
-    membership.epoch = "9";
-    membership.conditionalPutAtomic = "true";
-    DurableShards shards({"new"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
-    const std::string reusedNs(64, 'd');
-    const auto predecessorKey = shardEpochKey(reusedNs, 0, 1);
-    const auto predecessor = shardEpochJson(
-        {reusedNs, "old", "first", "old-instance", "nonce", "", 0, 1, 7, 1, 1});
-    store.objects[predecessorKey] = predecessor;
-    store.objects[shardReleasedKey(reusedNs, 0, 1)] = "";
-    store.sendStoreTimes = true;
-    ObjectStore rootStore(config, io.provider->getNetwork(), timer);
-    store.objects[DO_ROOT_FORMAT_KEY] = DO_ROOT_FORMAT_BYTES;
-    DurableRootGuard guard(rootStore, timer, rootStore.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope));
-    shards.setRootGuard(guard);
-    shards.onEpochLearned([&](const std::string& ns, uint32_t shard, uint64_t shardEpoch,
-        std::shared_ptr<const ObjectResponse> predecessor) {
-      log.shardEpochLearned(ns, shard, shardEpoch, std::move(predecessor));
-    });
-    store.unreadable.insert(DO_ROOT_FORMAT_KEY);
-    const auto unavailable = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
-    KJ_REQUIRE(unavailable.code == "STORAGE_UNAVAILABLE" && !store.objects.contains(shardEpochKey(reusedNs, 0, 2)));
-    store.unreadable.erase(DO_ROOT_FORMAT_KEY);
-    const auto acquired = shards.accept(reusedNs, 0, 0, "peer").wait(io.waitScope);
-    KJ_REQUIRE(acquired.kind == ShardRoute::Kind::LOCAL && acquired.epoch == 2);
-    const DurableLog::ObjectIdentity reused{reusedNs, std::string(64, '1'), "", 2, 2, 0};
-    store.unreadable.insert(predecessorKey);
-    const auto started = log.recoveryMetadata.started();
-    const auto response = log.readSourceEpoch(reused, 1, false).wait(io.waitScope);
-    KJ_REQUIRE(response->bytes == predecessor && response->lastModifiedUnixMs > 0 &&
-        log.recoveryMetadata.started() == started && log.reusedPredecessorEpochs == 1);
-    // It stands for this shard, this ownership and the epoch before it, and for nothing else.
-    for (const auto& [ns, shard, held, source] : std::vector<std::tuple<std::string, uint32_t, uint64_t, uint64_t>>{
-        {reusedNs, 0, 2, 2}, {reusedNs, 0, 3, 1}, {reusedNs, 0, 3, 2}, {reusedNs, 1, 2, 1}, {std::string(64, 'e'), 0, 2, 1}}) {
-      auto other = reused;
-      other.namespaceId = ns;
-      other.shard = shard;
-      other.shardEpoch = held;
-      (void)kj::runCatchingExceptions([&] { log.readSourceEpoch(other, source, false).wait(io.waitScope); });
-      KJ_REQUIRE(log.reusedPredecessorEpochs == 1, shard, held, source);
-    }
-    // The same read protects both recovery-only publication and snapshot replacement.
-    log.guardRoot(guard.accepted(), [] {});
-    auto& object = log.objects[durableHostName(reusedNs, reused.objectId, 2)];
-    log.locate(object, reusedNs, reused.objectId, 2);
-    object.shardEpoch = 2;
-    store.unreadable.insert(DO_ROOT_FORMAT_KEY);
-    for (bool snapshot : {false, true}) {
-      bool failed = false;
-      try {
-        log.writeManifest(object, snapshot, 0).wait(io.waitScope);
-      } catch (const kj::Exception& error) { failed = isStorageFailure(error); }
-      KJ_REQUIRE(failed && !store.objects.contains(objectManifestKey(reusedNs, reused.objectId, 1)));
-    }
-    store.unreadable.erase(DO_ROOT_FORMAT_KEY);
-    KJ_REQUIRE(log.writeManifest(object, false, 0).wait(io.waitScope));
-    log.shardEpochLearned(reusedNs, 0, 2);
-    KJ_REQUIRE(log.predecessorEpochs.size() == 1, "the owner's epoch is learnt more than once");
-    log.fenceOwner(reusedNs, 0, 1, "fixture", false);
-    KJ_REQUIRE(log.predecessorEpochs.size() == 1);
-    log.shardGone(reusedNs, 0, 2, "fixture", 0);
-    KJ_REQUIRE(log.predecessorEpochs.empty());
-  }
 
   static std::vector<LogRecord> recoveryWal(const std::string& name,
       const std::vector<std::pair<std::string_view, bool>>& pages, uint32_t checkpoint = 0) {
@@ -6119,7 +5373,7 @@ struct DurableLogChannelTest {
       KJ_REQUIRE(refusedWithoutEvidence(pausedTail([&] { log.isolated.insert(2); }, true)));
       log.isolated.erase(2);
       KJ_REQUIRE(refusedWithoutEvidence(pausedTail([&] {
-        KJ_REQUIRE(log.openObject({ns, id, "", 1, 2, 1}, false).wait(io.waitScope).ready);
+        log.shardEpochLearned(ns, 1, 2);
       })));
       const auto afterCancel = pausedTail([] {}, false, true);
       KJ_REQUIRE(afterCancel.refusal.empty() && afterCancel.count == 1 &&
@@ -6249,7 +5503,7 @@ struct DurableLogChannelTest {
         << " restart-refused=1 restored-held-refused=1 same-inode-integrity-checked=1" << '\n';
   }
 
-  static void recoveryTransactionCut(std::string_view mode) {
+  static void ownerWalPaging(std::string_view mode) {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-transaction-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
@@ -6270,650 +5524,8 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("9");
     const std::string ns(64, 'a');
-    if (mode.starts_with("owner-wal-")) {
-      ownerWalPaging(temp, io, config, membership, ns, mode);
-      return;
-    }
-    if (mode == "recovery-transaction-segments") {
-      recoveryTransactionSegments(temp, io, store, config, membership, ns);
-      return;
-    }
-    if (mode != "recovery-transaction-cut") {
-      recoveryTransactionDisk(mode, temp, io, store, config, membership, ns);
-      return;
-    }
-    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
-        {ns, "old", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
-    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
-        {ns, "new", "timeout", "new-instance", "nonce", "old", 1, 2, 9, 2, 1, 1, 7});
-    store.objects[shardEpochKey(ns, 2, 1)] = shardEpochJson(
-        {ns, "new", "first", "new-instance", "nonce", "", 2, 1, 9, 1, 1});
-    store.objects[shardEpochKey(ns, 3, 1)] = shardEpochJson(
-        {ns, "new", "first", "new-instance", "nonce", "", 3, 1, 9, 1, 1});
-    store.objects[shardEpochKey(ns, 3, 2)] = shardEpochJson(
-        {ns, "new", "timeout", "new-instance", "nonce", "new", 3, 2, 9, 2, 1, 1, 9});
-    DurableLog log({"new", "new-instance", temp, {}, true, 0, 1000}, config, io.provider->getNetwork(),
-        timer, *io.lowLevelProvider, membership, {});
-    log.nodeEpoch = 9;
-    std::filesystem::create_directories(log.logDirectory());
-    KJ_REQUIRE(log.initializeRecovery());
-
-    const std::string prior(512, 'a'), earlierPart(512, 'b'), laterPart(512, 'c'), committed(512, 'd');
-    auto verify = [&](char id, bool final, bool gap, bool cut = true, bool otherDataEpoch = false) {
-      const std::string objectId(64, id);
-      const uint64_t epoch = cut || otherDataEpoch ? 2 : 1;
-      const DurableLog::ObjectIdentity identity{ns, objectId, "", epoch, epoch, otherDataEpoch ? 3u : cut ? 1u : 2u};
-      const auto host = durableHostName(ns, objectId, identity.dataEpoch);
-      auto wal = recoveryWal(ns + "/" + objectId,
-          {{prior, true}, {earlierPart, false}, {laterPart, false}, {committed, true}});
-      const auto firstSeq = log.appendedSeq + 1;
-      for (size_t i = 0; i < (final ? wal.size() : wal.size() - 1); ++i) {
-        if (gap && i == 2) continue;
-        auto& record = wal[i];
-        record.nodeSeq = firstSeq + i;
-        record.nodeEpoch = log.nodeEpoch;
-        record.shard = identity.shard;
-        record.shardEpoch = otherDataEpoch ? 1 : identity.shardEpoch;
-        record.dataEpoch = otherDataEpoch ? 1 : identity.dataEpoch;
-        record.txn = i ? 2 : 1;
-        auto bytes = i ? encodeTransactionPart(record, {firstSeq + 1, uint32_t(i - 1), i == 3})
-                       : encodeLogRecord(record);
-        log.records.emplace(record.nodeSeq, std::make_shared<const std::string>(std::move(bytes)));
-        log.rememberParsedRecord(record);
-        log.appendedSeq = record.nodeSeq;
-      }
-      log.nextSeq = log.appendedSeq;
-      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log.openObject(identity, false)).wait(io.waitScope);
-      if (gap) {
-        KJ_REQUIRE(!ready.ready && ready.code == "STORAGE_UNAVAILABLE", ready.code.c_str(), ready.reason.c_str());
-        KJ_REQUIRE(!log.readManifest(ns, objectId).wait(io.waitScope), "unsafe replay cannot publish a new manifest");
-        return;
-      }
-      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
-      const auto* image = log.objectOf(host);
-      const auto expectedSeq = firstSeq + (final ? 3 : 0);
-      const auto checkpoint = otherDataEpoch ? 0 : expectedSeq;
-      const auto& expectedPage = final ? committed : prior;
-      const auto& facet = image->facets.at(0);
-      KJ_REQUIRE(readFile(log.databasePath(*image, 0)) == expectedPage, "installed database has only complete commits");
-      KJ_REQUIRE(facet.checkpointedSeq == checkpoint && facet.txn == (final ? 2 : 1));
-      const auto position = readFile(image->positionPath(temp));
-      KJ_REQUIRE(position.find("\"checkpointedSeq\":\"" + std::to_string(checkpoint) + "\"") != std::string::npos);
-      const auto manifest = log.readManifest(ns, objectId).wait(io.waitScope);
-      KJ_REQUIRE(manifest.has_value() && manifest->hasSnapshot == (cut || final));
-      if (manifest->hasSnapshot) {
-        KJ_REQUIRE(manifest->snapshotShardEpoch == identity.shardEpoch);
-        KJ_REQUIRE(manifest->facets.size() == 1 && manifest->facets[0].upToSeq == checkpoint);
-        KJ_REQUIRE(store.objects.at(objectSnapshotPartKey(ns, objectId, manifest->snapshotSequence, 0, 0)) == expectedPage);
-      } else {
-        const auto published = log.readSegments(*manifest, ns + "/" + objectId).wait(io.waitScope);
-        KJ_REQUIRE(published.size() == 1 && published.front().nodeSeq == expectedSeq);
-      }
-      if (!final) {
-        const auto sourceEpoch = otherDataEpoch ? 1 : identity.shardEpoch;
-        const std::vector<std::pair<uint64_t, uint64_t>> excluded{{sourceEpoch, firstSeq + 1}, {sourceEpoch, firstSeq + 2}};
-        KJ_REQUIRE(manifest->isolated == excluded, "the complete unfinished group is excluded from future recovery");
-        KJ_REQUIRE(log.isolated.contains(firstSeq + 1) && log.isolated.contains(firstSeq + 2));
-        if (otherDataEpoch) {
-          const auto source = durableHostName(ns, objectId, 1);
-          const DurableLog::RecoveryGroupKey key{9, firstSeq + 1};
-          const auto& target = log.recoveryStates.at(host).groupExclusions.at(key);
-          KJ_REQUIRE(target.objectName == host && target.group->sourceDataEpoch == 1 &&
-              log.recoveryStates.at(source).groupExclusions.contains(key));
-        }
-      }
-    };
-    verify('1', false, false);
-    verify('2', true, false);
-    verify('3', true, true);
-    verify('4', false, false, false);
-    verify('5', true, false, false);
-    verify('6', false, false, false, true);
-    KJ_REQUIRE(log.replayStops == 1, "a fragmented history fails closed");
+    ownerWalPaging(temp, io, config, membership, ns, mode);
   }
-
-  static void recoveryTransactionSegments(const std::filesystem::path& disk, kj::AsyncIoContext& io,
-      HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership, const std::string& ns) {
-    auto& timer = io.provider->getTimer();
-    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
-        {ns, "new", "first", "new-instance", "nonce", "", 1, 1, 9, 1, 1});
-    DurableLog log({"new", "new-instance", disk, {}, true, 0, 1000}, config, io.provider->getNetwork(),
-        timer, *io.lowLevelProvider, membership, {});
-    log.setNodeEpoch(9).wait(io.waitScope);
-    const std::string initial(512, 'a'), partial(512, 'b'), commit(512, 'c');
-    uint64_t segment = 0;
-    auto verify = [&](char id, std::vector<size_t> referenced, bool conflicting = false) {
-      const std::string objectId(64, id);
-      const auto object = makeRootStorageRef(ns, objectId, 1);
-      ObjectManifest manifest;
-      manifest.namespaceId = ns;
-      manifest.objectId = objectId;
-      manifest.shard = 1;
-      manifest.shardEpoch = manifest.revision = 1;
-      auto wal = recoveryWal(ns + "/" + objectId, {{initial, true}, {partial, false}, {commit, true}});
-      for (auto& record : wal) {
-        record.nodeEpoch = 9;
-        record.txn = record.nodeSeq == 1 ? 1 : 2;
-      }
-      auto partOf = [](size_t i) -> std::optional<TransactionPart> {
-        if (i == 0) return std::nullopt;
-        return TransactionPart{2, uint32_t(i - 1), i == 2};
-      };
-      for (size_t i = 0; i < wal.size(); ++i) {
-        const auto& record = wal[i];
-        SegmentHeader header;
-        header.nodeId = "new";
-        header.nodeEpoch = 9;
-        header.segment = ++segment;
-        const auto target = i ? encodedTransactionPartSize(record) : encodedLogRecordSize(record);
-        TransactionSegmentBuilder builder(std::move(header), target);
-        KJ_REQUIRE(builder.add(record, partOf(i)));
-        if (i + 1 < wal.size()) KJ_REQUIRE(!builder.add(wal[i + 1], partOf(i + 1)));
-        const auto body = builder.finish();
-        KJ_REQUIRE(builder.segmentHeader().records == 1 && builder.segmentHeader().bytes == target);
-        if (i) KJ_REQUIRE(!decodeSegment(body), "a legacy segment decoder must refuse multipart WAL");
-        store.objects[nodeSegmentKey("new", 9, segment)] = body;
-        if (std::find(referenced.begin(), referenced.end(), i) != referenced.end()) {
-          manifest.segments.push_back({"new", 9, segment, record.nodeSeq, record.nodeSeq, 1});
-        }
-      }
-      if (conflicting) {
-        auto other = wal.back();
-        ++other.sentAtMonotonicNs;
-        SegmentHeader header;
-        header.nodeId = "new";
-        header.nodeEpoch = 9;
-        header.segment = ++segment;
-        TransactionSegmentBuilder builder(std::move(header), encodedTransactionPartSize(other));
-        KJ_REQUIRE(builder.add(other, partOf(2)));
-        store.objects[nodeSegmentKey("new", 9, segment)] = builder.finish();
-        manifest.segments.push_back({"new", 9, segment, other.nodeSeq, other.nodeSeq, 1});
-      }
-      store.objects[objectManifestKey(ns, objectId, 1)] = objectManifestJson(manifest);
-      auto get = [&](std::string key) { return log.store->get(std::move(key)); };
-      auto yield = [&] { return timer.afterDelay(0 * kj::MILLISECONDS); };
-      HistoryBudget budget;
-      auto checkedHistory = readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, &budget, yield)
-          .wait(io.waitScope);
-      KJ_REQUIRE(budget.records == checkedHistory.size() && budget.payloadBytes > 0);
-      const bool invalid = conflicting || referenced.size() != wal.size();
-      const auto stagedReplay = object.databasePath(disk, 0, "", ".replay-test");
-      auto replayError = kj::runCatchingExceptions([&] {
-        const auto replayed = log.replayToAsync(object, ns + "/" + objectId, 1, ".replay-test", std::move(checkedHistory),
-            {}, 0, {}, {}, [] {}).wait(io.waitScope);
-        KJ_REQUIRE(replayed.at(0).checkpointedSeq == 3 && replayed.at(0).txn == 2);
-      });
-      if (invalid) {
-        KJ_REQUIRE(replayError != kj::none && !std::filesystem::exists(stagedReplay));
-      } else {
-        KJ_REQUIRE(replayError == kj::none && readFile(stagedReplay) == commit);
-        HistoryBudget tooSmall;
-        tooSmall.payloadLimit = 1;
-        std::string refusal;
-        tooSmall.refuse = [&](uint64_t, uint64_t, const std::string& what) { refusal = what; };
-        auto tooLarge = kj::runCatchingExceptions([&] {
-          readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, &tooSmall, yield).wait(io.waitScope);
-        });
-        KJ_REQUIRE(tooLarge != kj::none && refusal == "payloadBytes");
-      }
-      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log.openObject({ns, objectId, "", 1, 1, 1}, false))
-          .wait(io.waitScope);
-      if (invalid) {
-        KJ_REQUIRE(!ready.ready && ready.code == "STORAGE_UNAVAILABLE", ready.code.c_str(), ready.reason.c_str());
-        KJ_REQUIRE(!std::filesystem::exists(object.databasePath(disk, 0)));
-        KJ_REQUIRE(log.readManifest(ns, objectId).wait(io.waitScope)->revision == 1);
-        return;
-      }
-      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
-      KJ_REQUIRE(readFile(object.databasePath(disk, 0)) == commit);
-      const auto* image = log.objectOf(durableHostName(ns, objectId, 1));
-      KJ_REQUIRE(image->facets.at(0).checkpointedSeq == 3 && image->facets.at(0).txn == 2);
-
-      // The key still names the same cached bytes, but this manifest claims a different range.
-      ++manifest.segments.back().lastSeq;
-      const auto cachedError = kj::runCatchingExceptions([&] {
-        log.readTransactionSegments(manifest, ns + "/" + objectId, nullptr).wait(io.waitScope);
-      });
-      const auto seedReadError = kj::runCatchingExceptions([&] {
-        readRecoveryTransactions(get, manifest, ns + "/" + objectId, 1, {}, {}, nullptr, yield).wait(io.waitScope);
-      });
-      KJ_REQUIRE(cachedError != kj::none && seedReadError != kj::none, "both readers must check the new reference");
-      KJ_REQUIRE(KJ_ASSERT_NONNULL(cachedError).getDescription().contains("manifest reference"));
-      KJ_REQUIRE(KJ_ASSERT_NONNULL(seedReadError).getDescription().contains("manifest reference"));
-    };
-    verify('1', {0, 1, 2});
-    verify('2', {0, 1});  // An uploaded final part is not proof until the manifest references it.
-    verify('3', {0, 2});
-    verify('4', {0, 1, 2}, true);
-
-    const std::string missingId(64, '5');
-    ObjectManifest missing;
-    missing.namespaceId = ns;
-    missing.objectId = missingId;
-    missing.shard = missing.shardEpoch = missing.revision = 1;
-    missing.segments.push_back({"new", 9, segment + 1, 1, 1, 1});
-    const auto missingKey = nodeSegmentKey("new", 9, segment + 1);
-    auto get = [&](std::string key) { return log.store->get(std::move(key)); };
-    const auto cached = kj::runCatchingExceptions([&] {
-      log.readTransactionSegments(missing, ns + "/" + missingId, nullptr).wait(io.waitScope);
-    });
-    const auto uncached = kj::runCatchingExceptions([&] {
-      readRecoveryTransactions(get, missing, ns + "/" + missingId, 1, {}, {}).wait(io.waitScope);
-    });
-    KJ_REQUIRE(cached != kj::none && uncached != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(cached)) &&
-        isStorageFailure(KJ_ASSERT_NONNULL(uncached)) && store.getCalls[missingKey] == 2);
-
-    const auto manifestKey = objectManifestKey(ns, missingId, 1);
-    auto rejectWrongManifest = [&](const ObjectManifest& wrong) {
-      store.objects[manifestKey] = objectManifestJson(wrong);
-      const auto failure = kj::runCatchingExceptions([&] { log.readManifest(ns, missingId).wait(io.waitScope); });
-      KJ_REQUIRE(failure != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(failure)));
-    };
-    auto wrong = missing;
-    ++wrong.revision;
-    rejectWrongManifest(wrong);
-    wrong = missing;
-    wrong.namespaceId = std::string(64, 'b');
-    rejectWrongManifest(wrong);
-    wrong = missing;
-    wrong.objectId = std::string(64, '6');
-    rejectWrongManifest(wrong);
-  }
-
-  static void recoveryTransactionDisk(std::string_view mode, const std::filesystem::path& disk,
-      kj::AsyncIoContext& io, HeldStore& store, const ObjectStoreConfig& config, MembershipView& membership,
-      const std::string& ns) {
-    auto& timer = io.provider->getTimer();
-    const bool rotate = mode == "recovery-transaction-rotation";
-    const bool rollback = mode == "recovery-transaction-rollback";
-    const auto oldBoot = std::getenv("COWORKERD_BOOT_ID_FOR_TEST");
-    const auto savedBoot = oldBoot ? std::optional<std::string>(oldBoot) : std::nullopt;
-    KJ_REQUIRE(::setenv("COWORKERD_BOOT_ID_FOR_TEST", "transaction-test-boot", 1) == 0);
-    KJ_DEFER({
-      if (savedBoot) ::setenv("COWORKERD_BOOT_ID_FOR_TEST", savedBoot->c_str(), 1);
-      else ::unsetenv("COWORKERD_BOOT_ID_FOR_TEST");
-    });
-    membership.heldEpochs.insert("7");
-    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
-        {ns, "new", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
-    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
-        {ns, "new", "timeout", "new-instance", "nonce", "new", 1, 2, 9, 2, 1, 1, 7});
-    auto makeLog = [&] {
-      return std::make_unique<DurableLog>(DurableLog::Settings{"new", "new-instance", disk, {}, true, 0, 1000},
-          config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, DurableLog::Hooks{});
-    };
-    auto log = makeLog();
-    log->setNodeEpoch(7).wait(io.waitScope);
-    KJ_REQUIRE(log->writeCacheMarker(false));
-    const std::string prior(512, 'a'), pending(512, 'b'), committed(512, 'c'), later(512, 'd');
-    const std::string incomplete(64, '1'), complete(64, '2'), unrelated(64, '3'), late(64, '4');
-    auto append = [&](LogRecord record, std::optional<TransactionPart> part = std::nullopt) {
-      record.nodeSeq = ++log->nextSeq;
-      auto encoded = std::make_shared<const std::string>(
-          part ? encodeTransactionPart(record, *part) : encodeLogRecord(record));
-      // The process protocol still emits legacy records only. Give the real
-      // append worker the fixture's encoded records at its normal queue.
-      log->pendingLogAppends.push_back({encoded, record.nodeSeq, true});
-      log->records.emplace(record.nodeSeq, encoded);
-      log->rememberParsedRecord(record);
-    };
-    auto group = [&](const std::string& objectId, bool final) {
-      auto wal = recoveryWal(ns + "/" + objectId, {{prior, true}, {pending, false}, {committed, true}, {later, true}});
-      append(std::move(wal[0]));
-      const auto first = log->nextSeq + 1;
-      wal[1].txn = wal[2].txn = 2;
-      append(std::move(wal[1]), TransactionPart{first, 0, false});
-      if (final) {
-        append(std::move(wal[2]), TransactionPart{first, 1, true});
-        wal[3].txn = 3;
-        append(std::move(wal[3]));
-      }
-    };
-    group(incomplete, false);
-    group(complete, true);
-    append(recoveryPage(ns + "/" + unrelated, later));
-    log->driveLogWrites();
-    log->waitForLogWrites().wait(io.waitScope);
-    KJ_REQUIRE(log->flushedSeq == 7 && !log->logAppendFailed);
-    KJ_REQUIRE(splitRecords(readFile(log->logPath)).size() == 7);
-
-    if (rollback) {
-      // The channel's timeout is authoritative here: this owner has no peer
-      // sessions or selected holders, and it never received a final part.
-      KJ_REQUIRE(log->peers.empty() && log->peerCount() == 0);
-      const auto name = durableHostName(ns, incomplete, 1);
-      auto& object = log->objects[name];
-      object.objectName = name;
-      object.shard = object.shardEpoch = object.openEpoch = 1;
-      log->locate(object, ns, incomplete, 1);
-      log->confirmed.insert(1);
-      const auto key = name + "/0";
-      auto& channel = log->channels["writer"];
-      channel.pid = 1;
-      channel.processId = "writer";
-      channel.openFacets.emplace(key, DurableLog::Channel::Open{{object.openEpoch, object.openGeneration}, 1});
-      auto& flight = log->inFlight[2];
-      flight.nodeSeq = 2;
-      flight.part = TransactionPart{2, 0, false};
-      flight.processId = channel.processId;
-      flight.objectKey = log->parsed.at(2).key();
-      flight.shipperKey = key;
-
-      std::string gaveUp(1, 8);  // FROM_GAVE_UP
-      auto put = [&](uint64_t value, unsigned bytes) {
-        for (unsigned i = 0; i < bytes; ++i) gaveUp.push_back(char(value >> (8 * i)));
-      };
-      put(1, 8);  // Current open.
-      put(0, 8);  // No final request.
-      put(key.size(), 2);
-      gaveUp += key;
-      log->onMessage(channel, gaveUp);
-      KJ_REQUIRE(log->isolated.contains(2) && !log->inFlight.contains(2) && log->confirmed.contains(1) &&
-          object.state == DurableLog::ObjectState::REPAIR && !log->recoveryWriteFailed);
-      const auto& decision = log->recoveryStates.at(name).groupExclusions.at({7, 2});
-      KJ_REQUIRE(decision.group->ranges.size() == 1 &&
-          decision.group->ranges[0] == std::make_pair(uint64_t(2), uint64_t(2)));
-    }
-    if (rotate) {
-      const auto name = durableHostName(ns, late, 1);
-      auto& object = log->objects[name];
-      object.objectName = name;
-      object.shard = 1;
-      object.shardEpoch = 1;
-      log->locate(object, ns, late, 1);
-      auto wal = recoveryWal(ns + "/" + late, {{pending, false}, {committed, true}});
-      append(std::move(wal[0]), TransactionPart{8, 0, false});
-      log->isolateRecords({8}, name, "unfinished multipart transaction");
-      append(std::move(wal[1]), TransactionPart{8, 1, true});
-      KJ_REQUIRE(log->isolated.contains(8) && !log->isolated.contains(9));
-      log->driveLogWrites();
-      log->setNodeEpoch(9).wait(io.waitScope);
-      KJ_REQUIRE(log->earlierExcluded.at(7).contains(8) && log->earlierExcluded.at(7).contains(9));
-    } else {
-      log.reset();
-      membership.heldEpochs.erase("7");
-      log = makeLog();
-      log->setNodeEpoch(9).wait(io.waitScope);
-      log->start().wait(io.waitScope);
-      KJ_REQUIRE(log->startupReady && log->diskTrusted && !log->recoveryReadIncomplete);
-    }
-    KJ_REQUIRE(log->records.empty() && log->predecessorLogs.at(7).complete);
-    KJ_REQUIRE(log->earlier.at(7).size() == (rollback ? 6 : 7) && log->earlierParts.size() == (rollback ? 2 : 3));
-    if (rollback) {
-      KJ_REQUIRE(log->earlierExcluded.at(7).contains(2) && !log->earlier.at(7).contains(2));
-    } else {
-      KJ_REQUIRE(log->earlierParts.at({7, 2}).firstSequence == 2 && !log->earlierParts.at({7, 2}).final);
-    }
-    KJ_REQUIRE(log->earlierParts.at({7, 5}).firstSequence == 4 && log->earlierParts.at({7, 5}).final);
-    const auto oldReader = log->tailForPage({ns, "new", 1, 1, 7, 0, complete}, true, 4096);
-    KJ_REQUIRE(!oldReader.refusal.empty() && oldReader.records.empty(), "legacy RPC cannot expose a partial group");
-    KJ_REQUIRE(store.segmentUploads.empty() && log->earlier.at(7).contains(6) &&
-        !log->readManifest(ns, complete).wait(io.waitScope),
-        "startup and a tail request must not publish predecessor records as segments");
-
-    auto verify = [&](const std::string& objectId, const std::string& page, uint64_t txn) {
-      const DurableLog::ObjectIdentity identity{ns, objectId, "", 2, 2, 1};
-      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log->openObject(identity, false)).wait(io.waitScope);
-      KJ_REQUIRE(ready.ready, ready.code.c_str(), ready.reason.c_str());
-      const auto* image = log->objectOf(durableHostName(ns, objectId, 2));
-      KJ_REQUIRE(readFile(log->databasePath(*image, 0)) == page);
-      const auto& facet = image->facets.at(0);
-      KJ_REQUIRE(facet.txn == txn && facet.checkpointedSeq == 0,
-          "the new shard epoch must not inherit the predecessor's sequence numbers");
-      return log->readManifest(ns, objectId).wait(io.waitScope).value();
-    };
-    const auto first = verify(incomplete, prior, 1);
-    const std::vector<std::pair<uint64_t, uint64_t>> exclusions{{1, 2}};
-    KJ_REQUIRE(first.isolated == exclusions);
-    const auto last = verify(complete, later, 3);
-    KJ_REQUIRE(last.hasSnapshot && last.facets.at(0).upToSeq == 0);
-    KJ_REQUIRE(store.objects.at(objectSnapshotPartKey(ns, complete, last.snapshotSequence, 0, 0)) == later);
-    verify(unrelated, later, 1);
-    if (rotate) {
-      const auto ready = timer.timeoutAfter(5 * kj::SECONDS, log->openObject({ns, late, "", 2, 2, 1}, false))
-          .wait(io.waitScope);
-      KJ_REQUIRE(ready.ready, ready.reason.c_str());
-      const auto* image = log->objectOf(durableHostName(ns, late, 2));
-      KJ_REQUIRE(image->facets.empty(), "the late continuation cannot reenter reconstruction after rotation");
-    }
-    KJ_REQUIRE(log->earlierParts.empty());
-    log.reset();
-    log = makeLog();
-    log->readRecovery(false).wait(io.waitScope);
-    for (uint64_t dataEpoch : {1, 2}) {
-      if (rollback && dataEpoch == 2) break;  // The source decision was already in both the journal and the manifest.
-      const auto host = durableHostName(ns, incomplete, dataEpoch);
-      KJ_REQUIRE(log->recoveryStates.at(host).exclusions.contains({1, 2}),
-          "the exclusion must survive a fresh read");
-    }
-    if (rollback) {
-      auto lateFinal = recoveryPage(ns + "/" + incomplete, committed);
-      lateFinal.nodeSeq = 9;
-      lateFinal.txn = 2;
-      KJ_REQUIRE(log->recoveryExcluded(lateFinal, TransactionPart{2, 1, true}),
-          "a late, unlisted continuation must still match the restarted group's identity");
-      ++lateFinal.txn;
-      const auto mismatch = kj::runCatchingExceptions([&] {
-        log->recoveryExcluded(lateFinal, TransactionPart{2, 1, true});
-      });
-      KJ_REQUIRE(mismatch != kj::none && KJ_ASSERT_NONNULL(mismatch).getDescription().contains("changed identity"));
-    }
-  }
-
-  static void recoveryFinalPerObject() {
-    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-page-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
-    auto io = kj::setupAsyncIo();
-    auto& timer = io.provider->getTimer();
-    kj::HttpHeaderTable::Builder builder;
-    auto ifNoneMatch = builder.add("If-None-Match");
-    auto table = builder.build();
-    HeldStore store(*table, ifNoneMatch);
-    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    kj::HttpServer server(timer, *table, store);
-    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-    ObjectStoreConfig config;
-    config.bucket = "b";
-    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-    config.accessKey = "test-only";
-    config.secretKey = "test-only";
-    MembershipView membership;
-    membership.heldEpochs.insert("9");
-    const std::string ns(64, 'c'), slow(64, '1'), healthy(64, '2'), page(512, 'v');
-    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
-        {ns, "new", "timeout", "new-instance", "nonce", "old", 1, 2, 9, 2, 1, 1, 7});
-    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
-        {ns, "old", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
-    store.objects[memberRegistrationKey("old", 7)] = memberRecordJson({"old", "old:8934", "active", "old-instance", 7});
-    store.objects[memberRegistrationKey("peer", 8)] = memberRecordJson({"peer", "peer:8934", "active", "peer-instance", 8});
-    auto started = kj::newPromiseAndFulfiller<void>();
-    auto bothBorrowed = kj::newPromiseAndFulfiller<void>();
-    bool failed = false;
-    unsigned firstBorrows = 0, replacements = 0, healthyPages = 0;
-    std::shared_ptr<DurableTailConnection> first;
-    DurableLog::Hooks hooks;
-    hooks.connectTail = [&](DurableTailTarget target, DurableTailRound round)
-        -> kj::Promise<std::shared_ptr<DurableTailConnection>> {
-      if (target.nodeId == "old") throw KJ_EXCEPTION(DISCONNECTED, "the source owner is gone");
-      KJ_REQUIRE(round.final);
-      if (!failed) {
-        if (!first) {
-          first = std::make_shared<DurableTailConnection>();
-          first->target = target;
-          first->generation = 1;
-          first->failed = [&] { failed = true; };
-          first->page = [&](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
-            if (failed) {
-              DurableTailAnswer answer;
-              answer.sessionGone = true;
-              co_return kj::mv(answer);
-            }
-            KJ_REQUIRE(ask.ownerNodeId == "old" && ask.ownerNodeEpoch == 7,
-                "the local owner proof must settle before peers are queued");
-            KJ_REQUIRE(ask.objectId == slow && started.fulfiller->isWaiting());
-            started.fulfiller->fulfill();
-            co_await kj::Promise<void>(kj::NEVER_DONE);
-            KJ_UNREACHABLE;
-          };
-        }
-        if (++firstBorrows == 2) bothBorrowed.fulfiller->fulfill();
-        co_return first;
-      }
-      ++replacements;
-      auto replacement = std::make_shared<DurableTailConnection>();
-      replacement->target = target;
-      replacement->generation = 2;
-      replacement->page = [&](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
-        KJ_REQUIRE(ask.ownerNodeId == "old" && ask.ownerNodeEpoch == 7,
-            "the replacement only serves the remote source");
-        KJ_REQUIRE(ask.objectId == healthy);
-        ++healthyPages;
-        co_return DurableTailAnswer{.records = {{recoveryPage(ns + "/" + healthy, page), std::nullopt}},
-            .firstSeq = 1, .lastSeq = 1, .count = 1};
-      };
-      co_return replacement;
-    };
-    DurableLog::Settings settings{"new", "new-instance", temp, {}, true, 0, 1000};
-    settings.config.confirmTimeoutMs = 100;
-    settings.config.peerBufferBytes = 1u << 20;
-    settings.config.recoverParallelism = 1;
-    DurableLog log(settings, config, io.provider->getNetwork(), timer, *io.lowLevelProvider, membership, std::move(hooks));
-    log.nodeEpoch = 9;
-    std::filesystem::create_directories(log.logDirectory());
-    KJ_REQUIRE(log.initializeRecovery());
-    auto a = log.openObject({ns, slow, "", 2, 2, 1}, false).eagerlyEvaluate(nullptr);
-    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(started.promise)).wait(io.waitScope);
-    auto b = log.openObject({ns, healthy, "", 2, 2, 1}, false).eagerlyEvaluate(nullptr);
-    timer.timeoutAfter(5 * kj::SECONDS, kj::mv(bothBorrowed.promise)).wait(io.waitScope);
-    KJ_REQUIRE(!failed && log.tailPages.active() == 1, "both objects borrow the same connection before its failure");
-    KJ_REQUIRE(a.wait(io.waitScope).ready && b.wait(io.waitScope).ready);
-    KJ_REQUIRE(log.waitingRecoveryPublication.started() == 2, "each cut takes a publication permit");
-    KJ_REQUIRE(failed && replacements == 1 && healthyPages == 1, "the queued object gets its own final page");
-    const auto* image = log.objectOf(durableHostName(ns, healthy, 2));
-    std::ifstream file(log.databasePath(*image, 0), std::ios::binary);
-    KJ_REQUIRE(std::string(std::istreambuf_iterator<char>(file), {}) == page,
-        "the second object's only surviving page is in its rebuilt image");
-  }
-
-  static void recoveryCollection(bool live, bool local = false) {
-    auto temp = (std::filesystem::temp_directory_path() / "coworkerd-recovery-test-XXXXXX").string();
-    KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
-    KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
-    auto io = kj::setupAsyncIo();
-    auto& timer = io.provider->getTimer();
-    kj::HttpHeaderTable::Builder builder;
-    const auto ifNoneMatch = builder.add("If-None-Match");
-    auto table = builder.build();
-    HeldStore store(*table, ifNoneMatch);
-    store.sendStoreTimes = true;
-    auto listener = io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    kj::HttpServer server(timer, *table, store);
-    auto listening = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-    ObjectStoreConfig config;
-    config.bucket = "b";
-    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-    config.accessKey = "test-only";
-    config.secretKey = "test-only";
-    MembershipView membership;
-    membership.heldEpochs.insert("9");
-    membership.grantedTtlSeconds = 15;
-    membership.livenessGraceMs = 10000;
-    const std::string ns(64, 'b'), id(64, '1');
-    store.objects[shardEpochKey(ns, 1, 2)] = shardEpochJson(
-        {ns, "new", "timeout", "new-instance", "nonce", local ? "new" : "old", 1, 2, 9, local ? 1u : 2u, 1, 1, 7});
-    store.objects[shardEpochKey(ns, 1, 1)] = shardEpochJson(
-        {ns, local ? "new" : "old", "first", "old-instance", "nonce", "", 1, 1, 7, 1, 1});
-    store.objects[memberRegistrationKey("old", 7)] = memberRecordJson({"old", "old:8934", "active", "old-instance", 7});
-    store.objects[memberRegistrationKey("peer", 8)] = memberRecordJson({"peer", "peer:8934", "active", "peer-instance", 8});
-    if (live)
-      store.objects[memberHeartbeatKey("old", 7)] = store.objects.at(memberRegistrationKey("old", 7));
-    auto ownerReply = kj::newPromiseAndFulfiller<void>();
-    auto ownerReady = ownerReply.promise.fork();
-    unsigned peerCalls = 0, earlyFinalCalls = 0, ownerFailures = 0, ownerCalls = 0;
-    bool ownerReleased = false;
-    const auto started = monotonicTimeMs();
-    constexpr unsigned WAIT_MS = 300;
-    DurableLog::Hooks hooks;
-    hooks.connectTail = [&](DurableTailTarget target, DurableTailRound round) -> kj::Promise<std::shared_ptr<DurableTailConnection>> {
-      auto handle = std::make_shared<DurableTailConnection>();
-      handle->target = target;
-      handle->generation = 1;
-      handle->failed = [&] { ++ownerFailures; };
-      handle->page = [&, target, round](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
-        if (target.nodeId == "old") {
-          ++ownerCalls;
-          if (live) {
-            if (ask.afterSeq == 0) {
-              auto first = testRecord(ns, 7, 1, 1, 1);
-              first.objectName = ns + "/" + id;
-              co_return DurableTailAnswer{.records = {{std::move(first), std::nullopt}}, .firstSeq = 1, .lastSeq = 1,
-                  .count = 1, .more = true, .ownerConfirmed = true};
-            }
-            if (!ownerReleased) {
-              co_return DurableTailAnswer{.refusal = "the owner has not finished preparing its answer"};
-            }
-            co_await ownerReady.addBranch();
-            co_return DurableTailAnswer{.ownerConfirmed = true};
-          }
-          throw KJ_EXCEPTION(DISCONNECTED, "test owner transport failed");
-        }
-        if (round.final) {
-          ++peerCalls;
-          if (monotonicTimeMs() < started + WAIT_MS) ++earlyFinalCalls;
-        }
-        co_return DurableTailAnswer{};
-      };
-      co_return handle;
-    };
-    DurableLog log({"new", "new-instance", temp, {}, true, WAIT_MS}, config, io.provider->getNetwork(),
-        timer, *io.lowLevelProvider, membership, std::move(hooks));
-    log.nodeEpoch = 9;
-    const auto dataEpoch = local ? 1u : 2u;
-    const auto name = durableHostName(ns, id, dataEpoch);
-    auto& object = log.objects[name];
-    object.namespaceId = ns;
-    object.objectId = id;
-    object.objectName = name;
-    object.shard = 1;
-    object.shardEpoch = 2;
-    object.dataEpoch = dataEpoch;
-    object.state = DurableLog::ObjectState::REBUILDING;
-    DurableLog::RebuildRun run;
-    std::optional<ObjectManifest> manifest;
-    if (local) {
-      log.diskTrusted = log.sameBootCache = true;
-      log.predecessorLogs[7].complete = true;
-      run.reserved = true;
-      auto prepared = kj::newPromiseAndFulfiller<bool>();
-      auto collection = log.fetchTails({ns, id, "", dataEpoch, 2, 1}, manifest, started, run,
-          kj::mv(prepared.fulfiller)).eagerlyEvaluate(nullptr);
-      KJ_REQUIRE(timer.timeoutAfter(5 * kj::SECONDS, kj::mv(prepared.promise)).wait(io.waitScope),
-          "a trusted restart with complete local evidence keeps its preparation slot");
-      KJ_REQUIRE(!collection.wait(io.waitScope).cut && log.recoveryMetadata.started() == 0 &&
-          ownerCalls == 0 && peerCalls == 0, "local evidence needs no waiting-recovery probes");
-      return;
-    }
-    auto collection = log.fetchTails({ns, id, "", 2, 2, 1}, manifest, started, run).eagerlyEvaluate(nullptr);
-    if (live) {
-      const auto limit = timer.now() + 3 * kj::SECONDS;
-      while (log.cutsHeldOwnerLive == 0 && timer.now() < limit) timer.afterDelay(20 * kj::MILLISECONDS).wait(io.waitScope);
-      KJ_REQUIRE(!collection.poll(io.waitScope) && log.cutsHeldOwnerLive == 1 && run.owner == "old" && peerCalls == 0);
-      KJ_REQUIRE(object.recoveryTails.size() == 1, "the incomplete proof retains its verified prefix while waiting");
-      // Release the final page of the owner's proof.
-      ownerReleased = true;
-      ownerReply.fulfiller->fulfill();
-    }
-    const auto result = timer.timeoutAfter(5 * kj::SECONDS, kj::mv(collection)).wait(io.waitScope);
-    KJ_REQUIRE(ownerCalls > 0 && result.cut != live && earlyFinalCalls == 0);
-    if (!live) KJ_REQUIRE(peerCalls > 0 && ownerFailures > 0, "a real tail failure marks the transfer handle");
-    else KJ_REQUIRE(peerCalls == 0 && ownerFailures == 0);
-    log.rebuildMetadataBytes -= run.metadataBytes;
-    log.rebuildMetadataBytes = DurableLog::REBUILD_METADATA_LIMIT;
-    const auto ready = log.openObject({ns, std::string(64, '2'), "", 2, 2, 1}, false).wait(io.waitScope);
-    KJ_REQUIRE(!ready.ready && ready.status == 503 && ready.code == "DO_RECOVERING" && log.rebuildMetadataRefusals == 1);
-  }
-
   static void restoredTail(bool negativeControls) {
     using Control = DurableLog::RestoredTailControl;
     if (!negativeControls) {
@@ -7584,20 +6196,7 @@ int main(int argc, char* argv[]) {
   else if (mode == "bounded-stop") coworkerd::DurableLogChannelTest::boundedStop();
   else if (mode == "object-news") coworkerd::DurableLogChannelTest::objectNews();
   else if (mode == "object-boundary") coworkerd::DurableLogChannelTest::objectBoundary();
-  else if (mode == "recovery-admission") coworkerd::DurableLogChannelTest::recoveryAdmission();
-  else if (mode == "recovery-local-tail-slice") coworkerd::DurableLogChannelTest::recoveryLocalTailSlice();
-  else if (mode == "recovery-completion") coworkerd::DurableLogChannelTest::recoveryCompletion();
-  else if (mode == "recovery-file-shutdown") coworkerd::DurableLogChannelTest::recoveryFileShutdown();
-#ifdef __linux__
-  else if (mode == "recovery-replacement") coworkerd::DurableLogChannelTest::recoveryReplacement();
-  else if (mode == "recovery-snapshot-superseded") coworkerd::DurableLogChannelTest::recoverySnapshotSuperseded();
-#endif
-  else if (mode == "recovery-requeue") coworkerd::DurableLogChannelTest::recoveryRequeue();
-  else if (mode == "recovery-final-per-object") coworkerd::DurableLogChannelTest::recoveryFinalPerObject();
-  else if (mode == "recovery-transaction-cut" || mode == "recovery-transaction-startup" ||
-      mode == "recovery-transaction-rotation" || mode == "recovery-transaction-rollback" ||
-      mode == "recovery-transaction-segments" || mode.starts_with("owner-wal-"))
-    coworkerd::DurableLogChannelTest::recoveryTransactionCut(mode);
+  else if (mode.starts_with("owner-wal-")) coworkerd::DurableLogChannelTest::ownerWalPaging(mode);
   else if (mode == "recovery-transaction-exclusion") coworkerd::DurableLogChannelTest::recoveryTransactionExclusion();
   else if (mode == "peer-multipart-confirmation") {
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation();
@@ -7608,8 +6207,6 @@ int main(int argc, char* argv[]) {
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("generation");
     coworkerd::DurableLogChannelTest::multipartPeerConfirmation("legacy-first");
   }
-  else if (mode == "recovery-final-round" || mode == "recovery-live-owner" || mode == "recovery-local-restart")
-    coworkerd::DurableLogChannelTest::recoveryCollection(mode == "recovery-live-owner", mode == "recovery-local-restart");
   else if (mode == "restored-tail" || mode == "restored-tail-negative")
     coworkerd::DurableLogChannelTest::restoredTail(mode == "restored-tail-negative");
   else coworkerd::DurableLogChannelTest::run(mode == "index");

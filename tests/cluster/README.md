@@ -795,16 +795,16 @@ node tests/cluster/database-first-access.mjs "$kernel" loss 2000 | tee loss-2000
 
 The cold probe sends one `SELECT 1` to each of 200 untouched D1 databases serially, then sends
 200 queries at once to a second untouched set. It uses one node and sends SQL to the peer endpoint
-used by the control plane. The node reports the rebuild's tail-wait lap for each database and the
-probe records the change in waiting-recovery metadata requests during each window.
+used by the control plane. The node times root writer installation from preparation to process
+registration. The probe records the distribution and samples active and queued file jobs.
 
 The loss probe seeds one confirmed row in each database on one owner. Every database has its own
 namespace and shard. The probe selects namespaces that default placement assigns to the original node
 and then evenly to the two survivors. It sends `SIGKILL`, waits for both survivors to detect the
 lost owner, and issues all reads. The 1,000- and 2,000-database workloads start 100 clients every
 20 ms. The probe retries at 250 ms after unsuccessful responses. It checks every saved value and
-rebuild on its expected successor. The probe records additional rebuilds and the durable process
-generation and exit count at each end of the run, along with watchdog details, rebuild loop delay,
+root installation on its expected successor. The probe records additional installs and the durable process
+generation and exit count at each end of the run, along with watchdog details, installation times,
 and the durable log, shard, and membership clients' object-store counters. Read times start at the kill
 request. Percentiles use nearest rank. The loss probe requires zero extra rebuilds and zero durable process
 exits. At 2,000 databases it requires the first read within 40 seconds and the last within 100 seconds of

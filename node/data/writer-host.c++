@@ -7,6 +7,7 @@
 #include "../durable-log-port.h"
 #include "../durable-shards.h"
 #include "../root-objects.h"
+#include "json.h"
 
 #include <set>
 
@@ -566,6 +567,9 @@ kj::Promise<void> WriterHost::install(Opening input) {
     streams.erase(key);
     growth.evictDatabase(input->db());
   });
+  const auto started = timer.now();
+  if (!input->db().number)
+    log.log("root-install-started", "\"namespace\":" + json::quote(input->db().object.namespaceId));
   co_await writer.prepare();
   KJ_REQUIRE(!child.draining && !child.ending, "process ended during registration");
   co_await log.prepareWriterImage(input);
@@ -604,6 +608,7 @@ kj::Promise<void> WriterHost::install(Opening input) {
           log.threadedHomeCheckpointMaxNs = std::max(log.threadedHomeCheckpointMaxNs, ns);
           log.threadedHomeCheckpointMaxWalBytes = std::max(log.threadedHomeCheckpointMaxWalBytes, bytes);
         },
+        .confirmed = [this](uint64_t commits, double ms) { log.recordConfirmations(commits, ms); },
         .quotaRefused = [this] { ++log.quotaRefusals; },
         .reopen = [this, weak = std::weak_ptr<Writer>(streams.at(key))](std::weak_ptr<const IdleClose> idle)
             -> kj::Promise<std::optional<NodeImage>> {
@@ -617,6 +622,11 @@ kj::Promise<void> WriterHost::install(Opening input) {
         }});
   writer.installing = false;
   installed = true;
+  if (!input->db().number) {
+    ++log.rootInstalls;
+    log.log("root-installed", "\"namespace\":" + json::quote(object.namespaceId) +
+        ",\"ms\":" + std::to_string((timer.now() - started) / kj::MILLISECONDS));
+  }
 }
 
 kj::Promise<void> WriterHost::launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd fd) {

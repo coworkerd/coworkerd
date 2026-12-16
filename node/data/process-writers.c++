@@ -905,6 +905,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto& slot = *opens.at(id);
     KJ_REQUIRE(slot.receiver.get() && !slot.closed);
     auto before = slot.receiver->position();
+    auto started = kj::systemPreciseMonotonicClock().now();
     auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
     if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) slot.unconfirmed = true;
     if (!slot.unconfirmed && slot.clear && slot.clear->through > before &&
@@ -921,6 +922,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     out.byte(1);
     out.id(request);
     out.byte(slot.unconfirmed ? ACK_TIMEOUT : 0);
+    if (!slot.unconfirmed && slot.reports.confirmed) {
+      const auto elapsed = kj::systemPreciseMonotonicClock().now() - started;
+      slot.reports.confirmed(slot.receiver->position() - before, (elapsed / kj::MICROSECONDS) / 1000.0);
+    }
     co_return std::move(out.bytes);
   } else if (type == 8) {
     // MSG_GAVE_UP is a lost client reply, never a rollback. The owner

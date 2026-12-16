@@ -465,16 +465,8 @@ public:
     // the process is only beginning or ending. The caller starts again with openObject(), once.
     bool notReady = false;
   };
-  // Before a request reaches a durable process: the object's files are brought up to date with its replicated
-  // history when this node has not served it at this data epoch (a shard taken over, or a repair), and the answer
-  // says what to tell the caller when they cannot be.
-  // A dispatch caller may defer the open marker to reserveObject(), after catalog/admission checks.
-  kj::Promise<ObjectReady> openObject(ObjectIdentity identity, bool prepareDispatch = true,
-      bool background = false, bool waitForRebuild = true);
   // Whether the node is still registered with `epoch`, as far as the log was told.
   bool registeredAt(uint64_t epoch) const { return !enabled() || registeredEpoch == epoch; }
-  // Done when the rebuild of the object that is under way has ended, and at once when there is none.
-  kj::Promise<void> waitForAlarmRebuild(const ObjectIdentity&);
   // One request's place in the registration of its object. While it exists the object stays with the generation it
   // was reserved for. It belongs to the event loop of this log.
   class ObjectHold {
@@ -580,6 +572,7 @@ public:
   static constexpr uint32_t FULL_RETRY_FIRST_MS = 100, FULL_RETRIES = 5;
   // A check of a shard epoch that failed is read again in the background, OWNER_REREAD_MS doubled each time, at
   // most this many times, while the epoch is still not known.
+  static constexpr double OWNER_REREAD_MS = 1000;
   static constexpr uint32_t FENCE_REREADS = 5;
   bool canAnswerRestoredTail(const DurableTailAsk& ask, const std::string& destinationEpoch,
       std::string* refusal = nullptr);
@@ -643,20 +636,13 @@ private:
     std::map<uint32_t, Facet> facets;
     uint64_t manifestRevision = 0, snapshotSequence = 0, snapshotParts = 0, snapshotBytes = 0;
     uint64_t sinceSnapshotBytes = 0, snapshotAtUnixMs = 0;
-    std::vector<ManifestFacet> snapshotFacets;
-    std::vector<ManifestSegment> segments;   // sealed here and not yet in a manifest revision
     std::vector<std::pair<uint64_t, uint64_t>> isolatedRecords;
-    bool snapshotting = false;
-    uint64_t snapshotVersion = 0;  // changed content, checkpoint, isolation or rebuild invalidates a local image
     uint64_t ownershipLossGeneration = 0;  // Distinguishes a new transition to GONE after reopening.
     uint64_t bytes = 0;            // the databases together, as the last checkpoint reported
     bool overLimit = false;
     double lastAccessMs = 0, lastCheckpointAskMs = 0;
     double checkpointDueMs = 0;
     uint64_t cachedDiskBytes = 0;
-    // Files that may survive an interrupted replacement, even without live facet metadata.
-    std::set<uint32_t> replacementDiskFacets;
-    bool manifestDirty = false;
     std::string repairReason;
     std::pair<uint64_t, uint64_t> repairGeneration, rebuildGeneration, imageRepairGeneration;
     uint64_t openEpoch = 0, openGeneration = 0, positionNodeEpoch = 0;
@@ -673,17 +659,7 @@ private:
     // Memory only: how many times a generation opened one of the files.
     uint64_t opens = 0;
     bool cacheOpen = false, recoveryPublished = false;
-    uint64_t rebuilds = 0, repairs = 0;
-    double lastRebuildMs = 0;
-    // Request timeouts and storage retries share one tail deadline at this ownership epoch.
-    double recoveryStartedMs = 0;
-    uint64_t recoveryShardEpoch = 0;
-    std::set<std::pair<uint64_t, uint64_t>> lateTails;
-    // Verified bytes survive failed publication and retries; they are released only after publication.
-    struct RetainedTail { LogRecord record; uint64_t ownerProof = 0; };
-    std::map<std::pair<uint64_t, uint64_t>, RetainedTail> recoveryTails;
-    std::optional<uint64_t> recoveryManifestRevision;
-    bool recoveryRevisionChanged = false;
+    uint64_t repairs = 0;
   };
   // A record this node sent and is waiting for its peers on.
   struct InFlight {
@@ -851,6 +827,7 @@ private:
       uint32_t recordOffset, uint32_t endOffset, uint32_t checksum, std::string encoded);
 
   void taskFailed(kj::Exception&& error) override;
+  void recordConfirmations(uint64_t commits, double elapsedMs);
   void log(const std::string& event, const std::string& fields) const;
   kj::Promise<std::vector<std::filesystem::path>> objectDirectories(std::error_code& code, bool slice);
   std::filesystem::path logDirectory() const;       // <stack>/do/log
@@ -1032,21 +1009,8 @@ private:
   // COWORKERD_SLOW_FLUSH_FOR_TEST names a file; a confirmation flush that finds it sleeps the milliseconds it holds,
   // once, and removes it. Without the variable nothing is read.
 
-  // Before a cut without a complete owner proof, recoveries share observations of each silent holder's heartbeat.
-  enum class OwnerHeartbeat : uint8_t { GONE, LIVE, UNKNOWN };
-  struct RebuildRun;
-  static constexpr double OWNER_REREAD_MS = 1000;
-  static constexpr auto RECOVERY_WAKE_INTERVAL = 200 * kj::MILLISECONDS;
-  struct CutHold {
-    bool holding = false;
-    double sinceMs = 0;
-  };
-  kj::Promise<bool> previousOwnersMayBeCut(std::string objectName, std::vector<std::pair<std::string, uint64_t>> owners,
-      CutHold& hold, RebuildRun& run);
-  kj::Promise<OwnerHeartbeat> readOwnerHeartbeat(std::string nodeId, uint64_t epoch, double& probeAtMs);
   void isolate(const std::string& objectKey, uint64_t fromSeq, const std::string& reason);
-  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason,
-      Object* recoveryTarget = nullptr);
+  void isolateRecords(const std::vector<uint64_t>& dropped, const std::string& key, const std::string& reason);
   void isolateObjectPending(Object& object, const std::string& reason);
   void markRepair(Object& object, const std::string& reason);
   // The newest epoch of the shard this node knows: what the shards learned, and this log's own fence. An epoch never
@@ -1075,17 +1039,7 @@ private:
   // The shards such a refusal is being checked for, (namespace, shard) -> the refused record's epoch.
   std::map<std::pair<std::string, uint32_t>, uint64_t> lostShardChecks;
 
-  // ---- segments, manifests, snapshots ----
-  struct SnapshotImage {
-    uint64_t sequence = 0, parts = 0, bytes = 0, atUnixMs = 0;
-    uint64_t nodeEpoch = 0, shardEpoch = 0, dataEpoch = 0, version = 0;
-    ObjectState state = ObjectState::REBUILDING;
-    std::vector<ManifestFacet> facets;
-  };
   void markObjectGone(Object& object);
-  kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body);
-  kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
-      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr);
   kj::Promise<void> housekeeping();
   kj::Promise<void> forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before);
   void scheduleIdleCheckpoint(Object& object);
@@ -1128,100 +1082,10 @@ private:
   kj::Promise<void> usageLoop();
   kj::Promise<void> publishUsage();
   kj::Promise<void> readUsage();
-
-  // ---- rebuilding an object ----
-  enum class RebuildPhase { QUEUED, PREPARING, TAILS, DEADLINE, OWNER, FINAL_TAILS, RESUMING, REPLAY };
-  struct RebuildRun {
-    bool background = false, reserved = false, reservedBackground = false;
-    RebuildPhase phase = RebuildPhase::QUEUED;
-    double phaseAtMs = 0, parkedAtMs = 0, queuedMs = 0;
-    size_t metadataBytes = 0;
-    std::string owner;
-    uint64_t ownerEpoch = 0;
-    double probeAtMs = 0;
-  };
-  static constexpr size_t REBUILD_METADATA_LIMIT = 16u << 20;
-  static constexpr size_t REBUILD_ENTRY_BYTES = 4096;
-  static constexpr kj::Exception::DetailTypeId REBUILD_METADATA_FULL = 0x636f777265636d65ull;
-  bool rebuildMetadataFits(size_t bytes, bool background) const;
-  void chargeRebuildMetadata(RebuildRun&, size_t);
-  void setRebuildPhase(RebuildRun&, RebuildPhase);
-  static const char* rebuildPhaseName(RebuildPhase);
-  std::string recoverySchedulerJson(double now) const;
-  kj::Promise<void> acquireRebuildSlot(const std::string&, RebuildRun&);
-  void releaseRebuildSlot(RebuildRun&);
-  void forgetSettledRebuild(const std::string&);
-  kj::Promise<void> rebuild(std::string objectName, std::string reason, bool background);
-  void pumpRebuilds();
-  void promoteRebuild(const std::string&);
-  kj::Promise<void> rebuildAttempt(std::string objectName, std::string reason, RebuildRun&);
   kj::Promise<std::optional<ObjectManifest>> readManifest(std::string namespaceId, std::string objectId);
   kj::Promise<ObjectManifest> readManifestRevision(std::string namespaceId, std::string objectId, uint64_t revision);
-  kj::Promise<uint64_t> recoveryLowerBound(const ObjectIdentity&, const std::optional<ObjectManifest>&,
-      bool preparingLocally);
-  kj::Promise<void> downloadSnapshot(const std::string& objectName, const ObjectManifest& manifest,
-      const RootStorageRef& ref, const std::string& staging, std::function<void()> check,
-      std::function<void(double)> observeFsync = {});
-  kj::Promise<std::vector<LogRecord>> readSegments(const ObjectManifest& manifest, const std::string& objectName,
-      SegmentReadStats* stats = nullptr);
-  kj::Promise<std::vector<TransactionRecord>> readTransactionSegments(
-      const ObjectManifest& manifest, const std::string& objectName, SegmentReadStats* stats);
-  struct TailRecovery {
-    struct Source { uint64_t shardEpoch, nodeEpoch; bool ownerComplete; };
-    std::vector<Source> sources;
-    bool cut = false, ownerSilent = false, sourceLogUnavailable = false;
-    double collectionMs = 0;
-  };
-  struct TailDiscovery {
-    std::map<std::string, DurableTailTarget> addresses;
-    std::set<std::string> unresolved;
-    bool complete = false;
-  };
-  kj::Promise<std::shared_ptr<const TailDiscovery>> discoverTailTargets();
-  kj::Promise<std::shared_ptr<const TailDiscovery>> tailTargets();
-  kj::Promise<std::shared_ptr<const ObjectResponse>> readRecoveryEpoch(std::string key, bool preparingLocally = false);
-  kj::Promise<std::shared_ptr<const ObjectResponse>> readSourceEpoch(const ObjectIdentity&, uint64_t epoch,
-      bool preparingLocally);
-  kj::Promise<ObjectResponse> readRecoveryMetadata(std::string key, uint32_t timeoutMs);
-  kj::Promise<void> recoveryWake();
-  kj::Promise<void> waitForLocalTailSlice();
-  kj::Promise<TailRecovery> fetchTails(ObjectIdentity identity, const std::optional<ObjectManifest>& manifest,
-      double startedMs, RebuildRun&, kj::Own<kj::PromiseFulfiller<bool>> localPreparation = {});
-  void noteLateTail(const std::string& objectName, const LogRecord& record, uint64_t cutEpoch);
-  kj::Promise<void> publishRecovery(std::string objectName, const std::vector<LogRecord>& records);
-  kj::Promise<void> forceRecoverySnapshot(std::string objectName, std::string staging = {},
-      std::function<void()> validate = {});
-  kj::Promise<void> healLoop();
-  kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest);
-  class ReplayState;
-  kj::Promise<std::map<uint32_t, Facet>> replayToAsync(RootStorageRef destination, std::string historyName,
-      uint64_t bookkeepingEpoch, std::string staging, std::vector<TransactionRecord> history,
-      std::vector<ManifestFacet> facets, uint64_t snapshotShardEpoch,
-      std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void(const LogRecord&)> beforeWrite,
-      std::function<void()> check, std::function<void(double)> observeFsync = {});
-  struct RebuildReplay {
-    std::map<uint32_t, Facet> facets;
-    std::vector<std::pair<uint64_t, uint64_t>> discardedLocalParts;  // node epoch and sequence
-    std::set<std::pair<uint64_t, uint64_t>> completeParts;            // shard epoch and sequence
-  };
-  kj::Promise<RebuildReplay> replayRebuildFiles(const std::string& objectName, RootStorageRef storage,
-      uint64_t targetEpoch, std::string staging, std::vector<LogRecord> history, std::vector<ManifestFacet> facets,
-      uint64_t snapshotShardEpoch, std::set<std::pair<uint64_t, uint64_t>> drop, std::function<void()> check,
-      std::function<void(double)> observeFsync, std::vector<TransactionRecord> localParts,
-      std::vector<TransactionRecord> publishedParts);
-  void excludeUnfinishedParts(Object& object, const RebuildReplay& replay);
-  kj::Promise<void> measureRecoveryLoop();
-  kj::Promise<void> sweepSegmentCache();
-  kj::Promise<std::optional<uint32_t>> replaceRebuiltFiles(const std::string& objectName, RootStorageRef storage,
-      std::string staging, std::set<uint32_t>& stagingFacets, const std::map<uint32_t, Facet>& rebuilt);
-  enum class RebuildFileStep { WAL_REMOVED, SHM_REMOVED, DATABASE_INSTALLED,
-    OBSOLETE_DATABASE_REMOVED, INDEX_OPENED, INDEX_WRITTEN };
-  using RebuildFileObserver = std::function<void(RebuildFileStep, uint32_t)>;
-  RebuildFileObserver observeRebuildFileStep;  // Test checkpoints within the real file sequence.
-  static std::optional<uint32_t> writeFacetIndex(const std::filesystem::path& path,
-      const std::vector<ManifestFacet>& facets, const RebuildFileObserver& observe);
   template <typename Function>
-  auto runRebuildFileJob(const std::string& objectName, Function work, bool measureInstalledFiles = false);
+  auto runRebuildFileJob(const std::string& objectName, Function work);
 
   Settings settings;
   std::optional<ObjectStore> store;
@@ -1241,7 +1105,6 @@ private:
   uint64_t nodeEpoch = 0, registeredEpoch = 0;
   uint64_t nextSeq = 0;             // the node sequence of the next record
   uint64_t sealedSeq = 0;           // every record up to here is in a segment
-  uint64_t segmentNumber = 0;
   std::unique_ptr<FileWorker> logWorker;
   std::unique_ptr<FileWorker> ownerWalReader;
   std::unique_ptr<RebuildFileWorkers> rebuildFileWorkers;
@@ -1349,32 +1212,8 @@ private:
   uint64_t threadedHomeOpenSamples = 0, threadedHomeOpenMaxNs = 0;
   uint64_t threadedHomeCheckpointSamples = 0, threadedHomeCheckpointMaxNs = 0;
   uint64_t threadedHomeCheckpointMaxWalBytes = 0;
-  RecoveryGate recoveryMetadata{timer, 2, 16, 4};
-  RecoveryGate waitingRecoveryPublication{timer, 1, 64, 4};
-  uint64_t reusedPredecessorEpochs = 0;
-  RecoveryGate tailPages{timer, settings.config.recoverParallelism};
   // Disk-backed inbound RPC replies stage at most one page on this node.
   RecoveryGate ownerTailPages{timer, 1};
-  double localTailSliceEndMs = 0;
-  std::optional<kj::ForkedPromise<void>> nextLocalTailSlice;
-  struct OwnerRead {
-    kj::ForkedPromise<OwnerHeartbeat> answer;
-    std::shared_ptr<double> settledAtMs;
-    double startedMs;
-  };
-  std::map<std::pair<std::string, uint64_t>, OwnerRead> ownerReads;
-  struct EpochRead {
-    kj::ForkedPromise<std::shared_ptr<const ObjectResponse>> answer;
-    std::shared_ptr<double> freshUntilMs;
-  };
-  std::map<std::string, EpochRead> recoveryEpochReads;
-  std::optional<kj::ForkedPromise<std::shared_ptr<const TailDiscovery>>> recoveryDiscovery;
-  std::shared_ptr<const TailDiscovery> lastTailDiscovery;
-  double recoveryDiscoveryAtMs = 0;
-  bool recoveryDiscovering = false;
-  std::optional<kj::ForkedPromise<void>> recoveryWakeTick;
-  kj::TimePoint recoveryWakeAt = kj::origin<kj::TimePoint>();
-  uint64_t recoveryRound = 0;
   // What each node published of its tenants' Durable Object bytes, and what this node published last.
   std::map<std::string, std::map<std::string, uint64_t>> publishedBytes;  // nodeId -> tenant -> bytes
   double lastUsagePublishMs = 0, lastUsageReadMs = 0;
@@ -1393,71 +1232,27 @@ private:
   size_t pendingPeerAppendCalls = 0;
   std::map<std::string, size_t, std::less<>> pendingPeerAppendCallsByOwner;
   std::map<uint64_t, PeerBuffer> incoming;       // streamId -> what this node buffers as a peer
-  // Healing pins this logical object's manifest revision. Existing local
-  // earlier writers finish before recovery can replace their manifest.
-  struct ManifestGate {
-    uint32_t writers = 0, healers = 0;
-    std::vector<kj::Own<kj::PromiseFulfiller<void>>> drained;
-  };
-  std::map<std::pair<std::string, std::string>, ManifestGate> manifestGates;
-
-  // What the guards of the coroutines in `rebuilding` use must outlive them.
-  std::set<std::shared_ptr<double>> recoveryLoopObservers;
-  uint32_t activeRebuilds = 0;
-  uint32_t activeBackgroundRebuilds = 0;
-  size_t rebuildMetadataLimit = REBUILD_METADATA_LIMIT;
-  size_t rebuildMetadataBytes = 0, peakRebuildMetadataBytes = 0, backgroundRebuildMetadataBytes = 0;
-  uint64_t rebuildMetadataRefusals = 0;
-  std::map<std::string, RebuildRun*> rebuildRuns;
-  bool nextBackgroundRebuild = true;
-  uint64_t foregroundRebuilds = 0, backgroundRebuilds = 0;
-  uint64_t rebuildPromotions = 0, rebuildWaitSerial = 0;
-  struct RebuildWaiter {
-    kj::Own<kj::PromiseFulfiller<void>> ready;
-    RebuildRun* run = nullptr;  // Valid while ready has a waiting observer.
-    std::string objectName;uint64_t ticket = 0;
-  };
-  // KJ exposes the observer check isWaiting() through a non-const interface.
-  mutable std::list<RebuildWaiter> rebuildWaiters, backgroundRebuildWaiters;
-  struct QueuedRebuild { bool background;uint64_t ticket;std::list<RebuildWaiter>::iterator row; };
-  std::map<std::string, QueuedRebuild> queuedRebuildIndex;
-
-  // The promises' cancellation callbacks use the gate and settled maps: both
-  // must outlive the last pending operation during process shutdown.
-  std::map<std::string, kj::ForkedPromise<void>> pendingRebuildFiles;
-  std::set<std::string> settledRebuilds;
-  std::map<std::string, kj::ForkedPromise<void>> rebuilding;
-  std::map<std::string, std::unique_ptr<kj::Canceler>> rebuildCancelers;
+  std::set<std::string> pendingRebuildFiles;
 
   // Counters for the state endpoint.
-  uint64_t confirmations = 0, confirmFailures = 0, refusals = 0, isolations = 0, segments = 0, segmentBytes = 0;
-  uint64_t uploads = 0, uploadFailures = 0, manifestWrites = 0, manifestConflicts = 0, manifestFailures = 0;
-  uint64_t snapshots = 0, snapshotFailures = 0, snapshotBytesWritten = 0, checkpoints = 0, checkpointAsks = 0;
-  uint64_t rebuilds = 0, rebuildFailures = 0, repairs = 0, filesDropped = 0, peerSwitches = 0, tailFetches = 0;
-  uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0, overLimitAnswers = 0, recoverTimeouts = 0;
-  uint64_t tailRecoveryBounded = 0, ownerSilentRecoveries = 0, lateTailRecords = 0;
-  // Records refused by the lease, confirmations that waited for a heartbeat in flight, epochs whose lease was
-  // lost here; cuts held back because a silent previous owner's heartbeat was still live or could not be judged.
+  uint64_t confirmations = 0, confirmFailures = 0, refusals = 0, isolations = 0;
+  uint64_t checkpoints = 0, checkpointAsks = 0, rootInstalls = 0;
+  uint64_t repairs = 0, filesDropped = 0, peerSwitches = 0;
+  uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0, overLimitAnswers = 0;
   uint64_t leaseRefusals = 0, leaseWaits = 0, leaseLosses = 0;
-  uint64_t cutsHeldOwnerLive = 0, cutsHeldOwnerUnknown = 0, ownerHeartbeatReads = 0;
-  uint64_t transferredTailRecords = 0, unaccountedTailRecords = 0, unaccountedTailBytes = 0;
   uint64_t restoredUnaccountedRecords = 0, restoredUnaccountedBytes = 0;
-  uint64_t restoredEmptyAnswers = 0, restoredLogUnavailableAnswers = 0, localLogEmptyClosures = 0;
+  uint64_t restoredEmptyAnswers = 0, restoredLogUnavailableAnswers = 0;
   uint64_t restoredObjectAnswers = 0;
-  uint64_t ownerLogUnavailableRecoveries = 0;
   uint64_t objectFailures = 0;
-  uint64_t tailAnswers = 0, tailRefusals = 0, fencedRecords = 0, bufferRefusals = 0, recordLimitRefusals = 0;
+  uint64_t tailAnswers = 0, fencedRecords = 0, bufferRefusals = 0, recordLimitRefusals = 0;
   uint64_t peerFenceChecks = 0, peerFenceRaises = 0, peerFenceUnverified = 0, fullRetriesSent = 0;
   uint64_t fencedShardChecks = 0, fencedShardsLost = 0;
-  uint64_t walCutBacks = 0, walCutBackFailures = 0, positionMismatches = 0, manifestFences = 0, replayStops = 0, diskUsedBytes = 0;
+  uint64_t walCutBacks = 0, walCutBackFailures = 0, positionMismatches = 0, diskUsedBytes = 0;
   uint64_t positionWrites = 0, quotaRefusals = 0;
-  bool publishingRecovery = false, noPeerWarned = false;
-  kj::Canceler uploadRetryCanceler;
-  double confirmMsTotal = 0, lastSegmentAtMs = 0, lastUploadAtMs = 0, lastRebuildMs = 0;
-  double lastRebuildLoopDelayMs = 0;
-  bool measuringRecovery = false;
+  bool noPeerWarned = false;
+  double confirmMsTotal = 0;
   std::vector<double> confirmSamples;
-  std::string lastUploadError, lastManifestError, lastRebuildError, startupNote;
+  std::string startupNote;
   bool diskTrusted = true;
   bool sameBootCache = false;
   std::string previousCacheBootId;
@@ -1475,10 +1270,6 @@ private:
   uint64_t diskLimitBytes = 0;
   uint64_t coldFilesSkippedLive = 0;
   double lastColdFilesSkippedLogMs = 0;
-  // The segments this node's rebuilds read, decoded once each (node/recovery-history.h): after `store`, before
-  // `tasks`, so that it goes before the store and after the tasks that use it.
-  std::unique_ptr<SegmentDecodeCache> segmentCache;
-  bool sweepingSegments = false;
   kj::TaskSet tasks{*this};
 };
 

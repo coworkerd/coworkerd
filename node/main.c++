@@ -9918,7 +9918,7 @@ private:
               false, false, &target)) co_return refused(*capacity);
     }
     if (!disposable) {
-      auto ready = co_await logPort.openObject(object, nodeEpoch, target.alarmAtUnixMs != 0, target.alarmAtUnixMs == 0);
+      auto ready = co_await logPort.openObject(object, nodeEpoch);
       if (!ready.ready) {
         line.recovered = ready.elapsedMs;
         co_return refused(server.refusal(ready.code, ready.reason, ready.status));
@@ -10250,7 +10250,7 @@ kj::Promise<coworkerd::AlarmResult> fireDurableAlarm(DurableDispatch& durable, S
   coworkerd::DurableLog::ObjectIdentity identity{alarm.namespaceId, alarm.objectId, owner->tenant,
       route.dataEpoch, route.epoch, alarm.shard};
   alarmSchedule.alarmOpening(identity);
-  auto ready = co_await logPort.openObject(identity, std::strtoull(server.epoch().c_str(), nullptr, 10), true, false);
+  auto ready = co_await logPort.openObject(identity, std::strtoull(server.epoch().c_str(), nullptr, 10));
   if (!ready.ready) {
     if (ready.code == "DO_ALARM_REBUILDING") {
       coworkerd::AlarmResult result{coworkerd::AlarmOutcome::REBUILDING};
