@@ -15328,12 +15328,6 @@ int run(Launch launch) {
     } else {
       desiredState = coworkerd::newFileDesiredState(settings, manifestPath,
           serverConfig.processPool.threadedDurableTestStorage);
-      tenantView.onQuota(enqueueQuota);
-      desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
-          uint64_t revision, bool known) {
-        tenantView.update(records, revision, known);
-        return tenantView.ingressView();
-      });
     }
     desiredState->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (!shuttingDown && !deployment && serverConfig.membership.backend == "objectStore" &&

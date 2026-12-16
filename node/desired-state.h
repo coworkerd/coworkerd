@@ -48,22 +48,16 @@ public:
   // Full status (`full`) or the deployment summary without per-Worker maps.
   virtual std::string json(bool full = true) const = 0;
   virtual bool watchConnected() const { return true; }
-  // Called after every revision that was applied (the object store's also when it can be read again, or no longer).
+  // File deployments notify after a successful reload. The catalog publishes per-tenant changes.
   virtual void onApplied(std::function<void()>) = 0;
   virtual const DesiredStateConfig& config() const = 0;
   // File deployments already hold their input. The catalog trial reads
   // the selected tenant at its specific revision.
   virtual kj::Promise<void> refresh() { return kj::READY_NOW; }
-  // The tenants the desired state names, each with its record (none: a tenant only the operations tool writes), at
-  // every applied revision; `records` false when this backend has no records (the file backend never calls).
-  using TenantSink = std::function<TenantView::IngressView(
-      const std::map<std::string, std::optional<TenantRecord>>&, uint64_t revision, bool records)>;
-  virtual void onTenants(TenantSink) {}
 
 protected:
-  void publishIngressRouting(const DeploymentState& deployment,
-      TenantView::IngressView tenants = {}) {
-    routing.publish(IngressRoutingView(deployment.routingView(), std::move(tenants)));
+  void publishIngressRouting(const DeploymentState& deployment) {
+    routing.publish(IngressRoutingView(deployment, nullptr));
   }
 
 private:

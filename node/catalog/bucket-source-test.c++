@@ -1911,7 +1911,6 @@ void deploymentStartup(kj::WaitScope& wait) {
   refusedBucket([&] { base.refresh().wait(wait); });
   refusedBucket([&] { base.reload(); });
   refusedBucket([&] { base.onApplied([] {}); });
-  refusedBucket([&] { base.onTenants([](auto&, auto, auto) { return TenantView::IngressView{}; }); });
   check(reads == store.reads && directories == store.directories, "legacy read reached the object store");
 
   auto& view = members.current;
