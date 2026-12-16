@@ -1,5 +1,5 @@
-// Fills an object store with the names of the 0.7 bucket format and reports where it stops being usable, for
-// the two layouts of a database's files, on the bundled SeaweedFS and on RustFS. See the README's "Bucket fill".
+// Fills SeaweedFS or RustFS with the names of the 0.7 bucket format and reports where the store stops
+// being usable. See the README's "Bucket fill".
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { link, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
@@ -113,7 +113,7 @@ const unansweredKept = 5000;
 // `save()` writes the report, which happens after every chunk before anything else is measured.
 export async function runSeries({ report, settings, sizes, chunk, concurrency, samples, pages, deadline, deadlineText,
   client, usage, save, clock = Date.now, log = () => {} }) {
-  const { series, layout } = report;
+  const { series } = report;
   const unit = settings.unit;
   const timeUp = `the time budget of ${deadlineText} minutes ran out`;
   const tooManyUnanswered = `more than ${number(unansweredKept)} fill writes got no reply, so a name listed again ` +
@@ -134,7 +134,7 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
       }
       if (plan.stop === 'time') add(timeUp);
       if (!plan.count) break;
-      const result = await client('fill', { series, layout, from: filled, to: filled + plan.count, concurrency,
+      const result = await client('fill', { series, from: filled, to: filled + plan.count, concurrency,
         stopAt: deadline || undefined });
       report.lastChunk = { from: result.from, to: result.to, seconds: result.seconds };
       step.written += result.objects;
@@ -181,7 +181,7 @@ export async function runSeries({ report, settings, sizes, chunk, concurrency, s
     step.size = filled;
     step.objects = settings.objects(filled);
     step.usage = await usage();
-    const measured = await client('probe', { series, layout, size: filled, samples, pages,
+    const measured = await client('probe', { series, size: filled, samples, pages,
       unanswered: report.unanswered, stopAt: deadline || undefined });
     Object.assign(step, { times: measured.times, wrong: measured.wrong, uncertain: measured.uncertain,
       refused: measured.refused, cleanup: measured.cleanup });
@@ -214,7 +214,7 @@ export function renderReport(report) {
   const settings = seriesSettings[report.series];
   const names = Object.keys(settings.steps);
   const lines = [
-    `# Bucket fill: ${report.store}, ${report.series}${report.series === 'databases' ? `, ${report.layout}` : ''}`,
+    `# Bucket fill: ${report.store}, ${report.series}`,
     '',
     `- Store image: \`${report.image}\``,
     `- Command: \`${report.command}\``,
@@ -297,7 +297,7 @@ function engineCommand(engine, args, { env, passStderr = false } = {}) {
 
 async function main() {
   const { values } = parseArgs({ options: {
-    store: { type: 'string' }, layout: { type: 'string', default: 'subdirs' }, series: { type: 'string' },
+    store: { type: 'string' }, series: { type: 'string' },
     out: { type: 'string' }, sizes: { type: 'string' }, data: { type: 'string' },
     engine: { type: 'string', default: 'docker' }, concurrency: { type: 'string', default: '64' },
     samples: { type: 'string', default: '20' }, pages: { type: 'string', default: '100' },
@@ -305,10 +305,9 @@ async function main() {
     label: { type: 'string', multiple: true, default: [] }, keep: { type: 'boolean', default: false },
   } });
   const settings = seriesSettings[values.series];
-  if (!['seaweedfs', 'rustfs'].includes(values.store) || !settings || !values.out ||
-      !['subdirs', 'prefixed'].includes(values.layout)) {
+  if (!['seaweedfs', 'rustfs'].includes(values.store) || !settings || !values.out) {
     throw new Error('usage: node tests/cluster/bucket-fill.mjs --store seaweedfs|rustfs --series databases|tenants ' +
-      '--layout subdirs|prefixed --out DIR [--sizes N,N] [--data DIR|VOLUME] [--engine docker|podman] [--concurrency N] ' +
+      '--out DIR [--sizes N,N] [--data DIR|VOLUME] [--engine docker|podman] [--concurrency N] ' +
       '[--samples N] [--pages N] [--chunk N] [--deadline-minutes N] [--label KEY=VALUE] [--keep]');
   }
   const sizes = values.sizes ? values.sizes.split(',').map(Number) : settings.sizes;
@@ -335,7 +334,7 @@ async function main() {
   const command = (args, options) => engineCommand(engine, args, { env, ...options });
 
   const report = {
-    store: values.store, image, layout: values.layout, series: values.series, sizes, concurrency, samples, pages,
+    store: values.store, image, series: values.series, sizes, concurrency, samples, pages,
     command: ['node', 'tests/cluster/bucket-fill.mjs', ...process.argv.slice(2)].join(' '),
     started: new Date(started).toISOString(), machine: await machine(engine), steps: [],
   };

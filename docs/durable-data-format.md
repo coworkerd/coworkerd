@@ -52,7 +52,7 @@ do/<namespace>/
 - A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the owner sends, uploads or confirms the first commit, even on a single node (4.1). The registry entry and a permanent `.deleted` mark stay for the life of the namespace. The deletion request and the mark each carry only the format number in their body.
 - A database is one SQLite database. An object has one of its own, number 0, which has no registry entry; an object that uses facets has one more per facet. Every database has its own directory and its own commit numbers. A database number is assigned when the database is created and never reused: a facet deleted and created again under the same name gets a new number.
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
-- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Sorting by name is sorting by position, and a listing can start from a position. The shard number is decimal without padding, as in 0.6.
+- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Within one database, names with the same kind prefix sort by the first position in the name. A listing under that prefix can start at a given position. Across kinds, section 3 determines replay order. The shard number is decimal without padding, as in 0.6.
 - An object id is 64 lowercase hexadecimal digits. Its shard is the number its first 16 digits spell, modulo the namespace's number of shards, as in 0.6.
 - D1 uses database number 0 of the root object named `database`. To derive
   its object id, decode the namespace id from hexadecimal to 32 bytes. Append
@@ -1092,7 +1092,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
 | Addition | How | Existing data |
 | --- | --- | --- |
 | Other intervals and thresholds | Configuration | Untouched |
-| More merge levels | One more level directory; reading does not look at levels | Untouched |
+| More merge levels | Keep every merged log under `log1-`, including a merge of merged logs. Readers use its range and term. Older readers skip unknown prefixes. | Untouched |
 | Small logs in another bucket, or an aggregation tier | Only the `log0-` prefix goes elsewhere | Untouched |
 | Retention, restore to a point in time | Wait longer before deleting | Untouched |
 | Restoring single pages of a large database | The page index is in every file | Untouched |
