@@ -209,9 +209,6 @@ public:
     KJ_REQUIRE(!local.sentCut(term) && !openings.pendingCut(database, term) &&
         !openings.answeredCut(database), "cut already chosen");
     if (database.number == 0) co_return FacetOpening::MAY_CHOOSE_CUT;
-    auto batch = openings.pendingFacets(database.object, term);
-    KJ_REQUIRE(!batch || std::ranges::find(batch->remaining, database) == batch->remaining.end(),
-        "facet deletion batch is still pending");
     auto result = co_await resolveFacetBeforeCut(*this, database, term);
     checkLive();
     co_return result;
@@ -223,7 +220,11 @@ public:
   }
 
   bool leaseValid(Term expected) const override {
-    return expected == term && openings.owns(database, term) && local.openAndLeased(term);
+    if (expected != term || !openings.owns(database, term) || !local.openAndLeased(term)) return false;
+    // A pending or answered cut bypasses beforeFirstCut(). The same
+    // fence must also stop such a reopen, including a cold size read.
+    auto batch = openings.pendingFacets(database.object, term);
+    return !batch || !std::ranges::binary_search(batch->remaining, database.number, {}, &Database::number);
   }
 
   kj::Promise<bool> latest(Term expected) override {

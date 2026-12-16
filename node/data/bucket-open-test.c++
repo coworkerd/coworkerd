@@ -987,6 +987,31 @@ void interruptedClear(kj::WaitScope& wait) {
   }
 }
 
+// A successor may have completed a parent's pending request before
+// visiting the grandchild. Follow the original immutable lineage through
+// that mark, without entering a different same-named branch.
+void markedIntermediate(kj::WaitScope& wait) {
+  TreeObjects store;
+  ShardOpenings holder(shard, 4, term);
+  TreeFixture f(store, holder);
+  auto parent = f.start(wait, f.tree.root(), 1, "selected");
+  auto other = f.start(wait, f.tree.root(), 2, "other");
+  auto registerAt = [&](uint32_t id, uint32_t ancestor, std::string name) {
+    store.objects.emplace(key(FacetKey{{object, id}, false}), encodeFacet({ancestor, name}, expected.format));
+  };
+  registerAt(3, 1, "branch");
+  registerAt(4, 3, "leaf");
+  registerAt(5, 2, "branch");
+  registerAt(6, 5, "leaf");
+  Database gone{object, 3}, leaf{object, 4}, sibling{object, 6};
+  store.objects.emplace(key(FacetKey{gone, true}), body);
+  store.objects.emplace(key(FacetIntentKey{leaf, {1, 7}}), body);
+  store.images = {4, 6};
+  f.tree.clear(parent, []() -> kj::Promise<ClearResult> { return ClearResult::CONFIRMED; }).wait(wait);
+  expect(store.objects.contains(key(FacetKey{leaf, true})) && !store.objects.contains(key(FacetKey{sibling, true})) &&
+      store.images == std::set<uint32_t>{6} && f.tree.current(other), "lost the path through a marked parent");
+}
+
 void lostClear(kj::WaitScope& wait) {
   TreeObjects store;
   ShardOpenings holder(shard, 4, term);
@@ -1004,6 +1029,11 @@ void lostClear(kj::WaitScope& wait) {
     expect(!pending.poll(wait) && old, "did not retain the original clear");
   }
   reject(f.tree.resume(), wait);
+  Local cold;
+  BucketOpenStore reopen(store, cold, child->database, term, expected,
+      [](Term) -> kj::Promise<bool> { return true; }, holder);
+  expect(holder.cutAnswered(child->database, term) && !reopen.leaseValid(term),
+      "reused an answered cut during an uncertain clear");
   reject(f.tree.bind(root, 2, "other", FacetAccess::CREATE), wait);
   expect(store.sends.empty() && f.stored(child), "cancellation decided the write");
   f.tree.reconcile(old, ClearResult::REFUSED).wait(wait);
@@ -1044,6 +1074,27 @@ void changedPartners(kj::WaitScope& wait) {
       store.objects.contains(key(FacetIntentKey{leaf->database, next})), "partner change forgot a closed number");
 }
 
+void coldCredit(kj::WaitScope& wait) {
+  TreeObjects store;
+  ShardOpenings holder(shard, 4, term);
+  TreeFixture f(store, holder);
+  f.growth.setDatabaseBytes(facet, 4096);
+  f.growth.evictDatabase(facet);
+  store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+  reject(f.tree.reclaim(facet), wait);
+  expect(f.growth.localTenantBytes("tenant") == 4096 && f.settled.empty(), "request alone released a charge");
+  Local slot;
+  BucketOpenStore open(store, slot, facet, term, expected,
+      [](Term) -> kj::Promise<bool> { return true; }, holder);
+  expect(open.beforeFirstCut().wait(wait) == FacetOpening::DELETED, "cold sibling was opened");
+  f.failSettlement = true;
+  reject(f.tree.reclaim(facet), wait);
+  expect(f.growth.localTenantBytes("tenant") == 4096, "lost cold settlement released quota");
+  f.failSettlement = false;
+  f.tree.reclaim(facet).wait(wait);
+  expect(!f.growth.localTenantBytes("tenant"), "permanent cold mark retained the charge");
+}
+
 void lateDelete(kj::WaitScope& wait) {
   constexpr Term prior{1, 7};
   for (bool mark: {false, true}) {
@@ -1064,9 +1115,12 @@ void lateDelete(kj::WaitScope& wait) {
     TreeFixture second(store, next);
     auto root = second.tree.root();
     if (mark) {
+      second.growth.setDatabaseBytes(db, 4096);
+      second.growth.evictDatabase(db);
       reject(second.tree.bind(root, 1, "child", FacetAccess::CREATE), wait);
       expect(store.objects.contains(key(FacetIntentKey{db, term})) && second.marked(child) &&
-          !next.answeredCut(db), "successor served a requested deletion");
+          !next.answeredCut(db) && !second.growth.localTenantBytes("tenant") && !second.stored(child),
+          "successor served or kept charging a requested deletion");
     }
     auto opened = second.start(wait, root, 1, "child");
     expect(mark ? opened->database.number > db.number : opened->database == db, "wrong successor number");
@@ -1089,8 +1143,10 @@ int main() {
   clearSubtree(wait);
   refusedClear(wait);
   interruptedClear(wait);
+  markedIntermediate(wait);
   lostClear(wait);
   changedPartners(wait);
+  coldCredit(wait);
   lateDelete(wait);
   listing(wait);
   progress(wait);

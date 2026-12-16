@@ -46,7 +46,8 @@ public:
       : objects(objects), object(std::move(object)), term(term), holder(holder), sizes(sizes),
         hooks(std::move(hooks)), registry(objects, this->object, bucket, [this] { return live(); }),
         body(state::formatOnlyBody(bucket.format)) {
-    KJ_REQUIRE(live() && this->hooks.latest && this->hooks.open && this->hooks.stop && this->hooks.settle);
+    KJ_REQUIRE(bool(this->hooks.live) && live() && this->hooks.latest && this->hooks.open &&
+        this->hooks.stop && this->hooks.settle);
     handles.emplace(0, std::make_shared<FacetHandle>(FacetHandle{{this->object, 0}, term, 0, 0, {}}));
     if (auto batch = holder.pendingFacets(this->object, term); batch && !batch->awaitingClear) {
       for (auto& db: batch->remaining) sizes.deleting(db);
@@ -97,11 +98,34 @@ public:
     }
     auto handle = std::make_shared<FacetHandle>(FacetHandle{*db, term, local, parent->local, wanted});
     sizes.bindingChanged();
-    co_await hooks.open(handle);
+    std::optional<kj::Exception> failure;
+    try {
+      co_await hooks.open(handle);
+    } catch (kj::Exception& e) {
+      failure.emplace(kj::mv(e));
+    }
+    if (failure) {
+      // A successor may have just sealed an earlier owner's request
+      // instead of answering a first cut. No handle escaped this open.
+      if (live() && holder.facet(*db, term).deletion) co_await credit(*db);
+      kj::throwRecoverableException(kj::mv(*failure));
+      co_return nullptr;
+    }
     KJ_REQUIRE(current(parent) && holder.answeredCut(*db).has_value(), "unanswered facet open");
     handles.emplace(local, handle);
     opened = true;
     co_return handle;
+  }
+
+  // A cold sibling's first-open gate can complete a deletion outside
+  // bind(). Recheck its exact mark before crediting a closed image.
+  kj::Promise<void> reclaim(Database db) {
+    KJ_REQUIRE(!busy && live() && db.object == object && db.number &&
+        !holder.pendingFacets(object, term), "foreign or pending facet settlement");
+    for (auto& [slot, active]: handles) KJ_REQUIRE(active->database != db, "facet still attached");
+    busy = true;
+    KJ_DEFER(busy = false);
+    co_await credit(std::move(db));
   }
 
   // The caller has drained and evicted this local writer. A parent
@@ -163,6 +187,17 @@ private:
 
   bool live() const { return holder.owns({object, 0}, term) && hooks.live(); }
   void check() const { KJ_REQUIRE(live(), "facet tree lost its term"); }
+
+  kj::Promise<void> credit(Database db) {
+    auto marked = co_await facetMarkerPresent(objects, key(FacetKey{db, true}));
+    check();
+    KJ_REQUIRE(marked, "permanent deletion not confirmed");
+    holder.facet(db, term).deletion = FacetIntentKey{db, term};
+    sizes.deleting(db);
+    co_await hooks.settle(db);
+    check();
+    sizes.deleted(db, true, true);
+  }
 
   kj::Promise<void> erase(FacetRef parent, std::optional<std::string> name, Clear write) {
     KJ_REQUIRE(!busy && current(parent), "inactive facet mutation");

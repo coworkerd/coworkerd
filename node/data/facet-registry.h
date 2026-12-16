@@ -58,12 +58,29 @@ public:
   kj::Promise<std::vector<Database>> descendants(uint32_t parent) {
     auto scan = co_await list();
     std::set<uint32_t> below{parent};
+    std::map<uint32_t, uint32_t> bridges;
     std::vector<Database> result;
     for (auto& [number, ancestor]: scan.parents) {
       auto entry = decodeFacet(co_await read(number), format);
       requireStorage(entry.has_value() && entry->parent < number, "invalid facet registration");
       ancestor = entry->parent;
-      if (below.contains(ancestor)) {
+      // An opener can settle a parent's older request first. Its
+      // registration remains permanent. Follow only missing links
+      // needed by unmarked descendants, memoizing the live ancestor.
+      auto at = ancestor;
+      std::vector<uint32_t> path;
+      while (at && !scan.parents.contains(at)) {
+        if (auto known = bridges.find(at); known != bridges.end()) {
+          at = known->second;
+          break;
+        }
+        auto link = decodeFacet(co_await read(at), format);
+        requireStorage(link.has_value() && link->parent < at, "invalid deleted facet registration");
+        path.push_back(at);
+        at = link->parent;
+      }
+      for (auto n: path) bridges.emplace(n, at);
+      if (below.contains(at)) {
         below.insert(number);
         result.push_back({object, number});
       }
