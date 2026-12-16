@@ -11,7 +11,7 @@ function checkPolicy(reply, tenant) {
 
 // Both callers use warm/guard. Only the warm path has served a request.
 // The status reader must report actual residency, not deployment records.
-export async function checkTenantOutage(cluster, barriers, now = () => performance.now()) {
+export async function checkTenantOutage(cluster, barriers, now = () => performance.now(), onRecovery) {
   const [node] = cluster.nodes;
   const send = tenant => getDefaultHost(cluster.urls[node], `/${tenant}/caller`,
     AbortSignal.any([barriers.signal, AbortSignal.timeout(30_000)]));
@@ -84,6 +84,7 @@ export async function checkTenantOutage(cluster, barriers, now = () => performan
   }
 
   await waitForPoll(true);
+  await onRecovery?.();
   // Retrying the first cold request could hide a cached failure.
   checkPolicy(await send('cold'), 'cold');
   checkState(await cluster.state(node), true);
