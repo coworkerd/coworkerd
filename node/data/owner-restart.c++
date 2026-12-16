@@ -30,7 +30,8 @@ bool OwnerRestart::leaseValid() const { return !epoch.expired() && grant.live();
 
 kj::Promise<bool> OwnerRestart::isRetired(std::string id) {
   KJ_REQUIRE(id == current.nodeId);
-  co_return co_await directory.retired(id) || co_await members.retired(id);
+  auto verified = co_await directory.retired(id) || co_await members.retired(id);
+  co_return grant.node->retirements.observe(id, verified);
 }
 
 kj::Promise<bool> OwnerRestart::namespaceActive(std::string id) {

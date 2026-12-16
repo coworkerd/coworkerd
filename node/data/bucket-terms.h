@@ -2,6 +2,7 @@
 
 #include "locator-recovery.h"
 #include "partner-log.h"
+#include "retirement-view.h"
 #include "term-membership.h"
 #include "object-store.h"
 
@@ -78,6 +79,7 @@ struct TermChecks {
   // Remember an unresolved conditional create across caller cancellation.
   // Retain our winner until adoption. Clear only a definite failure or conflict here.
   std::function<void(const TermRecord&, bool)> sending = {};
+  RetirementView retirements = {};
 };
 
 // Owned by a single partner transition, across short-lived store adapters.
@@ -219,7 +221,8 @@ public:
 
   bool fenced(const TermRecord& proposal) const override {
     return proposal.shard != shard || proposal.owner.nodeId != member.nodeId ||
-        proposal.owner.nodeEpoch != member.nodeEpoch || !checks.live() || checks.fenced(proposal);
+        proposal.owner.nodeEpoch != member.nodeEpoch || retirementSeen(member.nodeId) ||
+        !checks.live() || checks.fenced(proposal);
   }
 
   kj::Promise<bool> membershipCurrent(Shard scope, std::span<const Member> expected) override {
@@ -286,7 +289,8 @@ public:
     co_return Creation::MATCH;
   }
 
-  kj::Promise<Start> createStart(Shard scope, uint64_t number, Start intent) override {
+  kj::Promise<std::optional<Start>> createStart(Shard scope, uint64_t number, Start intent,
+      typename Store::CheckOpen checkOpen = {}) override {
     requireScope(scope);
     if (intent == Start::OPEN) {
       // A read-back never needs to create a locator. In particular, do
@@ -312,6 +316,9 @@ public:
         std::rethrow_exception(failure);
       }
       KJ_REQUIRE(!fenced(claim), "fenced before OPEN dispatch");
+      // Locator and candidate checks can yield to another acquisition
+      // which invalidates a finish answer. A decided winner still wins.
+      if (checkOpen && !checkOpen()) co_return co_await start(scope, number);
     }
     auto winner = co_await create({scope, number, EpochKey::START}, codecs.encodeStart(intent));
     auto result = codecs.decodeStart(winner);
@@ -350,9 +357,16 @@ public:
 
   kj::Promise<bool> declaredLost(std::string nodeId) override {
     checkLive();
-    auto result = co_await checks.retired(std::move(nodeId));
+    if (!retirementSeen(nodeId)) {
+      auto verified = co_await checks.retired(nodeId);
+      checks.retirements.observe(nodeId, verified);
+    }
     checkLive();
-    co_return result;
+    co_return retirementSeen(nodeId);
+  }
+
+  bool retirementSeen(const std::string& nodeId) const override {
+    return checks.retirements.seen(nodeId);
   }
 
 private:
@@ -400,7 +414,9 @@ private:
     KJ_REQUIRE(eligible && !fenced(claim), "inactive OPEN candidate");
   }
 
-  void checkLive() const { KJ_REQUIRE(checks.live(), "shard acquisition fenced"); }
+  void checkLive() const {
+    KJ_REQUIRE(checks.live() && !retirementSeen(member.nodeId), "shard acquisition fenced");
+  }
   void requireScope(const Shard& scope) const {
     KJ_REQUIRE(scope == shard, "unrelated shard");
     checkLive();
@@ -414,6 +430,7 @@ private:
     auto current = co_await checks.members();
     checkLive();
     co_return includesOwner(current, member) &&
+        std::ranges::none_of(current, [&](const Member& id) { return retirementSeen(id.nodeId); }) &&
         std::equal(current.begin(), current.end(), expected.begin(), expected.end(),
             [](const Member& a, const Member& b) { return a.nodeId == b.nodeId && a.nodeEpoch == b.nodeEpoch; });
   }

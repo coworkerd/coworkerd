@@ -33,21 +33,25 @@ public:
 
   BucketMembers(ObjectStore& store, uint64_t format, Member self,
       uint32_t ttlSeconds, uint32_t graceMs, std::function<Recovery()> recovery, Restarts restarts,
-      std::string instance = {})
+      std::string instance = {}, RetirementView retirements = {})
       : store(store), format(format), self(std::move(self)), ttlSeconds(ttlSeconds), graceMs(graceMs),
-        recovery(std::move(recovery)), restarts(std::move(restarts)), instance(std::move(instance)) {
+        recovery(std::move(recovery)), restarts(std::move(restarts)), instance(std::move(instance)),
+        retirements(std::move(retirements)) {
     KJ_REQUIRE(bool(this->recovery) && bool(this->restarts) && ttlSeconds && this->self.nodeEpoch);
   }
   KJ_DISALLOW_COPY_AND_MOVE(BucketMembers);
 
   TermChecks bind(Shard shard, TermChecks checks) const {
+    checks.retirements = retirements;
     checks.retired = [this](std::string id) { return retired(std::move(id)); };
     checks.members = [this, shard = std::move(shard)] { return read(shard); };
     return checks;
   }
 
   kj::Promise<bool> retired(std::string id) const {
-    co_return (co_await readRetirement(store, std::move(id), format)).has_value();
+    if (retirements.seen(id)) co_return true;
+    auto record = co_await readRetirement(store, id, format);
+    co_return retirements.observe(id, record.has_value());
   }
 
   kj::Promise<std::vector<Member>> read(Shard shard) const {
@@ -70,6 +74,7 @@ public:
       auto expected = member == self ? std::string_view(instance) : std::string_view{};
       if (participates(member, response.bytes, expected)) result.push_back(member);
     }
+    std::erase_if(result, [&](const Member& m) { return retirements.seen(m.nodeId); });
     requireStorage(includesOwner(result, self), "local epoch absent from shard membership");
     co_return ordered(shard, result);
   }
@@ -146,6 +151,7 @@ private:
   std::function<Recovery()> recovery;
   Restarts restarts;
   std::string instance;
+  RetirementView retirements;
 };
 
 }  // namespace coworkerd::data

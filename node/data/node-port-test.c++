@@ -2858,6 +2858,16 @@ void nodePortTest(std::string_view mode) {
   KJ_REQUIRE(grant->adopt(term, [] { return true; }).wait(wait) && catalog.pins == 1);
   grant->release(term);
   KJ_REQUIRE(!catalog.pins);
+  if (!bucket) {
+    auto key = state::key(state::RetiredNodeKey{"retired"});
+    objects.put(key, encodeRetirement({"wrong", "lost", "operator", 1}, expected.format)).wait(wait);
+    refused(terms.declaredLost("retired"), wait);
+    KJ_REQUIRE(!terms.retirementSeen("retired"), "malformed retirement entered the view");
+    objects.put(key, encodeRetirement({"retired", "lost", "operator", 1}, expected.format)).wait(wait);
+    auto secondGrant = shards.dataGrant(scope).wait(wait);
+    KJ_REQUIRE(secondGrant->terms({}).declaredLost("retired").wait(wait) && terms.retirementSeen("retired"),
+        "separate node grants did not share retirement");
+  }
   registerNode(2);
   port.setNodeEpoch(2);
   KJ_REQUIRE(!grant->live());
@@ -2865,6 +2875,9 @@ void nodePortTest(std::string_view mode) {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(fresh->live() && reads == (bucket ? 7u : 5u));
+  if (!bucket) {
+    KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
+  }
   KJ_REQUIRE(bool(fresh->uploadBudget()) && fresh->uploadBudget() == grant->uploadBudget() &&
       fresh->retainedOwners() == grant->retainedOwners(), "registration reset the node owner account");
   if (proof) {
@@ -2874,6 +2887,23 @@ void nodePortTest(std::string_view mode) {
   namespaces.marked = true;
   KJ_REQUIRE(!fresh->terms({}).active(scope).wait(wait));
   refused(shards.dataGrant(scope), wait);
+  if (!bucket) {
+    // The blue namespace remains revoked. Check local retirement on
+    // a separate live namespace so deletion cannot mask a stale grant.
+    namespaces.marked = false;
+    catalog.other = Catalog::load(otherScope, "red");
+    auto& ns = namespaces.other.emplace(namespaces.record);
+    ns.namespaceId = otherScope.namespaceId;
+    ns.tenantId = "red";
+    auto red = shards.dataGrant(otherScope).wait(wait);
+    KJ_REQUIRE(red->live());
+    auto key = state::key(state::RetiredNodeKey{self.nodeId});
+    objects.put(key, encodeRetirement({self.nodeId, "lost", "operator", 2}, expected.format)).wait(wait);
+    auto observing = red->terms({});
+    refused(observing.declaredLost(self.nodeId), wait);
+    KJ_REQUIRE(!red->live() && !fresh->live(), "retired node retained a grant");
+    refused(shards.dataGrant(otherScope), wait);
+  }
   KJ_REQUIRE(port.stop(0).wait(wait) && !fresh->live());
 }
 

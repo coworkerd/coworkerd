@@ -836,7 +836,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   };
   auto latest = [&](Term expected) -> kj::Promise<bool> {
     if (expected != term || !alive() || !co_await termsStore.active(shard)) co_return false;
-    if (co_await readRetirement(objects, local.nodeId, node->peers.bucket().format)) co_return false;
+    if (co_await termsStore.declaredLost(local.nodeId)) co_return false;
     if (co_await termsStore.start(shard, term.number) != Start::OPEN ||
         co_await termsStore.release(shard, term.number) ||
         co_await termsStore.latest(shard) != held->winner) co_return false;
@@ -983,9 +983,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
       if (target != term || !authorized()) co_return false;
       auto store = access->terms({.live = authorized});
       auto& shard = access->shard;
-      if (!co_await store.active(shard) ||
-          co_await readRetirement(access->objects, access->local.nodeId, access->node->peers.bucket().format))
-        co_return false;
+      if (!co_await store.active(shard) || co_await store.declaredLost(access->local.nodeId)) co_return false;
       if (co_await store.start(shard, term.number) != Start::OPEN ||
           co_await store.release(shard, term.number)) co_return false;
       co_return co_await store.latest(shard) == held->winner && authorized();
