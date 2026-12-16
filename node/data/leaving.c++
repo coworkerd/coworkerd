@@ -1047,7 +1047,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
   if (!stillAuthorized()) co_return out;
 
   // 6. Create OPEN immediately; losing to VOID means a successor replaced us.
-  const Start winner = co_await store.createStart(nextTerm.shard, nextTerm.number, Start::OPEN);
+  const auto winner = co_await store.createStart(nextTerm.shard, nextTerm.number, Start::OPEN);
   if (winner != Start::OPEN) co_return out;
 
   // 7. Recheck lease, local release, namespace activity, latest term, and absence
