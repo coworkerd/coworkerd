@@ -41,8 +41,12 @@ struct OwnerInventory {
     std::vector<uint64_t> bytes;  // contiguous from published + 1
   };
   std::vector<Retained> streams;
-  static OwnerInventory load(const std::filesystem::path& stack);
+  // A private range index can return individual credits. The physical
+  // suffix is still required and only contiguous coverage permits trim.
+  using LoadRanges = std::function<std::vector<FileKey>(const kj::Directory&, const OwnerEvidence&)>;
+  static OwnerInventory load(const std::filesystem::path& stack, const LoadRanges& ranges = {});
   void restore(NodeUploadBudget&) const;
+  std::vector<FileKey> credits;
 };
 
 class ReplayResult;

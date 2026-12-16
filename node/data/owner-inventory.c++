@@ -136,7 +136,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       // possible exposure and independent publication evidence separate.
       auto through = std::max(saved.exposed, saved.published);
       if (saved.settled == through) group.trimThrough = through;
-      visit(OwnerInventory::Retained{std::move(saved), {}, {}}, through);
+      visit(*directory, OwnerInventory::Retained{std::move(saved), {}, {}}, through);
       continue;
     }
     std::sort(group.numbers.begin(), group.numbers.end());
@@ -158,7 +158,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       through = n;
     }
     KJ_REQUIRE(through >= saved.exposed, "missing exposed owner tail");
-    visit(std::move(retained), through);
+    visit(*directory, std::move(retained), through);
   }
 
   // Only startup has exclusive access to all streams. A stop can leave
@@ -182,11 +182,30 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
 
 }  // namespace
 
-OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
+OwnerInventory OwnerInventory::load(const std::filesystem::path& stack, const LoadRanges& ranges) {
   OwnerInventory result;
-  scan(stack, Scan::STARTUP, [](const OwnerEvidence&) { return true; }, [&](Retained stream, uint64_t) {
+  auto import = [&](const kj::Directory& directory, Retained stream, uint64_t through) {
+    // An unreadable index means charging the full suffix again. Reject
+    // the entire set before importing even one crossed or invalid key.
+    auto& saved = stream.evidence;
+    if (ranges) {
+      std::vector<FileKey> keys;
+      auto error = kj::runCatchingExceptions([&] {
+        keys = ranges(directory, saved);
+        for (auto& file: keys) {
+          (void)key(file);
+          KJ_REQUIRE(!saved.settled && file.database == saved.database && file.file.term == saved.term &&
+              file.file.kind != File::CUT && file.file.end > saved.published &&
+              file.file.end <= through && file.file.end <= saved.exposed, "invalid owner range credit");
+        }
+      });
+      if (error == kj::none) {
+        for (auto& file: keys) result.credits.push_back(std::move(file));
+      }
+    }
     if (stream.evidence.settled || !stream.bytes.empty()) result.streams.push_back(std::move(stream));
-  });
+  };
+  scan(stack, Scan::STARTUP, [](const OwnerEvidence&) { return true; }, import);
   return result;
 }
 
@@ -202,7 +221,8 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
         shardOf(saved.database.object.objectId, space.shards) == shard.number;
   };
   bool found = false;
-  scan(stack, Scan::HANDOVER, selected, [&](const OwnerInventory::Retained& stream, uint64_t through) {
+  scan(stack, Scan::HANDOVER, selected, [&](const kj::Directory&,
+      const OwnerInventory::Retained& stream, uint64_t through) {
     auto& saved = stream.evidence;
     KJ_REQUIRE(!stream.shard || *stream.shard == shard.number, "misplaced owner suffix");
     KJ_REQUIRE(saved.registered && (!saved.settled || saved.settled == through),
@@ -280,6 +300,7 @@ void OwnerInventory::restore(NodeUploadBudget& budget) const {
       budget.recover(saved.database, saved.term, ++n, bytes, false, RecoveryExposure::UNKNOWN);
     }
   }
+  for (auto& file: credits) budget.covered(file);
 }
 
 }  // namespace coworkerd::data

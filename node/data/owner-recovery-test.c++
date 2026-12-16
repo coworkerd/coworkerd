@@ -552,6 +552,38 @@ void stoppedTrim(const kj::Directory& stack, const std::filesystem::path& path) 
   }
 }
 
+void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path) {
+  auto dir = stack.openSubdir(kj::Path({"owner-records"}), kj::WriteMode::CREATE);
+  auto space = Reader{}.record;
+  auto shard = shardOf(root.object.objectId, space.shards);
+  RecoveryJournal journal(*dir, root, term);
+  journal.registered(space);
+  OwnerFiles records(*dir, root, term, shard);
+  for (uint64_t n: {1, 2}) {
+    records.append({root, shard, term, n, n - 1, n, {0, 512, std::string(536, 'a')}});
+  }
+  auto saved = journal.read();
+  const auto bytes = ownerRecordBytes(536);
+  FileKey later{root, {File::SMALL_LOG, 2, 2, term}};
+  for (unsigned mode = 0; mode < 5; ++mode) {
+    auto inventory = OwnerInventory::load(path, [&](const kj::Directory& files, const OwnerEvidence& state) {
+      KJ_REQUIRE(state == saved && RecoveryJournal(files, root, term).read() == saved);
+      std::vector<FileKey> keys{later};
+      if (mode == 1) KJ_FAIL_REQUIRE("unreadable range index");
+      if (mode == 2) keys.push_back({facet, later.file});
+      if (mode == 3) keys.push_back({root, {File::SMALL_LOG, 2, 3, term}});
+      if (mode == 4) keys.push_back({root, {File::CUT, 2, 2, term}});
+      return keys;
+    });
+    auto budget = makeNodeUploadBudget(2 * bytes);
+    inventory.restore(*budget);
+    expect(inventory.streams.size() == 1 && inventory.streams[0].bytes.size() == 2 &&
+        journal.read() == saved && records.read(1) && records.read(2), "range credit trimmed a gap");
+    expect(bool(budget->reserve(facet, term, bytes)) == (mode == 0) &&
+        !budget->reserve(facet, term, bytes + 1), "wrong startup range credit");
+  }
+}
+
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {
   auto load = [&] { return OwnerInventory::load(path); };
   expect(load().streams.empty(), "new stack owes owner bytes");
@@ -999,6 +1031,8 @@ int main() {
       std::filesystem::path(temp) / "unwritten");
   stoppedTrim(*dir->openSubdir(kj::Path({"trim"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "trim");
+  rangeCredits(*dir->openSubdir(kj::Path({"ranges"}), kj::WriteMode::CREATE),
+      std::filesystem::path(temp) / "ranges");
   inventory(*dir, temp);
   frozen(*dir->openSubdir(kj::Path({"frozen"}), kj::WriteMode::CREATE),
       std::filesystem::path(temp) / "frozen", wait);
