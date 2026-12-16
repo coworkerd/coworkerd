@@ -2,6 +2,7 @@
 
 #include "event-loop.h"
 #include "data/node-sessions.h"
+#include "data/journal-entry.h"
 #include "data/local-partner.h"
 #include "data/writer-host.h"
 #include "event-loop-trace.h"
@@ -613,6 +614,16 @@ kj::Promise<std::string> DurableLogPort::askForState(Func func, Args... args) {
   if (silent >= STATE_LIMIT_MS) return noAnswer();
   return end.ask<std::string>(shared.toLog, func, std::move(args)...)
       .exclusiveJoin(timer.afterDelay(STATE_LIMIT_MS * kj::MILLISECONDS).then(kj::cp(noAnswer)));
+}
+
+uint64_t DurableLogPort::sqlWalFrameLimitBytes(const RootStorageRef& storage) const {
+  if (!writerChannels) return DurableLog::sqlWalFrameLimitBytes(config, storage);
+  // The owner journal stores complete frames and its own header and digest.
+  // The WAL file header never enters that record.
+  const auto limit = DurableLog::recordLimitBytes(config);
+  const auto overhead = data::ownerRecordBytes(0);
+  KJ_REQUIRE(limit > overhead, "the owner record cannot fit a SQL WAL frame");
+  return limit - overhead;
 }
 
 kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {

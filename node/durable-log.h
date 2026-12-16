@@ -534,6 +534,7 @@ public:
   // step, so that another request cannot prepare these files for another generation in between.
   ObjectReservation reserveObject(const ObjectIdentity& identity, const std::string& processId,
       uint64_t generation, std::string_view definition = {});
+  static uint64_t recordLimitBytes(const DurableLogConfig& config);
   // The most that the frames of one record may take of a database's WAL.
   static uint64_t sqlWalFrameLimitBytes(const DurableLogConfig& config, const RootStorageRef& storage);
   // What became of the process's attempts to give the node an object's sockets and to take them back. It lasts as long
@@ -1051,7 +1052,6 @@ private:
   kj::Promise<void> writeLogBatch(std::vector<LogAppend>, bool flush);
   void failLogWrites(const std::string& reason);
   void sendAppendedRecords(uint64_t from, uint64_t through);
-  static uint64_t recordLimitBytes(const DurableLogConfig& config);
   void takeRecord(Channel& channel, LogRecord&& record, uint64_t request);
   void sendOne(PeerStream& peer, uint64_t sequence, const std::string& encoded);
   void sendRecord(PeerStream& peer, uint64_t sequence, const std::shared_ptr<const std::string>& encoded);

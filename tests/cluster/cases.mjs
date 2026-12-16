@@ -988,8 +988,8 @@ async function threadedDatabasePlacement(cluster) {
 // bytes of a blob on the fixture's 4096-byte SQLite pages.
 const sqlWalFrames = 254;
 const sqlWalFrameBytes = 4096 + 24;
-const sqlWalHeaderBytes = 32;
-const sqlWalRecordBytes = sqlWalFrames * sqlWalFrameBytes + 116 + 129 + 64 + sqlWalHeaderBytes;
+// Owner record header and SHA-256 digest (durable-data-format.md).
+const sqlWalRecordBytes = sqlWalFrames * sqlWalFrameBytes + 209 + 32;
 const sqlWalPeerBufferBytes = sqlWalRecordBytes + 4096; // Peer RPC headroom.
 
 async function threadedSqlTransactionLimit(cluster) {
@@ -1031,18 +1031,31 @@ async function threadedSqlTransactionLimit(cluster) {
     { sql: 'CREATE TABLE ledger (id INTEGER PRIMARY KEY, value BLOB)' },
     { sql: 'INSERT INTO ledger VALUES (1, x\'01\')' },
   ]);
+  const peers = await waitForWalPeers(cluster, owner);
   const before = await log();
   assert.equal(before.threadedHomeIo.openSamples, 1);
-  assert.equal((await query(fill(2, 252))).success, true);
+  // A fragmented record uses a fresh sink. Observe the actual flushed
+  // replies for this transaction before allowing either to reach the owner.
+  const gate = join(cluster.peerAckGate, 'hold');
+  await writeFile(gate, '');
+  let settled = false;
+  const boundary = query(fill(2, 252)).catch(error => ({ error })).finally(() => { settled = true; });
+  try {
+    await eventually('both partners flushed the boundary record', async () => {
+      const states = await Promise.all(peers.map(node => cluster.state(node)));
+      assert.ok(states.every(s => s.durableLog.peers.heldAcksForTest > 0));
+    }, { timeout: 3000, interval: 25 });
+    assert.equal(settled, false, 'the boundary transaction needs a partner reply');
+  } finally {
+    await unlink(gate);
+  }
+  const answer = await boundary;
+  if (answer.error) throw answer.error;
+  assert.equal(answer.success, true);
   const atLimit = await log();
   assert.equal(atLimit.log.records - before.log.records, 1);
   assert.equal(atLimit.log.frames - before.log.frames, sqlWalFrames);
-  // The first record already sent the generation header. Its reserved 32 bytes
-  // still count against the transaction capacity.
-  assert.equal(Number(atLimit.log.bytes) - Number(before.log.bytes) + sqlWalHeaderBytes, sqlWalRecordBytes);
-  assert.equal(atLimit.confirm.confirmations - before.confirm.confirmations, 1);
-  assert.ok(atLimit.peers.streams.some(stream => stream.open &&
-    BigInt(stream.ackedSeq) >= BigInt(atLimit.log.nextSeq)), 'a peer acknowledged the boundary record');
+  assert.equal(Number(atLimit.log.bytes) - Number(before.log.bytes), sqlWalRecordBytes);
 
   const reason = 'the transaction exceeds one recoverable WAL record';
   const code = 'SQL_TRANSACTION_TOO_LARGE';
@@ -6718,7 +6731,7 @@ export const durableGatedCases = {
     test: threadedSqlDefaultMailbox, nodes: ['node-1'], holdPeerAcks: false,
   },
   'threaded-sql-transaction-limit': {
-    test: threadedSqlTransactionLimit, nodes: ['node-1'], holdPeerAcks: false,
+    test: threadedSqlTransactionLimit, nodes: ['node-1'], holdPeerAcks: true,
     // Only the owner uses the small record cap. Its two peers need room to
     // hold the schema record and the boundary record together.
     configureNode: node => node === 'node-1' ? ({
