@@ -219,6 +219,47 @@ void activationRace(kj::WaitScope& wait) {
   }
 }
 
+void publicationLimit(kj::WaitScope& wait) {
+  Service s(wait);
+  auto& o = s.o;
+  std::string names;
+  Change change;
+  change.revisions["a"] = 2;
+  for (size_t i = 0; i < 4096; ++i) {
+    auto host = "h" + std::to_string(i) + ".test";
+    if (i) names += ',';
+    names += json::quote(host);
+    change.claimedHostnames.push_back(host);
+    if (i < 4094) continue;
+    auto fields = R"("quotas":{"hostnames":4096},"hostnames":[)" + names + "]}";
+    auto body = R"({"id":"b",)" + fields;
+    check(body.size() < 65536, "boundary request too large");
+    auto before = o.data;
+    bool reachedClaims = false, reachedReservation = false;
+    o.beforeCreate = [&](auto k) {
+      if (k == key(TenantIdKey{"b", false})) reachedReservation = true;
+      failStorage("stop before reservation or write");
+    };
+    o.listing = [&](auto prefix, auto, auto) -> std::optional<ObjectListingPage> {
+      if (prefix == hostnamePrefix("h0.test")) {
+        reachedClaims = true;
+        failStorage("stop before reading all claims");
+      }
+      return {};
+    };
+    auto post = registerTenant(s.api, admin, body).wait(wait);
+    auto patch = s.patch(wait, "{" + fields);
+    if (i == 4094) {
+      check(post.status == 503 && reachedReservation && patch.status == 503 && reachedClaims &&
+          decodeChange(encodeChange(change)) == change, "4095 names do not reach publication preparation");
+    } else {
+      check(post.status == 422 && patch.status == 422 && !reachedReservation && !reachedClaims &&
+          post.reason.starts_with("hostnames:") && patch.reason == post.reason, "accepted 4097 change items");
+    }
+    check(before == o.data, "boundary check touched persistent state");
+  }
+}
+
 void policy(kj::WaitScope& wait) {
   Service s(wait);
   auto& o = s.o;
@@ -262,6 +303,7 @@ int main() try {
   race(wait);
   interruptedClaim(wait);
   activationRace(wait);
+  publicationLimit(wait);
   policy(wait);
   return 0;
 } catch (const kj::Exception& e) {

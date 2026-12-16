@@ -116,10 +116,11 @@ public:
     requireStorage(current && current->status == "active", "system tenant not active");
   }
 
-  kj::Promise<RegistrationResult> create(TenantRegistrationRequest request) {
+  kj::Promise<RegistrationResult> create(TenantRegistrationRequest request, uint64_t started = nowUnixMs()) {
     auto stream = take();
     std::set<std::string> seen;
-    KJ_REQUIRE(request.hostnames.size() <= request.quotas.hostnames, "hostname quota exceeded");
+    KJ_REQUIRE(request.hostnames.size() <= request.quotas.hostnames &&
+        request.hostnames.size() < state::MAX_CHANGE_ITEMS, "hostname quota or publication limit exceeded");
     for (const auto& host: request.hostnames) {
       KJ_REQUIRE(hostnameValid(host) && host != options.defaultHost && seen.insert(host).second,
           "invalid initial hostname");
@@ -127,7 +128,7 @@ public:
     if (request.outbound) co_await checkOutbound(*request.outbound);
     RegistrationResult result;
     {
-      BucketRegistry<Objects> registry(stream->names, markers, expected, local, nowUnixMs());
+      BucketRegistry<Objects> registry(stream->names, markers, expected, local, started);
       result = co_await registry.create(std::move(request));
     }
     if (!stopped) idle.push_back(kj::mv(stream));

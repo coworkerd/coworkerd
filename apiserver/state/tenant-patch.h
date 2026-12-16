@@ -30,7 +30,7 @@ inline std::optional<Revision> editTenant(const state::Manifest& base,
       edit.claims.push_back({host, base.tenantId, it->second.number, it->second.sequence});
     }
   }
-  if (auto error = tenantRequest::checkLimits(next)) {
+  if (auto error = tenantRequest::checkLimits(next, fields.hostnames.has_value())) {
     refusal = std::move(*error);
     failConflict("tenant quota exceeded");
   }

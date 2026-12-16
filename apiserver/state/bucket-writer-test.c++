@@ -8,7 +8,7 @@ template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::getTenant(
     coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string,
     coworkerd::control::TenantDay);
 template kj::Promise<coworkerd::ApiAnswer> coworkerd::control::registerTenant(
-    coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string);
+    coworkerd::control::BucketWriter<coworkerd::ObjectStore>&, coworkerd::Caller, std::string, uint64_t);
 
 namespace {
 using namespace coworkerd;
@@ -260,6 +260,21 @@ void policy(kj::WaitScope& wait) {
           "reserved before validating the current policy");
     }
   }
+}
+
+void startTime(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  o.data[markerName] = encodeBucket(o.marker);
+  Writer api(o, o.marker, o.local, options(o));
+  api.check().wait(wait);
+  uint64_t clock = 1000;
+  o.beforeRead = [&](const auto& name) {
+    if (name == key(TenantIdKey{"p", false})) clock = 6000;
+  };
+  auto answer = registerTenant(api, Caller{true}, R"({"id":"a","outbound":{"worker":"p/policy"}})", clock).wait(wait);
+  check(answer.status == 200 && clock == 6000 &&
+      decodeTenantRegistration(o.data.at(key(TenantIdKey{"a", false})))->createdUnixMs == 1000 &&
+      o.revision(1).createdAtUnixMs == 1000, "reservation used time after policy read");
 }
 
 void post(kj::WaitScope& wait) {
@@ -752,6 +767,7 @@ int main() try {
   refusedRegistration(wait);
   defaultRoute(wait);
   policy(wait);
+  startTime(wait);
   post(wait);
   refusedPost(wait);
   competingPost(wait);

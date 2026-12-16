@@ -199,6 +199,13 @@ The control plane writes the desired state -- the tenant index, the tenants' man
 | `durableObjectNamespaces` | 16 | By the control plane when an upload declares a Durable Object class that has no namespace yet, or a database is made: every namespace of the tenant counts, the databases and those of deleted classes included |
 | `durableObjectBytes` | 10737418240 | By the node that owns an object's shard, at the moment a write would be made durable: past it the write answers `422 QUOTA_EXCEEDED` and reads go on. What the tenant holds is what the nodes publish of their own objects (`nodes/<id>/durable-usage`, every `durableObjects.usagePublishMs`), so enforcement uses a lagging estimate and can overshoot, rather than an exact distributed byte counter; the objects of a deleted namespace or database stop counting |
 
+A tenant POST or PATCH can submit up to 4,095 hostnames, including names
+already held. The change announcement has 4,096 slots and needs one for
+the tenant revision. A tenant with an increased quota can reach this limit
+with short names such as `h0.test` through `h4095.test` in a single 64 KiB
+request. A longer list returns `422 QUOTA_EXCEEDED` before registration or
+publication. Omitting the list on PATCH leaves existing names alone.
+
 A change over a quota is refused with `422 QUOTA_EXCEEDED` and the quota's name at the start of the reason (`defaultLimits:` for default limits above the maxima), and nothing is written; a package larger than `packageBytes` or `control.maxUploadBytes` -- one of exactly that size is accepted -- is `413 PACKAGE_TOO_LARGE` instead unless the tenant's `packageBytes` is below `control.maxUploadBytes` -- so at the defaults, both 160 MiB, it is 413. The control plane checks these quotas when it admits a change; the log quotas refuse nothing: every node enforces them on the tenant's lines, dropping lines over the rate and the oldest lines over the buffer -- except that a node keeps the tenant's previous values when the buffer quota is larger than its own `logs.totalBufferBytes`. `workers` counts every Worker the tenant's manifest names, a removed one whose versions remain included, and a secret set for a Worker the tenant does not have yet makes one, so it is checked against `workers` too; lowering a maximum leaves Workers' own limits above it as they are, and is refused below the tenant's default limits.
 
 **Tenant state in 0.7.** Count the decoded 12-byte nonce and ciphertext including the

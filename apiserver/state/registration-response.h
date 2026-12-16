@@ -108,7 +108,12 @@ inline Fields parse(std::string_view body, std::string_view defaultHost, bool cr
 }
 
 template <typename Record>
-std::optional<ApiAnswer> checkLimits(const Record& result) {
+std::optional<ApiAnswer> checkLimits(const Record& result, bool submittingHosts) {
+  // Every submitted name can require a fresh announcement. Reserve one
+  // item for the revision in the same change before reserving an id.
+  if (submittingHosts && result.hostnames.size() >= state::MAX_CHANGE_ITEMS)
+    return ApiAnswer::error(422, "QUOTA_EXCEEDED", "hostnames: at most " +
+        std::to_string(state::MAX_CHANGE_ITEMS - 1) + " names in one request");
   if (result.hostnames.size() > result.quotas.hostnames)
     return ApiAnswer::error(422, "QUOTA_EXCEEDED", "hostnames: above the tenant quota");
   if (result.defaultLimits.cpuMs > result.quotas.maxWorkerCpuMs ||
@@ -146,7 +151,8 @@ inline ApiAnswer failure(const kj::Exception& error) {
 // Administrator POST /v1/tenants. Use only the proposal attached to the
 // confirmed publication. A new read may already refer to a later edit.
 template <typename Objects>
-kj::Promise<ApiAnswer> registerTenant(BucketWriter<Objects>& writer, Caller caller, std::string body) {
+kj::Promise<ApiAnswer> registerTenant(BucketWriter<Objects>& writer, Caller caller, std::string body,
+    uint64_t started = BucketWriter<Objects>::nowUnixMs()) {
   if (!writer.servesApi() || !caller.admin) co_return ApiAnswer::error(403, "FORBIDDEN", "administrator required");
   TenantRegistrationRequest request;
   try {
@@ -154,12 +160,12 @@ kj::Promise<ApiAnswer> registerTenant(BucketWriter<Objects>& writer, Caller call
     request.identity = std::move(fields.identity);
     fields.apply(request);
     if (fields.hostnames) request.hostnames.assign(fields.hostnames->begin(), fields.hostnames->end());
-    if (auto refused = tenantRequest::checkLimits(request)) co_return std::move(*refused);
+    if (auto refused = tenantRequest::checkLimits(request, true)) co_return std::move(*refused);
   } catch (const kj::Exception&) {
     co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid tenant registration");
   }
   try {
-    auto result = co_await writer.create(std::move(request));
+    auto result = co_await writer.create(std::move(request), started);
     if (auto refused = std::get_if<state::CreatedTenant>(&result)) {
       if (refused->result == state::Creation::INVALID_ID)
         co_return ApiAnswer::error(400, "INVALID_REQUEST", "invalid tenant id");
