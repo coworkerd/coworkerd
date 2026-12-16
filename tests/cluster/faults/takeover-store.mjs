@@ -1,4 +1,4 @@
-// Runs only in the backend of an isolated takeover case.
+// Runs only in the backend of an isolated three-node case.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -6,50 +6,32 @@ import { createServer, request } from 'node:http';
 import { parseListing } from './storage/bucket-fill-client.mjs';
 import { requestShape } from './storage/s3-request.mjs';
 
-async function snapshot(release) {
+async function snapshot() {
   const credential = JSON.parse(await readFile('/store/server.json', 'utf8'));
-  async function read(key, query, missing = false) {
+  async function read(key, query) {
     const { path, headers } = requestShape('storage', 'GET', key, { credential, query });
     const response = await fetch('http://storage:8333' + path, { headers, signal: AbortSignal.timeout(5000) });
-    const text = await response.text();
-    if (response.status === 200 && !missing) return text;
-    assert.ok(missing || key === release, 'unexpected storage error ' + key);
-    assert.equal(response.status, 404, 'bucket read ' + key);
-    const xml = text.trim().replace(/^<\?xml[^?]*\?>\s*/, '');
-    const fields = /^<Error(?:\s+[^>]*)?>([^]*)<\/Error>$/.exec(xml)?.[1];
-    assert.ok(fields && /^\s*(?:<([\w:-]+)>[^<]*<\/\1>\s*)+$/.test(fields), 'bad S3 error');
-    assert.deepEqual(fields.match(/<Code>[^<]*<\/Code>/g), ['<Code>NoSuchKey</Code>']);
+    assert.equal(response.status, 200, 'bucket read ' + key);
+    if (key.endsWith('.ltx')) return Buffer.from(await response.arrayBuffer()).toString('base64');
+    return response.text();
   }
   const marker = JSON.parse(await read('cluster/bucket'), (key, value, token) =>
     key === 'format' ? token.source : value);
   assert.equal(marker.format, '1879048193', 'expected a disposable integration bucket');
-  if (release !== undefined) {
-    assert.match(release, /^do\/[a-f0-9]{64}\/shards\/\d+\/epochs\/0000000000000001\.released$/);
-    const body = await read(release);
-    console.log(JSON.stringify(body === undefined ? null : { key: release, body }));
-    return;
-  }
   const { keys, truncated } = parseListing(await read('', { prefix: 'do/', 'list-type': '2' }));
-  assert.ok(!truncated, 'single-object fixture exceeded a page');
+  assert.ok(!truncated, 'two roots exceeded a page');
   const entries = [];
-  for (const key of keys.filter(key => key.includes('/epochs/'))) {
-    entries.push({ key, body: await read(key) });
-    if (/[0-9a-f]{16}$/.test(key)) {
-      for (const suffix of ['.start', '.released']) {
-        if (!keys.includes(key + suffix)) await read(key + suffix, {}, true);
-      }
-    }
-  }
+  for (const key of keys) entries.push({ key, body: await read(key) });
   const traffic = await (await fetch('http://127.0.0.1:8765')).json();
   assert.ok(!traffic.overflow);
-  console.log(JSON.stringify({ keys, entries, traffic }));
+  console.log(JSON.stringify({ entries, traffic }));
 }
 
 function relay() {
   let seq = 0;
   let overflow = false;
   const events = [];
-  for (const index of [1, 2, 3, 4]) {
+  for (const index of [1, 2, 3]) {
     createServer((incoming, outgoing) => {
       const { headers, method, url } = incoming;
       const [path, query] = url.split('?', 2);
@@ -81,5 +63,5 @@ function relay() {
   createServer((_, res) => res.end(JSON.stringify({ events, overflow, seq }))).listen(8765, '127.0.0.1');
 }
 
-if (process.argv[2] === 'snapshot') await snapshot(process.argv[3]);
+if (process.argv[2] === 'snapshot') await snapshot();
 else relay();
