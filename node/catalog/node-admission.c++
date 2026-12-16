@@ -164,7 +164,10 @@ public:
     proposed = record.epoch;
     attempt = Registration{record.nodeId, record.instance, record.epoch};
     KJ_DEFER(attempt.reset());
-    EpochPublisher<ObjectStore> publisher(client, *this, expected, local, record, timer, delay, [this] { halt(); });
+    using Publisher = EpochPublisher<ObjectStore>;
+    Publisher publisher(client, *this, expected, local, record, timer, delay, [this] { halt(); },
+        confirmed == attempt ? Publisher::Mode::VERIFY : Publisher::Mode::CREATE);
+    KJ_DEFER(if (publisher.confirmed()) confirmed = attempt);
     try {
       bool ok = co_await gate->registerAndActivateEpoch(record.epoch, publisher);
       if (gate->stoppedForGood()) halt();
@@ -195,7 +198,7 @@ private:
   ObjectStore* objects = nullptr;
   std::unique_ptr<data::RetirementStore> retirements;
   std::optional<data::NodeRegistrationGate> gate;
-  std::optional<Registration> attempt, latest;
+  std::optional<Registration> attempt, latest, confirmed;
 
   void halt() const {
     if (!std::exchange(stopped, true)) stop();
@@ -273,6 +276,8 @@ private:
   }
   kj::Promise<bool> bindAndFlush(Registration next) override {
     if (!heldFor(*objects, expected, local, next)) co_return false;
+    // Verification cannot replace the snapshot or prepare a new write.
+    if (confirmed == next) co_return latest == next && recorded(next);
     history->save(latest, next);
     co_return true;
   }
