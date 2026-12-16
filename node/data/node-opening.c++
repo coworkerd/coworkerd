@@ -450,8 +450,10 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   } else {
     std::shared_ptr<ProcessPin> previous;
     if (auto pin = held->writers.find(key); pin != held->writers.end()) {
-      if (matches(pin->second->opening->process)) co_return checkRoot(node, target, epoch, true);
-      if (!pin->second->opening->detached->load(std::memory_order_acquire)) co_return busy;
+      if (!pin->second->opening->detached->load(std::memory_order_acquire)) {
+        if (matches(pin->second->opening->process)) co_return checkRoot(node, target, epoch, true);
+        co_return busy;
+      }
       previous = pin->second;
     }
     auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{

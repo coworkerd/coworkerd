@@ -67,10 +67,10 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{WRITE_GENERATION, 1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { IDLE_CLOSE, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {IDLE_CLOSE, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
-    bool exiting = order != NODE_TIMEOUT && order != CHILD_TIMEOUT && order != LATE_PARTNER;
+    bool exiting = order != IDLE_CLOSE && order != NODE_TIMEOUT && order != CHILD_TIMEOUT && order != LATE_PARTNER;
     auto budget = makeNodeUploadBudget((order == LATE_PARTNER ? 3 : 2) * bytes);
     Root a, b;
     ProcessWriters channel(123, 7);
@@ -155,6 +155,17 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       action(root, 4, le(id, 8) + le(0, 4));
     };
     attach(a, 21, db, "blue");
+    if (order == IDLE_CLOSE) {
+      KJ_REQUIRE(!channel.detachClosed(a.route));
+      send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
+      attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
+      KJ_REQUIRE(!running.poll(wait) && channel.attached(b.route, b.id));
+      auto wrong = a.route;
+      wrong.storageId = b.route.storageId;
+      KJ_REQUIRE(!channel.detachClosed(wrong) && channel.detachClosed(a.route) &&
+          !channel.detachClosed(a.route) && channel.attached(b.route, b.id));
+      continue;
+    }
     if (order != LATE_PARTNER) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");
     auto attempt = [&](Root& r, uint64_t n) { return le(r.id, 8) + le(n, 8); };
     auto offer = le(512, 4) + le(0, 4) + le(1, 4) + le(1, 4) + le(1, 4);

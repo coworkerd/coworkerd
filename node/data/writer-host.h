@@ -43,8 +43,8 @@ struct WriterOpening {
   std::shared_ptr<NodeUploadBudget> uploads;
   std::weak_ptr<const uint8_t> owner, admission;
   std::shared_ptr<const std::atomic<bool>> served;
-  // Only LOG can observe that this particular process was reaped and
-  // every last hold returned. This never means the stream has drained.
+  // LOG has observed either process exit or a confirmed database
+  // close, and every hold has returned. The stream still needs draining.
   std::shared_ptr<std::atomic<bool>> detached = std::make_shared<std::atomic<bool>>(false);
 
   const Database& db() const { return image->history.database(); }
