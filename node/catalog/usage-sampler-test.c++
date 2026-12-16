@@ -236,6 +236,7 @@ void fileOnly(kj::WaitScope& wait) {
       [] { return Counters{{"app", 2}}; },
       [&]() -> kj::Promise<std::string> { ++queries; co_return answer; }
   }, timer, [&] { return now; });
+  check(local.admitsLoad(), "file membership requires a row writer");
   auto loop = local.run();
   auto tick = [&] {
     timer.advanceTo(timer.now() + 100 * kj::MILLISECONDS);
@@ -259,6 +260,7 @@ void fileOnly(kj::WaitScope& wait) {
   answer = R"({"epoch":"3","tenants":{"app":{"keptLines":2}}})";
   cpu = {{"app", 2500000}};
   auto result = local.flushNow().wait(wait);
+  check(!local.admitsLoad(), "file drain admitted another load");
   check(queries == 4 && result.starts_with(R"({"backend":"none","stopped":false,"sampled":true,"unwrittenRows":0,)") &&
       local.flushNow().wait(wait) == result, "file drain reported pending publication");
   local.request("app");
@@ -270,6 +272,23 @@ void fileOnly(kj::WaitScope& wait) {
       status.find(R"("flushes":0,"flushFailures":0,"prunes":0,"pruneFailures":0)") != status.npos &&
       local.memoryJson().find(R"("dirtyRows":{"entries":0})") != status.npos,
       "file mode attempted storage, lost a sample or restarted after drain");
+}
+
+void loadAdmission(kj::WaitScope& wait) {
+  Node n;
+  struct Limited {
+    TenantAccounting rows;
+    TenantAccounting& ledger() { return rows; }
+    kj::Promise<void> sweep(uint64_t) { KJ_UNREACHABLE; }
+  } writer{{n.store, "n", n.now, 1, 1}};
+  UsageDriver driver(writer, {200, 1, 100}, n.sources(), n.timer, [&] { return n.now; });
+  check(driver.admitsLoad(), "refused an empty ledger");
+  driver.request("site");
+  check(!driver.admitsLoad(), "ignored the dirty row limit");
+  check(writer.rows.flush({"n", first, "site"}).wait(wait) && driver.admitsLoad(),
+      "a confirmed flush did not reopen admission");
+  driver.stop();
+  check(!driver.admitsLoad(), "admitted a load after losing the writer");
 }
 
 void oneClock(kj::WaitScope& wait) {
@@ -465,6 +484,7 @@ int main() {
   failures(wait);
   sealed(wait);
   fileOnly(wait);
+  loadAdmission(wait);
   oneClock(wait);
   schedule(wait);
   drain(wait);
