@@ -36,6 +36,10 @@ struct UsagePage {
   std::vector<NodeUsageHour> legacy;
   std::vector<HourlyRow> rows;
   std::string next;  // empty only at end
+  // Only for a complete, single-identity local seed read. The store
+  // answered but the baseline is unproven. Keep this charge dirty
+  // without counting it against admission (§7.2).
+  bool unprovenSeed = false;
 };
 
 struct NodeListing {
@@ -51,7 +55,8 @@ public:
   virtual ~AccountingSource() noexcept(false) = default;
   // Stream both forms. Exclude prior writers and settle or fence their
   // uploads before seeding. Prove misses as well, including on restart.
-  // Return nullopt for any incomplete page or uncertain baseline.
+  // Return nullopt for an incomplete read. A completed local read
+  // without independent evidence returns an unproven seed instead.
   virtual kj::Promise<std::optional<UsagePage>> page(UsageQuery query, std::string after) = 0;
   // XW supplies evidence for the selected legacy counts after paging.
   // Every acknowledged charge must be represented exactly once. Neither
