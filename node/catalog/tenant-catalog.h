@@ -192,6 +192,9 @@ public:
   // Share concurrent loads. Never publish a stale result over a newer
   // revision or a deletion. Request references survive refresh and eviction.
   kj::Promise<Lookup> byId(std::string tenantId) override;
+  // An activation can follow its upload before the next poll. Require
+  // the committed base without admitting the proposed edit to the cache.
+  kj::Promise<Lookup> trialBase(std::string tenantId, uint64_t minimum);
   // Lowercase the hostname and strip port and trailing dot before lookup.
   // An invalid name has no owner. Never construct a claim key for it.
   // Exclude the query before choosing tenants and matching routes.
