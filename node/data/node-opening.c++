@@ -1157,9 +1157,18 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
       request.emptyPageSize, !request.prepare, admitted,
       [&](std::shared_ptr<const ReplayJob> job) { return node->port.stageDatabase(std::move(job)); },
       std::move(request.reopen));
+  const bool recoverEarlier = request.process && needsLocalSize(db);
+  std::vector<ReplayedFile> replay;
   OpenInputs inputs{{node->recovery.scratch, record.tenantId},
     [&](FileKey file, ListedObject item, const ltx::Codec& codec, ltx::Page page) {
-      return privateImage.read(node->recovery.io, std::move(file), std::move(item), codec, std::move(page));
+      auto selected = file.file;
+      auto read = privateImage.read(node->recovery.io, std::move(file), std::move(item), codec, std::move(page));
+      if (!recoverEarlier) return read;
+      return read.then([&replay, selected](std::optional<ltx::Metadata> result) {
+        if (result) replay.push_back({selected, {result->header.pageSize, result->header.pageCount,
+            result->trailer.postChecksum}});
+        return result;
+      });
     }
   };
   if (observed) {
@@ -1192,6 +1201,25 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   auto staged = privateImage.result(position);
   auto cut = held->cuts.answeredCut(db);
   KJ_REQUIRE(cut.has_value() && admitted(), "missing opening cut");
+  if (recoverEarlier) {
+    // finish can publish an old owner's log through a partner. Reconcile
+    // the exact ranges replayed by this open before using the new size.
+    auto inventory = retainedOwners();
+    KJ_REQUIRE(bool(inventory) && !staged->physical && co_await latest(term), "expired owner inventory");
+    auto prefix = databasePrefix(db);
+    auto pending = node->pendingSizes.at(prefix);
+    for (auto index: pending) {
+      auto& stream = inventory->streams.at(index);
+      KJ_REQUIRE(stream.shard == shard.number, "different startup shard");
+      co_await settleReplayedOwner(stream, term, staged->history, replay, *node->uploads,
+          [&, prior = stream.evidence.term](OwnerAction action) {
+        return node->port.ownerFiles(std::make_shared<const OwnerFileJob>(OwnerFileJob{
+            local, node->peers.ticket(local), record, db, prior, shard.number, std::move(action)}));
+      }, admitted);
+    }
+    KJ_REQUIRE(!pending.empty() && inventory == retainedOwners() && co_await latest(term), "missing earlier owner");
+    node->pendingSizes.erase(prefix);
+  }
   auto served = std::make_shared<bool>(false);
   auto attachment = std::make_shared<Attachment>();
   auto heldSlot = [served, attachment, weak = std::weak_ptr(node), grant = std::weak_ptr(held),

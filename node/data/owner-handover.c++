@@ -254,6 +254,50 @@ private:
 
 }  // namespace
 
+kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained& startup, Term serving,
+    const VerifiedHistory& history, std::span<const ReplayedFile> replay, NodeUploadBudget& budget,
+    SubmitOwnerFile local, std::function<bool()> live) {
+  auto& saved = startup.evidence;
+  auto& plan = history.plan();
+  auto& db = history.database();
+  KJ_REQUIRE(saved.database == db && saved.term < serving && saved.registered && !saved.settled &&
+      saved.exposed > saved.published && saved.exposed - saved.published == startup.bytes.size() &&
+      startup.images.size() == startup.bytes.size() && plan.through >= saved.exposed &&
+      replay.size() == plan.logs.size() + plan.snapshot.has_value(), "unresolved earlier owner");
+  auto through = std::max(saved.published, startup.trimmed);
+  auto trim = [&](OwnerCoverage proof) -> kj::Promise<void> {
+    auto& file = proof.accepted.file;
+    KJ_REQUIRE(live() && proof.accepted.database == db && file.term == saved.term &&
+        proof.previous == through && file.start && file.start - 1 <= through &&
+        through < file.end && file.end <= saved.exposed, "unproven earlier range");
+    startup.pendingTrim = proof;
+    auto reply = co_await local(proof);
+    KJ_REQUIRE(bool(reply) && live(), "missing earlier owner receipt");
+    auto& receipt = reply->evidence;
+    receipt.requireStream(db, saved.term);
+    KJ_REQUIRE(receipt.registered && !receipt.settled && receipt.exposed == saved.exposed &&
+        receipt.published == file.end, "different earlier owner receipt");
+    budget.covered(proof.accepted);
+    startup.trimmed = through = file.end;
+    startup.pendingTrim.reset();
+  };
+  // The first attempt may have persisted the journal but lost the
+  // directory sync. Repeat exactly its trim before advancing.
+  if (startup.pendingTrim) co_await trim(*startup.pendingTrim);
+  const size_t snapshots = plan.snapshot.has_value();
+  for (size_t i = 0; i < replay.size(); ++i) {
+    auto& [file, image] = replay[i];
+    const auto& selected = i < snapshots ? *plan.snapshot : plan.logs.at(i - snapshots);
+    KJ_REQUIRE(file == selected, "different replay selection");
+    if (file.term != saved.term || file.end <= through) continue;
+    KJ_REQUIRE(file.end <= saved.exposed && image == startup.images.at(file.end - saved.published - 1),
+        "different earlier owner image");
+    OwnerCoverage proof{{db, file}, through};
+    co_await trim(proof);
+  }
+  KJ_REQUIRE(through == saved.exposed && live(), "missing earlier owner coverage");
+}
+
 kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
     const OwnerInventory::Retained& startup, const Handover& frozen) const {
   const auto& db = stream.database;

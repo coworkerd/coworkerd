@@ -3,7 +3,9 @@
 #include "control-peers.h"
 #include "retirement-view.h"
 
+#include <map>
 #include <set>
+#include <vector>
 
 namespace kj { class LowLevelAsyncIoProvider; }
 
@@ -81,7 +83,7 @@ struct NodeControl {
   // after LOG has accounted for every writer of this exact old term.
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<const TermRecord>> priorWriters = {};
   // A cold sibling lookup never walks another object's inventory.
-  std::set<std::string> pendingSizes = {};
+  std::map<std::string, std::vector<size_t>> pendingSizes = {};  // indices in retained->streams
   RetirementView retirements = {};
   std::shared_ptr<ShardWaitTracker> waits = {};
   std::shared_ptr<WriterQuotas> quotas = {};

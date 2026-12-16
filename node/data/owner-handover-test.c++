@@ -292,7 +292,7 @@ uint64_t peakBytes() {
 }
 
 enum class Case {
-  BOUNDED, PACK, SPLIT, REWRITE, SHRINK, DISTINCT, RETRY, LONGER, PARTIAL, MISMATCH, LAST_SLOT, TWO_SLOTS, NO_ROOM
+  EARLIER, BOUNDED, PACK, SPLIT, REWRITE, SHRINK, DISTINCT, RETRY, LONGER, PARTIAL, MISMATCH, LAST_SLOT, TWO_SLOTS, NO_ROOM
 };
 
 void recover(kj::AsyncIoContext& io, Case which) {
@@ -461,6 +461,30 @@ void recover(kj::AsyncIoContext& io, Case which) {
       // loop. Poll through its elapsed time before starting the PUT timer.
       co_await io.provider->getTimer().atTime(kj::systemPreciseMonotonicClock().now());
     }, [] { return true; }};
+  if (which == Case::EARLIER) {
+    // The partner published the old suffix, but this owner stopped
+    // before receiving coverage. Read it back with the production codec.
+    File range{File::SMALL_LOG, base + 1, end, term};
+    std::string page(512, char('a' + end - base));
+    ltx::codec().write({format.version, format.flags, 512, 1, base + 1, end, sumOf(initial), 1000},
+        sumOf(page), [&](const ltx::Page& visit) { visit(1, page); },
+        [&](auto bytes) { bucket.files[key(FileKey{db, range})] += bytes; });
+    auto verified = f.capture().wait(wait);
+    std::vector<ReplayedFile> files{{first.file, {512, 1, sumOf(initial)}},
+        {range, {512, 1, verified->history.checksum()}}};
+    auto settle = [&] {
+      settleReplayedOwner(saved, {term.generation, term.number + 1}, verified->history,
+          files, *budget, worker.local, worker.live).wait(wait);
+    };
+    files.back().second.checksum ^= 1;
+    KJ_REQUIRE(kj::runCatchingExceptions(settle) != kj::none && trims.empty() &&
+        records.read(end) && !budget->reserve(db, term, 1));
+    files.back().second.checksum ^= 1;
+    settle();
+    KJ_REQUIRE(trims.size() == 1 && trims[0].accepted.file == range && journal.read().published == end &&
+        !records.read(end) && budget->reserve(db, term, total));
+    return;
+  }
   if (which == Case::REWRITE || which == Case::SHRINK || which == Case::DISTINCT)
     worker.policy.singleRequestBytes = 1024;
   if (which == Case::LAST_SLOT) worker.policy.singleRequestBytes = 696;
@@ -563,7 +587,7 @@ int main() {
   recover(io, Case::BOUNDED);
   boundedReplay(io);
   movingListing(io);
-  for (auto which: {Case::TWO_SLOTS, Case::NO_ROOM, Case::PACK, Case::SPLIT, Case::LAST_SLOT,
+  for (auto which: {Case::EARLIER, Case::TWO_SLOTS, Case::NO_ROOM, Case::PACK, Case::SPLIT, Case::LAST_SLOT,
            Case::REWRITE, Case::SHRINK, Case::DISTINCT, Case::RETRY, Case::LONGER, Case::PARTIAL,
            Case::MISMATCH}) {
     recover(io, which);

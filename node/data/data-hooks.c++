@@ -441,9 +441,10 @@ kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart star
         "obsolete owner recovery");
     auto budget = data::makeNodeUploadBudget();
     inventory->restore(*budget);
-    std::set<std::string> pending;
-    for (auto& stream: inventory->streams) {
-      if (!stream.bytes.empty()) pending.insert(data::databasePrefix(stream.evidence.database));
+    decltype(control->pendingSizes) pending;
+    for (size_t i = 0; i < inventory->streams.size(); ++i) {
+      auto& stream = inventory->streams[i];
+      if (!stream.bytes.empty()) pending[data::databasePrefix(stream.evidence.database)].push_back(i);
     }
     control->pendingSizes = std::move(pending);
     control->retained = std::move(inventory);

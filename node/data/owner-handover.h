@@ -11,6 +11,14 @@ namespace coworkerd::data {
 struct OwnerIndexJob;
 struct PriorHistory;
 
+// A later owner may replay files that a partner published while this
+// node was away. Only selected, verified endpoints in the original
+// term can retire its startup charges.
+using ReplayedFile = std::pair<File, OwnerInventory::Retained::Image>;
+kj::Promise<void> settleReplayedOwner(const OwnerInventory::Retained&, Term serving,
+    const VerifiedHistory&, std::span<const ReplayedFile>, NodeUploadBudget&,
+    SubmitOwnerFile, std::function<bool()> live);
+
 // The holder supplies the guarded old-term store and hint dispatch.
 // A successful PUT advances the encoder only. Independent replay and
 // the file worker settle the original startup charges.
