@@ -65,7 +65,7 @@ void choices() {
   auto plan = read({image(2), small(3, 5), merge(1, 5), image(2, t2), merge(3, 5, t2), small(3, 5, t2)});
   check(plan.snapshot == image(2, t2) && plan.logs == std::vector{merge(3, 5, t2)}, "equal histories");
   check(fileName(plan.logs.front()) ==
-      "log/1/0000000000000003-0000000000000005-00000001-0000000000000002.ltx", "exact merge name");
+      "log1-0000000000000003-0000000000000005-00000001-0000000000000002.ltx", "exact merge name");
   check(read({merge(1, 2), small(1, 4)}).logs == std::vector{small(1, 4)}, "level before greater end");
   // Match the start across levels, even when the overlap is a merge.
   for (auto overlap : {small(1, 5), merge(1, 5)}) {
@@ -99,7 +99,7 @@ void choices() {
   check(read({image(UINT64_MAX, t2), image(UINT64_MAX)}).excluded.empty(), "snapshot line overflow");
 
   auto planner = newPlanner();
-  std::string_view unknown[]{"log/2/later", "snapshot/not-ltx", "cut/invalid", ""};
+  std::string_view unknown[]{"log2-later", "snapshot-not-ltx", "cut-invalid", ""};
   planner->add(unknown);
   auto empty = std::get<ReadPlan>(planner->finish());
   check(!empty.snapshot && empty.logs.empty() && empty.cutChain.empty() && empty.excluded.empty(),
@@ -595,7 +595,7 @@ struct Model {
       for (bool logs : {false, true}) {
         if (logs) repeated->beginLogs();
         for (const auto& [name, body] : bucket) {
-          if (name.starts_with("log/") != logs) continue;
+          if ((name.starts_with("log0-") || name.starts_with("log1-")) != logs) continue;
           const std::string_view page[]{name, "future"};
           repeated->add(page);
         }

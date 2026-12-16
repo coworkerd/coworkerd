@@ -724,7 +724,7 @@ struct Planner final: ReadPlanner {
     for (auto name : page) {
       if (replaying) repeated.emplace_back(name);
       else {
-        KJ_REQUIRE(name.starts_with("log/") == logs);
+        KJ_REQUIRE((name.starts_with("log0-") || name.starts_with("log1-")) == logs);
         names.emplace_back(name);
       }
     }

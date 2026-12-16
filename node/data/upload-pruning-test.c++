@@ -327,7 +327,7 @@ void covers(kj::WaitScope& wait) {
   check({File::SNAPSHOT, 1, 2, t1}, true);
   check({File::SMALL_LOG, 2, 3, t1}, true);
   auto foreign = key(FileKey{{db.object, 3}, first});
-  auto unknown = databasePrefix(db) + "log/2/unknown";
+  auto unknown = databasePrefix(db) + "log2-unknown";
   f.events.clear();
   f.prune({f.item(unknown), f.item(foreign)}, carry).wait(wait);
   KJ_REQUIRE(f.events.empty());

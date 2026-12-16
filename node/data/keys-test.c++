@@ -1,8 +1,10 @@
 #include "keys.h"
 #include "../durable-shards.h"
+#include "support.h"
 
 #include <algorithm>
 #include <array>
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -27,6 +29,29 @@ void invalid(const T& value) {
   }
   throw std::runtime_error("built an invalid key");
 }
+
+// The fill benchmark and the product check the same six literal names at index 7.
+void checkFillKeys(const char* path) {
+  std::ifstream input(path);
+  check(input.is_open(), "cannot open database key fixture");
+  const Database db{{coworkerd::sha256Hex("bucket-fill namespace"), coworkerd::sha256Hex("object/7")}, 0};
+  constexpr Term term{WRITE_GENERATION, 1};
+  constexpr File files[] = {
+    {File::SNAPSHOT, 1, 100, term},
+    {File::MERGED_LOG, 101, 164, term},
+    {File::SMALL_LOG, 165, 165, term},
+    {File::SMALL_LOG, 166, 166, term},
+    {File::SMALL_LOG, 167, 167, term},
+    {File::CUT, 1, 1, term},
+  };
+  std::string expected;
+  for (auto file : files) {
+    check(bool(std::getline(input, expected)), "missing database key");
+    roundTrip(FileKey{db, file}, expected);
+  }
+  check(!std::getline(input, expected) && input.eof(), "expected exactly six database keys");
+}
+
 void logOrders() {
   // All logs cover position 10. The first two have equal priority.
   const std::array files{
@@ -124,7 +149,9 @@ void invalidPlacement(const std::string& id, uint32_t count) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  check(argc == 2, "expected the database key fixture");
+  checkFillKeys(argv[1]);
   logOrders();
   placement();
   const std::string ns(64, 'a'), object = "fffffffffffffc11" + std::string(48, 'b');
@@ -169,40 +196,47 @@ int main() {
   check(objectsPrefix(ns) == prefix + "objects/", "objects prefix");
   check(facetsPrefix(facet.object) == obj + "facets/", "facets prefix");
   check(databasePrefix(facet) == db, "database prefix");
-  check(filePrefix(facet, File::SMALL_LOG) == db + "log/0/", "small prefix");
-  check(filePrefix(facet, File::MERGED_LOG) == db + "log/1/", "merged prefix");
-  check(filePrefix(facet, File::SNAPSHOT) == db + "snapshot/", "snapshot prefix");
-  check(filePrefix(facet, File::CUT) == db + "cut/", "cut prefix");
+  check(filePrefix(facet, File::SMALL_LOG) == db + "log0-", "small prefix");
+  check(filePrefix(facet, File::MERGED_LOG) == db + "log1-", "merged prefix");
+  check(filePrefix(facet, File::SNAPSHOT) == db + "snapshot-", "snapshot prefix");
+  check(filePrefix(facet, File::CUT) == db + "cut-", "cut prefix");
   const Term term{WRITE_GENERATION, 175};
   const File small{File::SMALL_LOG, 10, 16, term};
   const File merged{File::MERGED_LOG, 1, 16, term};
   const File snapshot{File::SNAPSHOT, 1, 16, term};
   const File cut{File::CUT, 17, 17, {2, 1}, term};
   const std::string tail = "0000000000000010-00000001-00000000000000af.ltx";
-  roundTrip(FileKey{facet, small}, db + "log/0/000000000000000a-" + tail);
-  roundTrip(FileKey{facet, merged}, db + "log/1/0000000000000001-" + tail);
-  roundTrip(FileKey{root, snapshot}, obj + "00000000/snapshot/" + tail);
+  roundTrip(FileKey{facet, small}, db + "log0-000000000000000a-" + tail);
+  roundTrip(FileKey{facet, merged}, db + "log1-0000000000000001-" + tail);
+  roundTrip(FileKey{root, snapshot}, obj + "00000000/snapshot-" + tail);
   invalid(FileKey{root, {File::CUT, 0, 0, {1, 1}}});
-  check(!parseKey(obj + "00000000/cut/0000000000000000-00000001-0000000000000001-00000000-0000000000000000"),
+  check(!parseKey(obj + "00000000/cut-0000000000000000-00000001-0000000000000001-00000000-0000000000000000"),
       "cut at zero");
-  const auto firstCut = obj + "00000000/cut/0000000000000001-00000002-0000000000000001";
+  const auto firstCut = obj + "00000000/cut-0000000000000001-00000002-0000000000000001";
   roundTrip(FileKey{root, {File::CUT, 1, 1, {2, 1}}}, firstCut + "-00000000-0000000000000000");
   invalid(FileKey{root, {File::CUT, 1, 1, {2, 1}, term}});
   check(!parseKey(firstCut + "-00000001-00000000000000af"), "first cut names a predecessor");
   roundTrip(FileKey{root, {File::CUT, 2, 2, {2, 1}, term}},
-      obj + "00000000/cut/0000000000000002-00000002-0000000000000001-00000001-00000000000000af");
-  const auto cutBase = obj + "00000000/cut/0000000000000011-00000002-0000000000000001";
+      obj + "00000000/cut-0000000000000002-00000002-0000000000000001-00000001-00000000000000af");
+  const auto cutBase = obj + "00000000/cut-0000000000000011-00000002-0000000000000001";
   roundTrip(FileKey{root, cut}, cutBase + "-00000001-00000000000000af");
   roundTrip(FileKey{root, {File::CUT, 17, 17, {2, 1}}}, cutBase + "-00000000-0000000000000000");
   roundTrip(FileKey{root, {File::CUT, 17, 17, {1, 176}, term}},
-      obj + "00000000/cut/0000000000000011-00000001-00000000000000b0-00000001-00000000000000af");
+      obj + "00000000/cut-0000000000000011-00000001-00000000000000b0-00000001-00000000000000af");
   for (auto bad : {cutBase, cutBase + "-00000001-0000000000000000", cutBase + "-00000000-0000000000000001",
            cutBase + "-00000002-0000000000000001", cutBase + "-00000003-0000000000000001"})
     check(!parseKey(bad), "bad cut predecessor " + bad);
   invalid(FileKey{root, {File::CUT, 1, 1, term, Term{0, 0}}});
   invalid(FileKey{root, {File::SMALL_LOG, 1, 1, {2, 1}, term}});
   roundTrip(FileKey{{facet.object, UINT32_MAX}, {File::CUT, UINT64_MAX, UINT64_MAX, {UINT32_MAX, UINT64_MAX}}},
-      obj + "ffffffff/cut/ffffffffffffffff-ffffffff-ffffffffffffffff-00000000-0000000000000000");
+      obj + "ffffffff/cut-ffffffffffffffff-ffffffff-ffffffffffffffff-00000000-0000000000000000");
+
+  // Well-formed fields in the former subdirectories must fail both parsers.
+  for (auto old : {"snapshot/" + tail, "log/0/000000000000000a-" + tail,
+           "log/1/0000000000000001-" + tail,
+           std::string("cut/0000000000000001-00000002-0000000000000001-00000000-0000000000000000")}) {
+    check(!parseFileName(old) && !parseKey(db + old), "accepted subdirectory key " + old);
+  }
 
   for (auto file : {small, merged, snapshot, cut}) {
     check(parseFileName(fileName(file)) == file, "relative name");
@@ -217,8 +251,10 @@ int main() {
     check(!parseFileName(name + ".tmp"), "accepted extension");
     auto zero = name;
     // The writer's generation and term follow the end (start for cuts).
-    auto pos = name.find('-', name.find('-') + 1);
+    auto pos = name.find('-');  // kind
     if (file.kind == File::SMALL_LOG || file.kind == File::MERGED_LOG) pos = name.find('-', pos + 1);
+    pos = name.find('-', pos + 1);  // end
+    pos = name.find('-', pos + 1);  // generation
     zero.replace(pos - 8, 8, "00000000");
     check(!parseFileName(zero), "zero generation");
     zero = name;
@@ -234,14 +270,14 @@ int main() {
            base + "epochs/00000000000000AF", base + "alarms/" + object + "/1", base + "owner/",
            prefix + "shards/017/owner", prefix + "shards/4294967296/owner", prefix + "shards/1a/owner",
            prefix + "shards//owner", obj + "facets/00000000", obj + "facets/1.deleted",
-           obj + "1/snapshot/" + tail, db + "log/2/0000000000000001-" + tail,
-           db + "log/0/0000000000000011-" + tail, db + "log/0/0000000000000000-" + tail,
-           db + "cut/0000000000000001-00000001-0000000000000000", db + "snapshot/" + tail + "/",
+           obj + "1/snapshot-" + tail, db + "log2-0000000000000001-" + tail,
+           db + "log0-0000000000000011-" + tail, db + "log0-0000000000000000-" + tail,
+           db + "cut-0000000000000001-00000001-0000000000000000", db + "snapshot-" + tail + "/",
            std::string("do/../shards/0/owner"), "x" + epoch})
     check(!parseKey(bad), "accepted " + bad);
 
   check(!parseKey("do/" + ns.substr(1) + "G/shards/17/owner"), "namespace character");
-  check(!parseKey(prefix + "objects/" + object.substr(1) + "G/00000001/snapshot/" + tail), "object id");
+  check(!parseKey(prefix + "objects/" + object.substr(1) + "G/00000001/snapshot-" + tail), "object id");
   invalid(FacetKey{root, false});
   invalid(OwnerHint{{"a/b", 0}});
   invalid(AlarmHint{shard, std::string(64, 'A'), term, 0, 0});
