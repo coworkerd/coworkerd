@@ -2058,8 +2058,12 @@ void testPartnerStopOrder() {
       KJ_REQUIRE(tracker.evaluate(term, view.members, pending, 2, 100) == plan.change,
           "stop and membership drop in the wrong order", stopFirst, pending);
       PartnerView observed{view.members, tracker.snapshot(2), pending, 100};
-      KJ_REQUIRE(planPartners(term, observed).change == plan.change,
+      const auto actual = planPartners(term, observed);
+      const auto expected = stopFirst ? Connection::Notice::DISPENSABLE : Connection::Notice::REQUIRED;
+      KJ_REQUIRE(observed.links.front().nodeId == "node-b" && observed.links.front().notice == expected,
           "the snapshot lost the stop classification", stopFirst, pending);
+      KJ_REQUIRE(actual.change == plan.change && actual.partners == plan.partners &&
+          actual.confirmations == plan.confirmations, "wrong plan from the snapshot", stopFirst, pending);
     }
 
     // Recovery between evaluations ends even a decisive stop.
@@ -2073,6 +2077,146 @@ void testPartnerStopOrder() {
     KJ_REQUIRE(tracker.trackedPeerCount() == 2 && tracker.stopHistorySize() <= 2,
         "unpinning C retained its history");
   }
+}
+
+void testPartnerStopRetry(kj::WaitScope& wait) {
+  const auto term = validTerm(makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c", "node-d"}, 2), NODE_A);
+  const auto next = validTerm(makeTerm(SHARD_1, 2, NODE_A, {"node-d"}, 1, {}, 1), NODE_A);
+  const std::vector<Member> all{NODE_A, NODE_B, NODE_C, NODE_D};
+  capnp::MallocMessageBuilder msg;
+  const auto notice = msg.initRoot<rpc::Stopping>().asReader();
+  enum class Event { NEW_EPOCH, SENDER_BACK, EMPTY_VIEW, RECOVER_DURING_READ };
+  for (auto event : {Event::NEW_EPOCH, Event::SENDER_BACK, Event::EMPTY_VIEW, Event::RECOVER_DURING_READ}) {
+    PartnerTracker tracker(0);
+    tracker.onMembership(term, all);
+    for (const auto& id : term.partners) tracker.onReachability(id, true, 0, 1);
+    std::vector<Member> members{NODE_A, NODE_B, NODE_D};
+    auto check = [&](PartnerChange expected, uint64_t now, bool pending = false) {
+      KJ_REQUIRE(tracker.evaluate(term, members, pending, now, 100) == expected,
+          "wrong tracker decision on retry", static_cast<int>(event), now, pending);
+      auto plan = planPartners(term, {members, tracker.snapshot(now), pending, 100});
+      KJ_REQUIRE(plan.change == expected, "wrong snapshot on retry", static_cast<int>(event), now, pending);
+    };
+    check(PartnerChange::KEEP, 1);  // First sight of C's drop is in evaluate().
+    tracker.onStoppingNotice("node-b", notice, 2, 1);
+    check(PartnerChange::REPLACE, 2);
+
+    SharedBucket bucket;
+    bucket.seedTerm(term, Start::OPEN);
+    std::vector<std::string> timeline;
+    SwitchDrainFake drain(timeline);
+    SwitchTermStoreFake store(bucket, timeline);
+    store.sharedFence = &drain;
+    store.replyReleasedOnCallNumber = 1;
+    auto attempt = changePartners(store, drain, term, next, {members, tracker.snapshot(2), false, 100});
+    KJ_REQUIRE(!attempt.poll(wait) && store.heldReleaseReplies.size() == 1);
+    if (event == Event::RECOVER_DURING_READ) {
+      tracker.onMembership(term, all);
+      tracker.onMembership(term, members);
+    }
+    store.heldReleaseReplies.front()->reject(KJ_EXCEPTION(FAILED, "release read failed"));
+    KJ_REQUIRE(throwsAny([&] { (void)attempt.wait(wait); }) && !drain.partnerFence(term));
+    switch (event) {
+      case Event::NEW_EPOCH:
+        members = {NODE_A, NODE_B, Member{"node-c", 2}, NODE_D};
+        tracker.onMembership(term, members);
+        check(PartnerChange::REPLACE, 3);  // C's epoch-1 link cannot confirm.
+        KJ_REQUIRE(!tracker.snapshot(3)[1].reachable, "stale link in snapshot");
+        tracker.onReachability("node-c", false, 4, 2);
+        check(PartnerChange::REPLACE, 4);
+        tracker.onReachability("node-c", true, 5, 2);
+        check(PartnerChange::KEEP, 5);
+        break;
+      case Event::SENDER_BACK:
+        tracker.onReachability("node-d", false, 3, 1);
+        tracker.onReachability("node-b", true, 4, 2);
+        check(PartnerChange::KEEP, 4);
+        members[1].nodeEpoch = 2;
+        tracker.onMembership(term, members);
+        check(PartnerChange::KEEP, 5);
+        check(PartnerChange::KEEP, 103, true);
+        check(PartnerChange::REPLACE, 104, true);
+        break;
+      case Event::EMPTY_VIEW:
+        (void)tracker.evaluate(term, {}, false, 3, 100);
+        check(PartnerChange::REPLACE, 4);
+        break;
+      case Event::RECOVER_DURING_READ:
+        check(PartnerChange::KEEP, 3);
+        break;
+    }
+  }
+}
+
+void testPartnerEpochSilence() {
+  const auto term = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1);
+  const std::vector<Member> members{NODE_A, Member{"node-b", 2}};
+  PartnerTracker tracker(0);
+  tracker.onReachability("node-b", true, 0, 1);
+  // The prior link's age cannot count as silence. Once observed, the
+  // missing link's timer survives the first explicit unreachable report.
+  KJ_REQUIRE(tracker.evaluate(term, members, true, 500, 100) == PartnerChange::KEEP);
+  KJ_REQUIRE(tracker.evaluate(term, members, true, 600, 100) == PartnerChange::KEEP);
+  const auto links = tracker.snapshot(600);
+  KJ_REQUIRE(!links.front().reachable && links.front().unchangedMs == 100);
+  tracker.onReachability("node-b", false, 600, 2);
+  KJ_REQUIRE(tracker.evaluate(term, members, true, 601, 100) == PartnerChange::REPLACE,
+      "new epoch reset the silence interval");
+}
+
+void testPartnerStopAdoption(kj::WaitScope& wait) {
+  using Notice = Connection::Notice;
+  capnp::MallocMessageBuilder msg;
+  const auto notice = msg.initRoot<rpc::Stopping>().asReader();
+  const std::vector<Member> members{NODE_A, NODE_B, NODE_C, NODE_D, NODE_E};
+  const auto old = validTerm(makeTerm(SHARD_1, 1, NODE_A, {"node-b", "node-c", "node-d"}, 2), NODE_A);
+  const auto next = validTerm(makeTerm(SHARD_1, 2, NODE_A, old.partners, 3, {}, 1), NODE_A);
+  PartnerTracker tracker(0);
+  tracker.onMembership(old, members);
+  for (auto id : {"node-b", "node-c", "node-d", "node-e"}) tracker.onReachability(id, true, 0, 1);
+
+  // B stops after dispatch but before adoption. Its notice stays dispensable
+  // under the old count. The next write needs all three confirmations.
+  SharedBucket bucket;
+  bucket.seedTerm(old, Start::OPEN);
+  std::vector<std::string> timeline;
+  SwitchDrainFake drain(timeline);
+  SwitchTermStoreFake store(bucket, timeline);
+  store.sharedFence = &drain;
+  store.holdCreateStart = true;
+  PartnerView view{members, tracker.snapshot(101), false, 100, {{}, 3}};
+  auto change = changePartners(store, drain, old, next, view);
+  KJ_REQUIRE(!change.poll(wait) && store.heldCreateStarts.size() == 1 && store.createTermCalls == 1);
+  tracker.onStoppingNotice("node-b", notice, 102, 1);
+  KJ_REQUIRE(tracker.snapshot(102).front().notice == Notice::DISPENSABLE);
+  SwitchTermStoreFake::releaseAll(store.heldCreateStarts);
+  KJ_REQUIRE(change.wait(wait).status == Takeover::OPEN);
+  tracker.onMembership(next, members);
+  for (bool pending : {false, true}) {
+    view.writesPending = pending;
+    view.links = tracker.snapshot(103);
+    const auto plan = planPartners(next, view);
+    KJ_REQUIRE(view.links.front().notice == Notice::DISPENSABLE);
+    KJ_REQUIRE(plan.change == (pending ? PartnerChange::REPLACE : PartnerChange::KEEP));
+    if (pending) {
+      const std::vector<std::string> expected{"node-c", "node-d", "node-e"};
+      KJ_REQUIRE(plan.partners == expected && plan.confirmations == 3);
+    }
+    KJ_REQUIRE(tracker.evaluate(next, members, pending, 103, 100) == plan.change,
+        "adoption ignored the recorded confirmation count", pending);
+  }
+
+  // A newly selected partner can see OPEN before the owner adopts it.
+  PartnerTracker joining(0);
+  const auto solo = makeTerm(SHARD_1, 1, NODE_A, {}, 0);
+  const auto pair = makeTerm(SHARD_1, 2, NODE_A, {"node-b"}, 1);
+  const std::vector<Member> both{NODE_A, NODE_B};
+  joining.onMembership(solo, both);
+  joining.onStoppingNotice("node-b", notice, 1, 1);
+  KJ_REQUIRE(joining.snapshot(1).front().notice == Notice::FRESH);
+  joining.onMembership(pair, both);
+  KJ_REQUIRE(joining.snapshot(2).front().notice == Notice::REQUIRED);
+  KJ_REQUIRE(joining.evaluate(pair, both, false, 2, 100) == PartnerChange::REPLACE);
 }
 
 void testBoundedPartnerStops(kj::WaitScope& wait) {
@@ -3549,6 +3693,9 @@ int main() {
   coworkerd::data::testPermanentDepartureHooksExclusionStalePlanCrashAndScale(wait);
   coworkerd::data::testDepartureDrainStartsBeforeNoticeReply(wait);
   coworkerd::data::testPartnerStopOrder();
+  coworkerd::data::testPartnerStopRetry(wait);
+  coworkerd::data::testPartnerEpochSilence();
+  coworkerd::data::testPartnerStopAdoption(wait);
   coworkerd::data::testBoundedPartnerStops(wait);
   coworkerd::data::testPartnerTrackerSilenceEpochReadmissionCapAndRuling35();
   coworkerd::data::testSwitchPartnersWithoutReleaseGuardsRetriesBoundariesAndStall(wait);

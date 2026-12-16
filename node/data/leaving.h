@@ -169,6 +169,7 @@ public:
   // Use one tracker per shard. On adoption, before delivering notices,
   // and on each membership change, record which open partners still count.
   // A drop can precede a stop even when no decision ran between the two.
+  // An empty view supplies no update to the last known membership.
   void onMembership(const TermRecord& open, std::span<const Member> bucketMembers);
   // Records peer reachability and its required positive membership epoch
   // (`memberEpoch > 0`). Observing a new membership epoch clears any stopping
@@ -209,15 +210,24 @@ private:
     uint64_t memberEpoch = 0;
     Connection::Notice notice = Connection::Notice::FRESH;
     uint64_t unchangedSinceMs = 0;
+    // The bucket may advance before we see the new epoch's connection.
+    std::optional<uint64_t> missingSinceMs;
+  };
+  struct PartnerSlot {
+    bool present = true;
+    uint64_t epoch = 0;
+    bool matches(const PeerState& peer) const {
+      return epoch == 0 || peer.memberEpoch == epoch;
+    }
   };
   void updateMembership(std::span<const Member> bucketMembers);
   void rememberStops();
 
   uint64_t trackingStartMs = 0;
   std::map<std::string, PeerState> peers;
-  // One membership bit per open partner. Each peer holds its own notice
+  // One membership epoch per open partner. Each peer holds its own notice
   // decision, so connection changes never append to the history (§6.4).
-  std::map<std::string, bool> partnerPresent;
+  std::map<std::string, PartnerSlot> openPartners;
   uint32_t confirmations = 0;
   // First-observation monotonic timestamp for partners with no connection
   // record yet, so evaluating long after boot still observes a full silence

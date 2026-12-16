@@ -635,35 +635,43 @@ kj::Promise<void> leavePermanently(PermanentDepartureIO& io, StopPlan plan) {
 PartnerTracker::PartnerTracker(uint64_t startMonotonicMs) : trackingStartMs(startMonotonicMs) {}
 
 void PartnerTracker::onMembership(const TermRecord& open, std::span<const Member> bucketMembers) {
-  partnerPresent.clear();
-  for (const auto& id : open.partners) partnerPresent.emplace(id, false);
+  std::map<std::string, PartnerSlot> current;
+  for (const auto& id : open.partners) {
+    const auto prior = openPartners.find(id);
+    current.emplace(id, prior == openPartners.end() ? PartnerSlot{} : prior->second);
+  }
+  openPartners = std::move(current);
   confirmations = open.confirmations;
   updateMembership(bucketMembers);
 }
 
 void PartnerTracker::updateMembership(std::span<const Member> bucketMembers) {
-  // As in evaluate(), an empty snapshot supplies no membership information.
-  for (auto& [_, present] : partnerPresent) present = bucketMembers.empty();
-  for (const auto& m : bucketMembers) {
-    auto it = partnerPresent.find(m.nodeId);
-    if (it != partnerPresent.end()) it->second = true;
+  // Missing information cannot restore a partner that was dropped.
+  if (!bucketMembers.empty()) {
+    for (auto& [_, slot] : openPartners) slot.present = false;
+    for (const auto& m : bucketMembers) {
+      auto it = openPartners.find(m.nodeId);
+      if (it != openPartners.end()) it->second = {true, m.nodeEpoch};
+    }
   }
   rememberStops();
 }
 
 void PartnerTracker::rememberStops() {
-  // Classify a fresh notice once, as in PartnerView::rememberStops. Only
-  // actual quorum recovery can make a required stop dispensable, even if
-  // several links change between decisions or a change attempt fails.
+  // A required stop lasts until its sender returns or quorum recovers.
+  // Only links in the listed epoch count toward that quorum (§§6.4–6.5).
   uint32_t available = 0;
-  for (const auto& [id, present] : partnerPresent) {
+  for (const auto& [id, slot] : openPartners) {
     const auto it = peers.find(id);
-    if (present && it != peers.end() && it->second.reachable && !it->second.announcedStop) {
-      ++available;
+    if (it == peers.end() || !slot.matches(it->second)) continue;
+    auto& st = it->second;
+    if (st.reachable && !st.announcedStop) {
+      st.missingSinceMs.reset();
+      if (slot.present) ++available;
     }
   }
   using Notice = Connection::Notice;
-  for (const auto& [id, _] : partnerPresent) {
+  for (const auto& [id, _] : openPartners) {
     const auto it = peers.find(id);
     if (it == peers.end()) continue;
     auto& st = it->second;
@@ -705,7 +713,7 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
   if (memberEpoch < st.memberEpoch) {
     return;  // Ignore stale observation from an earlier epoch.
   }
-  const bool wasAvailable = st.reachable && !st.announcedStop;
+  const bool wasAvailable = st.reachable && !st.announcedStop && memberEpoch == st.memberEpoch;
   if (memberEpoch != st.memberEpoch) {
     // New membership epoch observed: clear prior epoch's stopping notice.
     // Start a fresh reachability stability window on reachable connections,
@@ -726,8 +734,15 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     st.reachable = reachable;
     st.unchangedSinceMs = nowMonotonicMs;
   }
-  const bool nowAvailable = st.reachable && !st.announcedStop;
-  if (nowAvailable && !wasAvailable) rememberStops();
+  if (!reachable && st.missingSinceMs) {
+    st.unchangedSinceMs = std::min(st.unchangedSinceMs, *st.missingSinceMs);
+    st.missingSinceMs.reset();
+  }
+  if (st.reachable && !st.announcedStop && !wasAvailable) {
+    // This sender is back even if other losses still prevent quorum.
+    st.notice = Connection::Notice::FRESH;
+    rememberStops();
+  }
 }
 
 void PartnerTracker::onStoppingNotice(const std::string& nodeId, rpc::Stopping::Reader,
@@ -777,7 +792,7 @@ void PartnerTracker::pruneDepartedPeers(std::span<const Member> bucketMembers,
     if (!keep.contains(it->first)) it = unobservedSinceMs.erase(it);
     else ++it;
   }
-  std::erase_if(partnerPresent, [&](const auto& p) { return !keep.contains(p.first); });
+  std::erase_if(openPartners, [&](const auto& p) { return !keep.contains(p.first); });
   updateMembership(bucketMembers);
 }
 
@@ -786,17 +801,18 @@ size_t PartnerTracker::trackedPeerCount() const {
 }
 
 size_t PartnerTracker::stopHistorySize() const {
-  return partnerPresent.size();
+  return openPartners.size();
 }
 
 std::vector<Connection> PartnerTracker::snapshot(uint64_t nowMonotonicMs) const {
   std::vector<Connection> result;
   result.reserve(peers.size());
   for (const auto& [nodeId, st] : peers) {
-    const uint64_t elapsed = nowMonotonicMs >= st.unchangedSinceMs
-        ? nowMonotonicMs - st.unchangedSinceMs
-        : 0;
-    result.push_back(Connection{nodeId, st.reachable, st.announcedStop, elapsed});
+    const auto slot = openPartners.find(nodeId);
+    const bool stale = st.reachable && slot != openPartners.end() && !slot->second.matches(st);
+    const auto since = stale ? st.missingSinceMs.value_or(nowMonotonicMs) : st.unchangedSinceMs;
+    const auto elapsed = nowMonotonicMs >= since ? nowMonotonicMs - since : 0;
+    result.push_back(Connection{nodeId, st.reachable && !stale, st.announcedStop, elapsed});
     result.back().notice = st.notice;
   }
   return result;
@@ -815,10 +831,10 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
   uint32_t droppedCount = 0;
   bool decisiveStop = false;
 
-  for (const auto& [partnerId, present] : partnerPresent) {
+  for (const auto& [partnerId, slot] : openPartners) {
     const auto it = peers.find(partnerId);
     if (it != peers.end() && it->second.notice == Connection::Notice::REQUIRED) decisiveStop = true;
-    if (!present) {
+    if (!slot.present) {
       // A membership drop excludes the partner whatever its connection
       // reports, as planPartners() does (§6.4).
       ++droppedCount;
@@ -833,16 +849,16 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
       const uint64_t elapsed = nowMonotonicMs >= uit->second ? nowMonotonicMs - uit->second : 0;
       if (elapsed > membershipLossMs) ++longSilentCount;
     } else {
-      const auto& st = it->second;
+      auto& st = it->second;
       if (st.announcedStop) {
         // Prior or current epoch announced a stop (and no new epoch has connected):
         // exclude sender immediately.
         ++announcedStopCount;
-      } else if (!st.reachable) {
-        const uint64_t elapsed = nowMonotonicMs >= st.unchangedSinceMs
-            ? nowMonotonicMs - st.unchangedSinceMs
-            : 0;
-        if (elapsed > membershipLossMs) ++longSilentCount;
+      } else if (!st.reachable || !slot.matches(st)) {
+        // A stale live link supplies no silence age for the new epoch.
+        if (st.reachable && !st.missingSinceMs) st.missingSinceMs = nowMonotonicMs;
+        const auto since = st.missingSinceMs.value_or(st.unchangedSinceMs);
+        if (nowMonotonicMs >= since && nowMonotonicMs - since > membershipLossMs) ++longSilentCount;
       } else {
         ++available;
       }
@@ -851,11 +867,9 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
 
   if (decisiveStop && available < currentTerm.confirmations) return PartnerChange::REPLACE;
 
-  // Rule 3 (unannounced silence, including after a prior dispensable stop):
-  // require pending writes, insufficient available partners, AND long silence
-  // strictly longer than membershipLossMs pushing remaining partners below confirmations.
+  // A higher confirmation count can make an earlier dispensable stop
+  // matter for a waiting write without a second loss or a fresh notice.
   if (writesPending && available < currentTerm.confirmations &&
-      longSilentCount + droppedCount > 0 &&
       (currentTerm.partners.size() - longSilentCount - droppedCount - announcedStopCount) <
           currentTerm.confirmations) {
     return PartnerChange::REPLACE;
@@ -879,7 +893,7 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
 
   for (const auto& m : bucketMembersInShardOrder) {
     if (m.nodeId == currentTerm.owner.nodeId) continue;
-    if (partnerPresent.contains(m.nodeId)) continue;
+    if (openPartners.contains(m.nodeId)) continue;
     const auto it = peers.find(m.nodeId);
     if (it == peers.end()) continue;  // Never observed reachable.
     const auto& st = it->second;
