@@ -96,10 +96,10 @@ DeploymentVersion unpack(bool single, std::string packageName = "first.json") {
     auto other = deploymentSha256(bytes);
     auto raw = packageJson({{"main.js", "esm", hash, source.size()}, {"data.bin", "data", other, bytes.size()}},
         {{"/logo", other, "image/png", bytes.size()}});
-    std::ofstream(root / packageName) << raw;
+    std::ofstream(root / (packageName.empty() ? "package.json" : packageName)) << raw;
     hash = deploymentSha256(raw);
-    extra = R"(,"packagePath":"app/v1/)" + packageName +
-        R"(","format":"v2","compatibilityDate":"2025-01-01","assets":{"notFoundHandling":"none"},)"
+    if (!packageName.empty()) extra = R"(,"packagePath":"app/v1/)" + packageName + '"';
+    extra += R"(,"format":"v2","compatibilityDate":"2025-01-01","assets":{"notFoundHandling":"none"},)"
         R"("bindings":[{"name":"FILES","assets":true},{"name":"API","workerId":"backend"}],)"
         R"("secrets":["SIGNING_KEY"],"variables":[{"name":"ENV","type":"text","value":"blue"}])";
   }
@@ -109,7 +109,8 @@ DeploymentVersion unpack(bool single, std::string packageName = "first.json") {
   auto input = readDeploymentManifest(dir / "manifest.json", "org");
   auto files = readDeploymentCode(input, dir);
   auto& original = *input.versions.at("org/app@v1");
-  if (!single) check(original.packagePath == root / packageName, "explicit package path missing");
+  if (!single) check(original.packagePath == (packageName.empty() ? fs::path{} : root / packageName),
+      "wrong package path");
   files.objects.emplace("modules/" + std::string(64, 'f'), "not reachable");
   auto result = DeploymentVersion::prepare("org", "app", "v1", original, files);
   check(result.pin().contentHash != hash && result.pin().definitionHash != original.definitionHash,
@@ -131,8 +132,10 @@ void fromFiles() {
           package.modules[0].sha256 == deploymentSha256("export default {};") && package.assets.empty(),
           "single file did not become a module");
     } else {
-      auto other = unpack(false, "second.json");
-      check(other.definition().packagePath.empty() && other.pin() == prepared.pin(), "package path affected identity");
+      for (auto name: {"second.json", ""}) {
+        auto other = unpack(false, name);
+        check(other.definition().packagePath.empty() && other.pin() == prepared.pin(), "package path affected identity");
+      }
       check(v.assets && v.assetsBinding() && v.bindings.at(0).workerId == "org/backend" &&
           v.secrets.at(0) == "SIGNING_KEY" && v.variables.at(0).value == "blue", "definition fields lost");
       check(package.modules.size() == 2 && package.assets.size() == 1 && package.assets.at(0).path == "/logo" &&
@@ -213,6 +216,78 @@ void assets() {
   base.quotas.packageBytes = 511;
   refusal("packageBytes: attempted 512, limit 511");
   check(std::holds_alternative<Revision>(script.propose(base, {})), "tool billed a nonexistent archive");
+}
+
+void retainedUpload() {
+  Package p;
+  auto input = p.make();
+  auto edit = stage(input, tenant());
+  auto base = edit.manifest;
+  ++base.revision;
+  auto& worker = base.workers.at("app");
+  worker.active = ManifestPointer{"v1", input.pin().definitionHash};
+  std::map<std::string, CodeObject> objects;
+  for (const auto& object: edit.content) objects.emplace(key(object.key), object);
+  auto read = [&] {
+    return validateContent(base, {}, [&](const CodeKey& k) -> std::optional<CodeObject> {
+      auto at = objects.find(key(k));
+      if (at == objects.end()) return {};
+      return at->second;
+    });
+  };
+  base.quotas.assetFiles = 1;
+  ++base.revision;
+  auto reject = [&](const DeploymentVersion& version, const char* reason) {
+    auto error = std::get<TenantRefusal>(version.propose(base, 512));
+    check(error.status == 422 && error.code == "QUOTA_EXCEEDED" && error.reason == reason, "retained upload quota");
+  };
+  // Two paths share one leaf. An identical retry must meet today's limit
+  // whether that leaf still exists or would need repair.
+  check(!read(), "lower limit hid retained content");
+  reject(input, "assetFiles: attempted 2, limit 1");
+  p.source.versionId = "v2";
+  p.bind(packageJson(p.directory));
+  reject(DeploymentVersion::prepare("org", "app", "v2", p.source, p.files), "assetFiles: attempted 2, limit 1");
+  reject(Package("xyz").make(), "assetFiles: attempted 2, limit 1");
+  objects.erase(key(edit.content.front().key));
+  check(read() == ManifestError::MISSING_CONTENT, "missing shared leaf went unnoticed");
+  reject(input, "assetFiles: attempted 2, limit 1");
+  base.quotas.assetFiles = 2;
+  base.quotas.assetBytes = 5;
+  reject(input, "assetBytes: attempted 6, limit 5");
+  base.quotas.assetBytes = 6;
+  base.quotas.packageBytes = 511;
+  reject(input, "packageBytes: attempted 512, limit 511");
+  base.quotas.packageBytes = 512;
+  auto repair = stage(input, base);
+  check(repair.manifest == base, "repair changed the retained version");
+  for (const auto& object: repair.content) objects.emplace(key(object.key), object);
+  check(!read(), "repair did not restore the missing leaf");
+}
+
+void defaultQuotas() {
+  Package p;
+  auto input = p.make();
+  auto base = tenant();
+  auto& versions = base.workers["app"].versions;
+  for (unsigned i = 2; i <= 50; ++i)
+    versions.emplace("v" + std::to_string(i), ManifestVersion{std::string(64, 'c'), 4});
+  auto full = stage(input, base).manifest;
+  ++full.revision;
+  check(stage(input, full).manifest == full, "duplicate counted as a 51st version");
+  versions.emplace("v51", ManifestVersion{std::string(64, 'd'), 5});
+  auto error = std::get<TenantRefusal>(input.propose(base, {}));
+  check(error.reason == "versionsPerWorker: attempted 51, limit 50", "default version quota");
+  full.quotas.versionsPerWorker = 49;
+  error = std::get<TenantRefusal>(input.propose(full, {}));
+  check(error.reason == "versionsPerWorker: attempted 50, limit 49", "duplicate bypassed lowered version quota");
+
+  auto names = tenant();
+  for (unsigned i = 1; i < 100; ++i) names.workers.try_emplace("w" + std::to_string(i));
+  check(stage(input, names).manifest.workers.size() == 100, "refused the 100th Worker");
+  names.workers.try_emplace("w100");
+  error = std::get<TenantRefusal>(input.propose(names, {}));
+  check(error.reason == "workers: attempted 101, limit 100", "default Worker quota");
 }
 
 void settings() {
@@ -314,18 +389,22 @@ void identity() {
 
 void jsonAliases() {
   // Canonical directory order decides which use of the bytes comes first.
-  for (auto name: {"bad.json", "z.json"}) {
-    Package p;
-    p.directory.modules.push_back({name, "json", p.digest, p.data.size()});
-    refused([&] { p.make(); }, "invalid JSON module aliased to existing bytes");
+  for (auto type: {"esm", "cjs"}) {
+    for (auto name: {"bad.json", "z.json"}) {
+      Package p;
+      p.directory.modules.front().type = type;
+      p.directory.modules.push_back({name, "json", p.digest, p.data.size()});
+      refused([&] { p.make(); }, "invalid JSON module aliased to existing bytes");
 
-    Package valid("123");
-    valid.directory.modules.push_back({name, "json", valid.digest, valid.data.size()});
-    auto input = valid.make();
-    auto edit = stage(input, tenant());
-    roundTrip(edit, input.pin());
-    check(edit.content.size() == 3 && readDirectory(edit.content[1]).modules.size() == 2,
-        "valid JSON alias lost or duplicated");
+      Package valid("123");
+      valid.directory.modules.front().type = type;
+      valid.directory.modules.push_back({name, "json", valid.digest, valid.data.size()});
+      auto input = valid.make();
+      auto edit = stage(input, tenant());
+      roundTrip(edit, input.pin());
+      check(edit.content.size() == 3 && readDirectory(edit.content[1]).modules.size() == 2,
+          "valid JSON alias lost or duplicated");
+    }
   }
 }
 
@@ -483,6 +562,8 @@ void compete() {
 int main() {
   fromFiles();
   assets();
+  retainedUpload();
+  defaultQuotas();
   settings();
   labels();
   identity();
