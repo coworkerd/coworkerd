@@ -913,13 +913,17 @@ void reservations(kj::WaitScope& wait) {
   KJ_REQUIRE(!stale->covers(log, recordSize));
   stale.reset();
   KJ_REQUIRE(log.pending().count == 1 && log.pending().bytes == recordSize);
+  KJ_REQUIRE(log.unconfirmed().count == 0);
   { auto dropped = log.append(std::move(live), writePage(), 30); }
   invalid([&]() { auto unused = log.append(std::move(live), writePage(), 100); });
   disk.land(0, wait);
   disk.advance(35);
   KJ_REQUIRE(log.pending().count == 1 && !canAdmit(log, recordSize));
+  auto outstanding = log.unconfirmed();
+  KJ_REQUIRE(outstanding.count == 1 && outstanding.bytes == recordSize && outstanding.oldestAgeMs == 10);
   log.uploaded(file(root, first, 1));
   auto next = std::get<Ticket>(log.reserve(recordSize));
+  KJ_REQUIRE(log.unconfirmed().count == 0 && log.unconfirmed().bytes == 0);
   log.uploaded(file(root, first, 1));
   ack(log, "p", 1);
   ack(log, "q", 1);

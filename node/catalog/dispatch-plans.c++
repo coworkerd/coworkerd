@@ -46,9 +46,6 @@ struct TenantPlan {
     if (it != tenant.workers.end()) worker = &it->second;
   }
 
-  uint64_t generation() const { return tenant.generation; }
-  uint64_t revision() const { return tenant.revision; }
-
   const ManifestNamespace* durableNamespace(const std::string&, const std::string& name) const {
     if (!worker) return nullptr;
     auto it = worker->namespaces.find(name);
@@ -88,6 +85,16 @@ std::string plainEnvironmentRevision(const TenantPlan& catalog, const VersionDef
   return sha256Hex(revisions.str());
 }
 
+// The kernel installs a global for each plan entry, even with an empty ID.
+// Resolve against the admitted revision before emitting either half of a binding.
+template <typename Catalog>
+const auto* activeBinding(const Catalog& catalog, const std::string& workerId,
+    const DurableObjectBindingDefinition& binding) {
+  const auto* space = binding.database.empty() ? catalog.durableNamespace(workerId, binding.className)
+      : catalog.database(tenantOf(workerId), binding.database);
+  return space && space->status == "active" ? space : nullptr;
+}
+
 template <typename Catalog>
 RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& version,
     const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib, PlainPlanCache* cache) {
@@ -95,11 +102,6 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
   const PlainPlanCache::Key key{version.workerId, version.versionId, version.definitionHash, cpuLimitMs, memoryLimitMib};
   const std::string* cached = nullptr;
   if (cache) {
-    if (cache->generation != catalog.generation() || cache->revision != catalog.revision()) {
-      cache->plans.clear();
-      cache->generation = catalog.generation();
-      cache->revision = catalog.revision();
-    }
     const auto found = cache->plans.find(key);
     if (found != cache->plans.end()) cached = &found->second;
   }
@@ -143,6 +145,8 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
   if (!cached) plan << "],\"durableObjects\":[";
   first = true;
   for (const auto& binding : version.durableObjects) {
+    const auto* space = activeBinding(catalog, version.workerId, binding);
+    if (!space) continue;
     if (!cached) {
       const auto metadata = "{\"binding\":"+quote(binding.binding)+",\"className\":"+quote(binding.className)+
           ",\"database\":"+quote(binding.database)+'}';
@@ -151,10 +155,8 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
           ",\"className\":"+quote(binding.className)+",\"database\":"+quote(binding.database)+'}';
       plan << (first ? "" : ",") << "{\"metadata\":" << metadata << ",\"target\":" << target("DurableNamespace", props) << '}';
     }
-    const auto* value = binding.database.empty() ? catalog.durableNamespace(version.workerId, binding.className)
-        : catalog.database(tenantOf(version.workerId), binding.database);
-    const auto ns = value && value->status == "active" ? value->id : "";
-    const auto id = !binding.database.empty() && !ns.empty() ? durableObjectIdFromName(ns, DATABASE_OBJECT_NAME) : "";
+    const auto& ns = space->id;
+    const auto id = binding.database.empty() ? "" : durableObjectIdFromName(ns, DATABASE_OBJECT_NAME);
     objects << (first ? "" : ",") << quote(binding.binding) << ":{\"namespaceId\":" << quote(ns)
         << ",\"objectId\":" << quote(id) << '}';
     first = false;
@@ -172,8 +174,8 @@ RootDispatch plainDispatch(const Catalog& catalog, const VersionDefinition& vers
     }
   }
   const bool current = isActive(catalog, version);
-  return RootDispatch{std::move(encodedPlan), "{\"kind\":\"plain\",\"dispatchChecked\":true,\"catalogGeneration\":"+
-      std::to_string(catalog.generation())+",\"activePlan\":"+(current ? "true" : "false")+
+  return RootDispatch{std::move(encodedPlan), "{\"kind\":\"plain\",\"dispatchChecked\":true,\"activePlan\":"+
+      std::string(current ? "true" : "false")+
       ",\"serviceVersions\":{"+services.str()+"},\"durableObjectBindings\":{"+objects.str()+"}}"};
 }
 
@@ -183,7 +185,6 @@ std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
     const std::string& namespaceId, const std::string& objectId, uint64_t dataEpoch,
     uint64_t alarmAtUnixMs, uint32_t alarmFacetId) {
   using json::quote;
-  const auto tenant = tenantOf(version.workerId);
   std::ostringstream namespaceRevision;
   bool selected = false;
   for (const auto& name : version.declaredClasses) {
@@ -198,10 +199,10 @@ std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
   plan << "{\"kind\":\"tenant\",\"durableObjects\":[";
   bool first = true;
   for (const auto& binding : version.durableObjects) {
-    const auto* space = binding.database.empty() ? catalog.durableNamespace(version.workerId, binding.className)
-        : catalog.database(tenant, binding.database);
-    const auto ns = space && space->status == "active" ? space->id : "";
-    const auto id = !binding.database.empty() && !ns.empty() ? durableObjectIdFromName(ns, DATABASE_OBJECT_NAME) : "";
+    const auto* space = activeBinding(catalog, version.workerId, binding);
+    if (!space) continue;
+    const auto& ns = space->id;
+    const auto id = binding.database.empty() ? "" : durableObjectIdFromName(ns, DATABASE_OBJECT_NAME);
     plan << (first ? "" : ",") << "{\"metadata\":{\"binding\":" << quote(binding.binding)
         << ",\"className\":" << quote(binding.className) << ",\"namespaceId\":" << quote(ns)
         << ",\"database\":" << quote(binding.database) << ",\"objectId\":" << quote(id) << "}}";
@@ -225,6 +226,11 @@ std::optional<RootDispatch> rootDispatch(const Catalog& catalog,
 
 RootDispatch preparePlainDispatch(const DeploymentState& catalog, const VersionDefinition& version,
     const VersionPins& pins, uint32_t cpuLimitMs, uint32_t memoryLimitMib, PlainPlanCache* cache) {
+  if (cache && (cache->generation != catalog.generation() || cache->revision != catalog.revision())) {
+    cache->plans.clear();
+    cache->generation = catalog.generation();
+    cache->revision = catalog.revision();
+  }
   return plainDispatch(catalog, version, pins, cpuLimitMs, memoryLimitMib, cache);
 }
 

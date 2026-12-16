@@ -670,6 +670,11 @@ export async function oxFirstTerm(binary, keys, {
   const authority = records.filter(({ parsed }) =>
     !(race && parsed?.namespaceId === term.namespaceId && files.includes(parsed.kind)));
   const expected = [{ kind: 'term', ...term }];
+  // Only a registered route publishes the public namespace owner hint.
+  const ownerHint = (shard, namespaceId = term.namespaceId) => ({ kind: 'owner-hint', namespaceId, shard });
+  if (logWriter || resumed) expected.push(ownerHint(term.shard));
+  if (pair) expected.push(ownerHint(term.shard, 'b'.repeat(64)));
+  if (resumed) expected.push(ownerHint(4), ownerHint(5));
   if (!race || race.adopted) {
     expected.push({ kind: 'start', ...term },
       { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: logWriter ? winner : 'b'.repeat(32) });
@@ -700,7 +705,9 @@ export async function oxFirstTerm(binary, keys, {
       const red = { ...term, namespaceId: 'b'.repeat(64) };
       expected.push({ kind: 'term', ...red }, { kind: 'start', ...red },
         { kind: 'locator', ...red, nodeId: 'owner', memberEpoch: '1', presence: second },
-        { kind: 'cut', ...database, namespaceId: red.namespaceId, last: '1', previousCut: null });
+        { kind: 'cut', ...database, namespaceId: red.namespaceId, last: '1', previousCut: null },
+        { kind: 'facet', namespaceId: database.namespaceId, objectId: database.objectId, number: 1 },
+        { kind: 'cut', ...database, number: 1, last: '1', previousCut: null });
     }
     if (rotate) {
       expected.push({ kind: 'cut', ...database, objectId: '0000000000000003' + 'e'.repeat(48),

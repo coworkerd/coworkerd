@@ -221,8 +221,11 @@ for port in 18080 18081 18082; do curl -s http://127.0.0.1:$port/acme/hello-worl
 docker compose --profile cluster down -v      # stops all three nodes and deletes the data
 ```
 
-The three nodes find each other in the object store: each registers an epoch below `members/<nodeId>/` (`nodeId` being `node-1..3`), writes its heartbeat there every 5 seconds and lists `members/` every 10 seconds,
-and they connect to each other by their alias on the internal network (`node-N-peer:8934`). One deployment takes effect on all three nodes within about 5 seconds: each node reads the desired state that often, and `cowctl deploy` waits up to 15 seconds for non-draining nodes to report the new revision, then warns and returns successfully if some remain behind; `--no-wait` skips that wait.
+Each node registers an epoch below `members/<nodeId>/`, writes its heartbeat every 5 seconds and lists
+`members/` every 10 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
+By default each node checks for changes every 5 seconds. After activation, `cowctl deploy` waits up to
+15 seconds for confirmation of the tenant's writer and sequence. A warning means publication succeeded
+but confirmation is incomplete. `--no-wait` prints the published position and skips the confirmation check.
 A node that stops is dropped by the others at their next listing, one that crashed about half a minute after its last heartbeat; a fourth node joins as "Adding a node" in section 2 describes.
 
 **The sandbox under compose**: the nodes' `sandbox.mode` defaults to `auto` -- each workerd starts through `coworkerd-launcher` in a least-privilege environment (see "Sandbox" in section 4),
@@ -596,6 +599,22 @@ A node id must run in one place at a time. Before moving it to another machine, 
 `control.cleanupGraceMs` (default 3600000, at most 604800000: how old by the store's clock an object must be before a deletion's cleanup removes it, an upload having perhaps just found it; a younger one is listed below `cluster/cleanup/`, and the control plane's sweep, every `cleanupGraceMs` but at least every minute and at most every second, removes it once it is old enough and nothing references it)
 and `control.temporaryDirectory` (default `$TMPDIR`, else `/tmp`: where an upload is unpacked; it must exist). It also needs `COWORKERD_MANAGEMENT_TOKEN` (to call the nodes' trial load and read their state and logs). It refuses to start without the admin credential or the secrets key. The admin credential is the platform's own;
 tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes. More than one writer of the desired state -- several control planes, or the operations tool beside one -- may use the same bucket only when the store's create-if-absent holds under concurrency (`conditionalPutAtomic: true`).
+
+**Tenant maintenance in 0.7** runs alongside the control plane's bucket checks.
+Both timers use `control.pollIntervalMs` (default 5000). A maintenance step gets
+`control.serverTimeoutMs` (default 2000). The store clock determines when unreferenced
+content is older than `control.cleanupGraceMs` (default 3600000) and can be reported.
+
+Each control plane keeps up to 256 tenant ids from authorized requests to
+`/v1/tenants/{id}` and its subpaths. A deployment service managing more than 256 distinct
+tenants can fill the rotation. A new id replaces the earliest entry. The next request for
+an evicted id can add it again. Restart clears the rotation. No startup scan fills it.
+
+Each interval allows one step for one id. A visit can take several intervals. It repairs
+the current hint, prunes old revisions while keeping at least the latest two, reports
+unreferenced content and resumes interrupted deletion. The rotation revisits permanent
+marks to remove late tenant objects and credentials. Reporting never deletes code.
+The timer never lists a prefix shared by all tenants.
 
 **A new cluster's bucket in 0.6.4** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed. Write it once with the operations tool:
 
@@ -1173,7 +1192,18 @@ writes the object store directly with the deploy identity, which it takes from t
 manifest (`docker/examples/hello/manifest.json`) and the code directory `<workerId>/<versionId>/<main module>`; `contentHash` is the main module's SHA-256.
 Without `--tenant` it acts on the **`default` tenant** (the Worker names in the manifest are names within the tenant, and the full name is `default/<name>`); the platform's tenants go through `cowctl`.
 It writes each tenant's manifest with the same protocol as the control plane and likewise asks a node
-for a trial load before deploying. Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
+for a trial load before deploying. A batch publishes one tenant revision after all required
+trials succeed. `upsert` replaces the routes of the Workers it activates. `apply` also takes
+unlisted Workers offline and retains their versions, secrets and namespace registrations.
+
+For an ordinary tenant's `*` routes, set `COWORKERD_CONFIG` to the API server configuration
+when running the tool directly. The endpoint and bucket must match the tool's target.
+The image uses the same configuration defaults for both commands. If you supply a custom
+configuration, mount it and set `COWORKERD_CONFIG` for both services. Without a configuration
+file the binary cannot authorize an ordinary tenant's `*` routes. Held hostnames and the
+system tenant do not need this path permission.
+
+Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
 
 ### Tenant state and routes in 0.7
 
@@ -1292,6 +1322,10 @@ age. A draining node cannot confirm. During a membership outage all last known n
 unconfirmed. The epoch registration and `members/<nodeId>/<epoch>.summary` carry no `format`
 field. Check the required identity fields. In the summary, `storage.appliedTenantsRevision`
 is null. Read `deployment.progress` in the [member summary](../cluster-state.md#3-membership).
+
+On a bucket-backed node, `GET /__coworkerd/drain` reports null for both `deployment.revisionAtStart`
+and `deployment.revisionNow`. The two generation fields track local changes to the installed catalog.
+Use the tenant's writer and sequence to check publication across nodes.
 
 - `coverage: "loaded"` limits the counts to this node. Neither `digest` nor the tenant revision
   establishes progress. `through` must include the writer at or beyond the requested sequence.

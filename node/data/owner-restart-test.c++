@@ -444,7 +444,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
   NodeFinish transport{timer, 2 * kj::SECONDS,
       [](const std::string&) -> std::optional<PeerIdentity> { KJ_UNREACHABLE; }};
   OwnerRestart restart(grant, members, claim, transport, directory, directory.current, admission,
-      old, next, std::move(work));
+      old, successor ? std::nullopt : std::optional(next), std::move(work));
   auto attempt = restart.run().fork();
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(entered.promise)).wait(wait);
   KJ_REQUIRE(!attempt.addBranch().poll(wait) && !hints && !uploads &&

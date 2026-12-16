@@ -1,5 +1,5 @@
 #include "tenancy.h"
-#include "tenant-manifest.h"
+#include "state/manifest.h"
 #include "deployment.h"
 
 #include <capnp/message.h>
@@ -31,6 +31,24 @@ void applyEgress(TenantRecord& tenant, const std::string& text) {
   applyTenantEgress(tenant, root);
 }
 
+state::Manifest policyManifest(const TenantRecord& record) {
+  state::Manifest manifest{};
+  manifest.tenantId = record.name;
+  manifest.status = record.status;
+  manifest.revision = 1;
+  manifest.createdAtUnixMs = manifest.updatedAtUnixMs = 1;
+  manifest.writer = std::string(16, 'a');
+  manifest.computation.front() = 1;
+  manifest.deletion = "null";
+  manifest.outbound = record.outbound;
+  manifest.privateNetwork = record.privateNetwork;
+  return manifest;
+}
+
+state::Manifest roundTripManifest(const state::Manifest& manifest) {
+  return state::decodeManifest(state::encodeManifest(manifest, {}), manifest.tenantId, manifest.revision);
+}
+
 void records() {
   auto old = record("");
   KJ_REQUIRE(!old.outbound && !old.privateNetwork);
@@ -53,18 +71,15 @@ void records() {
   record(R"(,"outbound":{"worker":"platform/other","params":{"other":1}})");
   KJ_REQUIRE(full.outbound->params.find("客户") != std::string::npos);
 
-  TenantManifest manifest;
-  manifest.tenant = "customer";
-  manifest.record = full;
-  manifest.writer = {"node", "generation", 1};
-  auto restored = decodeTenantManifest(tenantManifestJson(manifest));
-  KJ_REQUIRE(restored.record.has_value() && restored.record->outbound == full.outbound && restored.record->privateNetwork);
-  KJ_REQUIRE(sameContent(manifest, restored));
-  restored.record->outbound->params = "{}";
-  KJ_REQUIRE(!sameContent(manifest, restored), "policy changes must publish a new manifest");
+  auto manifest = policyManifest(full);
+  auto restored = roundTripManifest(manifest);
+  KJ_REQUIRE(restored.outbound == full.outbound && restored.privateNetwork);
+  KJ_REQUIRE(manifest == restored);
+  restored.outbound->params = "{}";
+  KJ_REQUIRE(manifest != restored, "policy changes must publish a new manifest");
   restored = manifest;
-  restored.record->privateNetwork = false;
-  KJ_REQUIRE(!sameContent(manifest, restored), "grant changes must publish a new manifest");
+  restored.privateNetwork = false;
+  KJ_REQUIRE(manifest != restored, "grant changes must publish a new manifest");
 }
 
 void fields() {
@@ -120,11 +135,7 @@ void bounds() {
   };
   auto deepest = record(prefix + nested(MAX_OUTBOUND_PARAMS_DEPTH) + "}");
   KJ_REQUIRE(deepest.outbound.has_value());
-  TenantManifest manifest;
-  manifest.tenant = "customer";
-  manifest.record = deepest;
-  manifest.writer = {"node", "generation", 1};
-  KJ_REQUIRE(decodeTenantManifest(tenantManifestJson(manifest)).record->outbound == deepest.outbound,
+  KJ_REQUIRE(roundTripManifest(policyManifest(deepest)).outbound == deepest.outbound,
       "the record and manifest envelopes must allow the entire parameter depth");
   rejected([&] { record(prefix + nested(MAX_OUTBOUND_PARAMS_DEPTH + 1) + "}"); }, "64 nesting");
 }

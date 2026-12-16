@@ -5,6 +5,7 @@
 
 namespace coworkerd::data {
 
+inline constexpr uint64_t D1_RETENTION_MS = 7ull * 24 * 60 * 60 * 1000;
 UploadPolicy writerPolicy(const state::NamespaceRegistration&);
 
 // The uploader and writer keep this same holder alive after the first

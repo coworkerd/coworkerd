@@ -201,14 +201,11 @@ endforeach()
 
 add_library(coworkerd-control
   apiserver/deployment-tool.c++
-  apiserver/manifests.c++
   apiserver/tenants.c++
 )
 target_link_libraries(coworkerd-control PUBLIC common)
 add_executable(coworkerd-apiserver
   apiserver/main.c++
-  apiserver/database-seed-verification.c++
-  apiserver/database-time-travel.c++
   apiserver/rotation-tool.c++
 )
 target_include_directories(coworkerd-apiserver PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
@@ -360,8 +357,7 @@ set_tests_properties(node-log-generations node-secret-rotations node-secret-limi
   node-secret-pinned-rotation node-secret-rotation-cooldown node-log-stale PROPERTIES TIMEOUT 60)
 add_executable(coworkerd-node-contract-test EXCLUDE_FROM_ALL
   node/node-contract-test.c++ node/memory-watermark.c++ node/bundle-cache.c++ node/tenants.c++
-  node/desired-state.c++ apiserver/manifests.c++)
-target_include_directories(coworkerd-node-contract-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
+  node/desired-state.c++)
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
 add_test(NAME durable-channel COMMAND coworkerd-durable-channel-test)
 add_test(NAME durable-threaded-channel COMMAND coworkerd-durable-channel-test threaded-channel)
@@ -465,7 +461,7 @@ foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
 foreach(case caller-lease-transitions binding-parent control-execution-cancellation control-execution-direct control-execution-mailbox execution-grant-handoff execution-http-reports native-session-idle-budget request-release-reports response-end-reports native-refusal-reports execution-incarnation-publication execution-client-state native-open-reports native-start-reports execution-progress-snapshots execution-destination-retirement execution-budget-return-lifecycle execution-completion-reservations request-counters admission-finish-order execution-grant-ownership native-config cpu-affinity-and-process-heat deadlines event-loop shutdown-signals once-per-turn memory-events durable-not-sent tenant-line-truncation trial-verdicts leases tree-lease budget identity placement cpu-saturation package module-types cache
-    cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit rejected-manifest manifest-write-outcomes)
+    cache-unavailable cache-deadline cache-capacity cache-single-flight cpu-culprit-current-behavior memory-culprit)
   add_test(NAME node-${case} COMMAND coworkerd-node-contract-test ${case})
 endforeach()
 set_tests_properties(node-execution-http-reports node-native-session-idle-budget node-request-release-reports node-response-end-reports node-native-refusal-reports node-execution-incarnation-publication node-execution-client-state node-native-open-reports node-native-start-reports node-execution-progress-snapshots node-execution-destination-retirement node-execution-budget-return-lifecycle node-execution-completion-reservations

@@ -1010,6 +1010,20 @@ Pending OwnerLog::pending() const {
   return state->ledger->pending(state->io.monotonicMs());
 }
 
+Pending OwnerLog::unconfirmed() const {
+  const auto& s = *state;
+  Pending result{};
+  const auto now = s.io.monotonicMs();
+  // Confirmed records may still be awaiting upload. Their ledger
+  // charges have already been released, so stop at the confirmed prefix.
+  for (auto it = s.tail.rbegin(); it != s.tail.rend() && it->commit->number > s.confirmed; ++it) {
+    ++result.count;
+    result.bytes += it->charge->bytes;
+    result.oldestAgeMs = std::max(result.oldestAgeMs, now - it->charge->since);
+  }
+  return result;
+}
+
 void OwnerLog::stopConfirming() {
   auto& s = *state;
   if (s.draining) return;

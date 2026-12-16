@@ -482,10 +482,10 @@ void retryRules() {
   KJ_REQUIRE(fake.seen[fake.seen.size() - 3].connection == warm, "the first create went on the kept connection");
 }
 
-// Exercise each public operation against the same sequence, with the last 503 using a different S3 error code.
+// Exercise the operations with retries. The last 503 uses a different S3 error code.
 void backoff() {
   using Act = FakeStore::Act;
-  for (const auto& method : {"get", "list", "put", "create"}) {
+  for (const auto& method : {"get", "list", "create"}) {
     for (uint32_t failures : {1, 3, 4}) {
       auto io = kj::setupAsyncIo();
       FakeStore fake(io);
@@ -495,7 +495,7 @@ void backoff() {
       ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
       const std::string_view operation(method);
       const std::string bytes = "test writer";
-      const std::string key = operation == "put" ? "modules/" + objectSha256(bytes) : "do/retry";
+      const std::string key = "do/retry";
       uint32_t attempts = 0;
       fake.decide = [&](const Seen& request) {
         if (operation == "create" && request.method == "GET") return Act::NOT_FOUND;
@@ -513,8 +513,6 @@ void backoff() {
           }
         } else if (operation == "list") {
           KJ_REQUIRE(within(io, store.list("do/")).pages == 1);
-        } else if (operation == "put") {
-          KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200);
         } else {
           const auto result = within(io, store.create(key, bytes));
           KJ_REQUIRE(result.created && result.readBack && result.retries == failures);
@@ -554,13 +552,13 @@ void backoffSafety() {
   auto config = fake.config();
   config.retryInitialBackoffMs = config.retryMaxBackoffMs = 4;
   ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
-  for (const auto& key : {"members/a/heartbeat", "cluster/tenants/current", "alarm-wake/by-owner/a/marker"}) {
+  for (const auto& key : {"members/a/heartbeat", "tenants/app/current", "alarm-wake/by-owner/a/marker"}) {
     fake.decide = [](const Seen&) { return Act::UNAVAILABLE; };
     const auto before = fake.seen.size();
     KJ_REQUIRE(fails(io, store.put(key, "mutable")));
     KJ_REQUIRE(fake.seen.size() == before + 1, key);
   }
-  const auto wrongHash = "modules/" + objectSha256("different bytes");
+  const auto wrongHash = state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256("different bytes")});
   const auto writes = fake.count("PUT");
   KJ_REQUIRE(fails(io, store.put(wrongHash, "mutable")));
   KJ_REQUIRE(fake.count("PUT") == writes + 1);
@@ -569,8 +567,8 @@ void backoffSafety() {
   KJ_REQUIRE(store.stats().retries == 0);
 
   const std::string content = "code bytes";
-  const auto contentKey = "modules/" + objectSha256(content);
-  for (auto act : {Act::BARE_503, Act::OTHER_503, Act::BAD_GATEWAY}) {
+  const auto contentKey = state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256(content)});
+  for (auto act : {Act::SLOW_DOWN, Act::UNAVAILABLE, Act::BARE_503, Act::OTHER_503, Act::BAD_GATEWAY}) {
     fake.decide = [act](const Seen&) { return act; };
     const auto before = fake.seen.size();
     KJ_REQUIRE(fails(io, store.put(contentKey, content)));
@@ -1255,25 +1253,17 @@ void errorAnswers() {
   const std::string bytes = "test writer", digest = objectSha256(bytes);
   const auto module = state::key(state::CodeKey{"app", state::CodeKey::MODULE, digest});
   KJ_REQUIRE(module == "tenants/app/modules/" + digest);
-  // The existing replay policy applies only to the legacy top-level
-  // digest path. A tenant PUT returns the decoded failure to its caller.
-  for (const auto& key : {"modules/" + digest, module}) {
-    for (auto [encoded, decoded] : {std::pair{"SlowDo&#119;n", "SlowDown"},
-             std::pair{"ServiceUnavaila&#x62;le", "ServiceUnavailable"}, std::pair{"SlowDown&#0;", ""}}) {
-      fake.reply = {503, "<Error><Code>" + std::string(encoded) + "</Code></Error>"};
-      auto before = fake.seen.size();
-      fake.decide = [&](const Seen&) { return fake.seen.size() == before + 1 ? Act::SCRIPTED : Act::ANSWER; };
-      if (key == module || !*decoded) {
-        auto error = kj::runCatchingExceptions([&] { within(io, store.put(key, bytes)); });
-        auto failure = describeObjectCreateFailure(KJ_REQUIRE_NONNULL(error));
-        KJ_REQUIRE(failure.status == 503 && failure.code == decoded && fake.seen.size() == before + 1);
-      } else {
-        KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200 && fake.seen.size() == before + 2);
-      }
-      for (auto i = before; i < fake.seen.size(); ++i) {
-        KJ_REQUIRE(fake.seen[i].method == "PUT" && fake.seen[i].target == "/coworkerd/" + key);
-      }
-    }
+  for (auto prefix : {"bundles/", "modules/", "definitions/", "packages/"}) {
+    KJ_REQUIRE(!ObjectStore::safeKey(prefix + digest), "shared code key accepted", prefix);
+  }
+  for (auto [encoded, decoded] : {std::pair{"SlowDo&#119;n", "SlowDown"},
+           std::pair{"ServiceUnavaila&#x62;le", "ServiceUnavailable"}, std::pair{"SlowDown&#0;", ""}}) {
+    fake.reply = {503, "<Error><Code>" + std::string(encoded) + "</Code></Error>"};
+    auto before = fake.seen.size();
+    auto error = kj::runCatchingExceptions([&] { within(io, store.put(module, bytes)); });
+    auto failure = describeObjectCreateFailure(KJ_REQUIRE_NONNULL(error));
+    KJ_REQUIRE(failure.status == 503 && failure.code == decoded && fake.seen.size() == before + 1);
+    KJ_REQUIRE(fake.seen.back().method == "PUT" && fake.seen.back().target == "/coworkerd/" + module);
   }
 }
 

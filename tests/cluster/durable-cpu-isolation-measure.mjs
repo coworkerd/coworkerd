@@ -91,9 +91,10 @@ async function measure() {
       migrations: [{ tag: 'v1', new_sqlite_classes: [className] }],
     } });
   }
-  await cluster.api(`${first.path}/workers/burner`, {
+  const { change } = await cluster.api(`${first.path}/workers/burner`, {
     token: first.token, method: 'PATCH', body: { limits: { cpuMs } },
   });
+  await cluster.waitForChange(first.path, change);
   const path = {
     burner: `/${first.name}/burner/burner`, watcher: `/${first.name}/burner/watcher`,
     sameTenant: `/${first.name}/probe/neighbor`, otherTenant: `/${second.name}/probe/neighbor`,
@@ -102,8 +103,6 @@ async function measure() {
   const ok = async name => json(await call(name), 200, name);
   const ready = await eventually('worker limits and distinct homes warm', async () => {
     const state = await cluster.state(node);
-    const cloud = await cluster.api('/v1/status');
-    assert.equal(String(state.storage.appliedTenantsRevision), String(cloud.storage.tenantsRevision));
     const warmed = Object.fromEntries(await Promise.all(Object.keys(path)
       .map(async role => [role, await ok(path[role] + '?phase=warm')])));
     assert.equal(warmed.burner.copy, warmed.watcher.copy);

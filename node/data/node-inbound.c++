@@ -56,14 +56,9 @@ private:
               return admit(this->route.side, {this->route.start, binding.remote, binding.instance,
                   this->route.pair, this->route.socket, std::move(pos), !bytes}, bytes.value_or(0));
             },
-            [this](PartnerPosition pos) {
-              auto& side = this->route.side;
-              IncomingWrite input{this->route.start, binding.remote, binding.instance,
-                  this->route.pair, this->route.socket, std::move(pos), false};
-              return side.end.ask<bool>(side.shared.toControl,
-                  [](DurableLogPort& port, IncomingWrite input) {
-                return NodeFinishReceiver::admitted(port, input);
-              }, std::move(input));
+            [this](PartnerPosition pos, PartnerReply::Status result) {
+              return checkReply(this->route.side, {this->route.start, binding.remote, binding.instance,
+                  this->route.pair, this->route.socket, std::move(pos), false}, result);
             }
           })) {}
     const PeerIdentity& sender() const { return binding.remote; }
@@ -71,6 +66,17 @@ private:
     AppendReceiver appends;
 
   private:
+    static kj::Promise<bool> checkReply(Side& side, IncomingWrite input, PartnerReply::Status result) {
+      // The existing cluster gate holds positive replies after the real
+      // flush. Recheck the original session on CONTROL after any delay.
+      if (result == PartnerReply::FLUSHED && side.log.peerAckGateClosedForTest())
+        co_await side.log.waitForPeerAckGateForTest();
+      co_return co_await side.end.ask<bool>(side.shared.toControl,
+          [](DurableLogPort& port, IncomingWrite input) {
+        return NodeFinishReceiver::admitted(port, input);
+      }, std::move(input));
+    }
+
     struct Pending {
       kj::Own<void> charge, scope;
     };

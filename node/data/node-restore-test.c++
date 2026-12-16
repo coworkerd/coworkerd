@@ -861,6 +861,24 @@ void selection(kj::WaitScope& wait) {
   KJ_REQUIRE(opened == 3);
 }
 
+void pendingCopy(kj::WaitScope& wait) {
+  Tenant t;
+  for (auto r: {&t.a, &t.b}) {
+    auto run = [&](std::string operation) {
+      return copyReservedDatabase(t, [&](std::string tenant) { return t.live(std::move(tenant)); },
+          r->call.tenantId, r->call.name, r->reservation.target.object.namespaceId, std::move(operation),
+          [r](RestoreCall call, RestoreIO::Reservation held) {
+        KJ_REQUIRE(call == r->call && held == r->reservation);
+        return std::make_unique<Copy>(*r, []() -> kj::Promise<void> { return kj::READY_NOW; });
+      }, [&t] { return ++t.clock; });
+    };
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { run("Restore-Different").wait(wait); }) != kj::none &&
+        !r->opened);
+    auto ms = run(r->call.operationId).wait(wait);
+    KJ_REQUIRE(ms == r->written && r->verified == 1 && t.m.databases.at(r->call.name).restore == r->intent);
+  }
+}
+
 void overlap(kj::WaitScope& wait) {
   Tenant t;
   t.wrong = true;
@@ -893,6 +911,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   selection(wait);
+  pendingCopy(wait);
   overlap(wait);
   delayedAcquisition(wait);
   grantAfterLostPublication(wait);

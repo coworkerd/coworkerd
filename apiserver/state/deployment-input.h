@@ -26,6 +26,10 @@ public:
   std::variant<Revision, TenantRefusal> propose(const state::Manifest& base,
       std::optional<uint64_t> archiveBytes) const;
 
+  // Accumulate one batch without copying the entire manifest per version.
+  // Discard the proposal on any refusal. The caller deduplicates shared files.
+  std::optional<TenantRefusal> appendTo(Revision&, std::optional<uint64_t> archiveBytes) const;
+
 private:
   DeploymentVersion() = default;
   VersionDefinition stored;

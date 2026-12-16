@@ -281,7 +281,7 @@ async function call(config, method, path, { body, headers = {}, expect = [200], 
 // Only the writer's own position can identify an acknowledged change. The
 // tenant revision, another writer's progress and local generations cannot.
 const WAIT_MS = 15000;
-async function waitForNodes(config, tenant, change, { quiet = false } = {}) {
+async function waitForNodes(config, tenant, change, { quiet = false, noWait = false } = {}) {
   if (change === null) return; // An unchanged operation published nothing.
   const report = quiet ? console.error : console.log;
   const { writer, sequence } = change ?? {};
@@ -292,6 +292,10 @@ async function waitForNodes(config, tenant, change, { quiet = false } = {}) {
     return;
   }
 
+  if (noWait) {
+    report(`  published (writer ${writer}, sequence ${sequence})`);
+    return;
+  }
   const path = tenantPath(tenant) + "/deployment?writer=" + writer + "&sequence=" + sequence;
   const started = performance.now();
   const deadline = started + WAIT_MS;
@@ -507,9 +511,9 @@ async function deploy(args) {
           { body, headers: { "content-type": "application/x-tar" }, deploymentWrite: true });
         report(config, `${tenant}/${worker}`, version, manifest, answer.json, { files, bytes: body.length, builtMs, totalMs: performance.now() - started,
           activated: !options["no-activate"], secrets: converted.record.secrets?.names ?? [] });
-        if (!options["no-activate"] && !options["no-wait"]) {
-          progress("wait-for-nodes");
-          await waitForNodes(config, tenant, answer.json?.change);
+        if (!options["no-activate"]) {
+          if (!options["no-wait"]) progress("wait-for-nodes");
+          await waitForNodes(config, tenant, answer.json?.change, { noWait: options["no-wait"] });
         }
         return;
       } catch (error) {
@@ -824,15 +828,22 @@ async function d1TimeTravel(args) {
   console.error(`operation id: ${saved.operationId}`);
   const started = Date.now(), limit = Number(options["timeout-ms"] ?? 600000);
   if (!Number.isSafeInteger(limit) || limit < 1) throw usage("--timeout-ms must be a positive integer");
-  const submit = async () => (await call(config, "POST", `${path}/restore`, { body: JSON.stringify({ name: options.to, bookmark: saved.point.bookmark, operationId: saved.operationId }), headers: { "content-type": "application/json" } })).json;
-  let answer = await submit();
-  while (answer.phase !== "completed") {
+  let answer = (await call(config, "POST", `${path}/restore`, { body: JSON.stringify({ name: options.to, bookmark: saved.point.bookmark, operationId: saved.operationId }), headers: { "content-type": "application/json" } })).json;
+  const destination = answer.namespaceId;
+  for (;;) {
     if (answer.phase === "failed") throw new Failure(`restore failed: ${answer.node?.errorCode ?? "RESTORE_FAILED"}: ${answer.node?.error ?? "unknown reason"}`);
+    // A released operation id can belong to a different destination now.
+    if (answer.known !== true || answer.operationId !== saved.operationId || answer.database !== options.to ||
+        !/^[0-9a-f]{64}$/.test(destination) || answer.namespaceId !== destination ||
+        answer.point?.bookmark !== saved.point.bookmark || answer.point?.revision !== saved.point.revision)
+      throw new Failure("restore no longer matches the requested database and bookmark");
+    if (answer.phase === "completed") break;
     if (Date.now() - started >= limit) throw new Failure(`restore is still pending; rerun this command (operation ${saved.operationId})`);
     await new Promise(done => setTimeout(done, 200));
     answer = (await call(config, "GET", `${tenantPath(tenant)}/database-restores/${saved.operationId}`)).json;
-    if (answer.known === false) answer = await submit();
   }
+  // Only the source preview carries the source file's time.
+  answer.point = saved.point;
   answer.elapsedSeconds = Number(((Date.now() - started) / 1000).toFixed(3));
   if (options.json) show(answer);
   else console.log(`database ${tenant}/${answer.database}: restored revision ${answer.point.revision}, ${new Date(Number(answer.point.writtenAtUnixMs)).toISOString()}, ${answer.elapsedSeconds}s`);
@@ -1011,6 +1022,15 @@ function formatAge(ms) {
   return remM ? `${hours}h ${remM}m` : `${hours}h`;
 }
 
+// An administrator can see this node's catalog, including first reads in
+// progress. Worker statistics may be omitted to fit the member summary.
+function catalogStatus(progress) {
+  if (progress?.coverage !== "loaded") return "";
+  const { tenants, workers } = progress;
+  const tracked = `  ${tenants} ${tenants === 1 ? "tenant" : "tenants"} tracked`;
+  return workers === undefined ? tracked : tracked + `, ${workers} Worker ${workers === 1 ? "entry" : "entries"}`;
+}
+
 async function status(args) {
   const { options, positional } = parse(args, { json: "flag" });
   if (positional.length) throw usage("status takes no arguments");
@@ -1018,28 +1038,25 @@ async function status(args) {
   const answer = (await call(config, "GET", "/v1/status")).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   const control = answer.apiserver?.version ?? {};
-  console.log(`control plane ${config.controlPlane}: coworkerd-apiserver ${control.server ?? "?"} (source ${control.source ?? "?"}), tenants revision ${answer.storage?.tenantsRevision ?? "?"}, credentials revision ${answer.storage?.credentialsRevision ?? "?"}` +
+  console.log(`control plane ${config.controlPlane}: coworkerd-apiserver ${control.server ?? "?"} (source ${control.source ?? "?"})` +
     (answer.caller?.admin ? "" : `; tenant ${answer.caller?.tenant}`));
   if (!answer.nodes.length) console.log("no node has registered");
   for (const m of answer.nodes) {
     const age = formatAge(m.summaryAgeMs);
     const ageText = age ? ` (summary ${age} old)` : "";
+    const catalog = catalogStatus(m.deployment?.progress);
     if (!m.reachable) {
       console.log(`${m.nodeId}  ${m.state}  unreachable${m.address ? ` at ${m.address}` : ""}${m.problem ? `: ${m.problem}` : ""}`);
       if (!m.version && !m.processes) continue;
       if (!m.processes) { console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}`); continue; }
       const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
-      const deployment = m.deployment ?? {};
-      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}${m.drain?.draining ? " (draining)" : ""}  ` +
-        `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}`);
+      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}${m.drain?.draining ? " (draining)" : ""}${catalog}`);
       console.log(`  processes: ${processes.join(", ") || "none"}`);
       continue;
     }
     if (!m.processes) { console.log(`${m.nodeId}  ${m.state}  coworkerd ${m.version?.server ?? "?"}${ageText}`); continue; }
     const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
-    const deployment = m.deployment ?? {};
-    console.log(`${m.nodeId}  ${m.state}${m.drain?.draining ? " (draining)" : ""}  coworkerd ${m.version?.server ?? "?"}  ` +
-      `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}${ageText}`);
+    console.log(`${m.nodeId}  ${m.state}${m.drain?.draining ? " (draining)" : ""}  coworkerd ${m.version?.server ?? "?"}${catalog}${ageText}`);
     console.log(`  processes: ${processes.join(", ") || "none"}`);
   }
 }
