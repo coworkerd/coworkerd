@@ -3,8 +3,22 @@
 #include "bucket-namespaces.h"
 #include "bucket-tenants.h"
 #include "deployment-write.h"
+#include "tenant-identity.h"
 
 namespace coworkerd::control {
+
+struct TenantRegistrationRequest {
+  TenantCreation identity;
+  state::ManifestQuotas quotas;
+  WorkerLimits defaultLimits;
+  std::optional<TenantOutbound> outbound;
+  bool privateNetwork = false;
+  std::vector<std::string> hostnames;
+};
+
+// Only the conditional creator gets a receipt. A caller must never wait
+// on another writer's position or present its manifest as a successful POST.
+using RegistrationResult = std::variant<PublishedTenant, state::CreatedTenant>;
 
 // One request (including its in-process retries) or one serial maintenance
 // pass. A fresh writer takes its own streams. Keep both streams and the
@@ -15,13 +29,23 @@ class BucketRegistry final: public BucketTenants<Objects> {
   using Record = state::NamespaceRegistration;
 public:
   BucketRegistry(BucketNamespaces<Objects>& namespaces, state::MarkerStore& markers,
-      const state::Bucket& expected, state::MemberFeatures local, uint64_t nowUnixMs, state::Manifest initial = {})
+      const state::Bucket& expected, state::MemberFeatures local, uint64_t nowUnixMs)
       : Base(namespaces.io.objects, markers, namespaces, namespaces.tenants, expected, local),
-        namespaces(namespaces), storage(namespaces.io.storage), now(nowUnixMs), initial(std::move(initial)) {
+        namespaces(namespaces), storage(namespaces.io.storage), now(nowUnixMs) {
     KJ_REQUIRE(&storage.objects == &namespaces.io.objects && &storage.markers == &markers &&
         local == storage.local && local.role == namespaces.io.role, "inconsistent tenant writer");
-    KJ_REQUIRE(this->initial.workers.empty() && this->initial.databases.empty() &&
-        this->initial.hostnames.empty(), "tenant registration requires an empty manifest");
+  }
+
+  kj::Promise<RegistrationResult> create(TenantRegistrationRequest request) {
+    namespaces.requireResolved();
+    KJ_REQUIRE(!started, "registration already started");
+    started = true;
+    fields = std::move(request);
+    auto result = co_await fields.identity.start(*this, now);
+    if (result.result != state::Creation::CREATED) co_return std::move(result);
+    KJ_REQUIRE(receipt.has_value() && receipt->change.has_value() &&
+        receipt->manifest.tenantId == result.tenantId && receipt->manifest.revision == 1, "missing first revision receipt");
+    co_return std::move(*receipt);
   }
 
   DeploymentWrite beginDeployment(std::string id, ConditionalEdit edit) {
@@ -64,7 +88,10 @@ private:
   BucketNamespaces<Objects>& namespaces;
   BucketTenantStorage<Objects>& storage;
   const uint64_t now;
-  state::Manifest initial;
+  bool started = false;
+  TenantRegistrationRequest fields;
+  std::optional<PublishedTenant> receipt;
+  state::Manifest initial{};
   std::string proposed;
   std::optional<state::ChangeKey> announcement;
   std::optional<Publication> closing;
@@ -72,11 +99,51 @@ private:
 
   bool writerHeld() const override { return storage.canWrite(); }
 
+  kj::Promise<void> checkWriter() override { return storage.checkWriter(); }
+
+  kj::Promise<state::Creation> createActive(std::string id) override {
+    if (co_await this->deleted(id)) co_return state::Creation::DELETED;
+    bool exists = false;
+    auto operation = beginDeployment(id, [&](const state::Manifest& base) {
+      // Returning an unchanged edit would still repair the winning
+      // tenant's pending hostnames. Stop before that work can start.
+      if (base.revision) {
+        exists = true;
+        failConflict("tenant already exists");
+      }
+      Revision edit{base};
+      auto& m = edit.manifest;
+      m.status = "active";
+      m.revision = 1;
+      m.createdAtUnixMs = m.updatedAtUnixMs = now;
+      m.deletion = "null";
+      fields.identity.initialize(m);
+      m.quotas = fields.quotas;
+      m.defaultLimits = fields.defaultLimits;
+      m.outbound = fields.outbound;
+      m.privateNetwork = fields.privateNetwork;
+      for (const auto& host: fields.hostnames) {
+        auto number = state::freshClaimNumber();
+        m.hostnames.emplace(host, state::HostnamePair{number, 0});
+        edit.claims.push_back({host, id, std::move(number), 0});
+      }
+      return edit;
+    });
+    try {
+      receipt.emplace(co_await operation.publish());
+    } catch (const kj::Exception&) {
+      if (exists) co_return state::Creation::ALREADY_EXISTS;
+      throw;
+    }
+    co_return state::Creation::CREATED;
+  }
+
+  // Only closing an interrupted reservation uses the empty first slot.
+  // Active registrations above can require the full claim protocol.
   kj::Promise<bool> initialManifest(std::string id, state::InitialState mode) override {
-    KJ_REQUIRE(id != "default", "system tenant requires the internal writer");
-    if (mode == state::InitialState::DELETING) initial = {};
+    KJ_REQUIRE(id != "default" && mode == state::InitialState::DELETING, "expected closing reservation");
     initial.tenantId = id;
-    initial.status = mode == state::InitialState::DELETING ? "deleting" : "active";
+    initial.status = "deleting";
     initial.revision = 1;
     initial.createdAtUnixMs = initial.updatedAtUnixMs = now;
     initial.writer = namespaces.next.writer;

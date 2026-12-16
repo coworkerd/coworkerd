@@ -192,7 +192,7 @@ private:
   // live authority, including after a suspended registration lookup.
   virtual bool writerHeld() const = 0;
 
-  kj::Promise<void> checkWriter() {
+  virtual kj::Promise<void> checkWriter() {
     auto error = co_await state::integration::check(markers, state::Access::REWRITE, local);
     KJ_REQUIRE(!error && writerHeld(), "tenant writer cannot use this bucket");
   }

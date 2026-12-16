@@ -439,9 +439,9 @@ void revisions(kj::WaitScope& wait) {
   o.lostFirst = true;
   auto result = createTenant(r.registry, "a", 30).wait(wait);
   auto head = o.revision(1);
-  check(result.result == Creation::CREATED && head.status == "active" && head.writer == notices &&
+  check(result.result == Creation::CREATED && head.status == "active" && head.writer == writer &&
       head.createdAtUnixMs == 30 && head.updatedAtUnixMs == 30 && head.computation != ComputationId{} &&
-      o.changes.at(key(ChangeKey{notices, 1})).revisions.at("a") == 1 &&
+      o.changes.at(key(ChangeKey{writer, 1})).revisions.at("a") == 1 &&
       o.count("write " + key(ManifestKey{"a", 1})) == 1 && o.data.contains(directory),
       "first revision lost its identity or publication");
 
@@ -694,13 +694,10 @@ void configuration() {
     wrong.role = MemberFeatures::TOOL;
     BucketRegistry<Objects> registry{r.names, o, o.marker, wrong, 30};
   });
-  for (auto field: {0, 1, 2}) {
-    Manifest m{};
-    if (field == 0) m.workers["worker"] = {};
-    if (field == 1) m.databases["db"] = {};
-    if (field == 2) m.hostnames["example.test"] = {};
-    refused([&] { BucketRegistry<Objects> registry{r.names, o, o.marker, o.local, 30, m}; });
-  }
+  // A caller cannot inject a complete manifest, including existing
+  // workers, databases or claim pairs, into a new registration.
+  static_assert(!std::is_constructible_v<BucketRegistry<Objects>, BucketNamespaces<Objects>&,
+      MarkerStore&, Bucket, MemberFeatures, uint64_t, Manifest>);
 }
 }  // namespace
 

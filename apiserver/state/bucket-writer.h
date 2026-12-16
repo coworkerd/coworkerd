@@ -7,6 +7,7 @@
 #include <kj/debug.h>
 
 #include <chrono>
+#include <set>
 #include <vector>
 
 namespace coworkerd::control {
@@ -60,6 +61,23 @@ public:
     co_await check();
     auto result = co_await reader.names.tenants.read(std::move(id));
     KJ_REQUIRE(!stopped, "control writer stopped during read");
+    co_return std::move(result);
+  }
+
+  kj::Promise<RegistrationResult> create(TenantRegistrationRequest request) {
+    auto stream = take();
+    std::set<std::string> seen;
+    KJ_REQUIRE(request.hostnames.size() <= request.quotas.hostnames, "hostname quota exceeded");
+    for (const auto& host: request.hostnames) {
+      KJ_REQUIRE(hostnameValid(host) && host != options.defaultHost && seen.insert(host).second,
+          "invalid initial hostname");
+    }
+    RegistrationResult result;
+    {
+      BucketRegistry<Objects> registry(stream->names, markers, expected, local, nowUnixMs());
+      result = co_await registry.create(std::move(request));
+    }
+    if (!stopped) idle.push_back(kj::mv(stream));
     co_return std::move(result);
   }
 

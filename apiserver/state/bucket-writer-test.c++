@@ -35,6 +35,134 @@ Writer::Options options(Objects& o) {
       [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }};
 }
 
+void registration(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  o.data[markerName] = encodeBucket(o.marker);
+  Writer api(o, o.marker, o.local, options(o));
+  TenantRegistrationRequest request;
+  request.identity = {"a", "East"};
+  request.quotas.secretBytes = UINT64_MAX;
+  request.defaultLimits.cpuMs = 73;
+  request.hostnames = {"shop.test"};
+  request.privateNetwork = true;
+  request.outbound = TenantOutbound{"provider/inspect", "Policy"};
+  failed(wait, api.create(request));
+  check(o.events.empty(), "registration before admission");
+  api.check().wait(wait);
+  auto reserved = key(TenantIdKey{"a", false});
+  o.data[reserved] = encodeRegistration(TenantRegistration{"a", 5});
+  o.lostFirst = true;
+  auto first = std::get<PublishedTenant>(api.create(request).wait(wait));
+  auto& m = first.manifest;
+  check(m == o.revision(1) && m == api.read("a").wait(wait) && m.note == "East" &&
+      m.status == "active" && m.quotas == request.quotas && m.defaultLimits == request.defaultLimits &&
+      m.privateNetwork && m.outbound == request.outbound && m.createdAtUnixMs == m.updatedAtUnixMs &&
+      m.createdAtUnixMs && o.count("write " + key(ManifestKey{"a", 1})) == 1 &&
+      decodeTenantRegistration(o.data.at(reserved))->createdUnixMs == 5, "lost initial tenant fields");
+  auto pair = m.hostnames.at("shop.test");
+  auto claim = key(HostnameKey{"shop.test", 1});
+  check(pair.sequence == 1 && o.data.contains(claim) && first.change == ChangeKey{m.writer, 1} &&
+      decodeCurrentHint(CurrentHint::TENANT, o.data.at(directory)) == 1, "missing registration position");
+  auto change = decodeChange(o.data.at(key(*first.change)));
+  check(change && change->revisions == Cursor{{"a", 1}} &&
+      change->claimedHostnames == request.hostnames, "incomplete initial change");
+  auto before = o.data;
+  request.identity.note = "different";
+  auto collision = std::get<CreatedTenant>(api.create(request).wait(wait));
+  check(collision.tenantId == "a" && collision.result == Creation::ALREADY_EXISTS && before == o.data,
+      "duplicate request altered a live tenant");
+  auto next = api.publish("a", update).wait(wait);
+  check(next.change == ChangeKey{m.writer, 2} && next.manifest.revision == 2, "lost initial writer position");
+
+  TenantRegistrationRequest generated;
+  generated.identity.note = "East";
+  auto other = std::get<PublishedTenant>(api.create(generated).wait(wait));
+  auto& id = other.manifest.tenantId;
+  check(validTenantId(id) && id != "default" && id != "a" && other.manifest.note == m.note &&
+      other.manifest == api.read(id).wait(wait) && other.change == ChangeKey{m.writer, 3} &&
+      o.data.contains(key(TenantIdKey{id, false})), "generated id not bound to registration");
+  auto otherChange = decodeChange(o.data.at(key(*other.change)));
+  check(otherChange && otherChange->revisions == Cursor{{id, 1}} && otherChange->claimedHostnames.empty(),
+      "returned a previous creation");
+}
+
+void registrationRace(kj::WaitScope& wait) {
+  for (int fault: {0, 1, 2, 3, 4}) {
+    Objects o(MemberFeatures::CONTROL_PLANE);
+    o.data[markerName] = encodeBucket(o.marker);
+    Writer api(o, o.marker, o.local, options(o));
+    api.check().wait(wait);
+    TenantRegistrationRequest request;
+    request.identity = {"a", "mine"};
+    const auto first = key(ManifestKey{"a", 1});
+    if (fault == 0) {
+      o.beforeCreate = [&](auto k) {
+        if (k != first) return;
+        seed(o, "a");
+        auto winner = o.revision(1);
+        winner.hostnames["pending.test"] = {freshClaimNumber(), 1};
+        o.seed(winner);
+      };
+      auto result = std::get<CreatedTenant>(api.create(request).wait(wait));
+      check(result.result == Creation::ALREADY_EXISTS && !o.revision(1).note &&
+          !o.data.contains(key(ManifestKey{"a", 2})) && !o.data.contains(directory) &&
+          !o.data.contains(key(HostnameKey{"pending.test", 1})), "repaired or edited a competing create");
+    } else if (fault == 1) {
+      o.data[dead] = encodeDeletion(TenantDeletion{"a", 10});
+      auto result = std::get<CreatedTenant>(api.create(request).wait(wait));
+      check(result.result == Creation::DELETED && !o.data.contains(first), "revived deleted id");
+    } else if (fault == 2) {
+      o.afterPut = [&](auto name) { if (name == directory) o.writerAllowed = false; };
+      auto error = failed(wait, api.create(request));
+      auto attempted = tenantWriteAttempt(error);
+      auto writer = o.revision(1).writer;
+      check(isWriteOutcomeUnknown(error) && attempted && attempted->tenantId == "a" &&
+          attempted->revision == 1 && !o.data.contains(key(ChangeKey{writer, 1})), "lost initial attempt identity");
+      o.writerAllowed = true;
+      o.afterPut = {};
+      auto next = api.publish("a", update).wait(wait);
+      check(next.change && next.change->writer != writer && next.change->sequence == 1,
+          "reused interrupted registration stream");
+    } else if (fault == 3) {
+      o.data[markerName] = encodeBucket(newBucket(integration::FORMAT));
+      failed(wait, api.create(request));
+      check(api.isStopped() && !o.data.contains(key(TenantIdKey{"a", false})), "resumed after bucket switch");
+    } else {
+      auto gate = kj::newPromiseAndFulfiller<void>();
+      o.publishing = &gate.promise;
+      auto pending = api.create(request);
+      check(!pending.poll(wait) && !o.publishing && o.data.contains(directory), "early registration receipt");
+      auto original = o.revision(1);
+      auto later = api.publish("a", update).wait(wait);
+      gate.fulfiller->fulfill();
+      auto result = std::get<PublishedTenant>(pending.wait(wait));
+      check(result.manifest == original && result.change == ChangeKey{original.writer, 1} &&
+          later.change && later.change->writer != original.writer && later.manifest.revision == 2,
+          "registration returned a later edit");
+    }
+  }
+}
+
+void refusedRegistration(kj::WaitScope& wait) {
+  Objects o(MemberFeatures::CONTROL_PLANE);
+  o.data[markerName] = encodeBucket(o.marker);
+  Writer api(o, o.marker, o.local, options(o));
+  api.check().wait(wait);
+  auto before = o.data;
+  TenantRegistrationRequest request;
+  request.identity.id = "default";
+  check(std::get<CreatedTenant>(api.create(request).wait(wait)).result == Creation::INVALID_ID,
+      "created system tenant");
+  request.identity.id = "a";
+  for (auto hosts: std::vector<std::vector<std::string>>{
+      {"bad host"}, {"entry.test"}, {"shop.test", "shop.test"}, {"one.test", "two.test"}}) {
+    request.hostnames = hosts;
+    request.quotas.hostnames = hosts.front() == "one.test" ? 1 : 2;
+    failed(wait, api.create(request));
+    check(before == o.data, "invalid hostname or quota reserved a tenant");
+  }
+}
+
 void sequence(kj::WaitScope& wait) {
   Objects o(MemberFeatures::CONTROL_PLANE);
   seed(o, "a");
@@ -248,6 +376,9 @@ void admission(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  registration(wait);
+  registrationRace(wait);
+  refusedRegistration(wait);
   sequence(wait);
   claim(wait);
   overlap(wait);
