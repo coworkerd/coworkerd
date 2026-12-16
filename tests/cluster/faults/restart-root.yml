@@ -1,0 +1,24 @@
+services:
+  restart-observer:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    command: ["node", "/observer.mjs"]
+    volumes:
+      - type: bind
+        source: ../tests/cluster/faults/restart-root-observer.mjs
+        target: /observer.mjs
+        read_only: true
+        bind: {create_host_path: false}
+  node-1:
+    depends_on:
+      restart-observer:
+        condition: service_started
+  node-2:
+    depends_on:
+      restart-observer:
+        condition: service_started
+  node-3:
+    depends_on:
+      restart-observer:
+        condition: service_started
