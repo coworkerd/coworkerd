@@ -136,6 +136,24 @@ public:
     co_return std::move(result);
   }
 
+  // A staged version can already be listed even though its original
+  // publication was interrupted. Validate the request on the winning
+  // base and keep the bytes for repair only if that base is unchanged.
+  kj::Promise<PublishedTenant> stageVersion(std::string id, Edit build) {
+    std::vector<state::CodeObject> content;
+    auto result = co_await publish(id, [&](const state::Manifest& base) -> std::optional<Revision> {
+      auto edit = build(base);
+      if (edit.manifest != base) return edit;
+      content = std::move(edit.content);
+      return {};
+    });
+    if (!result.change) {
+      co_await stageContent(id, content);
+      co_await announceVersion(result);
+    }
+    co_return std::move(result);
+  }
+
   using Trial = std::function<kj::Promise<void>(const state::Manifest&, const state::Manifest&)>;
 
   // The trial reads immutable content by its tenant keys. Only the exact
@@ -158,10 +176,7 @@ public:
       KJ_REQUIRE(target != edit.workers.end() && target->second.active.has_value() &&
           edit.revision == base->revision && edit.computation == base->computation &&
           edit.outbound == base->outbound, "invalid activation proposal");
-      for (const auto& object: proposed.content)
-        KJ_REQUIRE(object.key.tenantId == id && state::verifyContent(object), "invalid activation content");
-      for (auto& object: proposed.content) co_await storage.upload(std::move(object));
-      proposed.content.clear();
+      co_await stageContent(id, proposed.content);
       co_await storage.checkWriter();
       co_await trial(*base, edit);
       // TenantStore will verify the entire graph and recheck new references
@@ -170,7 +185,11 @@ public:
         if (current != *base || edit == current) return {};
         return proposed;
       });
-      if (result.change || result.manifest == *base) co_return result;
+      if (result.change) co_return result;
+      if (result.manifest == *base) {
+        co_await announceVersion(result);
+        co_return result;
+      }
     }
     failConflict("tenant changed during activation");
   }
@@ -214,6 +233,7 @@ private:
       claims.bind(names.tenants);
     }
     state::PagedChangeStore changes;
+    state::ChangeWriter confirmations{changes};
     BucketClaims<Objects> claims;
     BucketNamespaces<Objects> names;
   };
@@ -221,6 +241,30 @@ private:
   // or many simultaneous reads cannot allocate new publication streams.
   Stream reader{*this};
   std::vector<kj::Own<Stream>> idle;
+
+  kj::Promise<void> stageContent(const std::string& id, std::vector<state::CodeObject>& content) {
+    for (const auto& object: content)
+      KJ_REQUIRE(object.key.tenantId == id && state::verifyContent(object), "invalid deployment content");
+    for (auto& object: content) co_await storage.upload(std::move(object));
+    content.clear();
+  }
+
+  // A new request that found the exact version may be finishing another
+  // writer's work. Recheck after staging. Use our own position and discard
+  // the stream if interrupted. No manifest create was attempted here.
+  kj::Promise<void> announceVersion(PublishedTenant& result) {
+    auto stream = take();
+    const auto& id = result.manifest.tenantId;
+    auto current = co_await read(id);
+    if (!current || *current != result.manifest) failConflict("tenant changed during version repair");
+    state::ManifestKey hint{id, current->revision};
+    co_await storage.publishCurrent(hint);
+    // BucketChanges checks writer admission again on the conditional create.
+    state::Change change;
+    change.revisions.emplace(id, current->revision);
+    result.change = co_await stream->confirmations.append(std::move(change));
+    if (!stopped) idle.push_back(kj::mv(stream));
+  }
 
   void requireReady() const {
     KJ_REQUIRE(ready && !stopped, "control bucket is not active");
