@@ -880,9 +880,12 @@ void processExit(kj::AsyncIoContext& io) {
 void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
   auto& wait = io.waitScope;
   auto& timer = io.provider->getTimer();
+  DurableLog::ObjectIdentity object{scope.namespaceId, std::string(64, 'f'), "blue", 1, 1, scope.number};
+  auto unbound = port.reserveObject(object, 1, "slot", 3, "v").wait(wait);
+  KJ_REQUIRE(!unbound.ready && unbound.status == 503 && unbound.code == "STORAGE_UNAVAILABLE");
+  KJ_REQUIRE(!port.authorizeSocketOpen(object, 3, 1).wait(wait));
   auto channel = writerChannels(port);
   KJ_REQUIRE(kj::runCatchingExceptions([&] { writerChannels(port); }) != kj::none);
-  DurableLog::ObjectIdentity object{scope.namespaceId, std::string(64, 'f'), "blue", 1, 1, scope.number};
   for (uint64_t generation: {3, 4, 5}) {
     auto name = "slot-" + std::to_string(generation);
     auto previous = "slot-" + std::to_string(generation - 1);
@@ -908,6 +911,8 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
     auto place = [&] { return port.reserveObject(object, 1, "slot", generation, "v").wait(wait); };
     auto pending = place();
     KJ_REQUIRE(!pending.ready && pending.notReady && !pending.channelMissing);
+    auto stale = port.reserveObject(object, 2, "slot", generation, "v").wait(wait);
+    KJ_REQUIRE(!stale.ready && stale.code == "DO_SHARD_EPOCH_MISMATCH");
     // A late exit or drain for the preceding registration cannot close this one.
     channel.ended(previous).wait(wait);
     channel.drain(previous).wait(wait);
@@ -935,7 +940,8 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
       KJ_REQUIRE(place().channelMissing);
       channel.ended(previous).wait(wait);
       KJ_REQUIRE(!drained.poll(wait));
-      channel.ended(name).wait(wait);
+      // The exit must complete even when the caller drops its answer.
+      { auto ended = channel.ended(name); }
       timer.timeoutAfter(kj::SECONDS, kj::mv(drained)).wait(wait);
     }
     KJ_REQUIRE(place().channelMissing);
@@ -947,6 +953,17 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
     KJ_REQUIRE(place().channelMissing);
     KJ_REQUIRE(!timer.timeoutAfter(kj::SECONDS, recycled->tryRead(reply, 1, sizeof(reply))).wait(wait));
   }
+
+  // Stop behind an exit in the same mailbox. A broken channel keeps its
+  // drain pending until the exit has settled the reader.
+  int fd[2];
+  KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+  channel.launch("slot-6", 6, 123, kj::OwnFd(fd[0]));
+  { kj::OwnFd exited(fd[1]); }
+  auto ended = channel.ended("slot-6");
+  auto stopping = port.stop(0);
+  KJ_REQUIRE(timer.timeoutAfter(kj::SECONDS, kj::mv(stopping)).wait(wait));
+  ended.wait(wait);
 }
 
 void sessionDemand(kj::WaitScope& wait, const state::Bucket& bucket) {
@@ -2764,7 +2781,8 @@ void nodePortTest(std::string_view mode) {
   if (mode == "data-port") activeRootTest();
   const bool remote = mode == "data-port-remote";
   const bool autonomous = mode == "data-port-recover";
-  bool bucket = mode != "data-port";
+  const bool boundary = mode == "object-boundary";
+  bool bucket = mode != "data-port" && !boundary;
   bool race = mode == "data-port-race";
   bool loss = mode == "data-port-contest" || mode == "data-port-void";
   bool rotate = mode == "data-port-switch" || loss;
@@ -2804,15 +2822,17 @@ void nodePortTest(std::string_view mode) {
     config.secretKey = line();
   } else {
     config.backend = "directory";
-    processHello(wait);
-    processExit(io);
-    partnerDiskTest(io, std::filesystem::path(root) / "peer");
+    if (!boundary) {
+      processHello(wait);
+      processExit(io);
+      partnerDiskTest(io, std::filesystem::path(root) / "peer");
+    }
     config.directory = std::filesystem::path(root) / "objects";
     config.endpoint = "unused";
   }
   ObjectStore objects(config, network, timer);
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
-  if (!bucket) {
+  if (!bucket && !boundary) {
     sessionDemand(wait, expected);
     facetDispatch();
     writerQuotas();
@@ -2820,8 +2840,8 @@ void nodePortTest(std::string_view mode) {
     databaseReadmission(wait);
     restoreAdmission(wait);
     idleShardListing(wait);
+    probe::writerTimeouts(io, objects, expected);
   }
-  if (!bucket) probe::writerTimeouts(io, objects, expected);
   Reader namespaces;
   Catalog catalog;
   auto registry = std::make_shared<NamespaceRevocations>();
@@ -2963,7 +2983,7 @@ void nodePortTest(std::string_view mode) {
   Database removedFacet{published.object, 9};
   std::optional<Handover> proof;
   std::filesystem::path covered;
-  if (!bucket) {
+  if (!bucket && !boundary) {
     idleDiscard(io, std::filesystem::path(root) / "unattended", config, expected, membership, lease, alarms, recovery);
     // A crash after a durable partner trim can leave the old record.
     // The port must reconcile it on its worker before the first grant.
@@ -3024,7 +3044,10 @@ void nodePortTest(std::string_view mode) {
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
   refused(shards.dataGrant(scope), wait);
   port.start(1).wait(wait);
-  if (!bucket) processRegistration(port, io);
+  if (boundary) {
+    processRegistration(port, io);
+    return;
+  }
   KJ_REQUIRE(reads == 2 && std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
   KJ_REQUIRE(bucket || !std::filesystem::exists(covered), "unreconciled partner startup");
   refused(shards.dataGrant({scope.namespaceId, 1024}), wait);

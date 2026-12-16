@@ -178,7 +178,7 @@ public:
     ObjectHold hold;
     bool needsRoot = false;
   };
-  // The check and the registration of one request for this generation of a process (DurableLog::reserveObject).
+  // Reserve one request against the registered writer for this generation.
   kj::Promise<ObjectReservation> reserveObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       std::string processId, uint64_t generation, std::string definition);
   // Keeps the object with the process that serves one of its WebSockets, until it is dropped.
@@ -193,7 +193,7 @@ public:
   // While the catalog that was set before the question does not name them as active, nothing more is written there.
   kj::Promise<std::vector<std::string>> closeNamespaces(std::vector<std::string> namespaces);
 
-  // ---- The durable processes (DurableLog) ----
+  // ---- The durable processes ----
   // The end of the process may be made known when this is answered, and not before.
   kj::Promise<void> processEnded(const std::string& processId);
   kj::Promise<void> drainChannel(const std::string& processId);
@@ -282,8 +282,6 @@ private:
   const bool logEnabled;
   const std::shared_ptr<NodeLease> dataLease;
   std::shared_ptr<data::NodeControl> dataControl;
-  kj::Promise<ObjectReservation> reserveRegistered(DurableLog::ObjectIdentity, uint64_t epoch,
-      std::string processId, uint64_t generation, std::string definition);
   bool writerChannels = false;
   bool started = false;
   kj::Timer& timer;
@@ -334,14 +332,13 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> restoreOwners(data::SessionStart start);
   void bindSessions(data::SessionStart start);
   kj::Promise<void> stop();
-  kj::Promise<void> processEnded(const std::string& processId, bool registered);
+  kj::Promise<void> processEnded(const std::string& processId);
 
   const std::string nodeId;
   Shared& shared;
   kj::Timer& timer;
   // What the control loop holds, by the number that it has there. The log goes before them, and then they end without it.
   uint64_t lastObjectHold = 0;
-  std::map<uint64_t, DurableLog::ObjectHold> objectHolds;
   std::map<uint64_t, kj::Own<void>> connectionHolds;   // numbered by the control loop
   // The sessions with the peers, with the control loop's part of their handshakes. The log uses them, and they use
   // the log: they are made before it with a reference that they use only later, and they end after it.
