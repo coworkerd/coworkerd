@@ -12,6 +12,35 @@ inline bool matchesObjectCaller(const catalog::WorkerSource& source, const Versi
   return caller == source.loaderPin() && stored != pins.end() && stored->second == source.bound().pin;
 }
 
+// ObjectInvocation has no version table. Select the owner's active pins
+// from one installed revision, including the services its Worker binds.
+// The catalog still admits the closure, limits, secrets and outbound policy.
+inline SharedVersionPins forwardedRootPins(const catalog::RuntimeConsumers& runtime,
+    const catalog::NamespaceOwner& owner, const std::string& workerId, const std::string& className) {
+  if (!owner.version || owner.worker != workerId || owner.classOrDatabase != className) return {};
+  const auto& view = owner.tenant->manifest;
+  auto ticket = runtime.current(view.tenantId);
+  if (!ticket || ticket->revision != runtime.retain(owner.tenant)) return {};
+  auto pins = std::make_shared<VersionPins>();
+  std::vector<std::string> pending{workerId};
+  while (!pending.empty()) {
+    auto id = std::move(pending.back());
+    pending.pop_back();
+    if (pins->contains(id)) continue;
+    if (pins->size() >= MAX_DEPLOYMENT_CLOSURE || tenantOf(id) != view.tenantId) return {};
+    auto name = workerNameOf(id);
+    auto worker = view.workers.find(name);
+    if (worker == view.workers.end() || !worker->second.active) return {};
+    auto version = ticket->revision->version(name, worker->second.active->versionId);
+    if (!version) return {};
+    pins->emplace(id, versionPin(*version));
+    for (const auto& edge: version->bindings)
+      if (!edge.assets) pending.push_back(edge.workerId);
+  }
+  if (pins->at(workerId) != *owner.version) return {};
+  return pins;
+}
+
 // A local namespace binding names the caller's own class. A pinned
 // caller can outlive activation, so check the installed view before
 // routing and again when handing the reservation to the child.
