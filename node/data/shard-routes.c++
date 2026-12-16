@@ -61,7 +61,13 @@ private:
   std::shared_ptr<const uint8_t> session = std::make_shared<const uint8_t>();
   // A cancelled or unanswered PUT may still win. A new lease may
   // discover it too, but cannot adopt the old membership's proposal.
-  std::map<Key, data::TermRecord> unresolved;
+  struct Dispatched {
+    data::TermRecord proposal;
+    // Only a partnered return uses ordinary acquisition on the original
+    // directory. Keep its receipt identity across a lost PUT or OPEN reply.
+    std::optional<state::NodeRegistration> original;
+  };
+  std::map<Key, Dispatched> unresolved;
 
   // OwnerRestart borrows the grant and membership reader. The route
   // waiter may disappear at any await, including after sending the PUT.
@@ -191,12 +197,12 @@ private:
     KJ_REQUIRE(live());
     auto pendingPut = unresolved.find(key);
     if (pendingPut != unresolved.end()) {
-      KJ_REQUIRE(latest.has_value() && latest->number >= pendingPut->second.number, "unanswered term create");
-      if (latest->number > pendingPut->second.number || latest->owner != self ||
-          latest->instance != instance) {
+      auto& sent = pendingPut->second.proposal;
+      KJ_REQUIRE(latest.has_value() && latest->number >= sent.number, "unanswered term create");
+      if (latest->number > sent.number || latest->owner != self || latest->instance != instance) {
         unresolved.erase(pendingPut);
       } else {
-        KJ_REQUIRE(*latest == pendingPut->second, "different local proposal");
+        KJ_REQUIRE(*latest == sent, "different local proposal");
       }
     }
 
@@ -212,14 +218,16 @@ private:
     KJ_REQUIRE(live() && !ordered.empty() && ordered.size() <= UINT32_MAX);
     bool retry = latest && !released && latest->owner == self;
     bool restart = false;
+    std::optional<state::NodeRegistration> originalOwner;
     data::TermRecord proposal;
     if (retry) {
       // Re-read the actual winning bytes, including the original nonce
       // and partner policy. Neither a join nor a retry changes them.
       auto found = unresolved.find(key);
-      KJ_REQUIRE(found != unresolved.end() && found->second == *latest &&
-          latest->instance == instance && latest->reason != "restart" && start != data::Start::VOID,
-          "unrelated or closed local term");
+      KJ_REQUIRE(found != unresolved.end() && found->second.proposal == *latest &&
+          latest->instance == instance && start != data::Start::VOID, "unrelated or closed local term");
+      originalOwner = found->second.original;
+      KJ_REQUIRE(latest->reason != "restart" || originalOwner, "missing returning holder");
       proposal = *latest;
     } else {
       auto selected = ordered.front();
@@ -232,12 +240,13 @@ private:
             co_return forward({previous.nodeId, *active}, destination);
           }
           if (*active != self.nodeEpoch || previous.nodeEpoch >= self.nodeEpoch ||
-              start != data::Start::OPEN || !latest->partners.empty() ||
-              !inputs.directory || !inputs.departure ||
+              start != data::Start::OPEN || !inputs.directory || !inputs.departure ||
               (control->restoredAt.expired() && (!control->priorWriters.contains(key) ||
                   *control->priorWriters.at(key) != *latest)))
             co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "owner recovery is pending");
           restart = true;
+          if (!latest->partners.empty())
+            originalOwner = state::NodeRegistration{previous.nodeId, latest->instance, previous.nodeEpoch};
           selected = self;
         } else {
           std::vector<std::string> ids;
@@ -256,19 +265,32 @@ private:
           latest ? std::optional(latest->owner) : std::nullopt, previous,
           data::choosePartners(ordered, self.nodeId, {}, policy.partners), policy.confirmations};
     }
+    if (originalOwner) {
+      // Recheck both receipts even when OPEN already exists. takeOver
+      // checks the latest term, release and partner answers. No local
+      // upload proof or cached writer can stand in for that round.
+      state::NodeRegistration current{self.nodeId, instance, self.nodeEpoch};
+      auto& directory = inputs.directory;
+      KJ_REQUIRE(bool(directory) && inputs.departure && !control->restoredAt.expired(),
+          "missing partnered startup inventory");
+      KJ_REQUIRE(co_await directory->newest(self.nodeId) == current, "obsolete returning registration");
+      KJ_REQUIRE(!(co_await directory->retired(self.nodeId)), "retired returning owner");
+      KJ_REQUIRE(directory->boundNodeId() == self.nodeId && directory->recorded(*originalOwner) &&
+          directory->recorded(current) && live() && grant->live(), "unverified partnered return");
+    }
     claim.selection = std::move(ordered);
-    claim.sending = [this, key](const data::TermRecord& proposal, bool sending) {
+    claim.sending = [this, key, originalOwner](const data::TermRecord& proposal, bool sending) {
       if (sending) {
-        auto [it, fresh] = unresolved.emplace(key, proposal);
-        KJ_REQUIRE(fresh || (returning.contains(key) && it->second == proposal),
+        auto [it, fresh] = unresolved.emplace(key, Dispatched{proposal, originalOwner});
+        KJ_REQUIRE(fresh || (returning.contains(key) && it->second.proposal == proposal),
             "concurrent term create");
-      } else if (auto it = unresolved.find(key); it != unresolved.end() && it->second == proposal) {
+      } else if (auto it = unresolved.find(key); it != unresolved.end() && it->second.proposal == proposal) {
         unresolved.erase(it);
       }
     };
     data::NodeFinish finish{service.timer, inputs.finishTimeout,
       [control](const std::string& id) { return control->port.dataPeer(id); }};
-    if (restart) {
+    if (restart && !originalOwner) {
       // During a live epoch change the old budget and writers survive.
       // Settle the original LOG slots before freezing the file inventory.
       data::OwnerRestart::Work work;
