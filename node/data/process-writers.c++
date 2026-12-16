@@ -274,10 +274,11 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     for (auto& [id, slot]: process.opens) askClose(*slot);
   }
 
-  void askClose(Slot& slot) {
-    if (slot.route.facet || !slot.receiver.get() || !asked.insert(slot.open).second) return;
+  void askClose(Slot& slot, bool codeUpdated = false) {
+    if (slot.route.facet || !slot.receiver.get()) return;
+    if (!asked.insert(slot.open).second && !codeUpdated) return;
     Output request;
-    request.byte(6);  // MSG_CLOSE_ASKED
+    request.byte(codeUpdated ? 8 : 6);  // MSG_CLOSE_FOR_CODE_UPDATE or MSG_CLOSE_ASKED
     request.id(slot.open);
     tasks.add(send(nullptr, std::move(request.bytes)));
   }
@@ -551,12 +552,12 @@ bool ProcessWriters::attached(const WriterRoute& route, uint64_t openId) const {
       slot.image.writerCurrent();
 }
 
-bool ProcessWriters::close(const WriterRoute& route) {
+bool ProcessWriters::close(const WriterRoute& route, bool codeUpdated) {
   if (!ready() || failed() || !running || running->ended) return false;
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
   KJ_REQUIRE(slot.route == route);
   if (slot.closed || !slot.binding) return true;
-  running->askClose(slot);
+  running->askClose(slot, codeUpdated);
   return false;
 }
 

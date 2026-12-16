@@ -1414,7 +1414,14 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   auto attached = grant.writerAttached(db, term);
   KJ_REQUIRE(!attached.poll(wait), "slot installation reported a child open");
   place = reserve(object, 7, "v2");
-  KJ_REQUIRE(place.ready && reserve(object).generationMustClose);
+  auto drain = reserve(object);
+  KJ_REQUIRE(place.ready && !drain.ready && drain.status == 503 &&
+      drain.code == "DO_VERSION_DRAINING" && !drain.generationMustClose);
+  // Neither request reached the child. The next reservation can still
+  // use this generation, with no delayed close from the abandoned hold.
+  place.hold.neverSent();
+  place = reserve(object, 7, "v2");
+  KJ_REQUIRE(place.ready);
   // A stale identity cannot request closure of the current generation
   // by naming an older code version. Reject it before checking code.
   for (auto change: {0, 1, 2, 3}) {

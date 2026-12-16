@@ -72,7 +72,9 @@ public:
   bool unconfirmed(const WriterRoute&) const;
   bool attached(const WriterRoute&, uint64_t openId) const;
   // Ask just this root to close. A broken channel needs process exit.
-  bool close(const WriterRoute&);
+  // The code update notice can follow an ordinary close request on
+  // the same open when its version drain deadline expires.
+  bool close(const WriterRoute&, bool codeUpdated = false);
   bool ready() const { return negotiated && !stopped; }
   void disconnect() noexcept;
   // Rotation refuses new selections and asks attached roots to close.

@@ -136,6 +136,8 @@ struct WriterHost::Writer final: OwnerIO {
   kj::ForkedPromise<void> attached = kj::mv(handshake.promise).fork();
   std::weak_ptr<Process> child;
   std::optional<std::string> definition;
+  std::optional<kj::TimePoint> definitionDeadline;
+  kj::Promise<void> definitionDrain = nullptr;
   size_t requests = 0;
   bool dispatched = false, closing = false;
   // The relay token cannot keep a dead process alive. Socket control
@@ -177,6 +179,36 @@ struct WriterHost::Writer final: OwnerIO {
   bool leased() const {
     return opening->owns() && host.log.holdsDataEpoch(opening->start.local.nodeEpoch);
   }
+  // The previous request can still be preparing SQLite. Wait for its
+  // exact ATTACH, without extending the original drain deadline.
+  kj::Promise<void> closeDefinition(kj::TimePoint deadline) {
+    co_await attached.addBranch();
+    auto close = [this](bool update) {
+      auto process = child.lock();
+      if (!process || process->ending || !leased() ||
+          !process->connection->available(opening->route())) return true;
+      return process->connection->close(opening->route(), update);
+    };
+    if (host.timer.now() < deadline) {
+      if (close(false)) co_return;
+      co_await host.timer.atTime(deadline);
+    }
+    close(true);
+  }
+
+  DurableLog::ObjectReady drainingDefinition(bool closed) {
+    auto& config = host.log.settings.config;
+    if (!definitionDeadline) {
+      definitionDeadline = host.timer.now() + config.versionDrainTimeoutMs * kj::MILLISECONDS;
+      definitionDrain = closeDefinition(*definitionDeadline).eagerlyEvaluate(
+          [this](kj::Exception&& e) { host.log.taskFailed(kj::mv(e)); });
+    }
+    DurableLog::ObjectReady result{false, 503, "DO_VERSION_DRAINING", "the previous Durable Object definition is draining"};
+    result.generationMustClose = !closed &&
+        host.timer.now() >= *definitionDeadline + config.confirmTimeoutMs * kj::MILLISECONDS;
+    return result;
+  }
+
   bool matches(const DurableLog::ObjectIdentity& object) const {
     return object.dataEpoch == opening->process.dataEpoch &&
         object.shard == opening->winner.shard.number && object.shardEpoch == opening->winner.number &&
@@ -675,7 +707,12 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   if (!writer.matches(object) || !writer.leased()) return stale();
   if (!child.connection->available(opening.route())) {
     refusal.reason = "the selected writer binding is closed";
-    if (!writer.accepting() || writer.requests || writer.relays.use_count() != 1) return refusal;
+    if (!writer.accepting()) return refusal;
+    if (writer.requests || writer.relays.use_count() != 1) {
+      if (writer.definitionDeadline || (writer.definition && *writer.definition != definition))
+        return writer.drainingDefinition(true);
+      return refusal;
+    }
     if (child.connection->detachClosed(opening.route())) {
       // SQLite closed this root while the child was idle. Release
       // only its association, then take the normal drain and verified
@@ -697,11 +734,8 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
     return refusal;
   }
   if (!writer.accepting()) return stale();
-  if (writer.definition && *writer.definition != definition) {
-    refusal.reason = "the selected writer definition changed";
-    refusal.generationMustClose = true;
-    return refusal;
-  }
+  if (writer.definitionDeadline || (writer.definition && *writer.definition != definition))
+    return writer.drainingDefinition(false);
   writer.definition = std::move(definition);
   KJ_REQUIRE(requests.emplace(hold, Request{found->second, std::move(key)}).second);
   ++child.requests;
@@ -716,7 +750,8 @@ WriterHost::Writer* WriterHost::socketWriter(const DurableLog::ObjectIdentity& o
   auto child = writer.child.lock();
   if (!child || child->ending || child->draining || child->generation != generation ||
       !child->connection->ready() || child->connection->failed() || writer.installing ||
-      (!writer.requests && !writer.dispatched) || !writer.accepting() || !writer.matches(object))
+      writer.definitionDeadline || (!writer.requests && !writer.dispatched) ||
+      !writer.accepting() || !writer.matches(object))
     return nullptr;
   return &writer;
 }
@@ -777,7 +812,11 @@ void WriterHost::release(uint64_t hold, bool sent) {
     auto& writer = *it->second;
     --writer.requests;
     writer.dispatched |= sent;
-    if (!writer.requests && !writer.dispatched) writer.definition.reset();
+    if (!writer.requests && !writer.dispatched) {
+      writer.definition.reset();
+      writer.definitionDrain = nullptr;
+      writer.definitionDeadline.reset();
+    }
   }
   --request.child->requests;
   request.child->check();
