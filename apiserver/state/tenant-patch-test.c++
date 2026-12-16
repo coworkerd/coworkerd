@@ -41,10 +41,22 @@ void accepted(kj::WaitScope& wait) {
   Service s(wait);
   auto& o = s.o;
   auto base = o.revision(1);
+  auto hint = key(HostnameKey{"keep.test", {}});
+  o.data.erase(hint);
   auto before = o.data;
   auto same = s.patch(wait, R"({"hostnames":["old.test","keep.test"],"egress":{}})");
-  check(same.status == 200 && same.body.ends_with(R"("revision":"1","change":null})") && o.data == before,
-      "unchanged patch published a revision");
+  check(same.status == 200 && same.body.ends_with(R"("revision":"1","change":null})") &&
+      o.revision(1) == base && !o.data.contains(key(ManifestKey{"a", 2})) &&
+      decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(hint)) == base.hostnames.at("keep.test").sequence,
+      "unchanged patch lost the hint or replaced the pair");
+  std::set<std::string> refreshed;
+  for (const auto& [name, bytes]: o.data) {
+    if (!name.starts_with(changesPrefix()) || before.contains(name)) continue;
+    auto change = decodeChange(bytes);
+    check(change && change->revisions.empty(), "unchanged patch published a revision");
+    refreshed.insert(change->claimedHostnames.begin(), change->claimedHostnames.end());
+  }
+  check(refreshed == std::set<std::string>{"keep.test", "old.test"}, "missing fresh claim notice");
   auto result = s.patch(wait, R"({"hostnames":["keep.test","new.test"],"quot\u0061s":{"secretBytes":9007199254740993}})");
   check(result.status == 200, "tenant patch failed");
   auto m = o.revision(2);
@@ -145,6 +157,68 @@ void race(kj::WaitScope& wait) {
   }
 }
 
+void interruptedClaim(kj::WaitScope& wait) {
+  Service s(wait);
+  auto& o = s.o;
+  const auto claim = key(HostnameKey{"shop.test", 1});
+  const auto hint = key(HostnameKey{"shop.test", {}});
+  const auto body = R"({"hostnames":["shop.test"]})";
+  o.afterCreate = [&](auto name) {
+    if (name == claim) o.writerAllowed = false;
+  };
+  auto pending = s.patch(wait, body);
+  check(pending.status == 503 && o.data.contains(claim) && !o.data.contains(hint), "claim did not stop before hint");
+  auto base = o.revision(2);
+  auto before = o.data;
+  o.writerAllowed = true;
+  auto repeated = s.patch(wait, body);
+  check(repeated.status == 200 && o.revision(2) == base && !o.data.contains(key(ManifestKey{"a", 3})) &&
+      o.count("write " + claim) == 1 && decodeCurrentHint(CurrentHint::HOSTNAME, o.data.at(hint)) == 1,
+      "repeated claim did not repair its original hint");
+  for (const auto& [name, bytes]: o.data) {
+    if (!name.starts_with(changesPrefix()) || before.contains(name)) continue;
+    auto notice = decodeChange(bytes);
+    if (notice && notice->claimedHostnames == std::vector<std::string>{"shop.test"}) return;
+  }
+  throw std::runtime_error("missing repeated claim announcement");
+}
+
+void activationRace(kj::WaitScope& wait) {
+  for (int activation: {0, 2, 3}) {
+    Service s(wait);
+    auto& o = s.o;
+    VersionDefinition target;
+    target.versionId = "v";
+    target.compatibilityDate = "2025-01-01";
+    target.mainModule = "main.js";
+    target.contentHash = std::string(64, 'c');
+    target.secrets.push_back("zone");
+    auto code = definition("a", "policy", target);
+    o.data[key(code.key)] = code.bytes;
+    o.beforeCreate = [&](const auto& name) {
+      if (name != key(ManifestKey{"a", 2}) && name != key(ManifestKey{"a", 3})) return;
+      auto m = o.revision(name == key(ManifestKey{"a", 2}) ? 1 : 2);
+      ++m.revision;
+      m.writer = writer;
+      m.quotas.workers += m.revision;
+      if (m.revision == activation) {
+        auto& w = m.workers["policy"];
+        w.versions["v"] = {code.key.hash, m.revision};
+        w.active = ManifestPointer{"v", code.key.hash};
+      }
+      o.seed(m);
+    };
+    auto result = s.patch(wait, R"({"outbound":{"worker":"a/policy","params":{"zone":1}}})");
+    if (activation) {
+      check(result.status == 409 && !o.data.contains(key(ManifestKey{"a", uint64_t(activation + 1)})) &&
+          o.count("get " + key(code.key)) == 1, "ignored concurrent policy activation");
+    } else {
+      check(result.status == 200 && o.revision(4).quotas.workers == 82 &&
+          o.revision(4).outbound->worker == "a/policy", "lost successive winners");
+    }
+  }
+}
+
 void policy(kj::WaitScope& wait) {
   Service s(wait);
   auto& o = s.o;
@@ -186,6 +260,8 @@ int main() try {
   accepted(wait);
   refused(wait);
   race(wait);
+  interruptedClaim(wait);
+  activationRace(wait);
   policy(wait);
   return 0;
 } catch (const kj::Exception& e) {
