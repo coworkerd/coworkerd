@@ -4,7 +4,7 @@
 #include "commit-publication.h"
 #include "object-size.h"
 
-#include <chrono>
+#include <kj/time.h>
 #include <memory>
 
 namespace coworkerd::data {
@@ -20,14 +20,19 @@ struct KernelWrite {
   Database database;
   WriteAttempt attempt;
   uint32_t pageSize, previousPageCount, finalPageCount, firstFrame, frameCount;
+  // Follow the original grant through settlement, recovery and batched
+  // delivery. A later live alarm report belongs to no particular commit.
+  std::optional<uint64_t> alarmDueUnixMs = std::nullopt;
 
   template <class Proposal>
   static KernelWrite from(const Proposal& p) {
     auto& db = p.database;
-    return {{{std::string(db.namespaceId.begin(), db.namespaceId.size()),
+    KernelWrite offer{{{std::string(db.namespaceId.begin(), db.namespaceId.size()),
         std::string(db.objectId.begin(), db.objectId.size())}, db.number},
         {p.attempt.open, p.attempt.sequence}, p.pageSize, p.previousPageCount, p.finalPageCount,
         p.firstFrame, p.frameCount};
+    KJ_IF_SOME(due, p.alarmDueUnixMs) offer.alarmDueUnixMs = due;
+    return offer;
   }
   uint64_t bytes() const { return uint64_t{frameCount} * (uint64_t{pageSize} + 24); }
 };
@@ -39,6 +44,8 @@ struct InterruptedWrite {
   KernelWrite offer;
   Term term;
   uint64_t before;
+  // An explicit RECOVERY_REQUIRED from SQLite cannot be an unsent grant.
+  bool disconnectedAfterGrant = false;
 };
 using WriteCheck = std::shared_ptr<const InterruptedWrite>;
 
@@ -57,6 +64,8 @@ public:
   // history and WAL boundary, including the frames and checksums. A local
   // miss cannot establish exclusion. Keep the writer closed on all paths.
   virtual kj::Promise<Result> inspect(WriteCheck) = 0;
+  // Recheck the recovery binding in the turn that consumes the hold.
+  virtual bool current(const WriteCheck&) const = 0;
 };
 
 // One ledger per SQLite open on the owner loop. The stream owns this
@@ -68,17 +77,21 @@ public:
   enum class Image { RECORDED, NEW_SQLITE_FILE };
   using RecordSize = std::function<uint64_t(uint64_t frameBytes)>;
 
+  // The clock must outlive this ledger and provide a nonthrowing reading
+  // in the synchronous settlement path. KJ uses signed nanoseconds,
+  // up to 2262-04-11 23:47:16.854 UTC at whole millisecond precision.
   OwnerWrites(SizeHistory& history, ObjectSize& sizes, GrowthAccount& account,
       PendingAdmission& owner, PublicationPolicy policy, RecordSize measure,
-      Image image = Image::RECORDED)
+      Image image = Image::RECORDED, const kj::Clock& clock = kj::systemPreciseCalendarClock())
       : history(history), sizes(sizes), account(account), owner(owner),
-        policy(std::move(policy)), measure(std::move(measure)), image(image) {}
+        policy(std::move(policy)), measure(std::move(measure)), image(image), clock(clock) {}
   KJ_DISALLOW_COPY_AND_MOVE(OwnerWrites);
 
   std::optional<Refusal> propose(KernelWrite request) {
     auto& base = history.current();
     auto id = request.attempt;
     if (retired || waiting() || request.database != base.database || !id.sequence ||
+        (request.database.number && request.alarmDueUnixMs) ||
         !sizes.current(base.database, base.term) ||
         (last && (last->open != id.open || last->sequence >= id.sequence))) {
       return Refusal::TERM_INACTIVE;
@@ -141,12 +154,6 @@ public:
   template <class Outcome>
   bool settle(WriteAttempt id, Outcome result) noexcept {
     if (!waiting() || entries.back().offer.attempt != id) return false;
-    // Timestamp the individual local settlement. The later shipper
-    // message can batch several commits or wait behind an earlier ACK.
-    if (result == Outcome::COMMITTED || result == Outcome::RECOVERY_REQUIRED) {
-      entries.back().unixMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count();
-    }
     if (result == Outcome::RECOVERY_REQUIRED) {
       entries.back().state = State::UNCERTAIN;
       retired = true;
@@ -230,6 +237,10 @@ public:
   }
   bool empty() const { return entries.empty(); }
   bool fenced() const { return retired; }
+  // After channel teardown a retired ledger can drain once the uncertain
+  // tail is settled and every committed predecessor has left the queue.
+  // This says nothing about outstanding flushes in the owner log.
+  bool drainable() const { return empty() && !recovering; }
 
 private:
   enum class State { RESERVED, COMMITTED, UNCERTAIN };
@@ -251,15 +262,21 @@ private:
   PublicationPolicy policy;
   RecordSize measure;
   Image image;
+  const kj::Clock& clock;
   std::list<Entry> entries;
   std::optional<WriteAttempt> last;
-  bool retired = false, recovering = false;
+  friend class WriterAdmission;
+  bool retired = false, recovering = false, disconnectedAfterGrant = false;
   WriteCheck check;
 
   bool waiting() const { return !entries.empty() && entries.back().state == State::RESERVED; }
   void finish(bool committed) noexcept {
     if (committed) {
       auto& item = entries.back();
+      // Sample once on local settlement or, after a lost notice, when
+      // recovery first verifies the commit. Batched and repeated
+      // deliveries carry that same reading.
+      item.unixMs = (clock.now() - kj::UNIX_EPOCH) / kj::MILLISECONDS;
       item.hold.growth->commit();
       item.change.commit();
       item.state = State::COMMITTED;

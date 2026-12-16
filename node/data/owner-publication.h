@@ -3,6 +3,7 @@
 #include "bucket-history.h"
 #include "bucket-open.h"
 #include "facet-registry.h"
+#include "replay-job.h"
 
 namespace coworkerd::data {
 
@@ -22,10 +23,72 @@ struct PublicationPoint {
   uint64_t checksum;
 };
 
+struct OwnerCoverage;
+struct OwnerEvidence;
+
+// One per open on LOG. Feed only verified file-worker replies and
+// successful RECORD completions. Neither producer waits for a cache hit.
+class PublicationReceipts final: private kj::TaskSet::ErrorHandler {
+public:
+  using Lookup = std::function<kj::Promise<ObjectListingPage>(std::string)>;
+  PublicationReceipts(const VerifiedHistory&, Term serving, state::Bucket, Member,
+      std::weak_ptr<const Member> epoch, std::function<bool()> current, Lookup, RunReplay);
+  KJ_DISALLOW_COPY_AND_MOVE(PublicationReceipts);
+
+  void published(const OwnerCoverage&, const OwnerEvidence&);
+  void recorded(WalCursor, PublicationPoint);
+  // Stop both producers first. Losing the drain waiter does not abandon
+  // the worker. A retry joins it, and destruction revokes its attempt.
+  kj::Promise<void> drain();
+
+private:
+  Database db;
+  CachedPosition scope;
+  std::weak_ptr<const Member> epoch;
+  std::function<bool()> current;
+  Lookup lookup;
+  RunReplay run;
+  uint64_t base;
+  std::optional<FileKey> accepted;
+  std::optional<WalCursor> cursor;
+  uint32_t pages = 0;
+  bool closing = false, running = false;
+  kj::TaskSet tasks{*this};
+  std::shared_ptr<const Database> attempt;
+
+  void changed();
+  kj::Promise<void> verify();
+  void taskFailed(kj::Exception&&) override;
+};
+
+// On the serialized owner file worker, in the same directory as the
+// journal. Individual answers release charges only. Neither a lookup nor
+// a union of saved ranges can prove the contiguous published position.
+class PublicationRanges {
+public:
+  PublicationRanges(const kj::Directory& ownerRecords, Database, Term);
+  // Called by SettlementHooks::recordCoverage with a fresh store proof.
+  // An exception leaves that charge outstanding.
+  void record(FileKey);
+  // Run after the journal advances and at startup. Apply the returned
+  // credits only after importing the complete suffix into the budget.
+  std::vector<FileKey> restore();
+  void remove();
+
+private:
+  const kj::Directory& directory;
+  Database db;
+  Term term;
+  std::string name;
+  std::vector<FileKey> read(uint64_t exposed) const;
+  void save(std::span<const FileKey>) const;
+};
+
 struct PublicationHooks {
   std::function<std::optional<LiveFacet>()> registration;
-  // Include only inherited positions and commits accepted by this
-  // OwnerLog. Index the latter when flush starts, before the I/O waits.
+  // History and snapshot queries need an index of inherited positions
+  // and commits accepted by this OwnerLog. Index the latter when flush
+  // starts. Sequential small logs only need the covered prefix below.
   std::function<PublicationPoint(uint64_t)> point;
   std::function<kj::Promise<void>(AlarmHint)> hint;
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
@@ -42,7 +105,7 @@ public:
       PublicationHooks hooks, std::function<void(const FileKey&, uint64_t)> accepted = {})
       : db(std::move(db)), term{WRITE_GENERATION, record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
-        through(recovered.through), accepted(std::move(accepted)) {
+        through(recovered.through), end{recovered.pageSize, recovered.checksum}, accepted(std::move(accepted)) {
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
 
@@ -113,10 +176,10 @@ public:
       KJ_REQUIRE(scope == db && leaseValid(term));
       return 0;
     }
-    return point(scope, position).checksum;
+    return chainEnd(scope, position).checksum;
   }
   uint32_t chainPageSize(const Database& scope, uint64_t position) override {
-    return point(scope, position).image.pageSize;
+    return chainEnd(scope, position).pageSize;
   }
   void snapshot(const Database& scope,
       const std::function<void(const ltx::Header&, const ltx::Pages&)>& visit) override {
@@ -140,19 +203,26 @@ public:
     KJ_REQUIRE(f.kind != File::CUT && prefixInBucket(file.database, f.term, f.start - 1),
         "unrelated or discontinuous publication");
     if (f.end <= through) return;
+    ChainEnd next;
     if (f.kind == File::SNAPSHOT) {
       // A snapshot answer (including a completed listing after a lost
       // PUT) can precede local flush. Verify the admitted endpoint and
       // let the log defer confirmation and the refund until that flush.
-      (void)point(db, f.end);
+      auto verified = point(db, f.end);
+      next = {verified.image.pageSize, verified.checksum};
     } else {
       auto last = log.unuploaded(f.end - 1, 1);
       KJ_REQUIRE(!last.empty() && last.front().database == db && last.front().term == term &&
           last.front().number == f.end, "coverage outside released prefix");
+      // uploaded() can retire the last record before the uploader
+      // packs the suffix. Save exactly this boundary, not the newest
+      // flushed WAL position, which may be several commits ahead.
+      next = {last.front().payload.pageSize, last.front().postChecksum};
     }
     log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
     if (accepted) accepted(file, through);
+    end = next;
     through = f.end;
   }
   bool abandoned(const MultipartCandidate& candidate) const override {
@@ -169,6 +239,11 @@ private:
   OwnerIO& io;
   PublicationHooks hooks;
   uint64_t through;
+  struct ChainEnd {
+    uint32_t pageSize;
+    uint64_t checksum;
+  };
+  ChainEnd end;
   std::function<void(const FileKey&, uint64_t)> accepted;
   bool opened = false;
 
@@ -176,6 +251,15 @@ private:
     if (!name) return true;
     auto proof = hooks.registration();
     return proof && proof->database == db && proof->term == term && proof->name == *name;
+  }
+  ChainEnd chainEnd(const Database& scope, uint64_t position) const {
+    if (hooks.point) {
+      auto value = point(scope, position);
+      return {value.image.pageSize, value.checksum};
+    }
+    KJ_REQUIRE(position && position == through && prefixInBucket(scope, term, position),
+        "missing verified publication boundary");
+    return end;
   }
   PublicationPoint point(const Database& scope, uint64_t position) const {
     KJ_REQUIRE(scope == db && leaseValid(term) && position && hooks.point);

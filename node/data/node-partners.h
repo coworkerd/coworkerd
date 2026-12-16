@@ -38,7 +38,7 @@ private:
   PartnerSwitch transition;
   PartnerCoverage coverage;
   std::optional<PartnerSwitch::Proposal> pending;
-  bool dispatched = false;
+  PartnerDispatch dispatch;
   bool refreshing = false, changing = false;
 };
 

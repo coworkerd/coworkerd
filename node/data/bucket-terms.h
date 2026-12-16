@@ -80,6 +80,14 @@ struct TermChecks {
   std::function<void(const TermRecord&, bool)> sending = {};
 };
 
+// Owned by a single partner transition, across short-lived store adapters.
+// A known winner only permits read-back. An unresolved send additionally
+// retains the exact bytes that may still land in this local epoch.
+struct PartnerDispatch {
+  bool sent = false;
+  std::optional<std::string> unresolved;
+};
+
 // docs/durable-data-format.md §§6.1–6.5. Objects is the node's ObjectStore
 // or a controlled store. The codecs use the verified bucket format. Terms,
 // starts and releases are immutable for the life of the namespace.
@@ -97,7 +105,7 @@ public:
   struct Change {
     const TermRecord& open;
     const TermRecord& next;
-    bool& dispatched;
+    PartnerDispatch& dispatch;
     std::function<void()> lost;
 
     void closed(uint64_t number) const {
@@ -105,6 +113,69 @@ public:
     }
   };
   void observeChange(Change observer) { change.emplace(std::move(observer)); }
+
+  // Resolve an uncertain partner PUT before running the ordinary term
+  // algorithm. A visible successor goes through its usual winner checks.
+  // Until then, only this exact request may race its own delayed write.
+  kj::Promise<void> replayChange(std::function<kj::Promise<void>()> handover) {
+    KJ_REQUIRE(change.has_value());
+    auto& [old, next, dispatch, lost] = *change;
+    if (!dispatch.unresolved) co_return;
+    KJ_REQUIRE(dispatch.sent && *dispatch.unresolved == codecs.encodeTerm(next) &&
+        next.shard == shard && next.previousTerm == old.number &&
+        next.number == old.number + 1 && next.owner == old.owner && next.instance == old.instance,
+        "changed unresolved partner proposal");
+    checkLive();
+    auto probe = co_await highestNumber();
+    if (probe >= next.number) co_return;
+    KJ_REQUIRE(probe == old.number, "missing fenced partner term");
+    KJ_REQUIRE(fenced(old) && !fenced(next), "missing partner fence");
+    co_await handover();
+    co_await checkMarker();
+    KJ_REQUIRE(bool(checks.grant), "missing namespace grant");
+    auto send = [&]() -> kj::Promise<bool> {
+      if (checks.waitToDispatch) co_await checks.waitToDispatch();
+      if (!(co_await active(shard))) {
+        lost();
+        co_return false;
+      }
+      if ((co_await start(shard, old.number)) != Start::OPEN ||
+          (co_await release(shard, old.number))) co_return false;
+      if ((co_await readTerm(old.number)) != old) {
+        lost();
+        co_return false;
+      }
+      auto highest = co_await highestNumber();
+      if (highest >= next.number) co_return true;
+      KJ_REQUIRE(highest == old.number && fenced(old) && !fenced(next),
+          "lost authority for partner replay");
+      EpochKey target{shard, next.number, EpochKey::TERM};
+      auto prior = co_await objects.get(key(target));
+      checkLive();
+      if (prior.status == 200) {
+        if (prior.bytes != *dispatch.unresolved) {
+          lost();
+          co_return false;
+        }
+        dispatch.unresolved.reset();
+        co_return true;
+      }
+      requireStorage(prior.status == 404 && objectErrorCode(prior.bytes) == "NoSuchKey",
+          "cannot establish partner replay slot");
+      KJ_REQUIRE(fenced(old) && !fenced(next), "partner replay fenced before send");
+      // A definite failure of this PUT cannot resolve the first one.
+      auto winner = co_await create(target, *dispatch.unresolved, &next, true);
+      if (winner != *dispatch.unresolved) {
+        lost();
+        co_return false;
+      }
+      dispatch.unresolved.reset();
+      if (checks.afterCreate) co_await checks.afterCreate(next);
+      co_return true;
+    };
+    KJ_REQUIRE(co_await checks.grant(std::ref(send)), "partner replay withdrawn or displaced");
+    KJ_REQUIRE(!fenced(next), "partner replay fenced");
+  }
 
   kj::Promise<bool> active(Shard scope) override {
     requireScope(scope);
@@ -122,17 +193,19 @@ public:
   kj::Promise<std::optional<TermRecord>> latest(Shard scope) override {
     requireScope(scope);
     auto highest = co_await highestNumber();
-    // After an uncertain dispatch an empty probe cannot authorize
-    // another conditional create. A late winner can still appear.
+    // Never use the fresh selection path for a sent term. Only the
+    // exact replay below may send while the old OPEN is still latest.
     if (change) {
-      auto minimum = change->dispatched ? change->next.number : change->open.number;
+      auto minimum = change->dispatch.sent ? change->next.number : change->open.number;
       KJ_REQUIRE(highest >= minimum, "missing current or unresolved partner term");
     }
     if (!highest) co_return std::nullopt;
     auto latest = co_await readTerm(highest);
     if (change) {
-      if (latest == change->next) change->dispatched = true;
-      else if (latest != change->open) change->lost();
+      if (latest == change->next) {
+        change->dispatch.sent = true;
+        change->dispatch.unresolved.reset();
+      } else if (latest != change->open) change->lost();
     }
     co_return latest;
   }
@@ -178,8 +251,9 @@ public:
           co_return false;
         }
         KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
-        if (checks.sending) checks.sending(proposal, true);
+        if (!change && checks.sending) checks.sending(proposal, true);
         winner = co_await create(target, bytes, &proposal);
+        if (change) change->dispatch.unresolved.reset();
         if (checks.sending && winner != bytes) checks.sending(proposal, false);
         if (change && winner != bytes) change->lost();
         if (winner == bytes && checks.afterCreate) {
@@ -358,21 +432,34 @@ private:
     co_return std::move(*term);
   }
 
-  kj::Promise<std::string> create(EpochKey target, std::string bytes, const TermRecord* sending = nullptr) {
+  kj::Promise<std::string> create(EpochKey target, std::string bytes,
+      const TermRecord* sending = nullptr, bool replay = false) {
     auto name = key(target);
     checkLive();
     bool created = false;
     bool proposal = change && target.kind == EpochKey::TERM;
+    KJ_REQUIRE(!replay || proposal, "unbound partner replay");
     if (proposal) {
-      KJ_REQUIRE(!change->dispatched, "partner term already sent");
-      change->dispatched = true;
+      auto& dispatch = change->dispatch;
+      KJ_REQUIRE(sending && *sending == change->next && target.number == change->next.number,
+          "wrong partner term");
+      KJ_REQUIRE(replay == dispatch.sent, "unexpected partner dispatch");
+      if (replay) {
+        KJ_REQUIRE(dispatch.unresolved == bytes, "changed partner replay");
+      } else {
+        dispatch.unresolved = bytes;
+        dispatch.sent = true;
+      }
     }
     try {
+      // Register the original partner attempt exactly once, after retaining
+      // its bytes. A replay continues the existing registration.
+      if (proposal && !replay && checks.sending) checks.sending(*sending, true);
       created = (co_await objects.createOnce(name, bytes)).created;
     } catch (const kj::Exception& error) {
       if (!isWriteOutcomeUnknown(error)) {
-        if (proposal) change->dispatched = false;
-        if (sending && checks.sending) checks.sending(*sending, false);
+        if (proposal && !replay) change->dispatch = {};
+        if (sending && !replay && checks.sending) checks.sending(*sending, false);
         throw;
       }
     }

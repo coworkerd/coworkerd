@@ -70,8 +70,8 @@ kj::Promise<bool> WriterFrames::receive(kj::AsyncIoStream& stream, std::function
   std::string body(size, 0);
   auto got = co_await stream.tryRead(body.data(), size, size);
   KJ_REQUIRE(got == size, "truncated WAL delivery");
-  auto request = co_await deliver(std::move(body), deadline());
-  KJ_REQUIRE(current(), "owner expired before confirmation");
+  auto [request, result] = co_await deliver(std::move(body), deadline());
+  KJ_REQUIRE(result == Confirmation::CONFIRMED && current(), "unconfirmed WAL delivery");
   // Threaded WAL revision 1, length 10, MSG_ACK, request, ACK_OK.
   kj::byte ack[14] = {10, 0, 0, 0, 1};
   for (size_t i = 0; i < 8; ++i) ack[5 + i] = kj::byte(request >> (8 * i));
@@ -79,7 +79,7 @@ kj::Promise<bool> WriterFrames::receive(kj::AsyncIoStream& stream, std::function
   co_return true;
 }
 
-kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineMs) {
+kj::Promise<WriterFrames::Reply> WriterFrames::deliver(std::string body, uint64_t deadlineMs) {
   KJ_REQUIRE(ready && leased(), "inactive WAL receiver");
   ready = false;
   uint64_t request;
@@ -104,18 +104,30 @@ kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineM
   size_t at = 0;
   for (auto& [offer, unixMs]: batch) {
     KJ_REQUIRE(offer.database == open.db && leased(), "lost original owner before append");
-    CommitFrames payload{unixMs, offer.pageSize, record.frameBytes.substr(at, offer.bytes())};
+    CommitFrames payload{unixMs, offer.pageSize, record.frameBytes.substr(at, offer.bytes()),
+        offer.alarmDueUnixMs};
     at += offer.bytes();
     auto ticket = writes.take(offer.attempt, offer.firstFrame, offer.pageSize, payload.frames);
     replies.add(owner.append(std::move(ticket), std::move(payload), deadlineMs));
   }
+  lastRequest = request;
+  generation = record.generation;
   auto answers = replies.finish();
+  auto result = Confirmation::CONFIRMED;
   for (auto& answer: answers) {
-    auto result = co_await kj::mv(answer);
-    KJ_REQUIRE(result == Confirmation::CONFIRMED && current(), "unconfirmed WAL delivery");
-    KJ_REQUIRE(history.confirmed(open.db, history.current().term, ++through), "stale size history");
+    auto status = co_await kj::mv(answer);
+    // The owner has already assigned the number and owns the flush.
+    // A lost reply cannot release its charge or rewind a following batch.
+    ++through;
+    if (status == Confirmation::NOT_CONFIRMED || !current()) {
+      result = Confirmation::NOT_CONFIRMED;
+      continue;
+    }
+    KJ_REQUIRE(history.confirmed(open.db, history.current().term, through), "stale size history");
     sizes.sizeChanged(history);
   }
+  ready = true;
+  if (result == Confirmation::NOT_CONFIRMED) co_return Reply{request, result};
   // Bind the checkpoint to the exact last confirmed frame, including
   // both salts and both rolling checksums. The first eight bytes of the
   // frame are the page number and commit marker.
@@ -124,10 +136,7 @@ kj::Promise<uint64_t> WriterFrames::deliver(std::string body, uint64_t deadlineM
   auto end = record.frameBytes.size() - record.pageSize - tip.end.size();
   std::copy_n(record.frameBytes.data() + end, tip.end.size(), tip.end.begin());
   delivered.tip = std::move(tip);
-  lastRequest = request;
-  generation = record.generation;
-  ready = true;
-  co_return request;
+  co_return Reply{request, result};
 }
 
 }  // namespace coworkerd::data

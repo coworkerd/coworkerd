@@ -23,6 +23,7 @@ struct PartnerAuthority;
 struct OpenedShard;
 struct RouteInputs;
 struct WriterOpening;
+struct TermRecord;
 struct OwnerInventory;
 class NodeUploadBudget;
 class OpenScratch;
@@ -67,6 +68,12 @@ struct NodeControl {
   // One node account across grants, databases and membership rotations.
   std::shared_ptr<NodeUploadBudget> uploads = {};
   std::shared_ptr<const OwnerInventory> retained = {};
+  // A new registration on this daemon retains the budget but must not
+  // use the previous startup scan to certify that its writers are gone.
+  std::weak_ptr<const Member> restoredAt = {};
+  // A released process-backed shard can return in this daemon only
+  // after LOG has accounted for every writer of this exact old term.
+  std::map<std::pair<std::string, uint32_t>, std::shared_ptr<const TermRecord>> priorWriters = {};
   // A cold sibling lookup never walks another object's inventory.
   std::set<std::string> pendingSizes = {};
   bool rotate(uint64_t epoch);

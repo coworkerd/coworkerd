@@ -551,7 +551,7 @@ The fixture registers a root after opening it on the selected term. It
 rejects an absent registration, a different namespace, storage id, facet
 name or parent, a repeated selection, an early attach and a foreign
 binding. None may consume the real slot. The real child negotiates
-revision 3, receives the empty selection and attaches one shipper.
+revision 4, receives the empty selection and attaches one shipper.
 Creating a table and inserting a row use one admission reply each.
 The settlement precedes FRAMES without waiting for another reply.
 Require two frame confirmations, then a durable WAL receipt and its
@@ -594,7 +594,7 @@ Pass `dispatch` after the descriptor to the fixture child. Give it a
 private stdin pipe and add these callbacks to `writerSockets.process`.
 Use a bounded outer timeout.
 
-- `waitForReady()` consumes the child's `ready` line after revision 3
+- `waitForReady()` consumes the child's `ready` line after revision 4
   negotiation. The node uses the same launch callback as the process
   pool, with the actual pid, generation and inherited socket supplied
   by the fixture. Only after READY does this fixture request service.
@@ -609,6 +609,44 @@ Use a bounded outer timeout.
 The node blocks the control thread on stdin until child exit. It can
 only make progress on the durable log loop and its workers. Compare
 the second checksum with the subsequent `confirmed` callback.
+
+For the two-tenant case set `writerSockets.process.twoTenants` to true
+and have `dispatch()` write `run-pair` and a newline. Use the same private
+working directory for the child and the port. Keep this generation live
+through both commits. Skip the rotation and restart callbacks. The red
+and blue tenants share an object id and shard number in different
+registered namespaces. Red opens first, reports an unset alarm and sends
+an actor reset. Leave it attached. Blue must then open, report its own
+unset alarm, commit twice and checkpoint on the same connection. Require
+the notifications on their original tenant and epochs, a separate term,
+OPEN, locator and cut per namespace, and only one small log, for blue.
+Release red while blue still holds its grant. Replay blue and check the
+second checksum and SQL row as above.
+
+To check alarm publication use a dedicated active child and set
+`writerSockets.process.alarmCommit` to `alarm` or `alarm-clear`. On dispatch
+write `run-alarm` or `run-alarm-clear` followed by a newline. The first
+case sets the alarm at 1234 ms in commit 2. The second sets it in commit 1
+and clears it in commit 2 before a single delivery. Read the last
+`confirmed 2` checksum and the line `before-alarm-report`. Kill and reap
+that child before returning from `waitForExit()`. Check both owner records
+before drain. Observe the successful hint PUT before the first small-log
+PUT. Expect only the setter's hint and a [1,2] log. After replay check
+`_cf_METADATA` key 1 for 1234000000 nanoseconds or NULL respectively.
+
+The private child binding rejects revision 3 at HELLO. Revision 4 adds a
+one-byte presence flag to PROPOSE, then a little-endian u64 Unix time in
+milliseconds only for an alarm setter. Zero is a valid time. A post-ACK
+live report can be lost and cannot substitute for this commit field.
+
+For the default 68 MiB request limit set `writerSockets.process.splitLogs`
+to true and write `run-split` and a newline on dispatch. Use a fresh stack
+shared by the port and child without a second tenant, rotation callbacks
+or a replacement child. Each of two SQLite transactions adds forty rows
+of one MiB of random bytes. Check two confirmations and two single-commit
+files. Each fits the limit and their combined size exceeds it. Independent
+replay must agree with the child's final checksum. Check SQLite integrity
+and require 80 rows, the sum 42 and 83886080 bytes of payload.
 
 For a graceful rotation write `run-close` instead. Add
 `waitForCheckpoint()` to collect both confirmations and the subsequent
@@ -770,7 +808,15 @@ They do not describe the daemon transport.
    writes a local SQLite row containing 99 without a node grant and exits
    without a checkpoint.
 2. Wait for exit before running the second kernel writer with `resume`
-   on the new pair. The port has to recover the original bucket endpoint
+   on the new pair. Route the first call under the replacement node epoch.
+   Before departure recovery and again without the old registration receipt,
+   require refusal with no new term or release. Lose the namespace check
+   after the term PUT. Temporarily withdraw the old receipt again. Require
+   no OPEN, then restore it and issue two calls together. Both must select
+   the original winning term, including its nonce in the actual locator.
+   Re-register once more after the write with the same log loop and no
+   new settlement proof. The startup scan alone must never authorize
+   term 3. The port has to recover the original bucket endpoint
    through the same-boot receipt and the selected chain. The new control
    socket first carries the node's saved open id, commit, page size, frame
    number, database checksum and 16-byte WAL boundary. The writer

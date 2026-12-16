@@ -1,5 +1,6 @@
 // Direct threaded kernel process used only by the disposable-bucket fixture.
 #include <workerd/server/factory/coworkerd-threaded-wal.h>
+#include <workerd/util/sqlite-metadata.h>
 #include "kernel-image.h"
 
 #include <fcntl.h>
@@ -27,7 +28,8 @@ int main(int argc, char** argv) {
     while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
   };
   timer.timeoutAfter(15 * kj::SECONDS, ready()).wait(io.waitScope);
-  bool drain = false, shared = reopen;
+  bool drain = false, shared = reopen, pair = false, split = false;
+  bool alarm = false, clear = false;
   if (argc == 3) {
     // The process is ready, but the node has not yet dispatched an
     // invocation. This private fixture delivers it on stdin.
@@ -35,8 +37,12 @@ int main(int argc, char** argv) {
     std::string event;
     std::getline(std::cin, event);
     drain = event == "run-close";
-    if (!reopen) shared = event == "run-shared";
-    KJ_REQUIRE(reopen ? event == "read" : drain || shared || event == "run");
+    pair = event == "run-pair";
+    split = event == "run-split";
+    clear = event == "run-alarm-clear";
+    alarm = clear || event == "run-alarm";
+    if (!reopen) shared = pair || split || alarm || event == "run-shared";
+    KJ_REQUIRE((reopen ? event == "read" : drain || shared || event == "run"));
   }
   DurableStorage storage(shared ? fs->getCurrent().openSubdir(kj::Path({"ox-stack", "do"}), kj::WriteMode::MODIFY)
                                 : fs->getCurrent().clone());
@@ -45,6 +51,23 @@ int main(int argc, char** argv) {
     KJ_REQUIRE(drain && reason == ThreadedWalLog::CloseReason::DRAIN && close.fulfiller->isWaiting());
     close.fulfiller->fulfill(kj::mv(id));
   });
+  // Keep a different tenant's empty root attached to the same Home
+  // while the next root commits. Deliberately reuse the object id.
+  ThreadedWalLog::PreparedOpen::Writer empty;
+  if (pair) {
+    auto key = kj::str("coworkerd-do-root-v1-", std::string(64, 'b').c_str());
+    auto object = kj::str(std::string(64, 'b').c_str(), "/0000000000000003", std::string(48, 'f').c_str(), "/1");
+    auto storageId = kj::str("79ff91c50ef6d95313cdee25309f4478ec2e5a5b8667a84aa9c801551bdcf221");
+    auto image = storage.walImage(key, storageId, 0);
+    auto first = log.prepareOpen(kj::mv(image.storageKey), 1, 0).wait(io.waitScope);
+    empty = first.open(storage, key, {.objectName = kj::mv(object), .storageId = kj::mv(storageId)},
+        SqliteObserver::DEFAULT, timer, *home, 0, 64u << 20, kj::maxValue, {});
+    auto initial = readDurableAlarm(*empty.database);
+    KJ_REQUIRE(initial == kj::none && !empty.shipper->position().through);
+    empty.shipper->reportAlarm(initial);
+    home->waitForOpen(empty.shipper->getOpenId(), timer).wait(io.waitScope);
+    empty.shipper->reportActorReset("DO_CODE_UPDATED"_kj);
+  }
   auto unique = kj::str("coworkerd-do-root-v1-", std::string(64, 'a').c_str());
   auto name = kj::str(std::string(64, 'a').c_str(), "/0000000000000003", std::string(48, 'f').c_str(), "/1");
   // Independent durableHostId vector for this namespace and data epoch.
@@ -74,13 +97,53 @@ int main(int argc, char** argv) {
     auto sum = coworkerd::data::kernelChecksum(shipper.snapshot());
     std::cout << "confirmed " << number << ' ' << sum << std::endl;
   };
-  writer.database->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
-  publish(1);
-  writer.database->run("INSERT INTO proof VALUES(42,randomblob(150000))");
+  if (alarm) {
+    SqliteMetadata metadata(*writer.database);
+    auto time = kj::UNIX_EPOCH + 1234 * kj::MILLISECONDS;
+    writer.database->run("BEGIN");
+    writer.database->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
+    if (clear) metadata.setAlarm(time, false);
+    writer.database->run("COMMIT");
+    // In the clear case ship both SQLite commits together. Only the
+    // first has a setter, and the final image has no alarm.
+    if (!clear) publish(1);
+    writer.database->run("BEGIN");
+    writer.database->run("INSERT INTO proof VALUES(42,randomblob(150000))");
+    metadata.setAlarm(clear ? kj::Maybe<kj::Date>() : time, false);
+    writer.database->run("COMMIT");
+  } else if (split) {
+    // Each transaction adds 40 MiB on distinct pages. The random
+    // payloads defeat compression without one oversized SQL value.
+    for (int value: {20, 22}) {
+      writer.database->run("BEGIN");
+      if (value == 20) writer.database->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
+      for (unsigned i = 0; i < 40; ++i) {
+        writer.database->run("INSERT INTO proof VALUES(?, randomblob(1048576))", i ? 0 : value);
+      }
+      writer.database->run("COMMIT");
+      if (value == 20) publish(1);
+    }
+  } else {
+    writer.database->run("CREATE TABLE proof(value INTEGER, payload BLOB)");
+    publish(1);
+    writer.database->run("INSERT INTO proof VALUES(42,randomblob(150000))");
+  }
   publish(2);
   KJ_REQUIRE(writer.database->run("SELECT SUM(value) FROM proof").getInt(0) == 42);
   shipper.onCheckpointAsked();
   KJ_REQUIRE(!shipper.position().frames && shipper.position().through == 2);
+  if (alarm) {
+    // The fixture kills this child after confirmation and before a live
+    // notification. Only the metadata captured at admission survives.
+    std::cout << "before-alarm-report" << std::endl;
+    std::string unexpected;
+    std::getline(std::cin, unexpected);
+    KJ_FAIL_REQUIRE("expected process termination before alarm notification");
+  }
+  if (pair) {
+    KJ_REQUIRE(shipper.getOpenId() != empty.shipper->getOpenId() &&
+        !empty.shipper->position().through && !empty.shipper->hasPendingWrites());
+  }
   if (drain) {
     shipper.reportActorReset("DO_CODE_UPDATED"_kj);
     std::cout << "checkpointed" << std::endl;

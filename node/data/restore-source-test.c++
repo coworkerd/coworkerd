@@ -30,6 +30,7 @@ struct Store {
   uint64_t post = 0;
   unsigned scans = 0;
   bool missing = false, forbidden = false, weak = false, shortRead = false, cancelled = false;
+  enum Evidence { COMPLETE, NO_TAG, NO_SIZE, WRONG_SIZE, REPLAY_SIZE } evidence = COMPLETE;
   bool changeHead = false, driftReplay = false;
   std::function<void()> afterRange = [] {};
 
@@ -67,7 +68,12 @@ struct Store {
       p.nextToken = "next";
     } else {
       KJ_REQUIRE(cursor == "next");
-      for (auto& [name, item] : objects) p.objects.push_back({name, 300, item.etag(), item.bytes.size()});
+      for (auto& [name, item] : objects) {
+        auto& row = p.objects.emplace_back(ListedObject{name, 300, item.etag(), item.bytes.size()});
+        if (evidence == NO_TAG) row.etag.clear();
+        if (evidence == NO_SIZE) row.size = 0;
+        if (evidence == WRONG_SIZE) ++row.size;
+      }
     }
     return p;
   }
@@ -76,7 +82,9 @@ struct Store {
     ++o.heads;
     if (missing) co_return std::nullopt;
     if (std::exchange(changeHead, false)) ++o.revision;
-    co_return ListedObject{name, 300, weak ? "bad" : "\"" + o.etag() + "\"", o.bytes.size()};
+    auto size = o.bytes.size();
+    if (evidence == REPLAY_SIZE && o.heads == 2) ++size;
+    co_return ListedObject{name, 300, weak ? "bad" : "\"" + o.etag() + "\"", size};
   }
   kj::Promise<ObjectResponse> getRange(std::string name, uint64_t at, uint64_t n, std::string tag) {
     auto& o = objects.at(name);
@@ -407,6 +415,19 @@ void failClosed(kj::WaitScope& wait, const kj::Directory& dir) {
     s.*field = true;
     refused(s.lookup(dir), wait);
     KJ_REQUIRE(s.scans == 2 && s.objects.begin()->second.heads == 1);
+  }
+  for (auto evidence : {Store::NO_TAG, Store::NO_SIZE, Store::WRONG_SIZE, Store::REPLAY_SIZE}) {
+    Store store;
+    store.evidence = evidence;
+    auto error = kj::runCatchingExceptions([&] { store.lookup(dir).wait(wait); });
+    KJ_REQUIRE(isStorageFailure(KJ_ASSERT_NONNULL(error)) && store.scans == 2);
+    auto& file = store.objects.begin()->second;
+    if (evidence == Store::REPLAY_SIZE) {
+      // Only the original inspection's two ranges are allowed.
+      KJ_REQUIRE(file.heads == 2 && file.reads == 2);
+    } else {
+      KJ_REQUIRE(file.heads == (evidence == Store::WRONG_SIZE ? 1 : 0) && !file.reads);
+    }
   }
   Store changed;
   changed.changeHead = true;

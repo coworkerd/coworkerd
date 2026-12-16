@@ -37,7 +37,7 @@ struct Disk: PartnerDisk {
   bool diskFull() const override { return false; }
   kj::Promise<bool> facetDeleted(Database) override { KJ_UNREACHABLE; }
   kj::Promise<PartnerListingPage> listDatabase(Database, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<std::string>) override {
+  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<PartnerListedFile>) override {
     KJ_UNREACHABLE;
   }
   kj::Promise<void> ensureHint(AlarmHint) override { KJ_UNREACHABLE; }

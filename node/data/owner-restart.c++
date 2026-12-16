@@ -20,7 +20,8 @@ OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim c
       next.previousTerm == prior.number && next.previousOwner == prior.owner &&
       this->current.nodeId == next.owner.nodeId && this->current.epoch == next.owner.nodeEpoch &&
       this->current.instance == next.instance, "unrelated owner return");
-  KJ_REQUIRE(bool(this->work.stop) && this->work.settle && this->work.hints && this->work.upload &&
+  KJ_REQUIRE(bool(this->work.stop) && this->work.settle &&
+      bool(this->work.hints) == bool(this->work.upload) &&
       this->claim.fenced && this->claim.revocations == grant.node->revocations, "incomplete owner return");
 }
 
@@ -53,6 +54,7 @@ kj::Promise<void> OwnerRestart::publishHintsBeforeUpload(TermRecord term) {
     frozen.emplace(co_await grant.handover(old));
     holder.emplace(directory, current, store, [this] { return leaseValid(); }, *frozen);
   }
+  if (!work.hints) co_return;
   co_await holder->dispatch(old, Holder::Operation::UPLOAD, [this](TermRecord record) {
     KJ_REQUIRE(record == old, "different owner at hint dispatch");
     return work.hints(*holder, *frozen, std::move(record));
@@ -65,7 +67,7 @@ kj::Promise<void> OwnerRestart::uploadAll(TermRecord term) {
   // already uploaded databases and permanently deleted facets.
   co_await holder->uploadAll(old, [this](TermRecord record) -> kj::Promise<void> {
     KJ_REQUIRE(record == old, "different owner at upload");
-    co_await work.upload(*holder, *frozen, std::move(record));
+    if (work.upload) co_await work.upload(*holder, *frozen, std::move(record));
     co_await publishRoots();
   });
 }

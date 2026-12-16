@@ -397,11 +397,54 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   reject([&] { run(read).wait(wait); });
   expect(!reads, "read before teardown");
   stopped = true;
+  auto copied = std::make_shared<const UploadRecord>(*check);
+  reject([&] {
+    reconcileOwnerFlush(budget, copied, retirement, read, [&] { return stopped; }).wait(wait);
+  });
+  expect(!reads, "accepted a copied ticket before disk inspection");
+  charged();
+
+  // A submitter can reply on the right ticket but return an inconsistent
+  // journal. Do not even start retirement on the strength of such a miss.
+  auto inconsistent = [&](OwnerFileReply reply) {
+    reject([&] {
+      run([&](OwnerAction) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
+        return std::make_shared<const OwnerFileReply>(reply);
+      }).wait(wait);
+    });
+    expect(!retirement.fences && !retirement.probes, "invalid receipt started suffix retirement");
+    charged();
+  };
+  auto hole = absent;
+  hole.evidence.exposed = 1;
+  inconsistent(hole);
+  hole = absent;
+  hole.evidence.registered = false;
+  inconsistent(hole);
+  hole = absent;
+  hole.evidence.settled = 1;
+  inconsistent(hole);
+  hole = absent;
+  hole.evidence.published = 1;
+  inconsistent(hole);
+  hole = absent;
+  hole.evidence.database = facet;
+  inconsistent(hole);
+  hole = absent;
+  ++hole.evidence.term.number;
+  inconsistent(hole);
+  hole = absent;
+  hole.evidence.deletion = DeletionBasis::NAMESPACE;
+  inconsistent(hole);
+  Commit entry{root, shard, term, 1, 0, 7, {1000, 512, std::string(536, 'a')}};
+  hole = absent;
+  hole.retained = entry;
+  inconsistent(hole);
+
   reject([&] { run(read).wait(wait); });
   expect(retirement.fences == 1 && retirement.probes == 1, "local absence bypassed the suffix proof");
   charged();
 
-  Commit entry{root, shard, term, 1, 0, 7, {1000, 512, std::string(536, 'a')}};
   disk.append(entry);
   auto alive = inspect(check);
   job.verify(alive);
@@ -443,6 +486,11 @@ void inspections(const kj::Directory& dir, kj::WaitScope& wait) {
   auto old = check;
   check = interrupt();
   expect(*check == *old && check != old, "reused flush ticket");
+  auto before = reads;
+  reject([&] {
+    reconcileOwnerFlush(budget, old, retirement, read, [&] { return stopped; }).wait(wait);
+  });
+  expect(reads == before, "old ticket inspected a replacement flush");
   gate.fulfiller->fulfill();
   late.wait(wait);
   charged();

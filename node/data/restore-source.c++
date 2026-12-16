@@ -113,7 +113,8 @@ class Source final: public RestoreSource {
   // One anonymous encoded file bridges asynchronous S3 ranges to the
   // synchronous codec. Inspection and replay each use their own pinned
   // read. Never decode a different object on the strength of its name.
-  kj::Promise<ltx::Metadata> decode(const FileKey& id, const std::string& tag, ltx::Page visit) {
+  kj::Promise<ltx::Metadata> decode(const FileKey& id, const std::string& tag,
+      uint64_t listedBytes, ltx::Page visit) {
     job.live();
     KJ_REQUIRE(id.database == job.database && id.file.kind != File::CUT && ObjectStore::strongETag(tag));
     auto name = key(id);
@@ -122,6 +123,7 @@ class Source final: public RestoreSource {
     requireStorage(head && head->key == name && head->size && ObjectStore::strongETag(head->etag),
         "missing restore input");
     if (head->etag != tag) job.drift(name);
+    requireStorage(head->size == listedBytes, "restore length changed under one validator");
     auto encoded = job.dir.createTemporary();
     for (uint64_t at = 0; at < head->size;) {
       auto count = std::min(WINDOW, head->size - at);
@@ -156,8 +158,8 @@ public:
     KJ_REQUIRE(prefix == databasePrefix(job.database));
     return job.store.list(std::move(prefix), std::move(token));
   }
-  kj::Promise<End> inspect(FileKey id, std::string tag) override {
-    auto m = co_await decode(id, tag, [](uint32_t, std::string_view) {});
+  kj::Promise<End> inspect(FileKey id, std::string tag, uint64_t listedBytes) override {
+    auto m = co_await decode(id, tag, listedBytes, [](uint32_t, std::string_view) {});
     co_return End{m.header.timestampMs, m.header.preChecksum, m.trailer.postChecksum};
   }
   kj::Promise<void> streamImage(const Database& db, std::span<const Part> parts,
@@ -172,7 +174,7 @@ public:
       auto before = sum;
       size_t count = 0;
       FileKey id{db, part.file};
-      auto m = co_await decode(id, part.etag, [&](uint32_t n, std::string_view bytes) {
+      auto m = co_await decode(id, part.etag, part.listedBytes, [&](uint32_t n, std::string_view bytes) {
         job.live();
         if (count++ == 0 && (!prior || prior->pageSize != bytes.size() || part.file.start == 1)) {
           slots.clear();

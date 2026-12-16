@@ -302,6 +302,7 @@ struct Fake final: PartnerIO, TestCodec {
   unsigned holdMark = 0;  // the mark read markGate holds, counting from one
   bool failMarkRead = false, failImageRead = false, cycleListing = false;
   unsigned markReads = 0, listed = 0, verified = 0, listPages = 0;
+  bool secondScan = false;
   std::string calls;  // 'L' per listing, 'V' per verification
   std::deque<std::vector<std::vector<std::string>>> listings;
   std::vector<std::vector<std::string>> listing;
@@ -337,7 +338,10 @@ struct Fake final: PartnerIO, TestCodec {
     // A cycling continuation points from the last page back to the first.
     auto next = index + 1 < listing.size() ? std::to_string(index + 1) :
         cycleListing ? std::string("0") : std::string();
-    co_return PartnerListingPage{listing.at(index), next};
+    PartnerListingPage page{{}, next};
+    for (auto& name: listing.at(index))
+      page.files.push_back({name, std::to_string(listed), uint64_t(listed)});
+    co_return page;
   }
 
   // Durable §3 as the fake applies it, to the given names only. A chain
@@ -346,13 +350,16 @@ struct Fake final: PartnerIO, TestCodec {
   // the position's term on the chain that covers the next commit does.
   // Anything else is ineligible.
   kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition pos,
-      std::vector<std::string> names) override {
+      std::vector<PartnerListedFile> selected) override {
     ++verified;
     calls += 'V';
     auto& files = filesOf(pos.database);
     std::vector<const BucketFile*> named;
-    for (auto& name : names)
-      if (auto it = files.find(name); it != files.end()) named.push_back(&it->second);
+    secondScan = !selected.empty();
+    for (auto& file: selected) {
+      if (file.etag != std::to_string(listed) || file.size != listed) secondScan = false;
+      if (auto it = files.find(file.name); it != files.end()) named.push_back(&it->second);
+    }
     std::set<uint64_t> ends{0};
     for (bool grew = true; grew;) {
       grew = false;
@@ -5119,6 +5126,7 @@ void predecessorListings(kj::WaitScope& wait) {
   io.create.hold = true;
   auto pending = log.finish(shard, old, successor, {}, 1);
   KJ_REQUIRE(!pending.poll(wait) && io.calls == "LLLLV" && io.listings.empty());
+  KJ_REQUIRE(io.secondScan, "lost second listing");
   KJ_REQUIRE(io.attempts.size() == 1);
   io.create.release();
   auto answer = pending.wait(wait);

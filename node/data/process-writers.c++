@@ -5,7 +5,10 @@
 
 namespace coworkerd::data {
 namespace {
-constexpr uint32_t REVISION = 3;
+constexpr uint32_t REVISION = 4;
+// ThreadedWalLog distinguishes this from a precommit refusal. A timed
+// out request can still be published by the original owner.
+constexpr uint8_t ACK_TIMEOUT = 255;
 enum class Action: uint8_t {
   SELECT = 1, PAGES, VERIFIED, ATTACH, PROPOSE, COMMITTED, ROLLED_BACK,
   RECOVERY_REQUIRED, RECORD
@@ -62,9 +65,10 @@ struct ProcessWriters::Slot {
   std::function<void()> beforeProposal;
   kj::Own<kj::PromiseFulfiller<void>> attached;
   Reports reports;
+  std::optional<WriteAttempt> queuedGrant;
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
-  bool verified = false, closed = false;
+  bool verified = false, closed = false, unconfirmed = false;
   kj::Own<WriterFrames> receiver;
 
   Slot(WriterRoute route, NodeImage image, OwnerWrites& writes, SizeHistory& history,
@@ -138,7 +142,11 @@ struct ProcessWriters::Slot {
     WriteAttempt attempt{in.id(), in.id()};
     if (action == Action::PROPOSE) {
       KernelWrite offer{database(), attempt, in.word(), in.word(), in.word(), in.word(), in.word()};
+      auto alarm = in.byte();
+      KJ_REQUIRE(alarm <= 1, "invalid proposal alarm flag");
+      if (alarm) offer.alarmDueUnixMs = in.id();
       in.end();
+      if (unconfirmed) return status(admission::Answer::REFUSED);
       if (beforeProposal) beforeProposal();
       auto result = gate.propose(std::move(offer), image.writerCurrent());
       if (result != admission::Answer::ACCEPT) return status(result);
@@ -149,6 +157,7 @@ struct ProcessWriters::Slot {
       return status(result);
     }
     in.end();
+    queuedGrant.reset();  // An explicit settlement never proves a skipped reply.
     switch (action) {
       case Action::COMMITTED: return status(gate.answer(Result::COMMITTED, attempt, false));
       case Action::ROLLED_BACK: return status(gate.answer(Result::ROLLED_BACK, attempt, false));
@@ -252,8 +261,20 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     frame.bytes += reply;
     co_await kj::mv(previous);
     if (ended || broken) co_return;
-    KJ_REQUIRE(process.ready() && (!authority || (!authority->closed && authority->image.writerCurrent())),
-        "writer fenced before answer");
+    KJ_REQUIRE(process.ready());
+    if (authority && reply[0] == 1) {
+      // Permission can expire behind a different open's socket write.
+      // Never upgrade a timeout to success or fail the shared channel.
+      if (authority->closed || !authority->image.writerCurrent()) authority->unconfirmed = true;
+      if (authority->unconfirmed) frame.bytes.back() = char(ACK_TIMEOUT);
+    } else {
+      KJ_REQUIRE(!authority || (!authority->closed && authority->image.writerCurrent()),
+          "writer fenced before answer");
+    }
+    // The grant is no longer provably unsent from this line on. Even
+    // synchronous failure of write() cannot put it back in the queue.
+    if (authority && reply[0] == 9 && reply[17] == char(Action::PROPOSE))
+      authority->queuedGrant.reset();
     try {
       co_await io.wrap(socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes()));
     } catch (kj::Exception& error) {
@@ -298,7 +319,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
       auto length = head.word();
       auto type = head.byte();
       auto id = head.id();
-      KJ_REQUIRE(length >= 9);
+      KJ_REQUIRE(length >= 9, "short writer command");
       size_t offset = 0;
       Slot* authority = nullptr;
       if (type == 2) {
@@ -344,10 +365,12 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         tasks.add(lane.tail.addBranch());
       } else {
         uint64_t binding = 0;
+        std::optional<WriteAttempt> proposal;
         if (type == 12) {
           Input action{std::string_view(body).substr(9)};
           binding = action.id();
           auto op = static_cast<Action>(action.byte());
+          if (op == Action::PROPOSE) proposal = WriteAttempt{action.id(), action.id()};
           if (op == Action::SELECT) {
             if (ended || broken) continue;
             KJ_REQUIRE(!draining, "writer channel is closing");
@@ -367,7 +390,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           }
         }
         auto reply = co_await process.receive(std::move(body), deadline());
-        if (type == 12 && !reply.empty() && reply[18] == 0) authority = process.bindings.at(binding);
+        if (type == 12 && !reply.empty() && reply[18] == 0) {
+          authority = process.bindings.at(binding);
+          if (proposal) authority->queuedGrant = proposal;
+        }
         if (type == 3) authority = process.opens.at(id);
         bool attached = type == 12 && authority && reply[17] == char(Action::ATTACH);
         co_await send(authority, std::move(reply));
@@ -393,11 +419,17 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
   running = &channel;
   KJ_DEFER(running = nullptr);
   co_await channel.read().exclusiveJoin(kj::mv(channel.failure.promise));
+  readComplete = true;
 }
 
 bool ProcessWriters::available(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   return it != routes.end() && it->second->route == route && !it->second->closed;
+}
+
+bool ProcessWriters::unconfirmed(const WriterRoute& route) const {
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  return it != routes.end() && it->second->route == route && it->second->unconfirmed;
 }
 
 bool ProcessWriters::attached(const WriterRoute& route, uint64_t openId) const {
@@ -406,7 +438,8 @@ bool ProcessWriters::attached(const WriterRoute& route, uint64_t openId) const {
   auto it = opens.find(openId);
   if (it == opens.end()) return false;
   auto& slot = *it->second;
-  return slot.route == route && !slot.closed && slot.receiver.get() && slot.image.writerCurrent();
+  return slot.route == route && !slot.closed && !slot.unconfirmed && slot.receiver.get() &&
+      slot.image.writerCurrent();
 }
 
 bool ProcessWriters::close(const WriterRoute& route) {
@@ -424,6 +457,19 @@ bool ProcessWriters::failed() const {
 
 void ProcessWriters::reaped() {
   if (running) running->reaped();
+  exited = true;
+}
+
+void ProcessWriters::reportExit() {
+  KJ_REQUIRE(exited && stopped && !running, "writer exit tail not settled");
+  if (!readComplete) return;  // No exit proof after an interrupted reader.
+  for (auto& [_, slot]: bindings) {
+    auto attempt = std::exchange(slot->queuedGrant, {});
+    if (!attempt || !slot->reports.skippedGrant) continue;
+    auto check = slot->writes.interrupted();
+    if (check && check->offer.attempt == *attempt)
+      slot->reports.skippedGrant(std::move(check));
+  }
 }
 
 void ProcessWriters::drain(std::function<void()> closed) {
@@ -526,11 +572,16 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           break;
         case Action::ATTACH: slot.attach(in); break;
         case Action::RECORD: {
-          KJ_REQUIRE(slot.receiver.get() && slot.image.writerCurrent() && !slot.gate.pending());
+          KJ_REQUIRE(slot.receiver.get() && !slot.gate.pending());
           WalTip tip{slot.route.storageId, in.id(), in.id(), in.word(), in.word(), {}};
           in.take(tip.end.size()).copy(reinterpret_cast<char*>(tip.end.data()), tip.end.size());
           in.end();
           KJ_REQUIRE(tip.openId == slot.open);
+          if (slot.unconfirmed) {
+            out.bytes.back() = 1;
+            break;
+          }
+          KJ_REQUIRE(slot.image.writerCurrent());
           auto sum = slot.image.checksumAt(tip.through);
           co_await slot.image.recordCursor(WalCursor{std::move(tip), sum});
           KJ_REQUIRE(ready() && slot.image.writerCurrent());
@@ -569,12 +620,26 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
   } else if (type == 2) {
     auto& slot = *opens.at(id);
     KJ_REQUIRE(slot.receiver.get() && !slot.closed);
-    auto request = co_await slot.receiver->deliver(std::move(body), deadlineMs);
-    KJ_REQUIRE(ready() && slot.image.writerCurrent());
+    auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
+    if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) slot.unconfirmed = true;
     out.byte(1);
     out.id(request);
-    out.byte(0);
+    out.byte(slot.unconfirmed ? ACK_TIMEOUT : 0);
     co_return std::move(out.bytes);
+  } else if (type == 8) {
+    // MSG_GAVE_UP is a lost client reply, never a rollback. The owner
+    // still has to finish the original append, even after the child exits.
+    auto request = in.id();
+    auto key = in.text();
+    in.id();  // Child monotonic time.
+    in.end();
+    auto found = opens.find(id);
+    if (found == opens.end()) co_return std::string{};
+    auto& slot = *found->second;
+    if (!slot.closed && slot.receiver.get() && slot.receiver->canGiveUp(request) &&
+        key == slot.route.objectName + "/" + std::to_string(slot.route.facet)) {
+      slot.unconfirmed = true;
+    }
   } else if (type == 4) {
     auto& slot = *opens.at(id);
     KJ_REQUIRE(slot.receiver.get() && !slot.closed &&
@@ -588,7 +653,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto found = opens.find(id);
     if (found == opens.end()) co_return std::string{};
     auto& slot = *found->second;
-    if (!slot.receiver.get() || slot.closed || slot.route.facet || !slot.image.writerCurrent())
+    if (!slot.receiver.get() || slot.closed || slot.unconfirmed || slot.route.facet || !slot.image.writerCurrent())
       co_return std::string{};
     auto& name = slot.route.objectName;
     if (type == 9) {

@@ -47,35 +47,14 @@ const changes = store => store.requests.filter(request => request.method !== 'GE
 const clientOf = (store, options) => storeClient(store.send, { sleep: async ms => { sleeps.push(ms); }, ...options });
 const snapshot = store => [...store.objects].map(([key, body]) => key + ':' + body.toString('hex')).sort();
 
-test('a database has the six files of the format in either layout, with complete names', () => {
-  const prefix = `do/${sha('bucket-fill namespace')}/objects/${sha('object/7')}/00000000/`;
-  const gt = '00000001-0000000000000001';
-  const names = (snapshot, merged, small, cut) => [
-    `${prefix}${snapshot}0000000000000064-${gt}.ltx`,
-    `${prefix}${merged}0000000000000065-00000000000000a4-${gt}.ltx`,
-    ...['a5', 'a6', 'a7'].map(commit => `${prefix}${small}00000000000000${commit}-00000000000000${commit}-${gt}.ltx`),
-    `${prefix}${cut}0000000000000001-${gt}-00000000-0000000000000000`,
-  ];
-  assert.equal(databasePrefix(7), prefix);
-  assert.deepEqual(databaseKeys(7, 'subdirs'), names('snapshot/', 'log/1/', 'log/0/', 'cut/'));
-  assert.throws(() => databaseKeys(7, 'flat'), /unknown layout/);
+test('the six literal database keys match the product for index 7, database 0, generation 1, term 1', async () => {
+  // Shared with the data-keys C++ test. Each side builds the keys independently.
+  const fixture = new URL('../fixtures/bucket-fill-database-keys.txt', import.meta.url);
+  const expected = (await readFile(fixture, 'utf8')).trimEnd().split('\n');
+  assert.equal(expected.length, 6);
+  assert.equal(databasePrefix(7), `do/${sha('bucket-fill namespace')}/objects/${sha('object/7')}/00000000/`);
+  assert.deepEqual(databaseKeys(7), expected);
 });
-
-test('the proposed layout writes the six literal names of its review for index 7, database 0, generation 1, term 1',
-  () => {
-    // Written out in full, not built: the namespace and the object are the SHA-256 of "bucket-fill namespace" and
-    // "object/7" (section 4 of docs/bucket-format.md).
-    const directory = 'do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/' +
-      'df6b43cdcd91eb12bc84851881ba9b1c9e4f537b75c7fee968e17c75b9796c7b/00000000/';
-    assert.deepEqual(databaseKeys(7, 'prefixed'), [
-      'snapshot-0000000000000064-00000001-0000000000000001.ltx',
-      'log1-0000000000000065-00000000000000a4-00000001-0000000000000001.ltx',
-      'log0-00000000000000a5-00000000000000a5-00000001-0000000000000001.ltx',
-      'log0-00000000000000a6-00000000000000a6-00000001-0000000000000001.ltx',
-      'log0-00000000000000a7-00000000000000a7-00000001-0000000000000001.ltx',
-      'cut-0000000000000001-00000001-0000000000000001-00000000-0000000000000000',
-    ].map(name => directory + name));
-  });
 
 test('a tenant has a flat entry and two objects of its own; exactly every tenth flat entry has a deletion mark', () => {
   for (let index = 0; index < 1000; index++) {
@@ -168,7 +147,7 @@ const sampleReport = () => {
     times: { create: { n: 2, median, max: median }, list: { n: 2, median: 1, max: 2 },
       delete: { n: 2, median: 3, max: 4 }, objectsPage: { n: 1, median: 200, max: 250 } },
     usage: { memoryBytes: 512 * 1024 ** 2, disk: { usedBytes: gib + size * 4096, usedInodes: 1000 + size * 19 } } });
-  const report = { store: 'rustfs', series: 'databases', layout: 'subdirs', image: 'rustfs/rustfs:1',
+  const report = { store: 'rustfs', series: 'databases', image: 'rustfs/rustfs:1',
     command: 'node tests/cluster/bucket-fill.mjs', started: 'start', concurrency: 64, samples: 2, pages: 100,
     machine: { cpus: 4, cpuModel: 'cpu', memoryBytes: 16 * gib, platform: 'linux', engine: 'docker' },
     baseline: { disk: { type: 'ext4', totalBytes: 100 * gib, freeBytes: 50 * gib, freeInodes: 1e6,
@@ -262,19 +241,19 @@ test('the bucket is ready only when its whole listing is empty, also after an em
 test('a refused write stops the fill, which counts complete and incomplete units in either order', async () => {
   const refuse = (name, status) => memoryStore({ hook: ({ method, key }, pass) =>
     method === 'PUT' && key === name ? { status, body: Buffer.from('<Code>Refused</Code>') } : pass() });
-  const options = { series: 'databases', layout: 'subdirs', from: 0, to: 4 };
+  const options = { series: 'databases', from: 0, to: 4 };
   // One request in flight: database 0 is complete, database 1 refused at its first file, not sent again.
-  let result = await clientOf(refuse(databaseKeys(1, 'subdirs')[0], 403)).fill({ ...options, concurrency: 1 });
+  let result = await clientOf(refuse(databaseKeys(1)[0], 403)).fill({ ...options, concurrency: 1 });
   assert.deepEqual([result.to, result.completed, result.incomplete, result.partialObjects, result.objects,
     result.retries], [2, 1, 1, 0, 6, 0]);
-  assert.deepEqual(result.failure, { unit: 1, error: `PUT ${databaseKeys(1, 'subdirs')[0]}: HTTP 403 Refused`,
+  assert.deepEqual(result.failure, { unit: 1, error: `PUT ${databaseKeys(1)[0]}: HTTP 403 Refused`,
     attempts: 1 });
   // Two in flight: database 0 is refused at its third file while database 1 completes.
-  result = await clientOf(refuse(databaseKeys(0, 'subdirs')[2], 403)).fill({ ...options, concurrency: 2 });
+  result = await clientOf(refuse(databaseKeys(0)[2], 403)).fill({ ...options, concurrency: 2 });
   assert.deepEqual([result.completed, result.incomplete, result.partialObjects, result.objects], [1, 1, 2, 8]);
   // 503 is sent five more times, after 0.25 to 4 seconds, before it stops the fill.
   sleeps.length = 0;
-  result = await clientOf(refuse(databaseKeys(0, 'subdirs')[0], 503)).fill({ ...options, concurrency: 1 });
+  result = await clientOf(refuse(databaseKeys(0)[0], 503)).fill({ ...options, concurrency: 1 });
   assert.deepEqual([result.failure.attempts, result.retries, result.completed, sleeps],
     [6, 5, 0, [250, 500, 1000, 2000, 4000]]);
   // One refusal followed by success is a retried write, not a failure.
@@ -288,7 +267,7 @@ test('a refused write stops the fill, which counts complete and incomplete units
 test('the fill starts no unit, write or retry after the deadline', async () => {
   let now = 0;
   const store = memoryStore({ hook: ({ method }, pass) => { if (method === 'PUT') now++; return pass(); } });
-  const options = { series: 'databases', layout: 'prefixed', from: 0, to: 10, concurrency: 1 };
+  const options = { series: 'databases', from: 0, to: 10, concurrency: 1 };
   let result = await clientOf(store, { clock: () => now }).fill({ ...options, stopAt: 12 });
   assert.deepEqual([result.to, result.completed, result.incomplete, result.timeUp, store.objects.size],
     [2, 2, 0, true, 12]);
@@ -305,12 +284,12 @@ test('the fill starts no unit, write or retry after the deadline', async () => {
   const late = memoryStore({ hook: ({ method, key }, pass) => {
     if (method !== 'PUT') return pass();
     now++;
-    return key === databaseKeys(1, 'prefixed')[2] ? late.reply(503) : pass();
+    return key === databaseKeys(1)[2] ? late.reply(503) : pass();
   } });
   result = await clientOf(late, { clock: () => now }).fill({ ...options, stopAt: 9 });
   assert.deepEqual([result.to, result.completed, result.incomplete, result.partialObjects, result.retries,
     result.failure, result.timeUp], [2, 1, 1, 2, 0, undefined, true]);
-  assert.equal(late.requests.filter(request => request.key === databaseKeys(1, 'prefixed')[2]).length, 1);
+  assert.equal(late.requests.filter(request => request.key === databaseKeys(1)[2]).length, 1);
 
   // The sixth write of the only database ends after the deadline: no unit is left to check the clock before.
   now = 0;
@@ -324,9 +303,9 @@ test('the probe starts no sample or page at or after the deadline, and ends the 
   // The clock counts the requests sent; the deadline passes within the first sample.
   const store = memoryStore();
   let client = clientOf(store, { clock: () => store.requests.length });
-  await client.fill({ series: 'databases', layout: 'subdirs', from: 0, to: 2, concurrency: 1 });
+  await client.fill({ series: 'databases', from: 0, to: 2, concurrency: 1 });
   const before = snapshot(store);
-  let result = await client.probe({ series: 'databases', layout: 'subdirs', size: 2, samples: 3, pages: 1,
+  let result = await client.probe({ series: 'databases', size: 2, samples: 3, pages: 1,
     stopAt: store.requests.length + 1 });
   assert.deepEqual([result.timeUp, result.times.create.n, result.times.delete.n, result.times.objectsPage.n],
     [true, 1, 1, 1]);
@@ -354,7 +333,7 @@ test('the database probe reads listings across short and empty pages and leaves 
   const isDatabase = prefix => prefix.startsWith(objectsPrefix) && prefix.length === databasePrefix(0).length;
   const store = memoryStore({ pageSize: 3, hook: ({ method, key, query }, pass) => {
     const added = size === undefined ? -1 : [0, 1, 2].map(sample => size + sample)
-      .findIndex(index => key === databaseKeys(index, 'subdirs')[0]);
+      .findIndex(index => key === databaseKeys(index)[0]);
     if (method === 'PUT' && added >= 0) {
       seen.push([store.objects.size,
         [...store.objects.keys()].some(name => name.startsWith(databasePrefix(size + added)))]);
@@ -369,13 +348,13 @@ test('the database probe reads listings across short and empty pages and leaves 
   const client = clientOf(store);
   for (const [from, to] of [[0, 5], [5, 8]]) {
     size = undefined;
-    await client.fill({ series: 'databases', layout: 'subdirs', from, to, concurrency: 2 });
+    await client.fill({ series: 'databases', from, to, concurrency: 2 });
     const before = snapshot(store);
     assert.equal(before.length, 6 * to);
     size = to;
     emptyPages = 0;
     seen.length = 0;
-    const result = await client.probe({ series: 'databases', layout: 'subdirs', size, samples: 3, pages: 1 });
+    const result = await client.probe({ series: 'databases', size, samples: 3, pages: 1 });
     assert.deepEqual([result.wrong, result.uncertain, result.refused], [[], [], undefined]);
     assert.deepEqual(Object.values(result.times).map(time => time.n), [3, 3, 3, 3]);
     assert.deepEqual(seen, Array(3).fill([6 * to, false]));
@@ -392,11 +371,11 @@ test('the database probe leaves alone a database prefix with names it did not wr
     query['continuation-token'] === undefined ? store.reply(200, '<IsTruncated>true</IsTruncated>' +
       `<NextContinuationToken>${databasePrefix(5)}</NextContinuationToken>`) : pass() });
   let client = clientOf(store);
-  await client.fill({ series: 'databases', layout: 'subdirs', from: 0, to: 5, concurrency: 1 });
+  await client.fill({ series: 'databases', from: 0, to: 5, concurrency: 1 });
   store.objects.set(`${databasePrefix(5)}unknown`, Buffer.from('x'));
   let before = snapshot(store);
   store.requests.length = 0;
-  let result = await client.probe({ series: 'databases', layout: 'subdirs', size: 5, samples: 3, pages: 1 });
+  let result = await client.probe({ series: 'databases', size: 5, samples: 3, pages: 1 });
   assert.deepEqual(result.wrong,
     [`database 5 lists ${databasePrefix(5)}unknown before its creation and is left alone`]);
   assert.deepEqual([changes(store), snapshot(store)], [[], before]);
@@ -405,11 +384,11 @@ test('the database probe leaves alone a database prefix with names it did not wr
   // A name of no unit in every database: the probe lists one and does not delete the other.
   const other = memoryStore();
   client = clientOf(other);
-  await client.fill({ series: 'databases', layout: 'subdirs', from: 0, to: 5, concurrency: 1 });
+  await client.fill({ series: 'databases', from: 0, to: 5, concurrency: 1 });
   for (let index = 0; index < 5; index++) other.objects.set(`${databasePrefix(index)}unknown`, Buffer.from('x'));
   before = snapshot(other);
   other.requests.length = 0;
-  result = await client.probe({ series: 'databases', layout: 'subdirs', size: 5, samples: 3, pages: 1 });
+  result = await client.probe({ series: 'databases', size: 5, samples: 3, pages: 1 });
   assert.equal(result.wrong.length, 2, result.wrong.join('\n'));
   assert.match(result.wrong[0], /^database \d lists 7 names, 6 of its 6$/);
   assert.match(result.wrong[1], /^database \d lists 7 names, 6 of its 6 before its deletion and is left alone$/);
@@ -420,9 +399,9 @@ test('the database probe leaves alone a database prefix with names it did not wr
   const tokenless = memoryStore({ hook: ({ key, query }, pass) => !key && query.prefix === databasePrefix(1)
     ? tokenless.reply(200, '<IsTruncated>true</IsTruncated>') : pass() });
   client = clientOf(tokenless);
-  await client.fill({ series: 'databases', layout: 'subdirs', from: 0, to: 1, concurrency: 1 });
+  await client.fill({ series: 'databases', from: 0, to: 1, concurrency: 1 });
   tokenless.requests.length = 0;
-  result = await client.probe({ series: 'databases', layout: 'subdirs', size: 1, samples: 1, pages: 1 });
+  result = await client.probe({ series: 'databases', size: 1, samples: 1, pages: 1 });
   assert.deepEqual([result.wrong, changes(tokenless)],
     [[`the listing of ${databasePrefix(1)} stopped without a token`], []]);
 });
@@ -435,10 +414,10 @@ test('a refusal in the probe says whether a timed request was refused and undoes
       ? store.reply(503, '<Code>SlowDown</Code>') : pass() });
     return store;
   };
-  const options = { series: 'databases', layout: 'subdirs', size: 1, samples: 1, pages: 1 };
+  const options = { series: 'databases', size: 1, samples: 1, pages: 1 };
   const run = async store => {
     const client = clientOf(store);
-    await client.fill({ series: 'databases', layout: 'subdirs', from: 0, to: 1, concurrency: 1 });
+    await client.fill({ series: 'databases', from: 0, to: 1, concurrency: 1 });
     const before = snapshot(store);
     const result = await client.probe(options);
     return { result, before, after: snapshot(store) };
@@ -470,8 +449,8 @@ test('a refusal in the probe says whether a timed request was refused and undoes
   assert.deepEqual(after, before);
   sleeps.length = 0;
   ({ result, before, after } = await run(failAfterDeletion(true)));
-  assert.equal(result.cleanup, `database 0 not written again: 6 of 6 requests refused (PUT ${databaseKeys(0,
-    'subdirs')[0]}: HTTP 503 SlowDown)`);
+  assert.equal(result.cleanup, `database 0 not written again: 6 of 6 requests refused ` +
+    `(PUT ${databaseKeys(0)[0]}: HTTP 503 SlowDown)`);
   assert.deepEqual([after.length, sleeps.length], [before.length - 6, 6 * 5]);
 
   // The new database is written and the check of it is refused: it is deleted again.
@@ -503,13 +482,13 @@ test('a refusal in the probe says whether a timed request was refused and undoes
       return response;
     } });
   };
-  const lostDelete = databaseKeys(0, 'subdirs')[2];
+  const lostDelete = databaseKeys(0)[2];
   ({ result, before, after } = await run(arrivesLate('DELETE', lostDelete)));
   assert.deepEqual([result.refused, result.cleanup], [{ error: `DELETE ${lostDelete}: no reply in 60 s`, timed: true },
     `database 0 written again except 1 of 6 names; uncertain: ${lostDelete}, as a DELETE of the probe that got no ` +
     'reply can still arrive']);
   assert.deepEqual(after, before.filter(entry => !entry.startsWith(`${lostDelete}:`)));
-  const lostPut = databaseKeys(1, 'subdirs')[1];
+  const lostPut = databaseKeys(1)[1];
   ({ result, before, after } = await run(arrivesLate('PUT', lostPut)));
   assert.deepEqual([result.refused, result.cleanup], [{ error: `PUT ${lostPut}: no reply in 60 s`, timed: true },
     `database 1 deleted again except 1 of 6 names; uncertain: ${lostPut}, as a PUT of the probe that got no reply ` +
@@ -526,13 +505,13 @@ test('a refusal in the probe says whether a timed request was refused and undoes
 
 test('a name that a fill write without a reply brings back after a deletion is uncertain, not wrong', async () => {
   // Two requests of one write without a reply are one entry, by unit and index of the name.
-  const late = databaseKeys(0, 'subdirs')[2];
+  const late = databaseKeys(0)[2];
   let lost = 0;
   const twice = memoryStore({ hook: ({ method, key }, pass) => {
     if (method === 'PUT' && key === late && lost++ < 2) throw new Refused('no reply', { answered: false });
     return pass();
   } });
-  const filled = await clientOf(twice).fill({ series: 'databases', layout: 'subdirs', from: 0, to: 2, concurrency: 1 });
+  const filled = await clientOf(twice).fill({ series: 'databases', from: 0, to: 2, concurrency: 1 });
   assert.deepEqual([filled.unanswered, filled.retries], [[[0, 2]], 2]);
 
   // The first request for one file of database 0 gets no reply and is applied only after the probe deleted the
@@ -554,10 +533,10 @@ test('a name that a fill write without a reply brings back after a deletion is u
       return pass();
     } });
     const client = clientOf(store);
-    const fill = await client.fill({ series: 'databases', layout: 'subdirs', from: 0, to: 1, concurrency: 1 });
+    const fill = await client.fill({ series: 'databases', from: 0, to: 1, concurrency: 1 });
     assert.deepEqual([fill.unanswered, fill.retries, fill.completed], [[[0, 2]], 1, 1]);
     const before = snapshot(store);
-    const result = await client.probe({ series: 'databases', layout: 'subdirs', size: 1, samples: 1, pages: 1,
+    const result = await client.probe({ series: 'databases', size: 1, samples: 1, pages: 1,
       unanswered: unansweredFor(fill) });
     assert.deepEqual(snapshot(store), before);
     return result;
@@ -568,20 +547,20 @@ test('a name that a fill write without a reply brings back after a deletion is u
   result = await scenario(() => []);
   assert.deepEqual([result.wrong, result.uncertain], [['database 0 still lists 1 names after its deletion'], []]);
   // The write without a reply is of another name than the one the store kept: that name is wrong.
-  result = await scenario(fill => fill.unanswered, { apply: false, kept: databaseKeys(0, 'subdirs')[4] });
+  result = await scenario(fill => fill.unanswered, { apply: false, kept: databaseKeys(0)[4] });
   assert.deepEqual([result.wrong, result.uncertain], [['database 0 still lists 1 names after its deletion'], []]);
 });
 
 test('the database probe reports a listing with a name twice and one missing', async () => {
-  const [, , , a6, a7] = databaseKeys(2, 'subdirs');
+  const [, , , a6, a7] = databaseKeys(2);
   const store = memoryStore({ hook: async (request, pass) => {
     const response = await pass();
     return request.query.prefix === databasePrefix(2)
       ? { status: 200, body: Buffer.from(response.body.toString().replace(a7, a6)) } : response;
   } });
   const client = clientOf(store);
-  await client.fill({ series: 'databases', layout: 'subdirs', from: 0, to: 3, concurrency: 1 });
-  const result = await client.probe({ series: 'databases', layout: 'subdirs', size: 3, samples: 4, pages: 1 });
+  await client.fill({ series: 'databases', from: 0, to: 3, concurrency: 1 });
+  const result = await client.probe({ series: 'databases', size: 3, samples: 4, pages: 1 });
   assert.ok(result.wrong.includes('database 2 lists 6 names, 5 of its 6'), result.wrong.join('\n'));
 });
 
@@ -640,7 +619,7 @@ test('the tenant probe decodes listed names, checks the bytes read and reports a
 // is ever ten times slower.
 function series({ store = memoryStore(), disk = () => ({}), sizes = [10], chunk = 10, deadline, clock = Date.now,
   failUsage } = {}) {
-  const report = { series: 'databases', layout: 'subdirs', steps: [] };
+  const report = { series: 'databases', steps: [] };
   const saved = [];
   const usage = async () => {
     if (failUsage?.()) throw new Error('stats failed');
@@ -725,7 +704,7 @@ test('a refusal in the first chunk is saved before the store is measured, and a 
   let { report, saved } = await series({ store, failUsage: () => full }).run();
   assert.equal(saved.length, 2);
   assert.deepEqual(saved[0].stop, { size: 5, incomplete: 1, partialObjects: 0, reasons: [`the store refused a write ` +
-    `(PUT ${databaseKeys(5, 'subdirs')[0]}: HTTP 507 InsufficientStorage) at attempt 6 of 6`] });
+    `(PUT ${databaseKeys(5)[0]}: HTTP 507 InsufficientStorage) at attempt 6 of 6`] });
   assert.deepEqual(report.stop.usage, { error: 'stats failed' });
   assert.equal(report.steps.length, 0);
 
@@ -737,7 +716,7 @@ test('a refusal in the first chunk is saved before the store is measured, and a 
       ? (refused = true, { status: 403, body: Buffer.alloc(0) }) : pass() });
     return series({ store: filling, disk: () => (refused ? { freeBytes: free } : {}) }).run();
   };
-  const refusal = `the store refused a write (PUT ${databaseKeys(5, 'subdirs')[0]}: HTTP 403) at attempt 1`;
+  const refusal = `the store refused a write (PUT ${databaseKeys(5)[0]}: HTTP 403) at attempt 1`;
   ({ report } = await refusedAt(0));
   assert.deepEqual(report.stop.reasons, ['the store\'s file system filled (the runner\'s disk, not a store failure)',
     refusal]);
@@ -750,11 +729,11 @@ test('a refusal in the first chunk is saved before the store is measured, and a 
   // The probe at 10 databases creates database 10 first; the fill's write of it is the second.
   let writes = 0;
   const shortened = memoryStore({ hook: ({ method, key }, pass) => method === 'PUT' &&
-    key === databaseKeys(10, 'subdirs')[0] && ++writes === 2 ? { status: 403, body: Buffer.alloc(0) } : pass() });
+    key === databaseKeys(10)[0] && ++writes === 2 ? { status: 403, body: Buffer.alloc(0) } : pass() });
   ({ report } = await series({ store: shortened, sizes: [10, 100], disk: () => ({ freeBytes: 2 * gib + 160_000 })
   }).run());
   assert.deepEqual(report.stop, { size: 10, incomplete: 1, partialObjects: 0, usage: report.stop.usage,
-    reasons: [noRoom, `the store refused a write (PUT ${databaseKeys(10, 'subdirs')[0]}: HTTP 403) at attempt 1`] });
+    reasons: [noRoom, `the store refused a write (PUT ${databaseKeys(10)[0]}: HTTP 403) at attempt 1`] });
 });
 
 test('a size cut short by the disk still reports a refusal of its timed requests', async () => {
