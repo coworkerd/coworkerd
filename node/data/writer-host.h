@@ -79,6 +79,7 @@ public:
   kj::Promise<void> attached(Opening);
   kj::Promise<uint64_t> drain(Opening);
   void forget(Opening);
+  void settlePrevious(const TermRecord&);
 
 private:
   struct Writer;

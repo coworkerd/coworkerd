@@ -265,7 +265,7 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
   auto encoder = ltxBlockEncoder(ltx::codec().outputFormat(), DEFAULT_ENCODED_SMALL_LOG_LIMIT);
   WriteCheck late;
   for (std::string_view mode: {"before", "after", "rollback", "refused", "revoked", "unknown",
-      "changed", "foreign", "repeat", "early", "truncated", "version"}) {
+      "changed", "foreign", "repeat", "early", "truncated", "version", "alarm", "flag", "absent"}) {
     OwnerWrites ledger(history, sizes, growth, stream.owner, PublicationPolicy(encoder),
         [](uint64_t frames) { return frames + 64; });
     bool current = mode != "refused";
@@ -276,6 +276,9 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
     auto send = [&](Action action, bool shortWrite = false) {
       auto packet = encode(action, offer);
       if (mode == "version") ++packet[0];
+      constexpr size_t alarmFlag = 3 + 16 + 6 * 4;
+      if (mode == "flag") packet[alarmFlag] = 2;
+      if (mode == "absent") packet[alarmFlag + 1] = 1;
       client.write(kj::arrayPtr(packet.data(), packet.size() - shortWrite)).wait(wait);
     };
     auto exchange = [&](Action action, Answer expected = Answer::ACCEPT) {
@@ -290,7 +293,15 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
       expect(server.poll(wait), "invalid packet received an answer");
       reject([&] { server.wait(wait); });
     };
-    if (mode == "version" || mode == "truncated" || mode == "foreign") {
+    if (mode == "alarm") {
+      offer.alarmDueUnixMs = 0;
+      exchange(Action::PROPOSE, Answer::REFUSED);
+      expect(ledger.empty() && !stream.owner.pending().bytes, "admitted a facet alarm on the socket");
+      client.shutdownWrite();
+      server.wait(wait);
+      continue;
+    }
+    if (mode == "version" || mode == "truncated" || mode == "foreign" || mode == "flag" || mode == "absent") {
       if (mode == "foreign") ++offer.database.number;
       send(Action::PROPOSE, mode == "truncated");
       client.shutdownWrite();
@@ -372,6 +383,9 @@ void kernelWrites(kj::WaitScope& wait) {
       [](uint64_t frames) { return frames + 64; });
   KernelWrite offer{db, {19, 1}, 512, 0, 1, 1, 1};
   auto next = [&]() { ++offer.attempt.sequence; return writes.propose(offer); };
+  auto setter = offer;
+  setter.alarmDueUnixMs = 0;
+  expect(writes.propose(setter) == Refusal::TERM_INACTIVE && writes.empty(), "facet reserved an alarm");
   expect(writes.propose(offer) == Refusal::OBJECT_SIZE, "grew before complete verification");
   {
     OwnerWrites fresh(history, sizes, growth, s.owner, PublicationPolicy(encoder),
@@ -677,6 +691,8 @@ struct Answers {
 struct ConditionalStore final: UploadStore {
   Answers& answers;
   explicit ConditionalStore(Answers& answers): answers(answers) {}
+  uint64_t secondSize = 0;
+  unsigned probes = 0;
 
   kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
     expect(bytes.size() <= 696, "conditional request exceeded the old limit");
@@ -685,11 +701,16 @@ struct ConditionalStore final: UploadStore {
     }, [](uint32_t, std::string_view) {});
     expect(decoded.header.first == file.file.start && decoded.header.last == file.file.end,
         "wrong LTX range in split upload");
+    if (file == two) secondSize = bytes.size();
     co_await answers.create(file);
     co_return CreateResult{true, 200};
   }
   kj::Promise<ObjectListingPage> list(Database, std::string) override { KJ_UNREACHABLE; }
-  kj::Promise<std::optional<ListedObject>> probe(FileKey) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
+    expect(file == two && secondSize && probes == 0, "unexpected split retry");
+    ++probes;
+    return std::optional<ListedObject>{{key(file), 1, "second", secondSize}};
+  }
   kj::Promise<std::optional<ListedObject>> replacement(FileKey) override { KJ_UNREACHABLE; }
   kj::Promise<std::string> range(FileKey, uint64_t, uint64_t, std::string) override { KJ_UNREACHABLE; }
   kj::Promise<std::string> begin(FileKey) override { KJ_UNREACHABLE; }
@@ -769,6 +790,61 @@ void pendingFlush(kj::WaitScope& wait) {
   Uploader writer(db, term, policy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
   switchWriter(s, writer, answers, wait);
 }
+
+// Like the live writer, supply no historical index. A split must use
+// the accepted first log's endpoint after the owner retires that row.
+void splitPredecessor(kj::WaitScope& wait) {
+  Stream s;
+  auto hooks = s.disk.hooks();
+  hooks.point = {};
+  OwnerPublication source{db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks};
+  Answers answers;
+  ConditionalStore store(answers);
+  UploadPolicy policy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 696};
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  auto first = s.append(1);
+  auto second = s.append(2);
+  s.disk.flushes.at(0)->fulfill();
+  s.disk.flushes.at(1)->fulfill();
+  expect(first.wait(wait) == Confirmation::CONFIRMED && second.wait(wait) == Confirmation::CONFIRMED,
+      "missing confirmed split writes");
+  s.owner.stopConfirming();
+  {
+    auto drain = source.drain(writer, 2);
+    expect(!drain.poll(wait) && answers.sent == std::vector{one}, "expected first conditional PUT");
+    answers.first.fulfiller->fulfill();
+    expect(!drain.poll(wait) && answers.sent == std::vector{one, two} && s.owner.unuploaded(0, 2).size() == 1 &&
+        source.chainChecksum(db, 1) == s.disk.points.at(1).checksum, "lost predecessor after first PUT");
+    // The second PUT reached the store. Drop its answer.
+  }
+  source.drain(writer, 2).wait(wait);
+  expect(s.owner.drained() && store.probes == 1 && answers.sent == std::vector{one, two},
+      "retried an already published range");
+  source.published(one);
+  expect(source.chainPageSize(db, 2) == 512 && source.chainChecksum(db, 2) == s.disk.points.at(2).checksum,
+      "duplicate moved the covered endpoint");
+  reject([&] { source.chainChecksum(db, 1); });
+  reject([&] { source.chainPageSize(db, 3); });
+  reject([&] { source.chainChecksum({db.object, 0}, 2); });
+  s.disk.live = false;
+  reject([&] { source.chainPageSize(db, 2); });
+
+  Stream returned(8, {File::CUT, 9, 9, term});
+  auto live = returned.disk.hooks();
+  live.point = {};
+  OwnerPublication prior{db, record, binding, returned.recovered, returned.holder, returned.owner,
+      returned.disk, live};
+  plan.through = 8;
+  plan.cutChain = {{File::CUT, 9, 9, term}};
+  prior.firstOpen(returned.writer, {}, plan);
+  reject([&] { prior.chainChecksum(db, 8); });
+  returned.disk.registration = LiveFacet{db, term, binding};
+  expect(prior.chainPageSize(db, 8) == 512 && prior.chainChecksum(db, 8) == returned.recovered.checksum,
+      "missing recovered predecessor");
+}
 }  // namespace
 
 int main() {
@@ -781,6 +857,7 @@ int main() {
   verifyRegistration(wait);
   retryRegistration(wait);
   pendingFlush(wait);
+  splitPredecessor(wait);
   drainAuthority(wait);
   kernelWrites(wait);
 }

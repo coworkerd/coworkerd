@@ -65,7 +65,16 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(WriterFrames);
 
-  kj::Promise<uint64_t> deliver(std::string body, uint64_t deadlineMs);
+  struct Reply {
+    uint64_t request;
+    Confirmation confirmation;
+  };
+  kj::Promise<Reply> deliver(std::string body, uint64_t deadlineMs);
+  // The last ACK may already be on the socket when the child times out.
+  // The child can also give up before queuing its settled frames.
+  bool canGiveUp(uint64_t request) const {
+    return request && (request == lastRequest || (request > lastRequest && pendingBytes()));
+  }
   // Read one length-prefixed MSG_FRAMES on a dedicated shipper channel.
   // Return false on clean EOF. A reply means every commit was confirmed.
   kj::Promise<bool> receive(kj::AsyncIoStream& stream, std::function<uint64_t()> deadline);

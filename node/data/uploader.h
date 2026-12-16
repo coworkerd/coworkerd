@@ -26,7 +26,7 @@ struct UploadPolicy {
 };
 struct UploadState {
   uint64_t databaseBytes, smallCount, smallBytes, selectedLogBytes;
-  uint64_t mergedCount, mergedBytes;  // log/1/ still beyond the snapshot
+  uint64_t mergedCount, mergedBytes;  // merged logs beyond the snapshot
   uint64_t sinceUploadMs, idleMs;
   bool dirty, mergeOrSnapshotActive;
 };
@@ -61,13 +61,6 @@ public:
   // Expose only a contiguous publishable prefix. A facet's records stay
   // unavailable until its exact registration is confirmed.
   virtual void commits(const FileKey&, const std::function<void(const Commit&)>&) = 0;
-  // Pack a whole candidate range. A disk-backed source can suspend
-  // between records. Visit in order and lend each commit only during
-  // its callback, including when a split requires a second pass.
-  virtual kj::Promise<void> packCommits(const FileKey& file, std::function<void(const Commit&)> visit) {
-    commits(file, visit);
-    return kj::READY_NOW;
-  }
   // Budget pressure evicts local logs before databases. Fetch misses from
   // the bucket. Cache eviction cannot invalidate the unmerged file list.
   virtual std::optional<std::string> localLog(const FileKey&) = 0;
@@ -158,7 +151,7 @@ public:
   // Include late partner files by listing again after a merge or snapshot.
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
   // Use the monotonic clock, the last write and the maintained log window.
-  // A second merge combines accumulated merged logs within log/1/.
+  // A second merge combines accumulated merged logs under the log1- prefix.
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
       uint64_t lastWriteMonotonicMs);
   // Publish small logs in commit order, awaiting each create or proof of
@@ -168,7 +161,11 @@ public:
   // transaction's actual endpoint, including any unlogged tail. A failed
   // hint blocks publication. Replacing published history preserves active
   // alarms without recreating hints retired under §11.
-  kj::Promise<void> upload(FileKey, std::vector<File> inputs);
+  // A retained small log has already been measured. Visit the original
+  // commits in order for chain, resize and hint checks, lending each only
+  // during its callback. Supply the winning pages in ascending order.
+  using RetainedPack = std::function<kj::Promise<ltx::Pages>(std::function<void(const Commit&)>)>;
+  kj::Promise<void> upload(FileKey, std::vector<File> inputs, RetainedPack retained = {});
   // List candidates by page. Before each abort check that the upload is
   // abandoned and the lease still holds. Probe after NoSuchUpload.
   // A rejected continuation fails the pass. Start from the beginning

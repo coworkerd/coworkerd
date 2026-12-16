@@ -16,8 +16,8 @@ enum class Answer: uint8_t { REQUEST, ACCEPT, REFUSED, OBJECT_SIZE, QUOTA };
 // Version, action, status, attempt, proposal fields and database identity.
 // Always echo the entire request, changing only the status byte. The two
 // fixed-length ids are the canonical hexadecimal ids from the data keys.
-using Packet = std::array<kj::byte, 3 + 16 + 6 * 4 + 2 * 64>;
-inline constexpr kj::byte VERSION = 1;
+using Packet = std::array<kj::byte, 3 + 16 + 6 * 4 + 1 + 8 + 2 * 64>;
+inline constexpr kj::byte VERSION = 2;
 
 inline Packet encode(Action action, const KernelWrite& offer) {
   auto& object = offer.database.object;
@@ -35,6 +35,8 @@ inline Packet encode(Action action, const KernelWrite& offer) {
   put(offer.firstFrame);
   put(offer.frameCount);
   put(offer.database.number);
+  put(uint8_t(offer.alarmDueUnixMs.has_value()));
+  put(offer.alarmDueUnixMs.value_or(0));
   for (auto c: object.namespaceId) bytes[at++] = kj::byte(c);
   for (auto c: object.objectId) bytes[at++] = kj::byte(c);
   return bytes;

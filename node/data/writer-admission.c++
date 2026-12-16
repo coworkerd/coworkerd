@@ -20,6 +20,12 @@ KernelWrite decode(const Packet& bytes) {
   get(offer.firstFrame);
   get(offer.frameCount);
   get(offer.database.number);
+  uint8_t alarm;
+  uint64_t due;
+  get(alarm);
+  get(due);
+  KJ_REQUIRE(alarm <= 1 && (alarm || !due), "invalid admission alarm");
+  if (alarm) offer.alarmDueUnixMs = due;
   offer.database.object.namespaceId.assign(reinterpret_cast<const char*>(bytes.data() + at), 64);
   offer.database.object.objectId.assign(reinterpret_cast<const char*>(bytes.data() + at + 64), 64);
   return offer;

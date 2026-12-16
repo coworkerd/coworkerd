@@ -31,6 +31,11 @@ private:
   kj::Path path(uint64_t number) const;
 };
 
+struct OwnerCoverage {
+  FileKey accepted;
+  uint64_t previous;
+};
+
 // The log worker verifies the records one at a time. Only the stream
 // identity, image boundaries and charges pass to CONTROL at startup. A
 // possible exposure is not a confirmation or permission to publish.
@@ -48,6 +53,12 @@ struct OwnerInventory {
       bool operator==(const Image&) const = default;
     };
     std::vector<Image> images = {};
+
+    // CONTROL alone advances this cursor on the shared startup inventory.
+    // A cancelled file job may already have removed part of its range.
+    // Keep the exact request until the worker acknowledges the final sync.
+    mutable std::optional<OwnerCoverage> pendingTrim = {};
+    mutable uint64_t trimmed = 0;
   };
   std::vector<Retained> streams;
   std::vector<FileKey> credits;
@@ -62,10 +73,6 @@ class ReplayResult;
 struct OwnerBase {
   File cut;
   std::shared_ptr<const ReplayResult> result;
-};
-struct OwnerCoverage {
-  FileKey accepted;
-  uint64_t previous;
 };
 // Only the returning publisher can ask to expose the next record.
 // The worker reads the same immutable bytes again before persisting.

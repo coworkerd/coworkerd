@@ -20,14 +20,19 @@ struct KernelWrite {
   Database database;
   WriteAttempt attempt;
   uint32_t pageSize, previousPageCount, finalPageCount, firstFrame, frameCount;
+  // Follow the original grant through settlement, recovery and batched
+  // delivery. A later live alarm report belongs to no particular commit.
+  std::optional<uint64_t> alarmDueUnixMs = std::nullopt;
 
   template <class Proposal>
   static KernelWrite from(const Proposal& p) {
     auto& db = p.database;
-    return {{{std::string(db.namespaceId.begin(), db.namespaceId.size()),
+    KernelWrite offer{{{std::string(db.namespaceId.begin(), db.namespaceId.size()),
         std::string(db.objectId.begin(), db.objectId.size())}, db.number},
         {p.attempt.open, p.attempt.sequence}, p.pageSize, p.previousPageCount, p.finalPageCount,
         p.firstFrame, p.frameCount};
+    KJ_IF_SOME(due, p.alarmDueUnixMs) offer.alarmDueUnixMs = due;
+    return offer;
   }
   uint64_t bytes() const { return uint64_t{frameCount} * (uint64_t{pageSize} + 24); }
 };
@@ -79,6 +84,7 @@ public:
     auto& base = history.current();
     auto id = request.attempt;
     if (retired || waiting() || request.database != base.database || !id.sequence ||
+        (request.database.number && request.alarmDueUnixMs) ||
         !sizes.current(base.database, base.term) ||
         (last && (last->open != id.open || last->sequence >= id.sequence))) {
       return Refusal::TERM_INACTIVE;

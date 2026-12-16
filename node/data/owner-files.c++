@@ -72,13 +72,11 @@ std::optional<Commit> OwnerFiles::read(uint64_t number) const {
 void OwnerFiles::published(const FileKey& accepted, uint64_t previous) {
   // A snapshot or a merge may start long before this stream. Retain
   // the previous endpoint through a partial trim or a lost reply.
-  // A longer verified log can now span that saved endpoint. Start
-  // unlinking at the original debt, including any interrupted trim.
   auto& f = accepted.file;
   auto saved = journal.read();
   KJ_REQUIRE(saved.registered && !saved.settled && f.start && f.start - 1 <= previous &&
       previous < f.end && f.end <= saved.exposed &&
-      previous <= saved.published, "outside local owner records");
+      (previous == saved.published || f.end <= saved.published), "outside local owner records");
   journal.published(accepted);
   for (auto n = previous + 1;; ++n) {
     directory.tryRemove(path(n));

@@ -59,7 +59,7 @@ struct Log {
         pages.size() == count - (count >= lock), "incomplete log image");
   }
 
-  bool append(const FileKey& target, const Commit& commit) {
+  bool append(const FileKey& target, const Commit& commit, bool retainBytes) {
     const auto& payload = commit.payload;
     KJ_REQUIRE(commit.database == target.database && commit.term == target.file.term,
         "commit belongs to another database or term");
@@ -85,7 +85,8 @@ struct Log {
       auto count = bigEndian(frames.data() + 4);
       KJ_REQUIRE(number != 0 && number != 1 + 0x40000000u / size, "invalid SQLite page");
       KJ_REQUIRE((count != 0) == (frames.size() == stride), "invalid commit boundary");
-      pages[number] = frames.substr(24, size);
+      if (retainBytes) pages[number] = frames.substr(24, size);
+      else pages.try_emplace(number);  // only membership for requireImage()
       if (count) truncate(count);
       frames.remove_prefix(stride);
     }
@@ -526,7 +527,7 @@ struct Uploader::State {
     source.published(file);
   }
 
-  void encode(Log& log, const ltx::Chunk& chunk) const {
+  void encode(Log& log, const ltx::Chunk& chunk, const ltx::Pages& retained = {}) const {
     // A file starting at 1 is a full image even under a log name. The
     // ordered map already drops truncated pages and coalesces rewrites.
     if (log.header.first == 1) {
@@ -536,8 +537,11 @@ struct Uploader::State {
     auto format = codec.outputFormat();
     log.header.version = format.version;
     log.header.flags = format.flags;
-    auto trailer = codec.write(log.header, log.post,
-        [&](const ltx::Page& sink) { log.emit(sink); }, chunk);
+    auto emit = [&](const ltx::Page& sink) {
+      if (retained) retained(sink);
+      else log.emit(sink);
+    };
+    auto trailer = codec.write(log.header, log.post, emit, chunk);
     KJ_REQUIRE(trailer.postChecksum == log.post, "encoded log checksum mismatch");
   }
 
@@ -590,13 +594,21 @@ struct Uploader::State {
   }
 
   kj::Promise<std::optional<std::string>> pack(const FileKey& file, std::vector<AlarmHint>& hints,
-      std::vector<uint64_t>& boundaries) {
+      std::vector<uint64_t>& boundaries, const RetainedPack* retained) {
     Log log;
     log.header.pageSize = precedingSize(file.file.start);
-    co_await source.packCommits(file, [&](const Commit& commit) {
-      if (log.append(file, commit) && commit.number != file.file.start) boundaries.push_back(commit.number);
+    auto visit = [&](const Commit& commit) {
+      if (log.append(file, commit, !retained) && commit.number != file.file.start)
+        boundaries.push_back(commit.number);
       if (commit.number > plan.through) addHint(hints, commit);
-    });
+    };
+    ltx::Pages pages;
+    if (retained) {
+      pages = co_await (*retained)(visit);
+      KJ_REQUIRE(bool(pages), "missing retained pages");
+    } else {
+      source.commits(file, visit);
+    }
     KJ_REQUIRE(log.header.last == file.file.end, "missing last commit");
     KJ_REQUIRE(file.file.start == 1 || log.header.preChecksum == source.chainChecksum(db, file.file.start - 1),
         "bad small log pre-checksum");
@@ -606,7 +618,7 @@ struct Uploader::State {
       if (!bytes) return;
       if (chunk.size() > policy.singleRequestBytes - bytes->size()) bytes.reset();
       else bytes->append(chunk);
-    });
+    }, pages);
     co_return bytes;
   }
 
@@ -645,7 +657,7 @@ struct Uploader::State {
     remember(file, size);
   }
 
-  kj::Promise<void> small(FileKey file) {
+  kj::Promise<void> small(FileKey file, const RetainedPack* retained = nullptr) {
     if (pendingSmall && plan.through >= pendingSmall->file.file.end) pendingSmall.reset();
     if (pendingSmall && file.file.end > plan.through) {
       // A later tick may include more commits. Settle the previous PUT
@@ -662,7 +674,8 @@ struct Uploader::State {
     // an oversized range only between whole commits, in prefix order.
     std::vector<AlarmHint> hints;
     std::vector<uint64_t> boundaries;
-    auto bytes = co_await pack(file, hints, boundaries);
+    auto bytes = co_await pack(file, hints, boundaries, retained);
+    KJ_REQUIRE(!retained || (bytes.has_value() && boundaries.empty()), "retained partition changed");
     if (paused || deleted) co_return;
     if (!boundaries.empty()) {
       // Each size run is packed independently. Apply the encoded byte
@@ -1209,7 +1222,7 @@ kj::Promise<void> Uploader::prune(std::vector<ListedObject> page, CoverageState&
   state->afterPruning();
 }
 
-kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs) {
+kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs, RetainedPack retained) {
   auto& s = *state;
   KJ_REQUIRE(file.database == s.db && file.file.term == s.term && file.file.kind != File::CUT,
       "wrong database, term or upload kind");
@@ -1221,7 +1234,7 @@ kj::Promise<void> Uploader::upload(FileKey file, std::vector<File> inputs) {
     KJ_DEFER(s.uploading = false);
     auto started = s.source.monotonicMs();
     auto before = s.plan.through;
-    co_await s.small(std::move(file));
+    co_await s.small(std::move(file), retained ? &retained : nullptr);
     if (s.plan.through > before) s.lastUpload = started;
     co_return;
   }

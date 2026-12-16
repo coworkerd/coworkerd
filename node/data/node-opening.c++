@@ -492,8 +492,14 @@ void NodeControl::fenceOpening(const Shard& shard, uint64_t through) {
 }
 
 void NodeControl::releaseOpenings() {
-  for (auto& [_, held]: openings) {
+  for (auto& [key, held]: openings) {
     held->release();
+    // A separate CONTROL producer or an unfinished installation needs
+    // its own settlement proof. LOG alone cannot speak for either.
+    if (!held->writers.empty() && held->owners.empty() && held->pending.empty() &&
+        held->winner.partners.empty()) {
+      priorWriters[key] = std::make_shared<const TermRecord>(held->winner);
+    }
     dispatch.release(held->winner.shard, held->term);
   }
   openings.clear();
@@ -675,6 +681,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
   }
   held = std::make_shared<OpenedShard>(proposal, record);
   held->returningFrom = returningFrom;
+  node->priorWriters.erase({shard.namespaceId, shard.number});
 }
 
 void NodeGrant::release(Term term) {

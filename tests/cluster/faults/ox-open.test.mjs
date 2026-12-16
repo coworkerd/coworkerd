@@ -181,6 +181,41 @@ test('the direct kernel probe requires distinct private admission and frame sock
   }
 });
 
+test('two tenants require a single active threaded generation', async () => {
+  const base = { fd: 3, pid: 1, twoTenants: true };
+  const active = { ...base, waitForReady() {}, dispatch() {}, waitForExit() {} };
+  for (const process of [base, { ...active, waitForCheckpoint() {}, releaseExit() {} },
+    { ...active, reopen: { fd: 4, start() {}, waitForReady() {}, dispatch() {}, waitForExit() {} } }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { process, confirmed() {} },
+    }), { code: 'ERR_ASSERTION', message: 'two tenants share one active generation' });
+  }
+});
+
+test('the alarm journal case kills only its dedicated active writer', async () => {
+  const active = { fd: 3, pid: 1, alarmCommit: 'alarm', waitForReady() {}, dispatch() {}, waitForExit() {} };
+  for (const process of [{ ...active, alarmCommit: 'unknown' }, { ...active, twoTenants: true },
+    { ...active, alarmCommit: 'alarm-clear', splitLogs: true }, { ...active, reopen: {} }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { process, confirmed() {} },
+    }), { code: 'ERR_ASSERTION', message: 'isolate the alarm commit' });
+  }
+});
+
+test('the split upload uses its own active writer', async () => {
+  const base = { fd: 3, pid: 1, splitLogs: true };
+  const active = { ...base, waitForReady() {}, dispatch() {}, waitForExit() {} };
+  for (const process of [base, { ...active, twoTenants: true }, { ...active, waitForCheckpoint() {}, releaseExit() {} },
+    { ...active, reopen: { fd: 4, start() {}, waitForReady() {}, dispatch() {}, waitForExit() {} } }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { process, confirmed() {} },
+    }), { code: 'ERR_ASSERTION', message: 'split the live writer alone' });
+  }
+});
+
 test('a competing term is confined to the partner switch fixture', async () => {
   for (const settings of [{ contest: 'void' }, { switchPartners: true, contest: 'unknown' }]) {
     await assert.rejects(oxFirstTerm('unused', 'unused', {

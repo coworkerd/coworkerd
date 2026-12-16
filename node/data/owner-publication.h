@@ -24,8 +24,9 @@ struct PublicationPoint {
 
 struct PublicationHooks {
   std::function<std::optional<LiveFacet>()> registration;
-  // Include only inherited positions and commits accepted by this
-  // OwnerLog. Index the latter when flush starts, before the I/O waits.
+  // History and snapshot queries need an index of inherited positions
+  // and commits accepted by this OwnerLog. Index the latter when flush
+  // starts. Sequential small logs only need the covered prefix below.
   std::function<PublicationPoint(uint64_t)> point;
   std::function<kj::Promise<void>(AlarmHint)> hint;
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
@@ -42,7 +43,7 @@ public:
       PublicationHooks hooks, std::function<void(const FileKey&, uint64_t)> accepted = {})
       : db(std::move(db)), term{WRITE_GENERATION, record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
-        through(recovered.through), accepted(std::move(accepted)) {
+        through(recovered.through), end{recovered.pageSize, recovered.checksum}, accepted(std::move(accepted)) {
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
 
@@ -113,10 +114,10 @@ public:
       KJ_REQUIRE(scope == db && leaseValid(term));
       return 0;
     }
-    return point(scope, position).checksum;
+    return chainEnd(scope, position).checksum;
   }
   uint32_t chainPageSize(const Database& scope, uint64_t position) override {
-    return point(scope, position).image.pageSize;
+    return chainEnd(scope, position).pageSize;
   }
   void snapshot(const Database& scope,
       const std::function<void(const ltx::Header&, const ltx::Pages&)>& visit) override {
@@ -140,19 +141,26 @@ public:
     KJ_REQUIRE(f.kind != File::CUT && prefixInBucket(file.database, f.term, f.start - 1),
         "unrelated or discontinuous publication");
     if (f.end <= through) return;
+    ChainEnd next;
     if (f.kind == File::SNAPSHOT) {
       // A snapshot answer (including a completed listing after a lost
       // PUT) can precede local flush. Verify the admitted endpoint and
       // let the log defer confirmation and the refund until that flush.
-      (void)point(db, f.end);
+      auto verified = point(db, f.end);
+      next = {verified.image.pageSize, verified.checksum};
     } else {
       auto last = log.unuploaded(f.end - 1, 1);
       KJ_REQUIRE(!last.empty() && last.front().database == db && last.front().term == term &&
           last.front().number == f.end, "coverage outside released prefix");
+      // uploaded() can retire the last record before the uploader
+      // packs the suffix. Save exactly this boundary, not the newest
+      // flushed WAL position, which may be several commits ahead.
+      next = {last.front().payload.pageSize, last.front().postChecksum};
     }
     log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
     if (accepted) accepted(file, through);
+    end = next;
     through = f.end;
   }
   bool abandoned(const MultipartCandidate& candidate) const override {
@@ -169,6 +177,11 @@ private:
   OwnerIO& io;
   PublicationHooks hooks;
   uint64_t through;
+  struct ChainEnd {
+    uint32_t pageSize;
+    uint64_t checksum;
+  };
+  ChainEnd end;
   std::function<void(const FileKey&, uint64_t)> accepted;
   bool opened = false;
 
@@ -176,6 +189,15 @@ private:
     if (!name) return true;
     auto proof = hooks.registration();
     return proof && proof->database == db && proof->term == term && proof->name == *name;
+  }
+  ChainEnd chainEnd(const Database& scope, uint64_t position) const {
+    if (hooks.point) {
+      auto value = point(scope, position);
+      return {value.image.pageSize, value.checksum};
+    }
+    KJ_REQUIRE(position && position == through && prefixInBucket(scope, term, position),
+        "missing verified publication boundary");
+    return end;
   }
   PublicationPoint point(const Database& scope, uint64_t position) const {
     KJ_REQUIRE(scope == db && leaseValid(term) && position && hooks.point);

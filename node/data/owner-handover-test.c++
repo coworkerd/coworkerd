@@ -250,36 +250,50 @@ uint64_t sumOf(std::string_view page) {
 // Exercise the last free planning slot without making 131,071 HTTP
 // requests. Resolve every selected predecessor with the real planner,
 // checking the actual uploaded LTX against its independent page checksum.
-std::shared_ptr<const PriorHistory> fullPlan(const Bucket& bucket, unsigned& reads) {
+std::shared_ptr<const PriorHistory> fullPlan(const Bucket& bucket, unsigned& reads, uint64_t base) {
   std::vector<ListedObject> listing{{key(cut), 0, "\"cut\"", 3}};
-  for (uint64_t n = 1; n < MAX_PLANNING_RECORDS; ++n) {
+  for (uint64_t n = 1; n <= base; ++n) {
     listing.push_back({key(FileKey{db, {File::SMALL_LOG, n, n, term}}), 0, "\"old\"", 1});
   }
   for (auto& [name, bytes]: bucket.files) {
     if (name != key(cut)) listing.push_back({name, 0, "\"v1\"", bytes.size()});
   }
   auto before = sumOf(std::string(512, 'a'));
+  std::vector<uint64_t> slots{ltx::pageChecksum(1, std::string(512, 'a'))};
   auto selected = VerifiedHistory::resolve(db, listing, [&](const FileKey& id, const ListedObject& item) {
     ++reads;
-    if (id.file.end < MAX_PLANNING_RECORDS) {
+    if (id.file.end <= base) {
       return AppliedFile{{true, id.file.start == 1 ? 0 : before, before, before}, 512, 1, 1};
     }
     const auto& bytes = bucket.files.at(item.key);
-    uint64_t actual = 0;
     auto result = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t size) {
       return bytes.substr(offset, size);
     }, [&](uint32_t n, std::string_view page) {
-      KJ_REQUIRE(n == 1);
-      actual = sumOf(page);
+      KJ_REQUIRE(n == 1 || n == 2);
+      if (n > slots.size()) slots.resize(n);
+      slots[n - 1] = ltx::pageChecksum(n, page);
     });
     KJ_REQUIRE(result.header.first == id.file.start && result.header.last == id.file.end);
-    return AppliedFile{{true, result.header.preChecksum, result.trailer.postChecksum, actual}, 512, 1, 1};
+    return AppliedFile{{true, result.header.preChecksum, result.trailer.postChecksum,
+        ltx::databaseChecksum(512, slots)}, 512, result.header.pageCount, result.index.size()};
   });
   return std::make_shared<const PriorHistory>(PriorHistory{
       std::get<VerifiedHistory>(std::move(selected)), std::move(listing)});
 }
 
-enum class Case { PACK, SPLIT, REWRITE, DISTINCT, RETRY, LONGER, MISMATCH, LAST_SLOT };
+uint64_t peakBytes() {
+  rusage usage{};
+  KJ_SYSCALL(getrusage(RUSAGE_SELF, &usage));
+#ifdef __APPLE__
+  return usage.ru_maxrss;
+#else
+  return uint64_t(usage.ru_maxrss) * 1024;
+#endif
+}
+
+enum class Case {
+  BOUNDED, PACK, SPLIT, REWRITE, SHRINK, DISTINCT, RETRY, LONGER, PARTIAL, MISMATCH, LAST_SLOT, TWO_SLOTS, NO_ROOM
+};
 
 void recover(kj::AsyncIoContext& io, Case which) {
   Fixture f(io);
@@ -295,8 +309,11 @@ void recover(kj::AsyncIoContext& io, Case which) {
   RecoveryJournal journal(*dir, db, term);
   OwnerFiles records(*dir, db, term, 0);
   journal.registered(space);
-  const uint64_t base = which == Case::LAST_SLOT ? MAX_PLANNING_RECORDS - 1 : 1;
-  const uint64_t end = base + (which == Case::LAST_SLOT ? 3 :
+  bool bounded = which == Case::BOUNDED;
+  bool twoSlots = which == Case::TWO_SLOTS || which == Case::NO_ROOM;
+  const uint64_t base = (which == Case::LAST_SLOT || which == Case::NO_ROOM) ? MAX_PLANNING_RECORDS - 1 :
+      (twoSlots ? MAX_PLANNING_RECORDS - 2 : 1);
+  const uint64_t end = base + (bounded ? 16 : which == Case::LAST_SLOT || which == Case::PARTIAL ? 3 :
       (which == Case::LONGER || which == Case::DISTINCT ? 2 : 4));
   journal.published({db, {File::SMALL_LOG, 1, base, term}});
   std::string initial(512, 'a');
@@ -312,16 +329,46 @@ void recover(kj::AsyncIoContext& io, Case which) {
   std::mt19937 noise(19);
   std::vector<uint64_t> sums;
   for (uint64_t n = base + 1; n <= end; ++n) {
+    if (bounded) {
+      // Sixteen disjoint 2 MiB commits. Compressible pages fit in one
+      // request, but copying the raw winning pages would retain 32 MiB.
+      std::string frames;
+      frames.reserve(512 * (4096 + 24));
+      for (uint32_t i = 0; i < 512; ++i) {
+        uint32_t number = sums.size() + 1;
+        std::string page(4096, char(n));
+        sums.push_back(ltx::pageChecksum(number, page));
+        std::string header(24, 0);
+        header[2] = char(number >> 8);
+        header[3] = char(number);
+        if (i == 511) header.replace(4, 4, header, 0, 4);
+        frames += header;
+        frames += page;
+      }
+      auto post = ltx::databaseChecksum(4096, sums);
+      total += ownerRecordBytes(frames.size());
+      records.append({db, 0, term, n, pre, post, {sample(n), 4096, std::move(frames), n == end ? 0 : n}});
+      pre = post;
+      continue;
+    }
     uint32_t size = which == Case::SPLIT && n > base + 2 ? 1024 : 512;
     std::string page(size, char('a' + n - base));
     auto post = sumOf(page);
     std::string frame(24, 0);
-    if (which == Case::DISTINCT) {
-      for (auto& byte: page) byte = char(noise());
-      sums.push_back(ltx::pageChecksum(n - base, page));
+    // An oversized intermediate log can still fit after a rewrite.
+    bool shrink = which == Case::SHRINK;
+    uint32_t number = which == Case::DISTINCT ? n - base :
+        (shrink ? 1 + (n - base - 1) % 2 : (twoSlots && n == end ? 2 : 1));
+    if (which == Case::DISTINCT || twoSlots || shrink) {
+      if (!shrink || n <= base + 2) {
+        for (auto& byte: page) byte = char(noise());
+      }
+      if (sums.size() < number) sums.resize(number);
+      sums[number - 1] = ltx::pageChecksum(number, page);
       post = ltx::databaseChecksum(size, sums);
     }
-    frame[3] = frame[7] = which == Case::DISTINCT ? n - base : 1;
+    frame[3] = number;
+    frame[7] = shrink ? sums.size() : number;
     frame += page;
     total += ownerRecordBytes(frame.size());
     records.append({db, 0, term, n, pre, post, {sample(n), size, frame, n == end ? 0 : n}});
@@ -348,14 +395,28 @@ void recover(kj::AsyncIoContext& io, Case which) {
     }, {}};
   ObjectStore objects(f.config, io.provider->getNetwork(), io.provider->getTimer());
   auto store = makeUploadStore(objects, "unit");
-  bool loseSave = which == Case::RETRY || which == Case::LONGER;
+  // Check the peak before storing any HTTP request body. Scale the
+  // 512:384 MiB case by 16 and include the encoder's private page copies.
+  auto ceiling = peakBytes() + (24u << 20);
+  bool partial = which == Case::PARTIAL;
+  bool loseSave = which == Case::RETRY || which == Case::LONGER || partial;
+  std::vector<OwnerCoverage> trims;
   unsigned captures = 0, exposures = 0;
   std::weak_ptr<const OwnerFileReply> borrowed;
   RetainedOwner worker{*budget, *store, {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20},
     [&](OwnerAction action) -> kj::Promise<std::shared_ptr<const OwnerFileReply>> {
       OwnerFileJob job{*f.epoch, f.epoch, space, db, term, 0, action};
+      if (auto file = std::get_if<OwnerCoverage>(&action)) trims.push_back(*file);
       if (auto file = std::get_if<OwnerCoverage>(&action); file && loseSave) {
         journal.published(file->accepted);
+        if (partial) {
+          // Stop after removing 2, before removing 3 or syncing the directory.
+          for (auto& name: dir->listNames()) {
+            if (std::string_view(name.begin(), name.size()).ends_with("-2.commit")) {
+              dir->remove(kj::Path::parse(name));
+            }
+          }
+        }
         loseSave = false;
         KJ_FAIL_REQUIRE("interrupted trim");
       }
@@ -375,7 +436,7 @@ void recover(kj::AsyncIoContext& io, Case which) {
     },
     [&]() -> kj::Promise<std::shared_ptr<const PriorHistory>> {
       ++captures;
-      if (which == Case::LAST_SLOT) co_return fullPlan(bucket, bucket.reads);
+      if (base != 1) co_return fullPlan(bucket, bucket.reads, base);
       if ((which == Case::MISMATCH && captures == 2) || (which == Case::RETRY && captures == 3)) {
         // A self-consistent LTX can still describe another owner image.
         auto& body = bucket.files.at(key(FileKey{db, {File::SMALL_LOG, 2, end, term}}));
@@ -392,17 +453,32 @@ void recover(kj::AsyncIoContext& io, Case which) {
     [&](AlarmHint hint) -> kj::Promise<void> {
       KJ_REQUIRE(hint.dueUnixMs == (hint.commit == end ? 0 : hint.commit) &&
           hint.commit == base + bucket.hints.size() + 1, "wrong alarm order");
+      if (bounded && bucket.hints.empty()) {
+        KJ_REQUIRE(peakBytes() < ceiling, peakBytes(), ceiling, "unbounded retained page storage");
+      }
       bucket.hints.push_back(hint.commit);
-      return kj::READY_NOW;
+      // Unlike a real worker, the synthetic 65k-log planner runs on this
+      // loop. Poll through its elapsed time before starting the PUT timer.
+      co_await io.provider->getTimer().atTime(kj::systemPreciseMonotonicClock().now());
     }, [] { return true; }};
-  if (which == Case::REWRITE || which == Case::DISTINCT) worker.policy.singleRequestBytes = 1024;
+  if (which == Case::REWRITE || which == Case::SHRINK || which == Case::DISTINCT)
+    worker.policy.singleRequestBytes = 1024;
   if (which == Case::LAST_SLOT) worker.policy.singleRequestBytes = 696;
+  if (twoSlots) worker.policy.singleRequestBytes = 1100;
+  if (bounded) worker.policy.singleRequestBytes = (68u << 20) / 16;
   auto run = [&] { worker.recover(stream, saved, frozen).wait(wait); };
   auto blocked = [&] {
     KJ_REQUIRE(kj::runCatchingExceptions(run) != kj::none && records.read(end).has_value() &&
         !budget->reserve(db, term, 1), "returned credit without durable proof");
   };
-  if (which == Case::RETRY || which == Case::LONGER) {
+  if (which == Case::NO_ROOM) {
+    auto error = kj::runCatchingExceptions(run);
+    KJ_REQUIRE(error != kj::none && KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED &&
+        !bucket.puts && bucket.hints.empty() && records.read(end) && !budget->reserve(db, term, 1),
+        "spent the last slot without a complete partition");
+    return;
+  }
+  if (which == Case::RETRY || which == Case::LONGER || partial) {
     bucket.delay = true;
     blocked();
     KJ_REQUIRE(journal.read().published == base && bucket.puts == 1 && bucket.pending.size() == 1 &&
@@ -419,13 +495,15 @@ void recover(kj::AsyncIoContext& io, Case which) {
     } else {
       // The old single-commit create wins the first race. Lose the
       // trim reply, then let the wider upload win the next selection.
-      auto shorter = key(FileKey{db, {File::SMALL_LOG, 2, 2, term}});
-      std::string second(512, 'b');
-      ltx::codec().write({format.version, format.flags, 512, 1, 2, 2, sumOf(initial), sample(2)},
+      uint64_t last = partial ? 3 : 2;
+      auto shorter = key(FileKey{db, {File::SMALL_LOG, 2, last, term}});
+      std::string second(512, partial ? 'c' : 'b');
+      ltx::codec().write({format.version, format.flags, 512, 1, 2, last, sumOf(initial), sample(last)},
           sumOf(second), [&](const ltx::Page& visit) { visit(1, second); },
           [&](auto bytes) { bucket.files[shorter] += bytes; });
       blocked();
-      KJ_REQUIRE(!loseSave && journal.read().published == 2 && records.read(2).has_value() &&
+      KJ_REQUIRE(!loseSave && journal.read().published == last && records.read(2).has_value() == !partial &&
+          records.read(last).has_value() &&
           bucket.pending.size() == 1, "missed shorter publication");
       bucket.files.merge(bucket.pending);
     }
@@ -435,21 +513,45 @@ void recover(kj::AsyncIoContext& io, Case which) {
     KJ_REQUIRE(journal.read().published == base && bucket.puts == 1, "trusted another owner image");
   }
   run();
+  if (which == Case::PACK) {
+    // Compare the actual request path independently of key() and parseKey().
+    auto prefix = "do/" + std::string(64, 'a') + "/objects/" + std::string(64, 'b') + "/00000000/";
+    auto suffix = "0000000000000002-0000000000000005-00000001-0000000000000007.ltx";
+    KJ_REQUIRE(bucket.files.contains(prefix + "log0-" + suffix) &&
+        !bucket.files.contains(prefix + "log/0/" + suffix), "wrong retained log key");
+  }
+  if (partial) {
+    KJ_REQUIRE(trims.size() == 3 && trims[0].previous == 1 && trims[1].previous == 1 &&
+        trims[0].accepted == trims[1].accepted && trims[1].accepted.file.end == 3 &&
+        trims[2].previous == 3 && trims[2].accepted.file.start == 2 && trims[2].accepted.file.end == 4,
+        "replaced a partial trim with wider coverage");
+    // Another root on the same shard may fail after this one finishes.
+    run();
+    KJ_REQUIRE(trims.size() == 3, "repeated a settled root trim");
+  }
   frozen.verify(old).wait(wait);
   KJ_REQUIRE(journal.read().published == end && !records.read(base + 1) && !records.read(end) &&
       budget->reserve(db, term, total) != nullptr, "did not settle exact startup debt");
   KJ_REQUIRE(borrowed.expired() && exposures == end - base, "repeated exposure during split");
-  auto logs = which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
+  auto logs = twoSlots || which == Case::SPLIT || which == Case::DISTINCT ? 2u : 1u;
   KJ_REQUIRE(bucket.puts == logs && bucket.hints.size() == end - base, "lost upload batching");
   for (auto& [name, bytes]: bucket.files) {
     if (name == key(cut) || name == key(first)) continue;
     auto log = std::get<FileKey>(*parseKey(name));
+    if (twoSlots) {
+      KJ_REQUIRE((log.file.start == base + 1 && log.file.end == end - 1) ||
+          (log.file.start == end && log.file.end == end), "wasted final planning slots");
+    }
+    ltx::LogSize layout;
     auto encoded = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t size) {
       return bytes.substr(offset, size);
-    }, [](auto, auto) {});
+    }, [&](uint32_t number, std::string_view page) {
+      layout.put(number, ltx::compressPage(page).size());
+    });
+    KJ_REQUIRE(layout.fits(bytes.size()) && !layout.fits(bytes.size() - 1), "incorrect retained log size");
     KJ_REQUIRE(encoded.header.timestampMs == sample(log.file.end), "resampled retained commit");
   }
-  if (which != Case::RETRY && which != Case::LONGER && which != Case::MISMATCH) {
+  if (!partial && which != Case::RETRY && which != Case::LONGER && which != Case::MISMATCH) {
     KJ_REQUIRE(captures == 2 && bucket.reads == 2 * base + logs, "replayed prefix per commit");
   }
 }
@@ -458,10 +560,12 @@ void recover(kj::AsyncIoContext& io, Case which) {
 
 int main() {
   auto io = kj::setupAsyncIo();
+  recover(io, Case::BOUNDED);
   boundedReplay(io);
   movingListing(io);
-  for (auto which: {Case::PACK, Case::SPLIT, Case::LAST_SLOT, Case::REWRITE, Case::DISTINCT,
-           Case::RETRY, Case::LONGER, Case::MISMATCH}) {
+  for (auto which: {Case::TWO_SLOTS, Case::NO_ROOM, Case::PACK, Case::SPLIT, Case::LAST_SLOT,
+           Case::REWRITE, Case::SHRINK, Case::DISTINCT, Case::RETRY, Case::LONGER, Case::PARTIAL,
+           Case::MISMATCH}) {
     recover(io, which);
   }
 }

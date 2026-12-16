@@ -1,6 +1,9 @@
 #include "owner-handover.h"
 #include "replay-job.h"
 
+#include <ranges>
+#include <set>
+
 namespace coworkerd::data {
 namespace {
 
@@ -42,8 +45,15 @@ public:
     Uploader writer(db, term, owner.policy, owner.store, *this,
         ltx::codec(), bucketReadRules(), ltx::checksums());
     writer.firstOpen(prefix.listing, prefix.history.plan());
-    FileKey range{db, {File::SMALL_LOG, sent + 1, stream.through, term}};
-    co_await writer.upload(range, {});
+    co_await measure();
+    auto& plan = prefix.history.plan();
+    KJ_REQUIRE(plan.logs.size() + plan.excluded.size() <= MAX_PLANNING_RECORDS);
+    auto slots = MAX_PLANNING_RECORDS - plan.logs.size() - plan.excluded.size();
+    for (auto end: partition(slots)) {
+      FileKey range{db, {File::SMALL_LOG, sent + 1, end, term}};
+      co_await writer.upload(range, {}, [&](auto visit) { return pack(range.file, visit); });
+      KJ_REQUIRE(sent == end && owner.live(), "unanswered retained split");
+    }
     KJ_REQUIRE(sent == stream.through && owner.live(), "unanswered retained upload");
   }
 
@@ -85,28 +95,6 @@ public:
   }
   void commits(const FileKey&, const std::function<void(const Commit&)>&) override { KJ_UNREACHABLE; }
 
-  kj::Promise<void> packCommits(const FileKey& wanted, std::function<void(const Commit&)> consume) override {
-    auto& file = wanted.file;
-    KJ_REQUIRE(file.kind == File::SMALL_LOG && file.start && file.start <= file.end &&
-        file.end <= stream.through && prefixInBucket(wanted.database, file.term, file.start - 1));
-    // Rewrites of the same page cost one encoded page, however many
-    // WALs they span. Keep just the current record on loan. If the
-    // encoder splits, reread the sealed records without exposing twice.
-    for (auto n = file.start;; ++n) {
-      current = co_await owner.local(RetainedCommit{n, false});
-      KJ_DEFER(current.reset());
-      auto& entry = checkRecord(current, stream, startup, n);
-      KJ_REQUIRE(owner.live() && entry.preChecksum == chainChecksum(stream.database, n - 1),
-          "unrelated predecessor of recovered write");
-      if (n > prepared) {
-        UploadRecord charge{stream.database, stream.term, n, ownerRecordBytes(entry.payload.frames.size())};
-        KJ_REQUIRE(co_await owner.budget.prepareExposure(charge, *this), "recovered record unavailable");
-        prepared = n;
-      }
-      consume(entry);
-      if (n == file.end) break;
-    }
-  }
   uint64_t chainChecksum(const Database& db, uint64_t number) override {
     KJ_REQUIRE(db == stream.database);
     return number == base ? checksum : image(number).checksum;
@@ -140,6 +128,124 @@ private:
   uint64_t prepared = base;
   Record current;
 
+  struct Frame {
+    uint32_t page, bytes;
+  };
+  std::vector<std::vector<Frame>> lengths;
+  std::map<uint32_t, std::string> packed;
+
+  kj::Promise<void> measure() {
+    // Keep two integers per frame. Neither WAL contents nor encoded
+    // blocks survive this pass, even if the tail spans many requests.
+    for (auto n = base + 1;; ++n) {
+      current = co_await owner.local(RetainedCommit{n, false});
+      KJ_DEFER(current.reset());
+      auto& entry = checkRecord(current, stream, startup, n);
+      KJ_REQUIRE(owner.live() && entry.preChecksum == chainChecksum(stream.database, n - 1),
+          "unrelated predecessor of recovered write");
+      UploadRecord charge{stream.database, stream.term, n, ownerRecordBytes(entry.payload.frames.size())};
+      KJ_REQUIRE(co_await owner.budget.prepareExposure(charge, *this), "recovered record unavailable");
+      prepared = n;
+      auto size = entry.payload.pageSize;
+      auto& row = lengths.emplace_back();
+      std::string_view frames(entry.payload.frames);
+      row.reserve(frames.size() / (size + 24));
+      while (!frames.empty()) {
+        auto p = reinterpret_cast<const unsigned char*>(frames.data());
+        auto page = uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+        auto block = ltx::compressPage(frames.substr(24, size));
+        row.push_back({page, uint32_t(block.size())});
+        frames.remove_prefix(size + 24);
+      }
+      if (n == stream.through) break;
+    }
+  }
+
+  // Adding a commit can shrink a log. Find the furthest fitting end
+  // within each page-size run, including after an oversized prefix.
+  // Starting the next log later can only remove pages from it, so this
+  // uses no more slots than any other partition. Decide before any PUT.
+  std::vector<uint64_t> partition(size_t slots) const {
+    // A page never rewritten or truncated in the rest of its size run
+    // contributes at least its compressed bytes to every later end. Stop
+    // there instead of scanning a large disjoint suffix for every split.
+    std::vector<uint64_t> fixed(lengths.size());
+    std::set<uint32_t> later;
+    uint32_t through = UINT32_MAX;
+    for (auto n = stream.through; n > base; --n) {
+      if (n < stream.through && image(n).pageSize != image(n + 1).pageSize) {
+        later.clear();
+        through = UINT32_MAX;
+      }
+      through = std::min(through, image(n).pageCount);
+      auto i = n - base - 1;
+      for (auto& frame: std::views::reverse(lengths[i])) {
+        if (frame.page <= through && later.insert(frame.page).second) fixed[i] += frame.bytes;
+      }
+    }
+    later.clear();
+    std::vector<uint64_t> ends;
+    auto start = base;
+    while (start < stream.through) {
+      auto end = start;
+      auto width = image(start + 1).pageSize;
+      ltx::LogSize layout;
+      uint64_t minimum = 0;
+      for (auto n = start + 1;; ++n) {
+        if (image(n).pageSize != width) break;
+        minimum += fixed[n - base - 1];
+        if (minimum > owner.policy.singleRequestBytes) break;
+        for (auto frame: lengths[n - base - 1]) layout.put(frame.page, frame.bytes);
+        layout.truncate(image(n).pageCount);
+        if (layout.fits(owner.policy.singleRequestBytes)) end = n;
+        if (n == stream.through) break;
+      }
+      if (end == start || ends.size() == slots)
+        kj::throwFatalException(storageFailure(kj::Exception::Type::OVERLOADED,
+            kj::str("retained logs exceed request or replay limit")));
+      ends.push_back(end);
+      start = end;
+    }
+    return ends;
+  }
+
+  kj::Promise<ltx::Pages> pack(const File& file, std::function<void(const Commit&)> consume) {
+    KJ_REQUIRE(file.start == sent + 1 && file.end <= prepared && packed.empty());
+    std::map<uint32_t, const Frame*> winners;
+    for (auto n = file.start;; ++n) {
+      for (auto& frame: lengths[n - base - 1]) winners[frame.page] = &frame;
+      winners.erase(winners.upper_bound(image(n).pageCount), winners.end());
+      if (n == file.end) break;
+    }
+    auto remaining = owner.policy.singleRequestBytes;
+    auto width = image(file.start).pageSize;
+    for (auto n = file.start;; ++n) {
+      auto reply = co_await owner.local(RetainedCommit{n, false});
+      auto& entry = checkRecord(reply, stream, startup, n);
+      KJ_REQUIRE(owner.live() && entry.payload.pageSize == width);
+      consume(entry);
+      std::string_view data(entry.payload.frames);
+      for (auto& frame: lengths[n - base - 1]) {
+        auto found = winners.find(frame.page);
+        if (found != winners.end() && found->second == &frame) {
+          auto block = ltx::compressPage(data.substr(24, width));
+          KJ_REQUIRE(block.size() == frame.bytes && frame.bytes <= remaining, "changed retained block");
+          remaining -= frame.bytes;
+          packed.emplace(frame.page, std::move(block));
+        }
+        data.remove_prefix(width + 24);
+      }
+      if (n == file.end) break;
+    }
+    co_return ltx::Pages([this, width](const ltx::Page& sink) {
+      // Release each compressed block as the writer produces its output.
+      while (!packed.empty()) {
+        auto page = packed.extract(packed.begin());
+        sink(page.key(), ltx::expandPage(page.mapped(), width));
+      }
+    });
+  }
+
   const OwnerInventory::Retained::Image& image(uint64_t number) const {
     KJ_REQUIRE(number > base && number <= prepared, "outside retained upload");
     return startup.images.at(number - startup.evidence.published - 1);
@@ -153,9 +259,9 @@ kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
   const auto& db = stream.database;
   auto term = stream.term;
   checkJournal(stream, startup.evidence);
-  auto credited = startup.evidence.published;
+  auto credited = std::max(startup.evidence.published, startup.trimmed);
   KJ_REQUIRE(live() && !db.number && startup.shard.has_value() && policy.singleRequestBytes &&
-      !startup.bytes.empty() && stream.through - credited == startup.bytes.size() &&
+      !startup.bytes.empty() && stream.through - startup.evidence.published == startup.bytes.size() &&
       startup.images.size() == startup.bytes.size(),
       "retained root boundary changed");
 
@@ -175,7 +281,7 @@ kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
         (plan.through <= saved.published || plan.through <= saved.exposed),
         "wrong restart replay boundary");
     requireStorage(!uploaded || plan.through == stream.through, "pending recovered upload");
-    if (plan.through > credited) {
+    if (plan.through > startup.evidence.published) {
       // A lost trim reply can leave no file to read. The immutable
       // startup position still identifies the image that was owed.
       if (plan.through > saved.published) {
@@ -195,15 +301,26 @@ kj::Promise<void> RetainedOwner::recover(const Handover::Stream& stream,
           file.end <= saved.exposed, "unproven recovered publication");
       // Even a visible journal update may have lost the directory
       // sync or stopped before unlinking. Retry the covered range.
-      FileKey accepted{db, file};
-      auto reply = co_await local(OwnerCoverage{accepted, credited});
+      OwnerCoverage trim{{db, file}, credited};
+      startup.pendingTrim = trim;
+      auto reply = co_await local(trim);
       KJ_REQUIRE(bool(reply) && live(), "missing settlement reply");
       checkJournal(stream, reply->evidence);
       KJ_REQUIRE(reply->evidence.published >= file.end && reply->evidence.published <= plan.through,
           "unsaved recovered publication");
-      budget.covered(accepted);
-      credited = file.end;
+      budget.covered(trim.accepted);
+      startup.trimmed = credited = file.end;
+      startup.pendingTrim.reset();
     };
+    if (startup.pendingTrim) {
+      // A longer log may now win selection. Finish the original unlink
+      // sequence first, including a retry of the directory sync.
+      auto pending = *startup.pendingTrim;
+      KJ_REQUIRE(pending.previous == credited && pending.accepted.database == db &&
+          pending.accepted.file.end > credited && pending.accepted.file.end <= plan.through,
+          "different interrupted trim");
+      co_await cover(pending.accepted.file);
+    }
     if (plan.snapshot) co_await cover(*plan.snapshot);
     for (auto& file: plan.logs) {
       if (file.end > credited) co_await cover(file);

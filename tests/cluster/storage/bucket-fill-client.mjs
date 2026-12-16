@@ -13,26 +13,18 @@ const generationTerm = `${hex(1, 8)}-${hex(1, 16)}`;
 export const namespaceId = sha256('bucket-fill namespace');
 export const objectsPrefix = `do/${namespaceId}/objects/`;
 
-// The two layouts of a database's files: four sub-directories, or the kind as a prefix of the name.
-export const layouts = {
-  subdirs: { snapshot: 'snapshot/', merged: 'log/1/', small: 'log/0/', cut: 'cut/' },
-  prefixed: { snapshot: 'snapshot-', merged: 'log1-', small: 'log0-', cut: 'cut-' },
-};
-
 // Database number 0 of its own object (one database per object, as for D1 and for objects without facets).
 export const databasePrefix = index => `${objectsPrefix}${sha256(`object/${index}`)}/${hex(0, 8)}/`;
 
 // One snapshot, one merged log, three small logs and one cut marker.
-export function databaseKeys(index, layout) {
-  const kind = layouts[layout];
-  if (!kind) throw new Error(`unknown layout ${layout}`);
+export function databaseKeys(index) {
   const prefix = databasePrefix(index);
   const log = (name, start, end) => `${prefix}${name}${hex(start, 16)}-${hex(end, 16)}-${generationTerm}.ltx`;
   return [
-    `${prefix}${kind.snapshot}${hex(100, 16)}-${generationTerm}.ltx`,
-    log(kind.merged, 101, 164),
-    ...[165, 166, 167].map(commit => log(kind.small, commit, commit)),
-    `${prefix}${kind.cut}${hex(1, 16)}-${generationTerm}-${hex(0, 8)}-${hex(0, 16)}`,
+    `${prefix}snapshot-${hex(100, 16)}-${generationTerm}.ltx`,
+    log('log1-', 101, 164),
+    ...[165, 166, 167].map(commit => log('log0-', commit, commit)),
+    `${prefix}cut-${hex(1, 16)}-${generationTerm}-${hex(0, 8)}-${hex(0, 16)}`,
   ];
 }
 
@@ -48,8 +40,8 @@ export function tenantKeys(index) {
   return keys;
 }
 
-export function unitKeys(series, layout) {
-  if (series === 'databases') return index => databaseKeys(index, layout);
+export function unitKeys(series) {
+  if (series === 'databases') return databaseKeys;
   if (series === 'tenants') return tenantKeys;
   throw new Error(`unknown series ${series}`);
 }
@@ -258,8 +250,8 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
   // Units are taken in order, so when none is incomplete the complete units are [from, to of the result).
   // `unanswered` lists the writes that got no reply as [unit, index of the name in the unit]: the store may still
   // apply such a request later.
-  async function fill({ series, layout, from, to, concurrency, stopAt = Infinity }) {
-    const keysOf = unitKeys(series, layout);
+  async function fill({ series, from, to, concurrency, stopAt = Infinity }) {
+    const keysOf = unitKeys(series);
     const start = timer();
     let next = from, objects = 0, completed = 0, incomplete = 0, partialObjects = 0, retries = 0, firstRetry, failure;
     let lastReport = start, timeUp = false;
@@ -327,10 +319,10 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
   // `uncertain`. After a refusal, `cleanup` says whether the change in progress could be undone.
   // No sample and no page of the flat prefix starts at or after `stopAt`; a sample in progress ends, so that the
   // store keeps the names it had, and `timeUp` says the probe was cut short.
-  async function probe({ series, layout, size, samples, pages, unanswered = [], stopAt = Infinity }) {
+  async function probe({ series, size, samples, pages, unanswered = [], stopAt = Infinity }) {
     if (!(size >= 1)) throw new Error('probe needs at least one unit');
     const next = picker(size, size);
-    const keysOf = unitKeys(series, layout);
+    const keysOf = unitKeys(series);
     const steps = series === 'databases' ? ['create', 'list', 'delete', 'objectsPage'] : ['get', 'delete', 'page'];
     const times = Object.fromEntries(steps.map(name => [name, []]));
     const wrong = [], uncertain = [];
@@ -399,7 +391,7 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
           // be empty: names there are not the series' to overwrite or delete.
           const added = size + sample;
           const prefix = databasePrefix(added);
-          const fresh = databaseKeys(added, layout);
+          const fresh = databaseKeys(added);
           const before = await firstName(prefix);
           if (before.wrong || before.key !== undefined) {
             wrong.push(before.wrong ?? `database ${added} lists ${before.key} before its creation and is left alone`);
@@ -423,12 +415,12 @@ export function storeClient(send, { sleep = pause, clock = Date.now, timer = () 
           times.list.push(listMs);
           const all = await scan(databasePrefix(listed), page);
           note(all);
-          const differs = mismatch(all.keys, databaseKeys(listed, layout));
+          const differs = mismatch(all.keys, databaseKeys(listed));
           if (differs) wrong.push(`database ${listed} ${differs}`);
 
           const deleted = next();
           const removed = await removeUnit(`database ${deleted}`, databasePrefix(deleted),
-            databaseKeys(deleted, layout));
+            databaseKeys(deleted));
           if (!removed) return done();
 
           const [pageMs, first] = await measure(() => listPage(objectsPrefix));
