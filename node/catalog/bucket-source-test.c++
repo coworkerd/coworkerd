@@ -3549,6 +3549,63 @@ void trialSources(kj::WaitScope& wait) {
       "trial followed references after node stop");
 }
 
+void detachedActorSource(kj::WaitScope& wait) {
+  for (bool attached: {false, true}) {
+    Node n(wait);
+    n.tenant.privateNetwork = true;
+    VersionDefinition actor;
+    actor.versionId = "live";
+    actor.mainModule = "main.js";
+    actor.compatibilityDate = "2025-01-01";
+    actor.contentHash = package("a", n.contents).key.hash;
+    actor.assets = true;
+    actor.assetsNotFoundHandling = "none";
+    actor.declaredClasses = {"Owner"};
+    auto code = definition("a", "actor", actor);
+    n.store.put(code);
+    auto& w = n.tenant.workers["actor"];
+    w.versions["live"] = {code.key.hash, 1};
+    w.active = ManifestPointer{"live", code.key.hash, {}};
+    const std::string ns(64, 'a');
+    w.namespaces["Owner"] = {ns, 1, "active", 1024};
+    n.store.data[key(NamespaceKey{ns, false})] = encodeRegistration({ns, "a", NamespaceRegistration::CLASS, 1024, 1});
+    Fixture b("b");
+    if (attached) {
+      n.tenant.outbound = TenantOutbound{"b/policy", "authorize"};
+      b.add("policy", "first", package("b", b.contents));
+      n.store.data.merge(b.store.data);
+      n.store.publish(b.tenant);
+    }
+    n.store.publish(n.tenant);
+    Gateway gateway(n);
+    auto source = [&] { return gateway.ingress.actorSource("a/actor", "live"); };
+    check(!source(), "cold actor borrowed an unrelated tenant");
+    auto initial = std::get<RuntimeRequest>(n.route(wait)).views().source;
+    n.source.now = 10;
+    n.live.recheckDue().wait(wait);
+    n.live.drain().wait(wait);
+    check(!n.live.tenants().isCurrent(initial), "missed resident recheck");
+    auto reads = n.store.reads;
+    auto selected = source();
+    check(selected && selected->tenant()->manifest.privateNetwork && !selected->needsPolicy() &&
+        bool(selected->attached()) == attached && !gateway.ingress.actorSource("a/actor", "other") &&
+        !gateway.ingress.actorSource("a/site", "one") && n.store.reads == reads,
+        "detached operation lost its Worker, grant or required policy");
+    if (attached) {
+      auto target = selected->policyTarget(*selected->attached());
+      check(target && target->source->version().workerId == "b/policy", "wrong detached policy");
+      b.tenant.revision = 2;
+      b.tenant.computation[0] = 2;
+      b.tenant.status = "deleting";
+      n.store.publish(b.tenant);
+      n.feed.records[key(ChangeKey{n.feed.b, 2})].revisions = {{"b", 2}};
+      n.live.poll(8, false, false).wait(wait);
+      n.live.drain().wait(wait);
+      check(!source(), "withdrawn policy allowed direct egress");
+    }
+  }
+}
+
 void policySources(kj::WaitScope& wait) {
   Node n(wait);
   n.tenant.outbound = TenantOutbound{"b/policy", "authorize", R"({"mode":"check"})"};
@@ -3665,6 +3722,8 @@ void policySources(kj::WaitScope& wait) {
       parent->startFixed(0 * kj::SECONDS);
       return PreparedBinding{std::move(child)};
     }
+    std::shared_ptr<const WorkerSource> actorSource(
+        const std::string&, const std::string&) override { KJ_UNREACHABLE; }
     const RuntimeConsumers& installedRuntime() const override { KJ_UNREACHABLE; }
     const ResidentSecrets& currentSecrets() const override { KJ_UNREACHABLE; }
     DeploymentStatus deploymentStatus(bool) const override { KJ_UNREACHABLE; }
@@ -4310,6 +4369,7 @@ int main(int argc, char** argv) {
   httpAdmission(wait);
   workerSources(wait);
   peerSources(wait);
+  detachedActorSource(wait);
   policySources(wait);
   consoleQuotas(wait);
   pendingBudget();
