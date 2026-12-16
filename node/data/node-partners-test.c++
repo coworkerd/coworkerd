@@ -566,6 +566,29 @@ void peers(kj::WaitScope& wait) {
   check(!run.poll(wait) && s.binding->reads == 3 && s.binding->plans == 6, "missing complete refresh");
 }
 
+// A complete directory keeps the other owner live even after a long
+// socket outage. Only an independent release makes us a successor.
+void partitionedOwner(kj::WaitScope& wait) {
+  Service s(wait, false);
+  s.dispatch->latest = old;
+  s.dispatch->start = Start::OPEN;
+  s.links->follow(s.control, {local, peer});
+  auto run = s.drive.run();
+  s.connection(1, true);
+  s.connection(1, false);
+  check(!run.poll(wait) && !s.errors && !s.takes, "connection loss displaced the owner");
+  for (auto time: {1010u, 1011u, 5000u}) {
+    auto before = s.reads;
+    s.time = time;
+    s.drive.wake();
+    check(!run.poll(wait) && !s.errors && !s.takes && !s.reports, "took over a live, silent owner");
+    check(s.reads == before + 1, "missed the live owner's membership refresh");
+  }
+  s.dispatch->release = Release{shard, old.number, peer};
+  s.drive.wake();
+  check(!run.poll(wait) && !s.errors && s.takes == 1 && s.reports == 1, "missed the release");
+}
+
 void suspendedRefresh(kj::WaitScope& wait) {
   Service s(wait);
   bool fenced = false;
@@ -1058,6 +1081,7 @@ int main() {
   lossRetry(wait);
   locator(wait);
   peers(wait);
+  partitionedOwner(wait);
   replay(wait);
   cancelled(wait);
   adoption(wait);

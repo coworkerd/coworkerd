@@ -14,6 +14,7 @@
 #include "state/bucket-marker.h"
 #include "test-listing-progress.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -686,6 +687,211 @@ void liveDrain(kj::WaitScope& wait) {
     expect(run(replace).wait(wait) && worker.stops == 2 && worker.drains == 1 &&
         owner.fence() == PartnerFence{{"peer"}} && store.writes == 2,
         "lost the original fence or stopped a different term");
+  }
+}
+
+constexpr uint64_t partitionWindow = 6500;  // 4 s TTL + 2500 ms grace.
+enum PartitionEvent { COMMIT, TIMER, UPLOAD, RECONNECT, LATE };
+
+// The owner sees the same two live registrations throughout. One reply can
+// arrive late for the first commit sent before the disconnect. It cannot
+// cover the second commit. An upload can cover only the prefix then present.
+void partitionOrder(kj::WaitScope& wait, const MemberTable& timing, bool notice,
+    uint64_t elapsed, std::span<const PartitionEvent> order) {
+  const auto cadence = timing.listIntervalMs;
+  const auto peer = original.back();
+  const Database db{{shard.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
+  const Term term{WRITE_GENERATION, 1};
+  Store store;
+  TermCodecs codec{37};
+  SwitchWorker worker;
+  TermRecord old{shard, 1, self, "instance", std::string(32, 'a'), "first", 10,
+      {}, 0, {"peer"}, 1};
+  store.listed = 1;
+  store.bucket[name(1)] = codec.encodeTerm(old);
+  store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
+  const auto initial = store.bucket;
+  SizeHistory history({db, term, 1, 0, 4096, 0});
+  uint64_t now = 0;
+  PartnerLinks links(old, timing, [&] { return now; }, [] {});
+  links.membership(original);
+  links.connection({self, peer, 1, true});
+  PartnerSwitch owner(worker, links.bind(4, [&](const auto& visit) { visit(history); }),
+      [] { return false; }, codec.format);
+  auto terms = store.terms(codec, self, &owner);
+  auto drain = kj::newPromiseAndFulfiller<void>();
+  worker.upload = [&] { return kj::mv(drain.promise); };
+  store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
+  std::optional<kj::Promise<Takeover>> changing;
+  uint64_t admitted = 0, covered = 0;
+  auto commit = [&] {
+    SizeHistory::Change write(history, 4096, 1);
+    write.commit();
+    ++admitted;
+    links.changed();
+  };
+  if (!notice) commit();
+  links.connection({self, peer, 1, false});
+  for (auto tick = cadence; tick < partitionWindow - 1; tick += cadence) {
+    now = tick;
+    links.membership(original);
+  }
+  now = partitionWindow - 1;
+  expect(links.nextCheckMs() == 2, "LIST changed the silence deadline");
+  bool connected = false, stopping = false;
+  uint64_t decision = 0;
+  std::string trace;
+  for (auto event: order) {
+    trace += "CTURL"[event];
+    switch (event) {
+      case COMMIT:
+        if (!changing) commit();
+        break;
+      case TIMER:
+        now = elapsed;
+        links.changed();
+        break;
+      case UPLOAD:
+        covered = admitted;
+        history.confirmed(db, term, admitted);
+        links.changed();
+        break;
+      case RECONNECT:
+        connected = true;
+        links.connection({self, peer, 2, true});
+        links.connection({self, peer, 1, false});
+        break;
+      case LATE:
+        if (notice) {
+          stopping = true;
+          links.stopping(peer, now + 10000);
+        } else {
+          covered = std::max(covered, uint64_t{1});
+          history.confirmed(db, term, 1);
+          links.changed();
+        }
+        break;
+    }
+    if (!changing) {
+      bool required = stopping || (!connected && now > partitionWindow && admitted > covered);
+      auto p = owner.propose(std::string(32, 'b'), now);
+      KJ_REQUIRE(bool(p) == required, "wrong partition decision", trace.c_str(), elapsed, cadence, notice);
+      if (p) {
+        decision = now;
+        changing.emplace(owner.change(terms, *p));
+      }
+    }
+    if (changing) {
+      expect(!changing->poll(wait) && worker.stops == 1 && worker.drains == 1 && terms.fenced(old),
+          "lost old-term fence while uploading");
+    }
+    expect(store.bucket == initial && !store.writes, "changed term before drain");
+  }
+  if (changing) {
+    drain.fulfiller->fulfill();
+    expect(changing->wait(wait).status == Takeover::OPEN, "partition did not open the next term");
+    TermRecord next{shard, 2, self, old.instance, std::string(32, 'b'), "partners", decision,
+        self, 1, {}, 0};
+    auto expected = initial;
+    expected[name(2)] = codec.encodeTerm(next);
+    expected[name(2, EpochKey::START)] = codec.encodeStart(Start::OPEN);
+    expect(store.bucket == expected && store.writes == 2 && terms.fenced(old) && !terms.fenced(next),
+        "wrong owner, partners, start or release after partition");
+  } else {
+    expect(!terms.fenced(old) && !worker.stops, "stopped a serviceable term");
+  }
+}
+
+void partitionRejoin(kj::WaitScope& wait, const MemberTable& timing) {
+  const auto peer = original.back();
+  Switching f;
+  uint64_t now = 0;
+  PartnerLinks links(f.old, timing, [&] { return now; }, [] {});
+  PartnerSwitch owner(f.worker, links.bind(4, [](const auto&) {}), [] { return false; }, f.codec.format);
+  auto terms = f.store.terms(f.codec, self, &owner);
+  auto local = [&] {
+    auto state = owner.growth(terms);
+    expect(state.localOnly && state.recorded == 0 && state.defaultPartners == 1 && !f.worker.stops &&
+        !f.store.writes, "lost local flush before a stable return");
+  };
+  links.membership(original);
+  links.connection({self, peer, 1, true});
+  now = partitionWindow - 1;
+  local();
+  links.connection({self, peer, 1, false});
+  ++now;
+  links.connection({self, peer, 2, true});
+  expect(links.nextCheckMs() == partitionWindow, "reused a flapping connection");
+  for (auto tick = partitionWindow + timing.listIntervalMs; tick < 2 * partitionWindow; tick += timing.listIntervalMs) {
+    now = tick;
+    links.membership(original);
+    local();
+  }
+  now = 2 * partitionWindow - 1;
+  links.connection({self, peer, 1, false});
+  local();
+  ++now;
+  auto state = owner.growth(terms);
+  expect(!state.localOnly && state.state == PartnerGrowth::DRAINING && terms.fenced(f.old),
+      "did not fence at the stability boundary");
+  auto next = owner.propose(std::string(32, 'b'), now).value();
+  auto result = owner.change(terms, next).wait(wait);
+  TermRecord restored{shard, 2, self, f.old.instance, std::string(32, 'b'), "partners", now,
+      self, 1, {"peer"}, 1};
+  expect(result.status == Takeover::OPEN && f.worker.drains == 1 && f.store.writes == 2 &&
+      f.store.bucket.at(name(2)) == f.codec.encodeTerm(restored) &&
+      f.store.bucket.at(name(2, EpochKey::START)) == f.codec.encodeStart(Start::OPEN),
+      "return did not restore the partner in a new OPEN");
+}
+
+// With three partners the first silent socket still leaves two votes.
+// Neither its clock nor a stop that left quorum starts the second clock.
+void partitionQuorum(const MemberTable& timing) {
+  const Member second{"second", 12}, third{"third", 8};
+  const auto peer = original.back();
+  const std::vector<Member> members{second, third, self, peer};
+  const TermRecord open{shard, 1, self, "instance", std::string(32, 'a'), "first", 10,
+      {}, 0, {"peer", "second", "third"}, 2};
+  for (bool notice: {false, true}) {
+    uint64_t now = 0;
+    PartnerLinks links(open, timing, [&] { return now; }, [] {});
+    links.membership(members);
+    for (auto member: {peer, second, third}) links.connection({self, member, 1, true});
+    auto refresh = links.bind(4, [](const auto&) {});
+    auto plan = [&](bool pending) {
+      auto view = refresh.sample();
+      view.writesPending = pending;
+      return planPartners(open, view);
+    };
+    if (notice) links.stopping(peer, 20000);
+    links.connection({self, peer, 1, false});
+    now = partitionWindow + 1;
+    expect(plan(true).change == PartnerChange::KEEP, "replaced with enough votes");
+    links.connection({self, second, 1, false});
+    now += partitionWindow;
+    expect(plan(true).change == PartnerChange::KEEP, "borrowed the first socket's timer");
+    ++now;
+    expect(plan(false).change == PartnerChange::KEEP, "changed an idle shard");
+    auto replacement = plan(true);
+    expect(replacement.change == PartnerChange::REPLACE &&
+        replacement.partners == std::vector<std::string>{"third"} && replacement.confirmations == 1,
+        "did not keep the remaining partner");
+  }
+}
+
+void partitionOrders(kj::WaitScope& wait) {
+  for (uint32_t cadence: {200u, 1000u}) {
+    MemberTable timing{.grantedTtlSeconds = 4, .livenessGraceMs = 2500, .listIntervalMs = cadence};
+    partitionQuorum(timing);
+    partitionRejoin(wait, timing);
+    for (bool notice: {false, true}) {
+      for (auto elapsed: {partitionWindow - 1, partitionWindow, partitionWindow + 1}) {
+        std::array order{COMMIT, TIMER, UPLOAD, RECONNECT, LATE};
+        do {
+          partitionOrder(wait, timing, notice, elapsed, order);
+        } while (std::next_permutation(order.begin(), order.end()));
+      }
+    }
   }
 }
 
@@ -2232,6 +2438,7 @@ int main() {
   replaySwitch(wait);
   retainedSwitch(wait);
   liveDrain(wait);
+  partitionOrders(wait);
   linkNotices();
   liveLinks(wait);
   controlEvents(wait);

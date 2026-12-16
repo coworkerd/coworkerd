@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeEach, test } from 'node:test';
@@ -20,6 +20,33 @@ const homePeer = prefix + 'home-peer';
 const nodes = ['node-1', 'node-2', 'node-3'];
 
 beforeEach(t => { t.mock.method(console, 'log', () => {}); });
+
+test('only the two-node project scales down the third member of the cluster profile', async t => {
+  for (const [options, members] of [
+    [{ singleNode: true }, nodes.slice(0, 1)], [{ twoNodes: true }, nodes.slice(0, 2)],
+    [{}, nodes], [{ fourNodes: true }, [...nodes, 'node-4']],
+  ]) {
+    const dir = mkdtempSync(join(tmpdir(), 'cluster-size-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const cluster = new Cluster(dir, 'kernel', new AbortController().signal, options);
+    assert.deepEqual(cluster.nodes, members);
+    let up;
+    cluster.prepareImage = cluster.command = cluster.refreshUrl = async () => {};
+    cluster.compose = async args => {
+      if (args[0] === 'up') up = cluster.composeArgs(args);
+    };
+    cluster.api = async () => ({ nodes: members.map(nodeId => ({ nodeId })) });
+    await cluster.start();
+    assert.equal(up.includes('--profile'), members.length > 1);
+    assert.equal(up.includes('--scale'), members.length === 2);
+    const { services } = JSON.parse(readFileSync(cluster.override));
+    assert.deepEqual(Object.keys(services).filter(name => name.startsWith('node-')).sort(), members);
+    if (members.length === 2) {
+      assert.equal(up[up.indexOf('--scale') + 1], 'node-3=0');
+      assert.equal(services.secrets.environment.COWORKERD_NODE_IDS, members.join(','));
+    }
+  }
+});
 
 // Record the real project selection and callbacks without starting any daemons.
 // A single shard excludes archive-only repetitions.

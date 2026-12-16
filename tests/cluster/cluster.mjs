@@ -63,7 +63,7 @@ export class Cluster {
     controlDurableLifecycle = false, writableDurableLifecycle = false, delayRecoveryPeers = false, fatalTestBinary, webSocketsPerNode, configureNode,
     budgetLifetime, nodeEnvironment, nodeVolumes, nodeComposeResources, binariesDirectory, singleNode = false, publishPeerPorts = false, productRoot = root, platformFixture,
     databaseAlarmFixture = false, alarmWallMs, launcherSandbox = false, ordinaryJoinGateNode, ordinaryTestBinary,
-    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, fourNodes = false,
+    composeOverlay, useComposeNodeConfig = false, daemonSampleFixture = false, twoNodes = false, fourNodes = false,
     trialOnlyProxy = false, apiserverMembership,
   } = {}) {
     this.directory = directory;
@@ -71,7 +71,8 @@ export class Cluster {
     this.signal = signal;
     this.project = `coworkerd-test-${randomBytes(6).toString('hex')}`;
     this.urls = {};
-    this.nodes = singleNode ? nodes.slice(0, 1) : fourNodes ? [...nodes, 'node-4'] : nodes;
+    assert.ok([singleNode, twoNodes, fourNodes].filter(Boolean).length <= 1, 'conflicting cluster sizes');
+    this.nodes = fourNodes ? [...nodes, 'node-4'] : nodes.slice(0, singleNode ? 1 : twoNodes ? 2 : 3);
     this.env = {
       ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(COMPOSE_|COWORKERD_|COWCTL_)/.test(name))),
       COWORKERD_VERSION: this.project,
@@ -215,8 +216,10 @@ export class Cluster {
     if (this.daemonSampleDirectory) await mkdir(this.daemonSampleDirectory, { mode: 0o755 });
     const overrides = {};
     const extraNode = this.nodes[3];
-    if (extraNode) {
+    if (extraNode || this.nodes.length === 2) {
       overrides.secrets = { environment: { COWORKERD_NODE_IDS: this.nodes.join(',') } };
+    }
+    if (extraNode) {
       overrides[extraNode] = {
         image: this.image, init: true, stop_grace_period: '45s',
         depends_on: { init: { condition: 'service_completed_successfully' } },
@@ -407,7 +410,9 @@ export class Cluster {
     await this.command('docker', ['image', 'inspect', '--format', '{{.Id}}', 'node:22-trixie'])
       .catch(() => this.command('docker', ['pull', '--quiet', 'node:22-trixie'], { timeout: 600000 }));
     this.startedAt = Date.now();
-    await this.compose(['up', '-d', '--wait', '--wait-timeout', '120'], { timeout: 180000 });
+    // The cluster profile enables both additional nodes together.
+    const scale = this.nodes.length === 2 ? ['--scale', 'node-3=0'] : [];
+    await this.compose(['up', '-d', '--wait', '--wait-timeout', '120', ...scale], { timeout: 180000 });
     await Promise.all([...this.nodes, 'apiserver'].map(service => this.refreshUrl(service)));
     this.admin = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'admin-credential']);
     this.management = await this.compose(['exec', '-T', 'apiserver', 'coworkerd-entrypoint', 'tool', 'token']);
