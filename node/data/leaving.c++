@@ -314,6 +314,7 @@ kj::Promise<void> drainOwnedForDeparture(LeavingIO& io, const Member& self) {
     guard.observe(page.nextCursor);
     for (const auto& term : page.terms) {
       co_await drainAndReleaseOneTerm(io, self, term);
+      co_await io.ownerTermDrained(term);
     }
     if (page.nextCursor.empty()) break;
     cursor = std::move(page.nextCursor);
@@ -330,6 +331,7 @@ kj::Promise<void> drainRetainedOwnerLogsForDeparture(LeavingIO& io, const Member
     guard.observe(page.nextCursor);
     for (const auto& term : page.terms) {
       co_await drainRetainedOwnerLogOneTerm(io, self, term);
+      co_await io.ownerTermDrained(term);
     }
     if (page.nextCursor.empty()) break;
     cursor = std::move(page.nextCursor);
@@ -378,7 +380,7 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
 
   // Step 5: Drain all records held as a partner for other owners (checking
   // namespace deletion, publishing partner due-now alarm hints first, then uploading).
-  co_await drainPartnerRecordsForDeparture(io, self);
+  co_await io.drainPartnersForDeparture(self);
   co_await notified;
 
   // Step 6: Drain and release post-exclusion currently owned shards AND any
@@ -398,6 +400,12 @@ kj::Promise<void> runPermanentDeparture(LeavingIO& io, StopPlan plan) {
 }
 
 }  // namespace
+
+kj::Promise<void> LeavingIO::drainPartnersForDeparture(const Member& self) {
+  return drainPartnerRecordsForDeparture(*this, self);
+}
+
+kj::Promise<void> LeavingIO::ownerTermDrained(TermRecord) { return kj::READY_NOW; }
 
 std::optional<PartnerFence> LeavingIO::partnerFence(const TermRecord&) const {
   return std::nullopt;
