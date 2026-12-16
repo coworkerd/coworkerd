@@ -45,7 +45,8 @@ public:
     auto result = co_await node->dispatch.resolve(shard.namespaceId);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     KJ_REQUIRE(owner && owner->owns(shard) && node->tenants.isCurrent(owner->tenant) &&
-        node->peers.ready(local) && eligible(), "no current tenant for this shard");
+        !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
+        "no current tenant for this shard");
     co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
         std::move(local), objects, std::move(eligible), std::move(owner->registration)));
   }
@@ -60,9 +61,17 @@ public:
   }
   state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
   const state::NamespaceRegistration& registration() const { return record; }
-  bool live() const { return node->peers.ready(local) && eligible(); }
+  bool live() const {
+    return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible();
+  }
 
   BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
+    checks.retirements = node->retirements;
+    if (!checks.retired) {
+      checks.retired = [this](std::string id) -> kj::Promise<bool> {
+        co_return (co_await readRetirement(objects, std::move(id), node->peers.bucket().format)).has_value();
+      };
+    }
     checks.live = [this, operation = std::move(checks.live)] {
       return live() && (!operation || operation());
     };

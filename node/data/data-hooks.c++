@@ -64,9 +64,6 @@ kj::Promise<PartnerPage> NodeFinishReceiver::verify(DurableShards& shards,
   KJ_REQUIRE(current(), "unrelated partner registration");
   TermChecks checks;
   checks.live = [&] { return current() && !registry->isNamespaceDeleted(request.shard.namespaceId); };
-  checks.retired = [&](std::string id) -> kj::Promise<bool> {
-    co_return (co_await readRetirement(grant->objects, std::move(id), start.expected.format)).has_value();
-  };
   auto store = grant->terms(std::move(checks));
   co_await store.checkMarker();
   KJ_REQUIRE((co_await request.verify(store)) && current(), "unverified finish candidate");
@@ -109,9 +106,6 @@ kj::Promise<PartnerAuthority> NodeFinishReceiver::authorizeWrite(DurableLogPort&
       grant->registration().shards) == shard.number, "misplaced partner delivery");
   TermChecks checks;
   checks.live = current;
-  checks.retired = [&](std::string name) -> kj::Promise<bool> {
-    co_return (co_await readRetirement(grant->objects, std::move(name), input.start.expected.format)).has_value();
-  };
   auto store = grant->terms(std::move(checks));
   co_await store.checkMarker();
   auto term = co_await store.latest(shard);
