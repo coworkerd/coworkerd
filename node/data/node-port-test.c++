@@ -72,6 +72,7 @@ struct Reader final: state::NamespaceReader {
 };
 
 struct Catalog final: catalog::TenantAccess {
+  bool refusePin = false;
   unsigned pins = 0;
   static catalog::Tenant load(const Shard& shard, std::string id) {
     auto loaded = std::make_shared<catalog::LoadedTenant>();
@@ -106,6 +107,7 @@ struct Catalog final: catalog::TenantAccess {
     return tenant == loaded || (other && tenant == other);
   }
   void pin(const catalog::Tenant& tenant) override {
+    KJ_REQUIRE(!std::exchange(refusePin, false), "lost adoption after OPEN");
     KJ_REQUIRE(isCurrent(tenant));
     ++(tenant == loaded ? pins : otherPins);
   }
@@ -1867,7 +1869,7 @@ void previousBoot(const std::string& root, const state::Bucket& bucket, const Sh
 
 std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope&, ObjectStore&, const state::Bucket&,
     std::filesystem::path, Shard, kj::LowLevelAsyncIoProvider&, DurableShards&, RouteInputs&,
-    std::function<void()>);
+    std::function<void()>, bool&);
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
     const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained);
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
@@ -2717,7 +2719,7 @@ void nodePortTest(std::string_view mode) {
           auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS, {},
               [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
           route = routeRestartTest(wait, objects, expected, root, scope, *io.lowLevelProvider,
-              replacement, *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; });
+              replacement, *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; }, catalog.refusePin);
           nextHooks.routes = std::move(inputs);
         }
         bindDataHooks(replacement, nextPort, alarms, std::move(nextHooks));

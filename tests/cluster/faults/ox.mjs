@@ -414,7 +414,7 @@ export async function oxFirstTerm(binary, keys, {
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
-  let winner, second, returned, rotated;
+  let winner, second, partnered, returned, rotated;
   const logWriter = typeof processWriter?.waitForExit === 'function';
   if (logWriter) {
     assert.equal(typeof processWriter.waitForReady, 'function');
@@ -467,6 +467,11 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(resumed && returned && !rotated);
         rotated = /^ox-rotated ([a-f0-9]{32}) ([a-f0-9]{32})$/.exec(line);
         assert.ok(rotated);
+        continue;
+      }
+      if (line.startsWith('ox-partnered ')) {
+        assert.ok(resumed && !returned && !partnered);
+        [, partnered] = /^ox-partnered ([a-f0-9]{32})$/.exec(line);
         continue;
       }
       if (line.startsWith('ox-return ')) {
@@ -595,7 +600,7 @@ export async function oxFirstTerm(binary, keys, {
     if (reopen) assert.ok(restarted);
     if (writerSockets) assert.ok(replayed);
     else if (imageDirectory) assert.equal(turn, 8);
-    if (resumed) assert.ok(returned && rotated, 'missing registered return or same-daemon rotation');
+    if (resumed) assert.ok(partnered && returned && rotated, 'missing registered return or same-daemon rotation');
     assert.ok(!race || operations.length === 0, 'missing term event');
   } finally {
     close();
@@ -661,6 +666,10 @@ export async function oxFirstTerm(binary, keys, {
     if (resumed) {
       expected.push({ kind: 'small-log', ...database, term: '2', first: '3', last: '3' });
       for (const number of [1, 2]) {
+        const prior = { ...term, shard: 5, term: String(number) };
+        expected.push({ kind: 'term', ...prior }, { kind: 'start', ...prior });
+        if (number === 2) expected.push({ kind: 'locator', ...prior,
+          nodeId: 'owner', memberEpoch: '2', presence: partnered });
         const root = { ...term, shard: 4, term: String(number) };
         expected.push({ kind: 'term', ...root }, { kind: 'start', ...root },
           { kind: 'locator', ...root, nodeId: 'owner', memberEpoch: String(number + 1), presence: rotated[number] },
