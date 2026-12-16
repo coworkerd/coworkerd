@@ -371,6 +371,14 @@ public:
   // already uploaded history. Never expose an unregistered facet.
   std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
 
+  // A timer needs a prefix, not copies of all its WAL frames. The newest
+  // admission sets the idle clock, but only contiguous released commits
+  // can be packed. A pinned read has the stricter confirmation boundary.
+  struct Publication {
+    uint64_t released, confirmed, lastWriteMs, databaseBytes;
+  };
+  Publication publication() const;
+
 private:
   struct State;
   std::unique_ptr<State> state;

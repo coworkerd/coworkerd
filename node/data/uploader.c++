@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <set>
 #include <tuple>
 #include <type_traits>
@@ -184,15 +185,57 @@ private:
 };
 
 // Bridge the synchronous LTX callbacks and asynchronous store requests.
+// A compaction needs at most three files (output and two scan files).
+// In particular sixteen stalled roots of one tenant cannot occupy all
+// slots or consume the descriptor reserve needed by other tenants.
+class StagingPermit {
+  struct Pool {
+    std::mutex lock;
+    unsigned active = 0;
+    std::map<std::string, unsigned> tenants;
+  };
+  static Pool& pool() {
+    static Pool limits;
+    return limits;
+  }
+  std::string tenant;
+  bool held = false;
+
+public:
+  explicit StagingPermit(std::string_view id): tenant(id) {
+    auto& p = pool();
+    std::lock_guard guard(p.lock);
+    if (p.active >= 4 || p.tenants[tenant] >= 2) return;
+    ++p.tenants[tenant];
+    ++p.active;
+    held = true;
+  }
+  KJ_DISALLOW_COPY_AND_MOVE(StagingPermit);
+  ~StagingPermit() {
+    if (!held) return;
+    auto& p = pool();
+    std::lock_guard guard(p.lock);
+    --p.active;
+    if (--p.tenants.at(tenant) == 0) p.tenants.erase(tenant);
+  }
+  explicit operator bool() const { return held; }
+};
+
 // Keep a verified image alive after the kernel transaction closes. Only
 // one transfer buffer is needed, even when the file needs many parts.
 class Staged {
 public:
-  Staged(): file(std::tmpfile(), std::fclose) {
-    requireStorage(file != nullptr, "cannot stage LTX file");
-  }
+  explicit Staged(std::shared_ptr<StagingPermit> permit = {})
+      : permit(std::move(permit)), file(nullptr, std::fclose) {}
 
+  void flush() {
+    requireStorage(file && std::fflush(file.get()) == 0, "failed to flush staged LTX file");
+  }
   void append(std::string_view chunk) {
+    if (!file) {
+      file.reset(std::tmpfile());
+      requireStorage(file != nullptr, "cannot stage LTX file");
+    }
     requireStorage(std::fwrite(chunk.data(), 1, chunk.size(), file.get()) == chunk.size(),
         "failed to stage LTX file");
     length += chunk.size();
@@ -210,6 +253,7 @@ public:
   uint64_t size() const { return length; }
 
 private:
+  std::shared_ptr<StagingPermit> permit;
   std::unique_ptr<std::FILE, decltype(&std::fclose)> file;
   uint64_t length = 0;
 };
@@ -295,6 +339,7 @@ struct Uploader::State {
   Directory files;
   ReadPlan plan{};
   std::map<std::string, std::string> outstanding;
+  std::optional<std::pair<FileKey, std::string>> transferring;
   // One conditional PUT at a time. Retain at most singleRequestBytes
   // until its exact name is confirmed or a snapshot covers the range.
   struct SmallPut {
@@ -313,6 +358,10 @@ struct Uploader::State {
   bool compacting = false, uploading = false, paused = false, deleted = false;
 
   bool openingSweep = false;
+  // Avoid preparing the same growing image on every timer when neither
+  // its position nor the selected log bytes have advanced.
+  struct DeferredImage { uint64_t through, logBytes; };
+  std::optional<DeferredImage> deferred;
 
   // Publication is settled by an exact lookup. Keep the discard alive
   // independently and cancel it before destroying the outstanding ids.
@@ -655,6 +704,7 @@ struct Uploader::State {
     if (postDeleteRecords) ++postDeleteRecords;
     source.cacheLog(file, std::move(bytes));
     remember(file, size);
+    co_await source.saveCoverage();
   }
 
   kj::Promise<void> small(FileKey file, const RetainedPack* retained = nullptr) {
@@ -799,7 +849,8 @@ struct Uploader::State {
     co_await store.abort(file, id);
   }
 
-  kj::Promise<uint64_t> publish(FileKey file, const Staged& output) {
+  kj::Promise<uint64_t> publish(FileKey file, std::shared_ptr<Staged> scratch) {
+    auto& output = *scratch;
     // Preserve the upload id across cancellation and failed probes. A new
     // attempt must settle the old one before starting another upload.
     auto name = fileName(file.file);
@@ -829,11 +880,19 @@ struct Uploader::State {
       checkWrite();
       auto id = co_await store.begin(file);
       outstanding[name] = id;
+      transferring.emplace(file, id);
+      KJ_DEFER(transferring.reset());
       std::vector<std::string> tags;
       for (uint64_t offset = 0; offset < output.size(); offset += partSize) {
-        auto bytes = output.read(offset, std::min(output.size() - offset, partSize));
+        auto count = std::min(output.size() - offset, partSize);
+        auto bytes = std::make_shared<std::string>();
+        if (file.file.kind == File::SNAPSHOT) {
+          co_await source.stage([scratch, bytes, offset, count] { *bytes = scratch->read(offset, count); });
+        } else {
+          *bytes = output.read(offset, count);
+        }
         checkWrite();
-        tags.push_back(co_await store.part(file, id, tags.size() + 1, std::move(bytes)));
+        tags.push_back(co_await store.part(file, id, tags.size() + 1, std::move(*bytes)));
       }
       checkWrite();
       try {
@@ -1073,6 +1132,7 @@ struct Uploader::State {
       }
       files = std::move(directory);
       replan = false;
+      co_await source.saveCoverage();
       // Smaller directories always fit a single victim. Larger ones
       // must also admit every narrowed query before any page is applied.
       if (covers.size() > MAX_PLANNING_RECORDS)
@@ -1085,25 +1145,35 @@ struct Uploader::State {
   }
 
   kj::Promise<void> sweepOpening() {
+    StagingPermit permit(source.stagingTenant());
+    if (!permit) {
+      openingSweep = true;
+      co_return;
+    }
     compacting = true;
     KJ_DEFER(compacting = false);
     co_await sweep();
   }
 
-  bool snapshot(File& target, Staged& output, SnapshotEnd mode) {
+  kj::Promise<bool> snapshot(File& target, std::shared_ptr<Staged> output,
+      SnapshotEnd mode, const UploadSource::Snapshot& pinned) {
+    kj::Promise<void> staged = kj::READY_NOW;
     bool read = false;
     bool due = true;
-    source.snapshot(db, [&](ltx::Header h, const ltx::Pages& pages) {
+    pinned([&](ltx::Header h, const ltx::Pages& pages) {
       KJ_REQUIRE(!read && h.first == 1 && h.preChecksum == 0 && h.last >= target.end &&
           (mode == SnapshotEnd::AT_LEAST || h.last == target.end) && h.pageSize >= 512 &&
           h.pageSize <= 65536 && (h.pageSize & (h.pageSize - 1)) == 0, "wrong snapshot transaction");
       read = true;
       if (mode == SnapshotEnd::AT_LEAST) {
         const uint64_t bytes = uint64_t{h.pageCount} * h.pageSize;
-        if (measure(bytes, h.last, 0).selectedLogBytes < std::max(bytes, policy.snapshotFloorBytes)) {
+        auto eligible = measure(bytes, h.last, 0, h.last).selectedLogBytes;
+        if (eligible < std::max(bytes, policy.snapshotFloorBytes)) {
+          deferred = DeferredImage{h.last, eligible};
           due = false;
           return;
         }
+        deferred.reset();
       }
       // tick() may have awaited a log while the kernel committed more
       // writes. Freeze the key, checksum and hint boundary together here.
@@ -1112,27 +1182,34 @@ struct Uploader::State {
       h.version = format.version;
       h.flags = format.flags;
       const auto expected = source.chainChecksum(db, h.last);
-      const auto lock = 1 + 0x40000000u / h.pageSize;
-      std::vector<uint64_t> sums;
-      auto trailer = codec.write(h, expected, [&](const ltx::Page& sink) {
-        pages([&](uint32_t number, std::string_view bytes) {
-          if (number == lock) return;
-          if (sums.size() + 1 == lock) sums.push_back(0);
-          KJ_REQUIRE(number == sums.size() + 1 && number <= h.pageCount && bytes.size() == h.pageSize,
-              "incomplete snapshot page sequence");
-          sums.push_back(checksums.pageChecksum(number, bytes));
-          sink(number, bytes);
-        });
-      }, [&](std::string_view bytes) { output.append(bytes); });
-      if (sums.size() + 1 == lock && h.pageCount == lock) sums.push_back(0);
-      KJ_REQUIRE(sums.size() == h.pageCount && checksums.databaseChecksum(h.pageSize, sums) == expected &&
-          trailer.postChecksum == expected, "snapshot does not match the chain");
+      // Resolve ownership, history and the key on the event loop. Only
+      // immutable pages, the process codecs and scratch cross threads.
+      staged = source.stage([h, expected, pages, output, &codec = codec, &checksums = checksums] {
+        const auto lock = 1 + 0x40000000u / h.pageSize;
+        std::vector<uint64_t> sums;
+        auto trailer = codec.write(h, expected, [&](const ltx::Page& sink) {
+          pages([&](uint32_t number, std::string_view bytes) {
+            if (number == lock) return;
+            if (sums.size() + 1 == lock) sums.push_back(0);
+            KJ_REQUIRE(number == sums.size() + 1 && number <= h.pageCount && bytes.size() == h.pageSize,
+                "incomplete snapshot page sequence");
+            sums.push_back(checksums.pageChecksum(number, bytes));
+            sink(number, bytes);
+          });
+        }, [&](std::string_view bytes) { output->append(bytes); });
+        if (sums.size() + 1 == lock && h.pageCount == lock) sums.push_back(0);
+        KJ_REQUIRE(sums.size() == h.pageCount && checksums.databaseChecksum(h.pageSize, sums) == expected &&
+            trailer.postChecksum == expected, "snapshot does not match the chain");
+        output->flush();
+      });
     });
     KJ_REQUIRE(read, "snapshot transaction missing");
-    return due;
+    co_await staged;
+    co_return due;
   }
 
-  UploadState measure(uint64_t databaseBytes, uint64_t committed, uint64_t written) const {
+  UploadState measure(uint64_t databaseBytes, uint64_t committed, uint64_t written,
+      std::optional<uint64_t> pinned = {}) const {
     auto now = source.monotonicMs();
     UploadState st{};
     st.databaseBytes = databaseBytes;
@@ -1141,12 +1218,11 @@ struct Uploader::State {
     st.dirty = committed > plan.through;
     st.mergeOrSnapshotActive = compacting;
     auto add = [](uint64_t& total, uint64_t value) { total += std::min(UINT64_MAX - total, value); };
-    // Charge the full encoded size of each replay input, even when
-    // replay starts partway through it. A partner's first PUT can
-    // arrive late just like a retry. Neither counts if replay skips it.
+    // A crossing input belongs to a later snapshot. Merge thresholds
+    // still count the full file, including a partially replayed suffix.
     for (auto& file : plan.logs) {
       auto size = files.at(fileName(file)).size;
-      add(st.selectedLogBytes, size);
+      if (!pinned || file.end <= *pinned) add(st.selectedLogBytes, size);
       if (file.kind == File::SMALL_LOG) {
         ++st.smallCount;
         add(st.smallBytes, size);
@@ -1155,6 +1231,8 @@ struct Uploader::State {
         add(st.mergedBytes, size);
       }
     }
+    if (!pinned && deferred && std::max(committed, plan.through) <= deferred->through &&
+        st.selectedLogBytes == deferred->logBytes) st.selectedLogBytes = 0;
     return st;
   }
 };
@@ -1183,6 +1261,11 @@ void Uploader::firstOpen(std::span<const ListedObject> logs, const ReadPlan& pla
   }
 }
 
+bool Uploader::active(const MultipartCandidate& candidate) const {
+  auto& s = *state;
+  return s.transferring && s.transferring->first == candidate.key && s.transferring->second == candidate.id;
+}
+
 kj::Promise<void> Uploader::expire() {
   auto& s = *state;
   std::string keyMarker, idMarker;
@@ -1195,9 +1278,8 @@ kj::Promise<void> Uploader::expire() {
       const auto& file = candidate.key.file;
       if (candidate.key.database != s.db || file.term > s.term ||
           (file.kind != File::MERGED_LOG && file.kind != File::SNAPSHOT) ||
-          candidate.id.empty() || !s.source.abandoned(candidate)) continue;
+          candidate.id.empty() || active(candidate) || !s.source.abandoned(candidate)) continue;
       auto name = fileName(file);
-      if (s.compacting && s.pending(name) == candidate.id) continue;
       s.checkLease();
       bool aborted = co_await s.store.abort(candidate.key, candidate.id);
       if (!aborted) co_await s.store.probe(candidate.key);
@@ -1247,19 +1329,32 @@ kj::Promise<void> Uploader::State::compact(
   KJ_REQUIRE(!compacting, "compaction already running");
   compacting = true;
   KJ_DEFER(compacting = false);
-  Staged output;
+  auto permit = std::make_shared<StagingPermit>(source.stagingTenant());
+  if (!*permit) {
+    requireCapacity(mode == SnapshotEnd::AT_LEAST, "no compaction staging slot");
+    co_return;
+  }
+  auto output = std::make_shared<Staged>(std::move(permit));
   if (file.file.kind == File::SNAPSHOT) {
     KJ_REQUIRE(inputs.empty(), "snapshot does not take log inputs");
-    if (!snapshot(file.file, output, mode)) co_return;
+    auto pinned = co_await source.prepareSnapshot(db, file.file.end);
+    if (!pinned) {
+      KJ_REQUIRE(mode == SnapshotEnd::AT_LEAST, "snapshot unavailable");
+      co_return;
+    }
+    checkWrite();
+    if (!co_await snapshot(file.file, output, mode, pinned)) co_return;
+    checkWrite();
   } else {
     KJ_REQUIRE(file.file.start - 1 <= plan.through, "merge would leave a gap");
-    co_await merge(file.file, inputs, output);
+    co_await merge(file.file, inputs, *output);
   }
   co_await ensureTailHints(file.file.end);
   auto size = co_await publish(file, output);
   if (paused || deleted) co_return;
   checkLease();
   remember(file, size);
+  co_await source.saveCoverage();
   if (file.file.kind == File::MERGED_LOG) {
     // Keep cache retirement independent of retention and pruning I/O.
     for (const auto& old : inputs)
@@ -1270,21 +1365,57 @@ kj::Promise<void> Uploader::State::compact(
   co_await sweep();
 }
 
-kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written) {
+kj::Promise<void> Uploader::sweep() {
+  KJ_REQUIRE(!state->compacting, "overlapping directory sweep");
+  return state->sweepOpening();
+}
+
+bool Uploader::due(uint64_t bytes, uint64_t committed, uint64_t written) const {
   auto& s = *state;
-  auto st = s.measure(databaseBytes, committed, written);
+  if (s.paused || s.deleted) return false;
+  if (s.openingSweep && !s.compacting) return true;
+  auto st = s.measure(bytes, committed, written);
+  // This is a timer eligibility check. Explicit publication never moves
+  // the periodic deadline.
+  st.sinceUploadMs = s.policy.intervalMs;
+  return (s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st)) != UploadAction::NONE;
+}
+
+kj::Promise<void> Uploader::uploadDue(uint64_t committed, Trigger trigger) {
+  auto& s = *state;
+  if (s.uploading || committed <= s.plan.through || !s.canAppend()) co_return;
+  auto now = s.source.monotonicMs();
+  if (trigger == Trigger::ON_DEMAND && now - std::min(now, s.lastUpload) < s.policy.intervalMs) co_return;
+  auto before = s.plan.through;
+  FileKey key{s.db, {File::SMALL_LOG, before + 1, committed, s.term}};
+  co_await upload(std::move(key), {});
+}
+
+kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uint64_t written,
+    Trigger trigger) {
+  auto& s = *state;
+  auto sample = [&] {
+    s.source.resample(databaseBytes, committed, written);
+    auto current = s.measure(databaseBytes, committed, written);
+    if (trigger != Trigger::ON_DEMAND) current.sinceUploadMs = s.policy.intervalMs;
+    return current;
+  };
+  auto st = sample();
   // At capacity, shrink the published prefix before admitting more logs.
   auto next = [&] { return s.canAppend() ? nextUpload(s.policy, st) : nextCompaction(s.policy, st); };
   if (next() == UploadAction::SMALL_LOG) {
     if (s.uploading) co_return;
-    FileKey key{s.db, {File::SMALL_LOG, s.plan.through + 1, committed, s.term}};
-    co_await upload(std::move(key), {});
-    st = s.measure(databaseBytes, committed, written);
+    co_await uploadDue(committed, trigger);
+    st = sample();
   }
-  if (s.openingSweep && !s.compacting && !s.paused && !s.deleted && next() != UploadAction::SNAPSHOT) {
+  // Opening and periodic cleanup share one walk (and one retry). In
+  // particular, a moving gap defers all pruning until the next pass.
+  bool cleanup = trigger == Trigger::CLEANUP;
+  if ((s.openingSweep || cleanup) && !s.compacting && !s.paused && !s.deleted &&
+      (cleanup || next() != UploadAction::SNAPSHOT)) {
     co_await s.sweepOpening();
     if (s.openingSweep) co_return;
-    st = s.measure(databaseBytes, committed, written);
+    st = sample();
   }
   if (s.paused || s.deleted) co_return;
   auto action = next();
@@ -1302,7 +1433,7 @@ kj::Promise<void> Uploader::tick(uint64_t databaseBytes, uint64_t committed, uin
       inputs.erase(inputs.begin(), firstSmall);
     }
     FileKey target{s.db, {File::MERGED_LOG, inputs.front().start, inputs.back().end, s.term}};
-    co_await upload(std::move(target), std::move(inputs));
+    co_await s.compact(std::move(target), std::move(inputs), State::SnapshotEnd::AT_LEAST);
   }
 }
 

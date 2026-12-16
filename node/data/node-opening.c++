@@ -967,6 +967,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
     // A partner change stops confirmations synchronously. Keep the old
     // owner's publication authority until its uploads have settled.
     auto authorized = [current] { return current(false); };
+    hooks.tenantId = access->registration().tenantId;
     // The first post-recovery log begins after the verified image.
     // Its file may have been written by an earlier term. Bind its size
     // and checksum to this opening without borrowing an old live log.

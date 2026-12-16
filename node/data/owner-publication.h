@@ -5,6 +5,8 @@
 #include "facet-registry.h"
 #include "replay-job.h"
 
+#include <deque>
+
 namespace coworkerd::data {
 
 // A registration check returns no binding during a retry. The immutable
@@ -94,6 +96,12 @@ struct PublicationHooks {
   std::function<void(const std::function<void(const ltx::Header&, const ltx::Pages&)>&)> snapshot;
   std::function<kj::Promise<bool>(Term)> latest;
   std::function<bool(const MultipartCandidate&)> abandoned;
+  // Pin a confirmed position at or after the request. The actual read
+  // transaction may start later. Return an empty visitor to defer.
+  // Invoke the header visitor on LOG. The supplied Pages function must
+  // own its immutable pin through the last worker read, even on cancel.
+  std::function<kj::Promise<UploadSource::Snapshot>(uint64_t)> prepareSnapshot = {};
+  std::string tenantId = {};
 };
 
 // One source per open owner log. The holder, log and local I/O outlive
@@ -102,10 +110,10 @@ class OwnerPublication final: public UploadSource {
 public:
   OwnerPublication(Database db, TermRecord record, std::optional<FacetName> name,
       const RecoveredDatabase& recovered, ShardOpenings& holder, OwnerLog& log, OwnerIO& io,
-      PublicationHooks hooks, std::function<void(const FileKey&, uint64_t)> accepted = {})
+      PublicationHooks hooks)
       : db(std::move(db)), term{WRITE_GENERATION, record.number}, record(std::move(record)),
         name(std::move(name)), holder(holder), log(log), io(io), hooks(std::move(hooks)),
-        through(recovered.through), end{recovered.pageSize, recovered.checksum}, accepted(std::move(accepted)) {
+        through(recovered.through), end{recovered.pageSize, recovered.checksum} {
     KJ_REQUIRE(bool(this->db.number) == this->name.has_value(), "missing or unexpected facet binding");
   }
 
@@ -142,10 +150,45 @@ public:
       if (last > through)
         co_await writer.upload(FileKey{db, {File::SMALL_LOG, through + 1, last, term}}, {});
     }
+    co_await saveCoverage();
     KJ_REQUIRE(through == last && log.drained(), "incomplete owner drain");
   }
 
   uint64_t monotonicMs() const override { return io.monotonicMs(); }
+  OwnerLog::Publication publication() const { return log.publication(); }
+  void resample(uint64_t& bytes, uint64_t& committed, uint64_t& written) const override {
+    auto state = publication();
+    bytes = state.databaseBytes;
+    committed = state.released;
+    written = state.lastWriteMs;
+  }
+  std::string_view stagingTenant() const override { return hooks.tenantId; }
+  kj::Promise<void> stage(std::function<void()> work) override;
+  bool ready() const { return prefixInBucket(db, term, through); }
+  // An idle reopened facet has no flush to initiate this verification.
+  kj::Promise<bool> ensureReady() {
+    if (name && cutAnswered(db, term) && !registered()) co_await io.ensureFacet(db, term);
+    co_return ready();
+  }
+
+  using Persist = std::function<kj::Promise<void>(const FileKey&, uint64_t)>;
+  void persistWith(Persist persist) { this->persist = std::move(persist); }
+  kj::Promise<void> saveCoverage() override {
+    // Keep the answer and all its charges until the file worker has
+    // synced both names. A concurrent publisher appends behind this one.
+    if (saving) co_return;
+    saving = true;
+    KJ_DEFER(saving = false);
+    while (!pending.empty()) {
+      auto& [file, previous] = pending.front();
+      co_await persist(file, previous);
+      KJ_REQUIRE(leaseValid(term), "lost owner during coverage sync");
+      log.uploaded(file);
+      pending.pop_front();
+    }
+  }
+  bool cleanupEnabled() const { return bool(hooks.abandoned); }
+  kj::Promise<bool> current() { return latest(term); }
   bool cutAnswered(const Database& scope, Term epoch) const override {
     return opened && scope == db && leaseValid(term) && holder.cutAnswered(db, epoch);
   }
@@ -188,7 +231,28 @@ public:
   void snapshot(const Database& scope,
       const std::function<void(const ltx::Header&, const ltx::Pages&)>& visit) override {
     KJ_REQUIRE(prefixInBucket(scope, term, through), "snapshot before registration");
+    KJ_REQUIRE(bool(hooks.snapshot), "no snapshot provider");
     hooks.snapshot(visit);
+  }
+  kj::Promise<Snapshot> prepareSnapshot(const Database& scope, uint64_t minimum) override {
+    KJ_REQUIRE(scope == db && ready(), "snapshot outside open owner");
+    if (!hooks.point) co_return Snapshot{};
+    auto position = publication().confirmed;
+    if (position < minimum) co_return Snapshot{};
+    Snapshot pinned = hooks.snapshot;
+    if (hooks.prepareSnapshot) pinned = co_await hooks.prepareSnapshot(position);
+    if (!pinned) co_return Snapshot{};
+    co_return [this, position, pinned = std::move(pinned)](const Visit& visit) {
+      KJ_REQUIRE(ready(), "lost owner during snapshot preparation");
+      pinned([&](const ltx::Header& header, const ltx::Pages& pages) {
+        KJ_REQUIRE(header.last >= position && header.last <= publication().confirmed,
+            "unconfirmed snapshot position");
+        auto image = point(db, header.last).image;
+        KJ_REQUIRE(header.pageCount == image.pageCount &&
+            header.pageSize == image.pageSize, "different pinned snapshot");
+        visit(header, pages);
+      });
+    };
   }
   bool leaseValid(Term epoch) const override {
     return epoch == term && holder.owns(db, epoch) && io.openAndLeased(record);
@@ -223,14 +287,14 @@ public:
       // flushed WAL position, which may be several commits ahead.
       next = {last.front().payload.pageSize, last.front().postChecksum};
     }
-    log.uploaded(file);
+    if (persist) pending.emplace_back(file, through);
+    else log.uploaded(file);
     KJ_REQUIRE(leaseValid(term), "lost lease during publication");
-    if (accepted) accepted(file, through);
     end = next;
     through = f.end;
   }
   bool abandoned(const MultipartCandidate& candidate) const override {
-    return candidate.key.database == db && leaseValid(term) && hooks.abandoned(candidate);
+    return candidate.key.database == db && leaseValid(term) && hooks.abandoned && hooks.abandoned(candidate);
   }
 
 private:
@@ -248,11 +312,14 @@ private:
     uint64_t checksum;
   };
   ChainEnd end;
-  std::function<void(const FileKey&, uint64_t)> accepted;
+  Persist persist;
+  bool saving = false;
+  std::deque<std::pair<FileKey, uint64_t>> pending;
   bool opened = false;
 
   bool registered() const {
     if (!name) return true;
+    if (!hooks.registration) return false;
     auto proof = hooks.registration();
     return proof && proof->database == db && proof->term == term && proof->name == *name;
   }

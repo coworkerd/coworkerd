@@ -72,6 +72,13 @@ public:
   virtual uint32_t chainPageSize(const Database&, uint64_t through) = 0;
   // Page count and commit position are fixed by a single read transaction.
   virtual void snapshot(const Database&, const std::function<void(const ltx::Header&, const ltx::Pages&)>&) = 0;
+  // The process may need an asynchronous handoff to pin a single read
+  // transaction. An empty result defers scheduled work without coverage.
+  using Visit = std::function<void(const ltx::Header&, const ltx::Pages&)>;
+  using Snapshot = std::function<void(const Visit&)>;
+  virtual kj::Promise<Snapshot> prepareSnapshot(const Database& db, uint64_t minimum) {
+    co_return [this, db](const Visit& visit) { snapshot(db, visit); };
+  }
   // Judge the owner's epoch on its lease clock. Stop mutations on learning
   // of namespace deletion. A missing term fails latest just like replacement.
   virtual bool leaseValid(Term) const = 0;
@@ -80,6 +87,16 @@ public:
   // including new contiguous files found by a completed snapshot listing.
   // A late completion cannot confirm commits for a replaced owner.
   virtual void published(const FileKey&) = 0;
+  // A live owner can advance (or shrink) during any store request.
+  virtual void resample(uint64_t& bytes, uint64_t& committed, uint64_t& written) const {}
+  // Live owners share staging limits across streams. Offline sources
+  // can consume a borrowed page visitor inline.
+  virtual std::string_view stagingTenant() const { return {}; }
+  virtual kj::Promise<void> stage(std::function<void()> work) {
+    work();
+    return kj::READY_NOW;
+  }
+  virtual kj::Promise<void> saveCoverage() { return kj::READY_NOW; }
   // Require positive evidence of expiry and inactivity for this exact id.
   virtual bool abandoned(const MultipartCandidate&) const = 0;
 };
@@ -152,8 +169,15 @@ public:
   void firstOpen(std::span<const ListedObject>, const ReadPlan&);
   // Use the monotonic clock, the last write and the maintained log window.
   // A second merge combines accumulated merged logs under the log1- prefix.
+  bool due(uint64_t databaseBytes, uint64_t committedThrough, uint64_t lastWriteMonotonicMs) const;
+  enum class Trigger { ON_DEMAND, INTERVAL, CLEANUP };
   kj::Promise<void> tick(uint64_t databaseBytes, uint64_t committedThrough,
-      uint64_t lastWriteMonotonicMs);
+      uint64_t lastWriteMonotonicMs, Trigger trigger = Trigger::ON_DEMAND);
+  // A late snapshot, listing or cleanup must not block the next log.
+  kj::Promise<void> uploadDue(uint64_t committedThrough, Trigger trigger = Trigger::ON_DEMAND);
+  // Refresh the directory even when no further writes trigger compaction.
+  kj::Promise<void> sweep();
+  bool active(const MultipartCandidate&) const;
   // Publish small logs in commit order, awaiting each create or proof of
   // earlier coverage. Before publishing a small log, merged log or snapshot,
   // await ensureHint for each newly covered alarm-setting commit (database

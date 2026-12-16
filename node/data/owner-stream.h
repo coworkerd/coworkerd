@@ -1,22 +1,22 @@
 #pragma once
 
 #include "owner-registration.h"
+#include "owner-maintenance.h"
 #include "owner-delivery.h"
 #include "object-size.h"
 #include "open-boundary.h"
 #include "recovered-position.h"
-
-#include <deque>
 
 namespace coworkerd::data {
 
 // The owner and its uploader use one recovered position and one immutable
 // history. Keep the store, log and publication source alive through the last
 // asynchronous upload. Destruction is in the reverse order of these borrows.
-class OwnerStream {
+template <class Objects>
+class OwnerStreamFor {
 public:
-  OwnerStream(const VerifiedHistory& image, TermRecord record, std::optional<FacetName> name,
-      ShardOpenings& holder, ObjectStore& objects, const state::Bucket& expected,
+  OwnerStreamFor(const VerifiedHistory& image, TermRecord record, std::optional<FacetName> name,
+      ShardOpenings& holder, Objects& objects, const state::Bucket& expected,
       OwnerIO& io, NodeUploadBudget& budget, PendingLimits limits, UploadPolicy policy,
       PublicationHooks hooks, RecoveredImage recovered, std::span<const ListedObject> capture,
       std::function<bool()> authority = {}, WriteOwnerFile persist = {},
@@ -27,11 +27,13 @@ public:
         log(image.database(), record, recovered.database, std::move(recovered.sidecar), limits,
             registered, ltx::checksums(), budget),
         source(image.database(), record, std::move(name), recovered.database, holder, log, registered,
-            registered.bind(std::move(hooks)), [this](const FileKey& file, uint64_t previous) {
-          if (files) coverage.push_back({file, previous});
-        }),
+            registered.bind(std::move(hooks))),
         writer(image.database(), {WRITE_GENERATION, record.number}, policy, *store, source,
-            ltx::codec(), bucketReadRules(), ltx::checksums()) {
+            ltx::codec(), bucketReadRules(), ltx::checksums()),
+        maintenance(source, writer, policy) {
+    if (files) source.persistWith([this](const FileKey& file, uint64_t previous) {
+      return files(OwnerCoverage{file, previous});
+    });
     const auto& position = recovered.database;
     KJ_REQUIRE(position.through == image.plan().through && image.checksum() == position.checksum,
         "different recovered history");
@@ -61,7 +63,7 @@ public:
       }
     });
   }
-  KJ_DISALLOW_COPY_AND_MOVE(OwnerStream);
+  KJ_DISALLOW_COPY_AND_MOVE(OwnerStreamFor);
   OwnerLog& owner() { return log; }
   SizeHistory& sizes() { return history; }
   uint64_t recordBytes(uint64_t frameBytes) const {
@@ -74,8 +76,13 @@ public:
         registered.matches(through, checksum);
   }
 
+  OwnerMaintenance& startMaintenance(kj::Timer& timer, OwnerMaintenance::Report report) {
+    return maintenance.start(timer, std::move(report));
+  }
+
   void stop() {
     stopped = true;
+    maintenance.stop();
     log.stopConfirming();
   }
 
@@ -83,10 +90,14 @@ public:
   // commits. Observe completion only after contiguous coverage reaches
   // this range's end, even when an earlier PUT reply was lost.
   kj::Promise<void> publish(FileKey file, OpenObserve observe = {}) {
-    KJ_REQUIRE(!stopped && !publishing, "overlapping or fenced owner upload");
-    publishing = true;
-    KJ_DEFER(publishing = false);
-    co_await saveCoverage();
+    return maintenance.exclusive([this, file = std::move(file), observe = std::move(observe)] {
+      return publishRange(file, observe);
+    });
+  }
+
+private:
+  kj::Promise<void> publishRange(const FileKey& file, const OpenObserve& observe) {
+    co_await source.saveCoverage();
     const auto& range = file.file;
     KJ_REQUIRE(range.kind == File::SMALL_LOG && range.start && range.start <= range.end &&
         source.prefixInBucket(file.database, range.term, range.start - 1));
@@ -94,11 +105,12 @@ public:
     auto current = co_await source.latest(range.term);
     KJ_REQUIRE(current, "superseded owner before upload");
     co_await writer.upload(file, {});
-    co_await saveCoverage();
+    co_await source.saveCoverage();
     KJ_REQUIRE(source.prefixInBucket(file.database, range.term, range.end), "unpublished owner range");
     if (observe) co_await observe({"small-log-after", key(file), {}, 0, 0, range.end});
   }
 
+public:
   // A stopped log can still receive a settlement for a live grant.
   // Resample its endpoint on retry. An empty page is insufficient while
   // an admission, registration, flush or scheduled upload is outstanding.
@@ -106,10 +118,11 @@ public:
     KJ_REQUIRE(stopped && !publishing, "owner upload still active");
     publishing = true;
     KJ_DEFER(publishing = false);
-    co_await saveCoverage();
+    co_await maintenance.join();
+    co_await source.saveCoverage();
     auto last = history.current().through;
     co_await source.drain(writer, last);
-    co_await saveCoverage();
+    co_await source.saveCoverage();
     auto& end = history.current();
     KJ_REQUIRE(end.through == last && log.drained(), "owner changed during drain");
     if (history.writesPending()) {
@@ -118,15 +131,6 @@ public:
   }
 
 private:
-  // A request can split. Retain each exact accepted key across cancellation
-  // and disk failures, even if the log has already freed the frames.
-  kj::Promise<void> saveCoverage() {
-    while (!coverage.empty()) {
-      co_await files(coverage.front());
-      coverage.pop_front();
-    }
-  }
-
   // A continuous holder may inherit an earlier cut after changing
   // partners. The recovered prefix is already entirely in the bucket.
   static DatabaseSize recoveredSize(const Database& db, const TermRecord& record,
@@ -140,13 +144,15 @@ private:
 
   bool stopped = false, publishing = false;
   WriteOwnerFile files;
-  std::deque<OwnerCoverage> coverage;
   SizeHistory history;
   std::unique_ptr<UploadStore> store;
-  RegisteredOwner<ObjectStore> registered;
+  RegisteredOwner<Objects> registered;
   OwnerLog log;
   OwnerPublication source;
   Uploader writer;
+  OwnerMaintenance maintenance;
 };
+
+using OwnerStream = OwnerStreamFor<ObjectStore>;
 
 }  // namespace coworkerd::data

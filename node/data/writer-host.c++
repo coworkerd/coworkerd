@@ -273,6 +273,7 @@ struct WriterHost::Writer final: OwnerIO {
         [this](std::string name) { return objects().listPage(std::move(name), 1); },
         [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     PublicationHooks hooks;
+    hooks.tenantId = first.space.tenantId;
     hooks.latest = [this](Term term) -> kj::Promise<bool> {
       KJ_REQUIRE(term == opening->term() && leased());
       if (co_await readRetirement(objects(), opening->start.local.nodeId, opening->start.expected.format))

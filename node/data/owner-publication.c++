@@ -2,7 +2,82 @@
 #include "owner-files.h"
 #include "support.h"
 
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 namespace coworkerd::data {
+namespace {
+
+// One job per staging permit. Workers receive immutable pins and owned
+// scratch only. Cancellation drops a queued job or lets a running read
+// finish with its permit still held, without touching the LOG owner.
+class SnapshotWorkers {
+public:
+  SnapshotWorkers() {
+    try {
+      for (unsigned i = 0; i < 3; ++i) threads.emplace_back([this] { run(); });
+    } catch (...) {
+      stop();
+      throw;
+    }
+  }
+  ~SnapshotWorkers() { stop(); }
+
+  kj::Promise<void> submit(std::function<void()> work) {
+    auto pair = kj::newPromiseAndCrossThreadFulfiller<void>();
+    {
+      std::lock_guard guard(lock);
+      queue.emplace_back([work = std::move(work), done = kj::mv(pair.fulfiller)]() mutable {
+        if (!done->isWaiting()) return;
+        auto failure = kj::runCatchingExceptions([&] { work(); });
+        work = {};
+        KJ_IF_SOME(error, failure) {
+          done->reject(kj::mv(error));
+        } else {
+          done->fulfill();
+        }
+      });
+    }
+    changed.notify_one();
+    return kj::mv(pair.promise);
+  }
+
+private:
+  std::mutex lock;
+  std::condition_variable changed;
+  bool stopping = false;
+  std::deque<kj::Function<void()>> queue;
+  std::vector<std::thread> threads;
+
+  void run() {
+    for (;;) {
+      std::unique_lock guard(lock);
+      changed.wait(guard, [&] { return stopping || !queue.empty(); });
+      if (queue.empty()) return;
+      auto job = kj::mv(queue.front());
+      queue.pop_front();
+      guard.unlock();
+      job();
+    }
+  }
+
+  void stop() {
+    {
+      std::lock_guard guard(lock);
+      stopping = true;
+    }
+    changed.notify_all();
+    for (auto& worker: threads) worker.join();
+  }
+};
+
+}  // namespace
+
+kj::Promise<void> OwnerPublication::stage(std::function<void()> work) {
+  static SnapshotWorkers workers;
+  return workers.submit(std::move(work));
+}
 
 PublicationReceipts::PublicationReceipts(const VerifiedHistory& history, Term serving,
     state::Bucket bucket, Member owner, std::weak_ptr<const Member> epoch,
@@ -147,6 +222,10 @@ void PublicationRanges::remove() {
 }
 
 std::vector<FileKey> PublicationRanges::restore() {
+  // A previous process can have died between rename and directory
+  // sync, for either the journal or the index. Stabilize both names
+  // before trusting an advance or pruning its only independent proof.
+  directory.sync();
   auto saved = RecoveryJournal(directory, db, term).read();
   try {
     if (saved.settled || !saved.registered || saved.published >= saved.exposed) {

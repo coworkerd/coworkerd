@@ -1,10 +1,16 @@
 #include "owner-registration.h"
+#include "owner-stream.h"
 #include "commit-publication.h"
 #include "owner-writes.h"
 #include "writer-admission.h"
 
 #include "support.h"
 
+#include <kj/async-io.h>
+#include <future>
+#include <thread>
+#include <sys/resource.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <random>
@@ -13,6 +19,7 @@
 namespace {
 using namespace coworkerd;
 using namespace coworkerd::data;
+using coworkerd::data::Member;
 
 const Database db{{std::string(64, 'a'), std::string(64, 'b')}, 7};
 const FacetName binding{2, "child"};
@@ -33,6 +40,7 @@ void reject(F f) {
 }
 
 struct Disk final: OwnerIO {
+  std::function<void()> onLatest;
   bool live = true, highest = true;
   std::optional<LiveFacet> registration;
   std::map<uint64_t, PublicationPoint> points;
@@ -41,7 +49,11 @@ struct Disk final: OwnerIO {
 
   uint64_t recordBytes(const CommitFrames& c) const override { return c.frames.size() + 64; }
   bool openAndLeased(const TermRecord& r) const override { return live && r.number == record.number; }
-  std::string oldPage(uint64_t, uint32_t) override { KJ_FAIL_REQUIRE("unverified recovery"); }
+  std::string recoveredPage;
+  std::string oldPage(uint64_t through, uint32_t page) override {
+    KJ_REQUIRE(through == 64 && page == 1 && recoveredPage.size() == 512, "unverified recovery");
+    return recoveredPage;
+  }
   uint64_t nowMs = 1;
   uint64_t monotonicMs() const override { return nowMs; }
   std::function<kj::Promise<void>()> retry;
@@ -67,7 +79,10 @@ struct Disk final: OwnerIO {
       KJ_REQUIRE(points.contains(n), "not admitted by the owner");
       return points.at(n);
     },
-      {}, {}, [&](Term epoch) -> kj::Promise<bool> { return highest && epoch == term; }, {}};
+      {}, {}, [&](Term epoch) -> kj::Promise<bool> {
+        if (onLatest) onLatest();
+        return highest && epoch == term;
+      }, {}};
   }
 };
 
@@ -114,7 +129,7 @@ struct Stream {
   kj::Promise<Confirmation> append(uint32_t n) {
     auto input = payload(n);
     auto ticket = std::get<Ticket>(owner.reserve(disk.recordBytes(input)));
-    return owner.append(std::move(ticket), std::move(input), 1000);
+    return owner.append(std::move(ticket), std::move(input), disk.nowMs + 999);
   }
 };
 
@@ -882,8 +897,20 @@ void reopen() {
   Stream s(8, {File::CUT, 9, 9, term});
   // An already uploaded history has no old owner records. Rechecking
   // the live registration must still gate idle merge and snapshot.
+  unsigned visits = 0;
+  auto hooks = s.disk.hooks();
+  hooks.snapshot = [&](const UploadSource::Visit& visit) {
+    ++visits;
+    visit({3, 0, 512, 0, 1, 8, 0, 1008}, [](const ltx::Page&) {});
+  };
+  OwnerPublication source(db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks);
+  auto snapshot = [&] {
+    source.snapshot(db, [](const ltx::Header& header, const ltx::Pages&) {
+      expect(header.last == 8, "wrong reopened snapshot");
+    });
+  };
   ReadPlan plan{};
-  auto open = [&] { s.source.firstOpen(s.writer, {}, plan); };
+  auto open = [&] { source.firstOpen(s.writer, {}, plan); };
   plan.through = 8;
   reject(open);
   plan.cutChain = {cut};
@@ -894,18 +921,22 @@ void reopen() {
   plan.through = 8;
   open();
   reject(open);
-  auto ready = [&] { return s.source.prefixInBucket(db, term, 8); };
+  auto ready = [&] { return source.prefixInBucket(db, term, 8); };
   expect(!ready(), "reopen skipped registration");
-  reject([&] { s.source.snapshot(db, {}); });
+  reject(snapshot);
   for (auto proof: {LiveFacet{{db.object, 8}, term, binding}, LiveFacet{db, {1, 2}, binding},
                     LiveFacet{db, term, {1, binding.name}}, LiveFacet{db, term, {binding.parent, "other"}}}) {
     s.disk.registration = proof;
+    reject(snapshot);
     expect(!ready(), "another facet or term supplied registration");
   }
   s.disk.registration = LiveFacet{db, term, binding};
-  expect(ready() && !s.source.prefixInBucket(db, term, 9), "wrong recovered prefix");
+  expect(ready() && !source.prefixInBucket(db, term, 9), "wrong recovered prefix");
+  expect(!visits, "unregistered snapshot provider ran");
+  snapshot();
+  expect(visits == 1, "registered snapshot provider skipped");
   s.holder.release();
-  expect(!s.source.leaseValid(term) && !ready(), "released owner still publishing");
+  expect(!source.leaseValid(term) && !ready(), "released owner still publishing");
 }
 
 void survivingCut() {
@@ -1004,11 +1035,12 @@ struct Answers {
   kj::PromiseFulfillerPair<void> second = kj::newPromiseAndFulfiller<void>();
   kj::Promise<void> create(FileKey file) {
     sent.push_back(file);
+    if (sent.size() > 2) return kj::READY_NOW;
     return sent.size() == 1 ? kj::mv(first.promise) : kj::mv(second.promise);
   }
 };
 
-struct ConditionalStore final: UploadStore {
+struct ConditionalStore: UploadStore {
   Answers& answers;
   explicit ConditionalStore(Answers& answers): answers(answers) {}
   uint64_t secondSize = 0;
@@ -1048,6 +1080,702 @@ struct ConditionalStore final: UploadStore {
   kj::Promise<void> removeFacetObject(Database, std::string) override { KJ_UNREACHABLE; }
 };
 
+struct LiveStore final: ConditionalStore {
+  using ConditionalStore::ConditionalStore;
+  std::map<std::string, std::string> files{{key(FileKey{db, cut}), "cut"}};
+  unsigned scans = 0;
+  std::function<kj::Promise<void>()> beforeList;
+  Database listed = db;
+  uint64_t date = 2000;
+  std::string staged;
+  std::function<void(FileKey)> onPart;
+  std::vector<MultipartCandidate> abandoned;
+  std::vector<std::string> aborted;
+
+  kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
+    auto created = co_await ConditionalStore::createSmallLog(file, bytes);
+    expect(files.emplace(key(file), std::move(bytes)).second, "replayed live small log");
+    co_return created;
+  }
+  kj::Promise<ObjectListingPage> list(Database scope, std::string cursor) override {
+    expect(scope == listed && cursor.empty(), "wrong maintenance prefix");
+    ++scans;
+    if (beforeList) co_await beforeList();
+    ObjectListingPage page;
+    for (auto& [path, body]: files) page.objects.push_back({path, 1000, "\"v\"", body.size(), date});
+    co_return page;
+  }
+  kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
+    auto path = key(file);
+    if (!files.contains(path)) co_return std::nullopt;
+    co_return ListedObject{path, 1000, "\"v\"", files.at(path).size(), date};
+  }
+  kj::Promise<std::optional<ListedObject>> replacement(FileKey file) override {
+    return probe(file);
+  }
+  kj::Promise<std::string> range(FileKey file, uint64_t start, uint64_t size, std::string tag) override {
+    expect(tag == "\"v\"", "unpinned merge");
+    co_return files.at(key(file)).substr(start, size);
+  }
+  kj::Promise<std::string> begin(FileKey file) override {
+    expect(!files.contains(key(file)) && staged.empty(), "overlapping compaction");
+    co_return std::string("active");
+  }
+  kj::Promise<std::string> part(FileKey file, std::string id, uint32_t n, std::string body) override {
+    expect(n == 1 && id == "active", "unknown part");
+    if (onPart) onPart(file);
+    staged = std::move(body);
+    co_return std::string("etag");
+  }
+  kj::Promise<void> complete(FileKey file, std::string id, std::vector<std::string> tags) override {
+    expect(id == "active" && tags == std::vector<std::string>{"etag"} &&
+        files.emplace(key(file), std::exchange(staged, {})).second, "wrong completed upload");
+    co_return;
+  }
+  kj::Promise<void> remove(FileKey file) override {
+    expect(files.erase(key(file)) == 1, "wrong replacement victim");
+    co_return;
+  }
+  kj::Promise<MultipartCandidates> multipart(Database scope, std::string name, std::string id) override {
+    expect(scope == db && name.empty() && id.empty(), "unrelated multipart lookup");
+    co_return MultipartCandidates{abandoned, {}, {}};
+  }
+  kj::Promise<bool> abort(FileKey file, std::string id) override {
+    aborted.push_back(id);
+    co_return true;
+  }
+};
+
+constexpr UploadPolicy livePolicy{30000, 64, 32u << 20, 4u << 20, 300000, 0, 696};
+
+// Exercise the production registration and persistence adapters together.
+struct Registry: Entries {
+  Answers replies;
+  LiveStore* store = nullptr;
+  std::map<std::string, std::string> initial;
+};
+std::unique_ptr<UploadStore> makeUploadStore(Registry& objects, std::string) {
+  auto store = std::make_unique<LiveStore>(objects.replies);
+  objects.store = store.get();
+  store->files.insert(objects.initial.begin(), objects.initial.end());
+  return store;
+}
+
+void periodicOwner(kj::WaitScope& wait, bool delay) {
+  Disk disk;
+  Registry objects;
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  std::vector<ListedObject> listing{{key(FileKey{db, cut})}};
+  auto image = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing, {}));
+  auto bytes = ownerRecordBytes(536);
+  auto budget = makeNodeUploadBudget(bytes);
+  auto sync = kj::newPromiseAndFulfiller<void>();
+  unsigned saves = 0, errors = 0;
+  WriteOwnerFile write = [&](OwnerAction action) -> kj::Promise<void> {
+    if (auto* answer = std::get_if<OwnerCoverage>(&action)) {
+      expect(answer->previous + 1 == answer->accepted.file.end, "wrong coverage predecessor");
+      if (++saves == 1 && delay) co_await sync.promise;
+    }
+  };
+  OwnerStreamFor<Registry> stream(image, record, binding, holder, objects,
+      {objects.format, std::string(32, 'b')}, disk, *budget, defaultPendingLimits(1000),
+      livePolicy, disk.hooks(), {{0, 0, 512, 0}, {512, {}}}, listing, {}, write);
+  auto& owner = stream.owner();
+  auto append = [&](unsigned number) {
+    auto ticket = std::get<Ticket>(owner.reserve(bytes));
+    auto result = owner.append(std::move(ticket), Stream::payload(number), disk.nowMs + 999);
+    wait.poll();
+    disk.flushes.back()->fulfill();
+    expect(result.wait(wait) == Confirmation::CONFIRMED, "owner failed to confirm");
+  };
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto& task = stream.startMaintenance(timer, [&](kj::Exception&&) { ++errors; });
+  auto advance = [&](unsigned seconds) {
+    disk.nowMs += 1000 * seconds;
+    timer.advanceTo(timer.now() + seconds * kj::SECONDS);
+    wait.poll();
+  };
+  auto& replies = objects.replies;
+  replies.first.fulfiller->fulfill();
+  replies.second.fulfiller->fulfill();
+  append(1);
+  if (delay) {
+    auto room = [&](uint64_t n) { return bool(budget->reserve({db.object, 0}, term, n)); };
+    advance(30);
+    expect(saves == 1 && replies.sent == std::vector{one} && !room(1),
+        "credit returned before directory sync");
+    sync.fulfiller->reject(KJ_EXCEPTION(FAILED, "coverage sync failed"));
+    wait.poll();
+    expect(errors == 1 && !room(1), "failed sync released credit");
+    advance(30);
+    expect(saves == 2 && errors == 1 && replies.sent == std::vector{one} &&
+        room(bytes) && !room(bytes + 1), "coverage retry lost credit or repeated PUT");
+  } else {
+    advance(1);
+    stream.publish(one).wait(wait);
+    advance(1);
+    append(2);
+    advance(28);
+    expect(replies.sent == std::vector{one, two}, "explicit PUT skipped periodic restore point");
+    advance(10);
+    append(3);
+    advance(20);
+    FileKey third{db, {File::SMALL_LOG, 3, 3, term}};
+    expect(!errors && saves == 3 && replies.sent == std::vector{one, two, third},
+        "lost off-cycle publication boundary");
+  }
+  stream.stop();
+  task.join().wait(wait);
+}
+
+void idleReopen(kj::WaitScope& wait) {
+  Disk disk;
+  Registry objects;
+  ShardOpenings holder(shard, 4, term);
+  holder.answered({db, cut}, term);
+  std::vector<ListedObject> listing{{key(FileKey{db, cut})}};
+  auto& codec = ltx::codec();
+  auto format = codec.outputFormat();
+  auto& sums = ltx::checksums();
+  std::vector<uint64_t> pages(1);
+  std::vector<uint64_t> chain{0};
+  for (unsigned n = 1; n <= 64; ++n) {
+    auto path = key(FileKey{db, {File::SMALL_LOG, n, n, term}});
+    auto& body = objects.initial[path];
+    auto page = Stream::payload(n).frames.substr(24);
+    disk.recoveredPage = page;
+    pages[0] = sums.pageChecksum(1, page);
+    chain.push_back(sums.databaseChecksum(512, pages));
+    codec.write({format.version, format.flags, 512, 1, n, n, chain[n - 1], 1000 + n}, chain[n],
+        [&](const ltx::Page& emit) { emit(1, page); }, [&](std::string_view b) { body.append(b); });
+    listing.push_back({path, 1000, "\"v\"", body.size(), 2000});
+    disk.points.emplace(n, PublicationPoint{{db, term, n, 512, 1}, chain[n]});
+  }
+  std::ranges::sort(listing, {}, &ListedObject::key);
+  auto image = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing,
+      [&](const FileKey& file, auto&) {
+    auto n = file.file.end;
+    return AppliedFile{{true, chain[n - 1], chain[n], chain[n]}, 512, 1, 1};
+  }));
+  auto budget = makeNodeUploadBudget();
+  OwnerStreamFor<Registry> stream(image, record, binding, holder, objects,
+      {objects.format, std::string(32, 'b')}, disk, *budget, defaultPendingLimits(1000),
+      livePolicy, disk.hooks(), {{64, chain.back(), 512, 1}, {512, pages}}, listing);
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  unsigned errors = 0;
+  auto& task = stream.startMaintenance(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
+  disk.nowMs += livePolicy.intervalMs;
+  timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+  wait.poll();
+  stream.stop();
+  task.join().wait(wait);
+  FileKey merged{db, {File::MERGED_LOG, 1, 64, term}};
+  expect(!errors && disk.flushes.empty() && objects.reads == 1 && objects.store->scans >= 2 &&
+      objects.store->files.contains(key(merged)), "unwritten facet skipped registration or merge");
+}
+
+void overlappingTurns(kj::WaitScope& wait) {
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  Uploader writer(db, term, livePolicy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  s.source.firstOpen(writer, {}, plan);
+  OwnerMaintenance task(s.source, writer, livePolicy);
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  unsigned failures = 0;
+  auto start = [&] { task.start(timer, [&](kj::Exception&&) { ++failures; }); };
+  start();
+  reject(start);
+  auto answer = s.append(1);
+  s.disk.flushes[0]->fulfill();
+  expect(answer.wait(wait) == Confirmation::CONFIRMED, "no periodic record");
+  auto turn = kj::newPromiseAndFulfiller<void>();
+  auto first = task.exclusive([&] { return kj::mv(turn.promise); });
+  expect(!first.poll(wait), "explicit turn completed early");
+  reject([&] { task.exclusive([] { return kj::READY_NOW; }).wait(wait); });
+  auto tick = [&] {
+    s.disk.nowMs += 30000;
+    timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+    wait.poll();
+  };
+  tick();
+  expect(!failures && answers.sent.empty() && !store.scans, "timer jumped explicit turn");
+  turn.fulfiller->fulfill();
+  first.wait(wait);
+  tick();
+  expect(answers.sent == std::vector{one}, "timer did not resume");
+  bool ran = false;
+  auto late = task.exclusive([&] { ran = true; return kj::READY_NOW; });
+  expect(!late.poll(wait), "overtook pending timer PUT");
+  task.stop();
+  answers.first.fulfiller->fulfill();
+  reject([&] { late.wait(wait); });
+  task.join().wait(wait);
+  expect(!ran && !failures && task.settled(), "stopped timer admitted waiting publication");
+}
+
+void liveUploads(kj::WaitScope& wait) {
+  constexpr uint64_t bytes = 24 + 512 + 64;
+  Stream s(0, cut, makeNodeUploadBudget(2 * bytes));
+  Answers answers;
+  LiveStore store(answers);
+  Uploader writer(db, term, livePolicy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  s.source.firstOpen(writer, {}, plan);
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  unsigned errors = 0;
+  OwnerMaintenance task(s.source, writer, livePolicy);
+  task.start(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
+  auto advance = [&](unsigned ms) {
+    s.disk.nowMs += ms;
+    timer.advanceTo(timer.now() + ms * kj::MILLISECONDS);
+    wait.poll();
+  };
+  auto room = [&](uint64_t n) { return bool(s.budget->reserve({db.object, 0}, term, n)); };
+  auto first = s.append(1);
+  s.disk.flushes[0]->fulfill();
+  expect(first.wait(wait) == Confirmation::CONFIRMED && !room(bytes + 1), "missing first charge");
+  advance(29999);
+  expect(answers.sent.empty(), "early timer");
+  auto second = s.append(2);
+  expect(!second.poll(wait) && !room(1), "missing pending owner debt");
+  // This term check costs 5 ms. The next one is immediate.
+  s.disk.onLatest = [&] { s.disk.nowMs += 5; };
+  advance(1);
+  s.disk.onLatest = {};
+  timer.advanceTo(timer.now() + 5 * kj::MILLISECONDS);
+  expect(answers.sent == std::vector{one} && !room(1), "missed interval or premature refund");
+  bool explicitTurn = false;
+  auto pending = task.exclusive([&] { explicitTurn = true; return kj::READY_NOW; });
+  expect(!pending.poll(wait) && !explicitTurn, "overlapping explicit publication");
+  answers.first.fulfiller->fulfill();
+  pending.wait(wait);
+  expect(explicitTurn && room(bytes) && !room(bytes + 1) && !errors && store.scans == 1,
+      "timer did not return just the published prefix to a sibling");
+  s.disk.flushes[1]->fulfill();
+  expect(second.wait(wait) == Confirmation::CONFIRMED, "live stream stopped confirming");
+  advance(29995);
+  expect(answers.sent == std::vector{one, two}, "lost next interval");
+  task.stop();
+  auto joined = task.join();
+  advance(60000);
+  expect(!joined.poll(wait) && !task.settled() && !room(bytes + 1), "join passed outstanding PUT");
+  answers.second.fulfiller->fulfill();
+  joined.wait(wait);
+  expect(!errors && room(2 * bytes) && task.settled() && timer.nextEvent() == kj::none &&
+      std::holds_alternative<Ticket>(s.owner.reserve(bytes)), "lost live upload or stopped admission");
+}
+
+// A logical clear can retain a schema page. Model that ordinary WAL
+// rewrite, followed by another commit while a pinned read is being
+// prepared. The read's actual page count and position decide eligibility.
+void clearThenWrite(kj::WaitScope& wait) {
+  enum Case { UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR };
+  for (auto mode: {UNAVAILABLE, PARTIAL, GROW, ADVANCE, INVALID_IMAGE, LOST_LEASE, BELOW_FLOOR}) {
+    Stream s;
+    Answers answers;
+    LiveStore store(answers);
+    auto policy = livePolicy;
+    if (mode != BELOW_FLOOR) policy.snapshotFloorBytes = 1;
+    policy.retentionMs = 10000;
+    auto hooks = s.disk.hooks();
+    auto pin = kj::newPromiseAndFulfiller<void>();
+    bool requested = false;
+    auto cleared = Stream::payload(1);
+    cleared.unixMs = 1002;
+    cleared.frames[24] ^= 1;
+    auto later = Stream::payload(mode == GROW ? 2 : 1);
+    later.unixMs = 1003;
+    hooks.prepareSnapshot = [&](uint64_t position) -> kj::Promise<UploadSource::Snapshot> {
+      expect(position == 2 && !requested, "wrong planned snapshot");
+      requested = true;
+      co_await pin.promise;
+      if (mode == UNAVAILABLE) co_return UploadSource::Snapshot{};
+      co_return [&](const UploadSource::Visit& visit) {
+        unsigned count = (mode == GROW || mode == INVALID_IMAGE) ? 2 : 1;
+        visit({3, 0, 512, count, 1, 3, 0, 1003}, [mode, cleared, later](const ltx::Page& emit) {
+          if (mode == PARTIAL) return;
+          if (mode == GROW) emit(1, std::string_view(cleared.frames).substr(24));
+          emit(mode == GROW ? 2 : 1, std::string_view(later.frames).substr(24));
+        });
+      };
+    };
+    OwnerPublication source(db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks);
+    Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+    ReadPlan plan{};
+    plan.cutChain = {cut};
+    source.firstOpen(writer, {}, plan);
+    auto append = [&](CommitFrames frames, uint32_t count) {
+      auto ticket = std::get<Ticket>(s.owner.reserve(s.disk.recordBytes(frames)));
+      auto answer = s.owner.append(std::move(ticket), std::move(frames), s.disk.nowMs + 999);
+      s.disk.points.rbegin()->second.image.pageCount = count;
+      s.disk.flushes.back()->fulfill();
+      expect(answer.wait(wait) == Confirmation::CONFIRMED, "ordinary clear/write did not commit");
+    };
+    auto initial = Stream::payload(1);
+    initial.frames[7] = 0;
+    initial.frames += Stream::payload(2).frames;
+    append(std::move(initial), 2);
+    expect(source.publication().databaseBytes == 1024, "missing second database page");
+    append(cleared, 1);
+    expect(source.publication().databaseBytes == 512, "clear retained the old page count");
+    kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+    unsigned errors = 0;
+    OwnerMaintenance task(source, writer, policy);
+    task.start(timer, [&](kj::Exception&&) { ++errors; });
+    auto advance = [&] {
+      s.disk.nowMs += 30000;
+      timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+      wait.poll();
+    };
+    answers.first.fulfiller->fulfill();
+    advance();
+    FileKey prior{db, {File::SMALL_LOG, 1, 2, term}};
+    expect(!errors && store.files.contains(key(prior)), "clear bypassed ordinary upload");
+    auto& bytes = store.files.at(key(prior));
+    auto decoded = ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t count) {
+      return bytes.substr(offset, count);
+    }, [&](uint32_t n, std::string_view page) {
+      expect(n == 1 && page == std::string_view(cleared.frames).substr(24), "clear lost schema page");
+    });
+    expect(decoded.header.last == 2 && decoded.header.pageCount == 1 && decoded.header.timestampMs == 1002 &&
+        bytes.size() >= 512 && bytes.size() < 1024 && source.prefixInBucket(db, term, 2),
+        "clear did not publish the reduced image");
+    if (mode == BELOW_FLOOR) {
+      expect(!requested && store.files.size() == 2, "clear forced a snapshot below the floor");
+      task.stop();
+      task.join().wait(wait);
+      continue;
+    }
+    expect(requested, "snapshot ignored the smaller database");
+    append(later, mode == GROW ? 2 : 1);
+    if (mode == ADVANCE) {
+      answers.second.fulfiller->fulfill();
+      advance();
+      expect(source.prefixInBucket(db, term, 3) && answers.sent.size() == 2,
+          "snapshot blocked the next log");
+    }
+    if (mode == LOST_LEASE) s.disk.live = false;
+    pin.fulfiller->fulfill();
+    wait.poll();
+    task.stop();
+    task.join().wait(wait);
+    FileKey snapshot{db, {File::SNAPSHOT, 1, 3, term}};
+    bool invalid = mode == PARTIAL || mode == INVALID_IMAGE || mode == LOST_LEASE;
+    expect(errors == unsigned(invalid) && store.files.contains(key(prior)) &&
+        store.files.contains(key(snapshot)) == (mode == ADVANCE), "unverified or incorrectly sized snapshot");
+    if (mode == ADVANCE) {
+      auto time = [&](const FileKey& file) {
+        auto& bytes = store.files.at(key(file));
+        return ltx::codec().read(bytes.size(), [&](uint64_t offset, uint64_t count) {
+          return bytes.substr(offset, count);
+        }, [](uint32_t, std::string_view) {}).header.timestampMs;
+      };
+      FileKey third{db, {File::SMALL_LOG, 3, 3, term}};
+      expect(time(third) == 1003 && time(snapshot) == time(third), "different times at commit three");
+    } else {
+      expect(store.files.size() == 2 && !source.prefixInBucket(db, term, 3),
+          "failed image supplied coverage or removed history");
+    }
+  }
+}
+
+void deferMovingGap(kj::WaitScope& wait) {
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  auto policy = livePolicy;
+  policy.idleMs = policy.intervalMs;
+  Uploader writer(db, term, policy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  s.source.firstOpen(writer, {}, plan);
+  auto answer = s.append(1);
+  s.disk.flushes.front()->fulfill();
+  expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing prefix");
+  answers.first.fulfiller->fulfill();
+  writer.upload(one, {}).wait(wait);
+  FileKey third{db, {File::SMALL_LOG, 3, 3, term}}, fourth{db, {File::SMALL_LOG, 4, 4, term}};
+  FileKey merged{db, {File::MERGED_LOG, 1, 1, term}};
+  store.beforeList = [&]() -> kj::Promise<void> {
+    if (store.scans == 1) store.files[key(third)] = "gap after one";
+    if (store.scans == 2) {
+      store.files.erase(key(third));
+      store.files[key(two)] = "two";
+      store.files[key(fourth)] = "gap after two";
+    }
+    if (store.scans == 3) {
+      store.files.erase(key(two));
+      store.files.erase(key(fourth));
+      store.files[key(merged)] = "replacement";
+    }
+    co_return;
+  };
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  OwnerMaintenance task(s.source, writer, policy);
+  unsigned errors = 0;
+  task.start(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
+  auto tick = [&] {
+    s.disk.nowMs += policy.intervalMs;
+    timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+    wait.poll();
+  };
+  tick();
+  expect(!errors && store.scans == 2 && store.files.contains(key(one)), "third walk in one timer pass");
+  tick();
+  task.stop();
+  task.join().wait(wait);
+  expect(!errors && store.scans == 3 && !store.files.contains(key(one)), "next timer skipped cleanup");
+}
+
+struct WaitingRoot {
+  Disk disk;
+  Database scope;
+  static TermRecord ownerFor(const Database& scope) {
+    auto owner = record;
+    owner.shard = {scope.object.namespaceId, shardOf(scope.object.objectId, 4)};
+    return owner;
+  }
+  TermRecord grant;
+  ShardOpenings holder;
+  RecoveredDatabase empty{0, 0, 512, 0};
+  std::unique_ptr<NodeUploadBudget> budget = makeNodeUploadBudget();
+  OwnerLog log;
+  Answers replies;
+  LiveStore store{replies};
+  OwnerPublication source;
+  Uploader writer;
+  OwnerMaintenance task;
+  unsigned errors = 0;
+
+  WaitingRoot(unsigned id, std::string tenant, kj::Timer& timer, bool block)
+      : scope{{std::string(64, 'a'), std::string(62, '0') + std::to_string(10 + id)}, 0},
+        grant(ownerFor(scope)), holder(grant.shard, 4, term),
+        log(scope, grant, empty, {512, {}},
+            defaultPendingLimits(1000), disk, ltx::checksums(), *budget),
+        source(scope, grant, {}, empty, holder, log, disk, [&] {
+          auto hooks = disk.hooks();
+          hooks.tenantId = std::move(tenant);
+          return hooks;
+        }()),
+        writer(scope, term, livePolicy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums()),
+        task(source, writer, livePolicy) {
+    holder.answered({scope, cut}, term);
+    store.listed = scope;
+    store.files = {{key(FileKey{scope, cut}), "cut"}};
+    if (block) store.beforeList = [] { return kj::Promise<void>(kj::NEVER_DONE); };
+    ReadPlan plan{};
+    plan.cutChain = {cut};
+    source.firstOpen(writer, {}, plan);
+    task.start(timer, [&](kj::Exception&&) { ++errors; });
+  }
+};
+
+void boundedSweeps(kj::WaitScope& wait) {
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  std::vector<std::unique_ptr<WaitingRoot>> roots;
+  for (unsigned i = 0; i < 16; ++i)
+    roots.push_back(std::make_unique<WaitingRoot>(i, "tenant A", timer, true));
+  rlimit saved;
+  KJ_SYSCALL(getrlimit(RLIMIT_NOFILE, &saved));
+  auto limited = saved;
+  limited.rlim_cur = 32;
+  for (int n = 0; n < int(limited.rlim_cur); ++n) {
+    if (fcntl(n, F_GETFD) != -1) ++limited.rlim_cur;
+  }
+  KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &limited));
+  KJ_DEFER(KJ_SYSCALL(setrlimit(RLIMIT_NOFILE, &saved)));
+  auto advance = [&] {
+    for (auto& root: roots) root->disk.nowMs += livePolicy.intervalMs;
+    timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+    wait.poll();
+  };
+  advance();
+  auto a = [&] {
+    unsigned count = 0;
+    for (auto& root: roots) {
+      expect(!root->errors, "sweep exhausted descriptors");
+      if (root->source.stagingTenant() == "tenant A") count += root->store.scans;
+    }
+    return count;
+  };
+  expect(a() == 2, "one tenant monopolized sweep descriptors");
+  roots.push_back(std::make_unique<WaitingRoot>(16, "tenant B", timer, false));
+  advance();
+  expect(a() == 2 && roots.back()->store.scans == 1, "second tenant could not sweep");
+  // Two other tenants can fill the node allowance. A fifth scan waits.
+  for (unsigned i = 17; i <= 19; ++i) {
+    roots.push_back(std::make_unique<WaitingRoot>(i, std::to_string(i), timer, true));
+    advance();
+  }
+  expect(roots[17]->store.scans && roots[18]->store.scans && !roots[19]->store.scans,
+      "missing node staging bound");
+  roots.resize(17);
+  // Drop one suspended root. Its files and slot must both be returned.
+  auto held = std::ranges::find_if(roots, [](auto& root) { return root->store.scans != 0; });
+  roots.erase(held);
+  advance();
+  expect(a() == 2, "cancelled sweep leaked a permit");
+}
+
+struct PausedCodec final: ltx::Codec {
+  std::thread::id loop = std::this_thread::get_id();
+  bool pause = false;
+  mutable std::promise<void> writing;
+  std::promise<void> resume;
+  std::shared_future<void> gate = resume.get_future();
+  ltx::Format outputFormat() const override { return ltx::codec().outputFormat(); }
+  ltx::Metadata read(uint64_t length, const ltx::ReadRange& input, const ltx::Page& page) const override {
+    return ltx::codec().read(length, input, page);
+  }
+  ltx::Trailer write(const ltx::Header& h, uint64_t sum, const ltx::Pages& pages,
+      const ltx::Chunk& output) const override {
+    bool first = pause;
+    return ltx::codec().write(h, sum, pages, [&](std::string_view bytes) {
+      output(bytes);
+      if (std::exchange(first, false)) {
+        KJ_REQUIRE(std::this_thread::get_id() != loop, "scratch write blocked LOG");
+        writing.set_value();
+        KJ_REQUIRE(gate.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+            "flush could not resume scratch");
+      }
+    });
+  }
+};
+
+void flushDuringSnapshot(kj::WaitScope& wait) {
+  Stream a;
+  kj::TimerImpl otherClock{kj::origin<kj::TimePoint>()};
+  WaitingRoot b(20, "tenant B", otherClock, false);
+  Answers answers;
+  LiveStore store(answers);
+  auto hooks = a.disk.hooks();
+  hooks.tenantId = "tenant A";
+  hooks.prepareSnapshot = [](uint64_t position) -> kj::Promise<UploadSource::Snapshot> {
+    KJ_REQUIRE(position == 1);
+    co_return [](const UploadSource::Visit& visit) {
+      visit({3, 0, 512, 1, 1, 1, 0, 1001}, [page = Stream::payload(1).frames.substr(24)]
+          (const ltx::Page& emit) { emit(1, page); });
+    };
+  };
+  OwnerPublication source(db, record, binding, a.recovered, a.holder, a.owner, a.disk, hooks);
+  PausedCodec codec;
+  auto policy = livePolicy;
+  policy.snapshotFloorBytes = 1;
+  Uploader writer(db, term, policy, store, source, codec, bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  auto answer = a.append(1);
+  a.disk.flushes[0]->fulfill();
+  expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing snapshot source");
+  answers.first.fulfiller->fulfill();
+  writer.upload(one, {}).wait(wait);
+  codec.pause = true;
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  OwnerMaintenance task(source, writer, policy);
+  unsigned errors = 0;
+  task.start(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
+  auto input = Stream::payload(1);
+  auto ticket = std::get<Ticket>(b.log.reserve(b.disk.recordBytes(input)));
+  auto other = b.log.append(std::move(ticket), std::move(input), b.disk.nowMs + 999);
+  a.disk.nowMs += policy.intervalMs;
+  timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+  wait.poll();
+  auto entered = codec.writing.get_future().wait_for(std::chrono::seconds(3));
+  b.disk.nowMs += 998;
+  b.disk.flushes[0]->fulfill();
+  bool onTime = other.poll(wait) && other.wait(wait) == Confirmation::CONFIRMED;
+  b.disk.nowMs += 2;
+  codec.resume.set_value();
+  task.stop();
+  task.join().wait(wait);
+  expect(entered == std::future_status::ready && onTime && !errors &&
+      store.files.contains(key(FileKey{db, {File::SNAPSHOT, 1, 1, term}})),
+      "staged snapshot blocked unrelated confirmation");
+}
+
+void failedTransfer(kj::WaitScope& wait) {
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  Uploader writer(db, term, livePolicy, store, s.source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  s.source.firstOpen(writer, {}, plan);
+  auto answer = s.append(1);
+  s.disk.flushes[0]->fulfill();
+  expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing merge prefix");
+  answers.first.fulfiller->fulfill();
+  writer.upload(one, {}).wait(wait);
+  FileKey merged{db, {File::MERGED_LOG, 1, 1, term}};
+  store.onPart = [&](FileKey) { KJ_FAIL_REQUIRE("failed part"); };
+  reject([&] { writer.upload(merged, {one.file}).wait(wait); });
+  auto reply = kj::newPromiseAndFulfiller<void>();
+  store.beforeList = [&] { return kj::mv(reply.promise); };
+  auto walk = writer.sweep();
+  expect(!walk.poll(wait) && !writer.active({merged, "active", 0}),
+      "failed multipart reported active during sweep");
+  reply.fulfiller->fulfill();
+  walk.wait(wait);
+}
+
+void idleCleanup(kj::WaitScope& wait) {
+  Stream s;
+  Answers answers;
+  LiveStore store(answers);
+  FileKey merged{db, {File::MERGED_LOG, 1, 1, term}};
+  auto hooks = s.disk.hooks();
+  hooks.abandoned = [&](const MultipartCandidate& item) {
+    return item.key == merged && item.id == "old" && item.initiatedUnixMs == 1;
+  };
+  store.abandoned = {{merged, "old", 1}, {merged, "unknown", 1}};
+  expect(!s.source.abandoned(store.abandoned[0]), "missing evidence authorized expiry");
+  auto policy = livePolicy;
+  policy.idleMs = 60000;
+  policy.retentionMs = 10000;
+  OwnerPublication source(db, record, binding, s.recovered, s.holder, s.owner, s.disk, hooks);
+  Uploader writer(db, term, policy, store, source, ltx::codec(), bucketReadRules(), ltx::checksums());
+  ReadPlan plan{};
+  plan.cutChain = {cut};
+  source.firstOpen(writer, {}, plan);
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  OwnerMaintenance task(source, writer, policy);
+  bool active = false;
+  store.onPart = [&](FileKey file) {
+    active = file == merged && task.active({file, "active", 0}) && !task.active({file, "other", 0});
+  };
+  unsigned errors = 0;
+  task.start(timer, [&](kj::Exception&& e) { ++errors; KJ_LOG(ERROR, e); });
+  auto tick = [&] {
+    s.disk.nowMs += 30000;
+    timer.advanceTo(timer.now() + 30 * kj::SECONDS);
+    wait.poll();
+  };
+  auto answer = s.append(1);
+  s.disk.flushes.front()->fulfill();
+  expect(answer.wait(wait) == Confirmation::CONFIRMED, "missing live write");
+  answers.first.fulfiller->fulfill();
+  tick();
+  expect(!active && store.files.contains(key(one)), "early merge");
+  tick();
+  expect(active && !task.active({merged, "active", 0}) && store.files.contains(key(merged)) &&
+      store.files.contains(key(one)) && store.aborted == std::vector<std::string>{"old"},
+      "idle compaction, retention or multipart proof missing");
+  store.abandoned.clear();
+  store.date = 15000;
+  tick();
+  tick();
+  task.stop();
+  task.join().wait(wait);
+  expect(!errors && !store.files.contains(key(one)) && store.files.contains(key(merged)) &&
+      store.files.contains(key(FileKey{db, cut})), "idle sweep lost the replay chain");
+}
+
 void switchWriter(Stream& s, Uploader& writer, Answers& store, kj::WaitScope& wait) {
   ReadPlan plan{};
   plan.cutChain = {cut};
@@ -1057,9 +1785,9 @@ void switchWriter(Stream& s, Uploader& writer, Answers& store, kj::WaitScope& wa
   s.disk.flushes.at(0)->fulfill();
   expect(a.wait(wait) == Confirmation::CONFIRMED && !b.poll(wait), "missing outstanding flush");
   auto settled = kj::newPromiseAndFulfiller<void>();
-  bool installed = false, stopped = false;
-  PublicationSwitch gate{
-    [] { return 1; },
+  auto journal = kj::newPromiseAndFulfiller<void>();
+  bool installed = false, stopped = false, closed = false, published = false;
+  PublicationPath owners{
     [](PublicationSwitch::Check check) -> kj::Promise<bool> {
       expect(!check(600, 512, 536, false), "incompatible writer marked safe");
       return true;
@@ -1067,20 +1795,29 @@ void switchWriter(Stream& s, Uploader& writer, Answers& store, kj::WaitScope& wa
     [&] { s.owner.stopConfirming(); stopped = true; },
     [&] { return kj::mv(settled.promise); },
     [&] { return s.source.drain(writer, 2); },
-    [&] { return s.owner.drained(); },
+    [&] { return s.owner.drained(); }};
+  PublicationPath partners{
+    [](PublicationSwitch::Check) -> kj::Promise<bool> { return false; },
+    [&] { closed = true; },
+    [&] { return kj::mv(journal.promise); },
+    [&] { published = true; return kj::READY_NOW; },
+    [&] { return published; }};
+  NodePublicationSwitch gate{[] { return 1; }, std::move(owners), std::move(partners),
     [&](PublicationPolicy, uint64_t) { installed = true; }};
   auto change = gate.change(PublicationPolicy(ltxBlockEncoder({3, 0}, 695)), 80ull << 20);
   expect(!change.poll(wait) && stopped && !installed && store.sent.empty(), "skipped pending disk work");
   s.disk.flushes.at(1)->fulfill();
   wait.poll();
   settled.fulfiller->fulfill();
+  expect(!change.poll(wait) && closed && !installed && store.sent.empty(), "missed late partner flush");
+  journal.fulfiller->fulfill();
   expect(!change.poll(wait) && !installed && store.sent == std::vector{one}, "changed before first reply");
   store.first.fulfiller->fulfill();
   expect(!change.poll(wait) && !installed && !s.owner.drained() &&
       store.sent == std::vector{one, two}, "changed before second reply");
   store.second.fulfiller->fulfill();
   change.wait(wait);
-  expect(installed && s.owner.drained() && b.wait(wait) == Confirmation::NOT_CONFIRMED,
+  expect(installed && published && s.owner.drained() && b.wait(wait) == Confirmation::NOT_CONFIRMED,
       "missing upload or new confirmation after stop");
 }
 
@@ -1329,11 +2066,32 @@ void failedPrune() {
     for (unsigned i: {3, 4, 5}) budget->recover(db, term, i, 10, false);
     dir.steps.clear();
     auto restored = PublicationRanges(dir, db, term).restore();
-    expect(dir.steps.empty() && restored == std::vector{four, five}, "prune lost a durable credit");
+    expect(dir.steps == std::vector{D::DIR_SYNC} && restored == std::vector{four, five},
+        "prune lost a durable credit");
     for (auto& file: restored) budget->covered(file);
     expect(!budget->reserve(tenant, term, 21) && budget->reserve(tenant, term, 20),
         "lost another tenant's headroom");
   }
+}
+
+void visibleIndex() {
+  using D = FaultDirectory;
+  D dir;
+  RecoveryJournal journal(dir, db, term);
+  journal.registered(space);
+  journal.expose(2);
+  dir.fail = D::DIR_SYNC;
+  reject([&] { PublicationRanges(dir, db, term).record(two); });
+  auto restart = [&] { return PublicationRanges(dir, db, term).restore(); };
+  dir.fail = D::DIR_SYNC;
+  reject([&] { (void)restart(); });
+  expect(restart() == std::vector{two}, "restart lost a visible index");
+  dir.fail = D::DIR_SYNC;
+  reject([&] { journal.published({db, {File::SMALL_LOG, 1, 2, term}}); });
+  dir.fail = D::DIR_SYNC;
+  reject([&] { (void)restart(); });
+  expect(dir.listNames().size() == 2, "pruned against unsynced journal");
+  expect(restart().empty() && dir.listNames().size() == 1, "durable journal did not prune");
 }
 
 void visibleJournal(kj::WaitScope& wait) {
@@ -1615,9 +2373,10 @@ void splitPredecessor(kj::WaitScope& wait) {
 }  // namespace
 
 int main() {
-  kj::EventLoop loop;
-  kj::WaitScope wait(loop);
+  auto io = kj::setupAsyncIo();
+  auto& wait = io.waitScope;
   failedPrune();
+  visibleIndex();
   visibleJournal(wait);
   individualCredit(wait);
   interruptedCleanup();
@@ -1630,6 +2389,17 @@ int main() {
   prunedOpening(wait);
   released(wait);
   listedSnapshot(wait);
+  periodicOwner(wait, true);
+  periodicOwner(wait, false);
+  idleReopen(wait);
+  overlappingTurns(wait);
+  liveUploads(wait);
+  clearThenWrite(wait);
+  boundedSweeps(wait);
+  flushDuringSnapshot(wait);
+  failedTransfer(wait);
+  deferMovingGap(wait);
+  idleCleanup(wait);
   verifyRegistration(wait);
   retryRegistration(wait);
   pendingFlush(wait);

@@ -160,4 +160,62 @@ struct PublicationSwitch {
   }
 };
 
+// One of the two LOG inventories. The service scans original reservations
+// as well as durable records (including those from restart). It must return
+// false if a size, page, stream or pending disk operation is unaccounted for.
+struct PublicationPath {
+  std::function<kj::Promise<bool>(PublicationSwitch::Check)> inventory;
+  std::function<void()> stop;
+  std::function<kj::Promise<void>()> settle;
+  std::function<kj::Promise<void>()> drain;
+  std::function<bool()> empty;
+};
+
+// The revision is shared by both paths. Advance it even for a replacement
+// that leaves the record count unchanged. Stop both admissions in one LOG
+// turn and wait for both sets of disk callbacks before draining either one.
+// Installation is a single synchronous replacement of all three policies.
+class NodePublicationSwitch {
+public:
+  NodePublicationSwitch(std::function<uint64_t()> revision, PublicationPath owners,
+      PublicationPath partners, std::function<void(PublicationPolicy, uint64_t)> install)
+      : owners(std::move(owners)), partners(std::move(partners)),
+        gate{std::move(revision),
+          [this](PublicationSwitch::Check check) -> kj::Promise<bool> {
+            if (fenced || !co_await this->owners.inventory(check)) co_return false;
+            co_return co_await this->partners.inventory(check);
+          },
+          [this] {
+            fenced = true;
+            this->owners.stop();
+            this->partners.stop();
+          },
+          [this]() -> kj::Promise<void> {
+            co_await this->owners.settle();
+            co_await this->partners.settle();
+          },
+          [this]() -> kj::Promise<void> {
+            co_await this->owners.drain();
+            co_await this->partners.drain();
+          },
+          [this] { return this->owners.empty() && this->partners.empty(); },
+          std::move(install)} {}
+  KJ_DISALLOW_COPY_AND_MOVE(NodePublicationSwitch);
+
+  kj::Promise<void> change(PublicationPolicy next, uint64_t peerLimit) {
+    KJ_REQUIRE(!changing && peerLimit, "overlapping or invalid publication change");
+    changing = true;
+    KJ_DEFER(changing = false);
+    // After a cancellation or failed drain, even a new, apparently
+    // compatible scan cannot bypass the unfinished fence. Stop is idempotent.
+    co_await gate.change(std::move(next), peerLimit);
+    fenced = false;
+  }
+
+private:
+  PublicationPath owners, partners;
+  bool changing = false, fenced = false;
+  PublicationSwitch gate;
+};
+
 }  // namespace coworkerd::data

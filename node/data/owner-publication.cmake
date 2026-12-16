@@ -4,7 +4,8 @@ target_sources(coworkerd-durable-channel-test PRIVATE node/data/owner-publicatio
 add_executable(coworkerd-data-owner-publication-test EXCLUDE_FROM_ALL
   node/data/owner-publication-test.c++ node/data/owner-publication.c++ node/data/facet-registry.c++
   node/data/owner-recovery.c++ node/data/writer-admission.c++ node/data/owner-log.c++ node/data/commit-guard.c++
-  node/data/uploader.c++ node/data/upload-pruning.c++
+  node/data/uploader.c++ node/data/upload-pruning.c++ node/data/owner-delivery.c++
+  node/data/append-transfer.c++ "${GENERATED_DIR}/peer-messages.capnp.c++"
   "${GENERATED_DIR}/peer-messages.capnp.h")
 target_link_libraries(coworkerd-data-owner-publication-test PRIVATE
   coworkerd-data-bucket-history-tests coworkerd-ltx)
