@@ -1001,6 +1001,32 @@ public:
     return error;
   }
 
+  bool validQuotaBuffer(uint64_t bytes) const {
+    return !bytes || (bytes >= 4096 && bytes <= settings.totalBufferBytes);
+  }
+
+  // The waiting coroutine owns this entry, including its command. An
+  // append may get descriptors before the retry timer fires. Give the
+  // pending quota the first position and leave its reply with its owner.
+  struct WaitingQuota {
+    std::string& command;
+    std::optional<kj::Promise<std::string>> reply;
+  };
+
+  bool handoffQuota(kj::LowLevelAsyncIoProvider& provider, const char* tenant) {
+    auto it = waitingQuotas.find(tenant);
+    if (it == waitingQuotas.end()) return true;
+    AttachMessage quota{};
+    quota.magic = OUTPUT_QUERY_MAGIC;
+    quota.quota = 1;
+    int pair[2];
+    if (handoff(quota, pair)) return false;
+    auto& pending = *it->second;
+    waitingQuotas.erase(it);
+    pending.reply.emplace(exchange(provider, std::move(pending.command), pair[0], pair[1]));
+    return true;
+  }
+
   kj::Promise<std::string> workerLogs(kj::LowLevelAsyncIoProvider& provider, std::string request,
       std::string quotaTenant = {}) {
     AttachMessage record{};
@@ -1014,10 +1040,13 @@ public:
         record.lines = std::count(body.begin(), body.end(), '\n') + !body.ends_with('\n');
       }
     }
-    // TenantView announces a change only once. On temporary descriptor
-    // pressure yield without holding a socket. Only the latest unsent
-    // value may retry. Once handed off, the drainer preserves that order.
+    // On temporary descriptor pressure only the latest unsent quota for
+    // this tenant retries. The serial drainer preserves handoff order.
     if (record.quota) waitingQuotas.erase(quotaTenant);
+    if (record.lines && !handoffQuota(provider, record.tenant)) {
+      ++queryFailures;
+      co_return co_await kj::Promise<std::string>(KJ_EXCEPTION(DISCONNECTED, "log quota handoff pending"));
+    }
     int pair[2];
     while (const int error = handoff(record, pair)) {
       if (!record.quota || (error != EMFILE && error != ENFILE && error != EAGAIN &&
@@ -1025,40 +1054,46 @@ public:
         ++queryFailures;
         co_return co_await kj::Promise<std::string>(KJ_EXCEPTION(DISCONNECTED, "the workerd output reader did not take the query"));
       }
-      const auto ticket = ++nextTicket;
-      waitingQuotas[quotaTenant] = ticket;
+      WaitingQuota pending{request, {}};
+      waitingQuotas[quotaTenant] = &pending;
       auto current = [&] {
         auto found = waitingQuotas.find(quotaTenant);
-        return found != waitingQuotas.end() && found->second == ticket;
+        return found != waitingQuotas.end() && found->second == &pending;
       };
       KJ_DEFER(if (current()) waitingQuotas.erase(quotaTenant));
       co_await provider.getTimer().afterDelay(10 * kj::MILLISECONDS);
+      if (pending.reply) co_return co_await kj::mv(*pending.reply);
       if (!current()) co_return std::string("{\"ok\":false}");
     }
+    co_return co_await exchange(provider, std::move(request), pair[0], pair[1]);
+  }
+
+private:
+  static kj::Promise<std::string> exchange(kj::LowLevelAsyncIoProvider& provider, std::string request,
+      int sender, int peer) {
 #ifdef __APPLE__
     // On Darwin, closing the only local reference while SCM_RIGHTS is
     // in flight can hang up both ends, even after a short write succeeds.
     // Keep it until the reply or cancellation. If the drainer dies, let
     // the socket report EOF by the existing I/O deadline.
-    kj::OwnFd receiver(pair[1]);
+    kj::OwnFd receiver(peer);
     auto release = provider.getTimer().afterDelay(OUTPUT_QUERY_IO_MS * kj::MILLISECONDS)
         .then([&receiver] { receiver = nullptr; }).eagerlyEvaluate(nullptr);
 #else
-    ::close(pair[1]);
+    ::close(peer);
 #endif
-    fcntl(pair[0], F_SETFL, fcntl(pair[0], F_GETFL) | O_NONBLOCK);
-    auto stream = provider.wrapSocketFd(pair[0], kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP);
+    fcntl(sender, F_SETFL, fcntl(sender, F_GETFL) | O_NONBLOCK);
+    auto stream = provider.wrapSocketFd(sender, kj::LowLevelAsyncIoProvider::TAKE_OWNERSHIP);
     co_await stream->write(kj::arrayPtr(request.data(), request.size()).asBytes());
     auto text = co_await stream->readAllText(64 << 20);
     co_return std::string(text.cStr(), text.size());
   }
 
-private:
   const std::string sinkPath;
   const size_t budget;
   const WorkerLogSettings settings;
-  uint64_t queryFailures = 0, nextTicket = 0;
-  std::map<std::string, uint64_t> waitingQuotas;  // Node event loop only.
+  uint64_t queryFailures = 0;
+  std::map<std::string, WaitingQuota*, std::less<>> waitingQuotas;  // Node event loop only.
   void* mapping;
   OutputShared* shared;
   pid_t drainerPid;
@@ -1102,6 +1137,8 @@ kj::Promise<std::string> WorkerdOutput::tenantQuota(kj::LowLevelAsyncIoProvider&
     uint64_t linesPerSecond, uint64_t bufferBytes) {
   if (!active) return std::string("{\"ok\":false}");
   KJ_REQUIRE(!tenant.empty() && tenant.size() <= 63 && std::all_of(tenant.begin(), tenant.end(), nameCharacter), "invalid tenant");
+  // Validate before a new command can supersede a waiting valid change.
+  if (!active->validQuotaBuffer(bufferBytes)) return std::string("{\"error\":\"invalid quota\"}");
   return active->workerLogs(provider, "!quota " + tenant + ' ' + std::to_string(linesPerSecond) + ' ' + std::to_string(bufferBytes) + '\n', tenant);
 }
 kj::Promise<std::string> WorkerdOutput::tenantLines(kj::LowLevelAsyncIoProvider& provider) {

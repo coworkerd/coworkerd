@@ -1,5 +1,9 @@
 #include "asset-layer.h"
 #include "caller-lease.h"
+#include "catalog/gateway-ingress.h"
+#include "catalog/node-deployment.h"
+#include "catalog/trial-input.h"
+#include "catalog/worker-loads.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
@@ -49,6 +53,8 @@
 #include "deployment.h"
 #include "desired-state.h"
 #include "object-store.h"
+#include "state/keys.h"
+#include "state/node-bucket.h"
 #include "process-pool.h"
 #include "async-log.h"
 #include "memory-watermark.h"
@@ -67,6 +73,7 @@
 #include "tenancy.h"
 #include "tenant-manifest.h"
 #include "tenants.h"
+#include "state/usage-retention.h"
 #include "usage.h"
 #include "v8-sandbox.h"
 
@@ -305,6 +312,8 @@ bool requestLeaseEnded(const std::shared_ptr<coworkerd::RequestLease>& lease) {
 
 using coworkerd::VersionDefinition;
 using coworkerd::VersionPin;
+using coworkerd::catalog::WorkerSource;
+using coworkerd::catalog::WorkerLoads;
 using coworkerd::VersionPins;
 using coworkerd::SharedVersionPins;
 
@@ -446,6 +455,9 @@ struct ChildAllocation {
   // CONTROL-only fallback: props stay on the accepting loop for a local grant.
   // Fetch them only if an existing remote/compatibility adapter needs them.
   std::function<kj::Promise<NativeProps>()> fallbackProps;
+  // Local placement attempts retain this across retries. The peer request
+  // carries only stored pins and never a view of the sending node.
+  std::shared_ptr<const WorkerSource> workerSource;
 };
 
 // A request to a Durable Object (docs/compatibility.md, section 7): the object's namespace, id and class, and how many
@@ -562,6 +574,7 @@ struct AdmissionSlot {
   InvocationLeaseGeneration leaseGeneration{};
   std::shared_ptr<coworkerd::ProcessCall> process;
   std::shared_ptr<coworkerd::RequestLease> requestLease;
+  std::shared_ptr<const WorkerSource> workerSource;
   bool closeLeaseOnFinish = false;
   bool outboundPolicy = false;
   SharedPathTiming timing;
@@ -1127,10 +1140,12 @@ public:
     // Every cleaning hides the values of the secrets this Server's deployment view holds.
     auto& redactions = secretRedactions();
     redactions.stamp = [this]() {
+      if (tenantCatalog) return std::pair<uint64_t, uint64_t>{tenantCatalog->currentSecrets().revision(), 0};
       const auto& state = this->desiredState.state();
       return std::pair<uint64_t, uint64_t>(state.revision(), state.generation());
     };
     redactions.values = [this]() {
+      if (tenantCatalog) return tenantCatalog->currentSecrets().redactions();
       std::vector<std::string> values;
       for (const auto& [worker, names] : this->desiredState.state().secrets())
         for (const auto& [name, secret] : names) if (!secret.value.empty()) values.push_back(secret.value);
@@ -1172,11 +1187,13 @@ public:
   }
 
   // ---- Tenants: their records (being deleted, or gone: not served) and their usage here ----
-  void setTenancy(coworkerd::TenantView* view, coworkerd::TenantUsage* counters) { tenants = view; usage = counters; }
+  void setTenancy(coworkerd::TenantView* view, coworkerd::catalog::UsageDriver* counters) { tenants = view; usage = counters; }
   bool tenantDeleting(const std::string& tenant) const { return tenants && tenants->deleting(tenant); }
   // Why a tenant's Workers start nothing here ("" when they may): its record says deleting, or there is none.
   std::string tenantUnavailable(const std::string& tenant) const { return tenants ? tenants->unavailable(tenant) : std::string(); }
-  coworkerd::InvocationBudget invocationBudget(const VersionDefinition& version) const {
+  coworkerd::InvocationBudget invocationBudget(const VersionDefinition& version,
+      const WorkerSource* source = nullptr) const {
+    if (source) return {source->bound().limits.subrequests, source->bound().limits.d1Queries};
     const auto* tenant = tenants ? tenants->tenant(coworkerd::tenantOf(version.workerId)) : nullptr;
     return {
       version.subrequestLimit.value_or(tenant && tenant->defaultLimits.subrequests
@@ -1184,18 +1201,57 @@ public:
       tenant && tenant->defaultLimits.d1Queries ? tenant->defaultLimits.d1Queries : coworkerd::DEFAULT_D1_QUERY_LIMIT,
     };
   }
-  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation) {
+  struct OutboundContext {
+    std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment;
+    std::shared_ptr<const coworkerd::OutboundPolicyInvocation> role;
+    std::shared_ptr<const WorkerSource> source;
+    bool privateNetwork = false;
+    bool unavailable = false;
+  };
+  OutboundContext outboundContext(const coworkerd::EgressInvocation& invocation) const {
+    OutboundContext result;
+    const auto* lease = leases.find(invocation.invocationId);
+    const bool matches = lease && lease->matchesExecution(invocation.execution);
+    if (matches && lease->hasActiveBudget(monotonicTimeMs()) &&
+        (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
+    if (workerLoads) {
+      if (matches) result.source = lease->workerSource;
+      if (!result.source) {
+        result.unavailable = true;
+        return result;
+      }
+      result.privateNetwork = result.source->tenant()->manifest.privateNetwork;
+      if (!result.role) {
+        result.attachment = result.source->attached();
+        result.unavailable = result.source->needsPolicy();
+      }
+      return result;
+    }
     const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-    const bool attached = tenants && (tenants->outbound(tenant) || tenants->outboundUnavailable(tenant));
+    const auto* record = tenants ? tenants->tenant(tenant) : nullptr;
+    result.privateNetwork = record && record->privateNetwork;
+    if (!result.role && tenants) result.attachment = tenants->outbound(tenant);
+    result.unavailable = tenants && tenants->outboundUnavailable(tenant);
+    return result;
+  }
+
+  coworkerd::EgressCharge chargeEgress(const coworkerd::EgressInvocation& invocation) {
+    const auto context = outboundContext(invocation);
+    const bool attached = context.attachment || context.unavailable;
     if (invocation.actorOwned) {
       std::optional<coworkerd::InvocationBudget> rootBudget;
-      if (attached) {
-        auto source = desiredState.state().definition(
-            invocation.execution.worker + "@" + invocation.execution.version);
-        if (source) rootBudget = invocationBudget(*source);
+      if (context.attachment) {
+        if (context.source) {
+          rootBudget = invocationBudget(context.source->version(), context.source.get());
+        } else {
+          auto source = desiredState.state().definition(
+              invocation.execution.worker + "@" + invocation.execution.version);
+          if (source) rootBudget = invocationBudget(*source);
+        }
       }
       auto result = coworkerd::debitEgressActor(invocation, leases.find(invocation.invocationId),
-          attached, !tenantUnavailable(tenant).empty() || (tenants && tenants->outboundUnavailable(tenant)),
+          attached, context.unavailable ||
+              (!workerLoads && !tenantUnavailable(coworkerd::tenantOf(invocation.execution.worker)).empty()),
           monotonicTimeMs(), rootBudget);
       if (result.result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
       return result;
@@ -1208,29 +1264,11 @@ public:
       }
     }
     const auto result = coworkerd::debitEgressEvent(invocation, leases.find(invocation.invocationId),
-        attached, tenants && tenants->outboundUnavailable(tenant), monotonicTimeMs());
+        attached, context.unavailable, monotonicTimeMs());
     if (result == coworkerd::EgressDebit::expired) ++expiredLeaseRejections;
     if (result == coworkerd::EgressDebit::exhausted) ++budgetRejections;
     return result;
   }
-  struct OutboundContext {
-    std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment;
-    std::shared_ptr<const coworkerd::OutboundPolicyInvocation> role;
-    bool privateNetwork = false;
-  };
-  OutboundContext outboundContext(const coworkerd::EgressInvocation& invocation) const {
-    const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-    const auto* record = tenants ? tenants->tenant(tenant) : nullptr;
-    OutboundContext result;
-    result.privateNetwork = record && record->privateNetwork;
-    const auto* lease = leases.find(invocation.invocationId);
-    if (lease && lease->matchesExecution(invocation.execution) &&
-        lease->hasActiveBudget(monotonicTimeMs()) &&
-        (!lease->requestLease || !lease->requestLease->isClosed())) result.role = lease->outboundPolicy;
-    if (!result.role && tenants) result.attachment = tenants->outbound(tenant);
-    return result;
-  }
-
   struct OutboundActorRoot {
     std::shared_ptr<AdmissionSlot> slot;
     std::function<void()> release;
@@ -1243,7 +1281,7 @@ public:
     double headerDeadline;
   };
   OutboundSelection allocateOutbound(const coworkerd::EgressInvocation& invocation,
-      std::shared_ptr<const coworkerd::OutboundPolicyAttachment> attachment,
+      const OutboundContext& context,
       std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
       const coworkerd::EgressCharge& charged) {
     auto unavailable = [](const char* reason) -> void {
@@ -1251,15 +1289,23 @@ public:
     };
     const auto now = monotonicTimeMs();
     const auto egressDeadline = deadline;
+    const auto& attachment = context.attachment;
+    if (!attachment || context.unavailable || context.role || !operation)
+      unavailable("missing outbound policy admission");
     auto parentId = invocation.invocationId;
     std::shared_ptr<OutboundActorRoot> actorRoot;
     if (invocation.actorOwned) {
       if (!invocation.durable || !charged.actorBudget) unavailable("invalid actor-owned outbound source");
-      const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
-      if (!tenantUnavailable(tenant).empty()) unavailable("the outbound source tenant is unavailable");
-      auto source = desiredState.state().definition(
-          invocation.execution.worker + "@" + invocation.execution.version);
-      if (!source) unavailable("the outbound source version is unavailable");
+      std::shared_ptr<const VersionDefinition> source;
+      if (workerLoads) {
+        if (!context.source) unavailable("the actor has no admitted Worker source");
+        source = std::shared_ptr<const VersionDefinition>(context.source, &context.source->version());
+      } else {
+        const auto tenant = coworkerd::tenantOf(invocation.execution.worker);
+        if (!tenantUnavailable(tenant).empty()) unavailable("the outbound source tenant is unavailable");
+        source = desiredState.state().definition(invocation.execution.worker + "@" + invocation.execution.version);
+        if (!source) unavailable("the outbound source version is unavailable");
+      }
       // Do not inspect or debit the named event again: it may have ended since
       // admission, and it never owns or cancels this actor operation.
       auto budget = *charged.actorBudget;
@@ -1275,6 +1321,7 @@ public:
       parentId = invocationId(nextSequence++);
       InvocationLeaseState lease{root.treeId, budget, 0, deadline, root.pins, root.ingressServerId};
       lease.executionSource = invocation.execution;
+      lease.workerSource = context.source;
       lease.requestLease = std::make_shared<coworkerd::RequestLease>(timer);
       const auto generation = leases.add(parentId, std::move(lease));
       KJ_ON_SCOPE_FAILURE(leases.discard(parentId, generation));
@@ -1289,16 +1336,28 @@ public:
       kj::throwFatalException(coworkerd::tagRpcError(
           KJ_EXCEPTION(FAILED, "outbound policy exceeds the invocation depth"), "BINDING_HOP_LIMIT"));
     }
-    const auto* target = desiredState.state().worker(attachment->config.worker);
-    if (!target || !target->valid || !target->version || !target->closure ||
-        !tenantUnavailable(coworkerd::tenantOf(attachment->config.worker)).empty())
-      unavailable("the active outbound policy is unavailable");
-    if (coworkerd::outboundBindingCollision(attachment->environmentNames, *target->version))
+    // A policy begins a fresh pinned subtree. The caller has already
+    // paid its fetch debit. Never resample a provider after admission.
+    std::shared_ptr<const WorkerSource> source;
+    std::shared_ptr<const VersionDefinition> version;
+    SharedVersionPins pins;
+    if (workerLoads) {
+      if (!context.source || parent->workerSource != context.source) unavailable("the outbound caller changed");
+      auto target = context.source->policyTarget(*attachment);
+      if (!target) unavailable("the selected outbound policy is unavailable");
+      source = std::move(target->source);
+      version = std::shared_ptr<const VersionDefinition>(source, &source->version());
+      pins = std::move(target->pins);
+    } else {
+      const auto* target = desiredState.state().worker(attachment->config.worker);
+      if (!target || !target->valid || !target->version || !target->closure ||
+          !tenantUnavailable(coworkerd::tenantOf(attachment->config.worker)).empty())
+        unavailable("the active outbound policy is unavailable");
+      version = target->version;
+      pins = target->closure;
+    }
+    if (coworkerd::outboundBindingCollision(attachment->environmentNames, *version))
       unavailable("the active outbound policy bindings conflict with its parameters");
-    // A policy begins a fresh version-pinned subtree. The caller already paid
-    // its fetch debit, so this allocation never debits the parent again.
-    auto version = target->version;
-    auto pins = target->closure;
     const auto depth = static_cast<uint16_t>(parent->depth + 1);
     const auto parentRequest = invocation.actorOwned ? nullptr : parent->requestLease;
     const auto ingress = parent->ingressServerId;
@@ -1309,9 +1368,10 @@ public:
     allocation.parentInvocationId = parentId;
     allocation.depth = depth;
     allocation.ingressServerId = ingress;
+    allocation.workerSource = std::move(source);
     allocation.entrypoint = attachment->config.entrypoint;
     allocation.outboundPolicy = std::make_shared<const coworkerd::OutboundPolicyInvocation>(
-        coworkerd::OutboundPolicyInvocation{std::move(attachment),
+        coworkerd::OutboundPolicyInvocation{attachment,
           {coworkerd::tenantOf(invocation.execution.worker), invocation.execution.worker, invocation.execution.version},
           std::move(operation)});
     auto childRequest = std::make_shared<coworkerd::RequestLease>(timer);
@@ -1340,6 +1400,7 @@ public:
   // there. The invocation descriptor applies the ordinary CPU ceiling; durable
   // processes retain the declared limits and their own node default.
   coworkerd::WorkerLimits namedLimits(const std::string& workerId) const {
+    if (tenantCatalog) return tenantCatalog->namedLimits(workerId);
     coworkerd::WorkerLimits named;
     const auto* record = tenants ? tenants->tenant(coworkerd::tenantOf(workerId)) : nullptr;
     if (record) named = record->defaultLimits;
@@ -1352,6 +1413,7 @@ public:
   }
   // The largest memory limit any Worker here names, for the process-wide WebAssembly memory cap.
   uint32_t maxNamedMemoryMiB() const {
+    if (tenantCatalog) return tenantCatalog->installedRuntime().maxNamedMemoryMiB();
     uint32_t largest = 0;
     for (const auto& [id, worker] : desiredState.state().workers()) largest = std::max(largest, namedLimits(id).memoryMiB);
     return largest;
@@ -1469,9 +1531,30 @@ public:
     co_return co_await desiredState.resolve(std::move(pin), deadline - monotonicTimeMs(), reason);
   }
 
+  // Called in the same CONTROL turn as livePins or allocateChild.
+  std::optional<coworkerd::catalog::BoundTarget> bindingTarget(
+      const std::string& parentId, const VersionPin& pin, bool assetsOnly) const {
+    auto* parent = leases.find(parentId);
+    if (!parent || !parent->workerSource || !parent->live(monotonicTimeMs())) return {};
+    return parent->workerSource->binding(pin, assetsOnly);
+  }
+
   bool pinMatches(const SharedVersionPins& pins, const VersionPin& value) const {
     auto found = pins->find(value.workerId);
     return found != pins->end() && found->second == value;
+  }
+
+  // Common to direct roots and every local placement attempt. An admitted
+  // catalog closure already owns the verified bytes, including private pins.
+  kj::Promise<std::string> prepareWorkerCode(const VersionDefinition& version, double deadline,
+      AdmissionSlot& slot, const std::shared_ptr<const WorkerSource>& source) {
+    if (!workerLoads) {
+      KJ_REQUIRE(!source, "catalog source on file deployment");
+      return ensureCode(version, deadline);
+    }
+    if (!source || &source->version() != &version) return std::string("missing admitted Worker source");
+    slot.workerSource = source;
+    return std::string();
   }
 
   kj::Promise<std::string> ensureCode(const VersionDefinition& version, double deadline, bool durable = false) {
@@ -1561,11 +1644,13 @@ public:
   // view, whatever the caller saw: without a usable value for every declared
   // name nothing executes (explicit, retryable elsewhere). Names only.
   // `durable`: a call to a Durable Object (its process names no isolates).
-  std::optional<InvocationRejection> secretRefusal(const VersionDefinition& version, bool root, bool durable = false) {
-    auto missing = desiredState.state().missingSecrets(version);
+  std::optional<InvocationRejection> secretRefusal(const VersionDefinition& version, bool root,
+      bool durable = false, const WorkerSource* source = nullptr) {
+    // bindRuntime already authenticated each declared value in the closure.
+    auto missing = source ? std::vector<std::string>() : desiredState.state().missingSecrets(version);
     if (missing.empty()) {
       // Its values must fit in this node's secret dictionary before any descriptor carries them.
-      auto refused = admitSecrets(version, durable);
+      auto refused = admitSecrets(version, durable, source);
       if (!refused) return std::nullopt;
       auto reason = *refused + " (Worker " + version.workerId + ")";
       ++secretUnavailableRejections;
@@ -1588,6 +1673,8 @@ public:
     return values;
   }
   void syncSecretDictionary() const {
+    // In catalog mode the dictionary observes the resident sets directly.
+    if (tenantCatalog) return;
     const auto& state = desiredState.state();
     const std::pair<uint64_t, uint64_t> view{state.revision(), state.generation()};
     if (view == secretDictionaryView) return;
@@ -1599,11 +1686,13 @@ public:
   }
   // A call (or a trial) that carries the version's secrets may start here: nullopt, or why not on this node.
   // Its values are held until the lease's time to live has passed; the descriptor holds them from then on.
-  std::optional<std::string> admitSecrets(const VersionDefinition& version, bool durable = false) {
+  std::optional<std::string> admitSecrets(const VersionDefinition& version, bool durable = false,
+      const WorkerSource* source = nullptr) {
     if (version.secrets.empty()) return std::nullopt;
     syncSecretDictionary();
     const auto now = monotonicTimeMs();
-    auto refused = secretDictionary.admit(coworkerd::tenantOf(version.workerId), secretValues(version), now,
+    auto refused = secretDictionary.admit(coworkerd::tenantOf(version.workerId),
+        source ? source->secretValues() : secretValues(version), now,
         now + std::max<double>(leaseConfig.ttlMs, 30000), durable);
     if (refused) ++secretDictionaryRefusals;
     return refused;
@@ -1955,19 +2044,24 @@ public:
   void onDrainRequested(std::function<void(std::string)> callback) { drainRequested = std::move(callback); }
   void onSummaryChange(std::function<void()> callback) { summaryChangeCallback = std::move(callback); }
   std::string summaryFingerprint() const {
-    const auto& ds = desiredState.state();
     std::ostringstream out;
-    out << serverBinarySha256 << '|'
-        << ds.revision() << ':' << ds.generation() << ':' << ds.workers().size() << ':'
-        << ds.validCount() << ':' << ds.invalidWorkerCount() << ':' << ds.routes().size() << ':'
-        << ds.effectiveRouteCount() << ':' << (desiredState.watchConnected() ? 1 : 0) << '|'
-        << (drain.draining ? 1 : 0) << ':' << drain.phase << '|'
-        << runtime.summaryFingerprint();
+    out << serverBinarySha256 << '|';
+    if (tenantCatalog) {
+      // A cold writer advance and an outstanding refresh both matter,
+      // even when neither changed a single loaded Worker.
+      auto deployment = tenantCatalog->memberDeployment(0);
+      out << "catalog:" << (deployment ? coworkerd::deploymentSha256(*deployment) : "stopped");
+    } else {
+      const auto& ds = desiredState.state();
+      out << ds.revision() << ':' << ds.generation() << ':' << ds.workers().size() << ':'
+          << ds.validCount() << ':' << ds.invalidWorkerCount() << ':' << ds.routes().size() << ':'
+          << ds.effectiveRouteCount() << ':' << (desiredState.watchConnected() ? 1 : 0);
+    }
+    out << '|' << (drain.draining ? 1 : 0) << ':' << drain.phase << '|' << runtime.summaryFingerprint();
     return out.str();
   }
   kj::Promise<coworkerd::BuiltNodeSummary> buildNodeSummary() const {
     auto proc = co_await runtime.summarySnapshot();
-    const auto& ds = desiredState.state();
     const auto& mv = membership.view();
     std::string fp = summaryFingerprint();
     std::ostringstream body;
@@ -1975,26 +2069,34 @@ public:
          << "\",\"epoch\":\"" << jsonEscape(mv.epoch)
          << "\",\"instance\":\"" << jsonEscape(mv.instance)
          << "\",\"version\":" << versionJson()
-         << ",\"storage\":{\"appliedTenantsRevision\":\"" << ds.revision() << "\"}"
+         << ",\"storage\":{\"appliedTenantsRevision\":"
+         << (tenantCatalog ? "null" : "\"" + std::to_string(desiredState.state().revision()) + "\"") << "}"
          << ",\"server\":{\"binarySha256\":\"" << serverBinarySha256
          << "\",\"pid\":" << ::getpid()
          << ",\"startedAtUnixMs\":" << serverStartedAtUnixMs << "}"
          << ",\"drain\":{\"draining\":" << (drain.draining ? "true" : "false")
          << ",\"phase\":\"" << jsonEscape(drain.phase) << "\"}"
-         << ",\"deployment\":{\"revision\":\"" << ds.revision()
-         << "\",\"generation\":" << ds.generation()
-         << ",\"workerCount\":" << ds.workers().size()
-         << ",\"validWorkerCount\":" << ds.validCount()
-         << ",\"invalidWorkerCount\":" << ds.invalidWorkerCount()
-         << ",\"routeCount\":" << ds.routes().size()
-         << ",\"effectiveRouteCount\":" << ds.effectiveRouteCount()
-         << ",\"watchConnected\":" << (desiredState.watchConnected() ? "true" : "false") << "}"
-         << ",\"processes\":" << proc.processesJson
-         << ",\"configuration\":" << proc.configurationJson
-         << ",\"sandbox\":" << proc.sandboxJson
-         << ",\"rotation\":" << proc.rotationJson
-         << "}";
-    co_return coworkerd::BuiltNodeSummary{std::move(fp), body.str()};
+         << ",\"deployment\":";
+    std::string tail = ",\"processes\":" + proc.processesJson + ",\"configuration\":" + proc.configurationJson +
+        ",\"sandbox\":" + proc.sandboxJson + ",\"rotation\":" + proc.rotationJson + "}";
+    if (tenantCatalog) {
+      auto deployment = tenantCatalog->memberDeployment(body.view().size() + tail.size());
+      KJ_REQUIRE(deployment.has_value(), "node summary cannot report catalog progress");
+      body << *deployment;
+    } else {
+      const auto& ds = desiredState.state();
+      body << "{\"revision\":\"" << ds.revision()
+           << "\",\"generation\":" << ds.generation()
+           << ",\"workerCount\":" << ds.workers().size()
+           << ",\"validWorkerCount\":" << ds.validCount()
+           << ",\"invalidWorkerCount\":" << ds.invalidWorkerCount()
+           << ",\"routeCount\":" << ds.routes().size()
+           << ",\"effectiveRouteCount\":" << ds.effectiveRouteCount()
+           << ",\"watchConnected\":" << (desiredState.watchConnected() ? "true" : "false") << "}";
+    }
+    body << tail;
+    KJ_REQUIRE(body.view().size() <= coworkerd::NODE_SUMMARY_MAX_BYTES, "node summary exceeds size limit");
+    co_return coworkerd::BuiltNodeSummary{std::move(fp), std::move(body).str()};
   }
   // POST /__coworkerd/drain: the same as the first SIGTERM.
   void requestDrain(const std::string& trigger) { if (drainRequested) drainRequested(trigger); }
@@ -2105,10 +2207,14 @@ public:
     out << "]}";
     return out.str();
   }
-  std::shared_ptr<coworkerd::ProcessCall> selectProcess(
-      const std::string& worker, const coworkerd::ProcessCall* retired = nullptr) {
+  static uint32_t requiredMemory(const WorkerSource* source) {
+    return source ? source->bound().limits.memoryMiB : 0;
+  }
+  std::shared_ptr<coworkerd::ProcessCall> selectProcess(const std::string& worker,
+      const AdmissionSlot* slot, const coworkerd::ProcessCall* retired = nullptr) {
     auto started = monotonicTimeMs();
-    auto call = retired ? runtime.selectReplacement(*retired) : runtime.select(worker);
+    const auto memoryMiB = requiredMemory(slot ? slot->workerSource.get() : nullptr);
+    auto call = retired ? runtime.selectReplacement(*retired, memoryMiB) : runtime.select(worker, memoryMiB);
     phaseTiming("process-selection", started);
     if (!call) throw ProcessUnavailable{runtime.quarantined(worker)};
     return call;
@@ -2230,6 +2336,19 @@ public:
       return admission(worker, root, deadline, false, forwardedRoot, durable, true, preferIdle);
     };
     auto failure = check();
+    // Only the post-preparation checks have a selected source. Retain
+    // that slot and its admission credits while the pool changes over.
+    if (!failure && slot && slot->workerSource) {
+      const auto needed = requiredMemory(slot->workerSource.get());
+      if (needed && !(durable ? runtime.durableAvailable(durable->key(), needed) : runtime.available(worker, needed))) {
+        auto ready = co_await runtime.waitForMemory(worker, needed, deadline, durable ? durable->key() : "");
+        if (!ready || monotonicTimeMs() >= deadline) {
+          failure = processRefusal({!durable && runtime.quarantined(worker)}, root);
+        } else {
+          failure = check();
+        }
+      }
+    }
     if (!failure) {
       if (slot) co_return Admission{std::nullopt, std::move(slot)};
       auto reserved = reserve(root, worker);
@@ -2394,7 +2513,8 @@ public:
     const auto evict = serverConfig.processPool.idleEvictMs;
     return evict > 0 ? std::min<double>(evict, serverConfig.idleMs) : serverConfig.idleMs;
   }
-  std::string loadRevision(const VersionDefinition& version) const {
+  std::string loadRevision(const VersionDefinition& version, const WorkerSource* source = nullptr) const {
+    if (source) return source->loadRevision();
     return version.definitionHash + ":" + coworkerd::plainEnvironmentRevision(desiredState.state(), version);
   }
   static std::string loadKey(const std::string& processId, uint64_t generation, const std::string& hash, const std::string& entrypoint) {
@@ -2406,22 +2526,27 @@ public:
   void confirmLoaded(const coworkerd::ProcessCall& process, const std::string& hash, const std::string& entrypoint) {
     loadConfirmed[loadKey(process, hash, entrypoint)] = monotonicTimeMs();
   }
-  std::string beginThreadedColdRoute(const VersionDefinition& version) {
+  std::string beginThreadedColdRoute(const VersionDefinition& version, const WorkerSource* source = nullptr) {
     if (!version.hasCode() || !serverConfig.loadCheck ||
         runtime.quarantined(version.workerId)) return {};
-    auto process = runtime.threadedGenerationHint(version.workerId);
+    auto process = runtime.threadedGenerationHint(version.workerId, requiredMemory(source));
     if (!process) return {};
     // A scheduling hint only. Actual confirmation and admission select and
     // validate again; the hint itself consumes no process ticket.
-    const auto& catalog = desiredState.state();
-    auto revision = std::pair{catalog.generation(), catalog.revision()};
-    if (threadedHintRevision != revision) {
-      threadedHintRevision = revision;
-      threadedHintLoads.clear();
+    std::string key;
+    if (source) {
+      key = loadKey(process->first, process->second, source->loadRevision(), "");
+    } else {
+      const auto& catalog = desiredState.state();
+      auto revision = std::pair{catalog.generation(), catalog.revision()};
+      if (threadedHintRevision != revision) {
+        threadedHintRevision = revision;
+        threadedHintLoads.clear();
+      }
+      auto [hint, inserted] = threadedHintLoads.try_emplace(version.definitionHash);
+      if (inserted) hint->second = loadRevision(version);
+      key = loadKey(process->first, process->second, hint->second, "");
     }
-    auto [hint, inserted] = threadedHintLoads.try_emplace(version.definitionHash);
-    if (inserted) hint->second = loadRevision(version);
-    auto key = process->first + ":" + std::to_string(process->second) + ":" + hint->second + "#default";
     auto found = loadConfirmed.find(key);
     if (!threadedColdRoutes.contains(key) && found != loadConfirmed.end() &&
         monotonicTimeMs() - found->second <= loadCheckFreshMs()) return {};
@@ -2443,7 +2568,8 @@ public:
     double elapsedMs = 0;
   };
   kj::Promise<LoadProbe> loadProbe(const VersionDefinition& version, std::shared_ptr<coworkerd::ProcessCall> process,
-      const std::string& entrypoint, double deadline, const std::string& forInvocation) {
+      const std::string& entrypoint, double deadline, const std::string& forInvocation,
+      std::shared_ptr<const WorkerSource> source) {
     LoadProbe probe;
     probe.checkId = serverConfig.serverId + "." + epoch() + "-load-" + std::to_string(nextLoadCheckSequence++);
     probe.workerId = version.workerId;
@@ -2451,10 +2577,16 @@ public:
     process->invocationId = probe.checkId; process->treeId = probe.checkId;
     probe.processId = process->processId;
     probe.generation = process->generation;
+    std::optional<WorkerLoads::Probe> load;
+    if (source) {
+      KJ_REQUIRE(workerLoads.has_value(), "missing Worker catalog");
+      load.emplace(*workerLoads, probe.checkId, forInvocation, probe.processId, probe.generation, deadline, source);
+    }
     kj::String descriptor;
     try {
       descriptor = encodeDescriptor(version, probe.checkId, probe.checkId, 0, 0, 0, deadline, std::make_shared<const VersionPins>(),
-          *process, serverConfig.serverId, entrypoint, true, true, forInvocation);
+          *process, serverConfig.serverId, entrypoint, true, true, source ? std::string() : forInvocation,
+          false, nullptr, nullptr, {}, nullptr, nullptr, source.get());
     } catch (const ProcessUnavailable& error) {
       // The secret dictionary could not take the values: nothing is sent, the call may go elsewhere.
       probe.notSent = error.reason;
@@ -2497,10 +2629,12 @@ public:
     co_return probe;
   }
   kj::Promise<LoadCheck> loadCheck(std::shared_ptr<const VersionDefinition> version, std::string entrypoint,
-      double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt) {
+      double deadline, bool root, std::optional<uint64_t> replacementSequence = std::nullopt,
+      std::shared_ptr<const WorkerSource> source = {}) {
     if (!serverConfig.loadCheck || !version->hasCode()) co_return LoadCheck{};
-    if (const auto hint = runtime.threadedGenerationHint(version->workerId)) {
-      const auto key = loadKey(hint->first, hint->second, loadRevision(*version), entrypoint);
+    const auto memoryMiB = requiredMemory(source.get());
+    if (const auto hint = runtime.threadedGenerationHint(version->workerId, memoryMiB)) {
+      const auto key = loadKey(hint->first, hint->second, loadRevision(*version, source.get()), entrypoint);
       // A cached check sends nothing to the process. It must not acquire and
       // immediately release a call ticket, which would wake its tenant queue.
       if (const auto found = loadConfirmed.find(key); found != loadConfirmed.end() &&
@@ -2508,9 +2642,9 @@ public:
     }
     // The process the dispatch will select (the same selection, made again there); none: the
     // dispatch refuses.
-    auto process = runtime.select(version->workerId);
+    auto process = runtime.select(version->workerId, memoryMiB);
     if (!process) co_return LoadCheck{};
-    auto key = loadKey(*process, loadRevision(*version), entrypoint);
+    auto key = loadKey(*process, loadRevision(*version, source.get()), entrypoint);
     if (auto found = loadConfirmed.find(key); found != loadConfirmed.end() && monotonicTimeMs() - found->second <= loadCheckFreshMs())
       co_return LoadCheck{};
     std::shared_ptr<PendingThreadedLoad> shared;
@@ -2553,7 +2687,8 @@ public:
       }
       // Cancellation or the initiating caller's deadline cannot poison a
       // later caller's check. Select the current generation again.
-      co_return co_await loadCheck(std::move(version), std::move(entrypoint), deadline, root, replacementSequence);
+      co_return co_await loadCheck(std::move(version), std::move(entrypoint), deadline, root,
+          replacementSequence, std::move(source));
     }
     auto signal = kj::newPromiseAndFulfiller<void>();
     shared = std::make_shared<PendingThreadedLoad>(kj::mv(signal.promise), kj::mv(signal.fulfiller));
@@ -2566,7 +2701,7 @@ public:
     bool coldLoad = false;
     LoadProbe probe;
     for (int attempt = 0;; ++attempt) {
-      probe = co_await loadProbe(*version, std::move(process), entrypoint, deadline, forInvocation);
+      probe = co_await loadProbe(*version, std::move(process), entrypoint, deadline, forInvocation, source);
       category.clear(); detail.clear(); message.clear(); coldLoad = false; result.refusal.reset();
       bool limitWithoutEvidence = false;
       if (!probe.notSent.empty()) {
@@ -2629,12 +2764,12 @@ public:
         }
       }
       if (!limitWithoutEvidence || attempt > 0) break;
-      process = runtime.select(version->workerId);
+      process = runtime.select(version->workerId, memoryMiB);
       if (!process) break;
-      key = loadKey(*process, loadRevision(*version), entrypoint);
+      key = loadKey(*process, loadRevision(*version, source.get()), entrypoint);
     }
     if (!category.empty()) {
-      auto [secrets, variables] = trialRedactions(*version);
+      auto [secrets, variables] = trialRedactions(*version, source.get());
       auto value = refusal("LOAD_FAILED", trialClean(message, secrets, variables), 503, root);
       value.category = category;
       result.refusal = std::move(value);
@@ -2800,7 +2935,7 @@ public:
   ExecutionPreparation prepareRoot(std::shared_ptr<const VersionDefinition> version, std::string kind,
       SharedVersionPins pins, double deadline = 0, std::shared_ptr<AdmissionSlot> slot = {}, const LoadCheck& check = {},
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool mailbox = false) {
-    auto process = selectProcess(version->workerId);
+    auto process = selectProcess(version->workerId, slot.get());
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
     auto sequence = check.sequence ? check.sequence : nextSequence++;
@@ -2818,8 +2953,10 @@ public:
     }
     auto expires = deadline > 0 ? deadline : nowMonotonicMs + static_cast<double>(leaseConfig.ttlMs);
     KJ_REQUIRE(std::isfinite(expires), "lease deadline overflow");
-    const auto budget = invocationBudget(*version);
+    auto source = slot ? std::move(slot->workerSource) : nullptr;
+    const auto budget = invocationBudget(*version, source.get());
     InvocationLeaseState lease{id, budget, 0, expires, pins, serverConfig.serverId};
+    lease.workerSource = std::move(source);
     lease.requestLease = std::move(requestLease);
     leases.add(id, std::move(lease));
     return prepareExecution(std::move(version), sequence, id, id, std::move(kind), {}, 0, 0,
@@ -2944,8 +3081,10 @@ public:
   PreparedDurable prepareDurable(const VersionDefinition& version, const DurableTarget& target, AdmissionSlot& slot,
       const coworkerd::ProcessCall* retired = nullptr) {
     std::shared_ptr<coworkerd::ProcessCall> process;
-    if (!retired) process = runtime.selectDurable(target.key());
-    else if (runtime.durableProcessFor(target.key()) == retired->processId) process = runtime.selectReplacement(*retired);
+    const auto memoryMiB = requiredMemory(slot.workerSource.get());
+    if (!retired) process = runtime.selectDurable(target.key(), memoryMiB);
+    else if (runtime.durableProcessFor(target.key()) == retired->processId)
+      process = runtime.selectReplacement(*retired, memoryMiB);
     if (!process) {
       throw ProcessUnavailable{};
     }
@@ -3196,10 +3335,11 @@ public:
       const coworkerd::ProcessCall* retired = nullptr, bool mailbox = false) {
     if (slot) { slot->timing = allocation.timing; slot->entrypoint = allocation.entrypoint; slot->nativeProps = allocation.nativeProps; }
     KJ_REQUIRE(!allocation.nativeProps || slot, "loopback props require an invocation admission slot");
-    auto process = selectProcess(version->workerId, retired);
+    auto process = selectProcess(version->workerId, slot.get(), retired);
     auto sequence = retired ? retired->invocationSequence : check.sequence ? check.sequence : nextSequence++;
     auto invocationId = this->invocationId(sequence);
-    const auto budget = invocationBudget(*version);
+    auto source = slot ? std::move(slot->workerSource) : nullptr;
+    const auto budget = invocationBudget(*version, source.get());
     InvocationLeaseState lease{
       allocation.treeId,
       budget,
@@ -3208,6 +3348,7 @@ public:
       allocation.pins,
       allocation.ingressServerId,
     };
+    lease.workerSource = std::move(source);
     lease.requestLease = allocation.requestLease;
     lease.outboundPolicy = std::move(allocation.outboundPolicy);
     leases.add(invocationId, std::move(lease));
@@ -3237,7 +3378,7 @@ public:
       SharedVersionPins pins, std::shared_ptr<AdmissionSlot> slot = {},
       bool ingressRoot = false, std::string ingressServerId = {}, const LoadCheck& check = {},
       std::shared_ptr<coworkerd::RequestLease> requestLease = {}, bool mailbox = false) {
-    auto process = selectProcess(version->workerId);
+    auto process = selectProcess(version->workerId, slot.get());
     const auto nowMonotonicMs = monotonicTimeMs();
     expireLeases(nowMonotonicMs);
     if (expiresAtMonotonicMs <= nowMonotonicMs) {
@@ -3248,8 +3389,10 @@ public:
     }
     auto sequence = check.sequence ? check.sequence : nextSequence++;
     auto invocationId = this->invocationId(sequence);
-    const auto budget = invocationBudget(*version);
+    auto source = slot ? std::move(slot->workerSource) : nullptr;
+    const auto budget = invocationBudget(*version, source.get());
     InvocationLeaseState lease{treeId, budget, depth, expiresAtMonotonicMs, pins, ingressServerId};
+    lease.workerSource = std::move(source);
     lease.requestLease = std::move(requestLease);
     leases.add(invocationId, std::move(lease));
     return prepareExecution(
@@ -3602,7 +3745,8 @@ private:
         depth,
         expiresAtMonotonicMs,
         pins, *process, ingressServerId, slot ? slot->entrypoint : "", false, false, {}, coldLoaded, durable, root,
-        slot ? slot->dispatchReceipt : std::string(), slot ? slot->durableLog : nullptr);
+        slot ? slot->dispatchReceipt : std::string(), slot ? slot->durableLog : nullptr,
+        nullptr, lease->workerSource.get());
     pathMark(timing, "descriptor");
     process->workerId = version->workerId; process->versionId = version->versionId;
     process->invocationId = invocationId; process->treeId = treeId;
@@ -3869,7 +4013,8 @@ public:
   }
 
   std::string deploymentJson() const {
-    return "{\"nodeId\":\"" + jsonEscape(serverConfig.serverId) + "\",\"deployment\":" + desiredState.json(false) +
+    auto deployment = tenantCatalog ? tenantCatalog->deploymentStatus(false).json : desiredState.json(false);
+    return "{\"nodeId\":\"" + jsonEscape(serverConfig.serverId) + "\",\"deployment\":" + deployment +
         ",\"routeRejections\":" + routeRejectionsJson() + ",\"assets\":" + assetStats.json() +
         ",\"serverNowUnixMs\":" + std::to_string(static_cast<uint64_t>(wallTimeMsForTest())) + '}';
   }
@@ -3903,6 +4048,17 @@ public:
     ++leaseReaperRuns;
   }
 
+  // The catalog outlives both HTTP and peer admission on CONTROL.
+  coworkerd::catalog::GatewayIngress* catalogIngress() const { return tenantCatalog; }
+
+  void useCatalogSources(coworkerd::catalog::GatewayIngress& catalog) {
+    KJ_REQUIRE(!workerLoads && leases.records().empty(), "late Worker catalog installation");
+    secretDictionary.useCatalog(catalog.currentSecrets().current());
+    workerLoads.emplace(leases);
+    tenantCatalog = &catalog;
+    secretRedactions().builtFor = {UINT64_MAX, UINT64_MAX};
+  }
+
   kj::Promise<std::string> sourceJson(
       const std::string& workerId,
       const std::string& versionId,
@@ -3923,23 +4079,33 @@ public:
     KJ_REQUIRE(coworkerd::workerFullName(workerId), "invalid source workerId");
     KJ_REQUIRE(safeName(versionId), "invalid source versionId");
     KJ_REQUIRE(validSha256(expectedHash), "invalid source contentHash");
+    auto coldStart = [&](const std::string& observed) {
+      const auto key = processId + ":" + generation + ":" + definitionHash;
+      if (coldStarts.emplace(key, 1).second) {
+        for (auto& execution : executions) if (execution->invocationId == observed) {
+          if (execution.use_count() != 1) execution = std::make_shared<ExecutionRecord>(*execution);
+          execution->coldStart = true;
+        }
+        std::cout << "[cold-start] {\"nodeId\":\"" << serverConfig.serverId << "\",\"processId\":\""
+                  << processId << "\",\"processGeneration\":" << generation << ",\"invocationId\":\"" << observed
+                  << "\",\"target\":\"" << workerId << "@" << versionId << "\",\"definitionHash\":\"" << definitionHash
+                  << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
+      }
+    };
+    if (workerLoads) {
+      auto reply = workerLoads->fetch(invocationId, {workerId, versionId, expectedHash, definitionHash},
+          processId, generation, monotonicTimeMs());
+      coldStart(reply.invocationId);
+      ++sourceFetches;
+      co_return std::move(reply.body);
+    }
     // Identity is the definition hash; the label alone may name several.
     auto version = exact(workerId + "@" + versionId, validSha256(definitionHash) ? definitionHash : std::string());
     KJ_REQUIRE(version->contentHash == expectedHash, "source contentHash mismatch");
     if (!invocationId.empty()) {
       KJ_REQUIRE(safeName(invocationId) && safeName(processId) && validSha256(definitionHash) &&
           version->definitionHash == definitionHash, "invalid loader observation");
-      const auto key = processId + ":" + generation + ":" + definitionHash;
-      if (coldStarts.emplace(key, 1).second) {
-        for (auto& execution : executions) if (execution->invocationId == invocationId) {
-          if (execution.use_count() != 1) execution = std::make_shared<ExecutionRecord>(*execution);
-          execution->coldStart = true;
-        }
-        std::cout << "[cold-start] {\"nodeId\":\"" << serverConfig.serverId << "\",\"processId\":\""
-                  << processId << "\",\"processGeneration\":" << generation << ",\"invocationId\":\"" << invocationId
-                  << "\",\"target\":\"" << version->key() << "\",\"definitionHash\":\"" << definitionHash
-                  << "\",\"observedAtUnixMs\":" << wallTimeMsForTest() << "}" << std::endl;
-      }
+      coldStart(invocationId);
     }
     auto source = co_await desiredState.source(*version);
     ++sourceFetches;
@@ -4007,9 +4173,14 @@ public:
            << ",\"bundles\":" << desiredState.bundlesJson()
            << ",\"preparationMemory\":{\"computations\":" << preparationByteComputations
            << ",\"entries\":" << preparationBytes.size() << ",\"pending\":" << preparationByteFlights.size() << '}'
-           << ",\"deployment\":" << desiredState.json()
-           << ",\"generation\":" << desiredState.state().generation()
-           << ",\"routeRejections\":" << routeRejectionsJson()
+           << ",\"deployment\":";
+    if (tenantCatalog) {
+      auto deployment = tenantCatalog->deploymentStatus(true);
+      output << deployment.json << ",\"generation\":" << deployment.generation;
+    } else {
+      output << desiredState.json() << ",\"generation\":" << desiredState.state().generation();
+    }
+    output << ",\"routeRejections\":" << routeRejectionsJson()
            << ",\"jsRpc\":" << jsRpcJson()
            << ",\"assets\":" << assetStats.json()
            << ",\"maxExecutionRecords\":" << MAX_EXECUTION_RECORDS
@@ -4271,10 +4442,12 @@ public:
   }
   // What a trial report must not repeat: the values of the version's secrets
   // (this Server's view) and of its variables.
-  std::pair<std::vector<std::string>, std::vector<std::string>> trialRedactions(const VersionDefinition& version) const {
+  std::pair<std::vector<std::string>, std::vector<std::string>> trialRedactions(
+      const VersionDefinition& version, const WorkerSource* source = nullptr) const {
     std::pair<std::vector<std::string>, std::vector<std::string>> values;
     for (const auto& name : version.secrets) {
-      if (const auto* secret = desiredState.state().secret(version.workerId, name)) values.first.push_back(secret->value);
+      if (source) values.first.push_back(source->bound().secrets.at(name));
+      else if (const auto* secret = desiredState.state().secret(version.workerId, name)) values.first.push_back(secret->value);
     }
     for (const auto& variable : version.variables) values.second.push_back(variable.value);
     return values;
@@ -4284,17 +4457,43 @@ public:
   // What a Worker's executions here are limited to: what it or its tenant names, else this node's.
   coworkerd::WorkerLimits effectiveLimits(const std::string& workerId) const { return runtime.effectiveLimits(workerId); }
   // A trial's process: the tenant's quarantine shard, never an ordinary process.
-  std::shared_ptr<coworkerd::ProcessCall> trialProcess(const std::string& worker) { return runtime.selectTrial(worker); }
+  std::shared_ptr<coworkerd::ProcessCall> trialProcess(const std::string& worker, const WorkerSource* source) {
+    return runtime.selectTrial(worker, requiredMemory(source));
+  }
+  kj::Promise<bool> waitForTrial(const WorkerSource& source, const coworkerd::catalog::PendingPlacement& placement,
+      double deadline) {
+    auto next = [&](uint32_t node, uint32_t sandbox) -> std::optional<uint32_t> {
+      if (!tenantCatalog->trialCurrent(placement)) return {};
+      return placement.nextCap(tenantCatalog->installedRuntime(), node, sandbox);
+    };
+    if (!co_await runtime.waitForMemory(source.bound().pin.workerId, requiredMemory(&source),
+            deadline, {}, next)) co_return false;
+    const auto remaining = deadline - monotonicTimeMs();
+    if (!(remaining > 0)) co_return false;
+    try {
+      co_return co_await timer.timeoutAfter(int64_t(remaining * 1000) * kj::MICROSECONDS,
+          tenantCatalog->verifyTrial(placement));
+    } catch (const kj::Exception&) {
+      // The caller receives an availability failure without storage details.
+    } catch (const std::exception&) {}
+    co_return false;
+  }
   bool quarantined(const std::string& worker) const { return runtime.quarantined(worker); }
   bool trialsQuarantined() const { return serverConfig.processPool.quarantineProcesses > 0; }
   std::string nextTrialInvocationId() {
     return serverConfig.serverId + "." + epoch() + "-trial-" + std::to_string(nextTrialSequence++);
   }
   OpenEvent openTrial(const VersionDefinition& version, const std::shared_ptr<coworkerd::ProcessCall>& process,
-      const std::string& invocationId, double deadline, const coworkerd::WorkerLimits* limits = nullptr) {
+      const std::string& invocationId, double deadline, const coworkerd::WorkerLimits* limits,
+      const std::shared_ptr<const WorkerSource>& source, std::optional<WorkerLoads::Probe>& probe) {
+    if (source) {
+      KJ_REQUIRE(workerLoads.has_value() && !limits && !probe, "invalid catalog trial");
+      probe.emplace(*workerLoads, WorkerLoads::Probe::Trial{}, invocationId, process->processId,
+          process->generation, deadline, source);
+    }
     auto descriptor = encodeDescriptor(version, invocationId, invocationId, 0, 0, 0, deadline,
         std::make_shared<const VersionPins>(), *process, serverConfig.serverId, "", true,
-        false, {}, false, nullptr, nullptr, {}, nullptr, limits);
+        false, {}, false, nullptr, nullptr, {}, nullptr, limits, source.get());
     process->workerId = version.workerId; process->versionId = version.versionId;
     process->invocationId = invocationId; process->treeId = invocationId;
     return runtime.open(process, descriptor, version.definitionHash);
@@ -4342,7 +4541,13 @@ private:
       bool loadCheck = false, const std::string& sourceInvocationId = {}, bool coldLoaded = false,
       const DurableTarget* durable = nullptr, const coworkerd::RootDispatch* root = nullptr,
       const std::string& dispatchReceipt = {}, const coworkerd::DurableLogPort* durableLog = nullptr,
-      const coworkerd::WorkerLimits* trialLimits = nullptr) const {
+      const coworkerd::WorkerLimits* trialLimits = nullptr, const WorkerSource* source = nullptr) const {
+    // Warm execution can skip the source endpoint. Check the deployment
+    // here as well, before reading any file-backed dispatch state.
+    const bool tenantWorker = workerLoads.has_value() && !(durable && durable->platformClass);
+    KJ_REQUIRE((source != nullptr) == tenantWorker, "wrong Worker deployment for descriptor");
+    if (source && !runtime.covers(process, requiredMemory(source)))
+      throw ProcessUnavailable{runtime.quarantined(version.workerId)};
     auto encodeJson = [&](rpc::InvocationDescriptor::Reader descriptor) {
       capnp::MallocMessageBuilder message(128);
       auto json = message.initRoot<capnp::JsonValue>();
@@ -4352,9 +4557,15 @@ private:
       value += ",\"nativeNamespaces\":[";
       bool first = true;
       for (const auto& className: version.declaredClasses) {
-        const auto* space = desiredState.state().durableNamespace(version.workerId, className);
+        std::string id;
+        if (source) {
+          id = source->namespaceId(className);
+        } else {
+          const auto* space = desiredState.state().durableNamespace(version.workerId, className);
+          if (space && space->status == "active") id = space->id;
+        }
         value += (first ? "" : ",") + std::string("{\"className\":\"") + jsonEscape(className) +
-            "\",\"namespaceId\":\"" + jsonEscape(space && space->status == "active" ? space->id : "") + "\"}";
+            "\",\"namespaceId\":\"" + jsonEscape(id) + "\"}";
         first = false;
       }
       value += "]}";
@@ -4366,13 +4577,7 @@ private:
     descriptor.setProcessId(process.processId.c_str());
     descriptor.setProcessGeneration(process.generation);
     descriptor.setIngressServerId(ingressServerId.c_str());
-    descriptor.setWorkerId(version.workerId.c_str());
-    descriptor.setVersionId(version.versionId.c_str());
-    descriptor.setCompatibilityDate(version.compatibilityDate.c_str());
-    descriptor.setMainModule(version.mainModule.c_str());
-    descriptor.setContentHash(version.contentHash.c_str());
-    descriptor.setDefinitionHash(version.definitionHash.c_str());
-    descriptor.setFormat(version.format.c_str());
+    WorkerLoads::describe(descriptor, version, source, source ? nullptr : &desiredState.state());
     descriptor.setEntrypoint(entrypoint.c_str());
     if (const auto* owned = leases.find(invocationId); owned && owned->outboundPolicy) {
       KJ_REQUIRE(!trial && !loadCheck && durable == nullptr,
@@ -4382,10 +4587,10 @@ private:
           "outbound policy descriptor names a different Worker");
       auto policy = descriptor.initOutboundPolicy();
       policy.setParamsJson(call.attachment->config.params.c_str());
-      auto source = policy.initSource();
-      source.setTenant(call.source.tenant.c_str());
-      source.setWorker(call.source.worker.c_str());
-      source.setVersion(call.source.version.c_str());
+      auto caller = policy.initSource();
+      caller.setTenant(call.source.tenant.c_str());
+      caller.setWorker(call.source.worker.c_str());
+      caller.setVersion(call.source.version.c_str());
     }
     auto flags = descriptor.initCompatibilityFlags(version.compatibilityFlags.size());
     for (size_t i = 0; i < version.compatibilityFlags.size(); ++i) flags.set(i, version.compatibilityFlags[i].c_str());
@@ -4394,10 +4599,6 @@ private:
       variables[i].setName(version.variables[i].name.c_str()); variables[i].setType(version.variables[i].type.c_str());
       variables[i].setValue(version.variables[i].value.c_str());
     }
-    // Secrets travel with the definition to the runtime, which merges them into
-    // env when it loads the Worker: the values of this Server's deployment view
-    // (a RemoteInvocation never carries them). Every dispatch checks them first
-    // (secretRefusal), synchronously before this point.
     // The shared dictionary holds every value a descriptor carries before the descriptor is returned (and so before
     // it can reach a runtime), for as long as the process it goes to may hold them (node/secret-dictionary.h).
     auto holdSecrets = [&](const std::string& plan) {
@@ -4406,20 +4607,11 @@ private:
       auto revision = coworkerd::plainPlanFingerprint(plan);
       if (revision.empty()) revision = version.definitionHash;
       // Its values changed after the call was admitted and the region cannot take them: nothing is sent.
-      if (!secretDictionary.sent(coworkerd::tenantOf(version.workerId), secretValues(version), process.processId,
+      if (!secretDictionary.sent(coworkerd::tenantOf(version.workerId),
+              source ? source->secretValues() : secretValues(version), process.processId,
               process.generation, std::string(revision), true, monotonicTimeMs(), expiresAtMonotonicMs))
         throw ProcessUnavailable{false, "this node's secret dictionary cannot take this call's secret values now", true};
     };
-    if (!version.secrets.empty()) {
-      const auto& state = desiredState.state();
-      auto secrets = descriptor.initSecrets(version.secrets.size());
-      for (size_t i = 0; i < version.secrets.size(); ++i) {
-        const auto* secret = state.secret(version.workerId, version.secrets[i]);
-        KJ_REQUIRE(secret != nullptr, "secret unavailable at dispatch", version.workerId.c_str(), version.secrets[i].c_str());
-        secrets[i].setName(version.secrets[i].c_str());
-        secrets[i].setValue(capnp::Text::Reader(secret->value.data(), secret->value.size()));
-      }
-    }
     descriptor.setInvocationId(invocationId.c_str());
     descriptor.setTreeId(treeId.c_str());
     auto lease = descriptor.initLease();
@@ -4433,7 +4625,8 @@ private:
     // The threaded loader uses these limits when identifying and creating the isolate.
     // A zero limit selects the process default.
     // An activating deployment supplies its prospective limits without changing live Worker state.
-    auto limits = trialLimits ? *trialLimits : namedLimits(version.workerId);
+    auto limits = trialLimits ? *trialLimits :
+        (source ? source->bound().limits : namedLimits(version.workerId));
     if (process.threadedDurableRole()) {
       limits.cpuMs = std::min(limits.cpuMs, coworkerd::ProcessPoolConfig::DURABLE_CPU_CEILING_MS);
     }
@@ -4450,7 +4643,8 @@ private:
         for (size_t i = 0; i < version.declaredClasses.size(); ++i) classes.set(i, version.declaredClasses[i].c_str());
       }
       const coworkerd::VersionPins emptyPins;
-      const auto plain = coworkerd::preparePlainDispatch(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
+      const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
+          coworkerd::preparePlainDispatch(desiredState.state(), version, emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
       auto encoded = encodeJson(descriptor.asReader());
       encoded.pop_back();
       if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
@@ -4519,13 +4713,14 @@ private:
       return kj::str(encodeJson(descriptor.asReader()).c_str());
     }
     auto bindingPins = pins;
-    if (perCallForTest()) {
+    if (!source && perCallForTest()) {
       const auto* worker = desiredState.state().worker(version.workerId);
       if (worker && worker->valid) bindingPins = worker->closure;
     }
     const coworkerd::VersionPins emptyPins;
-    const auto plain = coworkerd::preparePlainDispatch(desiredState.state(), version,
-        bindingPins ? *bindingPins : emptyPins, limits.cpuMs, limits.memoryMiB, &plainPlanCache);
+    const auto plain = source ? source->plainDispatch(limits.cpuMs, limits.memoryMiB) :
+        coworkerd::preparePlainDispatch(desiredState.state(), version, bindingPins ? *bindingPins : emptyPins,
+            limits.cpuMs, limits.memoryMiB, &plainPlanCache);
     auto encoded = encodeJson(descriptor.asReader());
     encoded.pop_back();
     if (!dispatchReceipt.empty()) encoded += ",\"dispatchReceipt\":\"" + dispatchReceipt + '"';
@@ -4591,6 +4786,8 @@ private:
   std::shared_ptr<int> executionLifetime = std::make_shared<int>(0);
   std::deque<std::shared_ptr<DebitRecord>> debits;
   coworkerd::InvocationLeases leases;
+  std::optional<WorkerLoads> workerLoads;
+  coworkerd::catalog::GatewayIngress* tenantCatalog = nullptr;
   struct SocketReportSource {
     const coworkerd::WebSocketPolicyReports* source;
     InvocationLeaseGeneration generation;
@@ -4731,7 +4928,7 @@ private:
   std::string configuration = "null", launch = "null";
   // The tenants' records and usage (set by run()).
   coworkerd::TenantView* tenants = nullptr;
-  coworkerd::TenantUsage* usage = nullptr;
+  coworkerd::catalog::UsageDriver* usage = nullptr;
   std::map<std::string, uint64_t> managementUnauthorized;
 };
 
@@ -7691,21 +7888,24 @@ public:
       else {
         auto slot = std::move(admitted.slot);
         pathMark(allocation.timing, "code-start");
-        auto unavailable = co_await server.ensureCode(*version, allocation.expiresAtMonotonicMs);
+        auto unavailable = co_await server.prepareWorkerCode(*version, allocation.expiresAtMonotonicMs,
+            *slot, allocation.workerSource);
         pathMark(allocation.timing, "code-end");
         if (!unavailable.empty()) {
           server.rejectVersionUnavailable(unavailable);
           result = {nullptr, server.refusal("VERSION_UNAVAILABLE", unavailable, 409), true};
         } else if (remainingLeaseMs(allocation.expiresAtMonotonicMs) == 0) {
           result = {nullptr, server.refusal("LEASE_EXPIRED", "lease expired before execution", 410), true};
-        } else if (auto missing = server.secretRefusal(*version, allocation.ingressRoot)) {
+        } else if (auto missing = server.secretRefusal(*version, allocation.ingressRoot,
+                       false, allocation.workerSource.get())) {
           result = {nullptr, std::move(missing), true};
         } else if (auto current = co_await server.admit(version->workerId,
                        allocation.ingressRoot, allocation.expiresAtMonotonicMs, false, false, nullptr, slot, preferIdle);
                    current.refused) {
           result = {nullptr, std::move(current.refused), true};
         } else if (auto check = co_await server.loadCheck(version, allocation.entrypoint, allocation.expiresAtMonotonicMs,
-                       allocation.ingressRoot, retired ? std::optional{retired->invocationSequence} : std::nullopt);
+                       allocation.ingressRoot, retired ? std::optional{retired->invocationSequence} : std::nullopt,
+                       allocation.workerSource);
                    check.refusal) {
           // Nothing of the call ran: another candidate only for a package this Server lacks.
           const bool retry = rerouteAfter(*check.refusal);
@@ -8060,6 +8260,7 @@ struct RemoteInvocationAdmission {
   std::shared_ptr<const VersionDefinition> version;
   std::shared_ptr<AdmissionSlot> slot;
   LoadCheck check;
+  std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
 };
 
 // Shared validation and admission sequence for peer invocations, called by both
@@ -8125,19 +8326,40 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     co_return reject(server.refusal("VERSION_PIN_MISMATCH", reason, 409));
   }
   std::string unavailable;
-  auto version = co_await server.availableVersion(invocation.workerId, invocation.pins, unavailable,
-      invocation.expiresAtMonotonicMs);
+  std::shared_ptr<const VersionDefinition> version;
+  coworkerd::catalog::ReceivedWorker received;
+  if (auto* catalog = server.catalogIngress()) {
+    auto result = co_await catalog->receiveUntil(invocation.workerId, invocation.pins,
+        server.clock(), invocation.expiresAtMonotonicMs);
+    if (auto error = std::get_if<coworkerd::catalog::Refusal>(&result)) {
+      if (error->code == "VERSION_UNAVAILABLE") server.rejectVersionUnavailable(error->reason);
+      if (error->code == "LEASE_EXPIRED") server.rejectExpiredLease(error->reason);
+      auto failure = server.refusal(error->code, error->reason, error->status);
+      failure.notExecuted = true;
+      failure.retryable = error->retryable;
+      co_return reject(std::move(failure));
+    }
+    received = std::get<coworkerd::catalog::ReceivedWorker>(std::move(result));
+    KJ_REQUIRE(received.placement != nullptr && received.source &&
+        coworkerd::versionPin(received.source->version()) == invocation.pins->at(invocation.workerId),
+        "peer lost its admitted Worker");
+    // A private pinned definition may be absent from the resident index.
+    version = std::shared_ptr<const VersionDefinition>(received.source, &received.source->version());
+  } else {
+    version = co_await server.availableVersion(invocation.workerId, invocation.pins, unavailable,
+        invocation.expiresAtMonotonicMs);
+  }
   if (version == nullptr) {
     server.rejectVersionUnavailable(unavailable);
     co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
   }
   if (!handleRelayHere && invocation.webSocketUpgrade && !invocation.ingressRoot && version->hasDurableObjects()) {
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
-        std::nullopt, std::move(version)};
+        std::nullopt, std::move(version), {}, {}, std::move(received.placement)};
   }
   if (!invocation.ingressRoot && server.shouldForward(invocation.workerId, alreadyPlaced)) {
     co_return RemoteInvocationAdmission{RemoteInvocationAdmission::Outcome::NEEDS_RELAY,
-        std::nullopt, std::move(version)};
+        std::nullopt, std::move(version), {}, {}, std::move(received.placement)};
   }
   if (invocation.webSocketUpgrade) {
     if (auto refusal = server.nodeDaemonMemoryRefusal(true, true)) co_return reject(*refusal);
@@ -8151,7 +8373,7 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
   auto slot = std::move(reserved.slot);
   slot->entrypoint = invocation.entrypoint;
   if (invocation.ingressRoot) slot->peerIngressUpgrade = invocation.webSocketUpgrade;
-  unavailable = co_await server.ensureCode(*version, invocation.expiresAtMonotonicMs);
+  unavailable = co_await server.prepareWorkerCode(*version, invocation.expiresAtMonotonicMs, *slot, received.source);
   if (!unavailable.empty()) {
     server.rejectVersionUnavailable(unavailable);
     co_return reject(server.refusal("VERSION_UNAVAILABLE", unavailable, 409));
@@ -8160,14 +8382,15 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
     server.rejectExpiredLease("lease expired before remote execution");
     co_return reject(server.refusal("LEASE_EXPIRED", "lease expired before remote execution", 410));
   }
-  if (auto missing = server.secretRefusal(*version, invocation.ingressRoot)) co_return reject(*missing);
+  if (auto missing = server.secretRefusal(*version, invocation.ingressRoot, false, received.source.get()))
+    co_return reject(*missing);
   auto current = co_await server.admit(version->workerId, invocation.ingressRoot,
       invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
   if (current.refused) co_return reject(*current.refused);
   // The load check: a version that does not load here is refused before acceptance; the sender
   // decides whether another candidate follows (only for a package this Server lacks).
   auto check = co_await server.loadCheck(version, invocation.entrypoint, invocation.expiresAtMonotonicMs,
-      invocation.ingressRoot);
+      invocation.ingressRoot, {}, received.source);
   if (check.refusal) co_return reject(*check.refusal);
   current = co_await server.admit(version->workerId, invocation.ingressRoot,
       invocation.expiresAtMonotonicMs, false, invocation.ingressRoot, nullptr, slot, invocation.preferIdle);
@@ -8178,7 +8401,7 @@ kj::Promise<RemoteInvocationAdmission> admitRemoteInvocation(
   }
   co_return RemoteInvocationAdmission{
       RemoteInvocationAdmission::Outcome::ADMITTED, std::nullopt,
-      std::move(version), std::move(slot), std::move(check)};
+      std::move(version), std::move(slot), std::move(check), std::move(received.placement)};
 }
 
 class PeerBootstrap final: public rpc::PeerServer::Server {
@@ -8409,7 +8632,7 @@ public:
       coworkerd::DurableLogPort& logPort,
       capnp::HttpOverCapnpFactory& factory,
       const kj::HttpHeaderTable& headerTable,
-      kj::Function<kj::Promise<void>(kj::HttpMethod, kj::AsyncInputStream&, Response&)> trial,
+      kj::Function<kj::Promise<void>(kj::HttpMethod, const kj::HttpHeaders&, kj::AsyncInputStream&, Response&)> trial,
       WorkerLogsEndpoint& logs, kj::Function<kj::Promise<std::string>()> state, coworkerd::PeerAuth& peerAuth,
       std::shared_ptr<coworkerd::PeerInboundSessionBudget> inboundBudget = {})
       : server(server), headerTable(headerTable),
@@ -8457,7 +8680,7 @@ public:
       server.managementRefused("peer", method, url, refused);
       return sendUnauthorized(response, headerTable);
     }
-    if (url == "/__coworkerd/trial-load") return trial(method, body, response);
+    if (url == "/__coworkerd/trial-load") return trial(method, headers, body, response);
     if (WorkerLogsEndpoint::matches(url)) return logs.serve(method, url, response);
     // One SQL statement on a tenant's database, as the control plane forwards it (POST
     // /v1/tenants/{t}/databases/{d}/query): sent on to the shard's owner like any request to an object.
@@ -8521,7 +8744,7 @@ public:
       co_return;
     }
     const auto tenant = path.substr(0, slash), database = path.substr(slash + 1);
-    if (!coworkerd::tenantName(tenant) || !coworkerd::tenantName(database)) {
+    if (!coworkerd::tenantName(tenant) || !coworkerd::apiName(database)) {
       co_await sendJson(response, 400, "Bad Request",
           "{\"code\":\"INVALID_REQUEST\",\"reason\":\"a tenant and a database are named [a-z0-9][a-z0-9-]{0,62}\"}");
       co_return;
@@ -8600,7 +8823,7 @@ public:
 private:
   ServerCore& server;
   const kj::HttpHeaderTable& headerTable;
-  kj::Function<kj::Promise<void>(kj::HttpMethod, kj::AsyncInputStream&, Response&)> trial;
+  kj::Function<kj::Promise<void>(kj::HttpMethod, const kj::HttpHeaders&, kj::AsyncInputStream&, Response&)> trial;
   WorkerLogsEndpoint& logs;
   kj::Function<kj::Promise<std::string>()> state;
   coworkerd::PeerAuth& peerAuth;
@@ -8680,7 +8903,8 @@ public:
       pathMark(timing, "admission-end");
       auto slot = std::move(admitted.slot);
       pathMark(timing, "code-start");
-      auto unavailable = co_await server.ensureCode(*version, expiresAtMonotonicMs);
+      auto unavailable = co_await server.prepareWorkerCode(*version, expiresAtMonotonicMs,
+          *slot, allocation.workerSource);
       pathMark(timing, "code-end");
       if (!unavailable.empty()) {
         server.rejectVersionUnavailable(unavailable);
@@ -8689,7 +8913,7 @@ public:
         co_return Dispatched{makeRejectionDispatcher(factory, headerTable, 409, "Conflict",
             "VERSION_UNAVAILABLE", unavailable, expiresAtMonotonicMs)};
       }
-      if (auto missing = server.secretRefusal(*version, false)) {
+      if (auto missing = server.secretRefusal(*version, false, false, allocation.workerSource.get())) {
         server.observeLocalRefusal(*missing, "localBinding");
         server.observeStaticAttempt(targetServerId, missing);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *missing, expiresAtMonotonicMs)};
@@ -8700,7 +8924,8 @@ public:
         server.observeStaticAttempt(targetServerId, current.refused);
         co_return Dispatched{rejectedDispatcher(factory, headerTable, *current.refused, expiresAtMonotonicMs)};
       }
-      auto check = co_await server.loadCheck(version, allocation.entrypoint, expiresAtMonotonicMs, false);
+      auto check = co_await server.loadCheck(version, allocation.entrypoint, expiresAtMonotonicMs, false,
+          {}, allocation.workerSource);
       if (check.refusal) {
         server.observeLocalRefusal(*check.refusal, "localBinding");
         server.observeStaticAttempt(targetServerId, check.refusal);
@@ -8849,12 +9074,15 @@ private:
       auto admitted = co_await server.admit(selected.version->workerId, false, deadline);
       if (admitted.refused) refused(*admitted.refused, true);
       auto slot = std::move(admitted.slot);
-      auto unavailable = co_await server.ensureCode(*selected.version, deadline);
+      auto unavailable = co_await server.prepareWorkerCode(*selected.version, deadline,
+          *slot, selected.allocation.workerSource);
       if (!unavailable.empty()) refused(server.refusal("VERSION_UNAVAILABLE", unavailable, 409), false);
-      if (auto missing = server.secretRefusal(*selected.version, false)) refused(*missing, false);
+      if (auto missing = server.secretRefusal(*selected.version, false, false,
+              selected.allocation.workerSource.get())) refused(*missing, false);
       auto current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
       if (current.refused) refused(*current.refused, true);
-      auto check = co_await server.loadCheck(selected.version, selected.allocation.entrypoint, deadline, false);
+      auto check = co_await server.loadCheck(selected.version, selected.allocation.entrypoint, deadline, false,
+          {}, selected.allocation.workerSource);
       if (check.refusal) refused(*check.refusal, false);
       current = co_await server.admit(selected.version->workerId, false, deadline, true, false, nullptr, slot);
       if (current.refused) refused(*current.refused, true);
@@ -8924,8 +9152,9 @@ class AssetFirstHttpService final: public kj::HttpService {
 public:
   AssetFirstHttpService(coworkerd::AssetLayer& assets, BindingDispatch& dispatch, capnp::HttpOverCapnpFactory& factory,
       std::shared_ptr<const VersionDefinition> version, std::optional<ChildAllocation> allocation, std::string workerId,
-      double deadline)
-      : assets(assets), dispatch(dispatch), factory(factory), version(std::move(version)),
+      double deadline, std::shared_ptr<coworkerd::AssetReader> selected)
+      : reader(std::move(selected)), assets(assets.withReader(reader.get())),
+        dispatch(dispatch), factory(factory), version(std::move(version)),
         allocation(std::move(allocation)), workerId(std::move(workerId)), deadline(deadline) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
@@ -8951,7 +9180,8 @@ public:
   }
 
 private:
-  coworkerd::AssetLayer& assets;
+  std::shared_ptr<coworkerd::AssetReader> reader;
+  coworkerd::AssetLayer assets;
   BindingDispatch& dispatch;
   capnp::HttpOverCapnpFactory& factory;
   std::shared_ptr<const VersionDefinition> version;
@@ -9748,7 +9978,7 @@ kj::Promise<DurableDispatch::Received> receivePeerObject(ServerCore& server, Dur
   // The shard owner's catalog selects the class. This build can serve peers that send older class hints.
   if (!request.target.database.empty()) {
     request.target.tenant = coworkerd::tenantOf(request.workerId);
-    KJ_REQUIRE(coworkerd::tenantName(request.target.database) &&
+    KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
             request.target.className == coworkerd::DATABASE_CLASS_NAME,
         "invalid remote database call: the database's name or class");
     if (request.target.alarmAtUnixMs == 0) {
@@ -10535,7 +10765,7 @@ public:
       request.target.database = call.getDatabase().cStr();
       if (!request.target.database.empty()) {
         request.target.tenant = coworkerd::tenantOf(workerId);
-        KJ_REQUIRE(coworkerd::tenantName(request.target.database) &&
+        KJ_REQUIRE(coworkerd::apiName(request.target.database) &&
                 request.target.className == coworkerd::DATABASE_CLASS_NAME,
             "invalid database call: the database's name or class");
         const auto* space = server.database(request.target.tenant, request.target.database);
@@ -10645,7 +10875,18 @@ public:
           co_return;
         }
         std::string unavailable;
-        auto version = co_await server.resolveVersion(pin, expiresAtMonotonicMs, unavailable);
+        std::shared_ptr<const VersionDefinition> version;
+        std::shared_ptr<coworkerd::AssetReader> reader;
+        if (server.catalogIngress()) {
+          if (auto target = server.bindingTarget(parentInvocationId, pin, true)) {
+            version = std::move(target->version);
+            reader = std::move(target->assets);
+          } else {
+            unavailable = "missing admitted ASSETS Binding";
+          }
+        } else {
+          version = co_await server.resolveVersion(pin, expiresAtMonotonicMs, unavailable);
+        }
         if (version != nullptr && !(version->assets && version->assetsBinding())) {
           version = nullptr;
           unavailable = coworkerd::reasons::detail(coworkerd::reasons::DEFINITION_INCONSISTENT, "the version has no ASSETS Binding");
@@ -10658,12 +10899,12 @@ public:
           co_return;
         }
         if (assetHandoff) {
-          assetHandoff->publish({std::move(version), expiresAtMonotonicMs, true});
+          assetHandoff->publish({std::move(version), expiresAtMonotonicMs, true, std::move(reader)});
           co_return;
         }
         context.initResults().setDispatcher(rpc::EventDispatcher::Client(kj::heap<AssetFirstDispatcher>(factory,
             kj::heap<AssetFirstHttpService>(assets, dispatcher, factory, std::move(version), std::nullopt, workerId,
-                expiresAtMonotonicMs))));
+                expiresAtMonotonicMs, std::move(reader)))));
         co_return;
       }
       if (auto refused = server.nodeDaemonMemoryRefusal(false)) {
@@ -10694,7 +10935,35 @@ public:
         co_return;
       }
       std::string unavailable;
-      auto version = co_await server.availableVersion(workerId, allocation.pins, unavailable, expiresAtMonotonicMs);
+      std::shared_ptr<const VersionDefinition> version;
+      std::shared_ptr<coworkerd::AssetReader> reader;
+      if (server.catalogIngress()) {
+        if (auto target = server.bindingTarget(parentInvocationId,
+                {workerId, versionId, contentHash, definitionHash}, false)) {
+          version = std::move(target->version);
+          allocation.workerSource = std::move(target->source);
+          reader = std::move(target->assets);
+          if (allocation.workerSource && allocation.workerSource->needsPolicy()) {
+            auto prepared = co_await server.catalogIngress()->bindPolicyUntil(
+                std::move(allocation.workerSource), server.clock(), expiresAtMonotonicMs, allocation.requestLease);
+            if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared)) {
+              auto failure = server.refusal(error->code, error->reason, error->status);
+              failure.notExecuted = true;
+              failure.retryable = error->retryable;
+              server.observeLocalRefusal(failure, "localBinding");
+              context.initResults().setDispatcher(rejectedDispatcher(factory, headerTable, failure, expiresAtMonotonicMs));
+              co_return;
+            }
+            allocation.workerSource = std::get<std::shared_ptr<const WorkerSource>>(std::move(prepared));
+            KJ_REQUIRE(allocation.workerSource != nullptr && &allocation.workerSource->version() == version.get() &&
+                allocation.workerSource->attached(), "binding policy changed the selected Worker");
+          }
+        } else {
+          unavailable = "missing admitted Service Binding";
+        }
+      } else {
+        version = co_await server.availableVersion(workerId, allocation.pins, unavailable, expiresAtMonotonicMs);
+      }
       pathMark(timing, "resolve-definition");
       if (version == nullptr) {
         server.rejectVersionUnavailable(unavailable);
@@ -10707,7 +10976,7 @@ public:
       // straight to its Worker preparation. Only fetch needs asset routing.
       if (version->assets && (awaitReady || !localOpen) && (entrypoint.empty() || entrypoint == "default")) {
         if (assetHandoff) {
-          assetHandoff->publish({version, expiresAtMonotonicMs, false});
+          assetHandoff->publish({version, expiresAtMonotonicMs, false, std::move(reader)});
           auto open = [this, version = std::move(version), allocation = std::move(allocation),
               workerId = std::move(workerId), localOpen = std::move(localOpen), remoteOpen = std::move(remoteOpen),
               nativeOpened]() mutable
@@ -10737,7 +11006,7 @@ public:
         // (wrangler routes a Binding without a named entrypoint through it).
         context.initResults().setDispatcher(rpc::EventDispatcher::Client(kj::heap<AssetFirstDispatcher>(factory,
             kj::heap<AssetFirstHttpService>(assets, dispatcher, factory, std::move(version), std::move(allocation), workerId,
-                expiresAtMonotonicMs))));
+                expiresAtMonotonicMs, std::move(reader)))));
         co_return;
       }
       auto dispatched = co_await dispatcher.dispatch(std::move(version), std::move(allocation), workerId,
@@ -11399,7 +11668,8 @@ private:
 
 // ---------------------------------------------------------------------------
 // Trial load: POST /__coworkerd/trial-load, served on the HTTP listener
-// and on the peer listener (a member's advertised address). The body names a
+// and on the peer listener (a member's advertised address). Both listeners
+// use one authenticated service on CONTROL. A file deployment's JSON names a
 // published version, {"workerId","versionId","definitionHash"}, with optional
 // "contentHash" (lets the definition be fetched from the object store),
 // "revision" (the tenant index's revision that published it, which this Server's view
@@ -11407,6 +11677,14 @@ private:
 // (the Worker has routes, so its default export must serve fetch), and "limits"
 // (the prospective CPU/memory budget; absent fields select node defaults). The answer
 // is 200 with a verdict, 400 for a malformed request.
+//
+// A bucket deployment uses application/x-ndjson. Line one carries workerId,
+// contentHash, revision (the base) and timeoutMs in at most 8192 bytes
+// including LF. The rest is the exact proposed manifest at base + 1 with
+// the base computation id, up to one manifest read budget. Excess is 413.
+// The node derives routes, limits and version pins from this private view.
+// The two slots cover concurrent writers from body read through dispatch.
+// Further attempts get 503 without buffering a third view.
 //
 // Verdict categories: MISSING_MODULE, SYNTAX_ERROR, TOP_LEVEL_THROW,
 // TOP_LEVEL_AWAIT (a top-level await that never settles: workerd refuses it
@@ -11425,8 +11703,10 @@ struct TrialRequest {
   uint64_t revision = 0;
   uint32_t timeoutMs = 5000;
   bool routed = false;
-  // Worker and tenant inheritance is resolved by the control plane; zero uses the node default.
+  // File-backed trials carry explicit limits. Catalog trials derive them
+  // from the private edit and its selected binding closure.
   std::optional<coworkerd::WorkerLimits> limits;
+  std::optional<coworkerd::state::Manifest> edit;
 };
 
 class TrialService final {
@@ -11436,9 +11716,40 @@ public:
       : server(server), timer(timer), factory(factory), headers(headers) {}
 
   static constexpr uint64_t BODY_LIMIT = 8192;
-  kj::Promise<void> serve(kj::HttpMethod method, kj::AsyncInputStream& body, kj::HttpService::Response& response) {
+  kj::Promise<void> serve(kj::HttpMethod method, const kj::HttpHeaders& requestHeaders,
+      kj::AsyncInputStream& body, kj::HttpService::Response& response) {
     if (method != kj::HttpMethod::POST) {
       co_return co_await send(response, 405, "Method Not Allowed", "{\"error\":\"trial-load requires POST\"}");
+    }
+    if (auto* catalog = server.catalogIngress()) {
+      using namespace coworkerd::catalog;
+      auto type = requestHeaders.get(kj::HttpHeaderId::CONTENT_TYPE);
+      if (type == kj::none || KJ_ASSERT_NONNULL(type) != coworkerd::state::ActivationTrial::MEDIA_TYPE)
+        co_return co_await invalidTrial(response);
+      if (pending >= MAX_TRIALS) {
+        co_return co_await send(response, 503, "Service Unavailable", "{\"error\":\"trial capacity reached\"}");
+      }
+      std::optional<std::string> answer;
+      {
+        ++pending;
+        KJ_DEFER(--pending);
+        TrialInput input = TrialInputError::INVALID;
+        try {
+          input = co_await timer.timeoutAfter(60 * kj::SECONDS, readTrial(body, catalog->manifestReadBudget()));
+        } catch (const kj::Exception&) {}
+        if (auto error = std::get_if<TrialInputError>(&input)) {
+          if (*error == TrialInputError::TOO_LARGE)
+            co_return co_await send(response, 413, "Payload Too Large", "{\"error\":\"trial record too large\"}");
+          co_return co_await invalidTrial(response);
+        }
+        auto& trial = std::get<coworkerd::state::ActivationTrial>(input);
+        auto& pin = trial.target;
+        TrialRequest request{std::move(pin.workerId), std::move(pin.versionId), std::move(pin.definitionHash),
+            std::move(pin.contentHash), trial.edit.revision, trial.timeoutMs, trial.routed, {}, std::move(trial.edit)};
+        answer = co_await run(std::move(request));
+      }
+      if (!answer) co_return co_await invalidTrial(response);
+      co_return co_await send(response, 200, "OK", std::move(*answer));
     }
     // At most BODY_LIMIT bytes (read with one more: KJ's limit fails once it is reached).
     kj::Maybe<kj::String> read;
@@ -11457,7 +11768,7 @@ public:
           "{\"error\":\"invalid trial request\",\"reason\":\"" + jsonEscape(invalid) + "\"}");
     }
     auto answer = co_await run(std::move(request));
-    co_return co_await send(response, 200, "OK", answer);
+    co_return co_await send(response, 200, "OK", std::move(answer.value()));
   }
 
 private:
@@ -11465,6 +11776,12 @@ private:
   kj::Timer& timer;
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headers;
+  static constexpr unsigned MAX_TRIALS = 2;
+  unsigned pending = 0;
+
+  kj::Promise<void> invalidTrial(kj::HttpService::Response& response) {
+    return send(response, 400, "Bad Request", "{\"error\":\"invalid trial request\"}");
+  }
 
   static TrialRequest parse(kj::StringPtr text) {
     capnp::MallocMessageBuilder message;
@@ -11507,10 +11824,11 @@ private:
 
   kj::Promise<std::string> probe(const VersionDefinition& version,
       const std::shared_ptr<coworkerd::ProcessCall>& process, const std::string& invocationId,
-      double deadline, const coworkerd::WorkerLimits* limits) {
+      double deadline, const coworkerd::WorkerLimits* limits, std::shared_ptr<const WorkerSource> source) {
+    std::optional<WorkerLoads::Probe> load;
     auto opened = [&] {
       try {
-        return server.openTrial(version, process, invocationId, deadline, limits);
+        return server.openTrial(version, process, invocationId, deadline, limits, source, load);
       } catch (const ProcessUnavailable& error) {
         // Nothing was sent (the secret dictionary could not take the values): this node's condition, not the code's.
         auto failure = KJ_EXCEPTION(DISCONNECTED, "not sent", error.reason.c_str());
@@ -11534,7 +11852,7 @@ private:
   }
 
 
-  kj::Promise<std::string> run(TrialRequest request) {
+  kj::Promise<std::optional<std::string>> run(TrialRequest request) {
     const auto started = monotonicTimeMs();
     const auto startedAtUnixMs = wallTimeMsForTest();
     const double deadline = started + request.timeoutMs;
@@ -11546,63 +11864,104 @@ private:
     double waitMs = 0, codeMs = 0, probeMs = 0, loadMs = -1;
     std::vector<std::string> secrets, variables;
 
-    // The definition by its hash: this Server's index, else (with the
-    // content hash) the object store, where it is published before its
-    // key; else wait for this Server's view to apply the key. A version
-    // with secrets also waits for the view to reach the revision the tool
-    // read (the values it validated reach the runtime with the definition);
-    // a version without needs nothing else from the view. A revision this
-    // Server has not applied yet makes it read the desired state at once
-    // rather than at its next poll -- also when the definition is not found:
-    // a view behind the tool's may still name the label with another
-    // definition (a tenant deleted and created again since this Server's last
-    // poll), which refuses the fetch until the view forgets it, so the fetch
-    // is tried again after that read. Normally all of this takes
-    // milliseconds; a Server cut off from the object store gives up after
-    // VIEW_WAIT_MS, so that the tool soon tries another.
-    const double viewDeadline = std::min(deadline, started + VIEW_WAIT_MS);
     std::shared_ptr<const VersionDefinition> version;
+    std::shared_ptr<const WorkerSource> source;
+    std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
     std::string waiting;
-    bool fetched = false, refreshed = false;
-    while (true) {
-      version = server.definitionByHash(request.definitionHash);
-      if (!version && !request.contentHash.empty() && !fetched) {
-        fetched = true;
-        std::string reason;
-        version = co_await server.resolveVersion({request.workerId, request.versionId, request.contentHash,
-            request.definitionHash}, viewDeadline, reason);
+    auto* catalog = server.catalogIngress();
+    if (request.edit.has_value() != (catalog != nullptr) || (catalog && request.limits)) {
+      waiting = "the matching deployment";
+    } else if (catalog) {
+      waiting = "a verified tenant proposal";
+      VersionPin pin{request.workerId, request.versionId, request.contentHash, request.definitionHash};
+      auto computation = request.edit->computation;
+      try {
+        auto prepared = co_await timer.timeoutAfter(micros(deadline - monotonicTimeMs()) * kj::MICROSECONDS,
+            catalog->trial(pin, std::move(*request.edit)));
+        if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared); error && error->status == 400)
+          co_return std::nullopt;
+        auto result = std::get_if<coworkerd::catalog::ReceivedWorker>(&prepared);
+        if (result && result->placement && result->source && result->source->bound().pin == pin &&
+            result->source->tenant()->manifest.revision == request.revision &&
+            result->source->tenant()->manifest.computation == computation && monotonicTimeMs() < deadline) {
+          placement = std::move(result->placement);
+          source = std::move(result->source);
+          version = std::shared_ptr<const VersionDefinition>(source, &source->version());
+          waiting.clear();
+        }
+      } catch (const kj::Exception&) {
+        // Storage diagnostics and the proposed manifest stay private.
+      } catch (const std::exception&) {}
+    } else {
+      // The definition by its hash: this Server's index, else (with the
+      // content hash) the object store, where it is published before its
+      // key; else wait for this Server's view to apply the key. A version
+      // with secrets also waits for the view to reach the revision the tool
+      // read (the values it validated reach the runtime with the definition);
+      // a version without needs nothing else from the view. A revision this
+      // Server has not applied yet makes it read the desired state at once
+      // rather than at its next poll -- also when the definition is not found:
+      // a view behind the tool's may still name the label with another
+      // definition (a tenant deleted and created again since this Server's last
+      // poll), which refuses the fetch until the view forgets it, so the fetch
+      // is tried again after that read. Normally all of this takes
+      // milliseconds; a Server cut off from the object store gives up after
+      // VIEW_WAIT_MS, so that the tool soon tries another.
+      const double viewDeadline = std::min(deadline, started + VIEW_WAIT_MS);
+      bool fetched = false, refreshed = false;
+      while (true) {
+        version = server.definitionByHash(request.definitionHash);
+        if (!version && !request.contentHash.empty() && !fetched) {
+          fetched = true;
+          std::string reason;
+          version = co_await server.resolveVersion({request.workerId, request.versionId, request.contentHash,
+              request.definitionHash}, viewDeadline, reason);
+        }
+        waiting = !version ? "the definition" :
+            !version->secrets.empty() && server.deploymentRevision() < request.revision
+                ? "deployment revision " + std::to_string(request.revision) + " (the version's secrets)" :
+            !server.missingSecrets(*version).empty() ? "the values of the version's secrets" : "";
+        if (waiting.empty() || monotonicTimeMs() >= viewDeadline) break;
+        if (!refreshed && (version || server.deploymentRevision() < request.revision)) {
+          refreshed = true;
+          if (!version) fetched = false;
+          co_await server.refreshDesiredState().exclusiveJoin(timer.afterDelay(
+              static_cast<int64_t>(std::max(0.0, viewDeadline - monotonicTimeMs()) * 1000) * kj::MICROSECONDS));
+          continue;
+        }
+        co_await timer.afterDelay(5 * kj::MILLISECONDS);
       }
-      waiting = !version ? "the definition" :
-          !version->secrets.empty() && server.deploymentRevision() < request.revision
-              ? "deployment revision " + std::to_string(request.revision) + " (the version's secrets)" :
-          !server.missingSecrets(*version).empty() ? "the values of the version's secrets" : "";
-      if (waiting.empty() || monotonicTimeMs() >= viewDeadline) break;
-      if (!refreshed && (version || server.deploymentRevision() < request.revision)) {
-        refreshed = true;
-        if (!version) fetched = false;
-        co_await server.refreshDesiredState().exclusiveJoin(timer.afterDelay(
-            static_cast<int64_t>(std::max(0.0, viewDeadline - monotonicTimeMs()) * 1000) * kj::MICROSECONDS));
-        continue;
-      }
-      co_await timer.afterDelay(5 * kj::MILLISECONDS);
     }
     waitMs = monotonicTimeMs() - started;
     // Not getting as far as loading is this Server's condition, not a
     // verdict on the code: UNAVAILABLE, and the tool tries another member.
     if (!waiting.empty()) {
-      verdict = {"UNAVAILABLE", "", "timed out before loading: this Server does not have " + waiting};
+      verdict = {"UNAVAILABLE", "", catalog ? "cannot verify the tenant proposal before loading" :
+          "timed out before loading: this Server does not have " + waiting};
     } else if (version->workerId != request.workerId || version->versionId != request.versionId) {
       verdict = {"UNAVAILABLE", "", "the definition hash names another Worker version"};
     } else if (!version->hasCode()) {
       verdict.message = "nothing to load: the version serves static assets only";
     } else {
-      std::tie(secrets, variables) = server.trialRedactions(*version);
+      std::tie(secrets, variables) = server.trialRedactions(*version, source.get());
       const auto codeStarted = monotonicTimeMs();
-      auto unavailable = co_await server.ensureCode(*version, deadline);
+      std::string unavailable;
+      if (!source) unavailable = co_await server.ensureCode(*version, deadline);
       codeMs = monotonicTimeMs() - codeStarted;
       // A trial carries the version's secrets as a call does: they must fit in this node's secret dictionary.
-      const auto secretsRefused = unavailable.empty() ? server.admitSecrets(*version) : std::nullopt;
-      auto process = unavailable.empty() && !secretsRefused ? server.trialProcess(version->workerId) : nullptr;
+      const auto secretsRefused = unavailable.empty() ? server.admitSecrets(*version, false, source.get()) : std::nullopt;
+      std::shared_ptr<coworkerd::ProcessCall> process;
+      if (unavailable.empty() && !secretsRefused && (!placement || catalog->trialCurrent(*placement))) {
+        process = server.trialProcess(version->workerId, source.get());
+        if (!process && placement) {
+          auto startedWait = monotonicTimeMs();
+          if (co_await server.waitForTrial(*source, *placement, deadline) &&
+              monotonicTimeMs() < deadline && catalog->trialCurrent(*placement)) {
+            process = server.trialProcess(version->workerId, source.get());
+          }
+          waitMs += monotonicTimeMs() - startedWait;
+        }
+      }
       if (!unavailable.empty()) {
         verdict = {"UNAVAILABLE", "", monotonicTimeMs() >= deadline ? "timed out before loading: fetching the code" : unavailable};
       } else if (secretsRefused) {
@@ -11615,14 +11974,16 @@ private:
         generation = process->generation;
         dispatched = true;
         const auto probeStarted = monotonicTimeMs();
-        auto applied = request.limits.value_or(server.effectiveLimits(request.workerId));
+        auto applied = source ? source->bound().limits :
+            request.limits.value_or(server.effectiveLimits(request.workerId));
         if (!applied.cpuMs) applied.cpuMs = server.cpuLimitMs();
         if (!applied.memoryMiB) applied.memoryMiB = server.memoryLimitMiB();
         applied.cpuMs = std::min(applied.cpuMs, 300000u);
         std::string report, failure, notSent;
         bool timedOut = false;
         try {
-          report = co_await probe(*version, process, invocationId, deadline, request.limits ? &*request.limits : nullptr);
+          report = co_await probe(*version, process, invocationId, deadline,
+              request.limits ? &*request.limits : nullptr, source);
         } catch (const kj::Exception& error) {
           if (error.getDetail(TRIAL_NOT_SENT_DETAIL) != kj::none) notSent = "this node's secret dictionary cannot take the version's secret values now";
           else failure = error.getDescription().cStr();
@@ -11683,13 +12044,9 @@ private:
             entrypoint = out.str();
             std::string names;
             for (const auto& name : named) names += (names.empty() ? "" : ", ") + name;
-            if (kind == "class" || kind == "object" ||
-                (flag("nativeHttpValidated") &&
-                    flag("hasDefault") && flag("entrypointUsable"))) {
-              verdict.message = "the default export serves fetch (" + kind + ")";
-              // The isolate stays for the next call; the load check before it need not load again.
-              server.confirmLoaded(*process, server.loadRevision(*version), "");
-            }
+            const bool usableDefault = kind == "class" || kind == "object" ||
+                (flag("nativeHttpValidated") && flag("hasDefault") && flag("entrypointUsable"));
+            if (usableDefault) verdict.message = "the default export serves fetch (" + kind + ")";
             else if (flag("hasDefault")) verdict = {"ENTRYPOINT_MISSING", "", "the default export has no fetch handler"};
             else if (request.routed) verdict = {"ENTRYPOINT_MISSING", "", "there is no default export, and the Worker has routes"};
             else if (!named.empty()) verdict.message = "no default export; named entrypoints serve fetch: " + names;
@@ -11703,6 +12060,10 @@ private:
                     " " + (why.isString() ? why.getString().cStr() : "cannot be used")};
                 break;
               }
+            }
+            // A rejected class must not warm the check for the next call.
+            if (usableDefault && verdict.category.empty()) {
+              server.confirmLoaded(*process, server.loadRevision(*version, source.get()), "");
             }
           } else if (flag("capacityRejected")) {
             dispatched = false;
@@ -11730,8 +12091,9 @@ private:
         << ",\"entrypoint\":" << entrypoint << ",\"routed\":" << (request.routed ? "true" : "false")
         << ",\"timeoutMs\":" << request.timeoutMs << ",\"elapsedMs\":" << elapsedMs << ",\"waitMs\":" << waitMs
         << ",\"codeMs\":" << codeMs << ",\"probeMs\":" << probeMs << ",\"loadMs\":" << (loadMs < 0 ? std::string("null") : std::to_string(loadMs))
-        << ",\"requestedRevision\":\"" << request.revision << "\",\"viewRevision\":\"" << server.deploymentRevision()
-        << "\",\"startedAtUnixMs\":" << startedAtUnixMs << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << '}';
+        << ",\"requestedRevision\":\"" << request.revision << "\",\"viewRevision\":"
+        << (catalog && !source ? "null" : quoted(std::to_string(catalog ? request.revision : server.deploymentRevision())))
+        << ",\"startedAtUnixMs\":" << startedAtUnixMs << ",\"observedAtUnixMs\":" << wallTimeMsForTest() << '}';
     auto answer = out.str();
     server.recordTrial(verdict.category, dispatched, coldLoad, answer);
     // The log line names the category and the message's length, never the message.
@@ -12621,9 +12983,11 @@ public:
       HttpForwarder& forwarder,
       TrialService& trials,
       WorkerLogsEndpoint& logs,
-      const kj::HttpHeaderTable& headerTable)
+      const kj::HttpHeaderTable& headerTable, coworkerd::catalog::GatewayIngress* tenantIngress)
       : server(server), peerForwarder(peerForwarder), forwarder(forwarder), trials(trials), logs(logs),
-        headerTable(headerTable), assets(server.assetLayer(headerTable)) {}
+        headerTable(headerTable), assets(server.assetLayer(headerTable)), tenantIngress(tenantIngress) {
+    if (tenantIngress) server.useCatalogSources(*tenantIngress);
+  }
 
   kj::Promise<void> request(
       kj::HttpMethod method,
@@ -12635,6 +12999,7 @@ public:
   }
 
   bool usesNativeIngressPreparation() const override { return true; }
+  bool selectsIngressOnControl() const override { return tenantIngress != nullptr; }
 
   kj::Promise<std::optional<coworkerd::PreparedIngressResult>> prepareSelected(
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected) override {
@@ -12649,6 +13014,9 @@ public:
       std::shared_ptr<const coworkerd::SelectedIngressRequest> selected,
       coworkerd::IngressAttemptOpener* opener) {
     KJ_REQUIRE(selected != nullptr && selected->http.has_value());
+    // A catalog request carries charged metadata only. Return a definite
+    // HTTP handoff before inspecting any file deployment selection.
+    if (tenantIngress) co_return tenantIngress->prepare(*this, std::move(selected));
     // Compatibility must be decided before any live admission/preparation.
     // Default placement needs the accepting owner's per-candidate callback.
     // Compatibility without that callback must precede admission side effects.
@@ -12743,15 +13111,15 @@ private:
   // enters this coroutine and it does not open the native execution transport.
   // Re-admission after each asynchronous preparation retains the same slot.
   kj::Promise<LocalRootPreparation> prepareLocalRoot(coworkerd::DeploymentState::Selection selected,
-      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing, bool mailbox = false) {
+      double deadline, std::shared_ptr<coworkerd::RequestLease> requestLease, SharedPathTiming timing, bool mailbox = false,
+      std::shared_ptr<const WorkerSource> source = {}) {
     auto admitted = co_await server.admit(selected.version->workerId, true, deadline);
     pathMark(timing, "admission-end");
     if (admitted.refused) co_return localFailure(*admitted.refused, deadline);
     auto slot = std::move(admitted.slot);
     slot->timing = timing;
     pathMark(timing, "code-start");
-    std::string unavailable;
-    unavailable = co_await server.ensureCode(*selected.version, deadline);
+    auto unavailable = co_await server.prepareWorkerCode(*selected.version, deadline, *slot, source);
     pathMark(timing, "code-end");
     if (!unavailable.empty()) {
       server.rejectVersionUnavailable(unavailable);
@@ -12763,14 +13131,14 @@ private:
       server.observeLocalRefusal(failure, "localIngress");
       co_return localFailure(failure, deadline);
     }
-    if (auto missing = server.secretRefusal(*selected.version, true)) {
+    if (auto missing = server.secretRefusal(*selected.version, true, false, source.get())) {
       server.observeLocalRefusal(*missing, "localIngress");
       co_return LocalRootFailure{missing->status, rejectionJson(missing->code, missing->reason, deadline)};
     }
     auto current = co_await server.admit(selected.version->workerId, true,
         deadline, true, false, nullptr, slot);
     if (current.refused) co_return localFailure(*current.refused, deadline);
-    auto check = co_await server.loadCheck(selected.version, "", deadline, true);
+    auto check = co_await server.loadCheck(selected.version, "", deadline, true, {}, source);
     if (check.refusal) {
       server.observeLocalRefusal(*check.refusal, "localIngress");
       if (check.refusal->code == "LOAD_FAILED")
@@ -13170,7 +13538,7 @@ private:
       co_return co_await sendText(response, 200, "OK", server.deploymentJson(), "application/json");
     }
     if (url == TrialService::PATH) {
-      co_return co_await trials.serve(method, requestBody, response);
+      co_return co_await trials.serve(method, headers, requestBody, response);
     }
     if (WorkerLogsEndpoint::matches(url)) {
       co_return co_await logs.serve(method, url, response);
@@ -13280,39 +13648,42 @@ private:
     }
     const auto path = prepared ? prepared->path : coworkerd::ingressPath(url.cStr());
     const auto deadline = prepared && prepared->assetRouteDeadline ? *prepared->assetRouteDeadline : server.rootDeadline();
-    auto selected = prepared ? prepared->selection : server.route(host, path);
-    if (prepared) {
-      server.noteSelectedRoute(selected);
-    }
-    if (selected.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) {
-      // Nothing executed: no route, a broken route, or a Worker whose
-      // deployment state is invalid at this revision.
-      using Kind = coworkerd::DeploymentState::Selection::Kind;
-      const bool missing = selected.kind == Kind::NOT_FOUND;
-      const std::string code = missing ? "ROUTE_NOT_FOUND" : selected.kind == Kind::ROUTE_INVALID ? "ROUTE_INVALID" : "WORKER_INVALID";
-      const std::string reason = missing ? "no route matched " + host + path :
-          (selected.kind == Kind::ROUTE_INVALID ? "route " : "Worker ") +
-          (selected.kind == Kind::ROUTE_INVALID ? selected.routeKey : selected.workerId) + ": " + selected.reason;
-      auto failure = server.refusal(code, reason, missing ? 404 : 503, true);
-      server.observeLocalRefusal(failure, "localIngress");
-      co_return co_await sendText(response, failure.status, statusText(failure.status),
-          rejectionJson(code, reason, deadline), "application/json");
-    }
-    // A retained route pins a version, not permission to run a deleted Worker.
-    if (prepared) {
-      if (auto unavailable = server.selectedIngressRefusal(selected); !unavailable.first.empty()) {
-        auto failure = server.refusal(unavailable.first, unavailable.second, 503, true);
+    coworkerd::DeploymentState::Selection selected;
+    if (!tenantIngress) {
+      selected = prepared ? prepared->selection : server.route(host, path);
+      if (prepared) {
+        server.noteSelectedRoute(selected);
+      }
+      if (selected.kind != coworkerd::DeploymentState::Selection::Kind::SELECTED) {
+        // Nothing executed: no route, a broken route, or a Worker whose
+        // deployment state is invalid at this revision.
+        using Kind = coworkerd::DeploymentState::Selection::Kind;
+        const bool missing = selected.kind == Kind::NOT_FOUND;
+        const std::string code = missing ? "ROUTE_NOT_FOUND" : selected.kind == Kind::ROUTE_INVALID ? "ROUTE_INVALID" : "WORKER_INVALID";
+        const std::string reason = missing ? "no route matched " + host + path :
+            (selected.kind == Kind::ROUTE_INVALID ? "route " : "Worker ") +
+            (selected.kind == Kind::ROUTE_INVALID ? selected.routeKey : selected.workerId) + ": " + selected.reason;
+        auto failure = server.refusal(code, reason, missing ? 404 : 503, true);
+        server.observeLocalRefusal(failure, "localIngress");
+        co_return co_await sendText(response, failure.status, statusText(failure.status),
+            rejectionJson(code, reason, deadline), "application/json");
+      }
+      // A retained route pins a version, not permission to run a deleted Worker.
+      if (prepared) {
+        if (auto unavailable = server.selectedIngressRefusal(selected); !unavailable.first.empty()) {
+          auto failure = server.refusal(unavailable.first, unavailable.second, 503, true);
+          server.observeLocalRefusal(failure, "localIngress");
+          co_return co_await sendText(response, 503, "Service Unavailable",
+              rejectionJson(failure.code, failure.reason, deadline), "application/json");
+        }
+      }
+      // A tenant being deleted, or one whose record is gone: nothing of it starts here any more.
+      if (const auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selected.version->workerId)); !unavailable.empty()) {
+        auto failure = server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true);
         server.observeLocalRefusal(failure, "localIngress");
         co_return co_await sendText(response, 503, "Service Unavailable",
             rejectionJson(failure.code, failure.reason, deadline), "application/json");
       }
-    }
-    // A tenant being deleted, or one whose record is gone: nothing of it starts here any more.
-    if (const auto unavailable = server.tenantUnavailable(coworkerd::tenantOf(selected.version->workerId)); !unavailable.empty()) {
-      auto failure = server.refusal("TENANT_UNAVAILABLE", unavailable, 503, true);
-      server.observeLocalRefusal(failure, "localIngress");
-      co_return co_await sendText(response, 503, "Service Unavailable",
-          rejectionJson(failure.code, failure.reason, deadline), "application/json");
     }
     // A burst of cold headers must not run every preparation chain before an
     // established Worker's ready I/O. Admission remains per request.
@@ -13329,14 +13700,24 @@ private:
       server.observeLocalRefusal(refused, "localIngress");
       co_return co_await sendText(response, 503, "Service Unavailable", refusalBody(refused, deadline), "application/json");
     }
-    auto coldRoute = server.beginThreadedColdRoute(*selected.version);
+    std::optional<coworkerd::catalog::AdmittedIngress> admission;
+    std::shared_ptr<const WorkerSource> source;
+    if (tenantIngress) {
+      // Retain both immutable views and their placement pins. The catalog
+      // has already answered any asset request before returning a Worker.
+      admission = co_await tenantIngress->accept(method, url, headers, response, deadline);
+      if (!admission) co_return;
+      source = admission->takeSource();
+      selected = std::move(admission->selection);
+    }
+    auto coldRoute = server.beginThreadedColdRoute(*selected.version, source.get());
     KJ_DEFER(server.endThreadedColdRoute(coldRoute));
     if (!coldRoute.empty()) {
       pathMark(timing, "cold-yield-start");
       co_await coworkerd::yieldForIngress(server.clock());
       pathMark(timing, "cold-yield-end");
     }
-    if (selected.version->assets && (!prepared || !prepared->assetRouteDeadline) &&
+    if (!tenantIngress && selected.version->assets && (!prepared || !prepared->assetRouteDeadline) &&
         co_await assets.serve(*selected.version, coworkerd::AssetLayer::Source::INGRESS, method, path, headers,
             response, deadline)) co_return;
     if (timing) timing->target = selected.version->key();
@@ -13374,6 +13755,7 @@ private:
     });
     if (server.placementConfig().ingressPlacement && !server.placementConfig().hasPlacement(selected.version->workerId)) {
       auto allocation = server.allocateRoot(selected.pins, deadline);
+      allocation.workerSource = source;
       allocation.webSocketUpgrade = upgrade;
       allocation.requestLease = requestLease;
       allocation.timing = timing;
@@ -13382,6 +13764,7 @@ private:
       bool proxy = false;
       std::string placedOn;
       auto dispatcher = co_await peerForwarder.place(selected.version, allocation, &proxy, &placedOn);
+      if (admission) admission->placement.reset();
       if (webSocket) { webSocket->forwarded = proxy; webSocket->executingNodeId = placedOn; }
       if (proxy) server.proxyIngress(true);
       auto proxySlot = kj::defer([&] { if (proxy) server.proxyIngress(false); });
@@ -13390,7 +13773,8 @@ private:
           timing, selected.version->key(),
           std::move(webSocket));
     }
-    auto preparedLocal = co_await prepareLocalRoot(std::move(selected), deadline, requestLease, timing);
+    auto preparedLocal = co_await prepareLocalRoot(std::move(selected), deadline, requestLease, timing, false, source);
+    if (admission) admission->placement.reset();
     if (preparedLocal.is<LocalRootFailure>()) {
       auto& failure = preparedLocal.get<LocalRootFailure>();
       co_return co_await sendText(response, failure.status, statusText(failure.status),
@@ -13443,6 +13827,7 @@ private:
   WorkerLogsEndpoint& logs;
   const kj::HttpHeaderTable& headerTable;
   coworkerd::AssetLayer assets;
+  coworkerd::catalog::GatewayIngress* const tenantIngress;
 };
 
 template <typename T>
@@ -14639,6 +15024,8 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
   auto b = [](bool value) { return value ? "true" : "false"; };
   const auto& m = c.membership;
   const auto& d = c.desiredState;
+  const auto retentionHours = m.backend == "objectStore"
+      ? coworkerd::state::effectiveUsageRetentionHours(c.usage.retentionHours) : c.usage.retentionHours;
   const auto& o = d.objectStore;
   const auto& p = c.processPool;
   const std::string credentials = !c.storageCredentialsFile.empty() ? "file" : !o.accessKey.empty() ? "inline"
@@ -14696,7 +15083,7 @@ std::string configurationJson(const Launch& launch, const ServerConfig& c, const
       << "},\"logs\":{\"tenantBufferBytes\":" << c.logs.tenantBufferBytes << ",\"totalBufferBytes\":" << c.logs.totalBufferBytes
       << ",\"linesPerSecond\":" << c.logs.linesPerSecond << ",\"maxLineBytes\":" << c.logs.maxLineBytes
       << ",\"workerdLogMaxBytes\":" << c.logs.sinkMaxBytes << ",\"workerdLogFiles\":" << c.logs.sinkFiles
-      << "},\"usage\":{\"flushIntervalMs\":" << c.usage.flushIntervalMs << ",\"retentionHours\":" << c.usage.retentionHours
+      << "},\"usage\":{\"flushIntervalMs\":" << c.usage.flushIntervalMs << ",\"retentionHours\":" << retentionHours
       << ",\"sampleIntervalMs\":" << c.usage.sampleIntervalMs
       << "},\"management\":{\"token\":" << q(c.managementToken.empty() ? "unset" : "set")
       << "},\"egress\":{\"mode\":" << q(c.egress.mode) << ",\"defaultPolicy\":" << q(c.egress.defaultPolicy) << ",\"publicPorts\":["
@@ -14729,6 +15116,21 @@ unsigned nodeForwardingLoopCount() {
   if (configured != UINT64_MAX) return configured;
   return std::min(coworkerd::availableProcessCpus(), coworkerd::MAX_NODE_FORWARDING_LOOPS);
 }
+
+// Forwarding loops delegate selection to CONTROL. No second route or
+// binding cache lives outside TenantCatalog and NamespaceDispatch. They
+// invalidate their own hits, misses and pending reads before delivery
+// returns. Also close socket sessions for a revoked namespace.
+class CatalogNotices final: public coworkerd::catalog::DeploymentInvalidation {
+public:
+  bool gap() noexcept override { return true; }
+  bool hostname(const std::string&) noexcept override { return true; }
+  bool binding(const std::string&) noexcept override { return true; }
+  void release(const std::string& id) noexcept override {
+    if (server) server->webSockets().goAwayNamespaces({id});
+  }
+  ServerCore* server = nullptr;
+};
 
 int run(Launch launch) {
   KJ_REQUIRE(shutdownSignals != nullptr);
@@ -14811,32 +15213,23 @@ int run(Launch launch) {
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
       io.provider->getNetwork(), timer, *headerTable, serverConfig.desiredState.objectStore);
-  auto desiredState = coworkerd::newDesiredState(serverConfig.desiredState, manifestPath,
-      io.provider->getNetwork(), timer, *headerTable, serverConfig.processPool.threadedDurableTestStorage);
   const auto stackDirectory = launch.stackDirectory;
   coworkerd::checkRootStorageFormat(stackDirectory, true);
   // The suspects ride the membership (its objects beside the heartbeat; adopted in its listing cycle).
   coworkerd::Suspects suspects(membership.get(), serverConfig.serverId, serverConfig.suspectBaseMs,
       serverConfig.suspectMaxMs, timer, serverConfig.suspectProbation && serverConfig.processPool.quarantineProcesses > 0);
-  // The tenants' records: deletion, log quotas (handed to the log drainer), default limits -- from the desired state's
-  // manifests, at every revision it applies.
   coworkerd::TenantView tenantView;
-  desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
-      uint64_t revision, bool known) {
-    tenantView.update(records, revision, known);
-    return tenantView.ingressView();
-  });
   struct QuotaTasks final: kj::TaskSet::ErrorHandler {
     void taskFailed(kj::Exception&& error) override {
       std::cerr << "[tenant] log quota not handed to the drainer: " << error.getDescription().cStr() << std::endl;
     }
   } quotaErrors;
   kj::TaskSet quotaTasks(quotaErrors);
-  tenantView.onQuota([&](const std::string& tenant, uint64_t lines, uint64_t bytes) {
+  auto enqueueQuota = [&](const std::string& tenant, uint64_t lines, uint64_t bytes) {
     quotaTasks.add(coworkerd::WorkerdOutput::tenantQuota(*io.lowLevelProvider, tenant, lines, bytes).then([tenant](std::string answer) {
       std::cout << "[tenant] {\"event\":\"log-quota\",\"tenant\":\"" << tenant << "\",\"drainer\":" << answer << "}" << std::endl;
     }));
-  });
+  };
   serverConfig.processPool.heatIdleMs = serverConfig.idleMs;
   coworkerd::MemoryWatermark memory(serverConfig.memoryBudgetBytes,
       coworkerd::daemonMemorySamplePathForTest());
@@ -14892,13 +15285,22 @@ int run(Launch launch) {
   std::vector<std::string> ownEndpoints = {launch.listenAddress, serverConfig.peerListenAddress,
       serverConfig.membership.advertisedAddress, serverConfig.desiredState.objectStore.endpoint};
   for (const auto& [peerId, address] : serverConfig.peers) ownEndpoints.push_back(address);
-  // Each tenant's usage here: one object per hour below this node's own prefix, written with the membership's identity
-  // (a node without the object store membership only counts).
-  coworkerd::TenantUsage tenantUsage(serverConfig.usage, serverConfig.serverId,
-      serverConfig.membership.backend == "objectStore" ? std::optional(serverConfig.desiredState.objectStore) : std::nullopt,
-      io.provider->getNetwork(),
-      timer, {[&runtime]() { return runtime.takeCpuUsage(); }, [&runtime]() { return runtime.residentIsolatesByTenant(); },
-      [&io]() { return coworkerd::WorkerdOutput::tenantLines(*io.lowLevelProvider); }});
+  namespace catalog = coworkerd::catalog;
+  using Deployment = catalog::NodeDeployment<coworkerd::ObjectStore>;
+  std::optional<coworkerd::ObjectStore> objects;
+  std::optional<catalog::NodeBinding<coworkerd::ObjectStore>> binding;
+  // The catalog and durable dispatch must observe the very same
+  // namespace deletions until both the log and the catalog stop.
+  auto revocations = std::make_shared<coworkerd::data::NamespaceRevocations>();
+  CatalogNotices notices;
+  std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
+  coworkerd::UsageSources sources{[&runtime]() { return runtime.takeCpuUsage(); },
+      [&runtime]() { return runtime.residentIsolatesByTenant(); },
+      [&io]() { return coworkerd::WorkerdOutput::tenantLines(*io.lowLevelProvider); }};
+  catalog::UsageDriver tenantUsage(serverConfig.membership, serverConfig.usage, std::move(sources),
+      timer, []() { return wallTimeMsForTest(); });
+  kj::Own<coworkerd::DesiredState> desiredState;
+  Deployment* deployment = nullptr;
   bool shuttingDown = false;
   int exitCode = 0;
   std::optional<coworkerd::ObjectStore> rootStore;
@@ -14906,9 +15308,36 @@ int run(Launch launch) {
   auto shutdown = shutdownSignals->next(io.unixEventPort)
       .then([&shuttingDown](int signal) { shuttingDown = true; return signal; }).fork();
   try {
+    const auto& settings = serverConfig.desiredState;
+    if (settings.backend == "objectStore" || serverConfig.membership.backend == "objectStore") {
+      objects.emplace(settings.objectStore, io.provider->getNetwork(), timer);
+      binding.emplace(*objects, serverConfig.serverId, stackDirectory);
+      binding->bind(timer, settings.retryMs, settings.startupTimeoutMs)
+          .exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
+      if (shuttingDown) return 0;
+    }
+    if (settings.backend == "objectStore") {
+      auto state = kj::heap<Deployment>(*binding, settings, timer, catalog::defaultCatalogLimits(60000),
+          "*", *revocations, notices, tenantUsage, [&](std::vector<catalog::RuntimeTicket>) {
+        // The consumers installed the new immutable inputs synchronously.
+        // Queue a summary write without calling back into the catalog.
+        if (summaryPublisher) summaryPublisher->notify();
+      }, catalog::ConsoleQuotas{serverConfig.logs.totalBufferBytes, enqueueQuota});
+      deployment = state.get();
+      desiredState = kj::mv(state);
+    } else {
+      desiredState = coworkerd::newDesiredState(settings, manifestPath,
+          io.provider->getNetwork(), timer, *headerTable, serverConfig.processPool.threadedDurableTestStorage);
+      tenantView.onQuota(enqueueQuota);
+      desiredState->onTenants([&tenantView](const std::map<std::string, std::optional<coworkerd::TenantRecord>>& records,
+          uint64_t revision, bool known) {
+        tenantView.update(records, revision, known);
+        return tenantView.ingressView();
+      });
+    }
     desiredState->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
-    if (!shuttingDown && (serverConfig.desiredState.backend == "objectStore" ||
-        (serverConfig.membership.backend == "objectStore" && runtime.durableProcesses() > 0))) {
+    if (!shuttingDown && !deployment && serverConfig.membership.backend == "objectStore" &&
+        runtime.durableProcesses() > 0) {
       rootStore.emplace(serverConfig.desiredState.objectStore, io.provider->getNetwork(), timer);
       auto marker = desiredState->startupRootFormat();
       // File-backed deployment may still use store-backed shard ownership.
@@ -14922,15 +15351,21 @@ int run(Launch launch) {
     }
     if (shuttingDown) return 0;
     membership->start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
-    tenantUsage.start().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
     if (shuttingDown) {
       membership->stop().wait(waitScope);
       return 0;
     }
+  std::unique_ptr<catalog::GatewayIngress> tenantIngress;
   ServerCore server(
       *desiredState, runtime, memory, leaseConfig, std::move(serverConfig), *membership, httpOverCapnpFactory, *headerTable,
       timer);
-  server.setTenancy(&tenantView, &tenantUsage);
+  server.setTenancy(deployment ? nullptr : &tenantView, &tenantUsage);
+  notices.server = &server;
+  KJ_DEFER(notices.server = nullptr);
+  if (deployment) {
+    tenantIngress.reset(new catalog::HttpIngress<coworkerd::ObjectStore>(deployment->ingress(
+        {runtime.cpuLimitMs(), runtime.memoryLimitMiB()}, server.assetStatistics(), *headerTable)));
+  }
   server.addStateSection("host", [&hostCheck]() { return hostCheck.json(); });
   // The limits each Worker names: the pool reads the limit rows its processes write against them, and
   // sizes a new generation's WebAssembly memory cap by the largest of them.
@@ -14966,15 +15401,15 @@ int run(Launch launch) {
        }},
       // The log's own sessions with its peers, on its loop (node/durable-log-peers.h).
       {&peerAuth, peerCapabilities, runtime.invocationSocketBudget()});
-  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
-      std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
-    logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
-  });
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).
   coworkerd::AlarmSchedule alarmSchedule({server.placementConfig().serverId, launch.stackDirectory,
       server.placementConfig().durableLog, logPort.enabled()}, server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
       {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
+  shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
+      std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
+    logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
+  });
   logPort.listen({
       .leaseEnded = [&membership](uint64_t epoch) { membership->leaseEnded(epoch); },
       .shardLost = [&shards](const std::string& namespaceId, uint32_t shard, uint64_t through) {
@@ -15069,7 +15504,7 @@ int run(Launch launch) {
     published = current;
     return current;
   };
-  publishCatalog();
+  if (!deployment) publishCatalog();
   server.addStateSection("durableShards", [&shards]() { return shards.json(); });
   server.addStateSection("durableLog", [&logPort, &alarmSchedule]() { return logPort.stateJson(alarmSchedule.json()); });
   // Control-plane addresses read alongside members/ in the object store, beside the members' and this node's own.
@@ -15094,10 +15529,10 @@ int run(Launch launch) {
         } else if (context.attachment) {
           route.policyWorker = context.attachment->config.worker;
           route.attachmentRevision = context.attachment->revision;
-          route.policy = [&server, &httpOverCapnpFactory, invocation, attachment = context.attachment](
+          route.policy = [&server, &httpOverCapnpFactory, invocation, context](
               std::shared_ptr<coworkerd::OutboundEgressOperation> operation, double deadline,
               const coworkerd::EgressCharge& charged) -> coworkerd::EgressPolicyDispatch {
-            auto selected = server.allocateOutbound(invocation, attachment, std::move(operation), deadline, charged);
+            auto selected = server.allocateOutbound(invocation, context, std::move(operation), deadline, charged);
             auto version = selected.version->versionId;
             return {kj::heap<OutboundPolicyHttpService>(server, httpOverCapnpFactory, std::move(selected)), std::move(version)};
           };
@@ -15129,21 +15564,22 @@ int run(Launch launch) {
         });
     co_return co_await kj::mv(sample);
   });
-  // The object store as this node uses it: the membership's measurements, and the tenant index's revision it has applied
-  // (what a deployment waits for: cowctl, /v1/nodes).
+  // The legacy index has no equivalent in a tenant-scoped catalog.
   if (membership->view().backend == "objectStore" || server.placementConfig().desiredState.backend == "objectStore") {
-    server.addStateSection("storage", [&membership, &desiredState, objectState = server.placementConfig().desiredState.backend == "objectStore"]() {
+    server.addStateSection("storage", [&membership, &desiredState, &server,
+        objectState = server.placementConfig().desiredState.backend == "objectStore"]() {
       std::string out = membership->view().backend == "objectStore" ? membership->view().storageJson() : std::string("{}");
       if (!objectState) return out;
       out.pop_back();
-      return out + (out.size() > 1 ? "," : "") + "\"appliedTenantsRevision\":\"" + std::to_string(desiredState->state().revision()) + "\"}";
+      return out + (out.size() > 1 ? "," : "") + "\"appliedTenantsRevision\":" +
+          (server.catalogIngress() ? "null" : "\"" + std::to_string(desiredState->state().revision()) + "\"") + "}";
     });
   }
   // Inbound WebSocket connections: a retiring process generation's go away (1001) at the rotation's switch.
   runtime.setRetiring([&server](const std::string& processId, uint64_t generation) {
     return server.webSockets().goAwayGeneration(processId, generation, "rotation");
   });
-  runtime.setRootMaintenance([&server, &logPort, &publishCatalog]() -> kj::Promise<void> {
+  if (!deployment) runtime.setRootMaintenance([&server, &logPort, &publishCatalog]() -> kj::Promise<void> {
     const auto pending = server.rootMaintenanceRequest();
     if (!pending || pending->empty()) co_return;
     // The answer relies on the log refusing every further open of these: it holds for the catalog that the log had.
@@ -15185,13 +15621,14 @@ int run(Launch launch) {
   HttpForwarder forwarder(server, peerForwarder, httpOverCapnpFactory);
   TrialService trials(server, timer, httpOverCapnpFactory, *headerTable);
   WorkerLogsEndpoint workerLogs(server.placementConfig().serverId, *io.lowLevelProvider, timer, *headerTable);
-  GatewayService gateway(server, peerForwarder, forwarder, trials, workerLogs, *headerTable);
+  GatewayService gateway(server, peerForwarder, forwarder, trials, workerLogs, *headerTable, tenantIngress.get());
   BindingRpcService bindingRpc(
       server, peerForwarder, durable, httpOverCapnpFactory, *headerTable);
   PeerRpcService peerRpc(
       server, peerForwarder, durable, logPort, httpOverCapnpFactory, *headerTable,
-      [&trials](kj::HttpMethod method, kj::AsyncInputStream& body, kj::HttpService::Response& response) {
-        return trials.serve(method, body, response);
+      [&trials](kj::HttpMethod method, const kj::HttpHeaders& headers, kj::AsyncInputStream& body,
+          kj::HttpService::Response& response) {
+        return trials.serve(method, headers, body, response);
       },
       workerLogs, [&server, &peerForwarder]() { return server.stateJson(peerForwarder.stateJson(), peerForwarder.avoidanceJson(), peerForwarder.connectBudgetJson()); },
       peerAuth, inboundBudget);
@@ -15246,9 +15683,10 @@ int run(Launch launch) {
   // Another process holds this node's id: it writes the node's usage objects from now on, this one none (not even the
   // drain's last flush), then this one drains and exits.
   membership->onIdentityTaken([&drain, &tenantUsage](std::string reason) {
-    tenantUsage.stop("another process holds this node's id");
+    tenantUsage.stop();
     drain.identityTaken(std::move(reason));
   });
+  KJ_DEFER(membership->onIdentityTaken({}));
 
   if (rootGuard) {
     rootGuard->onFence = [&drain](std::string reason) { drain.rootFormatChanged(std::move(reason)); };
@@ -15256,24 +15694,41 @@ int run(Launch launch) {
     logPort.guardRoot(rootGuard->accepted());
   }
 
-  std::optional<coworkerd::NodeSummaryPublisher> summaryPublisher;
-  desiredState->onApplied([&publishCatalog, &summaryPublisher]() {
+  if (!deployment) desiredState->onApplied([&publishCatalog, &summaryPublisher]() {
     publishCatalog();
     if (summaryPublisher) summaryPublisher->notify();
   });
-  KJ_DEFER(desiredState->onApplied({}));
-  // The log works with a copy of the member table. Its records carry the node's epoch, so it follows a re-registration.
-  membership->onMembers([&logPort, &membership]() { logPort.setMembers(membership->view()); });
+  KJ_DEFER(if (!deployment) desiredState->onApplied({}));
+  // Follow membership on CONTROL before publishing to the log loop.
+  // Keep the subscription inside both the log and the catalog lifetime.
+  kj::Own<void> subscription;
+  if (deployment && membership->view().backend == "objectStore") {
+    auto follow = deployment->follow(*membership, [&logPort](const auto& view) { logPort.setMembers(view); });
+    subscription = kj::heap<decltype(follow)>(kj::mv(follow));
+  } else {
+    membership->onMembers([&logPort, &membership]() { logPort.setMembers(membership->view()); });
+  }
   const auto nodeEpoch = [&membership]() { return std::strtoull(membership->view().epoch.c_str(), nullptr, 10); };
   membership->onEpochChange([&logPort, &summaryPublisher, nodeEpoch]() {
     logPort.setNodeEpoch(nodeEpoch());
     if (summaryPublisher) summaryPublisher->notify();
   });
   membership->dependsOnLoop("durable log", [&logPort]() { return logPort.silentMs(); });
-  KJ_DEFER(membership->onMembers({}); membership->onEpochChange({}); membership->dependsOnLoop({}, {}));
+  KJ_DEFER({
+    if (!subscription.get()) membership->onMembers({});
+    membership->onEpochChange({});
+    membership->dependsOnLoop({}, {});
+  });
   // This machine's Durable Object files are judged and this node's own log read before anything is served.
   logPort.start(nodeEpoch(), purposeRouter).wait(waitScope);
 
+  // The publisher borrows the server. Detach its producers and destroy
+  // its hooks while that server still exists, including on startup failure.
+  KJ_DEFER(if (summaryPublisher) {
+    runtime.onSummaryChange({});
+    server.onSummaryChange({});
+    summaryPublisher.reset();
+  });
   if (membership->view().backend == "objectStore") {
     coworkerd::NodeSummaryPublisherHooks hooks{
         []() { return monotonicTimeMs(); },
@@ -15295,11 +15750,6 @@ int run(Launch launch) {
     // Publish an initial summary before printing ready so newly started nodes already appear reachable in /v1/status.
     try { summaryPublisher->publishOnce().wait(waitScope); } catch (...) {}
   }
-  KJ_DEFER(if (summaryPublisher) {
-    runtime.onSummaryChange({});
-    server.onSummaryChange({});
-  });
-
   purposeRouter->setOwner(coworkerd::PEER_PURPOSE_CONTROL, controlInbox);
   coworkerd::ForwardingPeerConfig peerConfig;
   peerConfig.memberDirectory = &membership->memberDirectoryPublication();
@@ -15383,6 +15833,7 @@ int run(Launch launch) {
     membership->stop().wait(waitScope);
     throw;
   }
+  if (deployment) deployment->catalog().drain().wait(waitScope);
   membership->stop().wait(waitScope);
   return exitCode;
 }
@@ -15391,7 +15842,7 @@ int run(Launch launch) {
 // starts with -- the configuration itself, the object store (with this node's identity), the
 // desired state there (the cluster's marker, the secrets key) and the sandbox's prerequisites: the process pool's startup check, which runs the
 // launcher's --check when the sandbox is on (it prints its own [sandbox] line). One [check] line per check, then the
-// result; exits 0 when this node would start, 1 otherwise. It changes nothing: the startup check runs in a
+// result. Only the membership probe writes to the bucket. The startup check runs in a
 // temporary directory, not in the node's stack. `coworkerd check storage ENDPOINT BUCKET` is the object store's own
 // self-check.
 int runSelfCheck(const std::vector<std::string>& args) {
@@ -15460,18 +15911,9 @@ int runSelfCheck(const std::vector<std::string>& args) {
     report("peer-auth", false, ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
   }
   const auto& store = c.desiredState.objectStore;
-  try {
-    coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
-    // An object that does not exist: the store answers, and accepts this node's identity, without a write.
-    const bool found = storage.exists("bundles/" + std::string(64, '0')).wait(io.waitScope);
-    report("storage", true, ",\"backend\":\"" + jsonEscape(store.backend) + "\",\"endpoint\":\"" + jsonEscape(store.endpoint) +
-        "\",\"bucket\":\"" + jsonEscape(store.bucket) + "\",\"probeFound\":" + (found ? "true" : "false"));
-  } catch (const kj::Exception& error) {
-    report("storage", false, ",\"backend\":\"" + jsonEscape(store.backend) + "\",\"endpoint\":\"" + jsonEscape(store.endpoint) +
-        "\",\"bucket\":\"" + jsonEscape(store.bucket) + "\",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
-  }
-  // The desired state on the object store: the secrets key opens (its file, its format), the bucket holds the cluster's
-  // marker (without it the node refuses to start), and the tenant index's hint reads.
+  // Use the node reader's format and features, but leave a fresh directory
+  // unbound. Never probe under a different cluster id later in this check.
+  std::optional<coworkerd::state::Bucket> bucket;
   {
     const auto& d = c.desiredState;
     std::string fields = ",\"backend\":\"" + jsonEscape(d.backend) + "\",\"pollIntervalMs\":" + std::to_string(d.pollIntervalMs) +
@@ -15480,23 +15922,27 @@ int runSelfCheck(const std::vector<std::string>& args) {
       auto key = coworkerd::SecretsKey::load(d.secretsKeyFile);
       fields += ",\"secretsKey\":\"" + key.fingerprint() + "\"";
       coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
-      const auto marker = storage.get(coworkerd::CLUSTER_FORMAT_KEY).wait(io.waitScope);
-      KJ_REQUIRE(marker.status == 200 || marker.status == 404, "object store read failed", marker.status);
-      const auto rootFormat = storage.get(coworkerd::DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-      KJ_REQUIRE(rootFormat.status == 200 || rootFormat.status == 404, "object store read failed", rootFormat.status);
-      const bool rootFormatOk = rootFormat.status == 200 && rootFormat.bytes == coworkerd::DO_ROOT_FORMAT_BYTES;
+      auto inspected = coworkerd::state::integration::inspectNodeBucket(
+          storage, c.serverId, launch->stackDirectory).wait(io.waitScope);
       coworkerd::checkRootStorageFormat(launch->stackDirectory, false);
-      auto hint = coworkerd::readHintRevision(storage, coworkerd::indexHintKey(coworkerd::TENANT_INDEX_PREFIX)).wait(io.waitScope);
-      fields += std::string(",\"clusterFormat\":") + (marker.status == 200 ? "true" : "false") + ",\"tenantsRevision\":" +
-          (hint ? "\"" + std::to_string(*hint) + "\"" : std::string("null"));
-      if (marker.status != 200)
-        fields += ",\"reason\":\"the bucket holds no cluster/format/1 (the cluster's init writes it): the node would not start\"";
-      else if (!rootFormatOk)
-        fields += ",\"reason\":\"the bucket has no compatible cluster/format/do-root-1; run coworkerd-apiserver tool init\"";
-      report("desiredState", marker.status == 200 && rootFormatOk, fields);
+      bucket = std::move(inspected);
+      report("desiredState", true, fields + ",\"clusterFormat\":true");
     } catch (const kj::Exception& error) {
       report("desiredState", false, fields + ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
     }
+  }
+  try {
+    KJ_REQUIRE(bucket.has_value(), "no checked node bucket");
+    coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
+    // An object that does not exist: the store answers, and accepts this node's identity, without a write.
+    auto name = coworkerd::state::key(coworkerd::state::CodeKey{
+        coworkerd::DEFAULT_TENANT, coworkerd::state::CodeKey::MODULE, std::string(64, '0')});
+    const bool found = storage.exists(std::move(name)).wait(io.waitScope);
+    report("storage", true, ",\"backend\":\"" + jsonEscape(store.backend) + "\",\"endpoint\":\"" + jsonEscape(store.endpoint) +
+        "\",\"bucket\":\"" + jsonEscape(store.bucket) + "\",\"probeFound\":" + (found ? "true" : "false"));
+  } catch (const kj::Exception& error) {
+    report("storage", false, ",\"backend\":\"" + jsonEscape(store.backend) + "\",\"endpoint\":\"" + jsonEscape(store.endpoint) +
+        "\",\"bucket\":\"" + jsonEscape(store.bucket) + "\",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
   }
   // The membership's backend; on the object store also what the node's start needs: a listing of members/ (List)
   // whose Date header is near this machine's clock, and a write and removal below the node's own prefix.
@@ -15510,6 +15956,11 @@ int runSelfCheck(const std::vector<std::string>& args) {
           std::to_string(m.listIntervalMs) + ",\"livenessGraceMs\":" + std::to_string(m.livenessGraceMs) +
           ",\"clockSkewToleranceMs\":" + std::to_string(m.clockSkewToleranceMs) + ",\"createSettleMs\":" + std::to_string(m.createSettleMs);
       coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
+      KJ_REQUIRE(bucket.has_value(), "no checked node bucket");
+      auto recheck = [&] {
+        coworkerd::state::integration::inspectNodeBucket(
+            storage, c.serverId, launch->stackDirectory, bucket).wait(io.waitScope);
+      };
       coworkerd::ClockSample sample;
       sample.sentUnixMs = coworkerd::realClockUnixMs();
       auto listing = storage.list(coworkerd::MEMBERS_PREFIX).wait(io.waitScope);
@@ -15517,10 +15968,14 @@ int runSelfCheck(const std::vector<std::string>& args) {
       sample.dateUnixMs = listing.dateUnixMs;
       const auto clock = coworkerd::checkClock(sample, m.clockSkewToleranceMs);
       const auto live = coworkerd::liveMembers(coworkerd::readMemberListing(listing), m.ttlSeconds, m.livenessGraceMs);
-      const auto key = coworkerd::memberProbePrefix(c.serverId) + "check-" + std::to_string(sample.sentUnixMs) + "-" +
-          std::to_string(getpid());
-      const auto created = storage.create(key, "coworkerd check --config\n").wait(io.waitScope);
-      storage.remove(key).wait(io.waitScope);
+      const auto key = coworkerd::state::key(coworkerd::state::ProbeKey{c.serverId,
+          coworkerd::state::ProbeKey::MEMBER, "check-" + std::to_string(sample.sentUnixMs) + "-" + std::to_string(getpid())});
+      recheck();
+      const auto created = storage.createOnce(key, "coworkerd check --config\n").wait(io.waitScope);
+      if (created.created) {
+        recheck();
+        storage.remove(key).wait(io.waitScope);
+      }
       const bool clockOk = clock.readable && !clock.exceeds;
       fields += ",\"liveMembers\":" + std::to_string(live.size()) + ",\"dateHeader\":" + (clock.readable ? "true" : "false") +
           ",\"clockSkewMs\":" + std::to_string(clock.skewMs) + ",\"ownPrefixWritable\":" + (created.created ? "true" : "false");

@@ -129,6 +129,9 @@ public:
   // identity included. Check the actual stored bytes after an ambiguous PUT.
   // The default uses the same complete manifest and typed quota errors as the tool.
   virtual std::string encode(const state::Manifest&, state::ManifestLimits) const;
+  // A storage failure without isWriteOutcomeUnknown means this call
+  // could not commit. Mark ambiguous dispatches, including a lost reply.
+  // Such a failure on a retry cannot settle an earlier dispatch.
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
 };
@@ -225,6 +228,20 @@ public:
   kj::Promise<TenantPage> list(std::string continuation, uint32_t limit);
 
 private:
+  // A live restore receipt can outlast the writer that committed it.
+  // Publish it through this writer's sequence without another edit.
+  friend class BucketRestore;
+  template <typename> friend class BucketNamespaces;
+  kj::Promise<void> publishReceipt(const state::Manifest&, state::Change&, state::ChangeKey&);
+  // §6.2 is also called from the ordinary writer's repair pass. Only
+  // its exact pair operation may bypass that pass, never a general Edit.
+  template <typename> friend class BucketClaims;
+  struct PairChange {
+    std::optional<state::Claim> before, after;
+  };
+  kj::Promise<std::variant<bool, LateRevision>> changePair(
+      const PairChange&, std::optional<Publication>& attempt);
+  state::ChangeStore& claimLog(TenantStorage&, state::ClaimStore&) const;
   struct State;
   std::unique_ptr<State> state;
 };

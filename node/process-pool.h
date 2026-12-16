@@ -117,7 +117,7 @@ public:
   // The pool keeps the admission of a durable request until its open has a receipt. An admission ends with calls into
   // the node's server and its log, so whoever destroys those before the pool drops what is left first.
   void dropPendingAdmissions();
-  bool available(const std::string& worker);
+  bool available(const std::string& worker, uint32_t memoryMiB = 0);
   bool quarantined(const std::string& worker) const;
   // Ready to take work: every ordinary process (a quarantine shard's state does not decide it).
   bool ready() const;
@@ -146,21 +146,32 @@ public:
   // The limits in force for one Worker here: what it names, else this node's own.
   WorkerLimits effectiveLimits(const std::string& workerId, bool durable = false) const;
   bool hot(const std::string& worker, const std::string& hash, uint32_t idleMs) const;
-  std::shared_ptr<ProcessCall> select(const std::string& worker);
+  // Pass the selected Worker's effective memory requirement. Zero adds
+  // no minimum. Only consider a generation with a covering fixed Wasm
+  // cap, applying the same sandbox ceiling as at spawn.
+  bool covers(const ProcessCall& call, uint32_t memoryMiB) const;
+  // Only after normal admission. A trial keeps its private proposal alive
+  // and supplies a fresh next cap (or nullopt on invalidation) until return
+  // or cancellation. Always select again after waiting.
+  using TrialCap = std::function<std::optional<uint32_t>(uint32_t nodeMiB, uint32_t sandboxMiB)>;
+  kj::Promise<bool> waitForMemory(std::string worker, uint32_t memoryMiB, double deadline,
+      std::string durableKey = {}, TrialCap trial = {});
+  std::shared_ptr<ProcessCall> select(const std::string& worker, uint32_t memoryMiB = 0);
   std::shared_ptr<InvocationSocketBudget> invocationSocketBudget() const;
   std::shared_ptr<NativeExecutionByteBudget> invocationMemoryBudget() const;
   // Scheduling hint only: no refresh, process admission, or dispatch commitment.
-  std::optional<std::pair<std::string, uint64_t>> threadedGenerationHint(const std::string& worker) const;
+  std::optional<std::pair<std::string, uint64_t>> threadedGenerationHint(
+      const std::string& worker, uint32_t memoryMiB = 0) const;
   // A trial load's process: a quarantine process, the tenant's shard.
-  std::shared_ptr<ProcessCall> selectTrial(const std::string& worker);
+  std::shared_ptr<ProcessCall> selectTrial(const std::string& worker, uint32_t memoryMiB = 0);
   // Durable Objects: the durable process of an object (by its key, <namespace id>/<object id>: the same one while the
   // durable slots are), whether it takes a call now, and a call on it.
   uint32_t durableProcesses() const;
   std::string durableProcessFor(const std::string& objectKey) const;
   bool durableCloseRecoveryPending(const std::string& objectKey) const;
-  bool durableAvailable(const std::string& objectKey);
-  std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey);
-  std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired);
+  bool durableAvailable(const std::string& objectKey, uint32_t memoryMiB = 0);
+  std::shared_ptr<ProcessCall> selectDurable(const std::string& objectKey, uint32_t memoryMiB = 0);
+  std::shared_ptr<ProcessCall> selectReplacement(const ProcessCall& retired, uint32_t memoryMiB = 0);
   // Whether the generation that was selected for this call is still the one that takes calls.
   bool takesCalls(const ProcessCall& call);
   // The calls in flight on the durable processes (every live generation).
@@ -321,7 +332,8 @@ private:
       kj::Maybe<capnp::Capability::Client> budgetLifetime, bool threadedSql,
       std::shared_ptr<RequestLease> requestLease, std::shared_ptr<void> pendingDurableAdmission);
 
-  std::shared_ptr<ProcessGeneration> ordinaryProcess(const std::string& worker, bool quarantine) const;
+  std::shared_ptr<ProcessGeneration> ordinaryProcess(
+      const std::string& worker, bool quarantine, uint32_t memoryMiB) const;
   std::shared_ptr<ProcessCall> admitDurableAttempt(std::shared_ptr<ProcessGeneration> process);
   class Impl;
   std::unique_ptr<Impl> impl;

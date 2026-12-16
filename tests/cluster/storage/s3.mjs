@@ -79,13 +79,13 @@ async function verify(host, prefix, winners, credential) {
 
 async function checkIdentities(hosts, backend, deploy, denials) {
   const prefix = 'check/storage-acceptance/';
-  const bundle = 'bundles/' + hash('storage-acceptance');
+  const moduleKey = 'tenants/default/modules/' + hash('storage-acceptance');
   const seeded = 'protected storage acceptance value';
   const deniedDeletes = new Set();
   const forbiddenWrites = (node, peer) => [
     `members/${peer}/probe/storage-acceptance-denial`, `nodes/${peer}/probe/storage-acceptance-denial`,
     `members/${node}0/probe/storage-acceptance-denial`, `nodes/${node}0/probe/storage-acceptance-denial`,
-    'cluster/storage-acceptance-denial', 'tenants/storage-acceptance-denial', 'bundles/storage-acceptance-denial',
+    'cluster/storage-acceptance-denial', 'tenants/storage-acceptance-denial', 'tenants/default/modules/' + hash(seeded),
   ];
   const nodes = ['node-1', 'node-2', 'node-3'];
   const peerOf = node => nodes.find(peer => peer !== node);
@@ -93,7 +93,7 @@ async function checkIdentities(hosts, backend, deploy, denials) {
     for (const key of forbiddenWrites(node, peerOf(node))) deniedDeletes.add(key);
   }
   const seedEtags = new Map();
-  expect(await s3(hosts[0], 'PUT', bundle, { credential: deploy, body: 'storage-acceptance' }), [200], 'bundle seed');
+  expect(await s3(hosts[0], 'PUT', moduleKey, { credential: deploy, body: 'storage-acceptance' }), [200], 'module seed');
   for (const key of deniedDeletes) {
     const seed = expect(await s3(hosts[0], 'PUT', key, { credential: deploy, body: seeded }), [200], 'denial seed');
     assert.ok(seed.headers.etag, 'denial seed ETag');
@@ -105,8 +105,8 @@ async function checkIdentities(hosts, backend, deploy, denials) {
       ++checks;
       return expect(await promise, statuses, `${host}: ${label}`);
     };
-    await check(s3(host, 'GET', bundle), [403], 'unsigned read');
-    const presigned = await check(s3(host, 'GET', bundle, { credential: deploy }), [200], 'presigned read');
+    await check(s3(host, 'GET', moduleKey), [403], 'unsigned read');
+    const presigned = await check(s3(host, 'GET', moduleKey, { credential: deploy }), [200], 'presigned read');
     assert.equal(presigned.text, 'storage-acceptance');
     if (backend === 'rustfs') {
       await check(s3(host, 'PUT', '', { credential: deploy, container: 'coworkerd-acceptance-unrelated' }), [403],
@@ -132,7 +132,7 @@ async function checkIdentities(hosts, backend, deploy, denials) {
       };
       const shared = [`do/storage-acceptance/shards/0/probe-${node}`,
         `do/storage-acceptance/objects/probe-${node}`, `alarm-wake/by-owner/${peer}/probe-${node}`];
-      await check(s3(host, 'GET', bundle, { credential }), [200], `${node} reads bundles`);
+      await check(s3(host, 'GET', moduleKey, { credential }), [200], `${node} reads tenant modules`);
       await check(s3(host, 'GET', 'cluster/format/1', { credential }), [200], `${node} reads format`);
       for (const listPrefix of ['members/', 'cluster/tenants/', 'tenants/', 'do/', 'nodes/', 'alarm-wake/by-owner/']) {
         await check(list(host, listPrefix, credential), [200], `${node} lists ${listPrefix}`);
@@ -156,7 +156,7 @@ async function checkIdentities(hosts, backend, deploy, denials) {
   for (const key of deniedDeletes) {
     expect(await s3(hosts[0], 'DELETE', key, { credential: deploy }), [204], 'denial seed cleanup');
   }
-  expect(await s3(hosts[0], 'DELETE', bundle, { credential: deploy }), [204], 'bundle cleanup');
+  expect(await s3(hosts[0], 'DELETE', moduleKey, { credential: deploy }), [204], 'module cleanup');
   return checks;
 }
 

@@ -112,6 +112,13 @@ kj::Promise<Token> issue(CredentialStore&, std::string tenantId, std::string sco
     std::string description, uint64_t nowUnixMs, uint64_t expiresUnixMs);
 kj::Promise<std::optional<Credential>> verify(CredentialStore&, Token, std::string requiredScope,
     uint64_t nowUnixMs);
+// The API needs the first stored time even if this request lost the
+// conditional create. Only confirmed absence of the key returns nullopt.
+struct RevocationResult {
+  Revocation mark;
+  bool unchanged;
+};
+kj::Promise<std::optional<RevocationResult>> revokeWithResult(CredentialStore&, Revocation);
 kj::Promise<void> revoke(CredentialStore&, Revocation);
 
 struct CredentialIdentity {

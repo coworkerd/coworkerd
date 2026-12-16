@@ -15,6 +15,8 @@
 
 Ordinary admission can return `503 OVERLOADED` with a reason naming node memory, node descriptors, or the corresponding child resource. A proven refusal includes `dispatched: false` and `retryable: true`. A missing receipt after the native preface starts returns `RESULT_UNCERTAIN`.
 
+For the tenant-scoped admission checks in 0.7, see [tenant catalog admission](#1a-tenant-catalog-admission-in-07).
+
 | HTTP | `code` | Meaning | Executed? | What to do |
 | --- | --- | --- | --- | --- |
 | 404 | `ROUTE_NOT_FOUND` | No route matches this host and path (`cowctl deploy` routes `/<tenant>/<Worker>` under the default host unless `--route`, or `route` in `cowctl.json`, names another: `/<prefix>` under `/<tenant>/` on the default host, or `<host>/<prefix>` on a hostname of the tenant); right after a deployment that did not wait for the nodes (`--no-wait`, or `/v1` directly), the node may not have read it yet (within 5 seconds) | Not executed | See the routes with `cowctl versions`; after such a deployment, retry a few seconds later |
@@ -112,6 +114,20 @@ confirmation with HTTP 503. Subsequent calls reopen the last confirmed storage. 
 confined to the failing statement or to an isolated explicit transaction can leave the same
 connection available.
 
+## 1a. Tenant catalog admission in 0.7
+
+Before dispatch, the node selects a route and verifies any required outbound policy. Each refusal below includes `dispatched: false`. A request already admitted keeps its selected versions. A failed ownership check cannot send a request to another route.
+
+| HTTP | `code` | `retryable` | What to do |
+| --- | --- | --- | --- |
+| 503 | `STORAGE_UNAVAILABLE` | true | The node could not verify a tenant, hostname or policy. Retry when the store is reachable. |
+| 404 | `ROUTE_NOT_FOUND` | false | Check the hostname and path. A verified owner with no matching route also returns 404. |
+| 503 | `MISS_LIMIT` | true | Cold lookups exhausted this node’s allowance. Wait at least the number of seconds in `Retry-After` before trying again. |
+| 503 | `CACHE_FULL` | true | The node cannot admit another tenant or hostname lookup. Try another node or wait for a slot to become available. |
+| 503 | `WORKER_INVALID` | false | The Worker, a binding or its required outbound policy is unavailable or invalid. Check the entry named in `reason`. |
+
+By default one node admits 256 cold lookups per one-second window. After a restart, traffic for 256 distinct tenants can spend the allowance. A cache hit or a caller joining a load spends none. The 256 tenant slots include the system tenant. A node holding shards for 255 other tenants can have every slot pinned. The node also bounds pending hostname decisions at 256 and caches up to 512 misses for one second. `Retry-After` uses the remaining window at reply time, rounded up to at least one second. It reserves no capacity.
+
 ## 2. The control plane (`/v1` and `cowctl`)
 
 When `cowctl` fails it prints the reason and exits with 1 (2 for a usage mistake, 3 for `DEPLOYMENT_OUTCOME_UNKNOWN`, 130 when interrupted); for a refused credential it prints the code and where to check: `COWCTL_TOKEN`, or the token file `cowctl.json` names.
@@ -137,6 +153,7 @@ Every `/v1/` request needs `Authorization: Bearer <credential>`: the **admin cre
 | HTTP | `code` | Meaning | What to do |
 | --- | --- | --- | --- |
 | 404 | `TENANT_NOT_FOUND` | No such tenant | `cowctl tenant create`, or check the id |
+| 422 | `USAGE_TENANT_REQUIRED` | One node served more tenants in an hour than an all-tenant usage query can hold | Run `cowctl usage --tenant <id>` for each tenant over the same range |
 | 404 | `CREDENTIAL_NOT_FOUND` | This tenant has no such credential (wrong `keyId`, or it belongs to another tenant) | `cowctl credential list --tenant T` |
 | 409 | `CONFLICT` | The tenant already exists; the hostname to register already belongs to another tenant (also when another tenant took it at the same moment: the change is undone); the hostname to remove is still routed by this tenant's Workers; the tenant is being deleted (no more writes accepted), or was deleted while a credential for it was being created; or another control plane kept writing the same tenant, so the change met another writer's revision 8 times in a row, with jittered pauses (nothing was written) | Change it as the reason says; retry on a concurrency conflict |
 | 503 | `DELETION_INCOMPLETE` | Deleting the tenant stopped halfway (for example object storage was temporarily unavailable, or did not remove an object); `reason` says at which step; the tenant stays `deleting` and is not served | Once recovered, `DELETE` again; it continues from where it stopped (every step can run again) |

@@ -68,6 +68,33 @@ The same listener also serves `POST /__coworkerd/trial-load`, `GET /__coworkerd/
 
 Signing keeps the peer session closed to anything that can reach the port but does not hold the key, tenant code included. It is not mTLS: every node holds the same key, so a node that has it can act as any node.
 
+### 4.1. Activation trials
+
+Both the peer and ingress listeners accept the same management token for
+`POST /__coworkerd/trial-load`. File deployments take a JSON object up to
+8,192 bytes naming the Worker, version and definition. A node using bucket
+storage takes `application/x-ndjson`. Only the first record ends in LF.
+
+| Record | Required fields | Maximum size |
+| --- | --- | --- |
+| Request | `workerId` (full tenant/Worker name), `contentHash` (stored package SHA-256), `revision` (base tenant revision), `timeoutMs` (1 through 60,000). Both numbers are exact integers. | 8,192 bytes including LF |
+| Proposal | The exact [tenant manifest encoding](bucket-format.md) for revision `revision + 1` with the base computation id and sealed secrets | One manifest read budget, 8 MiB by default |
+
+The node verifies the base and package. It resolves every pointer, route,
+limit and binding from the private proposal, including bindings to other
+unpublished Workers. It checks the base again after waiting for a policy
+provider. It never publishes the proposal. A malformed request, wrong base
+identity or package mismatch gets 400. Exceeding either size gets 413.
+
+One deployment sends a request at a time. Two simultaneous deployments
+can occupy the node's two trial slots across both listeners. A third
+request gets 503 before the node reads its body and can try another node.
+Body reads have a 60-second deadline. Completion or cancellation releases
+the slot. Long version histories can bring each proposal close to the
+manifest budget. At the default, the two encoded requests together can
+reach 16 MiB plus 16 KiB. Decoded views, verified code and runtime memory
+are additional.
+
 ## 5. Object storage: an identity for every node
 
 The object store holds desired state, code and uploaded durable history; the latest confirmed tail may still be on nodes. Its credentials are the cluster's root: whoever holds the identity the control plane uses can change everything the cluster runs. Every request is signed with AWS Signature Version 4, over plain HTTP, and each component holds only the identity its role needs:

@@ -1,0 +1,446 @@
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { writeFile, mkdir, mkdtemp, readFile, rm, symlink } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { promisify } from 'node:util';
+
+const run = promisify(execFile);
+const marker = 'cluster/bucket';
+
+test('settle competing proposals before control admission and serve only the scoped tenant', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tool-init-'));
+  const path = join(dir, 'proposal');
+  const competing = join(dir, 'competitor');
+  let replaceAfterRead, unreadable;
+  let probeFault;
+  const probePrefix = 'members/checker/probe/';
+  const objects = new Map();
+  const writes = [], requests = [];
+  let delayed;
+  let failure;
+  const server = createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://localhost');
+      const key = url.pathname.replace(/^\/fresh\/?/, '');
+      const listing = url.searchParams.has('list-type');
+      const target = listing ? url.searchParams.get('prefix') : key;
+      assert.doesNotMatch(target, /^cluster\/(?:tenants|credentials)/, 'used an aggregate index');
+      requests.push(listing ? 'LIST ' + target : req.method + ' ' + target);
+      if (req.method === 'DELETE') {
+        objects.delete(key);
+        return res.writeHead(204).end();
+      }
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const reply = (status, bytes = '') => res.writeHead(status, {
+        'content-length': Buffer.byteLength(bytes),
+      }).end(bytes);
+      if (key === unreadable) return reply(403, '<Error><Code>AccessDenied</Code></Error>');
+      if (listing) {
+        const prefix = url.searchParams.get('prefix');
+        if (prefix === 'members/' && probeFault === 'before-create') objects.set(marker, json(other));
+        const after = url.searchParams.get('start-after') ?? '';
+        const entries = [...objects].filter(([k]) => k.startsWith(prefix) && k > after).sort()
+          .map(([k, v]) => '<Contents><Key>' + k + '</Key><Size>' + v.length + '</Size><LastModified>' +
+            new Date().toISOString() + '</LastModified></Contents>').join('');
+        return reply(200, '<ListBucketResult><IsTruncated>false</IsTruncated>' + entries + '</ListBucketResult>');
+      }
+      if (req.method === 'PUT') {
+        const value = Buffer.concat(chunks);
+        writes.push(key);
+        if (key === marker) {
+          assert.equal(req.headers['if-none-match'], '*');
+          const file = delayed ? competing : path;
+          assert.equal(await readFile(file, 'utf8'), value.toString() + '\n');
+          assert.ok(!objects.has(marker));
+          if (!delayed) {
+            // Lose the first reply and keep the conditional create pending
+            // even after both the tool and its retry have read absence.
+            delayed = value;
+            req.socket.destroy();
+            return;
+          }
+          // The second initializer has also observed an empty prefix. Let
+          // the first create land immediately before the competing PUT.
+          assert.notEqual(JSON.parse(value).clusterId, JSON.parse(delayed).clusterId);
+          objects.set(marker, delayed);
+          return reply(412);
+        }
+        assert.ok(objects.has(marker), 'ordinary write before confirming the proposal');
+        if (key.startsWith(probePrefix)) {
+          assert.equal(req.headers['if-none-match'], '*');
+          if (probeFault === 'conflict') objects.set(key, Buffer.from('other probe'));
+          if (probeFault === 'before-delete') objects.set(marker, json(other));
+        }
+        if (req.headers['if-none-match'] === '*' && objects.has(key)) return reply(412);
+        objects.set(key, value);
+        if (key.startsWith(probePrefix) && probeFault === 'lost') return req.socket.destroy();
+        return reply(200);
+      }
+      assert.ok(req.method === 'GET' || req.method === 'HEAD');
+      if (!objects.has(key)) return reply(404, '<Error><Code>NoSuchKey</Code></Error>');
+      const stored = objects.get(key);
+      if (key === marker && replaceAfterRead) {
+        objects.set(marker, replaceAfterRead);
+        replaceAfterRead = undefined;
+      }
+      const tag = '"' + createHash('sha256').update(stored).digest('hex') + '"';
+      res.setHeader('etag', tag);
+      res.setHeader('last-modified', new Date().toUTCString());
+      if (req.headers.range) {
+        assert.equal(req.headers['if-match'], tag);
+        const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
+        res.setHeader('content-range', 'bytes ' + start + '-' + end + '/' + stored.length);
+        return reply(206, stored.subarray(Number(start), Number(end) + 1));
+      }
+      return reply(200, stored);
+    } catch (e) {
+      failure ??= e;
+      req.socket.destroy();
+    }
+  });
+  t.after(async () => {
+    server.close();
+    server.closeAllConnections();
+    await rm(dir, { recursive: true, force: true });
+    if (failure) throw failure;
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const init = (...args) => run(process.argv[2], ['tool', 'init', '--storage-endpoint',
+    'http://127.0.0.1:' + server.address().port, '--storage-bucket', 'fresh', ...args], {
+    timeout: 5000, env: { AWS_ACCESS_KEY_ID: randomBytes(12).toString('hex'),
+      AWS_SECRET_ACCESS_KEY: randomBytes(24).toString('hex') },
+  });
+  const resume = () => init('--setup-file', path).catch(e => { throw failure ?? e; });
+  const reserved = e => /stays reserved.*Finish the same setup or discard the bucket and the setup file/.test(e.stderr);
+  await assert.rejects(resume(), reserved);
+  assert.ok(delayed);
+  await assert.rejects(resume(), reserved);
+  assert.deepEqual(writes, [marker]);
+  const lose = () => init('--setup-file', competing);
+  await assert.rejects(lose(), reserved);
+  const proposal = JSON.parse(delayed);
+  assert.deepEqual(objects.get(marker), delayed);
+  const other = JSON.parse(await readFile(competing, 'utf8'));
+  assert.equal(other.format, proposal.format);
+  assert.notEqual(other.clusterId, proposal.clusterId);
+  await assert.rejects(lose(), reserved);
+  assert.deepEqual(writes, [marker, marker]);
+  assert.deepEqual([...objects.keys()], [marker]);
+  const result = JSON.parse((await resume()).stdout);
+  assert.equal(result.clusterId, proposal.clusterId);
+  assert.equal(result.format, 'present');
+  assert.ok(objects.has('tenant-ids/default'));
+  assert.ok(objects.has('tenants/default/current'));
+  assert.equal(writes.filter(name => name.startsWith('tenants/default/manifest/')).length, 1);
+  assert.ok(writes.some(name => name.startsWith('cluster/changes/')));
+  assert.ok(writes.every(name => name === marker || name === 'tenant-ids/default' ||
+    name.startsWith('tenants/default/') || name.startsWith('cluster/changes/')));
+  const settled = writes.slice();
+  await resume();
+  await assert.rejects(init(), e => reserved(e) && JSON.parse(e.stderr.split('\n')[0]).clusterId !== proposal.clusterId);
+  assert.deepEqual(writes, settled);
+  const config = join(dir, 'server.json');
+  const keyFile = join(dir, 'key.json');
+  const admin = randomBytes(24).toString('hex');
+  await writeFile(keyFile, JSON.stringify({ key: randomBytes(32).toString('hex') }), { mode: 0o600 });
+  const storage = { endpoint: 'http://127.0.0.1:' + server.address().port, bucket: 'fresh', max503Retries: 0 };
+  await writeFile(config, JSON.stringify({
+    storage,
+    usage: { retentionHours: 0 },
+    secrets: { keyFile }, control: { listenAddress: '127.0.0.1:0', adminCredential: admin, pollIntervalMs: 1000 },
+  }));
+  const env = { AWS_ACCESS_KEY_ID: randomBytes(12).toString('hex'), AWS_SECRET_ACCESS_KEY: randomBytes(24).toString('hex') };
+  const stack = join(dir, 'stack');
+  const pin = join(stack, 'cluster-id');
+  const nodeConfig = join(dir, 'node.json');
+  await writeFile(nodeConfig, JSON.stringify({
+    nodeId: 'checker', stackDirectory: stack, management: { token: admin }, durableObjects: { processes: 0 },
+    storage: { endpoint: 'http://127.0.0.1:' + server.address().port, bucket: 'fresh', max503Retries: 0 },
+    secrets: { keyFile }, sandbox: { mode: 'off' }, processPool: { threadedExecutable: process.execPath },
+  }));
+  const checkNode = async (desired, membership = desired) => {
+    const before = requests.length;
+    const result = await run(process.argv[3], ['check', '--config', nodeConfig], { env, timeout: 5000 })
+      .catch(e => { if (e.code === 1) return e; throw e; });
+    if (failure) throw failure;
+    const lines = result.stdout.split('\n').filter(s => s.startsWith('[check] ')).map(s => JSON.parse(s.slice(8)));
+    const section = name => lines.find(s => s.check === name);
+    assert.equal(section('desiredState')?.ok, desired, result.stdout);
+    assert.equal(section('membership')?.ok, membership, result.stdout);
+    assert.equal(lines.at(-1).ok, membership, result.stdout);
+    assert.equal(result.code ?? 0, membership ? 0 : 1);
+    assert.ok(!('tenantsRevision' in section('desiredState')));
+    const seen = requests.slice(before);
+    assert.equal(seen[0], 'GET ' + marker);
+    const changes = seen.filter(k => /^(PUT|DELETE) /.test(k));
+    if (membership || ['conflict', 'before-delete', 'lost'].includes(probeFault)) {
+      assert.match(changes[0], /^PUT members\/checker\/probe\/check-\d+-\d+$/);
+      const key = changes[0].slice(4);
+      if (membership) {
+        assert.deepEqual(changes, ['PUT ' + key, 'DELETE ' + key]);
+        assert.ok(!objects.has(key));
+      } else {
+        assert.deepEqual(changes, ['PUT ' + key]);
+        assert.equal(objects.get(key).toString(), probeFault === 'conflict' ? 'other probe' : 'coworkerd check --config\n');
+        objects.delete(key);
+      }
+    } else assert.deepEqual(changes, []);
+    if (!desired) assert.ok(seen.every(k => k.includes('cluster/')));
+    else {
+      assert.equal(section('desiredState').clusterFormat, true);
+      assert.ok(seen.includes('HEAD tenants/default/modules/' + '0'.repeat(64)));
+      assert.ok(seen.includes('LIST members/'));
+    }
+  };
+  const rejectStart = async () => {
+    const before = requests.length;
+    await assert.rejects(run(process.argv[2], ['--config', config], { env, timeout: 5000 }),
+      e => e.code === 1 && /cannot join control bucket/.test(e.stderr) && !e.stdout.includes('ready http='));
+    assert.ok(requests.slice(before).includes('GET ' + marker));
+    assert.ok(!requests.slice(before).some(r => /^(PUT|DELETE) /.test(r)), 'published before admission');
+  };
+  // The operator opens membership only after both creates have settled.
+  // A late reader must reject each mixed layout before advertising.
+  const json = value => Buffer.from(JSON.stringify(value));
+  for (const [key, value] of [
+    ['cluster/format/1', Buffer.alloc(0)],
+    ['cluster/format/do-root-1', Buffer.alloc(0)],
+    ['cluster/features/future', json({ format: proposal.format, name: 'future', kind: 'must-understand' })],
+    [marker, json({ ...proposal, format: proposal.format + 1 })],
+    [marker, undefined],
+  ]) {
+    if (value) objects.set(key, value);
+    else objects.delete(key);
+    await rejectStart();
+    await checkNode(false);
+    if (key === marker) objects.set(marker, delayed);
+    else objects.delete(key);
+  }
+  replaceAfterRead = json(other);
+  await rejectStart();
+  assert.equal(replaceAfterRead, undefined);
+  assert.deepEqual(JSON.parse(objects.get(marker)), other);
+  objects.set(marker, delayed);
+  replaceAfterRead = json(other);
+  await checkNode(false);
+  assert.deepEqual(JSON.parse(objects.get(marker)), other);
+  objects.set(marker, delayed);
+  // A self-check can inspect a binding, but only startup can create it.
+  await checkNode(true);
+  const absent = e => e.code === 'ENOENT';
+  await assert.rejects(readFile(stack), absent);
+  for (probeFault of ['before-create', 'before-delete', 'conflict', 'lost']) {
+    await checkNode(true, false);
+    objects.set(marker, delayed);
+  }
+  probeFault = undefined;
+  await mkdir(stack);
+  objects.set('cluster/features/future', json({ format: proposal.format, name: 'future', kind: 'may-ignore' }));
+  await checkNode(true);
+  await assert.rejects(readFile(pin), absent);
+  objects.delete('cluster/features/future');
+  for (const id of [other.clusterId, proposal.clusterId + '\n', '', proposal.clusterId]) {
+    await writeFile(pin, id);
+    await checkNode(id === proposal.clusterId);
+    assert.equal(await readFile(pin, 'utf8'), id);
+  }
+  await rm(pin);
+  await writeFile(join(dir, 'outside'), proposal.clusterId);
+  await symlink(join(dir, 'outside'), pin);
+  await checkNode(false);
+  await rm(pin);
+  const child = spawn(process.argv[2], ['--config', config], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  const stopped = once(child, 'close');
+  const ready = new Promise((resolve, reject) => {
+    child.stderr.on('data', b => { output += b; });
+    child.stdout.on('data', b => {
+      output += b;
+      const match = output.match(/ready http=127\.0\.0\.1:(\d+)/);
+      if (match) resolve('http://127.0.0.1:' + match[1] + '/v1/');
+    });
+    child.once('error', reject);
+    child.once('exit', () => reject(new Error('control failed before ready ' + output.slice(-450))));
+  });
+  const kill = setTimeout(() => child.kill('SIGKILL'), 30000);
+  try {
+    const url = await ready;
+    const line = output.split('\n').find(s => s.startsWith('[control] {"event":"configuration",'));
+    assert.ok(line, 'missing control configuration');
+    assert.equal(JSON.parse(line.slice('[control] '.length)).usage.retentionHours, 744);
+    const request = async (method, path, token, body, status = 200) => {
+      const result = await fetch(url + path, { method, headers: { authorization: 'Bearer ' + token },
+          body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000) });
+      const value = await result.json();
+      assert.equal(result.status, status, method + ' ' + path + ' ' + (value.code || '') + ' ' + (value.reason || ''));
+      return value;
+    };
+    const own = await request('POST', 'tenants', admin, { id: 'a' });
+    assert.equal(own.revision, '1');
+    assert.ok(own.change.writer);
+    await request('POST', 'tenants', admin, { id: 'idle' });
+    const key = await request('POST', 'tenants/a/credentials', admin, {});
+    assert.ok(key.credential);
+    for (const suffix of ['', '.revoked']) {
+      unreadable = 'credentials/a/' + key.keyId + suffix;
+      const failed = await request('GET', 'tenants/a', key.credential, undefined, 503);
+      assert.equal(failed.code, 'STORAGE_UNAVAILABLE');
+    }
+    unreadable = undefined;
+    requests.length = 0;
+    const summary = await request('GET', 'tenants/a', key.credential);
+    assert.equal(summary.tenant.id, 'a');
+    assert.ok(!requests.some(k => k.includes('tenants/idle') || k.includes('tenants/default') ||
+      k.startsWith('LIST credentials/') || k === 'LIST tenant-ids/'));
+    const beforeDenied = requests.length;
+    await request('GET', 'tenants/idle', key.credential, undefined, 403);
+    assert.ok(!requests.slice(beforeDenied).some(k => k.includes('tenants/idle') || k.includes('tenant-ids/idle')));
+    await request('GET', 'tenants/a/credentials', key.credential, undefined, 403);
+    await request('GET', 'tenants/a', 'invalid', undefined, 401);
+    const listed = await request('GET', 'tenants/a/credentials?limit=1', admin);
+    assert.equal(listed.credentials[0].keyId, key.keyId);
+    const patched = await request('PATCH', 'tenants/a', admin, { hostnames: ['one.test'] });
+    assert.equal(patched.revision, '2');
+    await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
+    await request('GET', 'tenants/a', key.credential, undefined, 401);
+    const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));
+    const record = JSON.parse(objects.get(member));
+    assert.equal(record.clusterId, proposal.clusterId);
+    assert.equal(record.role, 'control-plane');
+    assert.equal(record.memberId, member.slice('members/control-plane-'.length));
+    assert.deepEqual(record.knownFeatures, []);
+    assert.ok(!Object.hasOwn(record, 'format'));
+    await coldRequests({ url, dir, env, admin, storage, keyFile, requests, proposal });
+  } finally {
+    child.kill('SIGTERM');
+    const [code] = await stopped;
+    clearTimeout(kill);
+    assert.equal(code, 0);
+  }
+  assert.ok(![...objects.keys()].some(k => k.startsWith('members/control-plane-')));
+  assert.ok(requests.some(k => k.startsWith('DELETE members/control-plane-')));
+  assert.deepEqual(writes.filter(k => k === marker), [marker, marker]);
+  const afterShutdown = writes.slice();
+  objects.set(marker, Buffer.from(JSON.stringify({ ...proposal, clusterId: randomBytes(16).toString('hex') })));
+  await assert.rejects(resume(), reserved);
+  assert.deepEqual(writes, afterShutdown);
+});
+
+// Use a real node and the control plane's published objects. File membership
+// needs no storage writer. An assets-only upload requires neither a trial
+// responder nor a running JavaScript process.
+async function coldRequests({ url, dir, env, admin, storage, keyFile, requests, proposal }) {
+  const tenants = ['routes', 'generation'];
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  for (const tenant of tenants) {
+    const base = url + 'tenants/' + tenant;
+    const create = async (path, body) => {
+      const response = await fetch(path, { method: 'POST', body: JSON.stringify(body),
+        headers: { authorization: 'Bearer ' + admin }, signal: AbortSignal.timeout(5000) });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    await create(url + 'tenants', { id: tenant });
+    const { credential } = await create(base + '/credentials', {});
+    const bytes = Buffer.from('file of ' + tenant);
+    const prefix = '/' + tenant + '/app';
+    const path = prefix + '/file.txt';
+    const contents = JSON.stringify({ assets: [{ bytes: bytes.length, contentType: 'text/plain',
+      path, sha256: digest(bytes) }], modules: [] });
+    const version = { versionId: 'v1', format: 'v2', compatibilityDate: '2026-10-01',
+      mainModule: '', contentHash: digest(contents), assets: { notFoundHandling: 'none' } };
+    const manifest = { workers: [{ workerId: 'app', activeVersion: 'v1', versions: [version] }],
+      routes: [{ host: '*', workerId: 'app', pathPrefix: prefix }] };
+    const root = join(dir, tenant);
+    const target = join(root, 'app', 'v1');
+    await mkdir(join(target, '__coworkerd_assets', prefix), { recursive: true });
+    await writeFile(join(target, '__coworkerd_assets', path), bytes);
+    await writeFile(join(target, 'package.json'), contents);
+    await writeFile(join(root, 'manifest.json'), JSON.stringify(manifest));
+    const archive = join(root, 'package.tar');
+    await run('tar', ['--format=ustar', '-cf', archive, '-C', root, 'manifest.json', 'app'],
+      { env: { ...process.env, COPYFILE_DISABLE: '1' }, timeout: 5000 });
+    const upload = await fetch(base + '/workers/app/versions/v1?activate=true', { method: 'PUT',
+      body: await readFile(archive), headers: { authorization: 'Bearer ' + credential },
+      signal: AbortSignal.timeout(5000) });
+    assert.equal(upload.status, 200);
+    const result = await upload.json();
+    assert.equal(result.workerId, tenant + '/app');
+    assert.equal(result.activated, true);
+    assert.equal(result.revision, '2');
+    assert.ok(result.change.writer);
+  }
+
+  // Keep the node's Unix socket addresses short even with a long TMPDIR.
+  const stack = await mkdtemp('/tmp/catalog-');
+  try {
+    const config = join(stack, 'node.json');
+    await writeFile(config, JSON.stringify({
+      nodeId: 'cold', management: { token: admin }, secrets: { keyFile }, storage,
+      membership: { backend: 'file' }, desiredState: { backend: 'objectStore', pollIntervalMs: 60000 },
+      processPool: { count: 1 }, durableObjects: { processes: 0 }, quarantineProcesses: 0,
+      sandbox: { mode: 'off', syscalls: { mode: 'off' } }, hostCheck: { intervalMs: 0 },
+    }));
+    const reservation = createServer();
+    reservation.listen(0, '127.0.0.1');
+    await once(reservation, 'listening');
+    const address = '127.0.0.1:' + reservation.address().port;
+    await new Promise(resolve => reservation.close(resolve));
+    requests.length = 0;
+    const node = spawn(process.argv[3], [join(stack, 'workers/manifest.json'), '/usr/bin/false',
+      address, 'unused', 'unused', config], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const stopped = once(node, 'close');
+    const kill = setTimeout(() => node.kill('SIGKILL'), 15000);
+    let output = '';
+    try {
+      await new Promise((resolve, reject) => {
+        node.stdout.on('data', chunk => {
+          output += chunk;
+          if (output.includes('[server] ready')) resolve();
+        });
+        node.stderr.on('data', chunk => { output += chunk; });
+        stopped.then(() => reject(new Error('node exited before ready ' + output.slice(-450))), reject);
+      });
+      const loaded = ['default'];
+      const state = async () => {
+        const result = await fetch('http://' + address + '/__coworkerd/state', {
+          headers: { authorization: 'Bearer ' + admin }, signal: AbortSignal.timeout(3000),
+        });
+        assert.equal(result.status, 200);
+        const { deployment } = await result.json();
+        assert.equal(deployment.coverage, 'loaded');
+        assert.deepEqual(deployment.residentTenants.sort(), [...loaded].sort());
+      };
+      assert.equal(await readFile(join(stack, 'cluster-id'), 'utf8'), proposal.clusterId);
+      await state();
+      assert.ok(!requests.some(k => / tenants\/(?!default\/)/.test(k)), 'eager ordinary tenant load');
+      for (const tenant of tenants) {
+        requests.length = 0;
+        const result = await fetch('http://' + address + '/' + tenant + '/app/file.txt',
+          { signal: AbortSignal.timeout(3000) });
+        assert.equal(result.status, 200);
+        assert.equal(await result.text(), 'file of ' + tenant);
+        assert.ok(requests.some(r => r.startsWith('GET tenants/' + tenant + '/manifest/')));
+        assert.ok(requests.every(r => !r.includes(' tenants/') || r.includes(' tenants/' + tenant + '/')));
+        loaded.push(tenant);
+        await state();
+      }
+    } finally {
+      node.kill('SIGTERM');
+      try { assert.deepEqual(await stopped, [0, null]); }
+      finally { clearTimeout(kill); }
+    }
+  } finally {
+    await rm(stack, { recursive: true, force: true });
+  }
+}

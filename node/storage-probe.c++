@@ -1,8 +1,10 @@
 #include "json.h"
 #include "object-store.h"
 #include "object-state.h"
+#include "state/keys.h"
 #include "storage-format-probe.h"
 #include "support.h"
+#include "tenancy.h"
 #include "tenant-manifest.h"
 
 #include <kj/debug.h>
@@ -68,7 +70,7 @@ int runStorageCheck(int argc, char** argv) {
     coworkerd::ObjectStore reader(readerConfig, io.provider->getNetwork(), io.provider->getTimer());
     const std::string bytes = "coworkerd-storage-signature-probe\n";
     const auto digest = coworkerd::objectSha256(bytes);
-    const std::string key = "bundles/" + digest;
+    const auto key = state::key(state::CodeKey{DEFAULT_TENANT, state::CodeKey::MODULE, digest});
     auto execute = [&](kj::HttpMethod method, std::string target, std::string payload, bool signedRequest) {
       const auto started = std::chrono::steady_clock::now();
       auto& client = method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD ? reader : store;

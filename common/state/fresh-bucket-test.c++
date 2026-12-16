@@ -1,6 +1,7 @@
 #include "fresh-bucket.h"
 
 #include <algorithm>
+#include <format>
 #include <functional>
 #include <map>
 #include <memory>
@@ -642,24 +643,32 @@ void streamFeatures(kj::WaitScope& wait) {
       expect(token == (pages ? std::to_string(pages) : ""), "skipped a registry page");
       ObjectListingPage page;
       expect(prefix == featuresPrefix(), "wrong streaming prefix");
-      page.objects.push_back({key(FeatureKey{"field-" + std::to_string(++pages)})});
+      page.objects.push_back({key(FeatureKey{std::format("field-{:05}", ++pages)})});
       if (pages < 10000) page.nextToken = std::to_string(pages);
       return page;
     }
     kj::Promise<ObjectResponse> get(std::string name) {
       auto parsed = parseKey(name);
       if (!parsed || !std::holds_alternative<FeatureKey>(*parsed)) return Client::get(std::move(name));
-      auto kind = pages == 10000 ? Feature::MUST_UNDERSTAND : Feature::MAY_IGNORE;
-      return ObjectResponse{200, encodeFeature(feature("field-" + std::to_string(pages), kind))};
+      auto& field = std::get<FeatureKey>(*parsed).name;
+      auto kind = field == "field-10000" ? Feature::MUST_UNDERSTAND : Feature::MAY_IGNORE;
+      return ObjectResponse{200, encodeFeature(feature(field, kind))};
     }
   };
   Objects objects{{markerKey, encodeBucket({integration::FORMAT, first})}};
   Registry registry{{objects}};
   integration::SetupStore<Registry> store(registry);
+  std::string previous;
   store.visitFeatures([&](const Feature& f) {
-    expect(f.name == "field-" + std::to_string(++registry.visited), "feature order changed");
+    expect(f.name > previous && f.name == std::format("field-{:05}", ++registry.visited),
+        "feature order changed");
+    previous = f.name;
   }).wait(wait);
   expect(registry.visited == 10000, "incomplete feature scan");
+  auto earlier = registry.get(key(FeatureKey{"field-00009"})).wait(wait);
+  auto record = decodeFeature(earlier.bytes);
+  expect(record && record->name == "field-00009" && record->kind == Feature::MAY_IGNORE,
+      "feature body followed the listing cursor instead of the requested key");
   registry.pages = 0;
   registry.checkOrder = false;
   expect(integration::check(store, Access::HASHED_OBJECT, node).wait(wait) == BucketError::UNKNOWN_FEATURE,

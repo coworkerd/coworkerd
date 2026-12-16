@@ -1316,9 +1316,12 @@ async function node(args) {
   }
 }
 function usageText(row) {
+  if (row.unavailable === true) return "unavailable";
+  if (row.complete === true && row.requests == null) return "no recorded hours";
   return `${numberToken(row.requests)} requests, ${Number(numberToken(row.cpuMs)).toFixed(1)} CPU ms, ` +
     `${numberToken(row.egressBytes)} egress bytes, ${numberToken(row.logLines)} log lines, ` +
-    `${(Number(numberToken(row.isolateMs)) / 1000).toFixed(1)} isolate-seconds`;
+    `${(Number(numberToken(row.isolateMs)) / 1000).toFixed(1)} isolate-seconds` +
+    (row.complete === false ? " (incomplete)" : "");
 }
 async function usage_(args) {
   const { options, positional } = parse(args, { tenant: "value", all: "flag", since: "value", until: "value", json: "flag" });
@@ -1327,7 +1330,14 @@ async function usage_(args) {
   const to = options.until ? sinceOf(options.until) : Date.now(), from = sinceOf(options.since ?? "24h");
   const query = `from=${Math.floor(from)}&to=${Math.ceil(to)}&by=hour`;
   const all = options.all, tenant = all ? null : tenantOf(options, config, { allowSystem: true });
-  const answer = (await tenantCall(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
+  let answer;
+  try {
+    answer = (await tenantCall(config, "GET", all ? `/v1/usage?${query}` : `${tenantPath(tenant)}/usage?${query}`)).json;
+  } catch (error) {
+    if (all && error.status === 422 && error.code === "USAGE_TENANT_REQUIRED")
+      throw new Failure(`${error.message}\nUse cowctl usage --tenant <id> for each tenant.`);
+    throw error;
+  }
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   console.log(`${all ? "every tenant" : `tenant ${tenant}`}, ${new Date(answer.from).toISOString()} to ${new Date(answer.to).toISOString()} ` +
     `(${answer.nodes.length} node${answer.nodes.length === 1 ? "" : "s"})`);

@@ -20,6 +20,7 @@
 namespace coworkerd {
 
 class PlatformDefinition;
+namespace catalog { class WorkerSource; }
 
 // Local identity for one publication of an invocation ID. The wire ID and
 // the generation of the process running the invocation are independent.
@@ -50,6 +51,9 @@ struct InvocationLeaseState {
   std::shared_ptr<const OutboundPolicyInvocation> outboundPolicy;
   std::optional<InvocationExecutionSource> executionSource;
   uint64_t socketMessageSequence = 0;
+  // The execution, including its loader callback, retains the admitted
+  // tenant closure independently of subsequent catalog publications.
+  std::shared_ptr<const catalog::WorkerSource> workerSource;
 
   bool matchesExecution(const InvocationExecutionSource& source) const {
     return executionSource && *executionSource == source;

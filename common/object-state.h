@@ -19,6 +19,7 @@
 // membership's objects and how a listing of them reads, and the measurement of whether the store's create-if-absent
 // holds under concurrency.
 namespace coworkerd {
+namespace state { struct ChangeKey; }
 
 // A revision sequence: immutable objects <prefix>/<n>, n = 1, 2, ..., the number 20 decimal digits wide so that key
 // order is revision order, each written only if absent -- whoever creates <prefix>/<n> is its n-th writer.
@@ -244,6 +245,10 @@ public:
       std::string error, uint64_t refreshSeq = 0);
 
   std::vector<EvaluatedMember> evaluate(double nowMonotonicMs, uint64_t nowUnixMs) const;
+  // Sample the monotonic clock after the last asynchronous read. A
+  // cached status view during an outage cannot prove current membership.
+  std::string deploymentStatus(const state::ChangeKey&, const std::string& tenant,
+      double nowMonotonicMs, bool admin) const;
   bool hasListing() const { return lastMembers.has_value(); }
   std::optional<uint64_t> storeUnavailableSince() const { return storeUnavailableSinceUnixMs; }
   StoreMemberCache& recordsCache() { return memberRecords; }
@@ -269,6 +274,9 @@ private:
     double listedAtMonotonicMs = 0;
     std::optional<CachedSummary> summary;
     bool summaryCurrent = false;
+    bool heartbeatGone = false;
+    // Present only with an active heartbeat and both page clocks.
+    std::string deploymentInstance;
     std::string summaryProblem;
     std::optional<std::vector<MemberSuspectEntry>> suspects;
   };
@@ -279,6 +287,7 @@ private:
   std::map<std::pair<std::string, uint64_t>, CachedSummary> summaryCache;
   std::map<std::pair<std::string, uint64_t>, CachedSuspects> suspectsCache;
   std::optional<std::vector<TrackedMember>> lastMembers;
+  bool entireMembership = false;
   std::optional<uint64_t> storeUnavailableSinceUnixMs;
   std::string lastStoreError;
   uint64_t summaryReads = 0, summaryReadFailures = 0, suspectsReads = 0;

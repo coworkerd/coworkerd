@@ -1,5 +1,6 @@
 #include "reasons.h"
 #include "manifests.h"
+#include "state/tenant-ids.h"
 #include "support.h"
 
 #include <capnp/compat/json.h>
@@ -335,7 +336,7 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
     } catch (kj::Exception& error) {
       // The manifest already exists. A failed hint or index cannot prove the
       // deployment was not applied, even when this request was an idempotent retry.
-      if (!reverted) markWriteOutcomeUnknown(error);
+      if (!reverted) state::markTenantRevisionUnknown(error, {name, result.manifest.revision});
       throw;
     }
   };
@@ -349,6 +350,8 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
     else base.tenant = name;
     TenantManifest next = base;
     co_await change(next);
+    KJ_REQUIRE(name != DEFAULT_TENANT || (next.record && next.record->status == "active" &&
+        next.record->deletion == "null"), "cannot delete the system tenant");
     next.tenant = name;
     result.attempts = attempt;
     if (base.revision && sameContent(next, base)) {
@@ -363,7 +366,13 @@ kj::Promise<ManifestStore::Written> ManifestStore::writeTenant(std::string name,
     next.writer = newWriter(instance);
     next.writtenAtUnixMs = next.writer.writtenAtUnixMs;
     const auto started = std::chrono::steady_clock::now();
-    auto created = co_await store.create(revisionKey(prefix, next.revision), tenantManifestJson(next));
+    CreateResult created;
+    try {
+      created = co_await store.create(revisionKey(prefix, next.revision), tenantManifestJson(next));
+    } catch (kj::Exception& error) {
+      if (isWriteOutcomeUnknown(error)) state::markTenantRevisionUnknown(error, {name, next.revision});
+      throw;
+    }
     const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started).count());
     if (created.created) {
@@ -425,6 +434,7 @@ kj::Promise<void> ManifestStore::revert(const std::string& name, const TenantMan
   const auto* current = tenant(name);
   if (!current) co_return;
   if (!tenantIndex.tenants.contains(name) || !base.record) {
+    KJ_REQUIRE(name != DEFAULT_TENANT, "cannot remove the system tenant on rollback");
     for (const auto& object : (co_await store.list(tenantObjectsPrefix(name))).objects) co_await store.remove(object.key);
     manifests.erase(name);
     unindexed.erase(name);
@@ -535,6 +545,7 @@ kj::Promise<uint64_t> ManifestStore::syncIndex() {
 }
 
 kj::Promise<ManifestStore::Forgotten> ManifestStore::forgetTenant(std::string name) {
+  KJ_REQUIRE(name != DEFAULT_TENANT, "cannot delete the system tenant");
   auto held = co_await turn("tenant:" + name);
   Forgotten result;
   // Out of the index first; the name is not kept from the index afterwards, whatever the removals below meet.

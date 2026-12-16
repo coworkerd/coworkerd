@@ -5,6 +5,10 @@
 #include "manifests.h"
 #include "object-store.h"
 #include "object-state.h"
+#include "state/activation-trial.h"
+#include "state/tool-init.h"
+#include "state/tenant-ids.h"
+#include "state/tenant-trial.h"
 #include "code-package.h"
 #include "support.h"
 
@@ -67,10 +71,18 @@ void markDeploymentOutcomeUnknown(kj::Exception& error) {
   kj::throwFatalException(kj::Exception(kj::Exception::Type::FAILED, __FILE__, __LINE__, kj::str(reason.c_str())));
 }
 
-// The control plane writes below a tenant only while its record says active; the operations tool also below a tenant
-// without a record (its default tenant has none), never below one being deleted. The record is in the manifest the
-// write changes: a deletion that marked it first makes the write's revision meet the deletion's, read it and refuse.
-void requireWritable(const std::string& tenant, const TenantManifest& manifest, bool controlPlane) {
+// Run on the preview and on each proposed revision. Only the tool may
+// publish the system tenant. Its first write also makes the record visible
+// to administrators, without an ordinary tenant creation request.
+void prepareWrite(const std::string& tenant, TenantManifest& manifest, bool controlPlane) {
+  if (tenant == DEFAULT_TENANT) {
+    if (controlPlane) refuse("only the internal tool can change the system tenant");
+    if (!manifest.record) {
+      auto& record = manifest.record.emplace();
+      record.name = tenant;
+      record.createdAtUnixMs = record.updatedAtUnixMs = nowUnixMs();
+    }
+  }
   if (!manifest.record) {
     if (controlPlane) refuse("there is no tenant " + tenant);
     return;
@@ -393,6 +405,25 @@ struct TrialContext {
   std::string token;
 };
 
+// Both views belong to one write attempt. A retry must re-plan and
+// trial against the new base, even if the Worker label is unchanged.
+struct TenantTrials {
+  const state::Manifest& before;
+  const state::Manifest& edit;
+  state::ManifestLimits limits;
+  const std::function<bool()>& admitted;
+  control::TrialResult& result;
+
+  void checkAdmission() const {
+    requireStorage(admitted && admitted(), "control admission expired during trial");
+  }
+};
+struct IndexTrials {
+  const DeploymentState& before;
+  uint64_t revision;
+};
+using TrialViews = std::variant<IndexTrials, TenantTrials>;
+
 struct TrialAttempt {
   bool answered = false;
   uint status = 0;
@@ -406,10 +437,10 @@ double millisecondsSince(std::chrono::steady_clock::time_point start) {
 
 // Awaited at once by postTrial, which owns the referenced values.
 kj::Promise<void> exchangeTrial(TrialContext& context, kj::Timer& timer, const std::string& url, const std::string& body,
-    TrialAttempt& attempt) {
+    const char* mediaType, TrialAttempt& attempt) {
   auto http = kj::newHttpClient(timer, context.headers, context.network, kj::none);
   kj::HttpHeaders headers(context.headers);
-  headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+  headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, mediaType);
   headers.setPtr(kj::HttpHeaderId::CONNECTION, "close");
   if (!context.token.empty()) headers.addPtr("Authorization", kj::str("Bearer ", context.token.c_str()));
   auto call = http->request(kj::HttpMethod::POST, url.c_str(), headers, body.size());
@@ -418,15 +449,16 @@ kj::Promise<void> exchangeTrial(TrialContext& context, kj::Timer& timer, const s
   auto response = co_await call.response;
   auto text = co_await response.body->readAllText(1 << 20);
   attempt.status = response.statusCode;
-  attempt.body = text.cStr();
+  attempt.body.assign(text.begin(), text.size());
   attempt.answered = true;
 }
 
-kj::Promise<TrialAttempt> postTrial(TrialContext& context, kj::Timer& timer, std::string url, std::string body, uint32_t timeoutMs) {
+kj::Promise<TrialAttempt> postTrial(TrialContext& context, kj::Timer& timer, std::string url,
+    const std::string& body, const char* mediaType, uint32_t timeoutMs) {
   const auto started = std::chrono::steady_clock::now();
   TrialAttempt attempt;
   try {
-    co_await timer.timeoutAfter(timeoutMs * kj::MILLISECONDS, exchangeTrial(context, timer, url, body, attempt));
+    co_await timer.timeoutAfter(timeoutMs * kj::MILLISECONDS, exchangeTrial(context, timer, url, body, mediaType, attempt));
   } catch (const kj::Exception& error) {
     attempt.answered = false;
     attempt.error = error.getDescription().cStr();
@@ -438,11 +470,13 @@ kj::Promise<TrialAttempt> postTrial(TrialContext& context, kj::Timer& timer, std
 struct TrialMember { std::string id, address; };
 
 // The cluster's nodes: the live heartbeats on the object store.
-kj::Promise<std::vector<TrialMember>> trialMembers(const ToolOptions& options) {
+kj::Promise<std::vector<TrialMember>> trialMembers(const ToolOptions& options, bool activeOnly) {
   KJ_REQUIRE(options.memberStore != nullptr, "the members are on the object store: the trial loads need it (--storage-endpoint)");
   std::vector<TrialMember> live;
-  for (auto& member : co_await readStoreMembers(*options.memberStore, options.memberTtlSeconds, options.memberGraceMs))
+  for (auto& member : co_await readStoreMembers(*options.memberStore, options.memberTtlSeconds, options.memberGraceMs)) {
+    if (activeOnly && member.state != "active") continue;
     live.push_back({member.id, member.address});
+  }
   co_return live;
 }
 
@@ -450,20 +484,39 @@ kj::Promise<std::vector<TrialMember>> trialMembers(const ToolOptions& options) {
 // cannot break this tool's output), and its outcome.
 struct TrialVerdict { bool valid = false, ok = false; std::string category, message, serverId, json; };
 
-TrialVerdict readTrialVerdict(const std::string& body) {
+TrialVerdict readTrialVerdict(const std::string& body, const VersionDefinition& version, const TenantTrials* tenant) {
   TrialVerdict verdict;
   try {
     capnp::MallocMessageBuilder message;
     auto json = message.initRoot<Json>();
     capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), json);
+    if (tenant) {
+      KJ_REQUIRE(json.isObject(), "invalid trial verdict");
+      std::set<std::string_view> fields;
+      for (auto entry: json.getObject()) {
+        auto name = entry.getName();
+        auto text = std::string_view(name.begin(), name.size());
+        KJ_REQUIRE(text.find('\0') == text.npos && fields.insert(text).second, "ambiguous trial verdict");
+      }
+    }
     auto ok = field(json, "ok");
     KJ_REQUIRE(ok.isBoolean(), "trial verdict without ok");
     verdict.ok = ok.getBoolean();
     auto category = field(json, "category"), detail = field(json, "message"), server = field(json, "nodeId");
     if (category.isString()) verdict.category = category.getString().cStr();
     if (detail.isString()) verdict.message = detail.getString().cStr();
-    if (server.isString()) verdict.serverId = server.getString().cStr();
+    if (server.isString()) verdict.serverId.assign(server.getString().begin(), server.getString().size());
     KJ_REQUIRE(verdict.ok == verdict.category.empty(), "inconsistent trial verdict");
+    if (tenant && verdict.category != "UNAVAILABLE") {
+      auto matches = [&](const char* name, const std::string& expected) {
+        auto value = field(json, name);
+        return value.isString() && value.getString() == kj::StringPtr(expected.data(), expected.size());
+      };
+      auto base = std::to_string(tenant->before.revision);
+      KJ_REQUIRE(matches("workerId", version.workerId) && matches("versionId", version.versionId) &&
+          matches("definitionHash", version.definitionHash) && matches("requestedRevision", base) &&
+          matches("viewRevision", base), "trial verdict for another target");
+    }
     verdict.json = capnp::JsonCodec().encodeRaw(json).cStr();
     verdict.valid = true;
   } catch (const kj::Exception&) {}
@@ -473,26 +526,51 @@ TrialVerdict readTrialVerdict(const std::string& body) {
 // Trials of every version whose pointer this change moves; adds the "trial"
 // field to the report, or writes the refusal's record to `out` and refuses.
 kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char* operation,
-    const DeploymentInput& desired, const DeploymentState& before, Plan& plan, uint64_t revision,
-    const ToolOptions& options, std::ostream& report, std::ostream& out) {
+    const DeploymentInput& desired, TrialViews views, Plan& plan, const ToolOptions& options,
+    std::ostream& report, std::ostream& out) {
   if (!options.trial) { report << ",\"trial\":{\"enabled\":false}"; co_return; }
   const auto phaseStarted = nowUnixMs();
   std::string records;
   size_t skipped = 0;
+  auto* tenant = std::get_if<TenantTrials>(&views);
+  if (tenant) {
+    tenant->checkAdmission();
+    const auto& old = tenant->before;
+    const auto& next = tenant->edit;
+    KJ_REQUIRE(old.status == "active" && next.status == "active" && old.tenantId == options.tenant &&
+        old.tenantId == next.tenantId && old.revision == next.revision &&
+        old.computation == next.computation && old.outbound == next.outbound, "trial base changed");
+  }
   std::vector<std::shared_ptr<const VersionDefinition>> versions;
   for (const auto& id : plan.workers) {
     const auto& version = desired.versions.at(id + "@" + desired.active.at(id).versionId);
-    const auto* current = before.worker(id);
-    // Not new: the pointer already names this definition.
-    if (current && current->pointerError.empty() && current->definitionHash == version->definitionHash &&
-        (!desired.limits.contains(id) || current->limits == desired.limits.at(id))) continue;
+    if (tenant) {
+      auto name = workerNameOf(id);
+      const auto& pointer = tenant->edit.workers.at(name).active;
+      KJ_REQUIRE(tenantOf(id) == tenant->edit.tenantId && id == version->workerId && pointer &&
+          pointer->versionId == version->versionId && pointer->definitionHash == version->definitionHash &&
+          desired.active.at(id) == versionPin(*version), "trial target changed");
+      auto was = tenant->before.workers.find(name);
+      if (was != tenant->before.workers.end() && was->second.active == pointer &&
+          tenant->before.defaultLimits == tenant->edit.defaultLimits) continue;
+    } else {
+      const auto* current = std::get<IndexTrials>(views).before.worker(id);
+      if (current && current->pointerError.empty() && current->definitionHash == version->definitionHash &&
+          (!desired.limits.contains(id) || current->limits == desired.limits.at(id))) continue;
+    }
     if (!version->hasCode()) { ++skipped; continue; }  // static assets only: nothing to load
     versions.push_back(version);
   }
   std::vector<TrialMember> members;
   if (!options.trialServer.empty()) members.push_back({"", options.trialServer});
-  else if (!versions.empty()) members = co_await trialMembers(options);
-  auto fail = [&](const std::string& reason, const std::string& record) {
+  else if (!versions.empty()) members = co_await trialMembers(options, tenant != nullptr);
+  if (tenant) tenant->checkAdmission();
+  auto fail = [&](const std::string& reason, const std::string& record, bool rejected = false) {
+    if (tenant) {
+      tenant->result.refusal = rejected
+          ? control::TenantRefusal{422, "LOAD_FAILED", "node rejected the proposed Worker"}
+          : control::TenantRefusal{503, "TRIAL_UNAVAILABLE", "no node could try the proposed Worker"};
+    }
     out << "{\"operation\":\"" << operation << "\",\"flipped\":false,\"trial\":{\"enabled\":true,\"server\":"
         << (options.trialServer.empty() ? std::string("\"members\"") : quote(options.trialServer))
         << ",\"timeoutMs\":" << options.trialTimeoutMs << ",\"versions\":[" << records
@@ -506,12 +584,19 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
         "(for example the initial deployment, before any node runs) or name a node with --trial-server URL", "");
   for (const auto& version : versions) {
     bool routed = false;
-    for (const auto& route : desired.routes) routed = routed || route.workerId == version->workerId;
-    const auto body = "{\"workerId\":" + quote(version->workerId) + ",\"versionId\":" + quote(version->versionId) +
-        ",\"definitionHash\":" + quote(version->definitionHash) + ",\"contentHash\":" + quote(version->contentHash) +
-        ",\"revision\":\"" + std::to_string(revision) + "\",\"timeoutMs\":" + std::to_string(options.trialTimeoutMs) +
-        ",\"routed\":" + (routed ? "true" : "false") + ",\"limits\":" +
-        workerLimitsJson(plan.trialLimits.at(version->workerId)) + "}";
+    std::string body;
+    if (tenant) {
+      routed = !tenant->edit.workers.at(workerNameOf(version->workerId)).routes.empty();
+      body = state::ActivationTrial::encode(versionPin(*version), options.trialTimeoutMs,
+          tenant->edit, tenant->limits);
+    } else {
+      for (const auto& route : desired.routes) routed = routed || route.workerId == version->workerId;
+      body = "{\"workerId\":" + quote(version->workerId) + ",\"versionId\":" + quote(version->versionId) +
+          ",\"definitionHash\":" + quote(version->definitionHash) + ",\"contentHash\":" + quote(version->contentHash) +
+          ",\"revision\":\"" + std::to_string(std::get<IndexTrials>(views).revision) + "\",\"timeoutMs\":" + std::to_string(options.trialTimeoutMs) +
+          ",\"routed\":" + (routed ? "true" : "false") + ",\"limits\":" +
+          workerLimitsJson(plan.trialLimits.at(version->workerId)) + "}";
+    }
     // Home first, as the Servers place this Worker: the isolate the trial
     // leaves behind is where its requests go.
     std::vector<TrialMember> order = members;
@@ -531,12 +616,16 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
       if (auto mapped = options.trialAddressMap.find(address); mapped != options.trialAddressMap.end()) address = mapped->second;
       const auto url = options.trialServer.empty() ? "http://" + address + "/__coworkerd/trial-load"
           : (address.ends_with("/__coworkerd/trial-load") ? address : address + "/__coworkerd/trial-load");
-      auto attempt = co_await postTrial(context, timer, url, body, options.trialTimeoutMs + 2000);
-      auto verdict = attempt.answered && attempt.status == 200 ? readTrialVerdict(attempt.body) : TrialVerdict();
+      if (tenant) tenant->checkAdmission();
+      auto attempt = co_await postTrial(context, timer, url, body,
+          tenant ? state::ActivationTrial::MEDIA_TYPE : "application/json", options.trialTimeoutMs + 2000);
+      if (tenant) tenant->checkAdmission();
+      auto verdict = attempt.answered && attempt.status == 200 ?
+          readTrialVerdict(attempt.body, *version, tenant) : TrialVerdict();
       std::string problem = !attempt.answered ? "unreachable: " + attempt.error
           : attempt.status == 401 ? "HTTP 401: the node requires the management token (--token or COWORKERD_MANAGEMENT_TOKEN)"
           : attempt.status != 200 ? "HTTP " + std::to_string(attempt.status)
-          : !verdict.valid ? "unreadable answer"
+          : (!verdict.valid || (tenant && !member.id.empty() && verdict.serverId != member.id)) ? "unreadable answer"
           : verdict.category == "UNAVAILABLE" ? "could not try: " + verdict.message : "";
       attempts += std::string(attempts.empty() ? "" : ",") + "{\"server\":" + quote(member.id.empty() ? url : member.id) +
           ",\"url\":" + quote(url) + ",\"elapsedMs\":" + std::to_string(attempt.elapsedMs) +
@@ -563,8 +652,12 @@ kj::Promise<void> runTrials(kj::Timer& timer, TrialContext& context, const char*
           : "the trial node could not run the trial load of " + label + " (" + problems + "); nothing flipped", record);
     }
     if (!decided.ok) {
+      if (tenant) {
+        tenant->result.category = decided.category;
+        tenant->result.message = decided.message;
+      }
       fail("trial load of " + label + " failed on node " + decided.serverId + ": " + decided.category + ": " + decided.message +
-          "; nothing flipped (the version was not published: it does not load)", record);
+          "; nothing flipped (the version was not published: it does not load)", record, true);
     }
     records += std::string(records.empty() ? "" : ",") + record;
     plan.trialLoaded.insert(version->workerId);
@@ -667,7 +760,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   const auto readStarted = std::chrono::steady_clock::now();
   if (!state.tenant(tenant)) co_await state.reloadTenant(tenant);
   auto current = currentOf(state, tenant);
-  requireWritable(tenant, current, options.controlPlane);
+  prepareWrite(tenant, current, options.controlPlane);
   co_await state.fetchDefinitions(namedDefinitions(current));
   const auto readRevision = state.index().revision;
   auto before = state.stateOf(tenant, &current);
@@ -687,7 +780,8 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     // Every new version loads on a node before anything flips (before the manifest names it). An upload without
     // activation moves no pointer: its versions are tried when one is activated.
     if (options.publishOnly) report << ",\"trial\":{\"enabled\":false,\"atActivation\":true}";
-    else co_await runTrials(timer, trials, name, previewInput, before, preview, readRevision, options, report, out);
+    else co_await runTrials(timer, trials, name, previewInput, IndexTrials{before, readRevision},
+        preview, options, report, out);
     report << ",\"publishedDefinitions\":" << preview.published.size();
   }
   if (options.pauseMs) {
@@ -699,7 +793,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   ManifestStore::Written written;
   try {
     written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      requireWritable(tenant, next, options.controlPlane);
+      prepareWrite(tenant, next, options.controlPlane);
       co_await state.fetchDefinitions(namedDefinitions(next));
       const TenantManifest base = next;
       auto attemptInput = co_await input(base, state.stateOf(tenant, &base));
@@ -727,7 +821,10 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   } catch (kj::Exception& error) {
     // The manifest has committed; repairing a reused object cannot turn that
     // into a deployment that definitely left nothing applied.
-    if (isStorageFailure(error)) markDeploymentOutcomeUnknown(error);
+    if (isStorageFailure(error)) {
+      state::markTenantRevisionUnknown(error, {tenant, written.manifest.revision});
+      markDeploymentOutcomeUnknown(error);
+    }
     throw;
   }
   if (rewritten) report << ",\"rewrittenAfterCommit\":" << rewritten;
@@ -812,7 +909,7 @@ kj::Promise<void> secretPut(ManifestStore& state, std::string worker, std::strin
   uint64_t setAtUnixMs = 0;
   const auto readRevision = state.index().revision;
   auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    requireWritable(tenant, next, controlPlane);
+    prepareWrite(tenant, next, controlPlane);
     auto& entry = next.workers[workerName];
     existed = entry.secrets.contains(name);
     setAtUnixMs = nowUnixMs();
@@ -839,7 +936,7 @@ kj::Promise<void> secretDelete(ManifestStore& state, std::string worker, std::st
   const auto tenant = tenantOf(worker), workerName = workerNameOf(worker);
   const auto readRevision = state.index().revision;
   auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    requireWritable(tenant, next, controlPlane);
+    prepareWrite(tenant, next, controlPlane);
     auto entry = next.workers.find(workerName);
     if (entry == next.workers.end() || !entry->second.secrets.contains(name))
       refuse("secret " + name + " of Worker " + worker + " is not set");
@@ -933,7 +1030,7 @@ int runSecretTool(int argc, char** argv) {
     if (argument == "--secrets-key-file" && index + 1 < argc) { arguments.keyFile = argv[++index]; continue; }
     if (argument == "--tenant" && index + 1 < argc) {
       tenant = argv[++index];
-      if (!tenantName(tenant)) refuse("invalid tenant ([a-z0-9][a-z0-9-]{0,62})");
+      if (!tenantName(tenant)) refuse("expected a lowercase DNS label as the tenant id");
       continue;
     }
     if (argument == "--max-retries" && index + 1 < argc) {
@@ -999,11 +1096,18 @@ std::string controlFailure(const kj::Exception& error, const std::string& printe
   // Only a refused trial prints before it refuses: its record is the last line.
   if (auto line = record.rfind('\n'); line != std::string::npos) record = record.substr(line + 1);
   // The failure's kind decides its answer (main.c++), never its reason's words: the store's, another writer's, or else.
-  const char* kind = deployment && error.getDetail(DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL) != kj::none ? "deployment-outcome-unknown"
+  auto attempted = deployment ? state::tenantWriteAttempt(error) : std::nullopt;
+  const char* kind = deployment && (attempted || error.getDetail(DEPLOYMENT_OUTCOME_UNKNOWN_DETAIL) != kj::none)
+      ? "deployment-outcome-unknown"
       : isStorageFailure(error) ? "storage" : isWriteConflict(error) ? "conflict"
       : error.getType() == kj::Exception::Type::DISCONNECTED ? "disconnected"
       : error.getType() == kj::Exception::Type::OVERLOADED ? "overloaded" : "failed";
-  return "{\"ok\":false,\"kind\":\"" + std::string(kind) + "\",\"reason\":" + quote(reason) +
+  std::string identity;
+  if (attempted) {
+    identity = ",\"tenantId\":" + quote(attempted->tenantId);
+    if (attempted->revision) identity += ",\"attemptedRevision\":" + quote(std::to_string(*attempted->revision));
+  }
+  return "{\"ok\":false,\"kind\":\"" + std::string(kind) + "\",\"reason\":" + quote(reason) + identity +
       ",\"record\":" + (record.starts_with("{") ? record : std::string("null")) + '}';
 }
 ToolOptions controlOptions(ControlContext& context) {
@@ -1018,6 +1122,37 @@ ToolOptions controlOptions(ControlContext& context) {
   return options;
 }
 }  // namespace
+
+kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
+    const state::Manifest& base, const state::Manifest& proposed,
+    std::shared_ptr<const VersionDefinition> target, state::ManifestLimits limits) {
+  KJ_REQUIRE(target.get() != nullptr && base.tenantId != DEFAULT_TENANT, "invalid API trial target");
+  ToolOptions options;
+  options.tenant = base.tenantId;
+  options.controlPlane = true;
+  options.memberStore = &service.storage;
+  options.memberTtlSeconds = service.ttlSeconds;
+  options.memberGraceMs = service.graceMs;
+  TrialContext transport{service.network, service.headers, service.managementToken};
+  DeploymentInput input;
+  input.versions.emplace(target->key(), target);
+  input.active.emplace(target->workerId, versionPin(*target));
+  Plan plan;
+  plan.workers.push_back(target->workerId);
+  std::ostringstream report, failure;
+  TrialResult result;
+  try {
+    co_await runTrials(service.timer, transport, "activate", input,
+        TenantTrials{base, proposed, limits, service.admitted, result}, plan, options, report, failure);
+  } catch (const kj::Exception&) {
+    if (!result.refusal) throw;
+    result.record = failure.str();
+    co_return result;
+  }
+  result.loaded = !plan.trialLoaded.empty();
+  result.record = R"({"operation":"activate")" + report.str() + '}';
+  co_return result;
+}
 
 // The Workers of a tenant its manifest names (a pointer, a version, a route or a secret), with their versions in upload
 // order, active version, validity, limits, routes and secrets (names and lengths) -- or one of them.
@@ -1148,7 +1283,7 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
         // failed. A same-version retry must finish that publication too.
         try {
           co_await context.state.writeTenant(tenantOf(workerId), [&](TenantManifest& next) -> kj::Promise<void> {
-            requireWritable(tenantOf(workerId), next, true);
+            prepareWrite(tenantOf(workerId), next, true);
             co_return;
           }, true);
         } catch (kj::Exception& error) {
@@ -1195,7 +1330,7 @@ kj::Promise<std::string> controlLimits(ControlContext& context, std::string work
     std::string versionId;
     WorkerLimits previous;
     auto written = co_await context.state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      requireWritable(tenant, next, true);
+      prepareWrite(tenant, next, true);
       auto entry = next.workers.find(workerNameOf(workerId));
       if (entry == next.workers.end() || !entry->second.active)
         refuse("Worker " + workerId + " is not deployed (its limits travel with its active version)");
@@ -1416,7 +1551,7 @@ kj::Promise<std::string> controlDeleteVersion(ControlContext& context, std::stri
     const auto tenant = tenantOf(workerId);
     ObjectCleanup cleanup;
     auto written = co_await context.state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      requireWritable(tenant, next, true);
+      prepareWrite(tenant, next, true);
       auto entry = next.workers.find(workerNameOf(workerId));
       if (entry == next.workers.end() || !entry->second.versions.contains(versionId))
         refuse("version " + versionId + " of Worker " + workerId + " was never uploaded");
@@ -1501,6 +1636,7 @@ kj::Promise<std::string> controlDeleteTenantObjects(ControlContext& context, std
   std::ostringstream out;
   try {
     if (!tenantName(tenant)) refuse("invalid tenant");
+    if (tenant == DEFAULT_TENANT) refuse("cannot delete the system tenant");
     auto gone = co_await definitionsOf(context.state, [&](const std::string& name) { return name == tenant; });
     auto remaining = co_await definitionsOf(context.state, [&](const std::string& name) { return name != tenant; });
     auto cleanup = co_await cleanupObjects(context.storage, gone.versions, remaining.versions, remaining.complete,
@@ -1562,7 +1698,7 @@ kj::Promise<std::string> controlSweepCleanup(ControlContext& context) {
 
 int runDeploymentTool(int argc, char** argv) {
   KJ_REQUIRE(argc > 0, "usage: coworkerd-apiserver tool <init|apply|upsert|remove|show|compile> [--storage-endpoint URL] "
-      "[--storage-bucket B] [--tenant T] [--manifest PATH] [--worker ID]... [--no-trial | --trial-server URL] "
+      "[--storage-bucket B] [--setup-file FILE] [--tenant T] [--manifest PATH] [--worker ID]... [--no-trial | --trial-server URL] "
       "[--trial-timeout-ms N] [--trial-address-map ADVERTISED=DIALED]... [--membership objectStore [--membership-ttl-seconds N] "
       "[--membership-grace-ms N]] [--token TOKEN], or coworkerd-apiserver tool secret <put|delete|list> ...");
   const std::string operation = argv[0];
@@ -1570,6 +1706,7 @@ int runDeploymentTool(int argc, char** argv) {
   if (operation == "secret") return runSecretTool(argc - 1, argv + 1);
   ToolOptions options;
   bool tenantGiven = false;
+  std::optional<std::filesystem::path> setupFile;
   std::optional<uint32_t> maxRetries;
   auto arguments = storeArguments();
   auto& objectConfig = arguments.config;
@@ -1597,8 +1734,12 @@ int runDeploymentTool(int argc, char** argv) {
     else if (flag == "--tenant") {
       // The tenant whose Workers the manifest names; without it, the default tenant.
       options.tenant = argv[index + 1];
-      KJ_REQUIRE(tenantName(options.tenant), "invalid tenant ([a-z0-9][a-z0-9-]{0,62})", argv[index + 1]);
+      KJ_REQUIRE(tenantName(options.tenant), "expected a lowercase DNS label as the tenant id", argv[index + 1]);
       tenantGiven = true;
+    }
+    else if (flag == "--setup-file") {
+      KJ_REQUIRE(operation == "init" && !setupFile && *argv[index + 1], "--setup-file requires init and one file");
+      setupFile = argv[index + 1];
     }
     else if (flag == "--manifest") options.manifest = argv[index + 1];
     else if (flag == "--code-directory") options.codeRoot = argv[index + 1];
@@ -1662,53 +1803,26 @@ int runDeploymentTool(int argc, char** argv) {
   auto headers = kj::HttpHeaderTable::Builder().build();
   auto& timer = io.provider->getTimer();
   ObjectStore storage(objectConfig, io.provider->getNetwork(), timer);
+  if (operation == "init") {
+    KJ_REQUIRE(objectConfig.backend == "s3", "cluster setup requires an object store");
+    // Only this explicit command asserts the operator's setup window.
+    // A negative read cannot release it after an uncertain create.
+    try {
+      control::SetupProposal proposal(setupFile, std::cerr);
+      const bool resume = proposal.dispatched();
+      control::ToolInit init(storage, proposal);
+      init.run(options.cleanupGraceMs).wait(io.waitScope);
+      std::cout << "{\"operation\":\"init\",\"bucket\":" << quote(objectConfig.bucket)
+                << ",\"format\":\"" << (resume ? "present" : "created") << "\",\"clusterId\":"
+                << quote(proposal.bucket().clusterId) << ",\"client\":" << storage.stats().json() << "}" << std::endl;
+      return 0;
+    } catch (const kj::Exception& error) {
+      refuse("bucket " + objectConfig.bucket + " stays reserved. Finish the same setup or discard the bucket and "
+          "the setup file together. " + error.getDescription().cStr());
+    }
+  }
   ManifestStore state(storage, timer, loadKey(arguments.keyFile), std::cerr);
   options.memberStore = &storage;
-  if (operation == "init") {
-    // Decide compatibility before creating either marker or any index. Old DO data is never migrated.
-    auto rootFormat = storage.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-    KJ_REQUIRE(rootFormat.status == 200 || rootFormat.status == 404, "cannot read the Durable Object format marker", rootFormat.status);
-    if (rootFormat.status == 404) {
-      KJ_REQUIRE(!storage.hasAny("do/").wait(io.waitScope),
-          "this bucket contains old-format Durable Object data; this version does not read it; use a new bucket; nothing written");
-    } else {
-      KJ_REQUIRE(rootFormat.bytes == DO_ROOT_FORMAT_BYTES, "the bucket has an incompatible Durable Object format marker; use a new bucket");
-    }
-    // A new cluster's bucket: its marker, and empty indexes so that the nodes' first reads find their hints.
-    const bool present = storage.get(CLUSTER_FORMAT_KEY).wait(io.waitScope).status == 200;
-    state.load(true, true).wait(io.waitScope);
-    if (rootFormat.status == 404) {
-      const auto created = storage.create(DO_ROOT_FORMAT_KEY, DO_ROOT_FORMAT_BYTES).wait(io.waitScope);
-      if (!created.created) {
-        rootFormat = storage.get(DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-        KJ_REQUIRE(rootFormat.status == 200 && rootFormat.bytes == DO_ROOT_FORMAT_BYTES,
-            "the bucket has an incompatible Durable Object format marker; use a new bucket");
-      }
-    }
-    std::string written;
-    auto empty = [&](const char* prefix, const std::string& bytes) {
-      if (readLatestRevision(storage, prefix, indexHintKey(prefix), 0, true).wait(io.waitScope).revision) return;
-      if (storage.create(revisionKey(prefix, 1), bytes).wait(io.waitScope).created) {
-        publishHint(storage, prefix, indexHintKey(prefix), 1).wait(io.waitScope);
-        written += std::string(written.empty() ? "" : ",") + quote(prefix);
-      }
-    };
-    // Each revision names its writer (this run of the tool): a create whose answer is lost is decided by reading it back.
-    TenantIndex index;
-    index.revision = 1;
-    index.writer = newWriter(state.writerInstance());
-    index.writtenAtUnixMs = index.writer.writtenAtUnixMs;
-    empty(TENANT_INDEX_PREFIX, tenantIndexJson(index));
-    CredentialIndex credentials;
-    credentials.revision = 1;
-    credentials.writer = newWriter(state.writerInstance());
-    credentials.writtenAtUnixMs = credentials.writer.writtenAtUnixMs;
-    empty(CREDENTIAL_INDEX_PREFIX, credentialIndexJson(credentials));
-    std::cout << "{\"operation\":\"init\",\"bucket\":" << quote(objectConfig.bucket) << ",\"format\":\"" << (present ? "present" : "created")
-              << "\",\"emptyIndexes\":[" << written << "],\"instance\":" << quote(state.writerInstance()) << ",\"client\":"
-              << storage.stats().json() << "}" << std::endl;
-    return 0;
-  }
   if (operation == "apply" || operation == "upsert") {
     KJ_REQUIRE(!options.manifest.empty(), "apply and upsert require --manifest");
     KJ_REQUIRE(options.workers.empty(), "--worker is only for remove");

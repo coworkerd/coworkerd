@@ -4,6 +4,8 @@
 // sums, and once a day removes past their retention (a node removes its own; these are the ones of the nodes that left).
 #include "control.h"
 #include "object-state.h"
+#include "state/tenant-identity.h"
+#include "state/usage-response.h"
 #include "support.h"
 
 #include <capnp/compat/json.h>
@@ -11,8 +13,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
@@ -43,6 +47,9 @@ bool constantEquals(const std::string& a, const std::string& b) {
 }
 
 ApiAnswer invalid(std::string reason) { return ApiAnswer::error(400, "INVALID_REQUEST", std::move(reason)); }
+ApiAnswer systemTenantReadOnly() {
+  return ApiAnswer::error(403, "FORBIDDEN", "only the internal tool can change the system tenant");
+}
 ApiAnswer notFound(const std::string& tenant) {
   return ApiAnswer::error(404, "TENANT_NOT_FOUND", "there is no tenant " + tenant);
 }
@@ -107,8 +114,8 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
       auto value = entry.getValue();
       if ((name == "outbound" || name == "egress") && !policyFields.insert(name).second)
         return invalid("duplicate field " + name);
-      if (name == "name") {
-        if (!creating) return invalid("a tenant's name cannot change");
+      if (name == "name" || name == "id") {
+        if (!creating) return invalid("a tenant's id cannot change");
         continue;
       }
       if (name == "hostnames") {
@@ -133,7 +140,7 @@ std::optional<ApiAnswer> applyTenantFields(TenantRecord& tenant, capnp::JsonValu
       } else if (name == "egress") {
         applyTenantEgress(tenant, value);
       } else {
-        return invalid("unknown field " + name + " (name, hostnames, quotas, defaultLimits, outbound, egress)");
+        return invalid("unknown field " + name + " (id, name, hostnames, quotas, defaultLimits, outbound, egress)");
       }
     }
   } catch (const kj::Exception& error) {
@@ -211,8 +218,9 @@ Authenticated authenticate(const ManifestStore& state, const std::string& adminC
   if (record.expiresAtUnixMs && nowMs() >= record.expiresAtUnixMs) return refuse("expired");
   // A credential acts only on a tenant the index names (a deletion removes its credentials; one that outlived it never
   // acts on a tenant created again under the name).
-  if (!state.index().tenants.contains(record.scope.substr(7))) return refuse("wrong");
-  return Authenticated{Caller{false, record.scope.substr(7), record.keyId}, {}, "tenant"};
+  const auto tenant = record.scope.substr(7);
+  if (tenant == DEFAULT_TENANT || !state.index().tenants.contains(tenant)) return refuse("wrong");
+  return Authenticated{Caller{false, tenant, record.keyId}, {}, "tenant"};
 }
 
 ReadTenant readTenant(const ManifestStore& state, const std::string& tenant) {
@@ -229,11 +237,14 @@ kj::Promise<ApiAnswer> createTenant(ManifestStore& state, std::string text) {
   std::optional<ApiAnswer> refused;
   auto body = parseBody(text);
   if (!body->problem.empty()) co_return invalid(body->problem);
-  auto name = field(body->json, "name");
-  if (!name.isString() || !tenantName(name.getString().cStr()))
-    co_return invalid("name: a tenant is [a-z0-9][a-z0-9-]{0,62} (\"routes\" and \"generation\" are reserved)");
   TenantRecord tenant;
-  tenant.name = name.getString().cStr();
+  try {
+    auto request = control::tenantCreation(body->json);
+    if (!request.id || !tenantName(*request.id)) co_return invalid("invalid tenant id");
+    tenant.name = std::move(*request.id);
+  } catch (const kj::Exception&) {
+    co_return invalid("invalid tenant id or conflicting name");
+  }
   bool hostnamesChanged = false;
   if (auto problem = applyTenantFields(tenant, body->json, true, hostnamesChanged)) co_return *problem;
   try {
@@ -273,6 +284,7 @@ ApiAnswer listTenants(const ManifestStore& state) {
 }
 
 kj::Promise<ApiAnswer> updateTenant(ManifestStore& state, std::string tenantName, std::string text) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   auto body = parseBody(text);
   if (!body->problem.empty()) co_return invalid(body->problem);
@@ -321,6 +333,7 @@ kj::Promise<ApiAnswer> updateTenant(ManifestStore& state, std::string tenantName
 }
 
 kj::Promise<ApiAnswer> deleteTenant(ControlContext& context, std::string name) {
+  if (name == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   auto& state = context.state;
   // Each step's record joins the tenant's `deletion` (visible in GET /v1/tenants/{t} while it runs).
@@ -409,6 +422,7 @@ kj::Promise<ApiAnswer> deleteTenant(ControlContext& context, std::string name) {
 }
 
 kj::Promise<ApiAnswer> createCredential(ManifestStore& state, std::string tenantName, std::string text) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   auto body = parseBody(text, true);
   if (!body->problem.empty()) co_return invalid(body->problem);
@@ -476,6 +490,7 @@ std::string namespaceRecordJson(const std::string& name, const ManifestNamespace
 // POST /v1/tenants/{t}/databases/{d}: a namespace of one shard whose class is the platform's SQL Worker. Creating one
 // that is already there answers it (the same request twice is one database), one that is being deleted is refused.
 kj::Promise<ApiAnswer> createDatabase(ManifestStore& state, std::string tenantName, std::string name) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   ManifestNamespace made;
   ManifestStore::Written written;
@@ -541,6 +556,7 @@ ApiAnswer readDatabaseRecord(const ManifestStore& state, std::string tenantName,
 // DELETE /v1/tenants/{t}/databases/{d}: marked deleting, as a version's deleted_classes marks a class -- no Binding
 // to it, no new request, and its objects' data stays until a later release's cleanup.
 kj::Promise<ApiAnswer> deleteDatabase(ManifestStore& state, std::string tenantName, std::string name) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   ManifestNamespace marked;
   ManifestStore::Written written;
@@ -583,6 +599,7 @@ ApiAnswer listNamespaceRecords(const ManifestStore& state, std::string tenantNam
 
 kj::Promise<ApiAnswer> deleteNamespaceRecord(ManifestStore& state, std::string tenantName, std::string worker,
     std::string className) {
+  if (tenantName == DEFAULT_TENANT) co_return systemTenantReadOnly();
   std::optional<ApiAnswer> refused;
   ManifestNamespace marked;
   uint64_t revision = 0;
@@ -648,6 +665,11 @@ kj::Promise<ApiAnswer> revokeCredential(ManifestStore& state, std::string tenant
 
 kj::Promise<ApiAnswer> usage(ObjectStore& storage, UsageCache& cache, std::optional<std::string> tenant, uint64_t from,
     uint64_t to) {
+  return control::readUsage(storage, cache, std::move(tenant), from, to, control::UsageView::RANGE);
+}
+
+kj::Promise<ApiAnswer> control::readUsage(ObjectStore& storage, UsageCache& cache, std::optional<std::string> tenant,
+    uint64_t from, uint64_t to, UsageView view) {
   if (to <= from) co_return invalid("to must be after from");
   if (to - from > 366ull * 24 * 3600 * 1000) co_return invalid("at most a year at a time");
   const auto firstHour = usageHour(from), lastHour = usageHour(to - 1);
@@ -688,38 +710,16 @@ kj::Promise<ApiAnswer> usage(ObjectStore& storage, UsageCache& cache, std::optio
       }
     }
   }
-  struct Sum { UsageCounts counts; uint64_t rows = 0; std::set<std::string> nodes; };
-  std::map<std::pair<std::string, std::string>, Sum> sums;  // (hour, tenant)
-  Sum total;
+  control::UsageResponse answer(tenant, from, to, std::move(ids));
   for (const auto& object : wanted) {
     auto found = cache.objects.find(object.key);
     if (found == cache.objects.end()) continue;
     const auto& stored = found->second.second;
     // An object names the node and the hour of its key.
     if (stored.nodeId != object.node || nodeUsageKey(stored.nodeId, stored.hour) != object.key) continue;
-    for (const auto& [name, counts] : stored.tenants) {
-      if (tenant && name != *tenant) continue;
-      for (auto* sum : {&sums[{stored.hour, name}], &total}) {
-        sum->counts.add(counts);
-        ++sum->rows;
-        sum->nodes.insert(stored.nodeId);
-      }
-    }
+    answer.add(stored);
   }
-  auto fields = [](const Sum& sum) {
-    return usageCountsFields(sum.counts) + ",\"nodes\":" + std::to_string(sum.nodes.size()) + ",\"nodeRows\":" + std::to_string(sum.rows);
-  };
-  std::string out = "{" + (tenant ? "\"tenant\":" + quote(*tenant) + "," : std::string()) + "\"from\":" + std::to_string(from) +
-      ",\"to\":" + std::to_string(to) + ",\"by\":\"hour\",\"nodes\":[";
-  size_t n = 0;
-  for (const auto& id : ids) out += (n++ ? "," : "") + quote(id);
-  out += "],\"rows\":[";
-  size_t index = 0;
-  for (const auto& [key, sum] : sums) {
-    out += std::string(index++ ? "," : "") + "{\"hour\":" + quote(key.first) + ",\"startUnixMs\":" +
-        std::to_string(usageHourStartMs(key.first)) + (tenant ? std::string() : ",\"tenant\":" + quote(key.second)) + "," + fields(sum) + "}";
-  }
-  co_return ApiAnswer::ok(out + "],\"total\":{" + fields(total) + "}}");
+  co_return answer.finish(view);
 }
 
 kj::Promise<UsageCleanup> cleanUsage(ObjectStore& storage, uint32_t retentionHours, uint64_t nowUnixMs) {
@@ -746,3 +746,95 @@ std::string UsageCleanup::json() const {
 }
 
 }  // namespace coworkerd
+
+namespace coworkerd::control {
+namespace {
+void accumulate(UsageCounts& sum, const UsageCounts& counts) {
+  constexpr auto max = std::numeric_limits<uint64_t>::max();
+  if (counts.requests > max - sum.requests || counts.logLines > max - sum.logLines ||
+      counts.egressBytes > max - sum.egressBytes) {
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("usage total exceeds the counter range"));
+    error.setDetail(UsageResponse::COUNTER_OVERFLOW_DETAIL, kj::heapArray<kj::byte>(0));
+    kj::throwFatalException(kj::mv(error));
+  }
+  requireStorage(counts.cpuMs >= 0 && counts.isolateMs >= 0 &&
+      std::isfinite(sum.cpuMs + counts.cpuMs) && std::isfinite(sum.isolateMs + counts.isolateMs),
+      "invalid usage total");
+  sum.add(counts);
+}
+}  // namespace
+
+UsageResponse::UsageResponse(std::optional<std::string> tenant, uint64_t from, uint64_t to,
+    std::set<std::string> nodes)
+    : tenant(std::move(tenant)), from(from), to(to), first(usageHour(from)), last(usageHour(to - 1)),
+      nodes(std::move(nodes)) {}
+
+bool UsageResponse::inRange(const std::string& hour, const std::string& name) const {
+  return includes(hour) && (!tenant || *tenant == name);
+}
+
+void UsageResponse::add(const NodeUsageHour& hour) {
+  nodes.insert(hour.nodeId);
+  for (const auto& [name, counts]: hour.tenants) {
+    if (!inRange(hour.hour, name)) continue;
+    auto& sum = hours[{hour.hour, name}];
+    requireStorage(sum.nodes.insert(hour.nodeId).second, "duplicate usage contribution");
+    accumulate(sum.counts, counts);
+    ++sum.rows;
+  }
+}
+
+void UsageResponse::unproven(const std::string& hour, const std::string& name) {
+  if (inRange(hour, name)) hours[{hour, name}].incomplete = true;
+}
+
+void UsageResponse::bound(const std::string& node, const std::string& firstRetained) {
+  nodes.insert(node);
+  observed.insert(node);
+  greatestBound = std::max(greatestBound, firstRetained);
+}
+
+std::string tenantUsageField(ApiAnswer day) {
+  return ",\"usageLast24h\":" + (day.status == 200 ? std::move(day.body) : "null");
+}
+
+ApiAnswer UsageResponse::finish(UsageView view) const {
+  using json::quote;
+  auto fields = [](const Sum& sum, bool incomplete) {
+    std::string out;
+    if (sum.rows) out = usageCountsFields(sum.counts) + ",";
+    else if (incomplete) out = "\"unavailable\":true,";
+    return out + "\"complete\":" + (incomplete ? "false" : "true") +
+        ",\"nodes\":" + std::to_string(sum.nodes.size()) + ",\"nodeRows\":" + std::to_string(sum.rows);
+  };
+  std::string out;
+  if (view == UsageView::RANGE) {
+    out = "{" + (tenant ? "\"tenant\":" + quote(*tenant) + "," : std::string()) +
+        "\"from\":" + std::to_string(from) + ",\"to\":" + std::to_string(to) +
+        ",\"by\":\"hour\",\"nodes\":[";
+    size_t n = 0;
+    for (const auto& id: nodes) out += (n++ ? "," : "") + quote(id);
+    out += "],\"rows\":[";
+  }
+  Sum total;
+  size_t n = 0;
+  for (const auto& [key, sum]: hours) {
+    const bool incomplete = sum.incomplete || key.first < greatestBound;
+    if (view == UsageView::RANGE) {
+      out += std::string(n++ ? "," : "") + "{\"hour\":" + quote(key.first) + ",\"startUnixMs\":" +
+          std::to_string(usageHourStartMs(key.first)) + (tenant ? std::string() : ",\"tenant\":" + quote(key.second)) +
+          "," + fields(sum, incomplete) + "}";
+    }
+    // Decision 125. A missing count affects completeness, never the sum.
+    total.incomplete |= incomplete;
+    if (!sum.rows) continue;
+    accumulate(total.counts, sum.counts);
+    total.rows += sum.rows;
+    total.nodes.insert(sum.nodes.begin(), sum.nodes.end());
+  }
+  auto encoded = "{" + fields(total, total.incomplete) + "}";
+  if (view == UsageView::TOTAL) return ApiAnswer::ok(std::move(encoded));
+  return ApiAnswer::ok(out + "],\"total\":" + encoded + "}");
+}
+
+}  // namespace coworkerd::control
