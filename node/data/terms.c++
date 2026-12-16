@@ -489,25 +489,40 @@ bool follows(const TermRecord& next, const TermRecord& old) {
   return next.shard == old.shard && next.previousTerm == old.number && next.previousOwner == old.owner;
 }
 
-kj::Promise<bool> released(TermStore& store, const TermRecord& term) {
+// Only bucket evidence closes a number across membership epochs. Seeing
+// term N rules out service through N-1, even if this attempt is refused.
+kj::Promise<std::optional<TermRecord>> readLatest(TermStore& store, Shard shard, Takeover& result) {
+  auto latest = co_await store.latest(shard);
+  if (latest) {
+    KJ_REQUIRE(latest->number > 0, "invalid latest term");
+    result.closedThrough = std::max(result.closedThrough, latest->number - 1);
+  }
+  co_return latest;
+}
+
+kj::Promise<bool> released(TermStore& store, const TermRecord& term, Takeover& result) {
   auto record = co_await store.release(term.shard, term.number);
   if (!record) co_return false;
   KJ_REQUIRE(record->shard == term.shard && record->number == term.number && record->owner == term.owner,
       "release does not match its term");
+  result.closedThrough = std::max(result.closedThrough, term.number);
   co_return true;
 }
 
-kj::Promise<std::optional<Takeover::Status>> claim(TermStore& store, const TermRecord& next,
+kj::Promise<std::optional<Takeover::Status>> claim(TermStore& store, const TermRecord& next, Takeover& result,
     std::span<const Member> members, bool retry, TermStore::CheckPartners checkPartners = {}) {
   co_await store.checkMarker();
   if (!(co_await store.active(next.shard))) co_return Takeover::NAMESPACE_GONE;
   // The earlier eligibility check may predate a slow marker check or
   // drain. No intervening await between the fresh snapshot and dispatch.
-  if (!retry && !(co_await store.membershipCurrent(next.shard, members))) co_return Takeover::INELIGIBLE;
+  const bool current = retry || (co_await store.membershipCurrent(next.shard, members));
   if (store.fenced(next)) co_return Takeover::SUPERSEDED;
+  if (!current) co_return Takeover::INELIGIBLE;
   if (checkPartners && !checkPartners()) co_return Takeover::INELIGIBLE;
   auto created = co_await store.createTerm(next, retry ? std::nullopt : std::optional(members),
       std::move(checkPartners));
+  if (created == TermStore::Creation::MATCH) result.closedThrough = next.number - 1;
+  if (store.fenced(next)) co_return Takeover::SUPERSEDED;
   if (created == TermStore::Creation::STALE_MEMBERSHIP ||
       created == TermStore::Creation::STALE_PARTNERS) co_return Takeover::INELIGIBLE;
   if (created != TermStore::Creation::MATCH) co_return Takeover::SUPERSEDED;
@@ -533,7 +548,7 @@ kj::Promise<void> recover(TermStore& store, TermPartners& partners, const TermRe
     const TermRecord& old, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm,
     Takeover& result) {
   result.lastOpen = old.number;
-  if (co_await released(store, old)) co_return;
+  if (co_await released(store, old, result)) co_return;
   if (old.partners.empty()) {
     if (uploadedSoleTerm == old.number && follows(next, old) &&
         old.owner.nodeId == next.owner.nodeId && old.owner.nodeEpoch < next.owner.nodeEpoch) co_return;
@@ -592,7 +607,9 @@ kj::Promise<Takeover> finishClaim(TermStore& store, const TermRecord& next, Take
   }
   // A simultaneous attempt can finish the same proposal during our wait.
   if (!existing && result.received < result.required) existing = co_await store.start(next.shard, next.number);
-  if (existing == Start::VOID || (co_await store.latest(next.shard)) != next || (co_await released(store, next))) {
+  if (existing == Start::VOID) result.closedThrough = next.number;
+  if (existing == Start::VOID || (co_await readLatest(store, next.shard, result)) != next ||
+      (co_await released(store, next, result))) {
     result.status = Takeover::SUPERSEDED;
   } else if (!(co_await store.active(next.shard))) {
     result.status = Takeover::NAMESPACE_GONE;
@@ -610,12 +627,20 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
     std::vector<Member> members, DatabaseSink markDue, std::optional<uint64_t> uploadedSoleTerm,
     PartnerPolicy policy) {
   validate(next);
-  Takeover result{Takeover::INELIGIBLE, next.number, 0, 0, 0, {}};
-  if (!eligible(next, members) || store.fenced(next)) co_return result;
-  auto latest = co_await store.latest(next.shard);
+  Takeover result{Takeover::INELIGIBLE, next.number, 0, 0, 0, {}, next.owner.nodeEpoch};
+  // A local fence already revokes authority, just as it does in claim().
+  if (store.fenced(next)) {
+    result.status = Takeover::SUPERSEDED;
+    co_return result;
+  }
+  if (!eligible(next, members)) co_return result;
+  auto latest = co_await readLatest(store, next.shard, result);
   bool retry = latest == next;
   if (retry) {
-    if (co_await released(store, next)) co_return result;
+    if (co_await released(store, next, result)) {
+      result.status = Takeover::SUPERSEDED;
+      co_return result;
+    }
   } else {
     if (latest ? !follows(next, *latest) : next.previousTerm != 0) {
       result.status = Takeover::SUPERSEDED;
@@ -629,8 +654,8 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
         // only when no other member comes before it (§6.2). eligible()
         // has checked that the owner is a member and ids are distinct.
         if (next.owner.nodeEpoch <= latest->owner.nodeEpoch) co_return result;
-        if ((co_await released(store, *latest)) && members.size() > 1) co_return result;
-      } else if (present(members, latest->owner.nodeId) && !(co_await released(store, *latest))) {
+        if ((co_await released(store, *latest, result)) && members.size() > 1) co_return result;
+      } else if (present(members, latest->owner.nodeId) && !(co_await released(store, *latest, result))) {
         co_return result;
       }
     }
@@ -641,7 +666,7 @@ kj::Promise<Takeover> takeOver(TermStore& store, TermPartners& partners, TermRec
         next.partners != choosePartners(members, next.owner.nodeId, {}, q.partners)) co_return result;
   }
 
-  if (auto failure = co_await claim(store, next, members, retry)) {
+  if (auto failure = co_await claim(store, next, result, members, retry)) {
     result.status = *failure;
     co_return result;
   }
@@ -666,22 +691,25 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     PartnerView view) {
   validate(old);
   validate(next);
-  Takeover result{Takeover::SUPERSEDED, next.number, old.number, 0, 0, {}};
+  Takeover result{Takeover::SUPERSEDED, next.number, old.number, 0, 0, {}, next.owner.nodeEpoch};
   if (!follows(next, old) || next.owner != old.owner || next.instance != old.instance ||
       !eligible(next, view.members) || store.fenced(next)) co_return result;
-  auto latest = co_await store.latest(old.shard);
+  auto latest = co_await readLatest(store, old.shard, result);
   if (latest != old && latest != next) co_return result;
-  if ((co_await store.start(old.shard, old.number)) != Start::OPEN || (co_await released(store, old))) {
+  if ((co_await store.start(old.shard, old.number)) != Start::OPEN || (co_await released(store, old, result))) {
     co_return result;
   }
 
   bool retry = latest == next;
   if (retry) {
-    if (co_await released(store, next)) co_return result;
+    if (co_await released(store, next, result)) co_return result;
   } else {
     // Coverage or another attempt's fence may have won during the reads.
     auto current = owner.refreshPartners(old, view);
     if (current.members != view.members) {
+      // Member loss can coincide with bucket coverage before the first
+      // fence. Refusing that plan leaves the old term serving.
+      if (!owner.partnerFence(old) && !store.fenced(old)) result.lastOpen = 0;
       result.status = Takeover::INELIGIBLE;
       co_return result;
     }
@@ -707,7 +735,7 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
     if (!fence) fencePartners(store, owner, old, expected);
     KJ_REQUIRE(store.fenced(old), "old term must remain fenced");
     co_await owner.uploadAll(old);
-    if ((co_await store.latest(old.shard)) != old || (co_await released(store, old))) co_return result;
+    if ((co_await readLatest(store, old.shard, result)) != old || (co_await released(store, old, result))) co_return result;
   }
   TermStore::CheckPartners check;
   if (!retry) {
@@ -720,7 +748,7 @@ kj::Promise<Takeover> changePartners(TermStore& store, OwnerDrain& owner, TermRe
       return plan.partners == next.partners && plan.confirmations == next.confirmations;
     };
   }
-  if (auto failure = co_await claim(store, next, view.members, retry, std::move(check))) {
+  if (auto failure = co_await claim(store, next, result, view.members, retry, std::move(check))) {
     result.status = *failure;
     co_return result;
   }
