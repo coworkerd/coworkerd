@@ -1,7 +1,10 @@
 name: CI
 
+# A pull request is checked on request, not on a push: adding the `run-ci` label starts one run on the current head,
+# and the run takes the label off again. CONTRIBUTING.md says when to ask for one. `main` is checked after every merge.
 on:
   pull_request:
+    types: [labeled]
   push:
     branches: [main]
 
@@ -9,19 +12,39 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Any other label starts a run in which every job is skipped. It gets a group of its own, so that it neither cancels
+  # a requested run of the same pull request nor waits behind one.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && format('-other-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   WRANGLER_SEND_METRICS: 'false'
 
 jobs:
+  request-taken:
+    # Adding the label asks for one run. Taking it off here makes the next request the same act.
+    name: Take the request label off
+    if: github.event_name == 'pull_request' && github.event.label.name == 'run-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove the label
+        # The token of a pull request from a fork cannot write. A maintainer takes the label off there.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X DELETE "repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}/labels/run-ci"
+
   changes:
     # A pull request that changes only documents skips the builds and the cluster and runs the document check.
     # A pull request that changes only modules of 0.7 that nothing calls yet (and documents) runs the builds and the
     # unit tests and skips the cluster: its own tests decide. Each cut-over pull request of 0.7 removes the
     # directories it wires in from the "modules" case below, so that from then on they run the cluster again.
     name: Changed paths
+    # Every other job needs this one, so a run that another label started does nothing.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'run-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -321,7 +344,7 @@ jobs:
     # This name is the required status check in the main ruleset.
     name: Build and unit tests (linux-x86_64)
     needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
