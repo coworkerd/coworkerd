@@ -1130,43 +1130,13 @@ private:
     ObjectState state = ObjectState::REBUILDING;
     std::vector<ManifestFacet> facets;
   };
-  kj::Promise<void> sealLoop();
-  kj::Promise<void> sealNow(std::string reason);
-  using SealedFrames = std::map<std::string, std::tuple<uint32_t, uint32_t, uint32_t>>;
-  kj::Promise<void> sealMultipart(std::string reason, uint64_t selectionEnd);
-  kj::Promise<void> finishSeal(uint64_t first, uint64_t last, uint64_t segment, uint64_t epoch,
-      const std::set<std::string>& touched, const SealedFrames& frames);
-  bool sealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
-  bool multipartSealSelectionCurrent(uint64_t epoch, uint64_t revision) const;
-  bool sealEpochCurrent(uint64_t epoch) const;
-  void changedSealPosition(uint64_t sequence);
-  void confirmSealPosition(uint64_t sequence);
-  void queueMultipartSeal(const LogRecord& record);
-  void invalidateMultipartProof(const LogRecord& record);
-  void clearMultipartPublication(const Object& object);
-  void trackMultipartSuccessor(const Object& object);
-  void advanceMultipartSealOwner(const Object& object);
   void markObjectGone(Object& object);
-  kj::Promise<void> pollMultipartSuccessor();
-  bool sealDrainExpired() const;
   // With `offLoop` (holding `body`), the store requests run on a worker thread with a client of their own.
   kj::Promise<bool> uploadSegment(const SegmentHeader& header, const std::string& body,
-      std::string payloadSha256 = {}, bool observeDrainDeadline = false,
+      std::string payloadSha256 = {},
       std::shared_ptr<const std::string> offLoop = nullptr);
-  struct SealPublication {
-    uint64_t epoch, revision, shardEpoch;
-    std::vector<ManifestSegment> segments;
-    std::vector<uint64_t> positions;
-  };
-  struct MultipartSeal {
-    uint64_t epoch, revision;
-    std::map<std::string, SealPublication> remaining;
-  };
-  kj::Promise<void> publishMultipartSeal();
-  kj::Promise<void> finishMultipartSealPrefix();
   kj::Promise<bool> writeManifest(Object& object, bool withSnapshot,
-      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr,
-      const SealPublication* publication = nullptr);
+      std::optional<uint64_t> expectedRevision = std::nullopt, const SnapshotImage* image = nullptr);
   kj::Promise<void> housekeeping();
   kj::Promise<void> forgetNamespaces(std::shared_ptr<const DeploymentState::NamespaceOwners> before);
   void scheduleIdleCheckpoint(Object& object);
@@ -1293,7 +1263,7 @@ private:
   kj::Promise<void> forceRecoverySnapshot(std::string objectName, std::string staging = {},
       std::function<void()> validate = {});
   kj::Promise<void> healLoop();
-  kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest, bool reportReadFailure = false);
+  kj::Promise<void> retireFencedTails(Object& object, const ObjectManifest& manifest);
   class ReplayState;
   kj::Promise<std::map<uint32_t, Facet>> replayToAsync(RootStorageRef destination, std::string historyName,
       uint64_t bookkeepingEpoch, std::string staging, std::vector<TransactionRecord> history,
@@ -1364,38 +1334,6 @@ private:
   std::map<std::pair<uint64_t, uint64_t>, OwnerWalPart> ownerWalParts;
   uint64_t ownerWalReads = 0, ownerWalReadBytes = 0, largestOwnerWalRead = 0;
   std::function<void()> ownerTailReadHookForTest;
-  // Changes that invalidate a pending normal-seal selection; appends are outside its fixed prefix.
-  uint64_t sealSelectionRevision = 0;
-  uint64_t multipartSealScanThrough = 0, multipartSealSelectionRevision = 0;
-  std::set<uint64_t> multipartSealSelected;
-  bool multipartSealActive = false;
-  // Dirty hosts select from the existing per-object WAL index. A manifest can
-  // cover an object's prefix while another object still pins the node-wide WAL.
-  std::set<std::string> multipartSealDirty;
-  std::map<std::string, uint64_t> multipartSealPublishedThrough;
-  struct MultipartSuccessor {
-    // This proof can retire WAL from this ownership epoch and earlier.
-    uint64_t sourceOwnership = 0;
-    uint64_t checkedRevision = 0, inputRevision = 0;
-    // Listing progress survives failed GETs. Only a successful proof check can
-    // advance checkedRevision and suppress the next read of this manifest.
-    uint64_t listedRevision = 0;
-    std::string listingToken;
-    uint64_t proofRetryRevision = 0;
-    kj::TimePoint proofRetryAt = kj::origin<kj::TimePoint>();
-  };
-  std::map<std::string, MultipartSuccessor> multipartSuccessors;
-  uint64_t multipartProofToken = 0;
-  std::string multipartSuccessorCursor;
-  struct MultipartSealWork {
-    uint64_t positions = 0, metadataDecodes = 0, successorPolls = 0, proofPasses = 0, proofDecodes = 0, proofFailures = 0;
-  } multipartSealWork;
-  // Keep only references once every segment is uploaded. A partial publication
-  // can resume with the same immutable keys after an object-store failure.
-  std::optional<MultipartSeal> multipartSeal;
-  // A manifest can cover these positions before an earlier, unresolved object
-  // lets us retire the node-wide WAL prefix.
-  std::set<uint64_t> multipartPublished;
   std::map<uint64_t, LogRecord> parsed;
   // Sequences in `parsed`, ordered within the logical object (including its facets).
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
