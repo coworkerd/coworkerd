@@ -76,6 +76,14 @@ test('the usage export selects exactly 1 May 2026 UTC with an exclusive end', ()
   ]);
 });
 
+test('the export warns about a failed request above the unsigned 64-bit limit', () => {
+  const prose = usage.replace(/\s+/g, ' ');
+  const limit = prose.match(/whole request to fail with no total if any required sum exceeds ([0-9,]+)/);
+  assert.ok(limit);
+  assert.equal(BigInt(limit[1].replaceAll(',', '')), (1n << 64n) - 1n);
+  assert.match(prose, /including the tenant detail request/);
+});
+
 test('deployment confirmation preserves the published position beyond 2^53', () => {
   const status = section('Checking a tenant deployment in 0.7');
   const {revision, change} = JSON.parse(example(status, 'json'));

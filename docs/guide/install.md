@@ -855,8 +855,16 @@ Check both `rows` and `total` against the [usage reply rules](../control-plane-a
 - `complete: false` with counters gives only the proven subtotal. With `unavailable: true` there
   are no proven counters. Recheck before expiry and preserve any gap in the export.
 - An empty range can have `complete: true` with no counters. Only a numeric zero proves zero.
-- On `503 STORAGE_UNAVAILABLE` retry the whole range. If the administrator's `GET /v1/usage`
-  returns `422 USAGE_TENANT_REQUIRED`, request each tenant separately.
+- If a store read fails, retry the whole range after recovery. The usage endpoint returns
+  `503 STORAGE_UNAVAILABLE`. A tenant record can still be read with `usageLast24h: null` if
+  only the usage lookup failed. For `422 USAGE_TENANT_REQUIRED` on the administrator's
+  `GET /v1/usage`, request each tenant separately.
+
+The same counters and flags apply to `usageLast24h` on `GET /v1/tenants/{id}` for the same
+24 hours and observations. Preserve the integer counts (`requests`, `logLines` and `egressBytes`)
+exactly. The 0.7 contract requires the whole request to fail with no total if any required sum
+exceeds 18,446,744,073,709,551,615. This applies to a sum across nodes or hours, including the
+tenant detail request. A successful response with a null field cannot signal integer overflow.
 
 ### Forwarding loops
 
@@ -1143,6 +1151,10 @@ or asset bytes live under `tenants/acme/definitions/`, `tenants/acme/packages/` 
 `tenants/acme/modules/` respectively. Even a single-file Worker uses tenant storage. Never fall
 back to a shared hash directory or another tenant's copy.
 
+For quota checks, use `counts.workers` in tenant details. The 0.7 contract counts every name
+in the manifest, even one with no active version. Removing the last secret leaves the count
+unchanged if the name remains. A node's list of active versions answers a different question.
+
 - A credential belongs to its tenant and key id together. The control plane reads
   `credentials/acme/<key id>` and its `.revoked` mark by name and verifies the active tenant.
   A key with the same suffix for another tenant is independent. Invalid or revoked credentials
@@ -1235,8 +1247,9 @@ There is no confirmed `change` to wait for. Never replay the edit automatically.
 
 **If a node stays unconfirmed**, check its current epoch and heartbeat, drain state and summary
 age. A draining node cannot confirm. During a membership outage all last known nodes count as
-unconfirmed. In `members/<nodeId>/<epoch>.summary`, `storage.appliedTenantsRevision` is null. Read
-`deployment.progress` in the [member summary](../cluster-state.md#3-membership).
+unconfirmed. The epoch registration and `members/<nodeId>/<epoch>.summary` carry no `format`
+field. Check the required identity fields. In the summary, `storage.appliedTenantsRevision`
+is null. Read `deployment.progress` in the [member summary](../cluster-state.md#3-membership).
 
 - `coverage: "loaded"` limits the counts to this node. Neither `digest` nor the tenant revision
   establishes progress. `through` must include the writer at or beyond the requested sequence.
