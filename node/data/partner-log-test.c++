@@ -5012,6 +5012,107 @@ void facetSchedules(kj::WaitScope& wait) {
   }
 }
 
+// A holds the finish slot. The first scan of a closed term orders B
+// before C. The other scan lists C first. With finish first both queue
+// before recovery lends B a slot. With recovery first vary when finish
+// joins (F). Split A and B so each final PUT returns a slot (A/B)
+// independently of the first trim reaching disk (P/Q) and replying (a/b).
+void scanSchedules(kj::WaitScope& wait) {
+  unsigned count = 0;
+  for (bool scopedFirst : {false, true}) {
+    std::string order = scopedFirst ? "ABPQab" : "ABFPQab";
+    do {
+      if (order.find('P') > order.find('a') || order.find('Q') > order.find('b')) continue;
+      KJ_CONTEXT(scopedFirst, order.c_str());
+      Fake io;
+      io.limit = 620;
+      io.pageSizeLimit = 3;
+      PartnerLimits limits;
+      limits.recoveryUploads = limits.finishUploads = 1;
+      PartnerLog log("peer", io, 30000, io.limit, io, limits);
+      auto b = otherTenant(1), c = otherTenant(2);
+      for (uint64_t n = 1; n <= 2; ++n) confirmed(Record{n}.send(log).wait(wait), n);
+      for (uint64_t n = 1; n <= 2; ++n)
+        confirmed(Record{n, b, old, tenantB.number}.send(log).wait(wait), n, b);
+      confirmed(Record{1, c, old, tenantB.number}.send(log).wait(wait), 1, c);
+      io.fences.emplace_back(tenantB, old);
+      (scopedFirst ? io.backgroundOrder : io.scopedOrder) = {0, 2, 1};
+      io.create.hold = io.evidence.hold = true;
+      auto busy = log.finish(shard, old, successor, {}, 1);
+      KJ_REQUIRE(!busy.poll(wait) && io.attempts.size() == 1);
+      io.create.waiting.front()->fulfill();
+      KJ_REQUIRE(!busy.poll(wait) && io.attempts.size() == 2 && io.evidence.waiting.size() == 1);
+      std::optional<kj::Promise<PartnerPage>> finish;
+      if (scopedFirst) {
+        finish.emplace(log.finish(tenantB, old, successor, {}, 2));
+        KJ_REQUIRE(!finish->poll(wait) && log.activity().queuedUploads == 2);
+      }
+      auto scan = log.tick(1);
+      KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 3 && io.attempts.back().database == b);
+      io.create.waiting.at(2)->fulfill();
+      KJ_REQUIRE(!scan.poll(wait) && io.attempts.size() == 4 && io.evidence.waiting.size() == 2);
+      KJ_REQUIRE(io.durable.size() == 5 && io.bucket.size() == 2);
+      for (size_t i = 0; i < 4; ++i) {
+        auto& key = io.attempts[i];
+        auto n = i % 2 + 1;
+        KJ_REQUIRE(key.database == (i < 2 ? db : b) && key.file.start == n && key.file.end == n);
+      }
+      io.evidence.hold = false;  // Only the two first trims are gated.
+      std::array<bool, 2> returned{}, persisted{}, replied{};
+      std::array<size_t, 2> reply{};
+      for (char event : order) {
+        KJ_CONTEXT(event);
+        if (event == 'F') {
+          finish.emplace(log.finish(tenantB, old, successor, {}, 2));
+        } else if (event == 'A' || event == 'B') {
+          auto i = event - 'A';
+          returned[i] = true;
+          io.create.waiting.at(2 * i + 1)->fulfill();
+        } else if (event == 'P' || event == 'Q') {
+          auto i = event - 'P';
+          persisted[i] = true;
+          reply[i] = io.trimReply.waiting.size();
+          io.trimReply.hold = true;
+          io.evidence.waiting.at(i)->fulfill();
+        } else {
+          auto i = event - 'a';
+          replied[i] = true;
+          io.trimReply.waiting.at(reply[i])->fulfill();
+        }
+        wait.poll();
+        io.trimReply.hold = false;
+        // C can take recovery immediately, or the finish slot once
+        // the scoped scan has joined. Neither trim can delay it.
+        bool started = returned[1] || (finish && returned[0]);
+        KJ_REQUIRE(io.attempts.size() == 4 + unsigned(started));
+        if (started) {
+          auto& key = io.attempts.back();
+          KJ_REQUIRE(key.database == c && key.file.start == 1 && key.file.end == 1);
+        }
+        KJ_REQUIRE(log.activity().queuedUploads == 1 + unsigned(scopedFirst));
+        KJ_REQUIRE(log.activity().slotHandoffs == unsigned(scopedFirst) + unsigned(started));
+        KJ_REQUIRE(!finish || !finish->poll(wait));
+        KJ_REQUIRE(io.durable.contains({2, 1}));
+        for (size_t i = 0; i < 2; ++i) {
+          // Trim 2 needs both PUT 2 and the reply to trim 1.
+          auto through = unsigned(persisted[i]) + unsigned(replied[i] && returned[i]);
+          KJ_REQUIRE(io.streams.at(i).uploadedThrough == through, i);
+          for (uint64_t n = 1; n <= 2; ++n)
+            KJ_REQUIRE(io.durable.contains({i, n}) == (n > through), i, n);
+        }
+      }
+      io.create.release();
+      auto page = finish->wait(wait);
+      scan.wait(wait);
+      busy.wait(wait);
+      KJ_REQUIRE(page.databases == (std::vector<Database>{b, c}) && page.next.empty());
+      KJ_REQUIRE(io.attempts.size() == 5 && io.bucket.size() == 5 && io.durable.empty());
+      ++count;
+    } while (std::next_permutation(order.begin(), order.end()));
+  }
+  KJ_REQUIRE(count == 1440);
+}
+
 // Frames of one commit with pages of any size. The last frame commits.
 std::string pagesOf(uint32_t size, std::initializer_list<uint32_t> numbers, uint32_t count) {
   std::string bytes;
@@ -6111,6 +6212,7 @@ int main() {
   hintsBeforeLogs(wait);
   schedules(wait);
   facetSchedules(wait);
+  scanSchedules(wait);
   deletedFacetOnFinish(wait);
   deletedFacetOnSilence(wait);
   deletedFacetReadFails(wait);
