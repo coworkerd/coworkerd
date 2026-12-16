@@ -688,6 +688,8 @@ void adoptDuringLookup(kj::WaitScope& wait) {
   s.links->follow(s.control, {local, peer});
   s.connection(1, true);
   Growth growth(s);
+  // Consume the earlier connection notification before adoption.
+  check(!run.poll(wait) && !s.waits, "deadline before adoption");
   s.time = 1000;
   s.drive.adopt(owned, *s.links, s.binding);
   check(!run.poll(wait) && s.deadline == 10 && growth.confirms(), "adoption did not start deadline");
@@ -949,6 +951,7 @@ void pinned(kj::WaitScope& wait) {
         [&](FileKey id, coworkerd::ListedObject item, const ltx::Codec& codec, ltx::Page page)
             -> kj::Promise<SelectedRead> {
       if (id == chain.file(2)) co_return SelectedRead{ltx::Metadata{}, {}};
+      check(scenario < 2 || chain.attempts == 1, "accepted changed HEAD at relist");
       co_return std::async(std::launch::async, [&] {
         kj::EventLoop loop;
         kj::WaitScope recovery(loop);
