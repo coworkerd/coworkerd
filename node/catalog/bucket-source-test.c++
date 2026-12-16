@@ -2865,6 +2865,9 @@ void deploymentReport(kj::WaitScope& wait) {
   n.tenant.revision = 2;
   n.tenant.computation[0] = 2;
   n.store.publish(n.tenant);
+  auto head = n.live.restoreSource().read("a").wait(wait);
+  check(head && head->revision == 2 && std::get<Tenant>(n.live.tenants().byId("a").wait(wait)) == held,
+      "restore must read the fresh head without replacing the resident view");
   n.source.now = 10;
   n.live.recheckDue().wait(wait);
   auto refreshed = inspect(2, "a:2\ndefault:1\n");
