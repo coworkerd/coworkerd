@@ -838,6 +838,10 @@ The file records when a log source was inaccessible. Compare its timestamps with
 On the hosted kernel archive job, download `cluster-failure-<arch>-<attempt>` from the workflow run to
 get those files and the cluster runner's combined output in `cluster.log`.
 
+When that job fails after the kernel itself was built, `kernel-unverified-<arch>-<attempt>` holds the
+two kernel binaries for local development. They passed the kernel's own tests and no product check, are
+kept for three days and are never published. Restore the executable bit after the download.
+
 ## Cases
 
 | Case | Product behavior whose regression fails the case |
