@@ -110,6 +110,7 @@ TermChecks NodeClaim::checks() const {
   };
   result.waitToDispatch = waitToDispatch;
   result.afterCreate = afterCreate;
+  result.sending = sending;
   return result;
 }
 
@@ -421,6 +422,24 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
     co_return DurableLog::ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "cannot install the selected database"};
   }
   co_return checkRoot(node, target, epoch, true);
+}
+
+uint64_t NodeControl::heldTerm(const Shard& shard) const {
+  auto it = openings.find({shard.namespaceId, shard.number});
+  if (it == openings.end()) return 0;
+  auto& held = *it->second;
+  if (held.draining || !revocations || revocations->isRevoked(shard, held.term) ||
+      !peers.ready(held.winner.owner)) return 0;
+  return held.term.number;
+}
+
+void NodeControl::fenceOpening(const Shard& shard, uint64_t through) {
+  auto it = openings.find({shard.namespaceId, shard.number});
+  if (it == openings.end() || it->second->term.number > through) return;
+  auto& held = *it->second;
+  held.release();
+  dispatch.release(shard, held.term);  // Revokes the term before releasing the pin.
+  openings.erase(it);
 }
 
 void NodeControl::releaseOpenings() {

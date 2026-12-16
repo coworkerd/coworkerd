@@ -159,19 +159,35 @@ public:
   // Whether this node may hold shards ("" when it may): processes, the store's create-if-absent, the membership.
   std::string unavailable() const;
   uint64_t heldShardEpoch(const std::string& ns, uint32_t shard) const {
+    if (routes) return routes->current({ns, shard});
     auto it = held.find({ns, shard});return it == held.end() ? 0 : it->second.epoch;
   }
   size_t heldCount() const { return held.size(); }
-  bool holds(const std::string& namespaceId, uint32_t shard) const { return held.contains({namespaceId, shard}); }
+  bool holds(const std::string& namespaceId, uint32_t shard) const { return heldShardEpoch(namespaceId, shard) != 0; }
   // The state endpoint's section: the shards held, by namespace, the takeovers by reason, the releases, the refusals
   // by code, the forwarding, the cache and the store's work.
   std::string json() const;
 
 private:
+  friend class DurableLogPort;
   friend void data::bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, data::DataHooks);
   std::weak_ptr<data::NodeControl> dataControl;
   DurableRootGuard* rootGuard = nullptr;
   using Key = std::pair<std::string, uint32_t>;
+  // The data cutover installs this service once. Standalone placement
+  // targets do not link the node's log or storage implementations.
+  struct Routes {
+    virtual ~Routes() noexcept(false) = default;
+    virtual kj::Promise<ShardRoute> resolve(Key) = 0;
+    virtual uint64_t current(const Key&) const = 0;
+    virtual void fence(const Key&, uint64_t through) = 0;
+    virtual void drop() = 0;
+  };
+  struct Registered;
+  std::unique_ptr<Routes> routes;
+  static std::string termNonce();
+  void useDataRoutes();
+  kj::Promise<ShardRoute> registeredRoute(Key, std::optional<uint64_t> incoming);
   struct Held {
     uint64_t epoch = 0, dataEpoch = 0, nodeEpoch = 0, acquiredAtUnixMs = 0;
     std::string reason;

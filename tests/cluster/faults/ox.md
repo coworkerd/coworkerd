@@ -566,6 +566,25 @@ use the root name `<namespace>/<object>/1`. The receiver derives its
 storage id from the registered root and data epoch. The child uses an
 independently fixed test vector. Update the two fixture binaries together.
 
+### Route the first request through a registered shard
+
+For `data-port-log`, the fixture supplies a registered lease, namespace,
+restart observations and process launch. The node reads the bucket to
+select the owner. Before the first term, check that an unreadable listing
+or a different instance cannot authorize a PUT. Protect a peer whose
+heartbeat is absent but whose registration remains. Check the destination
+epoch, refusal of a second hop and loss of eligibility at dispatch. Drop
+ownership during a suspended listing and release the late answer.
+
+Let the first PUT win and fail the next namespace check. The term must
+have no start or local authority. On retry, change the order with a
+protected peer. Cancel the first waiter while a local request, a forwarded
+request and background work wait on the same selection. Require one
+read of membership and the original proposal, locator and OPEN. Match
+the nonce in the fixture's `ox-winner` line against the locator from
+the independent bucket listing. After the writer drains, fence the
+term and check the lease on the namespace pin has ended.
+
 ### Keep the control loop stopped through both confirmations
 
 Pass `dispatch` after the descriptor to the fixture child. Give it a

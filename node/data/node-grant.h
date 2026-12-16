@@ -27,6 +27,10 @@ struct NodeClaim {
   std::function<kj::Promise<void>(const TermRecord&)> afterCreate = {};
   std::function<kj::Promise<void>(const AlarmLocator&)> beforeLocator = {};
 
+  std::function<void(const TermRecord&, bool)> sending = {};
+  // A route's successor and partners must use the same complete view.
+  // The term module repeats that read immediately before a fresh PUT.
+  std::optional<std::vector<Member>> selection = {};
   TermChecks checks() const;
 };
 
@@ -111,7 +115,9 @@ private:
     KJ_REQUIRE(canAcquire(proposal), "shard already held");
     bindLocator(checks, claim, proposal);
     auto store = terms(members.bind(shard, std::move(checks)));
-    auto view = co_await members.read(shard);
+    std::vector<Member> view;
+    if (claim.selection) view = std::move(*claim.selection);
+    else view = co_await members.read(shard);
     auto result = co_await takeOver(store, partners, proposal, std::move(view),
         std::move(markDue), uploadedSoleTerm, policy);
     if (result.status != Takeover::OPEN) co_return result;

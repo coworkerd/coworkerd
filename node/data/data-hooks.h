@@ -21,6 +21,7 @@ class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
 struct OpenedShard;
+struct RouteInputs;
 struct WriterOpening;
 struct OwnerInventory;
 class NodeUploadBudget;
@@ -49,6 +50,7 @@ struct DataHooks {
   PeerLookup lookup = {};
   // Same deletion notices as dispatch. Required for remote work and journal recovery.
   std::shared_ptr<NamespaceRevocations> revocations = {};
+  std::shared_ptr<const RouteInputs> routes = {};
 };
 
 struct NodeControl {
@@ -61,6 +63,7 @@ struct NodeControl {
   PeerLookup lookup;
   DurableShards& shards;
   std::shared_ptr<NamespaceRevocations> revocations;
+  std::shared_ptr<const RouteInputs> routes;
   // One node account across grants, databases and membership rotations.
   std::shared_ptr<NodeUploadBudget> uploads = {};
   std::shared_ptr<const OwnerInventory> retained = {};
@@ -69,6 +72,8 @@ struct NodeControl {
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();
+  uint64_t heldTerm(const Shard&) const;
+  void fenceOpening(const Shard&, uint64_t through);
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<OpenedShard>> openings = {};
 };
 

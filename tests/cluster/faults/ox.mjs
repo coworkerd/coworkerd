@@ -414,6 +414,7 @@ export async function oxFirstTerm(binary, keys, {
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
+  let winner;
   const logWriter = typeof processWriter?.waitForExit === 'function';
   if (logWriter) {
     assert.equal(typeof processWriter.waitForReady, 'function');
@@ -445,7 +446,13 @@ export async function oxFirstTerm(binary, keys, {
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {
+      if (line.startsWith('ox-winner ')) {
+        assert.ok(logWriter && !winner && !introduced);
+        [, winner] = /^ox-winner ([a-f0-9]{32})$/.exec(line);
+        continue;
+      }
       if (line === 'ox-writer-started') {
+        assert.ok(winner);
         assert.ok(logWriter && !introduced);
         await processWriter.waitForReady();
         introduced = true;
@@ -550,7 +557,7 @@ export async function oxFirstTerm(binary, keys, {
   const expected = [{ kind: 'term', ...term }];
   if (!race || race.adopted) {
     expected.push({ kind: 'start', ...term },
-      { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: 'b'.repeat(32) });
+      { kind: 'locator', ...term, nodeId: 'owner', memberEpoch: '1', presence: logWriter ? winner : 'b'.repeat(32) });
   }
   if (rotate) {
     const next = { ...term, term: '2' };

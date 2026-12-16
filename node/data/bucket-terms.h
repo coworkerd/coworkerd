@@ -75,6 +75,9 @@ struct TermChecks {
   // Isolated fault tests may delay this exact winner before returning
   // to the namespace grant's post-create check. No hook in the daemon.
   std::function<kj::Promise<void>(const TermRecord&)> afterCreate;
+  // Remember an unresolved conditional create across caller cancellation.
+  // Retain our winner until adoption. Clear only a definite failure or conflict here.
+  std::function<void(const TermRecord&, bool)> sending = {};
 };
 
 // docs/durable-data-format.md §§6.1–6.5. Objects is the node's ObjectStore
@@ -175,7 +178,9 @@ public:
           co_return false;
         }
         KJ_REQUIRE(!fenced(proposal), "term fenced before dispatch");
-        winner = co_await create(target, bytes);
+        if (checks.sending) checks.sending(proposal, true);
+        winner = co_await create(target, bytes, &proposal);
+        if (checks.sending && winner != bytes) checks.sending(proposal, false);
         if (change && winner != bytes) change->lost();
         if (winner == bytes && checks.afterCreate) {
           co_await checks.afterCreate(proposal);
@@ -353,7 +358,7 @@ private:
     co_return std::move(*term);
   }
 
-  kj::Promise<std::string> create(EpochKey target, std::string bytes) {
+  kj::Promise<std::string> create(EpochKey target, std::string bytes, const TermRecord* sending = nullptr) {
     auto name = key(target);
     checkLive();
     bool created = false;
@@ -367,6 +372,7 @@ private:
     } catch (const kj::Exception& error) {
       if (!isWriteOutcomeUnknown(error)) {
         if (proposal) change->dispatched = false;
+        if (sending && checks.sending) checks.sending(*sending, false);
         throw;
       }
     }

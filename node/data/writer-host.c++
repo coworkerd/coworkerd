@@ -475,6 +475,7 @@ kj::Promise<void> DurableLogPort::installWriter(std::shared_ptr<const data::Writ
 
 void DurableLogPort::useWriterChannels() {
   KJ_REQUIRE(bool(dataControl) && !writerChannels, "bind data hooks before installing the writer receiver");
+  dataControl->shards.useDataRoutes();
   writerChannels = true;
 }
 

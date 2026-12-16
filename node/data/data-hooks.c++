@@ -178,7 +178,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
   port.dataControl.reset(new NodeControl{
     {port.nodeId, std::move(hooks.expected), std::move(hooks.checkMarker), std::move(held)},
     hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
-    shards, std::move(hooks.revocations)
+    shards, std::move(hooks.revocations), std::move(hooks.routes)
   });
   shards.dataControl = port.dataControl;
 }

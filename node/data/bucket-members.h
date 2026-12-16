@@ -34,9 +34,10 @@ public:
   using Restarts = std::function<kj::Promise<std::vector<Restart>>(const ObjectListing&)>;
 
   BucketMembers(ObjectStore& store, uint64_t format, Member self,
-      uint32_t ttlSeconds, uint32_t graceMs, std::function<Recovery()> recovery, Restarts restarts)
+      uint32_t ttlSeconds, uint32_t graceMs, std::function<Recovery()> recovery, Restarts restarts,
+      std::string instance = {})
       : store(store), format(format), self(std::move(self)), ttlSeconds(ttlSeconds), graceMs(graceMs),
-        recovery(std::move(recovery)), restarts(std::move(restarts)) {
+        recovery(std::move(recovery)), restarts(std::move(restarts)), instance(std::move(instance)) {
     KJ_REQUIRE(bool(this->recovery) && bool(this->restarts) && ttlSeconds && this->self.nodeEpoch);
   }
   KJ_DISALLOW_COPY_AND_MOVE(BucketMembers);
@@ -68,7 +69,8 @@ public:
       // verify the original registration for the protected epoch.
       auto response = co_await store.get(candidate.recordKey());
       requireStorage(response.status == 200, "cannot verify listed member");
-      if (participates(member, response.bytes)) result.push_back(member);
+      auto expected = member == self ? std::string_view(instance) : std::string_view{};
+      if (participates(member, response.bytes, expected)) result.push_back(member);
     }
     requireStorage(includesOwner(result, self), "local epoch absent from shard membership");
     co_return ordered(shard, result);
@@ -117,9 +119,10 @@ public:
     return result;
   }
 
-  static bool participates(const Member& expected, const std::string& bytes) {
+  static bool participates(const Member& expected, const std::string& bytes, std::string_view instance = {}) {
     auto record = parseMemberRecord(bytes);
-    KJ_REQUIRE(record.has_value() && record->nodeId == expected.nodeId && record->epoch == expected.nodeEpoch,
+    KJ_REQUIRE(record.has_value() && record->nodeId == expected.nodeId && record->epoch == expected.nodeEpoch &&
+        (instance.empty() || record->instance == instance),
         "unverified membership record");
     return record->durableProcesses != 0;
   }
@@ -144,6 +147,7 @@ private:
   uint32_t ttlSeconds, graceMs;
   std::function<Recovery()> recovery;
   Restarts restarts;
+  std::string instance;
 };
 
 }  // namespace coworkerd::data

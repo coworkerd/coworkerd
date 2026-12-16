@@ -9,6 +9,7 @@
 #include "writer-frames.h"
 #include "writer-host.h"
 #include "writer-channels.h"
+#include "shard-routes.h"
 #include "ox-write-probe.h"
 #include "test-owner-recovery.h"
 #include "bucket-members.h"
@@ -775,10 +776,120 @@ kj::Promise<void> pumpWriter(ProcessWriters& process, kj::AsyncIoStream& socket)
   KJ_REQUIRE(process.ready() && records == 2 && !process.pendingBytes());
 }
 
+struct RouteProbe {
+  unsigned scans = 0;
+  bool unknown = false;
+  unsigned protectAt = 0;
+  Hold* pause = nullptr;
+  Member peer{"prior-2", 8};
+  FinishProbe* afterDispatch = nullptr;
+  unsigned failAt = 0;
+
+  kj::Promise<std::vector<BucketMembers::Restart>> marks(const ObjectListing& listing) {
+    KJ_REQUIRE(listing.pages && listing.dateUnixMs && !unknown, "membership unavailable");
+    ++scans;
+    if (auto* gate = std::exchange(pause, nullptr)) {
+      gate->entered.fulfiller->fulfill();
+      co_await kj::mv(gate->gate.promise);
+    }
+    std::vector<BucketMembers::Restart> result;
+    if (protectAt == scans) result.push_back({peer, listing.dateUnixMs + 60000});
+    if (failAt == scans) afterDispatch->fault = FinishProbe::UNKNOWN;
+    co_return result;
+  }
+};
+
+void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
+    RouteProbe& probe, coworkerd::MembershipView& membership, uint64_t format) {
+  registerOwner(wait, objects, format);
+  auto terms = grant.terms({});
+  const auto& ns = scope.namespaceId;
+  auto index = scope.number;
+  auto request = [&] { return shards.route(ns, index); };
+  auto accept = [&](uint64_t epoch) { return shards.accept(ns, index, epoch, "caller"); };
+  using Kind = ShardRoute::Kind;
+  KJ_REQUIRE(accept(1).wait(wait).status == 409 && !probe.scans);
+  probe.unknown = true;
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait));
+  probe.unknown = false;
+  membership.instance = "foreign";
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait));
+  membership.instance = "one";
+
+  // Keep a protected node with no heartbeat ahead of us in shard order.
+  // For the next request it only appears at final dispatch.
+  KJ_REQUIRE(BucketMembers::ordered(scope, std::array{self, probe.peer}).front() == probe.peer);
+  auto id = probe.peer.nodeId;
+  auto record = memberRecordJson({id, "127.0.0.1:4567", "active", "other", 8, 1, 1, 1, 0, 2});
+  KJ_REQUIRE(objects.createOnce(memberRegistrationKey(id, 8), record).wait(wait).created);
+  membership.members[id] = {id, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1, "other", 0, 2};
+  probe.protectAt = probe.scans + 1;
+  membership.members[id].epoch = "9";
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait));
+  membership.members[id].epoch = "8";
+  probe.protectAt = probe.scans + 1;
+  auto forward = request().wait(wait);
+  KJ_REQUIRE(forward.kind == Kind::FORWARD && forward.nodeId == id && forward.nodeEpoch == 8 &&
+      !forward.epoch && !terms.latest(scope).wait(wait));
+  probe.protectAt = probe.scans + 1;
+  KJ_REQUIRE(accept(0).wait(wait).status == 409, "forwarded a forwarded request");
+  probe.protectAt = probe.scans + 3;
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait) &&
+      probe.scans == probe.protectAt, "sent after membership changed");
+  membership.members.erase(id);
+
+  Hold lost;
+  probe.pause = &lost;
+  auto late = request();
+  lost.entered.promise.wait(wait);
+  KJ_REQUIRE(!shards.dropAll("lost-while-selecting"));
+  lost.gate.fulfiller->fulfill();
+  KJ_REQUIRE(kj::mv(late).wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait));
+
+  // Lose the namespace read just after an actual term PUT. Even though
+  // a protected member sorts first on retry, finish the original bytes.
+  probe.failAt = probe.scans + 3;
+  KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !shards.heldShardEpoch(ns, index));
+  auto original = terms.latest(scope).wait(wait);
+  KJ_REQUIRE(original.has_value() && original->owner == self && original->partners.empty() &&
+      !terms.start(scope, 1).wait(wait) && probe.afterDispatch->fault == FinishProbe::NONE);
+  probe.protectAt = probe.scans + 1;
+  Hold gate;
+  probe.pause = &gate;
+  auto before = probe.scans;
+  std::optional<kj::Promise<ShardRoute>> cancelled(request());
+  gate.entered.promise.wait(wait);
+  auto local = request();
+  auto designated = accept(0);
+  KJ_REQUIRE(!local.poll(wait) && !designated.poll(wait) && !shards.heldShardEpoch(ns, index));
+  cancelled.reset();
+  auto idle = shards.background(ns, index);
+  KJ_REQUIRE(!idle.poll(wait));
+  gate.gate.fulfiller->fulfill();
+  auto check = [&](ShardRoute route) {
+    KJ_REQUIRE(route.kind == Kind::LOCAL && route.nodeId == self.nodeId && route.nodeEpoch == 1 &&
+        route.epoch == 1 && route.dataEpoch == 1, route.code.c_str(), route.reason.c_str());
+  };
+  check(kj::mv(local).wait(wait));
+  check(kj::mv(designated).wait(wait));
+  check(kj::mv(idle).wait(wait));
+  check(accept(1).wait(wait));
+  check(request().wait(wait));
+  KJ_REQUIRE(probe.scans == before + 1 && shards.heldShardEpoch(ns, index) == 1 &&
+      shards.knownShardEpoch(ns, index) == 1 && accept(2).wait(wait).status == 409);
+  auto winner = terms.latest(scope).wait(wait);
+  KJ_REQUIRE(winner.has_value() && winner == original && winner->number == 1 && winner->owner == self &&
+      winner->instance == "one" && winner->partners.empty() && !winner->confirmations &&
+      terms.start(scope, 1).wait(wait) == Start::OPEN && !terms.release(scope, 1).wait(wait) &&
+      objects.get(key(termLocator(*winner))).wait(wait).status == 200);
+  std::cout << "ox-winner " << winner->nonce << std::endl;
+}
+
 // CONTROL deliberately waits on the isolated fixture's stdin while a
 // threaded child uses LOG. The caller answers only after child exit.
 // No event on the control loop can help a grant, flush, ACK or RECORD.
 void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, NodeGrant& grant,
+    const ProcessPool::DurableChannel& channel,
     const state::Bucket& bucket, const std::string& stack) {
   std::string line;
   std::getline(std::cin, line);
@@ -787,7 +898,6 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   const Term term{WRITE_GENERATION, 1};
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
-  auto channel = writerChannels(port);
   KJ_REQUIRE(!channel.opened && channel.spawned);
   channel.launch("durable-7", 7, pid, kj::OwnFd(3));
   std::cout << "ox-writer-started" << std::endl;
@@ -1925,7 +2035,16 @@ void nodePortTest(std::string_view mode) {
   OpenScratch scratch(8u << 20, 4u << 20);
   NodeRecovery recovery{*io.lowLevelProvider, scratch};
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
-  if (mode == "data-port-log") hooks.revocations = registry;
+  RouteProbe routeProbe;
+  if (mode == "data-port-log") {
+    hooks.revocations = registry;
+    membership.instance = "one";
+    membership.grantedTtlSeconds = 60;
+    membership.livenessGraceMs = 1000;
+    routeProbe.afterDispatch = &namespaces.probe;
+    hooks.routes = std::make_shared<const RouteInputs>(RouteInputs{
+        [&](const ObjectListing& listing) { return routeProbe.marks(listing); }, 2 * kj::SECONDS});
+  }
   auto lookup = admittedPeer(expected, {holder.nodeId, "two", holder.nodeEpoch});
   if (!bucket || remote) {
     hooks.lookup = [&](const state::NodeRegistration& key) { return lookup(key); };
@@ -2045,6 +2164,8 @@ void nodePortTest(std::string_view mode) {
   auto next = kj::newPromiseAndFulfiller<void>();
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
   refused(shards.dataGrant(scope), wait);
+  std::optional<ProcessPool::DurableChannel> channel;
+  if (mode == "data-port-log") channel = writerChannels(port);
   port.start(1).wait(wait);
   if (!bucket) processRegistration(port, io);
   KJ_REQUIRE(reads == 2 && std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));
@@ -2135,6 +2256,18 @@ void nodePortTest(std::string_view mode) {
     return;
   }
   if (bucket) {
+    if (channel) {
+      routeWriter(wait, objects, shards, *grant, routeProbe, membership, expected.format);
+      KJ_REQUIRE(catalog.pins == 1);
+      logWriter(wait, timer, port, *grant, *channel, expected, root);
+      shards.fenceOwner(scope.namespaceId, scope.number, 1);
+      KJ_REQUIRE(!catalog.pins && registry->isRevoked(scope, term) && !shards.heldCount() &&
+          !shards.heldShardEpoch(scope.namespaceId, scope.number) &&
+          shards.accept(scope.namespaceId, scope.number, 1, "caller").wait(wait).status == 409 &&
+          shards.route(scope.namespaceId, scope.number).wait(wait).kind == ShardRoute::Kind::REFUSE);
+      KJ_REQUIRE(port.stop(0).wait(wait));
+      return;
+    }
     firstTerm(wait, timer, objects, *grant, expected.format, registry, race ? &receipts : nullptr);
     if (race) {
       if (!registry->isNamespaceDeleted(scope.namespaceId)) {
@@ -2149,12 +2282,6 @@ void nodePortTest(std::string_view mode) {
       return;
     }
     KJ_REQUIRE(reads == 6 && catalog.pins == 1);
-    if (mode == "data-port-log") {
-      logWriter(wait, timer, port, *grant, expected, root);
-      grant->release({WRITE_GENERATION, 1});
-      KJ_REQUIRE(!catalog.pins && port.stop(0).wait(wait));
-      return;
-    }
     if (opening) {
       firstDatabase(wait, objects, shards, *grant, dispatch, writer ? io.lowLevelProvider.get() : nullptr,
           rotate ? registry : nullptr, mode, root, timer);
