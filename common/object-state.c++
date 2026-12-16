@@ -4,7 +4,6 @@
 #include "json.h"
 #include "log-cleaning.h"
 #include "tenancy.h"
-#include "tenant-manifest.h"
 #include "support.h"
 
 #include <capnp/compat/json.h>
@@ -59,80 +58,6 @@ uint64_t latestRevision(const ObjectListing& listing, const std::string& prefix)
     if (auto revision = parseRevision(object.key, prefix)) latest = std::max(latest, *revision);
   }
   return latest;
-}
-
-kj::Promise<AppendResult> appendRevision(ObjectStore& store, kj::Timer& timer, std::string prefix, std::string bytes,
-    uint32_t maxAttempts) {
-  KJ_REQUIRE(maxAttempts > 0, "a revision sequence needs at least one attempt");
-  for (uint32_t attempt = 1;; ++attempt) {
-    auto listing = co_await store.list(prefix + '/');
-    const auto next = latestRevision(listing, prefix) + 1;
-    auto result = co_await store.create(revisionKey(prefix, next), bytes);
-    if (result.created) co_return AppendResult{next, attempt, result.dateUnixMs};
-    if (attempt >= maxAttempts)
-      failConflict("revision sequence " + prefix + ": every attempt met a revision another writer created first (" +
-          std::to_string(attempt) + " attempts)");
-    uint32_t random = 0;
-    KJ_REQUIRE(RAND_bytes(reinterpret_cast<unsigned char*>(&random), sizeof(random)) == 1, "cannot draw a retry pause");
-    const uint32_t ceiling = std::min<uint32_t>(160, 5u << std::min<uint32_t>(attempt, 5));
-    co_await timer.afterDelay((5 + random % (ceiling - 4)) * kj::MILLISECONDS);
-  }
-}
-
-kj::Promise<std::optional<uint64_t>> readHintRevision(ObjectStore& store, std::string hintKey) {
-  auto response = co_await store.get(hintKey);
-  if (response.status == 404) co_return std::nullopt;
-  requireStorage(response.status == 200, "object store read failed: HTTP " + std::to_string(response.status) + " (" + hintKey + ")");
-  co_return parseHint(response.bytes);
-}
-
-kj::Promise<LatestRevision> readLatestRevision(ObjectStore& store, std::string prefix, std::string hintKey, uint64_t floor,
-    bool probe) {
-  LatestRevision result;
-  auto hint = co_await readHintRevision(store, hintKey);
-  auto listLatest = [&]() -> kj::Promise<uint64_t> {
-    result.listed = true;
-    co_return latestRevision(co_await store.list(prefix + '/'), prefix);
-  };
-  uint64_t candidate = hint && *hint >= floor ? *hint : co_await listLatest();
-  if (candidate) {
-    auto object = co_await store.get(revisionKey(prefix, candidate));
-    // A hint can name a revision that is gone (pruned after a late hint): the listing has the latest.
-    if (object.status == 404 && !result.listed) {
-      candidate = co_await listLatest();
-      if (candidate) object = co_await store.get(revisionKey(prefix, candidate));
-    }
-    if (candidate) {
-      requireStorage(object.status == 200, "object store read failed: HTTP " + std::to_string(object.status) + " (" +
-          revisionKey(prefix, candidate) + ")");
-      result.bytes = std::move(object.bytes);
-    }
-  }
-  if (probe) {
-    while (true) {
-      auto next = co_await store.get(revisionKey(prefix, candidate + 1));
-      if (next.status == 404) break;
-      requireStorage(next.status == 200, "object store read failed: HTTP " + std::to_string(next.status) + " (" +
-          revisionKey(prefix, candidate + 1) + ")");
-      ++candidate;
-      result.bytes = std::move(next.bytes);
-    }
-  }
-  result.revision = candidate;
-  co_return result;
-}
-
-kj::Promise<uint64_t> publishHint(ObjectStore& store, std::string prefix, std::string hintKey, uint64_t revision) {
-  co_await store.put(hintKey, hintJson(revision));
-  uint64_t latest = revision;
-  while (co_await store.exists(revisionKey(prefix, latest + 1))) ++latest;
-  if (latest != revision) co_await store.put(hintKey, hintJson(latest));
-  co_return latest;
-}
-
-kj::Promise<void> pruneRevision(ObjectStore& store, std::string prefix, uint64_t revision, uint64_t keep) {
-  if (keep == 0 || revision <= keep) co_return;
-  co_await store.remove(revisionKey(prefix, revision - keep));
 }
 
 uint64_t realClockUnixMs() {
