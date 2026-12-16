@@ -1,7 +1,8 @@
 #pragma once
 
 #include "../control.h"
-#include "bucket-writer.h"
+#include "registration-response.h"
+#include "support.h"
 
 #include <span>
 
@@ -45,6 +46,8 @@ ConditionalEdit deleteWorkerVersion(WorkerTarget, std::string version, std::opti
 // The raw edit does not settle a prior interruption. Use
 // WorkerManagement::setLimits for the PATCH response.
 ConditionalEdit setWorkerLimits(WorkerTarget, WorkerLimits, std::optional<ApiAnswer>& refusal);
+// The raw edit only covers immediate refusals. Use WorkerManagement::putSecret
+// for PUT so the final publication refusal is filtered as well.
 ConditionalEdit putWorkerSecret(WorkerTarget, std::string name, const SecretsKey&, std::string value,
     std::optional<ApiAnswer>& refusal);
 ConditionalEdit deleteWorkerSecret(WorkerTarget, std::string name, const WorkerSnapshot&,
@@ -77,6 +80,30 @@ public:
   explicit WorkerManagement(Writer& writer): writer(writer) {}
   KJ_DISALLOW_COPY_AND_MOVE(WorkerManagement);
 
+  // Return the confirmed publication for the handler's receipt, or the
+  // final API error. A limit imposed by the writer can reject an otherwise
+  // valid edit. Keep only a fingerprint while the sealed edit is retried.
+  kj::Promise<std::variant<PublishedTenant, ApiAnswer>> putSecret(WorkerTarget target,
+      std::string name, const SecretsKey& key, std::string value) {
+    auto id = target.tenant;
+    auto length = value.size();
+    auto fingerprint = length >= 8 ? sha256Hex(value) : std::string{};
+    std::optional<ApiAnswer> refusal;
+    auto edit = putWorkerSecret(std::move(target), std::move(name), key, std::move(value), refusal);
+    try {
+      co_return co_await writer.publish(std::move(id), std::move(edit));
+    } catch (const kj::Exception& error) {
+      auto answer = refusal ? std::move(*refusal) : tenantRequest::failure(error);
+      std::string_view reason = answer.reason;
+      if (length >= 8 && length <= reason.size()) {
+        for (size_t i = 0; i <= reason.size() - length; ++i)
+          if (sha256Hex(reason.substr(i, length)) == fingerprint)
+            co_return ApiAnswer::error(422, "SECRET_REFUSED", {});
+      }
+      co_return std::move(answer);
+    }
+  }
+
   kj::Promise<PublishedTenant> setLimits(WorkerTarget target, WorkerLimits limits,
       std::optional<ApiAnswer>& refusal) {
     auto id = target.tenant;
@@ -89,16 +116,13 @@ public:
     auto current = co_await replay->stream->names.tenants.read(id);
     if (!current || *current != result.manifest) failConflict("Worker limits changed during publication");
     state::ManifestKey revision{id, current->revision};
-    try {
-      co_await writer.storage.publishCurrent(revision);
-      co_await writer.storage.checkWriter();
-      state::Change change;
-      change.revisions.emplace(id, current->revision);
-      result.change = co_await replay->notices.append(std::move(change));
-    } catch (kj::Exception& error) {
-      state::markTenantRevisionUnknown(error, revision);
-      throw;
-    }
+    // A matching PATCH did not attempt a manifest create. Propagate a
+    // hint or notice failure without claiming ownership of this revision.
+    co_await writer.storage.publishCurrent(revision);
+    co_await writer.storage.checkWriter();
+    state::Change change;
+    change.revisions.emplace(id, current->revision);
+    result.change = co_await replay->notices.append(std::move(change));
     if (!writer.isStopped()) idle.push_back(kj::mv(replay));
     co_return std::move(result);
   }

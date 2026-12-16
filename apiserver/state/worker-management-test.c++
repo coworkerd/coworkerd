@@ -129,7 +129,7 @@ void inspect() {
       "served an unverified route");
   check(inspectWorkers(f.view, f.keys, f.routes, "missing").code == "WORKER_NOT_FOUND", "missing detail");
   check(f.m == before, "inspection changed the tenant");
-  f.m.status = "deleting";
+  markTenantDeleting(f.m);
   auto deleting = inspectWorkers(f.view, f.keys, f.routes, "app");
   check(deleting.body.contains(R"("status":"deleting")") &&
       inspectWorkers(f.view, f.keys, f.routes).body.contains(deleting.body) &&
@@ -169,7 +169,7 @@ void definitionIdentity() {
   auto reject = [&] {
     auto error = kj::runCatchingExceptions([&] { inspectWorkers(f.view, f.keys, f.routes, "app"); });
     KJ_IF_SOME(e, error) {
-      check(isStorageFailure(e) && !f.refusal, "definition error was not a storage failure");
+      check(isStorageFailure(e), "definition error was not a storage failure");
       return;
     }
     check(false, "inspected a substituted definition");
@@ -190,8 +190,17 @@ void definitionIdentity() {
   object.key.tenantId = "x";
   reject();
   object.key.tenantId = "a";
-  object.bytes[0] ^= 1;
+  // Leave the JSON and module name valid. Only the original hash is stale.
+  object.bytes.at(object.bytes.find("entry")) = 'E';
   reject();
+  f.refusal = ApiAnswer::error(404, "old", "old");
+  auto erase = deleteWorkerSecret(f.target, "TOKEN", f.view, f.refusal, f.stale);
+  auto damaged = kj::runCatchingExceptions([&] { erase(f.m); });
+  KJ_IF_SOME(error, damaged) {
+    check(isStorageFailure(error) && !f.refusal && !f.stale, "damaged definition became an edit refusal");
+  } else {
+    check(false, "edited a damaged definition");
+  }
   object = saved;
   f.add("other", "a", 5);
   w.versions.at("a").definitionHash = w.active->definitionHash = f.m.workers.at("other").versions.at("a").definitionHash;
@@ -356,7 +365,7 @@ void rejection() {
   f.refused(putWorkerSecret({DEFAULT_TENANT, "app", 999}, "X", key, "test", f.refusal),
       403, "FORBIDDEN", "system tenant edit");
   f.m.tenantId = "a";
-  f.m.status = "deleting";
+  markTenantDeleting(f.m);
   f.refused(put, 409, "CONFLICT", "edited closing tenant");
   f.m.status = "active";
   f.m.revision = 0;
@@ -477,11 +486,81 @@ void competingPublication(kj::WaitScope& wait) {
     }
   }
 }
+Revision initialWorker(const Manifest& base) {
+  Revision edit{base};
+  auto script = module("a", "export default {}");
+  auto contents = package("a", {{{"entry", "esm", script.key.hash, script.bytes.size()}}});
+  VersionDefinition v;
+  v.versionId = "v";
+  v.compatibilityDate = "2025-01-01";
+  v.mainModule = "entry";
+  v.contentHash = contents.key.hash;
+  auto root = definition("a", "app", v);
+  auto& w = edit.manifest.workers["app"];
+  w.versions["v"] = {root.key.hash, 2};
+  w.active = ManifestPointer{"v", root.key.hash, {22, 128}};
+  edit.content = {script, contents, root};
+  return edit;
+}
+
+void publicationRefusal(kj::WaitScope& wait) {
+  using Writer = BucketWriter<Objects>;
+  Objects objects{MemberFeatures::CONTROL_PLANE};
+  objects.data[key(Marker::BUCKET)] = encodeBucket(objects.marker);
+  Writer::Options options{"*", {}, 60000, ManifestLimits{}.encodedBytes, [&] { return objects.writerAllowed; },
+      [](Record) -> kj::Promise<void> { KJ_UNREACHABLE; }};
+  {
+    Writer api(objects, objects.marker, objects.local, options);
+    api.check().wait(wait);
+    TenantRegistrationRequest request;
+    request.identity.id = "a";
+    std::get<PublishedTenant>(api.create(request).wait(wait));
+    api.publish("a", [](const Manifest& base) {
+      auto edit = initialWorker(base);
+      auto v = readDefinition(edit.content.back());
+      v.definitionHash.clear();
+      v.versionId = "older";
+      auto other = definition("a", "app", v);
+      edit.manifest.workers.at("app").versions["older"] = {other.key.hash, 2};
+      edit.content.push_back(std::move(other));
+      return edit;
+    }).wait(wait);
+  }
+  options.limits.versions = 1;
+  Writer reduced(objects, objects.marker, objects.local, options);
+  reduced.check().wait(wait);
+  WorkerManagement<Objects> workers(reduced);
+  auto ring = freshKey();
+  auto put = [&](std::string value) {
+    return std::get<ApiAnswer>(workers.putSecret({"a", "app", 42}, "X", ring, std::move(value)).wait(wait));
+  };
+  for (auto value: {"versions", "attempted", "limit 1"}) {
+    auto response = put(value);
+    if (std::string_view(value).size() < 8) {
+      check(response.code == "QUOTA_EXCEEDED" && response.reason == "versions: attempted 2, limit 1",
+          "changed a short-value quota refusal");
+    } else {
+      check(response.status == 422 && response.code == "SECRET_REFUSED" && response.reason.empty() &&
+          response.body.empty(), "late refusal repeated submitted value");
+    }
+  }
+  check(!objects.data.contains(key(ManifestKey{"a", 3})), "published a refused secret");
+  options.limits.versions = 2;
+  Writer allowed(objects, objects.marker, objects.local, options);
+  allowed.check().wait(wait);
+  WorkerManagement<Objects> retry(allowed);
+  auto published = std::get<PublishedTenant>(retry.putSecret({"a", "app", 42}, "X", ring, "versions").wait(wait));
+  check(published.change && published.manifest == objects.revision(3) &&
+      published.manifest.workers.at("app").secrets.contains("X"), "lost successful secret receipt");
+}
+
 // Lose the publishing process at either side of the hint, including
 // all its in-memory receipt state. The client's PATCH is the only retry.
 void interruptedLimits(kj::WaitScope& wait) {
   using Writer = BucketWriter<Objects>;
-  for (bool beforeHint: {true, false}) {
+  enum Stop { BEFORE_HINT, BEFORE_NOTICE, PRUNED_BEFORE_RETRY };
+  for (auto scenario: {BEFORE_HINT, BEFORE_NOTICE, PRUNED_BEFORE_RETRY}) {
+    bool beforeHint = scenario != BEFORE_NOTICE;
     Objects objects{MemberFeatures::CONTROL_PLANE};
     objects.data[key(Marker::BUCKET)] = encodeBucket(objects.marker);
     Writer::Options options{"*", {}, 60000, ManifestLimits{}.encodedBytes, [&] { return objects.writerAllowed; },
@@ -501,22 +580,7 @@ void interruptedLimits(kj::WaitScope& wait) {
       TenantRegistrationRequest request;
       request.identity.id = "a";
       std::get<PublishedTenant>(api.create(request).wait(wait));
-      api.publish("a", [](const Manifest& base) {
-        Revision edit{base};
-        auto script = module("a", "export default {}");
-        auto contents = package("a", {{{"entry", "esm", script.key.hash, script.bytes.size()}}});
-        VersionDefinition v;
-        v.versionId = "v";
-        v.compatibilityDate = "2025-01-01";
-        v.mainModule = "entry";
-        v.contentHash = contents.key.hash;
-        auto root = definition("a", "app", v);
-        auto& w = edit.manifest.workers["app"];
-        w.versions["v"] = {root.key.hash, 2};
-        w.active = ManifestPointer{"v", root.key.hash, {22, 128}};
-        edit.content = {script, contents, root};
-        return edit;
-      }).wait(wait);
+      api.publish("a", initialWorker).wait(wait);
       WorkerManagement<Objects> workers(api);
       if (beforeHint) objects.failHint = 3;
       else objects.beforeCreate = [](auto name) {
@@ -530,6 +594,42 @@ void interruptedLimits(kj::WaitScope& wait) {
     check(committed.workers.at("app").active->limits == WorkerLimits{70, 128}, "lost committed limits");
     objects.failHint = 0;
     objects.beforeCreate = {};
+    auto install = [&](Manifest base, uint64_t revision, char id) {
+      base.writer = std::string(16, id);
+      base.computation.fill(static_cast<uint8_t>(revision));
+      base.revision = revision;
+      base.note = "winner " + std::to_string(revision);
+      objects.seed(base);
+      objects.data[directory] = encodeCurrentHint(CurrentHint::TENANT, revision);
+    };
+    auto noticeCount = [&] {
+      return std::ranges::count_if(objects.data, [](const auto& item) {
+        return item.first.starts_with(changesPrefix());
+      });
+    };
+    if (scenario == PRUNED_BEFORE_RETRY) {
+      // A different writer retained the requested limits on the next two
+      // revisions. After pruning, a restarting client cannot attribute the
+      // surviving head to its own PATCH.
+      install(committed, 4, 'c');
+      install(objects.revision(4), 5, 'c');
+      objects.data.erase(key(ManifestKey{"a", 3}));
+      auto count = noticeCount();
+      Writer fresh(objects, objects.marker, objects.local, options);
+      fresh.check().wait(wait);
+      WorkerManagement<Objects> retry(fresh);
+      bool hinted = false;
+      objects.afterPut = [&](auto name) {
+        if (name == directory) {
+          hinted = true;
+          objects.writerAllowed = false;
+        }
+      };
+      auto lost = failed(wait, retry.setLimits(app, {70, 128}, refusal));
+      check(hinted && current() == 5 && !tenantWriteAttempt(lost) && !refusal && noticeCount() == count &&
+          !objects.data.contains(key(ManifestKey{"a", 6})), "attributed another writer's revision to replay");
+      continue;
+    }
     Writer restarted(objects, objects.marker, objects.local, options);
     restarted.check().wait(wait);
     WorkerManagement<Objects> workers(restarted);
@@ -543,8 +643,8 @@ void interruptedLimits(kj::WaitScope& wait) {
     check(again.change && again.change->writer == result.change->writer &&
         again.change->sequence == result.change->sequence + 1, "lost settled replay stream");
     objects.afterPut = [&](auto name) { if (name == directory) objects.writerAllowed = false; };
-    auto stopped = tenantWriteAttempt(failed(wait, patch()));
-    check(stopped && stopped->revision == 3 && notices() == 2, "replay crossed writer fence");
+    auto stopped = failed(wait, patch());
+    check(!tenantWriteAttempt(stopped) && notices() == 2, "replay crossed writer fence");
     objects.afterPut = {};
     objects.writerAllowed = true;
     auto resumed = patch().wait(wait);
@@ -553,17 +653,19 @@ void interruptedLimits(kj::WaitScope& wait) {
     check(!objects.data.contains(key(ManifestKey{"a", 4})) && objects.revision(3) == committed,
         "retry created a new revision");
 
-    // Between accepting the matching edit and replay, another writer
-    // commits different limits. Do not publish the earlier match.
+    // The write reads the deletion mark on entry and at the end of
+    // latest(). The next read starts the independent replay lookup.
+    auto count = noticeCount();
     unsigned reads = 0;
     objects.beforeRead = [&](auto name) {
-      if (name != dead || ++reads != 2) return;
-      auto newer = committed;
-      newer.revision = 4;
-      newer.workers.at("app").active->limits = {42, 128};
-      objects.seed(newer);
+      if (name != dead || ++reads != 3) return;
+      auto winner = committed;
+      winner.workers.at("app").active->limits = {42, 128};
+      install(winner, 4, 'b');
     };
-    check(isWriteConflict(failed(wait, patch())) && notices() == 3, "replayed superseded limits");
+    check(isWriteConflict(failed(wait, patch())) && reads >= 3 && current() == 4 &&
+        noticeCount() == count, "replayed superseded limits");
+    objects.beforeRead = {};
   }
 }
 }  // namespace
@@ -582,6 +684,7 @@ int main() try {
   boundaries();
   bindingClosure();
   competingPublication(wait);
+  publicationRefusal(wait);
   interruptedLimits(wait);
   return 0;
 } catch (const kj::Exception& e) {
