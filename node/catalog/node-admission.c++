@@ -179,8 +179,14 @@ public:
       attempt = Registration{record.nodeId, record.instance, record.epoch};
       KJ_DEFER(attempt.reset());
       using Publisher = EpochPublisher<ObjectStore>;
+      const bool verify = confirmed && confirmed->epoch == record.epoch;
+      // A retry must agree with the original create even if both the
+      // caller's record and the read-back have changed in the same way.
+      if (verify && !replay) {
+        KJ_REQUIRE(memberRecordJson(*confirmed) == memberRecordJson(record), "changed registration candidate");
+      }
       auto mode = replay ? Publisher::Mode::REPLAY :
-          confirmed == attempt ? Publisher::Mode::VERIFY : Publisher::Mode::CREATE;
+          verify ? Publisher::Mode::VERIFY : Publisher::Mode::CREATE;
       Publisher publisher(client, *this, expected, local, record, timer, delay, [this] { halt(); },
           mode, replay ? *replay : std::string{});
       if (replay) {
@@ -194,7 +200,7 @@ public:
         if (recovery.stoppedForGood()) halt();
         co_return false;
       }
-      KJ_DEFER(if (publisher.confirmed()) confirmed = attempt);
+      KJ_DEFER(if (publisher.confirmed() && !verify) confirmed = std::move(record));
       bool ok = co_await gate->registerAndActivateEpoch(record.epoch, publisher);
       if (gate->stoppedForGood()) halt();
       co_return ok && current(record);
@@ -227,7 +233,8 @@ private:
   ObjectStore* objects = nullptr;
   std::unique_ptr<data::RetirementStore> retirements;
   std::optional<data::NodeRegistrationGate> gate;
-  std::optional<Registration> attempt, latest, confirmed;
+  std::optional<Registration> attempt, latest;
+  std::optional<MemberRecord> confirmed;
 
   void halt() const {
     if (!std::exchange(stopped, true)) stop();
@@ -316,7 +323,7 @@ private:
     // The pending hard link must keep naming this very snapshot.
     if (replaying) co_return recorded(next);
     // Verification cannot replace the snapshot or prepare a new write.
-    if (confirmed == next) co_return latest == next && recorded(next);
+    if (confirmed && confirmed->epoch == next.epoch) co_return latest == next && recorded(next);
     history->save(latest, next);
     co_return true;
   }

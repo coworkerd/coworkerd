@@ -851,6 +851,61 @@ void testRegistrationOwnership() {
   KJ_REQUIRE(!s.fence->owns() && !s.activate(s.first) && s.stops == 1, "restored lost authority");
 }
 
+void testGatedCandidate() {
+  for (bool changeProposal: {false, true}) {
+    PublicationSite s;
+    s.open(s.first.instance);
+    s.store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+      if (key == s.one) co_return 503u;
+      co_return std::nullopt;
+    };
+    s.rejected(s.first);
+    s.store.onGet = {};
+    // A retry and the read-back can agree on the same changed value.
+    // Neither overrides the exact bytes of the confirmed create.
+    auto changed = s.first;
+    ++changed.writtenAtUnixMs;
+    s.store.put(s.one, state::encodeNodeRegistration(changed, s.local));
+    bool accepted = false;
+    try { accepted = s.activate(changeProposal ? changed : s.first); }
+    catch (const kj::Exception&) {}
+    KJ_REQUIRE(!accepted && !s.admission.membership.current(changed) && s.creates.size() == 1,
+        "accepted different bytes for a confirmed candidate", changeProposal);
+  }
+}
+
+void testGatedReplay() {
+  PublicationSite s;
+  auto live = s.membership();
+  live->start().wait(s.io.waitScope);
+  unsigned reads = 0;
+  s.store.onPut = [&](const std::string& key) {
+    if (key == s.two) s.store.createStatus = 503;
+  };
+  s.store.onGet = [&](const std::string& key) -> kj::Promise<std::optional<uint>> {
+    if (key == s.two && ++reads == 1) {
+      s.store.createStatus = 0;
+      co_return 404u;
+    }
+    co_return std::nullopt;
+  };
+  for (const auto& key: {s.one, memberHeartbeatKey("west", 1)})
+    s.store.objects.at(key).lastModified = "2000-01-01T00:00:00Z";
+  live->lease()->close(1, "end test epoch");
+  live->leaseEnded(1);
+  const auto& view = live->view();
+  auto running = live->run().eagerlyEvaluate(nullptr);
+  pumpUntil(s.io, [&] { return view.identityTaken || (view.epoch != "1" && !view.selfExpired); },
+      5000, "fresh epoch after ambiguous re-registration");
+  const auto three = memberRegistrationKey("west", 3);
+  KJ_REQUIRE(!view.identityTaken && view.epoch == "3" && !view.heldEpochs.contains("2") &&
+      s.creates.size() == 4 && s.creates[1].first == s.two && s.creates[1] == s.creates[2] &&
+      s.creates[3].first == three && s.store.objects.contains(memberHeartbeatKey("west", 3)) &&
+      !s.store.objects.contains(memberHeartbeatKey("west", 2)) && !s.stops,
+      "served the replay or lost the next epoch", view.epoch.c_str(), reads);
+  live->stop().wait(s.io.waitScope);
+}
+
 void testGatedReadBack() {
   PublicationSite s;
   auto live = s.membership();
@@ -1385,6 +1440,8 @@ int main(int argc, char** argv) {
     else if (label == "registration-damage") testRegistrationDamage();
     else if (label == "registration-cancellation") testRegistrationCancellation();
     else if (label == "registration-ownership") testRegistrationOwnership();
+    else if (label == "gated-replay") testGatedReplay();
+    else if (label == "gated-candidate") testGatedCandidate();
     else if (label == "gated-read-back") testGatedReadBack();
     else if (label == "verified-epoch") testVerifiedEpoch();
     else if (label == "control-plane-member-order") testMemberTablePublishedBeforeControlPlaneGets();
