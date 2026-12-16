@@ -41,28 +41,15 @@ public:
       if (!head) co_return ApiAnswer::error(404, "TENANT_NOT_FOUND", "no such tenant");
       if (secrets) co_return inspectSecrets(*head, keys, *worker, secret);
 
-      WorkerSnapshot view{std::move(*head), {}};
-      std::set<std::string> hosts;
-      for (auto& [name, entry]: view.manifest.workers) {
-        if (worker && *worker != name) continue;
-        for (auto& [label, version]: entry.versions) co_await fetch(view, version.definitionHash);
-        for (auto& route: entry.routes) {
-          if (view.manifest.hostnames.contains(route.host)) hosts.insert(route.host);
-        }
-      }
-      if (worker) co_await dependencies(view, *worker);
-      state::BucketClaimDirectory<Objects> directory(objects);
-      std::vector<state::Claim> claims;
-      for (auto& host: hosts) {
-        auto fact = co_await state::largestClaim(directory, host);
-        if (fact && state::ownsHostname(*fact, view.manifest)) claims.push_back(std::move(*fact));
-      }
-      requireStorage(!writer.isStopped(), "control writer stopped during inspection");
-      WorkerRoutes routes{std::string(writer.defaultHostname()), claims, pathRouting};
-      co_return inspectWorkers(view, keys, routes, worker);
+      co_return co_await describe(WorkerSnapshot{std::move(*head), {}}, std::move(worker));
     } catch (const kj::Exception&) {
       co_return ApiAnswer::error(503, "STORAGE_UNAVAILABLE", "cannot inspect tenant Worker state");
     }
+  }
+
+  kj::Promise<ApiAnswer> show(const state::Manifest& tenant) {
+    KJ_REQUIRE(!writer.servesApi(), "expected the deployment tool");
+    return describe(WorkerSnapshot{tenant, {}}, {});
   }
 
   kj::Promise<ApiAnswer> routes(Caller caller, WorkerTarget target, std::string body) {
@@ -241,6 +228,27 @@ private:
     return ApiAnswer::ok("{" + fields + R"(,"workerId":)" + json::quote(workerFullId(target.tenant, target.worker)) +
         R"(,"revision":)" + json::quote(std::to_string(result.manifest.revision)) +
         R"(,"change":)" + result.changeJson() + "}");
+  }
+
+  kj::Promise<ApiAnswer> describe(WorkerSnapshot view, std::optional<std::string> worker) {
+    std::set<std::string> hosts;
+    for (auto& [name, entry]: view.manifest.workers) {
+      if (worker && *worker != name) continue;
+      for (auto& [label, version]: entry.versions) co_await fetch(view, version.definitionHash);
+      for (auto& route: entry.routes) {
+        if (view.manifest.hostnames.contains(route.host)) hosts.insert(route.host);
+      }
+    }
+    if (worker) co_await dependencies(view, *worker);
+    state::BucketClaimDirectory<Objects> directory(objects);
+    std::vector<state::Claim> claims;
+    for (auto& host: hosts) {
+      auto fact = co_await state::largestClaim(directory, host);
+      if (fact && state::ownsHostname(*fact, view.manifest)) claims.push_back(std::move(*fact));
+    }
+    requireStorage(!writer.isStopped(), "control writer stopped during inspection");
+    WorkerRoutes routes{std::string(writer.defaultHostname()), claims, pathRouting};
+    co_return inspectWorkers(view, keys, routes, worker);
   }
 
   kj::Promise<void> fetch(WorkerSnapshot& view, const std::string& hash) {

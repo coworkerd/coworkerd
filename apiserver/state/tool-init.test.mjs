@@ -482,6 +482,20 @@ test('settle competing proposals before control admission and serve only the sco
     checkPosition(repaired);
     assert.equal(trials, 2);
     assert.ok(!objects.has('tenants/a/manifest/00000000000000000004'));
+    const tool = async (...args) => JSON.parse((await run(process.argv[2], ['tool', ...args,
+      '--storage-endpoint', storage.endpoint, '--storage-bucket', storage.bucket, '--secrets-key-file', keyFile],
+        { env, timeout: 5000 })).stdout);
+    requests.length = 0;
+    const focused = await tool('show', '--tenant', 'a');
+    assert.deepEqual(focused.tenants.map(t => [t.tenant, t.revision]), [['a', '3']]);
+    assert.equal(focused.tenants[0].workers[0].activeVersion, 'v');
+    assert.deepEqual((await tool('secret', 'list', 'app', '--tenant', 'a')).secrets, []);
+    assert.ok(!requests.some(k => k === 'LIST tenant-ids/' || / tenants\/(idle|default)\//.test(k)));
+    await assert.rejects(tool('show', '--tenant', 'BAD'), e => e.code === 1 && !e.stdout);
+    const inventory = await tool('show');
+    assert.deepEqual(inventory.tenants.map(t => t.tenant), ['a', 'default', 'idle']);
+    assert.deepEqual(inventory.tenants[0], focused.tenants[0]);
+    assert.ok(requests.filter(k => k === 'LIST tenant-ids/').length >= 3);
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
     const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));

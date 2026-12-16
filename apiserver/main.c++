@@ -386,20 +386,7 @@ private:
 using ControlAdmission = coworkerd::control::ControlAdmission<coworkerd::ObjectStore>;
 using TenantWriter = coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
 
-struct ControlReports {
-  void reportMissing(std::string, std::string, std::string, coworkerd::state::CodeKey) {
-    std::cerr << "[control] missing tenant content" << std::endl;
-  }
-  void reportDeleted(std::string, std::string) {
-    std::cerr << "[control] deleted namespace still referenced" << std::endl;
-  }
-  void reportUnreferenced(coworkerd::state::CodeKey, uint64_t) {
-    std::cerr << "[control] unreferenced tenant content" << std::endl;
-  }
-  void unprovenUsage(const coworkerd::state::HourlyUsageKey&, const std::string&) {
-    std::cerr << "[control] unproven usage contribution" << std::endl;
-  }
-};
+using coworkerd::control::ControlReports;
 
 class ControlService final: public kj::HttpService {
 public:
