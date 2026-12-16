@@ -222,17 +222,19 @@ namespace {
 using Names = std::vector<std::string>;
 using Lengths = std::map<std::string, std::optional<size_t>>;
 
+std::optional<size_t> secretLength(const Manifest& m, const std::string& worker, const std::string& name,
+    const state::SealedSecret& sealed, std::span<const SecretsKey> keys) {
+  if (keys.empty()) return sealedLength(sealed.value);
+  auto plain = state::open(keys, {m.tenantId, worker, name}, sealed);
+  if (!plain) return {};
+  std::fill(plain->begin(), plain->end(), '\0');
+  return plain->size();
+}
+
 Lengths secretLengths(const Manifest& m, const std::string& name, std::span<const SecretsKey> keys) {
   Lengths result;
-  for (auto& [label, sealed]: m.workers.at(name).secrets) {
-    auto& length = result[label];
-    if (keys.empty()) {
-      length = sealedLength(sealed.value);
-    } else if (auto plain = state::open(keys, {m.tenantId, name, label}, sealed)) {
-      length = plain->size();
-      std::fill(plain->begin(), plain->end(), '\0');
-    }
-  }
+  for (auto& [label, sealed]: m.workers.at(name).secrets)
+    result[label] = secretLength(m, name, label, sealed, keys);
   return result;
 }
 
@@ -399,8 +401,8 @@ ApiAnswer inspectSecrets(const Manifest& m, std::span<const SecretsKey> keys, st
   auto out = R"({"workerId":)" + quote(id);
   if (secret) {
     if (!w || !w->secrets.contains(*secret)) return missingSecret(*secret);
-    auto lengths = secretLengths(m, worker, keys);
-    return ApiAnswer::ok(out + "," + secretFields(*w, *secret, lengths.at(*secret), true) + "}");
+    auto length = secretLength(m, worker, *secret, w->secrets.at(*secret), keys);
+    return ApiAnswer::ok(out + "," + secretFields(*w, *secret, length, true) + "}");
   }
   if (!w) return missingWorker(id);
   return ApiAnswer::ok(out + R"(,"revision":)" + quote(std::to_string(m.revision)) +

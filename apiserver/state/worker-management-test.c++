@@ -148,6 +148,8 @@ void secretMetadata() {
   check(inspectSecrets(f.m, f.keys, "app", "bad name").status == 400, "invalid name");
   w.secrets.at("TOKEN") = f.m.workers.at("other").secrets.at("TOKEN");
   check(inspectSecrets(f.m, f.keys, "app", "TOKEN").body.contains(R"("bytes":null)"), "accepted swapped seal");
+  check(inspectSecrets(f.m, f.keys, "app", "OTHER").body.contains(R"("bytes":0)"),
+      "another bad seal hid the selected name");
   auto invalid = inspectWorkers(f.view, f.keys, f.routes, "app");
   check(invalid.body.contains(R"("missingSecrets":["TOKEN"])") &&
       !invalid.body.contains(R"("effective":true)"), "missing secret left Worker effective");
@@ -193,6 +195,11 @@ void removal() {
   auto winner = f.m;
   winner.note = "other writer";
   check(!remove(winner) && f.stale && !f.refusal, "removed using stale definitions");
+  auto shadow = f.view;
+  shadow.definitions.clear();
+  auto missing = removeWorker(f.target, shadow, f.refusal, f.stale);
+  check(kj::runCatchingExceptions([&] { missing(f.m); }) != kj::none && !f.refusal && !f.stale,
+      "removed Worker without checking other definitions");
   f.add("other", "bound", 7, {}, {{"SERVICE", "a/app"}});
   f.activate("other", "bound");
   f.refused(removeWorker(f.target, f.view, f.refusal, f.stale), 422, "DEPLOYMENT_REFUSED", "removed a binding target");
@@ -223,6 +230,9 @@ void versionsAndLimits() {
   f.refused(limits, 422, "QUOTA_EXCEEDED", "missed lowered memory ceiling", "maxWorkerMemoryMiB");
   w.active.reset();
   f.refused(limits, 404, "WORKER_NOT_FOUND", "changed limits on inactive Worker");
+  f.m.workers.erase("app");
+  f.refused(limits, 404, "WORKER_NOT_FOUND", "set limits on absent Worker");
+  f.refused(drop, 404, "VERSION_NOT_FOUND", "deleted version on absent Worker");
 }
 
 void secretChanges() {
@@ -344,8 +354,8 @@ void competingPublication(kj::WaitScope& wait) {
     std::optional<ApiAnswer> refusal;
     auto write = api.publish("a", putWorkerSecret({"a", "app", 42}, "X", ring, "new", refusal));
     if (quota) {
-      failed(wait, kj::mv(write));
-      check(refusal && refusal->code == "QUOTA_EXCEEDED" && refusal->reason.contains("workers") &&
+      auto error = kj::runCatchingExceptions([&] { write.wait(wait); });
+      check(error != kj::none && refusal && refusal->code == "QUOTA_EXCEEDED" && refusal->reason.contains("workers") &&
           !objects.data.contains(key(ManifestKey{"a", 3})), "conflict ignored winner quota");
     } else {
       auto receipt = write.wait(wait);
