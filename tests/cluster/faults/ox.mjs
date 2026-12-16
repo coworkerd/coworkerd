@@ -196,8 +196,8 @@ function checkBucketInputs(port, bucket, accessKey, secretKey, list) {
   }
 }
 
-// The two processes share only the fixture inputs. Use a fresh session
-// key per run. Neither the object client nor RPC gets a public endpoint.
+// Each role has a separate directory and reopens it across processes.
+// Use a fresh session key per run and keep both services on loopback.
 async function remoteTakeover(binary, cwd, settings, signal) {
   const { randomBytes } = await import('node:crypto');
   const { writeFile } = await import('node:fs/promises');
@@ -246,6 +246,16 @@ async function remoteTakeover(binary, cwd, settings, signal) {
       const port = await holder.line();
       assert.match(port, /^[0-9]{1,5}$/);
       assert.ok(Number(port) > 0 && Number(port) <= 65535);
+      if (attempt === 'seed') {
+        // Exit the prior owner after losing both ACKs. Only its directory
+        // carries the timestamps into the replacement sender.
+        for (const phase of ['first-send', 'resend']) {
+          const prior = launch('data-port-holder', settings + cluster + '\n' + phase + '\n' + port + '\n');
+          await prior.done();
+        }
+        await holder.done();
+        continue;
+      }
       candidate.send(port);
       if (attempt !== 'retry') assert.equal(await candidate.line(), 'retry');
       else await candidate.done();

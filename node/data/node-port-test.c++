@@ -1877,7 +1877,7 @@ void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
 kj::Promise<void> awaitIdleLogs(ObjectStore&, kj::Timer&, uint64_t);
 void checkIdleLogs(std::filesystem::path);
-void sendTakeoverHistory(kj::WaitScope&, DurableLogPort&);
+void sendTakeoverHistory(kj::WaitScope&, DurableLogPort&, ObjectStore&, const std::filesystem::path&, bool);
 void checkTakeoverHistory(PartnerFiles&);
 void takeoverTest(kj::AsyncIoContext&, ObjectStore&, NodeGrant&, BucketMembers&,
     uint64_t, std::shared_ptr<NamespaceRevocations>, unsigned&, bool retry, FinishProbe&, DurableLogPort* remote, const std::string& cluster,
@@ -2119,14 +2119,15 @@ void connectHolder(DurableLogPort& port, bool prior = false) {
 // Send the two committed frames through the same delivery path as O5.
 void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const state::Bucket& bucket,
     ObjectStore& objects, catalog::NamespaceDispatch& dispatch, Catalog& catalog, OpenScratch& scratch,
-    const coworkerd::MembershipView& membership, const std::filesystem::path& root) {
+    const coworkerd::MembershipView& membership, bool firstSend) {
+  auto root = std::filesystem::current_path() / "prior";
+  KJ_REQUIRE(firstSend ? std::filesystem::create_directory(root) : std::filesystem::is_directory(root));
   auto& timer = io.provider->getTimer();
   auto& wait = io.waitScope;
   auto lease = std::make_shared<NodeLease>(60000, 5000);
   lease->begin(1);
   KJ_REQUIRE(lease->settled(lease->sent(1, false, 0, 0), true));
   DurableShards shards({"prior"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
-  std::filesystem::create_directories(root);
   AlarmSchedule alarms({"prior", root, {}}, config, io.provider->getNetwork(), timer, membership, {});
   PeerAuth auth({"peer.json", 30000}, "prior", timer);
   xs::SetupStore<ObjectStore> markers(objects);
@@ -2137,7 +2138,11 @@ void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const sta
   }, dispatch, catalog, {*io.lowLevelProvider, scratch}, admittedPeer(bucket, {"peer", "two", 6})});
   port.start(1).wait(wait);
   connectHolder(port, true);
-  sendTakeoverHistory(wait, port);
+  sendTakeoverHistory(wait, port, objects, root, firstSend);
+  if (firstSend) {
+    KJ_REQUIRE(port.stop(0).wait(wait));
+    return;
+  }
   // Notices are node-wide. Use the existing connection in the other
   // role too and verify both wire alternatives on the receiving loop.
   Member sender{"prior", 1};
@@ -2400,9 +2405,18 @@ void nodePortTest(std::string_view mode) {
     std::getline(std::cin, expected.clusterId);
     std::string round;
     std::getline(std::cin, round);
-    KJ_REQUIRE(expected.clusterId.size() == 32 &&
-        (round == "seed" || round == "registration" || round == "disconnect" || round == "admission" ||
-          round == "lost" || round == "retry"));
+    KJ_REQUIRE(expected.clusterId.size() == 32);
+    if (round == "first-send" || round == "resend") {
+      OpenScratch scratch(8u << 20, 4u << 20);
+      coworkerd::MembershipView membership;
+      membership.conditionalPutAtomic = "true";
+      membership.epoch = "1";
+      namespaces.bucket = &objects;
+      seedPeer(io, config, expected, objects, dispatch, catalog, scratch, membership, round == "first-send");
+      return;
+    }
+    KJ_REQUIRE(round == "seed" || round == "registration" || round == "disconnect" || round == "admission" ||
+        round == "lost" || round == "retry");
     runHolder(io, objects, config, expected, namespaces, catalog, registry, dispatch, round);
     return;
   }
@@ -2560,9 +2574,6 @@ void nodePortTest(std::string_view mode) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
     takeoverJournal(wait, holderRoot, objects, expected.format, true, true);
     std::cout << expected.clusterId << std::endl;
-    seedPeer(io, config, expected, objects, dispatch, catalog, scratch, membership,
-        std::filesystem::path(root) / "prior");
-    std::cout << "retry" << std::endl;
   }
   PeerAuth auth(remote ? PeerAuthConfig{"peer.json", 30000} : PeerAuthConfig{}, "owner", timer);
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
