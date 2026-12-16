@@ -81,6 +81,14 @@ public:
   uint64_t position() const { return through; }
   uint64_t pendingBytes() const { return writes.committedBytes(); }
 
+  // Only after ordered CLOSE. A ledger that has seen even a refused
+  // proposal belongs to that open and must follow the full drain path.
+  bool retireReadOnly() {
+    if (writes.last || !writes.drainable() || writes.fenced() || delivered.last()) return false;
+    writes.confirmations.reset();
+    return true;
+  }
+
 private:
   ShipperOpen open;
   OwnerWrites& writes;

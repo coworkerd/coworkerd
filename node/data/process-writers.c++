@@ -73,7 +73,7 @@ struct ProcessWriters::Slot {
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false, unconfirmed = false;
-  bool openingFacet = false;
+  bool openingFacet = false, reopening = false;
   struct Retirement {
     kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
     kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
@@ -658,6 +658,25 @@ uint64_t ProcessWriters::pendingBytes() const {
   return total;
 }
 
+// The process can evict an idle home after reserve() but before the
+// event reaches it. Never give a new open the old receiver or its proof.
+// A read-only binding has not changed the selected prefix. With a live
+// reservation it can verify those pages again on the same owner stream.
+kj::Promise<std::optional<NodeImage>> ProcessWriters::reopenIdle(Slot& old, uint64_t binding) {
+  if (!running || !ready() || running->draining || running->ended || running->broken ||
+      !old.closed || !old.receiver.get() || old.binding == binding || old.retirement || old.route.facet ||
+      old.openingFacet || old.clear || old.unconfirmed || old.reopening || !old.reports.reopen ||
+      old.image.image->physical || old.history.current().through != old.image.image->history.plan().through)
+    return std::optional<NodeImage>{};
+  auto lane = running->deliveries.find(old.open);
+  if (lane == running->deliveries.end() || !lane->second.closed || !old.receiver->retireReadOnly())
+    return std::optional<NodeImage>{};
+  old.reopening = true;  // A failed installation requires the full drain path.
+  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image});
+  auto task = old.reports.reopen(receipt);
+  return kj::mv(task).attach(std::move(receipt));
+}
+
 kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t deadlineMs) {
   KJ_ON_SCOPE_FAILURE(disconnect());
   Input in{body};
@@ -722,15 +741,51 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         found = routes.find(key);
       }
       KJ_REQUIRE(found != routes.end() && !bindings.contains(binding), "unregistered WAL selection");
-      auto& slot = *found->second;
-      KJ_REQUIRE(route == slot.route, "wrong dispatched database");
-      // A home can evict this root after dispatch but before SELECT.
-      // Refuse the stale selection alone. Its old image cannot be reused,
-      // and the next reservation must observe CLOSE and reinstall it.
-      if (slot.closed || (slot.open && running && running->deliveries[slot.open].closing)) {
-        out.bytes.back() = 1;
-        co_return std::move(out.bytes);
+      KJ_REQUIRE(route == found->second->route, "wrong dispatched database");
+      if (running && found->second->open) {
+        auto lane = running->deliveries.find(found->second->open);
+        if (lane != running->deliveries.end() && lane->second.closing && !lane->second.closed) {
+          // Only this open's deliveries precede its CLOSE. Other roots
+          // keep serving while SELECT waits for that precise receipt.
+          auto token = found->second->image.writerBound;
+          co_await lane->second.tail.addBranch();
+          found = routes.find(key);
+          if (found == routes.end() || found->second->image.writerBound != token ||
+              bindings.contains(binding)) {
+            out.bytes.back() = 1;
+            co_return std::move(out.bytes);
+          }
+        }
       }
+      if (found->second->closed) {
+        auto token = found->second->image.writerBound;
+        std::optional<NodeImage> next;
+        try {
+          next = co_await reopenIdle(*found->second, binding);
+        } catch (const kj::Exception&) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        found = routes.find(key);
+        if (!next || found == routes.end() || found->second->image.writerBound != token ||
+            bindings.contains(binding) || !running || !ready() || running->draining ||
+            running->ended || running->broken) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        auto& old = *found->second;
+        if (next->image != old.image.image || next->holder != old.image.holder ||
+            next->writerBound == token || !next->writerCurrent()) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        running->deliveries.erase(old.open);
+        old.reports.beginMaintenance = {};  // The stream's clock is already running.
+        found->second = std::make_unique<Slot>(old.route, std::move(*next), old.writes, old.history,
+            old.sizes, old.owner, std::move(old.beforeProposal), kj::Own<kj::PromiseFulfiller<void>>{},
+            std::move(old.reports));
+      }
+      auto& slot = *found->second;
       KJ_REQUIRE(!slot.binding, "writer selected before its previous binding retired");
       slot.select(out);
       slot.binding = binding;

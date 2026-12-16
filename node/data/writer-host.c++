@@ -40,12 +40,18 @@ WriterRoute WriterOpening::route() const {
   return process.route(db(), term());
 }
 
-// Only the owner of a reserved, unpublished slot can replace its files.
+// Replace files before first admission or after the exact idle CLOSE.
+// Even read-only SQLite use can leave a file behind on an empty selection.
 // The source is O8's private verified image. No name from the channel
 // participates in directory or filename selection.
-void WriterOpening::installImage(const std::filesystem::path& stack, const std::function<bool()>& held) const {
+void WriterOpening::installImage(const std::filesystem::path& stack,
+    const std::weak_ptr<const IdleClose>& idle, const std::function<bool()>& held) const {
   auto live = [&] {
-    KJ_REQUIRE(held() && owns() && !admission.expired() && !served->load(), "expired database installation");
+    KJ_REQUIRE(held() && owns() && !admission.expired() && !detached->load(), "expired database installation");
+    if (served->load()) {
+      auto receipt = idle.lock();
+      KJ_REQUIRE(bool(receipt) && receipt->image == image && !db().number, "no matching idle close");
+    }
   };
   live();
   auto target = route();
@@ -500,6 +506,10 @@ struct WriterHost::Writer final: OwnerIO {
         base.through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE);
   }
 
+  bool canReopen() const {
+    return requests && !parent && !sockets && relays.use_count() == 1 && !definitionDeadline && accepting();
+  }
+
   NodeImage binding() {
     auto& first = *opening;
     NodeImage result{first.image, cuts, first.cut, first.winner, first.start.expected,
@@ -594,7 +604,17 @@ kj::Promise<void> WriterHost::install(Opening input) {
           log.threadedHomeCheckpointMaxNs = std::max(log.threadedHomeCheckpointMaxNs, ns);
           log.threadedHomeCheckpointMaxWalBytes = std::max(log.threadedHomeCheckpointMaxWalBytes, bytes);
         },
-        .quotaRefused = [this] { ++log.quotaRefusals; }});
+        .quotaRefused = [this] { ++log.quotaRefusals; },
+        .reopen = [this, weak = std::weak_ptr<Writer>(streams.at(key))](std::weak_ptr<const IdleClose> idle)
+            -> kj::Promise<std::optional<NodeImage>> {
+          auto current = weak.lock();
+          if (!current || !current->canReopen()) return std::optional<NodeImage>{};
+          return log.prepareWriterImage(current->opening, idle).then([weak]() -> std::optional<NodeImage> {
+            auto writer = weak.lock();
+            if (!writer || !writer->canReopen()) return std::nullopt;
+            return writer->binding();
+          });
+        }});
   writer.installing = false;
   installed = true;
 }

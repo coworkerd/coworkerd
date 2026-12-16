@@ -173,6 +173,14 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
             sealing.fulfiller->fulfill();
             co_await kj::mv(sealed.promise);
           });
+        },
+        .reopen = [image](std::weak_ptr<const IdleClose> idle) -> kj::Promise<std::optional<NodeImage>> {
+          auto receipt = idle.lock();
+          KJ_REQUIRE(bool(receipt) && receipt->image == image.image);
+          auto next = image;
+          next.writerBound = std::make_shared<bool>(false);
+          next.delivered = std::make_shared<WalDelivery>();
+          return std::optional<NodeImage>(std::move(next));
         }
       });
       auto name = text(route.objectName);
@@ -213,8 +221,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       KJ_REQUIRE(!parked.poll(wait) && channel.attached(b.route, b.id));
       send(le(7, 1) + le(a.id, 8) + text(a.route.objectName + "/0") + std::string(16, 0));
       kj::mv(parked).wait(wait);
-      // A request dispatched before eviction can SELECT after CLOSE.
-      // It gets no image or binding and the other home keeps its channel.
+      // A park is an explicit retirement. Its late SELECT gets no
+      // image or binding and the other home keeps its channel.
       auto stale = le(++index, 8) + le(74, 8) + le(1, 1);
       send(le(12, 1) + stale + text(a.route.objectName) + text(a.route.uniqueKey) +
           text(a.route.storageId) + le(0, 8) + text(""));
@@ -224,6 +232,21 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       wrong.storageId = b.route.storageId;
       KJ_REQUIRE(!channel.detachClosed(wrong) && channel.detachClosed(a.route) &&
           !channel.detachClosed(a.route) && channel.attached(b.route, b.id));
+
+      // B closed while its next request was on the way. With no
+      // proposal on that open, verify the same image on a new binding.
+      auto& r = b.route;
+      auto prior = b.id;
+      send(le(7, 1) + le(prior, 8) + text(r.objectName + "/0") + std::string(16, 0));
+      b.id = 23;
+      auto body = text(r.objectName) + text(r.storageId) + le(0, 8) + text("");
+      action(b, 1, text(r.objectName) + text(r.uniqueKey) + text(r.storageId) + le(0, 8) + text(""));
+      KJ_REQUIRE(!channel.attached(r, prior) && !channel.attached(r, b.id));
+      action(b, 3, {});
+      send(le(3, 1) + le(b.id, 8) + text(r.objectName + "/0") + body + std::string(44, 0));
+      read(le(7, 1) + le(b.id, 8) + le(0, 1));
+      action(b, 4, le(b.id, 8) + le(0, 4));
+      KJ_REQUIRE(channel.attached(r, b.id) && started == 2 && !running.poll(wait));
       continue;
     }
     if (order != LATE_PARTNER) attach(b, 22, {{std::string(64, 'b'), db.object.objectId}, 0}, "red");

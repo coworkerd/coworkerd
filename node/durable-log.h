@@ -42,6 +42,7 @@ namespace coworkerd {
 
 namespace data {
 struct WriterOpening;
+struct IdleClose;
 struct ReplayJob;
 struct ReplayReply;
 struct OwnerFileJob;
@@ -967,7 +968,8 @@ private:
   // ---- the channel to a durable process ----
   friend class data::LocalPartner;
   friend class data::WriterHost;
-  kj::Promise<void> prepareWriterImage(std::shared_ptr<const data::WriterOpening> opening);
+  kj::Promise<void> prepareWriterImage(std::shared_ptr<const data::WriterOpening> opening,
+      std::weak_ptr<const data::IdleClose> idle = {});
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();

@@ -16,6 +16,12 @@ struct WriterRoute {
   bool operator==(const WriterRoute&) const = default;
 };
 
+// Only an ordered CLOSE of a root with no proposals permits a new
+// installation on a served stream. The selecting task owns this proof.
+struct IdleClose {
+  std::shared_ptr<const ReplayResult> image;
+};
+
 // After process exit, the one skipped reply can settle its original
 // ticket without opening the files. Other uncertain writes stay charged.
 kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
@@ -46,6 +52,9 @@ public:
     std::function<void(uint64_t elapsedNs, uint64_t walBytes)> checkpointed;
     // The local gate decides this before any grant leaves LOG.
     std::function<void()> quotaRefused;
+    // An idle CLOSE can race an already reserved root dispatch. Only
+    // its owner can authorize another verification of the same image.
+    std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
@@ -92,6 +101,7 @@ public:
 private:
   struct Slot;
   struct Channel;
+  kj::Promise<std::optional<NodeImage>> reopenIdle(Slot& slot, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;
   uint64_t generation;
