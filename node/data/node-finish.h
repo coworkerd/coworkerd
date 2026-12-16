@@ -5,6 +5,7 @@
 #include "owner-delivery.h"
 #include "partner-log.h"
 #include "partner-round.h"
+#include "selected-read.h"
 
 #include <kj/debug.h>
 
@@ -35,11 +36,13 @@ struct NodeFinish {
 // this one verification. A different error never spends a restart.
 // Refresh one selected key from LIST under the same authority. Retain
 // the new evidence when a different file restarts the chain.
+using ReadPartnerFile = std::function<kj::Promise<SelectedRead>(
+    FileKey, ListedObject, const ltx::Codec&, ltx::Page)>;
 using RenewPartnerFile = std::function<kj::Promise<std::optional<PartnerListedFile>>(FileKey)>;
 
 template <class Bucket, class Marks>
 kj::Promise<std::optional<PartnerImage>> verifyFinishChain(Marks& marks,
-    typename Bucket::Read read, PartnerPosition position, std::vector<PartnerListedFile> files,
+    ReadPartnerFile read, PartnerPosition position, std::vector<PartnerListedFile> files,
     std::function<bool()> current, RenewPartnerFile renew) {
   KJ_REQUIRE(bool(read) && current && renew, "missing finish verification input");
   auto validator = [](const std::string& etag) {
@@ -60,6 +63,7 @@ kj::Promise<std::optional<PartnerImage>> verifyFinishChain(Marks& marks,
   for (;;) {
     KJ_REQUIRE(current(), "withdrawn finish verification");
     std::optional<FileKey> changed;
+    std::optional<ListedObject> observed;
     Bucket bucket(marks, [&](FileKey file, ListedObject item, const ltx::Codec& codec,
                             ltx::Page page) -> kj::Promise<std::optional<ltx::Metadata>> {
       KJ_REQUIRE(current() && !changed && item.key == key(file), "unrelated finish input");
@@ -68,8 +72,11 @@ kj::Promise<std::optional<PartnerImage>> verifyFinishChain(Marks& marks,
           "changed selected LIST evidence");
       auto result = co_await read(file, std::move(item), codec, std::move(page));
       KJ_REQUIRE(current(), "lost finish during read");
-      if (!result) changed = file;
-      co_return result;
+      if (!result.metadata) {
+        changed = file;
+        observed = std::move(result.changedHead);
+      }
+      co_return std::move(result.metadata);
     });
     try {
       auto image = co_await bucket.verifyChain(position, files);
@@ -85,6 +92,10 @@ kj::Promise<std::optional<PartnerImage>> verifyFinishChain(Marks& marks,
     requireStorage(entry && entry->name == prior.name && entry->size &&
         (validator(entry->etag) != validator(prior.etag) || entry->size == prior.size),
         "invalid renewed partner listing");
+    if (observed) {
+      requireStorage(observed->key == key(*changed) && observed->size == entry->size &&
+          validator(observed->etag) == validator(entry->etag), "second change before partner relist");
+    }
     prior = std::move(*entry);
   }
 }

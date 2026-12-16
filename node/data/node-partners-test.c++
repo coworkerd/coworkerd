@@ -1,6 +1,6 @@
 #include "node-partners.h"
 #include "node-finish.h"
-#include "selected-read.h"
+#include "alarm-hints.h"
 #include "shard-state.h"
 
 #include <future>
@@ -240,44 +240,189 @@ void lossRetry(kj::WaitScope& wait) {
   check(d.reports == 2 && d.takes == 2, "late outcome lost original epoch");
 }
 
+// In-memory conditional writes, with the real term planner, predecessor
+// walk, paged finish, and successor alarm hints.
+struct Recovery final: TermStore, PagedTermPartners, AlarmSource {
+  struct Hints final: HintStore {
+    std::set<std::string> names;
+    kj::Promise<void> createOnce(AlarmHint h) override {
+      names.insert(key(h));
+      return kj::READY_NOW;
+    }
+    kj::Promise<coworkerd::ObjectListingPage> list(Shard, std::string) override {
+      coworkerd::ObjectListingPage page;
+      for (auto& name: names) page.objects.push_back({name});
+      return page;
+    }
+    kj::Promise<bool> latest(Shard scope, Term t) override { return scope == shard && t.number == 2; }
+    kj::Promise<void> remove(AlarmHint) override { KJ_FAIL_REQUIRE("removed pending alarm"); }
+  } hints;
+
+  TermRecord before = old, next = owned;
+  std::optional<TermRecord> winner;
+  std::optional<Start> opened;
+  Database alarm{{shard.namespaceId, "0000000000000003" + std::string(48, 'a')}, 0};
+  bool answering = false, loseOpen = false, stopped = false;
+  unsigned attempts = 0, answers = 0, starts = 0;
+  std::string original;
+
+  // Exercise the alarm-hint scanner against the new OPEN. Preserve the
+  // due-now hint while the database cut is still unanswered.
+  AlarmState pending{12, 20, false};
+  bool adopted = false;
+  unsigned wakes = 0;
+  bool stillOwner(const Shard& s, Term t) const override {
+    return adopted && s == shard && t == Term{WRITE_GENERATION, next.number} &&
+        winner == next && opened == Start::OPEN && !stopped;
+  }
+  kj::Promise<AlarmState> readAlarm(Object object, Term t) override {
+    check(stillOwner(shard, t) && object == alarm.object, "wake without verified OPEN");
+    if (pending.dueUnixMs && *pending.dueUnixMs <= 20) ++wakes;
+    return pending;
+  }
+  bool cutAnswered(const Object&, Term) const override { return false; }
+  void noteAuthorityLost(const Shard&, Term, bool) override { stopped = true; }
+
+  explicit Recovery(bool returning): PagedTermPartners([](const Object& o, const Shard& s) {
+    return objectOnShard(o, s, 4);
+  }) {
+    if (returning) {
+      before.owner = {local.nodeId, local.nodeEpoch - 1};
+      before.instance = next.instance;
+      next.previousOwner = before.owner;
+      next.reason = "restart";
+      next.partners = {peer.nodeId};
+      next.confirmations = 1;
+    }
+    before.partners = {returning ? peer.nodeId : local.nodeId};
+    before.confirmations = 1;
+    original = encodeTerm(next, 9);
+  }
+
+  kj::Promise<bool> active(Shard scope) override { return scope == shard; }
+  kj::Promise<void> checkMarker() override { return kj::READY_NOW; }
+  kj::Promise<std::optional<TermRecord>> latest(Shard) override {
+    return std::optional(winner.value_or(before));
+  }
+  kj::Promise<std::optional<TermRecord>> previous(Shard, uint64_t n) override {
+    check(n == 2, "wrong history");
+    return std::optional(before);
+  }
+  kj::Promise<bool> membershipCurrent(Shard, std::span<const Member> members) override {
+    return includesOwner(members, local);
+  }
+  kj::Promise<Creation> createTerm(TermRecord t, std::optional<std::span<const Member>> members,
+      CheckPartners) override {
+    check(encodeTerm(t, 9) == original && members.has_value() == !winner &&
+        (!winner || t == *winner), "changed retained proposal bytes");
+    ++attempts;
+    winner = t;
+    return Creation::MATCH;
+  }
+  kj::Promise<std::optional<Start>> createStart(Shard, uint64_t n, Start start, CheckOpen guard) override {
+    if (n == 1) return std::optional(Start::OPEN);
+    check(n == 2 && start == Start::OPEN && guard && guard() && answers &&
+        hints.names.contains(key(AlarmHint{shard, alarm.object.objectId, {WRITE_GENERATION, 2}, 0, 0})),
+        "OPEN before finish and alarm");
+    ++starts;
+    opened = start;
+    if (loseOpen) return KJ_EXCEPTION(DISCONNECTED, "lost OPEN reply");
+    return opened;
+  }
+  kj::Promise<std::optional<Start>> start(Shard, uint64_t n) override {
+    return n == 1 ? std::optional(Start::OPEN) : opened;
+  }
+  kj::Promise<std::optional<Release>> release(Shard, uint64_t) override { return std::optional<Release>{}; }
+  bool fenced(const TermRecord& t) const override { return stopped && t == owned; }
+  kj::Promise<bool> declaredLost(std::string) override { return false; }
+  bool retirementSeen(const std::string&) const override { return false; }
+  kj::Promise<std::optional<PartnerPage>> finishPage(std::string id, Shard scope, Term prior,
+      Term successor, std::string cursor) override {
+    check(id == before.partners.front() && scope == shard && prior.number == 1 &&
+        successor.number == 2 && cursor.empty(), "wrong partner round");
+    if (!answering) return std::optional<PartnerPage>{};
+    ++answers;
+    return std::optional(PartnerPage{id, scope, prior, {alarm}, {}});
+  }
+  kj::Promise<Takeover> acquire(Driver& d) {
+    return takeOver(*this, *this, next, d.dispatch->members,
+        [&](Shard s, Term term, std::vector<Database> page) {
+      return markDue(hints, s, term, std::move(page), 4, [] { return true; });
+    });
+  }
+};
+
 void pendingAndReturn(kj::WaitScope& wait) {
-  for (int lost: {0, 1, 2}) {
+  for (bool returning: {false, true}) {
+    Recovery bucket(returning);
     Driver d;
-    d.predecessor = old;
-    auto proposal = owned;
+    d.dispatch->latest = bucket.before;
+    d.dispatch->start = Start::OPEN;
+    if (returning) d.dispatch->members.push_back(peer);
+    d.predecessor = bucket.before;
     d.take = [&]() -> kj::Promise<Takeover> {
-      if (d.takes == 1) {
-        if (lost != 2) d.dispatch->latest = proposal;
-        d.dispatch->localPending = true;
-        if (lost) coworkerd::failStorage("lost create reply");
-        return outcome(Takeover::WAITING, 2);
-      }
-      check(d.dispatch->localPending && d.dispatch->latest == (lost == 2 ? old : proposal),
-          "lost original pending proposal");
-      return outcome(Takeover::OPEN, 2);
+      d.dispatch->localPending = true;
+      KJ_DEFER({
+        if (bucket.winner) {
+          d.dispatch->latest = *bucket.winner;
+          d.dispatch->start = bucket.opened;
+        }
+      });
+      co_return co_await bucket.acquire(d);
     };
     d.drive.wake();
     auto run = d.drive.run();
-    check(!run.poll(wait) && d.takes == 1 && d.timer.get() && d.timer->isWaiting(), "no automatic acquisition retry");
-    d.dispatch->members.push_back(peer);
+    check(!run.poll(wait) && d.takes == 1 && d.reports == 1 && bucket.attempts == 1 &&
+        !bucket.opened && bucket.hints.names.empty() && d.timer.get() && d.timer->isWaiting(),
+        "missing partner did not block checked takeover");
+    bucket.answering = true;
+    bucket.loseOpen = true;
     d.timer->fulfill();
-    check(!run.poll(wait) && d.takes == 2 && d.dispatch->start == Start::OPEN &&
-        d.errors == (lost != 0), "did not resume pending term without traffic");
+    check(!run.poll(wait) && d.errors == 1 && bucket.opened == Start::OPEN && bucket.starts == 1 &&
+        bucket.answers == 1 && d.dispatch->localPending && d.timer->isWaiting(), "lost OPEN not retained");
+    Term successor{WRITE_GENERATION, bucket.next.number};
+    wakeDue(bucket.hints, bucket, shard, successor, 20, 4).wait(wait);
+    check(!bucket.wakes, "used unverified OPEN");
+    bucket.loseOpen = false;
+    d.timer->fulfill();
+    check(!run.poll(wait) && d.takes == 3 && bucket.attempts == 3 && bucket.starts == 1 &&
+        d.reports == 2 && !d.dispatch->localPending && d.dispatch->latest == bucket.next &&
+        bucket.answers == 1 && bucket.hints.names.size() == 1, "did not read back retained OPEN");
+    bucket.adopted = d.dispatch->start == Start::OPEN && !d.dispatch->localPending;
+    wakeDue(bucket.hints, bucket, shard, successor, 20, 4).wait(wait);
+    check(bucket.wakes == 1 && bucket.hints.names.size() == 1, "stranded pending alarm");
     d.drive.wake();
-    check(!run.poll(wait) && d.takes == 2, "rejoined an open term");
+    check(!run.poll(wait) && d.takes == 3, "rejoined a settled OPEN");
   }
-  Driver d;
-  d.dispatch->latest.owner = {local.nodeId, local.nodeEpoch - 1};
-  d.dispatch->latest.partners = {peer.nodeId};
-  d.dispatch->latest.confirmations = 1;
-  d.dispatch->start = Start::OPEN;
-  d.dispatch->members.push_back(peer);
-  bool alarmPending = true;
-  d.report = [&] { alarmPending = false; };
-  d.drive.wake();
-  auto run = d.drive.run();
-  check(!run.poll(wait) && !alarmPending && d.takes == 1 && d.dispatch->latest.number == 2,
-      "protected return stranded a partnered shard");
+  {
+    // The create can land between a lagging lookup and joining the
+    // retained attempt. The previous owner has since returned.
+    Driver d;
+    Recovery bucket(false);
+    bucket.answering = true;
+    d.dispatch->latest = bucket.before;
+    d.dispatch->members.push_back(peer);
+    d.dispatch->localPending = true;
+    d.predecessor = bucket.before;
+    d.take = [&] {
+      bucket.winner = bucket.next;
+      return bucket.acquire(d);
+    };
+    d.drive.wake();
+    auto run = d.drive.run();
+    check(!run.poll(wait) && bucket.opened == Start::OPEN && bucket.answers == 1,
+        "lost retained proposal before key observation");
+  }
+  for (bool released: {false, true}) {
+    Driver d;
+    d.dispatch->latest = owned;
+    d.dispatch->localPending = true;
+    d.dispatch->start = released ? Start::OPEN : Start::VOID;
+    if (released) d.dispatch->release = Release{shard, owned.number, local};
+    d.drive.wake();
+    auto run = d.drive.run();
+    check(!run.poll(wait) && !d.takes, "retried a closed proposal");
+  }
 }
 
 void skippedTerm(kj::WaitScope& wait) {
@@ -371,7 +516,7 @@ struct Service: Driver {
   std::unique_ptr<PartnerLinks> links;
   std::shared_ptr<Binding> binding = std::make_shared<Binding>();
 
-  explicit Service(kj::WaitScope& wait) {
+  explicit Service(kj::WaitScope& wait, bool adopt = true) {
     dispatch = IdleDispatch{owned, {}, {local, peer}};
     table.grantedTtlSeconds = 1;
     table.livenessGraceMs = 10;
@@ -386,7 +531,7 @@ struct Service: Driver {
       links->follow(control, {local, peer});
       return kj::READY_NOW;
     };
-    drive.adopt(owned, *links, binding);
+    if (adopt) drive.adopt(owned, *links, binding);
   }
 
   void connection(uint64_t generation, bool up) {
@@ -502,23 +647,95 @@ void secondLookup(kj::WaitScope& wait) {
       "idle lookup displaced adopted owner");
 }
 
-void ownerWakes(kj::WaitScope& wait) {
-  Service s(wait);
-  s.binding->deliver = [&]() -> kj::Promise<void> {
-    co_await kj::evalLater([] {});
-    s.time += 1200;
-    s.links->follow(s.control, {local, peer});
-    if (s.binding->reads <= 6) s.drive.wake();
-  };
-  uint64_t when = 0;
-  s.binding->send = [&]() -> kj::Promise<Takeover> {
-    when = s.time;
-    s.binding->live = false;
-    return outcome(Takeover::OPEN, 3);
-  };
+struct Growth final: OwnerDrain {
+  Recovery store{false};
+  PartnerLinks::Refresh view;
+  std::optional<PartnerFence> fence;
+  PartnerCoverage coverage;
+  explicit Growth(Service& s): view(s.links->bind(4, [](const auto&) {})),
+      coverage(shard, 4, local, [&](const TermRecord& t) { return store.fenced(t); },
+          [&](const TermRecord& t) {
+    auto result = checkPartnerGrowth(store, *this, t, view.sample());
+    return result.state == PartnerGrowth::DRAINING ? PartnerBlocker::UPLOADING : PartnerBlocker::ELIGIBILITY;
+  }) {
+    coverage.adopted(owned);
+    s.links->monitor([this](auto members) { coverage.membership(members); });
+  }
+  std::optional<PartnerFence> partnerFence(const TermRecord&) const override { return fence; }
+  void beginPartnerDrain(const TermRecord& term, PartnerFence decision) override {
+    check(!fence, "duplicate growth fence");
+    stopConfirming(term);
+    fence = std::move(decision);
+  }
+  PartnerView refreshPartners(const TermRecord& term, const PartnerView& decision) const override {
+    return view.refreshPartners(term, decision);
+  }
+  void stopConfirming(const TermRecord& term) override {
+    check(term == owned, "fenced an unrelated owner");
+    store.stopped = true;
+  }
+  kj::Promise<void> uploadAll(TermRecord) override { KJ_UNREACHABLE; }
+  bool confirms() const { return coverage.report()->localFlushAlone; }
+};
+
+void adoptDuringLookup(kj::WaitScope& wait) {
+  Service s(wait, false);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  s.lookup = [&]() -> kj::Promise<void> { co_await gate.promise; };
+  s.drive.wake();
   auto run = s.drive.run();
-  check(!run.poll(wait) && when == 1200 && s.binding->changes == 1 && !s.errors,
-      "continuous wakes starved growth");
+  check(!run.poll(wait) && s.reads == 1 && !s.waits, "lookup did not suspend");
+  s.links->follow(s.control, {local, peer});
+  s.connection(1, true);
+  Growth growth(s);
+  s.time = 1000;
+  s.drive.adopt(owned, *s.links, s.binding);
+  check(!run.poll(wait) && s.deadline == 10 && growth.confirms(), "adoption did not start deadline");
+  s.time = 1010;
+  s.timer->fulfill();
+  check(!run.poll(wait) && growth.fence && !s.binding->reads, "adoption missed pending flush fence");
+  s.time = 1100;
+  check(!growth.confirms(), "confirmed during suspended lookup");
+  gate.fulfiller->fulfill();
+  check(!run.poll(wait) && !s.takes && !s.errors, "late lookup replaced ownership");
+}
+
+void ownerWakes(kj::WaitScope& wait) {
+  for (bool boundary: {false, true}) {
+    Service s(wait);
+    s.links->follow(s.control, {local, peer});
+    s.connection(1, true);
+    Growth growth(s);
+    check(growth.confirms(), "early peer growth");
+    s.binding->deliver = [&]() -> kj::Promise<void> {
+      co_await kj::evalLater([] {});
+      s.time = boundary ? 1009 : 1200;
+      s.links->follow(s.control, {local, peer});
+      if (s.binding->reads <= 6) s.drive.wake();
+    };
+    auto pending = kj::newPromiseAndFulfiller<void>();
+    s.binding->selecting = [&] {
+      if (boundary) {
+        check(!growth.fence, "grew before the stable interval");
+        s.time = 1010;
+      }
+      auto plan = planPartners(owned, growth.view.sample());
+      if (plan.partners != std::vector<std::string>{peer.nodeId}) return;
+      check(growth.fence && !growth.confirms(), "sample consumed deadline without fence");
+      s.binding->send = [&]() -> kj::Promise<Takeover> {
+        co_await pending.promise;
+        s.binding->live = false;
+        co_return outcome(Takeover::OPEN, 3);
+      };
+    };
+    auto run = s.drive.run();
+    check(!run.poll(wait) && s.binding->reads == 1 && s.binding->changes == 1 && !s.errors,
+        "continuous wakes starved eligible growth");
+    s.time += 100;
+    check(!growth.confirms(), "late flush confirmed during change");
+    pending.fulfiller->fulfill();
+    check(!run.poll(wait) && !s.errors && s.reports == 1, "partner change failed");
+  }
 }
 
 void replay(kj::WaitScope& wait) {
@@ -653,13 +870,13 @@ struct Chain {
   auto verify() {
     return verifyFinishChain<Bucket>(*this,
         [this](FileKey file, coworkerd::ListedObject item, const ltx::Codec&, ltx::Page page)
-            -> kj::Promise<std::optional<ltx::Metadata>> {
+            -> kj::Promise<SelectedRead> {
       auto n = file.file.start;
       char name = n == 1 ? 'X' : 'Y';
       order += name;
       // HEAD must match LIST. A replacement between pinned ranges
       // invalidates even pages already delivered from the first range.
-      if (item.etag != entry(n).etag) co_return std::nullopt;
+      if (item.etag != entry(n).etag) co_return SelectedRead{};
       bool changed = !changes.empty() && changes.front() == name;
       page(1, changed ? "9" : (name == 'X' ? "1" : "2"));
       co_await kj::evalLater([] {});
@@ -668,9 +885,9 @@ struct Chain {
         changes.erase(0, 1);
         ++tags[n - 1];
         if (changeBehind && n == 2) ++tags[0];
-        co_return std::nullopt;
+        co_return SelectedRead{};
       }
-      co_return ltx::Metadata{};
+      co_return SelectedRead{ltx::Metadata{}, {}};
     }, position, {entry(1), entry(2)}, [this] { return live; },
     [this](FileKey id) -> kj::Promise<std::optional<PartnerListedFile>> {
       check(id == file(id.file.start), "renewed another key");
@@ -687,64 +904,78 @@ struct Chain {
 // Drive the real pinned reader and LTX codec. X changes between its
 // first two ranges. LIST must refresh before HEAD and the read at zero.
 void pinned(kj::WaitScope& wait) {
-  Chain chain;
-  struct Store {
-    std::string name, bytes;
-    unsigned version = 1, heads = 0, firstRanges = 0;
-    std::string tag() const { return version == 1 ? "\"one\"" : "\"two\""; }
-    kj::Promise<std::optional<coworkerd::ListedObject>> headObject(std::string path) {
-      check(path == name, "wrong partner HEAD");
-      ++heads;
-      co_return coworkerd::ListedObject{path, 0, tag(), bytes.size()};
-    }
-    kj::Promise<coworkerd::ObjectResponse> getRange(std::string path, uint64_t at,
-        uint64_t count, std::string pin) {
-      check(path == name && pin == tag(), "unpinned partner range");
-      if (!at) ++firstRanges;
-      if (version == 1 && at) {
-        ++version;
-        co_return coworkerd::ObjectResponse{412, {}};
+  for (int scenario: {0, 1, 2, 3}) {
+    Chain chain;
+    struct Store {
+      std::string name, bytes;
+      unsigned version = 1, heads = 0, firstRanges = 0;
+      std::string tag() const {
+        return version == 1 ? "\"one\"" : version == 2 ? "\"two\"" : "\"three\"";
       }
-      co_return coworkerd::ObjectResponse{206, bytes.substr(at, count), 100, 50, pin};
+      kj::Promise<std::optional<coworkerd::ListedObject>> headObject(std::string path) {
+        check(path == name, "wrong partner HEAD");
+        ++heads;
+        co_return coworkerd::ListedObject{path, 0, tag(), bytes.size()};
+      }
+      kj::Promise<coworkerd::ObjectResponse> getRange(std::string path, uint64_t at,
+          uint64_t count, std::string pin) {
+        check(path == name && pin == tag(), "unpinned partner range");
+        if (!at) ++firstRanges;
+        if (version == 1 && at) {
+          ++version;
+          co_return coworkerd::ObjectResponse{412, {}};
+        }
+        co_return coworkerd::ObjectResponse{206, bytes.substr(at, count), 100, 50, pin};
+      }
+    } store{key(chain.file(1))};
+    constexpr uint32_t width = 4096, count = 20;
+    std::string contents(width * count, '0');
+    std::mt19937 random(97);
+    for (auto& b: contents) b = char(random());
+    auto pages = [&](const ltx::Page& visit) {
+      for (uint32_t n = 1; n <= count; ++n)
+        visit(n, std::string_view(contents).substr((n - 1) * width, width));
+    };
+    auto format = ltx::codec().outputFormat();
+    auto sum = ltx::databaseChecksum(width, ltx::buildSidecar(width, count, pages).checksums);
+    ltx::codec().write({format.version, format.flags, width, count, 1, 1, 0, 100},
+        sum, pages, [&](auto part) { store.bytes.append(part); });
+    auto x = chain.entry(1);
+    x.etag = "one";
+    x.size = store.bytes.size();
+    unsigned delivered = 0;
+    if (scenario) store.version = 2;  // LIST A, then HEAD B.
+    auto attempt = verifyFinishChain<Chain::Bucket>(chain,
+        [&](FileKey id, coworkerd::ListedObject item, const ltx::Codec& codec, ltx::Page page)
+            -> kj::Promise<SelectedRead> {
+      if (id == chain.file(2)) co_return SelectedRead{ltx::Metadata{}, {}};
+      co_return std::async(std::launch::async, [&] {
+        kj::EventLoop loop;
+        kj::WaitScope recovery(loop);
+        return readSelectedWithEvidence(store, id, item, codec, [&](uint32_t n, std::string_view bytes) {
+          ++delivered;
+          page(n, "1");
+        }, recovery, [] {});
+      }).get();
+    }, chain.position, {x, chain.entry(2)}, [] { return true; },
+        [&](FileKey file) -> kj::Promise<std::optional<PartnerListedFile>> {
+      check(file == chain.file(1) && store.version == 2 && (scenario || delivered > 0), "wrong partner relist");
+      auto row = x;
+      if (scenario == 2) store.version = 3;
+      row.etag = scenario == 2 ? "three" : "two";
+      if (scenario == 3) ++row.size;
+      co_return row;
+    });
+    if (scenario > 1) {
+      check(kj::runCatchingExceptions([&] { attempt.wait(wait); }) != kj::none &&
+          chain.attempts == 1 && store.heads == 1 && !store.firstRanges, "accepted changed HEAD at relist");
+      continue;
     }
-  } store{key(chain.file(1))};
-  constexpr uint32_t width = 4096, count = 20;
-  std::string contents(width * count, '0');
-  std::mt19937 random(97);
-  for (auto& b: contents) b = char(random());
-  auto pages = [&](const ltx::Page& visit) {
-    for (uint32_t n = 1; n <= count; ++n)
-      visit(n, std::string_view(contents).substr((n - 1) * width, width));
-  };
-  auto format = ltx::codec().outputFormat();
-  auto sum = ltx::databaseChecksum(width, ltx::buildSidecar(width, count, pages).checksums);
-  ltx::codec().write({format.version, format.flags, width, count, 1, 1, 0, 100},
-      sum, pages, [&](auto part) { store.bytes.append(part); });
-  auto x = chain.entry(1);
-  x.etag = "one";
-  x.size = store.bytes.size();
-  unsigned delivered = 0;
-  auto image = verifyFinishChain<Chain::Bucket>(chain,
-      [&](FileKey id, coworkerd::ListedObject item, const ltx::Codec& codec, ltx::Page page)
-          -> kj::Promise<std::optional<ltx::Metadata>> {
-    if (id == chain.file(2)) co_return ltx::Metadata{};
-    co_return std::async(std::launch::async, [&] {
-      kj::EventLoop loop;
-      kj::WaitScope recovery(loop);
-      return readSelected(store, id, item, codec, [&](uint32_t n, std::string_view bytes) {
-        ++delivered;
-        page(n, "1");
-      }, recovery, [] {});
-    }).get();
-  }, chain.position, {x, chain.entry(2)}, [] { return true; },
-      [&](FileKey file) -> kj::Promise<std::optional<PartnerListedFile>> {
-    check(file == chain.file(1) && store.version == 2 && delivered > 0, "wrong partner relist");
-    auto row = x;
-    row.etag = "two";
-    co_return row;
-  }).wait(wait);
-  check(image && store.heads == 2 && store.firstRanges == 2 && chain.attempts == 2 &&
-      delivered > count, "did not restart the pinned read from zero");
+    auto image = attempt.wait(wait);
+    check(image && store.heads == 2 && store.firstRanges == (scenario ? 1 : 2) &&
+        chain.attempts == 2 && (scenario ? delivered == count : delivered > count),
+        "did not restart the pinned read from zero");
+  }
 }
 
 void validators(kj::WaitScope& wait) {
@@ -813,6 +1044,7 @@ int main() {
   skippedTerm(wait);
   continuous(wait);
   suspendedRefresh(wait);
+  adoptDuringLookup(wait);
   ownerWakes(wait);
   pinned(wait);
   validators(wait);

@@ -30,25 +30,18 @@ public:
 
   // Reachability qualifies at the boundary. Unannounced silence must
   // exceed it. Account for time spent awaiting a change or a failed read.
-  std::optional<uint64_t> nextCheckMs() const {
-    auto time = now();
-    auto elapsed = time > sampledAt ? time - sampledAt : 0;
-    std::optional<uint64_t> delay;
-    for (const auto& link: view.links) {
-      if (link.announcedStop) continue;
-      auto threshold = view.membershipLossMs + (link.reachable ? 0 : 1);
-      if (link.unchangedMs >= threshold) continue;
-      auto left = threshold - link.unchangedMs;
-      left -= std::min(left, elapsed);
-      if (!delay || left < *delay) delay = left;
-    }
-    return delay;
-  }
+  std::optional<uint64_t> nextCheckMs() const { return remaining(now()); }
 
   Refresh bind(uint32_t shardCount, std::function<void(const Refresh::Visit&)> streams) {
     return {open, shardCount, [this, number = open.number]() -> PartnerView& {
       KJ_REQUIRE(open.number == number && !view.members.empty(), "expired partner view");
-      sample();
+      // A proposal can sample the crossing before the timer runs.
+      // Report it in this turn. The nested coverage read sees the
+      // already advanced sample and cannot consume this crossing twice.
+      auto time = now();
+      bool due = remaining(time) == 0;
+      sample(time);
+      if (due && coverage) coverage(view.members);
       return view;
     }, std::move(streams)};
   }
@@ -133,7 +126,7 @@ public:
 
   // Called also when the monotonic timer fires or the pending set changes.
   void changed() {
-    sample();
+    sample(now());
     if (coverage && !view.members.empty()) coverage(view.members);
     reconsider();
   }
@@ -199,8 +192,21 @@ private:
     }
   }
 
-  void sample() {
-    auto time = now();
+  std::optional<uint64_t> remaining(uint64_t time) const {
+    auto elapsed = time > sampledAt ? time - sampledAt : 0;
+    std::optional<uint64_t> delay;
+    for (const auto& link: view.links) {
+      if (link.announcedStop) continue;
+      auto threshold = view.membershipLossMs + (link.reachable ? 0 : 1);
+      if (link.unchangedMs >= threshold) continue;
+      auto left = threshold - link.unchangedMs;
+      left -= std::min(left, elapsed);
+      if (!delay || left < *delay) delay = left;
+    }
+    return delay;
+  }
+
+  void sample(uint64_t time) {
     sampledAt = time;
     auto links = tracker.snapshot(time);
     for (auto& link: links) {

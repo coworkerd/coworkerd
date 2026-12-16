@@ -119,6 +119,9 @@ public:
         (held->open == open && binding == held->binding && &links == held->links), "replacing live binding");
     floor = open.number;
     held = Owned{std::move(open), &links, std::move(binding)};
+    // The foreground may adopt while either idle lookup is suspended.
+    // Transfer the deadline watch without cancelling that observation.
+    if (resample && resample->isWaiting()) resample->fulfill();
     wake();
   }
 
@@ -156,9 +159,9 @@ public:
         if (held && !held->binding->active()) held.reset();
         if (held) {
           auto owner = *held;
-          retry = co_await drive(owner, read).exclusiveJoin(deadlines(owner));
+          retry = co_await drive(owner, read).exclusiveJoin(deadlines());
         } else {
-          retry = co_await idle();
+          retry = co_await idle().exclusiveJoin(deadlines());
         }
       } catch (const kj::Exception& error) {
         if (!hooks.current()) break;
@@ -189,18 +192,21 @@ private:
 
   // Keep the synchronous coverage fence live across membership and
   // change I/O. Peer updates can move the earliest deadline either way.
-  kj::Promise<bool> deadlines(Owned owner) {
-    while (hooks.current() && owner.binding->active() && held && held->binding == owner.binding) {
+  kj::Promise<bool> deadlines() {
+    while (hooks.current()) {
       auto changed = kj::newPromiseAndFulfiller<void>();
       resample = kj::mv(changed.fulfiller);
       KJ_DEFER(resample = nullptr);
-      if (auto delay = owner.links->nextCheckMs()) {
-        co_await changed.promise.exclusiveJoin(hooks.wait(delay));
-        if (hooks.current() && owner.binding->active() && held && held->binding == owner.binding &&
-            owner.links->nextCheckMs() == 0) owner.links->changed();
-      } else {
-        co_await changed.promise;
+      if (held && held->binding->active()) {
+        auto owner = *held;
+        if (auto delay = owner.links->nextCheckMs()) {
+          co_await changed.promise.exclusiveJoin(hooks.wait(delay));
+          if (hooks.current() && owner.binding->active() && held && held->binding == owner.binding &&
+              owner.links->nextCheckMs() == 0) owner.links->changed();
+          continue;
+        }
       }
+      co_await changed.promise;
     }
     // Losing authority must not discard a late retirement observation.
     co_await kj::Promise<void>(kj::NEVER_DONE);
@@ -217,7 +223,7 @@ private:
     floor = term.number;
     if (!includesOwner(d.members, local)) return {};
     if (term.owner == local) {
-      if (d.localPending && !d.start && !d.release) return term.number;
+      if (d.localPending && d.start != Start::VOID && !d.release) return term.number;
       return {};
     }
     if (term.number == UINT64_MAX) return {};
