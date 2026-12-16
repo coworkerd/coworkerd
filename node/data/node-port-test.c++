@@ -1,3 +1,4 @@
+#include "active-root.h"
 #include "node-partners.h"
 #include "node-finish.h"
 #include "node-inbound.h"
@@ -87,13 +88,15 @@ struct Catalog final: catalog::TenantAccess {
     version.versionId = "v1";
     version.compatibilityDate = "2025-01-01";
     version.mainModule = "entry.js";
-    version.contentHash = std::string(64, 'f');
+    auto script = state::module(view.tenantId, "export class Count {}");
+    auto directory = state::package(view.tenantId, {{{"entry.js", "esm", script.key.hash, script.bytes.size()}}, {}, 0});
+    version.contentHash = directory.key.hash;
     version.declaredClasses = {"Count"};
     auto definition = state::definition(view.tenantId, "work", version);
     worker.versions[version.versionId] = {definition.key.hash, 1};
     worker.active = ManifestPointer{version.versionId, definition.key.hash, {}};
     loaded->content = std::make_shared<const std::vector<state::CodeObject>>(
-        std::vector<state::CodeObject>{std::move(definition)});
+        std::vector<state::CodeObject>{std::move(definition), std::move(directory), std::move(script)});
     return loaded;
   }
   catalog::Tenant loaded = load(scope, "blue"), other;
@@ -2397,7 +2400,33 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
 }
 }  // namespace
 
+static void activeRootTest() {
+  catalog::RuntimeConsumers runtime;
+  auto ticket = runtime.publish(Catalog::load(scope, "blue"), {}).front();
+  auto closure = std::make_shared<const catalog::RuntimeClosure>(
+      catalog::bindRuntime(ticket->revision, "work", {}, {}));
+  auto stored = closure->workers.at("blue/work").pin;
+  catalog::WorkerSource source(closure, stored);
+  VersionPins pins{{stored.workerId, stored}};
+  KJ_REQUIRE(matchesObjectCaller(source, pins, source.loaderPin()));
+  KJ_REQUIRE(!matchesObjectCaller(source, pins, stored));
+  pins.at(stored.workerId).contentHash = source.loaderPin().contentHash;
+  KJ_REQUIRE(!matchesObjectCaller(source, pins, source.loaderPin()));
+  KJ_REQUIRE(activeRootShards(runtime, source, stored.workerId, "Count", scope.namespaceId) == 1024);
+  auto root = source.rootDispatch(7, 128, scope.namespaceId, std::string(64, 'e'), 1, 0, 0);
+  KJ_REQUIRE(root.has_value() && !root->fingerprint.empty());
+  KJ_REQUIRE(!source.rootDispatch(7, 128, otherScope.namespaceId, std::string(64, 'e'), 1, 0, 0));
+  KJ_REQUIRE(!activeRootShards(runtime, source, "red/work", "Count", scope.namespaceId));
+  KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Other", scope.namespaceId));
+  KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", otherScope.namespaceId));
+  auto newer = std::make_shared<catalog::LoadedTenant>(*source.tenant());
+  ++newer->manifest.revision;
+  runtime.publish(newer, {});
+  KJ_REQUIRE(!activeRootShards(runtime, source, stored.workerId, "Count", scope.namespaceId));
+}
+
 void nodePortTest(std::string_view mode) {
+  if (mode == "data-port") activeRootTest();
   const bool remote = mode == "data-port-remote";
   const bool autonomous = mode == "data-port-recover";
   bool bucket = mode != "data-port";
