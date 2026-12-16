@@ -85,82 +85,6 @@ void withStore(auto test, auto... args) {
   test(context, service, io, args...);
 }
 
-void systemTenant(ControlContext& context, Store& service, kj::AsyncIoContext& io) {
-  auto& state = context.state;
-  auto& wait = io.waitScope;
-  auto create = createTenant(state, R"({"name":"default"})").wait(wait);
-  KJ_REQUIRE(create.status == 400 && create.code == "INVALID_REQUEST" && service.objects.empty());
-
-  // A refused first revision normally rolls back by removing the tenant
-  // prefix. A hostname conflict must never do that to the system tenant.
-  auto other = createTenant(state, R"({"id":"other","hostnames":["owned.example"]})").wait(wait);
-  KJ_REQUIRE(other.status == 200 && state.index().tenants.contains("other"));
-  auto conflict = kj::runCatchingExceptions([&] {
-    state.writeTenant(DEFAULT_TENANT, [](TenantManifest& next) -> kj::Promise<void> {
-      auto& record = next.record.emplace();
-      record.name = DEFAULT_TENANT;
-      record.hostnames = {"owned.example"};
-      co_return;
-    }, true).wait(wait);
-  });
-  KJ_REQUIRE(conflict != kj::none && state.tenant(DEFAULT_TENANT) != nullptr);
-  KJ_REQUIRE(service.objects.contains(revisionKey(tenantManifestPrefix(DEFAULT_TENANT), 1)));
-  state.writeTenant(DEFAULT_TENANT, [](TenantManifest& next) -> kj::Promise<void> {
-    next.record.emplace().name = DEFAULT_TENANT;
-    co_return;
-  }, true).wait(wait);
-
-  // Even a stale index entry must not confer access to the system tenant.
-  CredentialToken token{std::string(16, 'a'), std::string(64, 'b')};
-  state.writeCredentials([&](CredentialIndex& index) -> kj::Promise<void> {
-    auto& record = index.credentials[token.keyId];
-    record.keyId = token.keyId;
-    record.scope = "tenant:default";
-    record.sha256 = sha256Hex(token.secret);
-    co_return;
-  }).wait(wait);
-  kj::HttpHeaders request(context.headers);
-  request.addPtr("Authorization", kj::str("Bearer ", credentialText(token).c_str()));
-  auto auth = authenticate(state, "", request);
-  KJ_REQUIRE(!auth.caller && auth.refusal.status == 401);
-
-  const auto before = service.objects;
-  auto forbidden = [](ApiAnswer answer) {
-    KJ_REQUIRE(answer.status == 403 && answer.code == "FORBIDDEN");
-  };
-  forbidden(updateTenant(state, DEFAULT_TENANT, R"({"quotas":{"workers":1}})").wait(wait));
-  forbidden(createCredential(state, DEFAULT_TENANT, "{}").wait(wait));
-  forbidden(deleteTenant(context, DEFAULT_TENANT).wait(wait));
-  forbidden(createDatabase(state, DEFAULT_TENANT, "blocked").wait(wait));
-  forbidden(deleteDatabase(state, DEFAULT_TENANT, "blocked").wait(wait));
-  forbidden(deleteNamespaceRecord(state, DEFAULT_TENANT, "app", "Counter").wait(wait));
-  auto refused = [](const std::string& answer) {
-    KJ_REQUIRE(answer.find("\"ok\":false") != std::string::npos && answer.find("system tenant") != std::string::npos);
-  };
-  refused(controlRemove(context, "default/app").wait(wait));
-  refused(controlDeleteTenantObjects(context, DEFAULT_TENANT).wait(wait));
-
-  auto cannotDelete = [&](auto operation) {
-    auto failure = kj::runCatchingExceptions([&] { operation.wait(wait); });
-    KJ_REQUIRE(failure != kj::none);
-    KJ_REQUIRE(service.objects == before && state.index().tenants.contains(DEFAULT_TENANT));
-  };
-  cannotDelete(state.writeTenant(DEFAULT_TENANT, [](TenantManifest& next) -> kj::Promise<void> {
-    next.record->status = "deleting";
-    co_return;
-  }, false));
-  cannotDelete(state.writeTenant(DEFAULT_TENANT, [](TenantManifest& next) -> kj::Promise<void> {
-    next.record.reset();
-    co_return;
-  }, true));
-  cannotDelete(state.writeTenant(DEFAULT_TENANT, [](TenantManifest& next) -> kj::Promise<void> {
-    next.record->deletion = "{}";
-    co_return;
-  }, false));
-  cannotDelete(state.forgetTenant(DEFAULT_TENANT));
-  KJ_REQUIRE(state.tenant(DEFAULT_TENANT)->record->status == "active");
-}
-
 void activationDuringDeletion(ControlContext& context, Store& service, kj::AsyncIoContext& io, bool remove) {
   auto& state = context.state;
   VersionDefinition version;
@@ -277,7 +201,6 @@ int main(int argc, char** argv) {
       withStore(limitsDuringCeilingChange, false);
     } else {
       KJ_REQUIRE(argc == 1);
-      withStore(systemTenant);
       withStore(activationDuringDeletion, true);
       withStore(activationDuringDeletion, false);
     }

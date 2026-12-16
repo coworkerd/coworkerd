@@ -47,6 +47,57 @@ struct Request {
   }
 };
 
+void records(kj::WaitScope& wait) {
+  Request r(wait);
+  auto& o = r.o;
+  auto create = [&](std::string name) {
+    return createTenantDatabase(r.api, owner, "a", name, 1000).wait(wait);
+  };
+  auto read = [&](std::optional<std::string> worker = {}, std::optional<std::string> name = {}) {
+    return readTenantNamespaces(r.api, owner, "a", worker, name).wait(wait);
+  };
+  o.events.clear();
+  check(readTenantNamespaces(r.api, owner, "b").wait(wait).response.status == 403 &&
+      createTenantDatabase(r.api, admin, "default", "x", 10).wait(wait).status == 403 &&
+      create("BAD").status == 400 && o.events.empty(), "read outside tenant scope");
+  check(read().response.body.contains(db) && read("worker").response.body.contains(cls) &&
+      read("worker", "class").activeId == cls && read({}, "db").activeId == db &&
+      read({}, "missing").response.status == 404, "lost a scoped record");
+  auto made = create("books");
+  auto first = r.receipt(made, 2);
+  auto database = o.revision(2).databases.at("books");
+  auto registered = key(NamespaceKey{database.id, false});
+  auto record = decodeNamespaceRegistration(o.data.at(registered));
+  check(made.body.contains(database.id) && database.createdRevision == 2 &&
+      database.shards == 1024 && record && record->kind == Record::DATABASE && record->tenantId == "a" &&
+      read({}, "books").activeId == database.id, "response did not use the installed registration");
+  auto again = create("books");
+  check(again.body.contains(database.id) && !again.body.contains(first.writer + R"(","sequence":")" +
+      std::to_string(first.sequence) + '"') && !o.data.contains(key(ManifestKey{"a", 3})) &&
+      o.count("write " + registered) == 1, "database retry replaced the original or reused the notice");
+  auto closing = o.revision(2);
+  closing.revision = 3;
+  closing.quotas.durableObjectNamespaces = 3;
+  closing.databases.at("books").status = "deleting";
+  o.seed(closing);
+  check(create("books").status == 409 && create("more").code == "QUOTA_EXCEEDED" &&
+      !read({}, "books").activeId && !o.data.contains(key(ManifestKey{"a", 4})), "released a deleting database");
+  auto foreign = *record;
+  foreign.namespaceId = db;
+  foreign.tenantId = "b";
+  o.add(foreign);
+  auto invalid = read({}, "db");
+  check(invalid.response.status == 503 && !invalid.activeId, "accepted a foreign registration");
+  foreign.tenantId = "a";
+  foreign.kind = Record::CLASS;
+  o.add(foreign);
+  auto wrong = read({}, "db");
+  check(wrong.response.status == 503 && !wrong.activeId, "accepted a class as a database");
+  o.data[key(NamespaceKey{cls, true})] = encodeDeletion(NamespaceDeletion{cls, 1000});
+  auto marked = read("worker", "class");
+  check(marked.response.status == 503 && !marked.activeId, "returned an active class after deletion");
+}
+
 void scope(kj::WaitScope& wait) {
   Request r(wait);
   auto& o = r.o;
@@ -159,6 +210,7 @@ void reuse(kj::WaitScope& wait) {
 int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  records(wait);
   scope(wait);
   release(wait);
   interrupted(wait);

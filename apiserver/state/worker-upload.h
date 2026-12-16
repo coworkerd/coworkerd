@@ -223,7 +223,7 @@ kj::Promise<ApiAnswer> publishUpload(BucketWriter<Objects>& writer, Caller calle
         }
       });
     } else {
-      result = co_await writer.stageVersion(request.tenant, build);
+      result = co_await writer.publishOrAnnounce(request.tenant, build);
     }
     requireStorage(!writer.isStopped(), "control writer stopped during upload");
     co_return request.receipt(result);
