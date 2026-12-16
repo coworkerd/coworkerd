@@ -89,17 +89,20 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
 // Startup imports just the debt and terminal fences. A frozen handover
 // also needs journals for fully published streams, including evicted
 // databases. Walk the same files and validate the same suffix in both.
+enum class Scan { STARTUP, HANDOVER };
+
 template <typename Select, typename Visit>
-void scan(const std::filesystem::path& stack, bool required, Select select, Visit visit) {
+void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit visit) {
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
   auto path = kj::Path({"owner-records"});
   if (!root->exists(path)) {
-    KJ_REQUIRE(!required, "missing owner index");
+    KJ_REQUIRE(mode == Scan::STARTUP, "missing owner index");
     return;
   }
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
   struct Group {
     bool journal = false;
+    uint64_t trimThrough = 0;
     std::vector<uint64_t> numbers;
   };
   std::map<std::string, Group> groups;
@@ -118,20 +121,37 @@ void scan(const std::filesystem::path& stack, bool required, Select select, Visi
     }
   }
 
+  // A stop may leave a journal rename visible before the directory
+  // sync. Finish it before either range pruning or physical trim.
+  if (mode == Scan::STARTUP) directory->sync();
   for (auto& [stem, group]: groups) {
     KJ_REQUIRE(group.journal, "owner record without its recovery journal");
     auto saved = identify(*directory, stem);
     if (!select(saved)) continue;
+    group.trimThrough = saved.published;
     // Returning from a durable deletion restores the fence even if
     // cleanup already removed all local records.
     if (saved.settled) {
+      // A stop between installing the last record and recording
+      // possible exposure leaves one independent admission on disk.
+      auto through = std::max(saved.exposed, saved.published);
+      std::optional<uint32_t> shard;
       for (auto n: group.numbers) {
         KJ_REQUIRE(n <= saved.settled, "record beyond the deletion boundary");
+        if (n <= through) continue;
+        KJ_REQUIRE(n == saved.settled && n - 1 == through, "incomplete terminal admission");
+        shard = readShard(*directory, stem, n);
+        auto entry = OwnerFiles(*directory, saved.database, saved.term, *shard).read(n);
+        KJ_REQUIRE(entry.has_value(), "missing terminal admission");
+        through = entry->number;
+        if (mode == Scan::STARTUP) {
+          RecoveryJournal journal(*directory, saved.database, saved.term);
+          journal.preserveAdmission(through);
+          saved = journal.read();
+        }
       }
-      // The settlement cannot supply its own admission bound. Keep
-      // possible exposure and independent publication evidence separate.
-      auto through = std::max(saved.exposed, saved.published);
-      visit(OwnerInventory::Retained{std::move(saved), {}, {}}, through);
+      if (saved.settled == through) group.trimThrough = through;
+      visit(*directory, OwnerInventory::Retained{std::move(saved), shard, {}}, through);
       continue;
     }
     std::sort(group.numbers.begin(), group.numbers.end());
@@ -139,7 +159,7 @@ void scan(const std::filesystem::path& stack, bool required, Select select, Visi
     OwnerInventory::Retained retained{saved, {}, {}};
     std::optional<uint64_t> prior;
     for (auto n: group.numbers) {
-      if (n <= saved.published) continue;  // interrupted trim
+      if (n <= saved.published) continue;
       // The serialized writer may have installed one record before
       // syncing its watermark. A second unaccounted write is impossible.
       KJ_REQUIRE(saved.registered && n == through + 1 && through <= std::max(saved.published, saved.exposed),
@@ -149,21 +169,69 @@ void scan(const std::filesystem::path& stack, bool required, Select select, Visi
       KJ_REQUIRE(entry.has_value() && (!prior || *prior == entry->preChecksum),
           "broken local owner chain");
       retained.bytes.push_back(ownerRecordBytes(entry->payload.frames.size()));
+      if (mode == Scan::STARTUP) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
       prior = entry->postChecksum;
       through = n;
     }
     KJ_REQUIRE(through >= saved.exposed, "missing exposed owner tail");
-    visit(std::move(retained), through);
+    visit(*directory, std::move(retained), through);
+  }
+
+  // Only startup has exclusive access to all streams. Remove just
+  // the covered names still present and keep the journal for handover.
+  if (mode == Scan::STARTUP) {
+    bool removed = false;
+    for (auto& [stem, group]: groups) {
+      for (auto n: group.numbers) {
+        if (n <= group.trimThrough) {
+          directory->remove(kj::Path::parse(kj::str(stem.c_str(), "-", n, ".commit")));
+          removed = true;
+        }
+      }
+    }
+    if (removed) directory->sync();
   }
 }
 
 }  // namespace
 
-OwnerInventory OwnerInventory::load(const std::filesystem::path& stack) {
+OwnerInventory::Retained::Image OwnerInventory::Retained::Image::from(const Commit& entry) {
+  // The journal checks framing and the record digest. The database
+  // page count is the big-endian commit marker of the last WAL frame.
+  const auto& payload = entry.payload;
+  auto stride = size_t{24} + payload.pageSize;
+  auto& frames = payload.frames;
+  KJ_REQUIRE(!frames.empty() && frames.size() % stride == 0);
+  auto marker = reinterpret_cast<const unsigned char*>(frames.data() + frames.size() - stride + 4);
+  auto count = uint32_t(marker[0]) << 24 | uint32_t(marker[1]) << 16 | uint32_t(marker[2]) << 8 | marker[3];
+  KJ_REQUIRE(count, "missing retained commit marker");
+  return {payload.pageSize, count, entry.postChecksum};
+}
+
+OwnerInventory OwnerInventory::load(const std::filesystem::path& stack, const LoadRanges& ranges) {
   OwnerInventory result;
-  scan(stack, false, [](const OwnerEvidence&) { return true; }, [&](Retained stream, uint64_t) {
+  auto import = [&](const kj::Directory& directory, Retained stream, uint64_t through) {
+    // An unreadable index means charging the full suffix again. Reject
+    // the entire set before importing even one crossed or invalid key.
+    auto& saved = stream.evidence;
+    if (ranges) {
+      std::vector<FileKey> keys;
+      auto error = kj::runCatchingExceptions([&] {
+        keys = ranges(directory, saved);
+        for (auto& file: keys) {
+          (void)key(file);
+          KJ_REQUIRE(!saved.settled && file.database == saved.database && file.file.term == saved.term &&
+              file.file.kind != File::CUT && file.file.end > saved.published &&
+              file.file.end <= through && file.file.end <= saved.exposed, "invalid owner range credit");
+        }
+      });
+      if (error == kj::none) {
+        for (auto& file: keys) result.credits.push_back(std::move(file));
+      }
+    }
     if (stream.evidence.settled || !stream.bytes.empty()) result.streams.push_back(std::move(stream));
-  });
+  };
+  scan(stack, Scan::STARTUP, [](const OwnerEvidence&) { return true; }, import);
   return result;
 }
 
@@ -179,7 +247,8 @@ FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const Own
         shardOf(saved.database.object.objectId, space.shards) == shard.number;
   };
   bool found = false;
-  scan(stack, true, selected, [&](const OwnerInventory::Retained& stream, uint64_t through) {
+  scan(stack, Scan::HANDOVER, selected, [&](const kj::Directory&,
+      const OwnerInventory::Retained& stream, uint64_t through) {
     auto& saved = stream.evidence;
     KJ_REQUIRE(!stream.shard || *stream.shard == shard.number, "misplaced owner suffix");
     KJ_REQUIRE(saved.registered && (!saved.settled || saved.settled == through),
@@ -257,6 +326,7 @@ void OwnerInventory::restore(NodeUploadBudget& budget) const {
       budget.recover(saved.database, saved.term, ++n, bytes, false, RecoveryExposure::UNKNOWN);
     }
   }
+  for (auto& file: credits) budget.covered(file);
 }
 
 }  // namespace coworkerd::data

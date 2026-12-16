@@ -1,12 +1,31 @@
 #pragma once
 
 #include "departure.h"
+#include "owner-files.h"
+#include "uploader.h"
 
 #include <filesystem>
 
 namespace coworkerd::data {
 
 struct OwnerIndexJob;
+struct PriorHistory;
+
+// The holder supplies the guarded old-term store and hint dispatch.
+// A successful PUT advances the encoder only. Independent replay and
+// the file worker settle the original startup charges.
+struct RetainedOwner {
+  NodeUploadBudget& budget;
+  UploadStore& store;
+  UploadPolicy policy;
+  SubmitOwnerFile local;
+  std::function<kj::Promise<std::shared_ptr<const PriorHistory>>()> capture;
+  std::function<kj::Promise<void>(AlarmHint)> hint;
+  std::function<bool()> live;
+
+  kj::Promise<void> recover(const Handover::Stream&, const OwnerInventory::Retained&,
+      const Handover&) const;
+};
 
 // Capture on the serialized file worker after fencing the holder and
 // settling its admitted writes. Only these immutable positions cross to
