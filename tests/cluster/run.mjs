@@ -10,7 +10,6 @@ import { join, resolve } from 'node:path';
 import { cases, durableGatedCases, fatalAttribution, webSocketCases, webSocketAdmissionAccounting,
   threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { Cluster } from './cluster.mjs';
-import { firstSmokeOptions, runFirstSmoke } from './faults/first-smoke.mjs';
 import { addFaultCases } from './faults/register.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { configureControlPlaneAddresses, controlPlaneAddresses } from './control-plane-addresses.mjs';
@@ -869,6 +868,7 @@ export async function main(args, executeSuite = runSuite) {
     const suite = suites.find(({ selected }) => selected.some(([name]) => name === selection));
     suites = [{ ...suite, selected: suite.selected.filter(([name]) => name === selection) }];
   } else if (args.length === 2 && !list && selection === 'first-smoke') {
+    const { firstSmokeOptions, runFirstSmoke } = await import('./faults/first-smoke.mjs');
     suites = [{ selected: [[selection, runFirstSmoke]], options: firstSmokeOptions }];
   } else if (args.length === 2 && !list && selection === 'outbound-worker-headers') {
     suites = [{selected: [[selection, outboundWorkerHeaders]], options: {
