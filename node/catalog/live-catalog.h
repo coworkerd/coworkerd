@@ -379,7 +379,7 @@ public:
     if (it == edit.workers.end() || !it->second.active || it->second.active->versionId != target.versionId ||
         it->second.active->definitionHash != target.definitionHash) co_return invalid();
     try {
-      auto lookup = co_await catalog.byId(id);
+      auto lookup = co_await catalog.trialBase(id, edit.revision);
       auto selected = std::get_if<Tenant>(&lookup);
       auto base = runtime.current(id);
       // Rechecking unchanged bytes replaces the catalog view while the

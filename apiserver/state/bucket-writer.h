@@ -164,6 +164,18 @@ public:
     co_return std::move(result);
   }
 
+  // Only replace routes. The active version is unchanged, so there is
+  // no trial. Reuse the same conditional publication and no-op notice
+  // as a staged version, with no new content.
+  kj::Promise<PublishedTenant> replaceRoutes(std::string id, std::string worker, bool pathRouting,
+      Edit build, std::optional<state::RouteError>& rejected) {
+    requireReady();
+    auto role = servesApi() ? state::RouteWriter::API : state::RouteWriter::TOOL;
+    auto checked = co_await prepareRouteEdit(reader.claims, role, id, options.defaultHost,
+        pathRouting, std::move(build), std::move(worker), &rejected);
+    co_return co_await publishOrAnnounce(std::move(id), std::move(checked));
+  }
+
   using Trial = std::function<kj::Promise<void>(const state::Manifest&, const state::Manifest&)>;
 
   // The trial reads immutable content by its tenant keys. Only the exact
@@ -222,6 +234,7 @@ public:
 private:
   template <typename> friend class CredentialRequests;
   template <typename> friend class BucketRemoval;
+  template <typename> friend class WorkerManagement;
   template <typename, typename> friend class InventoryRequests;
   const state::Bucket expected;
   const state::MemberFeatures local;

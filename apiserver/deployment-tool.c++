@@ -7,6 +7,8 @@
 #include "object-state.h"
 #include "state/activation-trial.h"
 #include "state/tool-init.h"
+#include "state/inventory-requests.h"
+#include "state/worker-requests.h"
 #include "state/tenant-ids.h"
 #include "state/tenant-trial.h"
 #include "code-package.h"
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <functional>
 #include <fstream>
 #include <iostream>
@@ -48,9 +51,6 @@ uint64_t nowUnixMs() {
       std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-// Per-Worker maps in the full status are bounded; tests that need every
-// Worker use the counts and digests.
-constexpr size_t STATUS_PROBLEM_LIMIT = 20;
 // A secret's value of fewer bytes than this occurs in reasons by chance ("1" in a revision number): only a longer one
 // found in a failure's reason withholds the reason.
 constexpr size_t WITHHELD_MIN_BYTES = 8;
@@ -97,7 +97,7 @@ TenantManifest currentOf(const ManifestStore& state, const std::string& tenant) 
   return empty;
 }
 
-enum class Operation { APPLY, UPSERT, REMOVE };
+enum class Operation { APPLY, UPSERT };
 
 struct ToolOptions {
   // The tenant whose Workers the change names; the manifest's names are read in it.
@@ -236,17 +236,8 @@ Plan plan(Operation operation, TenantManifest& next, const ManifestStore& state,
   if (options.publishOnly && !desired.limits.empty())
     refuse("an upload without activation takes no limits; name them on an activating upload or :activate");
   auto& removed = result.removed;
-  const char* name = operation == Operation::APPLY ? "apply" : operation == Operation::UPSERT ? "upsert" : "remove";
-  if (operation == Operation::REMOVE) {
-    for (const auto& id : options.workers) {
-      auto found = next.workers.find(workerNameOf(id));
-      if (found == next.workers.end() || (!found->second.active && found->second.routes.empty()))
-        refuse("Worker " + id + " is not deployed");
-      found->second.active.reset();
-      found->second.routes.clear();
-      removed.insert(id);
-    }
-  } else {
+  const char* name = operation == Operation::APPLY ? "apply" : "upsert";
+  {
     // Versions are immutable: a label names one definition for as long as it exists.
     for (const auto& [label, version] : desired.versions) {
       auto& worker = next.workers[workerNameOf(version->workerId)];
@@ -727,7 +718,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   const auto& tenant = options.tenant;
   DeploymentInput desired;
   DeploymentCode code;
-  if (operation != Operation::REMOVE && !options.activation) {
+  if (!options.activation) {
     desired = readDeploymentManifest(options.manifest, tenant);
     code = readDeploymentCode(desired, options.codeRoot.empty() ? options.manifest.parent_path() : options.codeRoot);
     for (const auto& [label, version] : desired.versions) state.rememberDefinition(*version);
@@ -755,7 +746,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
     co_return result;
   };
   const char* name = options.activation ? "activate" : options.publishOnly ? "upload"
-      : operation == Operation::APPLY ? "apply" : operation == Operation::UPSERT ? "upsert" : "remove";
+      : operation == Operation::APPLY ? "apply" : "upsert";
   // The dry run: the tenant as the mirror holds it now.
   const auto readStarted = std::chrono::steady_clock::now();
   if (!state.tenant(tenant)) co_await state.reloadTenant(tenant);
@@ -773,8 +764,7 @@ kj::Promise<void> write(Operation operation, kj::Timer& timer, ManifestStore& st
   const auto plannedAt = std::chrono::steady_clock::now();
   std::ostringstream report;
   std::map<std::string, std::string> reused;
-  if (operation == Operation::REMOVE) report << ",\"publishedDefinitions\":0";
-  else {
+  {
     // An activated version was published when it was uploaded: its objects are in the store.
     if (!options.activation) co_await publishObjects(*storage, desired, code, options.cleanupGraceMs, report, &reused);
     // Every new version loads on a node before anything flips (before the manifest names it). An upload without
@@ -898,98 +888,6 @@ std::string readSecretValue() {
       "[--tenant T] [--storage-endpoint URL] (--endpoint URL is accepted and unused)");
 }
 
-kj::Promise<void> secretPut(ManifestStore& state, std::string worker, std::string name, std::string value, uint32_t maxRetries,
-    std::ostream& out, bool controlPlane = false) {
-  if (auto problem = secretValueProblem(value); !problem.empty()) { value.clear(); refuse(problem + " (" + worker + "/" + name + ")"); }
-  if (!state.secretsKey())
-    refuse("a secret's value is sealed with the cluster's secrets key: set secrets.keyFile (or COWORKERD_SECRETS_KEY_FILE, "
-        "--secrets-key-file)");
-  const auto tenant = tenantOf(worker), workerName = workerNameOf(worker);
-  bool existed = false, declared = false;
-  uint64_t setAtUnixMs = 0;
-  const auto readRevision = state.index().revision;
-  auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    prepareWrite(tenant, next, controlPlane);
-    auto& entry = next.workers[workerName];
-    existed = entry.secrets.contains(name);
-    setAtUnixMs = nowUnixMs();
-    entry.secrets[name] = state.secretsKey()->seal(secretAad(tenant, workerName, name), value, setAtUnixMs);
-    // The active version, as read: whether it declares the name (a typo shows here).
-    declared = false;
-    if (entry.active) {
-      const auto hash = entry.active->definitionHash;
-      co_await state.fetchDefinitions({hash});
-      if (auto version = state.definition(hash))
-        declared = std::find(version->secrets.begin(), version->secrets.end(), name) != version->secrets.end();
-    }
-  }, true, maxRetries + 1);
-  out << "{\"operation\":\"secret put\",\"workerId\":" << quote(worker) << ",\"name\":" << quote(name)
-      << ",\"bytes\":" << value.size() << ",\"created\":" << (existed ? "false" : "true")
-      << ",\"declaredByActiveVersion\":" << (declared ? "true" : "false")
-      << ",\"setAtUnixMs\":" << setAtUnixMs << ",\"revision\":\"" << state.index().revision
-      << "\",\"readRevision\":\"" << readRevision << "\",\"manifestRevision\":" << written.manifest.revision
-      << ",\"attempts\":" << written.attempts << '}' << std::endl;
-}
-
-kj::Promise<void> secretDelete(ManifestStore& state, std::string worker, std::string name, uint32_t maxRetries, std::ostream& out,
-    bool controlPlane = false) {
-  const auto tenant = tenantOf(worker), workerName = workerNameOf(worker);
-  const auto readRevision = state.index().revision;
-  auto written = co_await state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-    prepareWrite(tenant, next, controlPlane);
-    auto entry = next.workers.find(workerName);
-    if (entry == next.workers.end() || !entry->second.secrets.contains(name))
-      refuse("secret " + name + " of Worker " + worker + " is not set");
-    co_await state.fetchDefinitions(namedDefinitions(next));
-    const TenantManifest base = next;
-    next.workers[workerName].secrets.erase(name);
-    // The shared evaluation decides: a delete must leave every valid Worker
-    // valid (the active version must not declare the name). The Worker's own
-    // reason first, then any Worker that binds it.
-    const auto before = state.stateOf(tenant, &base), after = state.stateOf(tenant, &next);
-    if (before.valid(worker) && !after.valid(worker))
-      refuse("secret delete would make valid Worker " + worker + " invalid: " + after.worker(worker)->reason +
-          "; deploy a version that does not declare " + name + " first");
-    requireNoCollateral(before, after, {}, "secret delete");
-  }, true, maxRetries + 1);
-  out << "{\"operation\":\"secret delete\",\"workerId\":" << quote(worker) << ",\"name\":" << quote(name)
-      << ",\"revision\":\"" << state.index().revision << "\",\"readRevision\":\"" << readRevision
-      << "\",\"manifestRevision\":" << written.manifest.revision << ",\"attempts\":" << written.attempts << '}' << std::endl;
-}
-
-// Names, lengths and times: never a value. With this process's secrets key, a value that does not open with it is
-// listed with its problem (bytes null), as the nodes would find it.
-std::string secretEntries(const ManifestStore& state, const std::string& tenant, const std::string& workerName,
-    const ManifestWorker& worker, bool times) {
-  std::string out;
-  size_t index = 0;
-  for (const auto& [name, sealed] : worker.secrets) {
-    auto length = sealedLength(sealed);
-    std::string problem;
-    if (!length) problem = "the sealed record cannot be read";
-    else if (state.secretsKey()) {
-      auto value = state.secretsKey()->open(secretAad(tenant, workerName, name), sealed);
-      if (!value) problem = "the value does not open with this process's secrets key";
-      else std::fill(value->begin(), value->end(), '\0');
-    }
-    out += std::string(index++ ? "," : "") + "{\"name\":" + quote(name) + ",\"bytes\":";
-    if (problem.empty()) out += std::to_string(*length) + (times ? ",\"setAtUnixMs\":" + std::to_string(sealed.setAtUnixMs) : "");
-    else out += std::string("null") + (times ? ",\"setAtUnixMs\":null" : "") + ",\"problem\":" + quote(problem);
-    out += '}';
-  }
-  return out;
-}
-
-void secretList(const ManifestStore& state, std::string worker, std::ostream& out) {
-  const auto tenant = tenantOf(worker), workerName = workerNameOf(worker);
-  out << "{\"workerId\":" << quote(worker) << ",\"revision\":\"" << state.index().revision << "\",\"secrets\":[";
-  if (const auto* manifest = state.tenant(tenant)) {
-    if (auto found = manifest->workers.find(workerName); found != manifest->workers.end())
-      out << secretEntries(state, tenant, workerName, found->second, true);
-  }
-  out << "]}" << std::endl;
-}
-
 // The object store and the secrets key of a tool invocation: the options' values, else the environment's.
 struct StoreArguments {
   ObjectStoreConfig config;
@@ -1009,6 +907,117 @@ StoreArguments storeArguments() {
 std::optional<SecretsKey> loadKey(const std::string& file) {
   if (file.empty()) return std::nullopt;
   return SecretsKey::load(file);
+}
+
+// A command binds one object client to the marker it reads. Only init
+// has permission to create the marker. No tool advertises features in 0.7.
+using ToolWriter = control::BucketWriter<ObjectStore>;
+kj::Promise<kj::Own<ToolWriter>> bindTool(ObjectStore& storage, const std::string& bucket, state::Access access) {
+  state::MemberFeatures local{state::newChangeWriter().writer, {}, {}, state::MemberFeatures::TOOL};
+  state::integration::SetupStore markers(storage);
+  auto error = co_await state::checkBucket(markers, state::integration::FORMAT, std::nullopt, access, local);
+  if (error) refuse("cannot read bucket " + bucket + ": missing or incompatible format");
+  local.clusterId = *markers.localClusterId();
+  state::Bucket expected{state::integration::FORMAT, local.clusterId};
+  // There is no tool member record in 0.7. Bind the command to this
+  // cluster for its lifetime. checkWriter revalidates REWRITE before PUT.
+  auto writer = kj::heap<ToolWriter>(storage, expected, local, ToolWriter::Options{
+      "*", {}, ToolOptions{}.cleanupGraceMs, state::ManifestLimits{}.encodedBytes,
+      [access] { return access == state::Access::REWRITE; },
+      [](state::NamespaceRegistration) -> kj::Promise<void> { KJ_UNREACHABLE; }});
+  co_await writer->check();
+  co_return kj::mv(writer);
+}
+
+kj::Promise<void> removeDeployment(ObjectStore& storage, const std::string& bucket, kj::Timer& timer,
+    const ToolOptions& options) {
+  using namespace control;
+  auto writer = co_await bindTool(storage, bucket, state::Access::REWRITE);
+  WorkerRequests requests(*writer, storage, {}, true);
+  WorkerManagement<ObjectStore> management(*writer);
+  std::set<std::string> names;
+  for (const auto& id: options.workers) {
+    KJ_REQUIRE(tenantOf(id) == options.tenant && names.insert(workerNameOf(id)).second,
+        "expected distinct Workers in one tenant");
+  }
+  std::optional<unsigned> remaining = options.maxRetries + 1;
+  bool paused = false;
+  while (*remaining) {
+    auto head = co_await writer->read(options.tenant);
+    if (!head) refuse("no such tenant");
+    auto view = co_await requests.removalSnapshot(std::move(*head), names, false);
+    bool changedBase = false;
+    std::optional<ApiAnswer> refusal;
+    auto edit = removeWorkers(options.tenant, names, nowUnixMs(), state::MemberFeatures::TOOL,
+        view, refusal, changedBase);
+    PublishedTenant published;
+    try {
+      if (options.pauseMs && !paused) {
+        edit(view.manifest);
+        std::cerr << "deployment paused before write; trial-loaded-workers: 0" << std::endl;
+        co_await timer.afterDelay(options.pauseMs * kj::MILLISECONDS);
+        paused = true;
+      }
+      published = co_await management.publish(options.tenant, std::move(edit), remaining);
+    } catch (const kj::Exception&) {
+      if (refusal) refuse(refusal->reason);
+      throw;
+    }
+    if (changedBase) continue;
+    KJ_REQUIRE(published.change.has_value() && published.manifest.tenantId == options.tenant, "missing removal receipt");
+    std::cout << R"({"operation":"remove","tenant":)" << quote(options.tenant)
+              << R"(,"revision":)" << quote(std::to_string(published.manifest.revision))
+              << R"(,"change":)" << published.changeJson() << R"(,"removed":[)";
+    bool first = true;
+    for (const auto& name: names) {
+      std::cout << (first ? "" : ",") << quote(workerFullId(options.tenant, name));
+      first = false;
+    }
+    std::cout << "]}" << std::endl;
+    co_return;
+  }
+  refuse("tenant changed during Worker removal");
+}
+
+kj::Promise<void> inspectDeployment(ObjectStore& storage, const std::string& bucket,
+    std::optional<SecretsKey> key, std::optional<std::string> tenant, std::optional<std::string> secretsOf) {
+  using namespace control;
+  auto bound = co_await bindTool(storage, bucket, state::Access::READ);
+  auto& writer = *bound;
+  std::span<const SecretsKey> keys;
+  if (key) keys = {&*key, 1};
+  if (secretsOf) {
+    auto head = co_await writer.read(*tenant);
+    if (!head) refuse("no such tenant");
+    auto answer = inspectSecrets(*head, keys, *secretsOf, {}, state::MemberFeatures::TOOL);
+    if (answer.status != 200) refuse(answer.reason);
+    std::cout << answer.body << std::endl;
+    co_return;
+  }
+
+  // Spool the public result, one tenant at a time. A failed later page
+  // must not present the first page as a complete inventory.
+  auto file = std::tmpfile();
+  KJ_REQUIRE(file != nullptr, "cannot open the temporary inventory");
+  KJ_DEFER(std::fclose(file));
+  ControlReports reports;
+  WorkerRequests workers(writer, storage, keys, true);
+  bool first = true;
+  co_await InventoryRequests<ObjectStore, ControlReports>::visitTool(writer, reports, std::move(tenant),
+      [&](const state::Manifest& m) -> kj::Promise<void> {
+    auto answer = co_await workers.show(m);
+    if (answer.status != 200) refuse(answer.reason);
+    if (!first) { KJ_REQUIRE(std::fputc(',', file) != EOF, "cannot write the inventory"); }
+    first = false;
+    KJ_REQUIRE(std::fwrite(answer.body.data(), 1, answer.body.size(), file) == answer.body.size(),
+        "cannot write the inventory");
+  });
+  KJ_REQUIRE(std::fseek(file, 0, SEEK_SET) == 0, "cannot rewind the inventory");
+  std::cout << R"({"tenants":[)";
+  char buffer[16384];
+  while (auto n = std::fread(buffer, 1, sizeof(buffer), file)) std::cout.write(buffer, n);
+  KJ_REQUIRE(!std::ferror(file), "cannot read the inventory");
+  std::cout << "]}" << std::endl;
 }
 
 int runSecretTool(int argc, char** argv) {
@@ -1052,13 +1061,21 @@ int runSecretTool(int argc, char** argv) {
   if (operation == "put") value = readSecretValue();
   auto io = kj::setupAsyncIo();
   ObjectStore storage(arguments.config, io.provider->getNetwork(), io.provider->getTimer());
-  ManifestStore state(storage, io.provider->getTimer(), loadKey(arguments.keyFile), std::cerr);
-  const auto worker = workerFullId(tenant, names[0]);
+  if (operation == "list") {
+    inspectDeployment(storage, arguments.config.bucket, loadKey(arguments.keyFile), tenant, names[0]).wait(io.waitScope);
+    return 0;
+  }
   try {
-    state.load(false, false).wait(io.waitScope);
-    if (operation == "put") secretPut(state, worker, names[1], value, maxRetries, std::cout).wait(io.waitScope);
-    else if (operation == "delete") secretDelete(state, worker, names[1], maxRetries, std::cout).wait(io.waitScope);
-    else secretList(state, worker, std::cout);
+    auto key = loadKey(arguments.keyFile);
+    if (!key && operation == "put") refuse("secret put requires a secrets key file");
+    auto writer = bindTool(storage, arguments.config.bucket, state::Access::REWRITE).wait(io.waitScope);
+    std::span<const SecretsKey> keys;
+    if (key) keys = {&*key, 1};
+    control::WorkerRequests requests(*writer, storage, keys, true);
+    auto answer = requests.toolSecret({tenant, names[0], nowUnixMs()}, names[1],
+        operation == "put" ? std::optional(value) : std::nullopt, maxRetries).wait(io.waitScope);
+    if (answer.status != 200) refuse(answer.reason.empty() ? answer.code : answer.reason);
+    std::cout << answer.body << std::endl;
   } catch (const kj::Exception& error) {
     // Defence in depth: a failure description never quotes the value.
     std::string description = error.getDescription().cStr();
@@ -1154,114 +1171,6 @@ kj::Promise<control::TrialResult> control::tryActivation(TrialService& service,
   co_return result;
 }
 
-// The Workers of a tenant its manifest names (a pointer, a version, a route or a secret), with their versions in upload
-// order, active version, validity, limits, routes and secrets (names and lengths) -- or one of them.
-kj::Promise<std::string> controlWorkers(ManifestStore& state, std::string tenant, std::optional<std::string> only) {
-  std::ostringstream printed;
-  try {
-    const auto manifest = currentOf(state, tenant);
-    co_await state.fetchDefinitions(namedDefinitions(manifest));
-    auto current = state.stateOf(tenant, &manifest);
-    std::set<std::string> ids;
-    for (const auto& [name, worker] : manifest.workers) if (!worker.empty()) ids.insert(workerFullId(tenant, name));
-    if (only && !ids.contains(*only)) refuse("Worker " + *only + " is not deployed");
-    auto describe = [&](const std::string& id) {
-      const auto& entry = manifest.workers.at(workerNameOf(id));
-      std::string out = "{\"tenant\":" + quote(tenant) + ",\"worker\":" + quote(workerNameOf(id)) + ",\"workerId\":" + quote(id) +
-          ",\"activeVersion\":";
-      if (const auto* worker = current.worker(id)) {
-        out += (worker->pointerError.empty() ? quote(worker->versionId) : std::string("null")) + ",\"valid\":" +
-            (worker->valid ? "true" : "false") + ",\"reason\":" + (worker->valid ? std::string("null") : quote(worker->reason)) +
-            ",\"limits\":" + workerLimitsJson(worker->limits);
-        if (!worker->missingSecrets.empty()) {
-          out += ",\"missingSecrets\":[";
-          for (size_t i = 0; i < worker->missingSecrets.size(); ++i) out += (i ? "," : "") + quote(worker->missingSecrets[i]);
-          out += ']';
-        }
-      } else {
-        out += "null,\"valid\":false,\"reason\":\"no active version\",\"limits\":{}";
-      }
-      std::vector<std::pair<std::pair<uint64_t, std::string>, std::string>> versions;
-      for (const auto& [versionId, version] : entry.versions) {
-        std::string item = "{\"versionId\":" + quote(versionId) + ",\"uploadedRevision\":\"" + std::to_string(version.uploadedRevision) + '"';
-        auto definition = state.definition(version.definitionHash);
-        if (definition && definition->key() == id + "@" + versionId) {
-          item += ",\"definitionHash\":" + quote(definition->definitionHash) + ",\"contentHash\":" + quote(definition->contentHash) +
-              ",\"format\":" + quote(definition->format) + ",\"compatibilityDate\":" + quote(definition->compatibilityDate) +
-              ",\"mainModule\":" + quote(definition->mainModule) + ",\"assets\":" + (definition->assets ? "true" : "false") + ",\"secrets\":[";
-          for (size_t i = 0; i < definition->secrets.size(); ++i) item += (i ? "," : "") + quote(definition->secrets[i]);
-          item += ']';
-          if (definition->hasDurableObjects())
-            item += ",\"durableObjects\":" + durableObjectsJson(*definition) + ",\"classes\":" + durableClassesJson(*definition);
-        } else {
-          auto failure = state.definitionFailures().find(version.definitionHash);
-          item += ",\"definitionHash\":" + quote(version.definitionHash) + ",\"problem\":" +
-              quote(definition ? "the definition names another version" : "definitions/" + version.definitionHash.substr(0, 12) + " " +
-                  (failure != state.definitionFailures().end() ? failure->second : std::string("not read")));
-        }
-        versions.push_back({{version.uploadedRevision, versionId}, item + '}'});
-      }
-      std::sort(versions.begin(), versions.end());
-      out += ",\"versions\":[";
-      for (size_t i = 0; i < versions.size(); ++i) out += (i ? "," : "") + versions[i].second;
-      out += "],\"routes\":[";
-      size_t routes = 0;
-      if (auto owned = current.routesByWorker().find(id); owned != current.routesByWorker().end()) {
-        for (const auto& key : owned->second) {
-          auto route = current.routes().find(key);
-          if (route == current.routes().end()) continue;
-          out += std::string(routes++ ? "," : "") + "{\"host\":" + quote(route->second.value.host) + ",\"pathPrefix\":" +
-              quote(route->second.value.pathPrefix) + ",\"effective\":" + (route->second.effective ? "true" : "false") + '}';
-        }
-      }
-      out += "],\"secrets\":[" + secretEntries(state, tenant, workerNameOf(id), entry, false) + "],\"namespaces\":{";
-      size_t namespaces = 0;
-      for (const auto& [className, space] : entry.namespaces)
-        out += std::string(namespaces++ ? "," : "") + quote(className) + ":" + manifestNamespaceJson(space);
-      return out + "}}";
-    };
-    if (only) {
-      printed << describe(*only);
-    } else {
-      printed << "{\"tenant\":" << quote(tenant) << ",\"revision\":\"" << state.index().revision << "\",\"generation\":"
-              << current.generation() << ",\"workers\":[";
-      size_t index = 0;
-      for (const auto& id : ids) printed << (index++ ? "," : "") << describe(id);
-      printed << "]}";
-    }
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, {});
-  }
-  co_return controlSuccess(printed.str());
-}
-
-kj::Promise<std::string> controlDeploy(ControlContext& context, std::filesystem::path manifest, std::string workerId,
-    std::string versionId, bool activate) {
-  std::ostringstream out;
-  try {
-    const auto tenant = tenantOf(workerId);
-    auto input = readDeploymentManifest(manifest, tenant);
-    if (input.versions.size() != 1 || !input.versions.contains(workerId + "@" + versionId))
-      refuse("the package must hold exactly one version, " + versionId + " of Worker " + workerId);
-    if (input.active.size() != 1 || !input.active.contains(workerId) || input.active.at(workerId).versionId != versionId)
-      refuse("the package's manifest must name " + versionId + " as the active version of Worker " + workerId);
-    for (const auto& route : input.routes)
-      if (route.workerId != workerId) refuse("the package's routes may only name Worker " + workerId);
-    for (const auto& [id, limits] : input.limits)
-      if (id != workerId) refuse("the package's limits may only name Worker " + workerId);
-    auto options = controlOptions(context);
-    options.tenant = tenant;
-    options.manifest = manifest;
-    options.publishOnly = !activate;
-    options.keepRoutes = true;
-    TrialContext trials{context.network, context.headers, context.token};
-    co_await write(Operation::UPSERT, context.timer, context.state, &context.storage, options, trials, out);
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str(), {}, true);
-  }
-  co_return controlSuccess(out.str());
-}
-
 // Activate a version uploaded before (a rollback is the activation of an older one); the Worker keeps
 // its routes unless `routes` is given (PUT routes is the activation of the active version with new routes).
 // A version already active, with no routes to change, answers {"unchanged":true}.
@@ -1305,22 +1214,6 @@ kj::Promise<std::string> controlActivate(ControlContext& context, std::string wo
   co_return controlSuccess(out.str());
 }
 
-// DELETE a Worker: its pointer and routes (its versions and secrets stay, as with the tool's remove).
-kj::Promise<std::string> controlRemove(ControlContext& context, std::string workerId) {
-  std::ostringstream out;
-  try {
-    if (!workerFullName(workerId)) refuse("invalid workerId");
-    auto options = controlOptions(context);
-    options.tenant = tenantOf(workerId);
-    options.workers = {workerId};
-    TrialContext trials{context.network, context.headers, context.token};
-    co_await write(Operation::REMOVE, context.timer, context.state, nullptr, options, trials, out);
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
-  }
-  co_return controlSuccess(out.str());
-}
-
 // A Worker's own limits: its pointer rewritten with them.
 kj::Promise<std::string> controlLimits(ControlContext& context, std::string workerId, WorkerLimits limits) {
   std::ostringstream out;
@@ -1350,350 +1243,6 @@ kj::Promise<std::string> controlLimits(ControlContext& context, std::string work
     co_return controlFailure(error, out.str());
   }
   co_return controlSuccess(out.str());
-}
-
-namespace {
-// What a deletion's cleanup removes, and what it leaves for later: an object younger than the grace (an upload may be
-// about to name an object it found there: control.cleanupGraceMs, which uploads keep the objects they find within by
-// writing them again), or one whose references cannot be read now (a remaining version's definition, or a remaining
-// package's manifest -- or more than 1,000 of them to read). Those are listed in one object per cleanup below
-// cluster/cleanup/, named by when it is due (20 digits, Unix ms) and a random value; the control plane's sweep
-// (controlSweepCleanup) takes each up once due, removes what is still unreferenced and old enough, and lists the rest
-// again. A removal the store refuses is a failure: the deletion answers 503 and, run again, resumes.
-constexpr const char* CLEANUP_PREFIX = "cluster/cleanup/";
-constexpr size_t MODULE_CHECK_LIMIT = 1000;
-struct ObjectCleanup {
-  uint64_t deleted = 0, kept = 0, failed = 0, deferred = 0;
-  std::string modules = "checked";
-  std::vector<std::string> deferredKeys;
-};
-std::string cleanupJson(const ObjectCleanup& c) {
-  return "{\"deletedObjects\":" + std::to_string(c.deleted) + ",\"keptObjects\":" + std::to_string(c.kept) +
-      ",\"failedObjects\":" + std::to_string(c.failed) + ",\"deferredObjects\":" + std::to_string(c.deferred) +
-      ",\"modules\":" + quote(c.modules) + '}';
-}
-// What the remaining versions reference: their definitions, their content (packages and bundles), and -- read only when
-// a module is a candidate -- the modules their packages list.
-struct References {
-  std::set<std::string> definitions, content, packages;
-  bool complete = true;  // every remaining version's definition was read
-  std::optional<std::set<std::string>> modules;
-  std::string modulesUnknown;  // why `modules` could not be read
-};
-References referencesOf(const std::vector<std::shared_ptr<const VersionDefinition>>& remaining, bool complete) {
-  References refs;
-  refs.complete = complete;
-  for (const auto& version : remaining) {
-    refs.definitions.insert(version->definitionHash);
-    refs.content.insert(version->contentHash);
-    if (version->format == "v2") refs.packages.insert(version->contentHash);
-  }
-  return refs;
-}
-// A package's modules and assets (its manifest's hashes); none when it cannot be read (`missing`: it is not there).
-kj::Promise<std::optional<std::set<std::string>>> packageHashes(ObjectStore& storage, std::string packageHash, bool* missing = nullptr) {
-  auto response = co_await storage.get("packages/" + packageHash);
-  if (missing) *missing = response.status == 404;
-  if (response.status != 200) co_return std::nullopt;
-  std::set<std::string> hashes;
-  try {
-    auto contents = readPackage(response.bytes);
-    for (const auto& m : contents.modules) hashes.insert(m.sha256);
-    for (const auto& a : contents.assets) hashes.insert(a.sha256);
-  } catch (const kj::Exception&) { co_return std::nullopt; }
-  co_return hashes;
-}
-kj::Promise<void> readModules(ObjectStore& storage, References& refs) {
-  if (refs.modules || !refs.modulesUnknown.empty()) co_return;
-  if (refs.packages.size() > MODULE_CHECK_LIMIT) {
-    refs.modulesUnknown = "deferred: more than 1000 remaining packages to check";
-    co_return;
-  }
-  std::set<std::string> modules;
-  for (const auto& hash : refs.packages) {
-    auto hashes = co_await packageHashes(storage, hash);
-    if (!hashes) { refs.modulesUnknown = "deferred: a remaining package's manifest could not be read"; co_return; }
-    modules.insert(hashes->begin(), hashes->end());
-  }
-  refs.modules = std::move(modules);
-}
-// The candidates removed that no remaining version references and that are older than the grace; the others deferred
-// (or, when referenced now, dropped). A package goes only after its modules: they are found through it. Modules first,
-// then packages and bundles, then definitions -- a cleanup that stops half way finds the rest again through what is left.
-kj::Promise<void> removeUnreferenced(ObjectStore& storage, std::set<std::string> candidates, References& refs, uint64_t graceMs,
-    ObjectCleanup& result) {
-  auto defer = [&](const std::string& key) { result.deferredKeys.push_back(key); ++result.deferred; };
-  if (!refs.complete) {
-    // What the remaining versions reference is unknown: nothing goes now.
-    for (const auto& key : candidates) defer(key);
-    result.modules = "deferred: a remaining version's definition could not be read";
-    co_return;
-  }
-  auto referenced = [&](const std::string& key) {
-    const auto slash = key.find('/');
-    const auto kind = key.substr(0, slash), hash = key.substr(slash + 1);
-    if (kind == "definitions") return refs.definitions.contains(hash);
-    if (kind == "packages" || kind == "bundles") return refs.content.contains(hash);
-    return refs.modules && refs.modules->contains(hash);
-  };
-  // An object's age by the store's own clock (its Last-Modified against the answer's Date): young, or gone already.
-  enum class Age { GONE, YOUNG, OLD };
-  auto age = [&](const std::string& key) -> kj::Promise<Age> {
-    auto head = co_await storage.request(kj::HttpMethod::HEAD, key);
-    if (head.status == 404) co_return Age::GONE;
-    requireStorage(head.status == 200, "object HEAD failed: HTTP " + std::to_string(head.status));
-    if (!head.dateUnixMs || !head.lastModifiedUnixMs) co_return graceMs ? Age::YOUNG : Age::OLD;
-    co_return head.dateUnixMs >= head.lastModifiedUnixMs + graceMs ? Age::OLD : Age::YOUNG;
-  };
-  auto remove = [&](const std::string& key) -> kj::Promise<void> {
-    auto response = co_await storage.request(kj::HttpMethod::DELETE, key);
-    if (response.status == 204 || response.status == 200 || response.status == 404) ++result.deleted;
-    else ++result.failed;
-  };
-  std::vector<std::string> modules, content, definitions;
-  for (const auto& key : candidates) {
-    if (referenced(key)) continue;
-    if (key.starts_with("modules/")) modules.push_back(key);
-    else if (key.starts_with("definitions/")) definitions.push_back(key);
-    else content.push_back(key);
-  }
-  // The packages to go now, and their modules: a package found young, or whose modules cannot be checked, stays (with
-  // its modules) for the sweep.
-  std::vector<std::string> goingContent;
-  for (const auto& key : content) {
-    const auto state = co_await age(key);
-    if (state == Age::GONE) { ++result.deleted; continue; }
-    if (state == Age::YOUNG) { defer(key); continue; }
-    if (key.starts_with("packages/")) {
-      bool missing = false;
-      auto hashes = co_await packageHashes(storage, key.substr(9), &missing);
-      if (hashes && !hashes->empty()) {
-        co_await readModules(storage, refs);
-        if (!refs.modules) { result.modules = refs.modulesUnknown; defer(key); continue; }
-        for (const auto& hash : *hashes) if (!refs.modules->contains(hash)) modules.push_back("modules/" + hash);
-      } else if (!hashes && !missing) {
-        result.modules = "deferred: a package's manifest could not be read";
-        defer(key);
-        continue;
-      }
-    }
-    goingContent.push_back(key);
-  }
-  std::sort(modules.begin(), modules.end());
-  modules.erase(std::unique(modules.begin(), modules.end()), modules.end());
-  for (const auto& key : modules) {
-    const auto state = co_await age(key);
-    if (state == Age::GONE) ++result.deleted;
-    else if (state == Age::YOUNG) defer(key);
-    else co_await remove(key);
-  }
-  for (const auto& key : goingContent) co_await remove(key);
-  for (const auto& key : definitions) {
-    const auto state = co_await age(key);
-    if (state == Age::GONE) ++result.deleted;
-    else if (state == Age::YOUNG) defer(key);
-    else co_await remove(key);
-  }
-}
-// The deferred keys of a cleanup, as an object below cluster/cleanup/ due when the youngest of them is older than the
-// grace (the sweep checks each one's age again).
-kj::Promise<void> deferCleanup(ObjectStore& storage, const std::vector<std::string>& keys, uint64_t graceMs) {
-  if (keys.empty()) co_return;
-  const auto due = realClockUnixMs() + std::max<uint64_t>(graceMs, 60000);
-  std::string digits = std::to_string(due);
-  digits.insert(0, REVISION_DIGITS - std::min(digits.size(), REVISION_DIGITS), '0');
-  std::string body = "{\"dueAtUnixMs\":" + std::to_string(due) + ",\"graceMs\":" + std::to_string(graceMs) + ",\"keys\":[";
-  for (size_t i = 0; i < keys.size(); ++i) body += (i ? "," : "") + quote(keys[i]);
-  co_await storage.put(CLEANUP_PREFIX + digits + "-" + newWriterInstance().substr(0, 12), body + "]}");
-}
-// Deletes the objects of `gone` (definitions about to leave, or gone) that no definition of `remaining` references
-// (control-plane-api.md section 5: reference counted by hash): their definitions, their packages or bundles, and a
-// package's modules and assets that no remaining package lists. What cannot go now is deferred (above).
-kj::Promise<ObjectCleanup> cleanupObjects(ObjectStore& storage, const std::vector<std::shared_ptr<const VersionDefinition>>& gone,
-    const std::vector<std::shared_ptr<const VersionDefinition>>& remaining, bool complete, uint64_t graceMs) {
-  ObjectCleanup result;
-  auto refs = referencesOf(remaining, complete);
-  std::set<std::string> candidates;
-  for (const auto& version : gone) {
-    if (!refs.definitions.contains(version->definitionHash)) candidates.insert("definitions/" + version->definitionHash);
-    if (refs.content.contains(version->contentHash)) { ++result.kept; continue; }
-    candidates.insert((version->format == "v2" ? "packages/" : "bundles/") + version->contentHash);
-  }
-  co_await removeUnreferenced(storage, std::move(candidates), refs, graceMs, result);
-  co_await deferCleanup(storage, result.deferredKeys, graceMs);
-  co_return result;
-}
-
-// Every definition the tenants `keep` selects name, and whether each one was read.
-struct Definitions { std::vector<std::shared_ptr<const VersionDefinition>> versions; bool complete = true; };
-kj::Promise<Definitions> definitionsOf(ManifestStore& state, std::function<bool(const std::string&)> keep,
-    const std::string& except = {}) {
-  std::set<std::string> hashes;
-  for (const auto& [tenant, manifest] : state.tenants()) if (keep(tenant)) hashes.merge(namedDefinitions(manifest));
-  hashes.erase(except);
-  co_await state.fetchDefinitions(hashes);
-  Definitions result;
-  for (const auto& hash : hashes) {
-    if (auto version = state.definition(hash)) result.versions.push_back(version);
-    else result.complete = false;
-  }
-  co_return result;
-}
-}  // namespace
-
-// DELETE a version: only one the Worker's pointer does not name. Its objects that nothing else uses go first, within the
-// tenant's turn: a removal the store refuses leaves the version in the manifest (503, nothing committed); then the
-// manifest without it.
-kj::Promise<std::string> controlDeleteVersion(ControlContext& context, std::string workerId, std::string versionId) {
-  std::ostringstream out;
-  try {
-    if (!workerFullName(workerId) || !deploymentSafeName(versionId)) refuse("invalid workerId or versionId");
-    const auto tenant = tenantOf(workerId);
-    ObjectCleanup cleanup;
-    auto written = co_await context.state.writeTenant(tenant, [&](TenantManifest& next) -> kj::Promise<void> {
-      prepareWrite(tenant, next, true);
-      auto entry = next.workers.find(workerNameOf(workerId));
-      if (entry == next.workers.end() || !entry->second.versions.contains(versionId))
-        refuse("version " + versionId + " of Worker " + workerId + " was never uploaded");
-      if (entry->second.active && entry->second.active->versionId == versionId)
-        refuse("version " + versionId + " is the active version of Worker " + workerId + ": activate another version first");
-      const auto hash = entry->second.versions.at(versionId).definitionHash;
-      co_await context.state.fetchDefinitions({hash});
-      cleanup = {};
-      if (auto deleted = context.state.definition(hash)) {
-        // Every tenant's definitions count (the same bytes may be another tenant's package too), this version's aside.
-        auto remaining = co_await definitionsOf(context.state, [](const std::string&) { return true; }, hash);
-        cleanup = co_await cleanupObjects(context.storage, {deleted}, remaining.versions, remaining.complete, context.cleanupGraceMs);
-        if (cleanup.failed)
-          failStorage("the object store refused to remove " + std::to_string(cleanup.failed) + " of the version's objects; "
-              "the version stays (DELETE it again)");
-      }
-      entry->second.versions.erase(versionId);
-    }, true);
-    out << "{\"operation\":\"delete version\",\"workerId\":" << quote(workerId) << ",\"versionId\":" << quote(versionId)
-        << ",\"revision\":\"" << context.state.index().revision << "\",\"manifestRevision\":" << written.manifest.revision
-        << ",\"objects\":" << cleanupJson(cleanup) << '}';
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
-  }
-  co_return controlSuccess(out.str());
-}
-
-// Secrets (names and lengths in every answer, never a value).
-kj::Promise<std::string> controlSecretPut(ControlContext& context, std::string workerId, std::string name, std::string value) {
-  std::ostringstream out;
-  try {
-    if (!workerFullName(workerId)) refuse("invalid workerId (<tenant>/<worker>)");
-    if (!environmentName(name)) refuse("invalid secret name (a JavaScript identifier of ASCII letters, digits, '_' and '$')");
-    co_await secretPut(context.state, workerId, name, value, 8, out, true);
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str(), value);
-  }
-  co_return controlSuccess(out.str());
-}
-kj::Promise<std::string> controlSecretDelete(ControlContext& context, std::string workerId, std::string name) {
-  std::ostringstream out;
-  try {
-    if (!workerFullName(workerId)) refuse("invalid workerId (<tenant>/<worker>)");
-    if (!environmentName(name)) refuse("invalid secret name (a JavaScript identifier of ASCII letters, digits, '_' and '$')");
-    co_await secretDelete(context.state, workerId, name, 8, out, true);
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
-  }
-  co_return controlSuccess(out.str());
-}
-kj::Promise<std::string> controlSecretList(ControlContext& context, std::string workerId) {
-  std::ostringstream out;
-  try {
-    if (!workerFullName(workerId)) refuse("invalid workerId (<tenant>/<worker>)");
-    secretList(context.state, workerId, out);
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
-  }
-  co_return controlSuccess(out.str());
-}
-
-TenantCounts tenantCounts(const ManifestStore& state, const std::string& tenant) {
-  TenantCounts counts;
-  counts.revision = state.index().revision;
-  const auto* manifest = state.tenant(tenant);
-  if (!manifest) return counts;
-  for (const auto& [name, worker] : manifest->workers) {
-    if (worker.empty()) continue;
-    const auto id = workerFullId(tenant, name);
-    auto& versions = counts.versions[id];
-    for (const auto& [versionId, version] : worker.versions) versions.insert(versionId);
-    for (const auto& [secret, sealed] : worker.secrets) counts.secrets[id].insert(secret);
-    counts.secretTotal += worker.secrets.size();
-  }
-  return counts;
-}
-
-// The objects of a tenant's deletion cascade (control-plane-api.md section 5): what only its definitions reference. A
-// removal the store refuses fails it (the deletion answers DELETION_INCOMPLETE and resumes when run again); what cannot
-// go now is deferred to the sweep.
-kj::Promise<std::string> controlDeleteTenantObjects(ControlContext& context, std::string tenant) {
-  std::ostringstream out;
-  try {
-    if (!tenantName(tenant)) refuse("invalid tenant");
-    if (tenant == DEFAULT_TENANT) refuse("cannot delete the system tenant");
-    auto gone = co_await definitionsOf(context.state, [&](const std::string& name) { return name == tenant; });
-    auto remaining = co_await definitionsOf(context.state, [&](const std::string& name) { return name != tenant; });
-    auto cleanup = co_await cleanupObjects(context.storage, gone.versions, remaining.versions, remaining.complete,
-        context.cleanupGraceMs);
-    out << "{\"operation\":\"delete tenant objects\",\"tenant\":" << quote(tenant) << ",\"definitions\":" << gone.versions.size()
-        << ",\"objects\":" << cleanupJson(cleanup) << '}';
-    if (!gone.complete) refuse("a definition of tenant " + tenant + " could not be read, so the objects it names are unknown");
-    if (cleanup.failed)
-      failStorage("the object store refused to remove " + std::to_string(cleanup.failed) + " of tenant " + tenant + "'s objects");
-  } catch (const kj::Exception& error) {
-    co_return controlFailure(error, out.str());
-  }
-  co_return controlSuccess(out.str());
-}
-
-// The cleanups deferred below cluster/cleanup/ that are due: each one's keys removed when no remaining version
-// references them and they are older than the grace; what is left listed again (a new object), the old one removed.
-kj::Promise<std::string> controlSweepCleanup(ControlContext& context) {
-  auto listing = co_await context.storage.list(CLEANUP_PREFIX);
-  const auto now = realClockUnixMs();
-  std::vector<std::string> due;
-  for (const auto& object : listing.objects) {
-    const auto name = object.key.substr(std::string_view(CLEANUP_PREFIX).size());
-    if (name.size() < REVISION_DIGITS || !std::all_of(name.begin(), name.begin() + REVISION_DIGITS, [](unsigned char c) { return std::isdigit(c); }))
-      continue;
-    if (std::stoull(name.substr(0, REVISION_DIGITS)) <= now) due.push_back(object.key);
-  }
-  if (due.empty()) co_return std::string();
-  auto remaining = co_await definitionsOf(context.state, [](const std::string&) { return true; });
-  auto refs = referencesOf(remaining.versions, remaining.complete);
-  ObjectCleanup total;
-  for (const auto& key : due) {
-    auto response = co_await context.storage.get(key);
-    if (response.status == 404) continue;
-    requireStorage(response.status == 200, "object store read failed: HTTP " + std::to_string(response.status));
-    std::set<std::string> candidates;
-    try {
-      capnp::MallocMessageBuilder message;
-      auto json = message.initRoot<Json>();
-      capnp::JsonCodec().decodeRaw(kj::arrayPtr(response.bytes.data(), response.bytes.size()), json);
-      auto keys = field(json, "keys");
-      if (keys.isArray()) for (auto entry : keys.getArray()) {
-        if (!entry.isString()) continue;
-        std::string candidate = entry.getString().cStr();
-        if (candidate.starts_with("definitions/") || candidate.starts_with("packages/") || candidate.starts_with("bundles/") ||
-            candidate.starts_with("modules/")) candidates.insert(std::move(candidate));
-      }
-    } catch (const kj::Exception&) {}
-    ObjectCleanup cleanup;
-    co_await removeUnreferenced(context.storage, std::move(candidates), refs, context.cleanupGraceMs, cleanup);
-    co_await deferCleanup(context.storage, cleanup.deferredKeys, context.cleanupGraceMs);
-    if (!cleanup.failed) co_await context.storage.remove(key);
-    total.deleted += cleanup.deleted;
-    total.deferred += cleanup.deferred;
-    total.failed += cleanup.failed;
-  }
-  co_return "{\"due\":" + std::to_string(due.size()) + ",\"objects\":" + cleanupJson(total) + "}";
 }
 
 int runDeploymentTool(int argc, char** argv) {
@@ -1821,6 +1370,17 @@ int runDeploymentTool(int argc, char** argv) {
           "the setup file together. " + error.getDescription().cStr());
     }
   }
+  if (operation == "show") {
+    inspectDeployment(storage, objectConfig.bucket, loadKey(arguments.keyFile),
+        tenantGiven ? std::optional(options.tenant) : std::nullopt, {}).wait(io.waitScope);
+    return 0;
+  }
+  if (operation == "remove") {
+    KJ_REQUIRE(!options.workers.empty(), "remove requires --worker");
+    options.maxRetries = maxRetries.value_or(8);
+    removeDeployment(storage, objectConfig.bucket, timer, options).wait(io.waitScope);
+    return 0;
+  }
   ManifestStore state(storage, timer, loadKey(arguments.keyFile), std::cerr);
   options.memberStore = &storage;
   if (operation == "apply" || operation == "upsert") {
@@ -1833,46 +1393,6 @@ int runDeploymentTool(int argc, char** argv) {
     TrialContext trials{io.provider->getNetwork(), *headers, options.token};
     write(operation == "apply" ? Operation::APPLY : Operation::UPSERT, timer, state, &storage, options, trials,
         std::cout).wait(io.waitScope);
-  } else if (operation == "remove") {
-    KJ_REQUIRE(!options.workers.empty(), "remove requires --worker");
-    options.maxRetries = maxRetries.value_or(8);
-    state.load(false, false).wait(io.waitScope);
-    TrialContext trials{io.provider->getNetwork(), *headers, options.token};
-    write(Operation::REMOVE, timer, state, nullptr, options, trials, std::cout).wait(io.waitScope);
-  } else if (operation == "show") {
-    // The whole desired state, or with --tenant the tenant's (its Workers, and the routes they own).
-    state.load(false, false).wait(io.waitScope);
-    std::set<std::string> hashes;
-    for (const auto& [tenant, manifest] : state.tenants())
-      if (!tenantGiven || tenant == options.tenant) hashes.merge(namedDefinitions(manifest));
-    state.fetchDefinitions(hashes).wait(io.waitScope);
-    // Every tenant's keys at once, as a node reads them.
-    ManifestView view;
-    for (const auto& [tenant, manifest] : state.tenants()) view.emplace(tenant, &manifest);
-    std::vector<DeploymentState::Change> changes;
-    SecretOpener open = [](const std::string&, const std::string&, const std::string&, const ManifestSecret& sealed) {
-      return sealedLength(sealed) ? std::optional<std::string>(std::string()) : std::nullopt;
-    };
-    for (const auto& [tenant, manifest] : view)
-      for (auto& [key, value] : tenantStateKeys(*manifest, state.definitions(), open)) changes.push_back({key, value});
-    for (auto& [key, value] : routeStateKeys(view)) changes.push_back({key, value});
-    changes.push_back({"generation", generationValue(view)});
-    DeploymentState current;
-    current.apply(changes, true, state.index().revision);
-    std::string active = "{";
-    size_t index = 0;
-    for (const auto& [id, worker] : current.workers()) {
-      if (!worker.valid || (tenantGiven && tenantOf(id) != options.tenant)) continue;
-      if (index++) active += ',';
-      active += quote(id) + ':' + activePointerJson(worker.version->versionId, worker.version->definitionHash);
-    }
-    active += '}';
-    std::vector<RouteDefinition> routes;
-    for (const auto& [key, route] : current.routes())
-      if (route.effective && (!tenantGiven || tenantOf(route.value.workerId) == options.tenant)) routes.push_back(route.value);
-    std::cout << "{\"generation\":" << current.generation() << ",\"revision\":\"" << state.index().revision
-              << "\",\"activeVersions\":" << active << ",\"routes\":" << routesJson(routes)
-              << ',' << current.statusFields(STATUS_PROBLEM_LIMIT) << "}" << std::endl;
   } else KJ_FAIL_REQUIRE("unknown deployment operation", operation.c_str());
   return 0;
 }

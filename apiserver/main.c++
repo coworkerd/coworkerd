@@ -12,6 +12,7 @@
 #include "state/bucket-removal.h"
 #include "state/control-admission.h"
 #include "state/deployment-input.h"
+#include "state/worker-requests.h"
 #include "state/worker-upload.h"
 #include "state/credential-requests.h"
 #include "state/deployment-status.h"
@@ -213,7 +214,7 @@ int runDrainTool(int argc, char** argv) {
 //   PUT    .../workers/{w}/versions/{v}[?activate=true]      t: a package (tar: manifest.json, {w}/{v}/...), trial-loaded
 //                                                            and published only if it loads; activate also flips it
 //   POST   .../workers/{w}/versions/{v}:activate             t: activate (roll back)
-//   DELETE .../workers/{w}/versions/{v}                      t: an inactive version and its unshared objects
+//   DELETE .../workers/{w}/versions/{v}                      t: an inactive version, retaining its code for inspection
 //   PUT    .../workers/{w}/routes                            t: {"routes":[{"host","pathPrefix"}]}, hostnames checked
 //   GET    .../workers/{w}/secrets, PUT|GET|DELETE .../secrets/{name}   t: names and lengths, never a value
 //   GET    .../workers/{w}/logs[?since&limit&follow]         t: the Worker's lines from every node, merged by time
@@ -385,29 +386,17 @@ private:
 using ControlAdmission = coworkerd::control::ControlAdmission<coworkerd::ObjectStore>;
 using TenantWriter = coworkerd::control::BucketWriter<coworkerd::ObjectStore>;
 
-struct ControlReports {
-  void reportMissing(std::string, std::string, std::string, coworkerd::state::CodeKey) {
-    std::cerr << "[control] missing tenant content" << std::endl;
-  }
-  void reportDeleted(std::string, std::string) {
-    std::cerr << "[control] deleted namespace still referenced" << std::endl;
-  }
-  void reportUnreferenced(coworkerd::state::CodeKey, uint64_t) {
-    std::cerr << "[control] unreferenced tenant content" << std::endl;
-  }
-  void unprovenUsage(const coworkerd::state::HourlyUsageKey&, const std::string&) {
-    std::cerr << "[control] unproven usage contribution" << std::endl;
-  }
-};
+using coworkerd::control::ControlReports;
 
 class ControlService final: public kj::HttpService {
 public:
   ControlService(const ControlSettings& settings, coworkerd::ObjectStore& storage,
       kj::Timer& timer, kj::Network& network, const kj::HttpHeaderTable& headerTable,
-      ControlAdmission& admission, TenantWriter& writer)
+      ControlAdmission& admission, TenantWriter& writer, const coworkerd::SecretsKey& secretsKey)
       : settings(settings), storage(storage), timer(timer), network(network), headerTable(headerTable),
         memberDirectory(settings.memberTtlSeconds, settings.memberGraceMs), admission(admission), writer(writer),
-        credentials(writer), inventory(writer, reports, settings.cleanupGraceMs) {}
+        credentials(writer), inventory(writer, reports, settings.cleanupGraceMs),
+        workers(writer, storage, {&secretsKey, 1}, settings.pathRouting) {}
 
   kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
       kj::AsyncInputStream& body, Response& response) override {
@@ -604,6 +593,57 @@ private:
       head.pop_back();
       co_return co_await send(response, co_await namespaceAnswer(tenant, std::move(head), *result.activeId));
     }
+    if (area == "workers") {
+      if (n == 4) {
+        if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+        co_return co_await send(response, co_await workers.inspect(caller, tenant, std::nullopt));
+      }
+      if (!coworkerd::apiName(segments[4]))
+        co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid Worker name");
+      coworkerd::control::WorkerTarget target{tenant, segments[4], started};
+      if (n == 5) {
+        if (is(kj::HttpMethod::GET))
+          co_return co_await send(response, co_await workers.inspect(caller, tenant, target.worker));
+        if (is(kj::HttpMethod::PATCH)) {
+          auto text = co_await readBody(body, response, 8192, "Worker limits take at most 8 KiB");
+          if (text) co_await send(response, co_await workers.limits(caller, target, std::move(*text)));
+          co_return;
+        }
+        if (is(kj::HttpMethod::DELETE))
+          co_return co_await send(response, co_await workers.remove(caller, target));
+        co_return co_await methodNotAllowed(response, "GET, PATCH, DELETE");
+      }
+      if (n == 6 && segments[5] == "routes") {
+        if (!is(kj::HttpMethod::PUT)) co_return co_await methodNotAllowed(response, "PUT");
+        auto text = co_await readBody(body, response);
+        if (text) co_await send(response, co_await workers.routes(caller, target, std::move(*text)));
+        co_return;
+      }
+      if (n == 6 && segments[5] == "logs") {
+        if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+        co_return co_await logs(coworkerd::workerFullId(tenant, target.worker), query, response);
+      }
+      if ((n == 6 || n == 7) && segments[5] == "secrets") {
+        std::optional<std::string> name;
+        if (n == 7) name = segments[6];
+        if (is(kj::HttpMethod::GET))
+          co_return co_await send(response, co_await workers.inspect(caller, tenant, target.worker, true, name));
+        if (!name) co_return co_await methodNotAllowed(response, "GET");
+        if (is(kj::HttpMethod::PUT)) {
+          if (!coworkerd::environmentName(*name))
+            co_return co_await fail(response, 400, "INVALID_REQUEST", "invalid secret name");
+          auto bytes = co_await readAtMost(body, coworkerd::MAX_SECRET_BYTES);
+          if (!bytes) co_return co_await fail(response, 422, "SECRET_REFUSED", "secret value exceeds 5 KiB");
+          std::string value(reinterpret_cast<const char*>(bytes->begin()), bytes->size());
+          co_return co_await send(response, co_await workers.putSecret(caller, target, *name, std::move(value)));
+        }
+        if (is(kj::HttpMethod::DELETE))
+          co_return co_await send(response, co_await workers.remove(caller, target, name));
+        co_return co_await methodNotAllowed(response, "GET, PUT, DELETE");
+      }
+      if (n == 7 && segments[5] == "versions" && !segments[6].ends_with(":activate") && is(kj::HttpMethod::DELETE))
+        co_return co_await send(response, co_await workers.deleteVersion(caller, target, segments[6]));
+    }
     if (area == "workers" && n == 7 && segments[5] == "versions" && segments[6].ends_with(":activate")) {
       if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
       auto version = segments[6].substr(0, segments[6].size() - 9);
@@ -672,16 +712,7 @@ private:
       co_return ApiAnswer::error(403, "FORBIDDEN", "wrong tenant scope");
     WorkerUpload request{tenant, worker, version, true, settings.pathRouting, 0, 0};
     try {
-      if (body.find_first_not_of(" \t\r\n") != std::string::npos) {
-        capnp::MallocMessageBuilder message;
-        auto root = message.initRoot<json::Json>();
-        capnp::JsonCodec().decodeRaw(kj::arrayPtr(body.data(), body.size()), root);
-        KJ_REQUIRE(root.isObject(), "expected an activation object");
-        for (auto field: root.asReader().getObject()) {
-          KJ_REQUIRE(field.getName() == "limits" && !request.limits, "expected one limits object");
-          request.limits = readWorkerLimits(field.getValue());
-        }
-      }
+      request.limits = workerLimitsBody(body);
     } catch (const kj::Exception&) {
       co_return ApiAnswer::error(400, "INVALID_REQUEST", "activation takes one optional limits object");
     }
@@ -1154,6 +1185,7 @@ private:
   ControlReports reports;
   coworkerd::control::CredentialRequests<coworkerd::ObjectStore> credentials;
   coworkerd::control::InventoryRequests<coworkerd::ObjectStore, ControlReports> inventory;
+  coworkerd::control::WorkerRequests<coworkerd::ObjectStore> workers;
 };
 
 // What this control plane registers as its own addresses in the object store (members/control-plane-<id>): its listen
@@ -1372,7 +1404,7 @@ int runControlPlane(const std::vector<std::string>& args) {
         co_return;
       }});
   writer.check().wait(io.waitScope);
-  ControlService service(settings, storage, timer, io.provider->getNetwork(), *headerTable, admission, writer);
+  ControlService service(settings, storage, timer, io.provider->getNetwork(), *headerTable, admission, writer, secretsKey);
   kj::HttpServer server(timer, *headerTable, [&](kj::AsyncIoStream& connection) -> kj::Own<kj::HttpService> {
     return kj::heap<coworkerd::SqlHttpCancellation>(service, connection);
   });
