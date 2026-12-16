@@ -1482,9 +1482,26 @@ kj::Promise<std::vector<Member>> filterActiveMembers(
   co_return result;
 }
 
-ShardWaitTracker::ShardWaitTracker(std::string localNodeId, VoluntaryDepartureStore& departureStore)
-    : localId(std::move(localNodeId)), departureStore(departureStore) {
+ShardWaitTracker::ShardWaitTracker(std::string localNodeId, VoluntaryDepartureStore& departureStore,
+    uint64_t localEpoch)
+    : localId(std::move(localNodeId)), departureStore(departureStore), localEpoch(localEpoch) {
   validateNodeId(localId);
+  requireArg(localEpoch > 0, "missing local membership epoch");
+}
+
+void ShardWaitTracker::expireLocalEpoch(uint64_t epoch) {
+  if (epoch != localEpoch) return;
+  expired = true;
+  localFences.clear();
+  pending.clear();
+  opened.clear();
+}
+
+void ShardWaitTracker::beginLocalEpoch(uint64_t epoch) {
+  requireArg(epoch > localEpoch, "local membership epoch must increase");
+  expireLocalEpoch(localEpoch);
+  localEpoch = epoch;
+  expired = false;
 }
 
 bool ShardWaitTracker::selfRetired() const { return retiredSelf; }
@@ -1547,6 +1564,7 @@ void ShardWaitTracker::observeNamespaceDeleted(std::string_view namespaceId) {
   eraseNamespace(opened);
   eraseNamespace(highestTerm);
   eraseNamespace(clearedThrough);
+  eraseNamespace(localFences);
 }
 
 void ShardWaitTracker::observeFirstTerm(const Shard& shard, const Takeover& takeover) {
@@ -1576,25 +1594,24 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
   }
 
   requireArg(takeover.candidate > 0, "takeover notification requires a positive candidate term");
-  // A partner change that is no longer needed wrote nothing. The old term
-  // stays open and keeps serving (terms.h, changePartners).
+  requireArg(takeover.localEpoch > 0, "missing attempt epoch");
+  auto closeThrough = [&](auto& history, uint64_t number) {
+    auto& closed = history[shard];
+    closed = std::max(closed, number);
+    if (auto it = pending.find(shard); it != pending.end() && it->second.candidate <= closed) pending.erase(it);
+    if (auto it = opened.find(shard); it != opened.end() && it->second <= closed) opened.erase(it);
+  };
+  // The bucket can prove replacement, VOID or release even when the
+  // reporting lease has expired. Local authority never crosses epochs.
+  if (takeover.closedThrough) closeThrough(clearedThrough, takeover.closedThrough);
+  if (expired || takeover.localEpoch != localEpoch) return waitingFor(shard);
   if (takeover.status == Takeover::UNCHANGED) return waitingFor(shard);
-  // Refusal before dispatch says nothing about another attempt at the
-  // same number. Only a partner change names an old term on refusal.
   if (takeover.status == Takeover::INELIGIBLE && takeover.lastOpen == 0) return waitingFor(shard);
   if (takeover.status == Takeover::DRAINING || takeover.status == Takeover::INELIGIBLE) {
-    // A partner change may already have fenced the old term before refusal.
-    // Close writes and clear through the old term, so a delayed OPEN of it
-    // cannot reopen them. Leave the candidate and newer waits for the
-    // replacement. A result delayed past that opening is stale.
     validatePreviousTerm(previous);
-    requireArg(takeover.candidate > previous.number, "draining candidate term must exceed the fenced term");
-    auto& cleared = clearedThrough[shard];
-    cleared = std::max(cleared, previous.number);
-    if (auto it = pending.find(shard); it != pending.end() && it->second.candidate <= previous.number) {
-      pending.erase(it);
-    }
-    if (auto it = opened.find(shard); it != opened.end() && it->second < takeover.candidate) opened.erase(it);
+    requireArg(takeover.candidate > previous.number && takeover.lastOpen == previous.number,
+        "draining candidate must name its fenced predecessor");
+    closeThrough(localFences, previous.number);
     return waitingFor(shard);
   }
   if (takeover.status == Takeover::WAITING || previous.number > 0) {
@@ -1603,6 +1620,13 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     requireArg(takeover.lastOpen == 0, "first-term takeover must have lastOpen == 0");
   }
 
+  if (takeover.status == Takeover::SUPERSEDED) {
+    closeThrough(localFences, takeover.candidate);
+    return waitingFor(shard);
+  }
+  if (auto it = localFences.find(shard); it != localFences.end() && takeover.candidate <= it->second) {
+    return waitingFor(shard);
+  }
   auto clearedIt = clearedThrough.find(shard);
   if (clearedIt != clearedThrough.end() && takeover.candidate <= clearedIt->second) {
     // Ignore stale takeover results for an already superseded or cleared term.
@@ -1657,18 +1681,12 @@ std::optional<WaitingShard> ShardWaitTracker::observeTakeover(
     return std::nullopt;
   }
 
-  // SUPERSEDED clears this term's wait and closes writes.
-  if (auto it = pending.find(shard); it != pending.end()) {
-    clearedThrough[shard] = std::max(clearedThrough[shard], it->second.candidate);
-  }
-  clearedThrough[shard] = std::max(clearedThrough[shard], takeover.candidate);
-  pending.erase(shard);
-  opened.erase(shard);
-  return std::nullopt;
+  throw std::invalid_argument("unknown takeover outcome");
 }
 
 bool ShardWaitTracker::recordPartnerAnswer(const Shard& shard, uint64_t candidateTerm,
-    const std::string& partnerNodeId, bool uploadComplete) {
+    const std::string& partnerNodeId, bool uploadComplete, uint64_t epoch) {
+  if (expired || epoch != localEpoch) return false;
   if (!recovered || retiredSelf || departing || !uploadComplete ||
       deletedNamespaces.contains(shard.namespaceId)) {
     return false;
@@ -1681,7 +1699,8 @@ bool ShardWaitTracker::recordPartnerAnswer(const Shard& shard, uint64_t candidat
 }
 
 bool ShardWaitTracker::recordSoleHolderRelease(const Shard& shard, uint64_t candidateTerm,
-    const std::string& holderNodeId) {
+    const std::string& holderNodeId, uint64_t epoch) {
+  if (expired || epoch != localEpoch) return false;
   if (!recovered || retiredSelf || departing || deletedNamespaces.contains(shard.namespaceId)) {
     return false;
   }
@@ -1725,7 +1744,8 @@ bool ShardWaitTracker::readyToOpen(const Shard& shard, uint64_t candidateTerm) c
       it->second.answered.size() >= it->second.required;
 }
 
-bool ShardWaitTracker::markOpened(const Shard& shard, uint64_t candidateTerm) {
+bool ShardWaitTracker::markOpened(const Shard& shard, uint64_t candidateTerm, uint64_t epoch) {
+  if (expired || epoch != localEpoch) return false;
   if (!readyToOpen(shard, candidateTerm)) return false;
   pending.erase(shard);
   opened[shard] = candidateTerm;
@@ -1765,6 +1785,7 @@ void ShardWaitTracker::reclaimShard(const Shard& shard) {
   if (pending.contains(shard) || opened.contains(shard)) return;
   highestTerm.erase(shard);
   clearedThrough.erase(shard);
+  localFences.erase(shard);
 }
 
 void ShardWaitTracker::reclaimNamespace(std::string_view namespaceId) {
@@ -1798,13 +1819,16 @@ void ShardWaitTracker::reclaimNamespace(std::string_view namespaceId) {
       ++it;
     }
   }
+  std::erase_if(localFences, [&](const auto& item) {
+    return item.first.namespaceId == namespaceId && !pending.contains(item.first) && !opened.contains(item.first);
+  });
   if (!hasLiveShard) {
     deletedNamespaces.erase(std::string(namespaceId));
   }
 }
 
 size_t ShardWaitTracker::retainedShardHistoryCount() const {
-  return highestTerm.size() + clearedThrough.size();
+  return highestTerm.size() + clearedThrough.size() + localFences.size();
 }
 
 size_t ShardWaitTracker::retainedDeletedNamespaceCount() const {

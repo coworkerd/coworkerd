@@ -382,7 +382,7 @@ void freshAfterRefusal(kj::WaitScope& wait) {
   Replies replies;
 
   // A is still present, then a membership refresh defeats a fresh dispatch.
-  auto present = takeOver(client, replies, next, {A, C}, {}).wait(wait);
+  auto present = takeOver(client, replies, proposal(C, {"a"}, &old), {A, C}, {}).wait(wait);
   bucket.currentMembers = std::vector{A, C};
   auto stale = takeOver(client, replies, next, {C}, {}).wait(wait);
   check(present.status == Takeover::INELIGIBLE && stale.status == Takeover::INELIGIBLE &&
@@ -398,6 +398,7 @@ void freshAfterRefusal(kj::WaitScope& wait) {
       bucket.starts.at(8) == Start::OPEN, "fresh attempt failed to acquire term 8");
   bucket.releases.insert(8);
   auto released = takeOver(client, replies, next, {C}, {}).wait(wait);
+  check(released.status == Takeover::SUPERSEDED, "release of 8 must supersede only its shard");
   bucket.fenced = true;
   auto fenced = takeOver(client, replies, next, {}, {}).wait(wait);
 
@@ -406,7 +407,7 @@ void freshAfterRefusal(kj::WaitScope& wait) {
     // Notifications of the refusal, wait and verified OPEN may arrive in any order.
     std::string order = "orw";
     do {
-      ShardWaitTracker tracker("c", clean);
+      ShardWaitTracker tracker("c", clean, C.nodeEpoch);
       tracker.recoverAdmissionState().wait(wait);
       bool sawWait = false, sawOpen = false;
       for (char event : order) {
@@ -426,7 +427,11 @@ void freshAfterRefusal(kj::WaitScope& wait) {
           check(request.action == ShardRequestAction::NOT_HELD, "refusal granted ownership");
         }
       }
+      auto other = SHARD;
+      ++other.number;
+      tracker.observeFirstTerm(other, {Takeover::OPEN, 1, 0, 0, 0, {}, C.nodeEpoch});
       tracker.observeTakeover(old, released);
+      check(tracker.checkRequest(other).writesAllowed, "release closed a sibling shard");
       check(!tracker.checkRequest(SHARD).writesAllowed, "retry of released 8 left writes open");
       tracker.observeTakeover(old, opened);
       check(tracker.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD,
@@ -434,13 +439,15 @@ void freshAfterRefusal(kj::WaitScope& wait) {
     } while (std::next_permutation(order.begin(), order.end()));
   }
 
-  ShardWaitTracker stopped("c", clean);
+  ShardWaitTracker stopped("c", clean, C.nodeEpoch);
   stopped.recoverAdmissionState().wait(wait);
   stopped.observeTakeover(old, opened);
   stopped.observeTakeover(old, fenced);
   check(!stopped.checkRequest(SHARD).writesAllowed, "local fence left 8 open");
+  stopped.observeTakeover(old, opened);
+  check(!stopped.checkRequest(SHARD).writesAllowed, "delayed OPEN survived the local fence");
 
-  ShardWaitTracker replaced("c", clean);
+  ShardWaitTracker replaced("c", clean, C.nodeEpoch);
   replaced.recoverAdmissionState().wait(wait);
   replaced.observeTakeover(old, opened);
   replaced.markReplaced(SHARD, 9);
@@ -570,8 +577,32 @@ void releasedReturn(kj::WaitScope& wait) {
   bucket.releases.insert(4);
   Client client(bucket);
   Replies partners;
-  check(takeOver(client, partners, proposal(back, {"b"}, &term), {back, B}, {}).wait(wait).status ==
-      Takeover::INELIGIBLE && !bucket.terms.contains(5), "released owner came before the successor");
+  auto refused = takeOver(client, partners, proposal(back, {"b"}, &term), {back, B}, {}).wait(wait);
+  check(refused.status == Takeover::INELIGIBLE && !bucket.terms.contains(5),
+      "released owner came before the successor");
+  Bucket alone = bucket;
+  Client returning(alone);
+  auto fresh = takeOver(returning, partners, proposal(back, {}, &term), {back}, {}).wait(wait);
+  check(fresh.status == Takeover::OPEN, "release consumed 5");
+  NoDeparture clean;
+  for (bool releaseFirst : {true, false}) {
+    ShardWaitTracker tracker("a", clean, A.nodeEpoch);
+    tracker.recoverAdmissionState().wait(wait);
+    Takeover opened{Takeover::OPEN, 4, 0, 0, 0, {}, A.nodeEpoch};
+    if (!releaseFirst) tracker.observeFirstTerm(SHARD, opened);
+    tracker.expireLocalEpoch(A.nodeEpoch);
+    tracker.beginLocalEpoch(back.nodeEpoch);
+    tracker.observeTakeover(term, refused);
+    tracker.observeFirstTerm(SHARD, opened);
+    check(!tracker.checkRequest(SHARD).writesAllowed, "old OPEN survived release of 4");
+    // Isolate the bucket fact from stale-epoch filtering.
+    opened.localEpoch = back.nodeEpoch;
+    tracker.observeFirstTerm(SHARD, opened);
+    check(!tracker.checkRequest(SHARD).writesAllowed, "release of 4 lost on refusal of 5");
+    tracker.observeTakeover(term, fresh);
+    tracker.observeTakeover(term, refused);
+    check(tracker.checkRequest(SHARD).writesAllowed, "refusal consumed fresh 5");
+  }
   check(takeOver(client, partners, proposal(B, {"a"}, &term), {back, B}, {}).wait(wait).status == Takeover::OPEN &&
       partners.asked.empty(), "successor could not take a released term");
 }
@@ -1421,6 +1452,152 @@ struct Pause: Client {
   }
 };
 
+void refusalDuringMembership(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  while (old.number < 7) old = proposal(A, {"b"}, &old);
+  auto next = proposal(C, {}, &old);
+  NoDeparture clean;
+  for (std::string at : {"membership", "queue"}) {
+    Bucket bucket;
+    bucket.seed(old);
+    auto gate = kj::newPromiseAndFulfiller<void>();
+    Pause first(bucket, gate, at);
+    first.requeue = at == "queue";
+    Replies partners;
+    partners.ids = {"b"};
+    auto attempt = takeOver(first, partners, next, {C}, {});
+    check(!attempt.poll(wait) && first.paused, "missed membership pause");
+    auto upload = kj::newPromiseAndFulfiller<void>();
+    Pause owner(bucket, upload, "upload");
+    auto opened = takeOver(owner, partners, next, {C}, {}).wait(wait);
+    check(opened.status == Takeover::OPEN, "other attempt did not open 8");
+    ShardWaitTracker tracker("c", clean, C.nodeEpoch);
+    tracker.recoverAdmissionState().wait(wait);
+    tracker.observeTakeover(old, opened);
+    PartnerView growth{{C, D}, {{"d", true, false, 1, true}}, false, 100};
+    bucket.currentMembers = growth.members;
+    check(checkPartnerGrowth(owner, owner, next, growth).increase.has_value(), "D did not fence 8");
+    auto drain = changePartners(owner, owner, next, proposal(C, {"d"}, &next), growth);
+    check(!drain.poll(wait) && owner.paused && owner.fenced(next), "missed upload after growth");
+    gate.fulfiller->fulfill();
+    tracker.observeTakeover(old, attempt.wait(wait));
+    check(!tracker.checkRequest(SHARD).writesAllowed, "stale membership hid a fence on 8");
+    tracker.observeTakeover(old, opened);
+    check(!tracker.checkRequest(SHARD).writesAllowed, "late OPEN restored fenced 8");
+  }
+
+  Bucket bucket;
+  bucket.seed(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause owner(bucket, gate, "release?7");
+  PartnerView view{{A, B}, {{"b", false, false, 101}}, true, 100};
+  auto change = changePartners(owner, owner, old, proposal(A, {}, &old), view);
+  check(!change.poll(wait) && owner.paused && !owner.fenced(old), "missed pre-fence read");
+  view.writesPending = false;
+  view.members = {A};
+  bucket.currentView = view;
+  check(planPartners(old, view).change == PartnerChange::KEEP, "bucket coverage did not settle the wait");
+  gate.fulfiller->fulfill();
+  auto refused = change.wait(wait);
+  check(refused.status == Takeover::INELIGIBLE && !owner.fenced(old), "unexpected drain after coverage");
+  ShardWaitTracker tracker("a", clean, A.nodeEpoch);
+  tracker.recoverAdmissionState().wait(wait);
+  Takeover opened{Takeover::OPEN, 7, 0, 0, 0, {}, A.nodeEpoch};
+  tracker.observeFirstTerm(SHARD, opened);
+  tracker.observeTakeover(old, refused);
+  check(tracker.checkRequest(SHARD).writesAllowed, "unfenced refusal closed 7");
+  tracker.observeFirstTerm(SHARD, opened);
+  check(tracker.checkRequest(SHARD).writesAllowed, "unfenced refusal suppressed OPEN of 7");
+}
+
+void membershipEpochs(kj::WaitScope& wait) {
+  auto old = proposal(A, {"b"});
+  while (old.number < 7) old = proposal(A, {"b"}, &old);
+  Member fresh{C.nodeId, C.nodeEpoch + 1};
+  Bucket bucket;
+  bucket.seed(old);
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  Pause first(bucket, gate, "queue");
+  first.requeue = true;
+  Replies partners;
+  auto next = proposal(C, {}, &old);
+  auto attempt = takeOver(first, partners, next, {C}, {});
+  check(!attempt.poll(wait) && first.paused, "missing queued old proposal");
+  bucket.owner = fresh;
+  bucket.currentMembers = std::vector{fresh};
+  gate.fulfiller->fulfill();
+  auto refused = attempt.wait(wait);
+  auto stale = takeOver(first, partners, next, {C}, {}).wait(wait);
+  check(!bucket.terms.contains(8) && refused.localEpoch == C.nodeEpoch && stale.localEpoch == C.nodeEpoch,
+      "expired proposal consumed 8 or lost its identity");
+  Client owner(bucket);
+  auto renewed = proposal(fresh, {}, &old);
+  auto pending = takeOver(owner, partners, renewed, {fresh}, {}).wait(wait);
+  partners.ids = {"b"};
+  auto opened = takeOver(owner, partners, renewed, {fresh}, {}).wait(wait);
+  check(pending.status == Takeover::WAITING && opened.status == Takeover::OPEN &&
+      opened.localEpoch == fresh.nodeEpoch && pending.localEpoch == fresh.nodeEpoch, "fresh 8 failed");
+  NoDeparture clean;
+  for (auto& rejected : {refused, stale}) {
+    for (unsigned when : {0u, 1u, 2u}) {
+      ShardWaitTracker tracker("c", clean, C.nodeEpoch);
+      tracker.recoverAdmissionState().wait(wait);
+      auto other = SHARD;
+      ++other.number;
+      Takeover early{Takeover::OPEN, 1, 0, 0, 0, {}, C.nodeEpoch};
+      tracker.observeFirstTerm(other, early);
+      auto waitingOld = old;
+      waitingOld.shard.number += 2;
+      tracker.observeTakeover(waitingOld, {Takeover::WAITING, 8, 7, 1, 0, {"b"}, C.nodeEpoch});
+      check(tracker.checkRequest(other).writesAllowed && tracker.waitingFor(waitingOld.shard), "old epoch never live");
+      tracker.expireLocalEpoch(C.nodeEpoch);
+      tracker.observeFirstTerm(other, early);
+      check(!tracker.checkRequest(other).writesAllowed && !tracker.waitingFor(waitingOld.shard),
+          "expiry kept old authority");
+      tracker.beginLocalEpoch(fresh.nodeEpoch);
+      if (when == 0) {
+        tracker.observeTakeover(old, rejected);
+        tracker.observeTakeover(waitingOld, {Takeover::WAITING, 8, 7, 1, 0, {"b"}, C.nodeEpoch});
+        check(!tracker.waitingFor(waitingOld.shard), "expired wait was restored");
+      }
+      tracker.observeTakeover(old, pending);
+      if (when == 1) tracker.observeTakeover(old, rejected);
+      check(tracker.waitingFor(SHARD) && !tracker.recordPartnerAnswer(SHARD, 8, "b", true, C.nodeEpoch),
+          "expired attempt changed the fresh wait");
+      tracker.observeTakeover(old, opened);
+      if (when == 2) tracker.observeTakeover(old, rejected);
+      tracker.observeFirstTerm(other, early);
+      tracker.expireLocalEpoch(C.nodeEpoch);
+      check(tracker.checkRequest(SHARD).writesAllowed && !tracker.checkRequest(other).writesAllowed,
+          "expired attempt changed fresh authority");
+    }
+  }
+  // A stale lease cannot publish OPEN, but its verified observations
+  // still rule out earlier terms and persist through later registrations.
+  ShardWaitTracker tracker("c", clean, C.nodeEpoch);
+  tracker.recoverAdmissionState().wait(wait);
+  tracker.beginLocalEpoch(fresh.nodeEpoch);
+  tracker.observeTakeover(old, pending);
+  check(tracker.recordPartnerAnswer(SHARD, 8, "b", true, fresh.nodeEpoch) &&
+      !tracker.markOpened(SHARD, 8, C.nodeEpoch), "expired OPEN completed a fresh wait");
+  tracker.expireLocalEpoch(fresh.nodeEpoch);
+  tracker.beginLocalEpoch(fresh.nodeEpoch + 1);
+  tracker.observeTakeover(old, opened);
+  check(!tracker.checkRequest(SHARD).writesAllowed, "expired winner granted authority");
+  ShardWaitTracker later("c", clean, fresh.nodeEpoch + 1);
+  later.recoverAdmissionState().wait(wait);
+  later.observeTakeover(old, pending);
+  later.observeFirstTerm(SHARD, {Takeover::OPEN, 7, 0, 0, 0, {}, fresh.nodeEpoch + 1});
+  check(!later.checkRequest(SHARD).writesAllowed, "lost creation of 8 from a stale wait");
+  bucket.releases.insert(8);
+  auto released = takeOver(owner, partners, renewed, {fresh}, {}).wait(wait);
+  later.observeTakeover(old, released);
+  later.observeFirstTerm(SHARD, {Takeover::OPEN, 8, 0, 0, 0, {}, fresh.nodeEpoch + 1});
+  check(!later.checkRequest(SHARD).writesAllowed, "lost release from an expired attempt");
+  later.observeFirstTerm(SHARD, {Takeover::OPEN, 9, 0, 0, 0, {}, fresh.nodeEpoch + 1});
+  check(later.checkRequest(SHARD).writesAllowed, "release of 8 consumed 9");
+}
+
 void competingPartnerFences(kj::WaitScope& wait) {
   auto old = proposal(A, {"b", "c"});
   auto one = proposal(A, {"d"}, &old);
@@ -1472,9 +1649,9 @@ void competingPartnerFences(kj::WaitScope& wait) {
     bucket.seed(old);
     Client owner(bucket);
     NoDeparture departures;
-    ShardWaitTracker tracker(A.nodeId, departures);
+    ShardWaitTracker tracker(A.nodeId, departures, A.nodeEpoch);
     tracker.recoverAdmissionState().wait(wait);
-    const Takeover openedOld{Takeover::OPEN, old.number, 0, 0, 0, {}};
+    const Takeover openedOld{Takeover::OPEN, old.number, 0, 0, 0, {}, A.nodeEpoch};
     tracker.observeFirstTerm(old.shard, openedOld);
     check(tracker.checkRequest(old.shard).writesAllowed, "tracker did not serve the old term");
     check(checkPartnerGrowth(owner, owner, old, covered).increase.has_value(), "growth did not fence");
@@ -1917,7 +2094,7 @@ void concurrentClaims(kj::WaitScope& wait) {
     check(refused.status == Takeover::INELIGIBLE && bucket.terms.empty(),
         "created with membership from before marker check");
     NoDeparture clean;
-    ShardWaitTracker tracker("a", clean);
+    ShardWaitTracker tracker("a", clean, A.nodeEpoch);
     tracker.recoverAdmissionState().wait(wait);
     tracker.observeFirstTerm(SHARD, refused);
     bucket.currentMembers = std::vector{A};
@@ -2588,11 +2765,13 @@ void disconnectedReturn(kj::WaitScope& wait) {
   auto refused = attempt.wait(wait);
   check(refused.status == Takeover::INELIGIBLE, "stale membership dispatched");
   NoDeparture clean;
-  ShardWaitTracker tracker("a", clean);
+  ShardWaitTracker tracker("a", clean, A.nodeEpoch);
   tracker.recoverAdmissionState().wait(wait);
-  tracker.observeFirstTerm(SHARD, {Takeover::OPEN, 1, 0, 0, 0, {}});
+  tracker.observeFirstTerm(SHARD, {Takeover::OPEN, 1, 0, 0, 0, {}, A.nodeEpoch});
   tracker.observeTakeover(old, refused);
   check(!tracker.checkRequest(SHARD).writesAllowed, "refused change left drained term open");
+  tracker.observeFirstTerm(SHARD, {Takeover::OPEN, 1, 0, 0, 0, {}, A.nodeEpoch});
+  check(!tracker.checkRequest(SHARD).writesAllowed, "delayed OPEN revived a drained predecessor");
   Client retry(bucket);
   check(planPartners(old, view, retry.partnerFence(old)).partners.empty(), "premature return after maintenance");
 
@@ -3084,6 +3263,8 @@ int main() {
     policy();
     acquisition(wait);
     freshAfterRefusal(wait);
+    refusalDuringMembership(wait);
+    membershipEpochs(wait);
     walk(wait);
     soleHolder(wait);
     releasedReturn(wait);
