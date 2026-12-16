@@ -13421,8 +13421,9 @@ public:
     for (const auto& [name, value]: selected->http->headers) headers.addPtrPtr(name.c_str(), value.c_str());
     // Decide compatibility before any admission side effects. The catalog
     // only knows whether it needs a placement callback after selection.
+    const bool needsSocketHandoff = headers.isWebSocket() && !selected->socketReports;
     if (tenantIngress) {
-      if (headers.isWebSocket() || selected->path.starts_with("/__coworkerd/") ||
+      if (needsSocketHandoff || selected->path.starts_with("/__coworkerd/") ||
           (!opener && server.placementConfig().ingressPlacement))
         co_return tenantIngress->prepare(*this, std::move(selected));
       tenantIngress->checkRequest(*this, selected);
@@ -13432,7 +13433,7 @@ public:
           (selection.version->assets && !selected->assetRouteDeadline) || selected->path.starts_with("/__coworkerd/") ||
           (!opener && server.placementConfig().ingressPlacement &&
               !server.placementConfig().hasPlacement(selection.version->workerId)) ||
-          (headers.isWebSocket() && !selected->socketReports))
+          needsSocketHandoff)
         co_return std::nullopt;
     }
     auto life = std::make_shared<PreparedIngressLifetime>(server);
