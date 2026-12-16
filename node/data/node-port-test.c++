@@ -142,6 +142,36 @@ void facetDispatch() {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { target.route(db, {WRITE_GENERATION, 5}); }) != kj::none);
 }
 
+void databaseReadmission(kj::WaitScope& wait) {
+  Reader reader;
+  reader.record.kind = state::NamespaceRegistration::DATABASE;
+  Catalog tenants;
+  auto loaded = std::make_shared<catalog::LoadedTenant>();
+  auto& m = loaded->manifest;
+  m.tenantId = "blue";
+  m.status = "active";
+  m.revision = 1;
+  m.databases["books"] = {{scope.namespaceId, 1, "active", 1024}, {}, {}, {}};
+  tenants.loaded = loaded;
+  NamespaceRevocations revocations;
+  catalog::NamespaceDispatch dispatch(reader, tenants, revocations);
+  Object root{scope.namespaceId, state::databaseRootId(scope.namespaceId)};
+  Shard shard{root.namespaceId, shardOf(root.objectId, 1024)};
+  Term term{WRITE_GENERATION, 1};
+  auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term, [] { return true; }).wait(wait));
+  auto target = owner.deployment();
+  auto allowed = [&] { return dispatch.forwarded(owner, shard, term, root, target, nullptr); };
+  KJ_REQUIRE(allowed());
+  tenants.replace(std::make_shared<catalog::LoadedTenant>(*loaded));
+  KJ_REQUIRE(!allowed());
+  KJ_REQUIRE(reselectRoot(dispatch, owner).wait(wait) && allowed());
+  auto changed = std::make_shared<catalog::LoadedTenant>(*loaded);
+  ++changed->manifest.revision;
+  tenants.replace(changed);
+  KJ_REQUIRE(!reselectRoot(dispatch, owner).wait(wait) && !allowed());
+  dispatch.release(shard, term);
+}
+
 void restoreAdmission(kj::WaitScope& wait) {
   Reader reader;
   reader.record.kind = state::NamespaceRegistration::DATABASE;
@@ -2622,6 +2652,7 @@ void nodePortTest(std::string_view mode) {
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
   if (!bucket) {
     facetDispatch();
+    databaseReadmission(wait);
     restoreAdmission(wait);
   }
   if (!bucket) probe::writerTimeouts(io, objects, expected);

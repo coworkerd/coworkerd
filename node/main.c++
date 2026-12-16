@@ -9871,6 +9871,8 @@ private:
     auto current = co_await server.admit(version->workerId, false,
         deadline, false, false, &target, slot);
     if (current.refused) co_return refused(*current.refused);
+    if (request.selectedOwner && !co_await coworkerd::data::reselectRoot(*namespaces, *request.selectedOwner))
+      co_return refused(server.refusal("DO_NAMESPACE_UNAVAILABLE", "the object binding changed during admission", 409));
     // What the node alone knows. The log cannot judge it, so it is compared again in the turn of the log's last answer.
     auto lost = [&]() -> std::optional<InvocationRejection> {
       const bool held = disposable || shards.heldShardEpoch(target.namespaceId, target.shard) == target.shardEpoch;

@@ -42,6 +42,20 @@ inline SharedVersionPins forwardedRootPins(const catalog::RuntimeConsumers& runt
   return pins;
 }
 
+// Opening a shard and waiting for admission can span a catalog refresh.
+// Resolve through the pinned namespace again, keeping the caller's exact
+// binding. A newer revision must start a new admission.
+inline kj::Promise<bool> reselectRoot(catalog::NamespaceDispatch& dispatch, catalog::NamespaceOwner& original) {
+  auto lookup = co_await dispatch.resolve(original.registration.namespaceId);
+  auto current = std::get_if<catalog::NamespaceOwner>(&lookup);
+  if (!current || current->registration != original.registration || current->worker != original.worker ||
+      current->classOrDatabase != original.classOrDatabase || current->version != original.version ||
+      current->tenant->manifest.revision != original.tenant->manifest.revision ||
+      current->tenant->manifest.computation != original.tenant->manifest.computation) co_return false;
+  original.tenant = std::move(current->tenant);
+  co_return true;
+}
+
 // The relay and a D1 Binding both carry the original namespace id.
 // A replacement under the same name must never receive a delayed statement.
 inline std::optional<uint32_t> activeDatabaseShards(const catalog::RuntimeConsumers& runtime,
