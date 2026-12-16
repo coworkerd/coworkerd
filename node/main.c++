@@ -3380,7 +3380,8 @@ public:
   }
 
   std::optional<ChildAllocation> allocateActorChild(const std::string& treeId, const std::string& invocationId,
-      double presentedDeadline, bool database) {
+      double presentedDeadline, bool database, std::shared_ptr<const WorkerSource>& eventSource,
+      SharedVersionPins& eventPins) {
     auto* found = leases.find(invocationId);
     const auto now = monotonicTimeMs();
     if (!found || !found->hasActiveBudget(now)) return std::nullopt;
@@ -3391,7 +3392,16 @@ public:
       KJ_FAIL_REQUIRE(lastRejection.c_str());
     }
     debitBinding(parent.budget, database, treeId, invocationId);
-    if (!parent.requestLease || !parent.live(now)) return std::nullopt;
+    if (!parent.live(now)) return std::nullopt;
+    if (!parent.requestLease) {
+      // A socket event has a live execution and a budget but can start
+      // a separate tree. Keep its admitted Worker and stored service pins.
+      if (!database) {
+        eventSource = parent.workerSource;
+        eventPins = parent.pins;
+      }
+      return std::nullopt;
+    }
     ChildAllocation allocation{parent.treeId, invocationId, 0, 0, 0, parent.budget.remaining,
         static_cast<uint16_t>(parent.depth + 1), parent.childDeadline(now, leaseConfig.ttlMs), nullptr, false,
         parent.ingressServerId};
@@ -9684,13 +9694,12 @@ public:
     if (!coworkerd::acceptsForwardedAlarm(request.target.alarmAtUnixMs)) {
       co_return refused(server.refusal("NOT_SUPPORTED", "the threaded durable role only accepts local alarm dispatch", 501));
     }
-    // The sender's tree carries a deadline, not an admitted Worker. Load
-    // the namespace on this owner, even when its tenant is cold.
+    // The owner admits the namespace for either form of forwarded
+    // call, including an actor starting a new tree on a cold node.
     std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
-    if (auto* catalog = server.catalogIngress(); catalog && request.allocation &&
+    if (server.catalogIngress() && (request.allocation || !request.callerObjectId.empty()) &&
         !request.target.isDatabase() && request.target.hops <= MAX_DURABLE_HOPS) {
       KJ_REQUIRE(namespaces != nullptr);
-      auto& caller = *request.allocation;
       auto lookup = co_await namespaces->resolve(request.target.namespaceId);
       if (auto error = std::get_if<coworkerd::catalog::LookupError>(&lookup);
           error && *error != coworkerd::catalog::LookupError::NOT_FOUND)
@@ -9698,7 +9707,7 @@ public:
       if (auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup))
         request.selectedOwner = std::move(*owner);
       if (auto failure = co_await admitOwner(request, placement, deadline)) co_return refused(*failure);
-      if (requestLeaseEnded(caller.requestLease))
+      if (request.allocation && requestLeaseEnded(request.allocation->requestLease))
         co_return refused(server.refusal("LEASE_EXPIRED", "lease expired during object lookup", 410));
     }
     if (request.target.isDatabase() && server.catalogIngress()) {
@@ -11174,7 +11183,7 @@ public:
           // Use the same event the runtime selected for the debit, including
           // a newer request that took over the actor's outstanding work.
           request.allocation = server.allocateActorChild(treeId, parentInvocationId,
-              expiresAtMonotonicMs, request.target.isDatabase());
+              expiresAtMonotonicMs, request.target.isDatabase(), request.eventSource, request.eventPins);
           expiresAtMonotonicMs = request.allocation ? request.allocation->expiresAtMonotonicMs : server.rootDeadline();
         } else {
           auto allocation = server.allocateChild(treeId, parentInvocationId, callSequence, orderSequence,
@@ -11183,13 +11192,12 @@ public:
           allocation.timing = timing;
           request.allocation = std::move(allocation);
         }
-        if (!server.perCallForTest() && (!actor || (request.allocation &&
-            request.allocation->workerSource && !request.target.isDatabase()))) {
-          const auto& allocation = *request.allocation;
+        if (!server.perCallForTest() && (!actor || (request.source() && !request.target.isDatabase()))) {
+          const auto& pins = request.allocation ? request.allocation->pins : request.eventPins;
           const VersionPin caller{workerId, versionId, contentHash, definitionHash};
-          if (!allocation.pins || !(allocation.workerSource
-              ? coworkerd::data::matchesObjectCaller(*allocation.workerSource, *allocation.pins, caller)
-              : server.pinMatches(allocation.pins, caller))) {
+          if (!pins || !(request.source()
+              ? coworkerd::data::matchesObjectCaller(*request.source(), *pins, caller)
+              : server.pinMatches(pins, caller))) {
             auto reason = "Durable Object call: the calling version disagrees with its lease's version pins";
             server.rejectPinMismatch(reason);
             server.observeLocalRefusal(server.refusal("VERSION_PIN_MISMATCH", reason, 409), "durableObject");

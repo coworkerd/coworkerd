@@ -2564,6 +2564,11 @@ static void activeRootTest() {
   auto otherActor = source.loaderPin();
   otherActor.workerId = "red/work";
   KJ_REQUIRE(!matchesObjectCaller(source, *forwarded, otherActor));
+  // An actor event can call another object without inheriting a
+  // request lease. Its loader and its retained tree must still agree.
+  auto eventPins = *forwarded;
+  eventPins.at(stored.workerId).definitionHash[0] ^= 1;
+  KJ_REQUIRE(!matchesObjectCaller(source, eventPins, source.loaderPin()));
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, "red/work", "Count"));
   KJ_REQUIRE(!forwardedRootPins(runtime, owner, stored.workerId, "Other"));
   KJ_REQUIRE(matchesObjectCaller(source, pins, source.loaderPin()));
