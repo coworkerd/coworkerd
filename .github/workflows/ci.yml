@@ -352,6 +352,7 @@ jobs:
     # `Build and unit tests (linux-x86_64)` is the required status check in the main ruleset, and a ruleset reads a
     # skipped check as a pass. A run that another label started skips this job too, so there it has another name:
     # otherwise any label added after a failed run, or on a head that was never checked, would satisfy the ruleset.
+    # GitHub does not evaluate the name of a skipped job, so the list of checks shows the expression itself there.
     name: ${{ (github.event_name != 'pull_request' || github.event.label.name == 'run-ci') && 'Build and unit tests (linux-x86_64)' || 'Not a requested run' }}
     needs: [changes, linux-build, linux-build-and-unit-tests, cluster, docs-checks]
     if: always() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci')
