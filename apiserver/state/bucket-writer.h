@@ -105,6 +105,7 @@ public:
 private:
   template <typename> friend class CredentialRequests;
   template <typename, typename> friend class InventoryRequests;
+  template <typename, typename, typename> friend class MaintenanceDriver;
   const state::Bucket expected;
   const state::MemberFeatures local;
   const Options options;

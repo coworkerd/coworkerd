@@ -242,10 +242,10 @@ private:
   std::unique_ptr<State> state;
 };
 
-// Implemented in tenant-maintenance.c++ (T8M) with its own private state.
-// Neither module needs to link the other in order to test its operations.
 class RevisionPrune;
 
+// Implemented in tenant-maintenance.c++ (T8M) with its own private state.
+// Neither module needs to link the other in order to test its operations.
 class TenantMaintenance {
 public:
   TenantMaintenance(TenantStorage&, TenantMaintenanceStorage&, state::NamespaceStore&,
