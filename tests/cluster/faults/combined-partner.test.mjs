@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 import test from 'node:test';
 import { withBarriers } from './barriers.mjs';
-import { latePartner, requireTenantDeleted } from './combined-partner.mjs';
+import { checkClassDeletion, latePartner, requireHiddenBinding, requireTenantDeleted } from './combined-partner.mjs';
 import { partnerRelay } from './combined-partner-relay.mjs';
 import { deployBook, firstOwner, requireDeleted } from './combined-root.mjs';
 
@@ -150,4 +150,30 @@ test('one non-owner receives both calls while ownership stays on the predicted s
       assert.deepEqual(calls.splice(0), ['POST', 'GET'].map(m => [ingress, m, '/smoke/caller?root']));
     });
   }
+});
+
+test('the binding must disappear on all callers and after a cold ingress restart', () => {
+  const nodes = [node, ...peers];
+  const clean = [peers[0], node, peers[1]].map(peer => ({
+    peer, phase: 'binding', status: 200, present: false, hasGetByName: false,
+  }));
+  clean.push({ ...clean[0], phase: 'fresh-binding' });
+  const check = samples => requireHiddenBinding(samples, nodes, peers[0]);
+  check(clean);
+  assert.throws(() => check(clean.slice(0, -1)));
+  for (const index of [0, 1, 2, 3]) {
+    for (const change of [{ present: true }, { hasGetByName: true }, { status: 503 }]) {
+      assert.throws(() => check(clean.with(index, { ...clean[index], ...change })));
+    }
+  }
+  assert.throws(() => check(clean.with(3, clean[0])));
+  assert.throws(() => check(clean.with(3, { ...clean[3], peer: node })));
+  const missing = { status: 410, code: 'NO_BOOK_BINDING' };
+  const uncertain = { status: 503, code: 'RESULT_UNCERTAIN' };
+  const visible = clean.with(3, { ...clean[3], present: true });
+  checkClassDeletion(missing, clean, nodes, peers[0]);
+  assert.throws(() => checkClassDeletion(uncertain, clean, nodes, peers[0]), /unexpected response/);
+  assert.throws(() => checkClassDeletion(missing, visible, nodes, peers[0]), /fresh one/);
+  assert.throws(() => checkClassDeletion(uncertain, visible, nodes, peers[0]),
+    error => error instanceof AggregateError && error.errors.length === 2);
 });

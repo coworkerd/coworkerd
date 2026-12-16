@@ -65,6 +65,21 @@ export function requireTenantDeleted(outcome) {
   assert.deepEqual(outcome, { status: 404, code: 'ROUTE_NOT_FOUND', dispatched: false, retryable: false });
 }
 
+export function requireHiddenBinding(samples, nodes, ingress) {
+  const expected = [ingress, ...nodes.filter(n => n !== ingress)].map(peer => ({
+    peer, phase: 'binding', status: 200, present: false, hasGetByName: false,
+  }));
+  expected.push({ ...expected[0], phase: 'fresh-binding' });
+  assert.deepEqual(samples, expected, 'the deleted class must be absent on every caller, including a fresh one');
+}
+
+export function checkClassDeletion(refused, samples, nodes, ingress) {
+  const failures = [];
+  try { requireDeleted(refused); } catch (error) { failures.push(error); }
+  try { requireHiddenBinding(samples, nodes, ingress); } catch (error) { failures.push(error); }
+  if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join('\n'));
+}
+
 async function run(cluster, barriers, parser, mode) {
   const wholeTenant = mode === '--tenant';
   const forwarded = wholeTenant || mode === '--forwarded';
@@ -130,8 +145,12 @@ async function run(cluster, barriers, parser, mode) {
     release, { ...book, epoch, peers, wholeTenant });
   barriers.observe(step, evidence);
   console.log('Late partner upload', { refused, ...evidence });
-  if (wholeTenant) requireTenantDeleted(refused);
-  else requireDeleted(refused);
+  if (wholeTenant) return requireTenantDeleted(refused);
+  // Preserve the original client result. A later environment check can
+  // establish absence of the binding but cannot explain an uncertain call.
+  if (!forwarded) return requireDeleted(refused);
+  const samples = await book.inspectBinding();
+  checkClassDeletion(refused, samples, cluster.nodes, ingress);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -79,8 +79,14 @@ node tests/cluster/faults/combined-partner.mjs "$kernel" --tenant
   default run enters at the owner. With `--forwarded` it restarts the
   destination and waits for both peers to see the new epoch. The write
   and read enter at the same non-owner. The destination must start cold
-  and load the tenant. The `--tenant` case uses the same forwarded
-  setup and deletes the entire tenant. It requires the namespace mark
+  and load the tenant. After class deletion the forwarded case keeps
+  the first response and the change in the ingress object log. Once
+  the upload evidence is collected it asks each Worker whether the
+  binding is present, without calling an object. It restarts the
+  ingress and checks the binding again in a cold tenant. The binding
+  must be absent. An empty log sample does not resolve an uncertain
+  response. The `--tenant` case uses the same forwarded setup and
+  deletes the entire tenant. It requires the namespace mark
   followed by the permanent tenant mark before release, withdrawal on
   every node, then a definitive route miss without dispatch or retry.
   All modes require the locator and start at the predicted owner. The

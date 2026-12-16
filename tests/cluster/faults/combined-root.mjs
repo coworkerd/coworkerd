@@ -26,6 +26,9 @@ const source = `
   }
   export default {
     fetch(request, env) {
+      if (new URL(request.url).searchParams.has('binding')) {
+        return Response.json({ present: env.BOOK !== undefined, hasGetByName: typeof env.BOOK?.getByName === 'function' });
+      }
       if (new URL(request.url).searchParams.has('root')) {
         if (env.BOOK === undefined) return Response.json({ code: 'NO_BOOK_BINDING' }, { status: 410 });
         return env.BOOK.getByName('only').fetch(request);
@@ -65,15 +68,50 @@ export async function deployBook(cluster, tenant, barriers, { forwarded = false 
     barriers.clientResult(step, { status: reply.status });
     return reply;
   };
+  const dispatches = async () => {
+    const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', ingress]);
+    return logs.split('\n').filter(line => line.includes('[do] ')).map(line => JSON.parse(line.split('[do] ')[1]));
+  };
   const afterDeletion = async scope => {
+    const before = forwarded && scope === 'class' ? await dispatches() : null;
     const reply = await send('after-deletion');
     const { code, dispatched, retryable } = json(reply, reply.status, 'request after ' + scope + ' deletion');
     const outcome = { status: reply.status, code, dispatched, retryable };
     console.log('Deleted ' + scope + ' response', outcome);
+    if (!before) return outcome;
+    const after = await dispatches();
+    assert.deepEqual(after.slice(0, before.length), before, 'incomplete ingress trace');
+    const records = after.slice(before.length);
+    console.log('Ingress dispatch after class deletion', {
+      before: before.length, additional: records.length,
+      details: records.map(r => ({ sameNode: r.nodeId === ingress, sameClass: r.className === 'Book',
+        sameNamespace: r.namespaceId === namespaceId.slice(0, 12), sameObject: r.objectId === id.slice(0, 12),
+        sameWorker: r.workerId === tenant.name + '/caller', status: r.status, code: r.code, route: r.route,
+        caller: r.caller, peer: Boolean(r.node), invoked: Boolean(r.invocationId), process: Boolean(r.processId),
+        generation: r.processGeneration, shardEpoch: r.shardEpoch, attempt: r.attempt })),
+    });
     return outcome;
   };
   return {
     path, namespaceId, value, node, ingress, id, shard,
+    async inspectBinding() {
+      // After preserving the original read and storage evidence, ask the
+      // Worker only about its environment. Never call the object again.
+      const observations = [];
+      const inspect = async (peer, phase) => {
+        const reply = await request(cluster.urls[peer], '/' + tenant.name + '/caller?binding', { timeout: 20000 });
+        const { present, hasGetByName, code } = json(reply, reply.status, 'inspect class binding');
+        barriers.clientResult(barriers.step(peer, phase, namespaceId, 1), { status: reply.status });
+        const sample = { peer, phase, status: reply.status, present, hasGetByName };
+        observations.push(sample);
+        console.log('Worker environment after deletion', { ...sample, code });
+      };
+      for (const peer of [ingress, ...cluster.nodes.filter(n => n !== ingress)]) await inspect(peer, 'binding');
+      const cold = await restartCold(cluster, barriers, [tenant.name], ingress);
+      console.log('New caller with cold tenant', { ingress, epoch: cold.membership.epoch });
+      await inspect(ingress, 'fresh-binding');
+      return observations;
+    },
     async write(due = null) {
       const reply = await send('write', { method: 'POST', body: { value, due } });
       const row = json(reply, 200, 'confirmed root write');
