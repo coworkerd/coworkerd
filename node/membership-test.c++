@@ -1309,7 +1309,35 @@ void testGenerationWait() {
   membership->stop().wait(io.waitScope);
 }
 
+void testRouteRefresh() {
+  auto io = kj::setupAsyncIo();
+  auto headers = kj::HttpHeaderTable::Builder().build();
+  MockS3 store(io, *headers);
+  auto config = testMembershipConfig("127.0.0.1:19901");
+  config.listIntervalMs = 10000;
+  auto membership = newMembership(config, "node-1", config.advertisedAddress, {},
+      io.provider->getNetwork(), io.provider->getTimer(), *headers, store.storeConfig());
+  membership->start().wait(io.waitScope);
+  auto running = membership->run();
+  auto peer = generationPeer(INTER_NODE_GENERATION);
+  auto before = membership->view().lists;
+  bool published = false;
+  membership->onMembers([&] { published = membership->view().members.contains(peer.nodeId); });
+  KJ_REQUIRE(!published);
+  store.put(memberHeartbeatKey(peer.nodeId, peer.epoch), memberRecordJson(peer));
+  auto first = membership->refreshMembers();
+  auto second = membership->refreshMembers();
+  io.provider->getTimer().timeoutAfter(2 * kj::SECONDS, kj::mv(first)).wait(io.waitScope);
+  second.wait(io.waitScope);
+  KJ_REQUIRE(published && membership->view().lists == before + 1);
+  const auto& entry = membership->view().members.at(peer.nodeId);
+  KJ_REQUIRE(entry.epoch == std::to_string(peer.epoch) && entry.address == peer.address);
+  membership->onMembers({});
+  membership->stop().wait(io.waitScope);
+}
+
 void testGenerationLate() {
+  testRouteRefresh();
   auto io = kj::setupAsyncIo();
   auto headers = kj::HttpHeaderTable::Builder().build();
   MockS3 store(io, *headers);

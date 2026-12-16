@@ -299,6 +299,16 @@ private:
     }
     auto ordered = co_await members->read(shard);
     KJ_REQUIRE(live() && !ordered.empty() && ordered.size() <= UINT32_MAX);
+    // Placement uses the complete bucket view. If an address or peer
+    // registration lags it, refresh through the normal membership reader
+    // once. Never trim the proposed partner list to the address cache.
+    if (inputs.refreshMembers && std::any_of(ordered.begin(), ordered.end(), [&](const data::Member& m) {
+      auto it = view.members.find(m.nodeId);
+      return it == view.members.end() || it->second.epoch != std::to_string(m.nodeEpoch);
+    })) {
+      co_await inputs.refreshMembers();
+      KJ_REQUIRE(live() && grant->live(), "expired during member refresh");
+    }
     bool retry = latest && !released && latest->owner == self;
     bool restart = false;
     std::optional<state::NodeRegistration> originalOwner;

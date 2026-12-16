@@ -15577,7 +15577,8 @@ int run(Launch launch) {
     auto finishTimeout = server.placementConfig().durableLog.confirmTimeoutMs * kj::MILLISECONDS;
     durableChannel = coworkerd::data::bindWriterChannels(shards, logPort, alarmSchedule,
         binding->checked(), deployment->catalog(), {*io.lowLevelProvider, *scratch},
-        revocations, {finishTimeout, {}, {}, admission->directory, departure});
+        revocations, {finishTimeout, {}, {}, admission->directory, departure,
+            [&membership] { return membership->refreshMembers(); }});
   }
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
