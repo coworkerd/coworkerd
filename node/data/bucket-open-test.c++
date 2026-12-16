@@ -104,7 +104,7 @@ void listing(kj::WaitScope& wait) {
   BucketOpenStore<Store, TestListingProgress> open(store, local, root, term, expected, {}, holder);
   auto prefix = databasePrefix(root);
   auto name = key(FileKey{root, first});
-  auto invalid = prefix + "cut/0000000000000001-00000001-0000000000000008-00000001-0000000000000007";
+  auto invalid = prefix + "cut-0000000000000001-00000001-0000000000000008-00000001-0000000000000007";
   store.page.objects = {{invalid}, {prefix + "future/file"}};
   store.page.nextToken = "next";
   auto empty = open.list(root, "").wait(wait);
