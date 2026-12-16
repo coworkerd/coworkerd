@@ -2628,16 +2628,28 @@ void nodePortTest(std::string_view mode) {
     std::cout << expected.clusterId << std::endl;
   }
   PeerAuth auth(remote ? PeerAuthConfig{"peer.json", 30000} : PeerAuthConfig{}, "owner", timer);
+  struct Live {
+    DataHooks& hooks;
+    kj::Promise<void> checkMarker() { return hooks.checkMarker(); }
+    catalog::NamespaceDispatch& dispatch() { return hooks.dispatch; }
+    catalog::TenantAccess& tenants() { return hooks.tenants; }
+    std::optional<state::MemberFeatures> admittedNode(const state::NodeRegistration& member) {
+      return hooks.lookup ? hooks.lookup(member) : std::nullopt;
+    }
+  } live{hooks};
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
       config, timer, membership, lease, DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
-  bindDataHooks(shards, port, alarms, hooks);
+  std::optional<ProcessPool::DurableChannel> channel;
+  if (mode == "data-port-log") {
+    channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, registry, *hooks.routes);
+  } else {
+    bindDataHooks(shards, port, alarms, hooks);
+  }
   KJ_REQUIRE(kj::runCatchingExceptions([&] { bindDataHooks(shards, port, alarms, hooks); }) != kj::none);
   auto next = kj::newPromiseAndFulfiller<void>();
   port.listen({.epochWritten = [&](uint64_t n) { if (n == 2) next.fulfiller->fulfill(); }});
   refused(shards.dataGrant(scope), wait);
-  std::optional<ProcessPool::DurableChannel> channel;
-  if (mode == "data-port-log") channel = writerChannels(port);
   port.start(1).wait(wait);
   if (!bucket) processRegistration(port, io);
   KJ_REQUIRE(reads == 2 && std::filesystem::is_directory(std::filesystem::path(root) / "partner-records"));

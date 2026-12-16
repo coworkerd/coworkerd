@@ -1,5 +1,6 @@
 #pragma once
 
+#include "shard-routes.h"
 #include "../durable-log-port.h"
 #include "../process-pool.h"
 
@@ -16,6 +17,22 @@ inline ProcessPool::DurableChannel writerChannels(DurableLogPort& port) {
       port.writerStarted(channel, generation, pid, kj::mv(fd));
     }
   };
+}
+
+// Called on CONTROL after catalog startup and before starting the
+// log or spawning a durable process. The catalog and scratch pool
+// outlive the port. Use the same catalog for each fresh marker check,
+// namespace resolution and admitted member lookup.
+template <typename LiveCatalog>
+ProcessPool::DurableChannel bindWriterChannels(DurableShards& shards, DurableLogPort& port,
+    AlarmSchedule& alarms, state::Bucket expected, LiveCatalog& catalog, NodeRecovery recovery,
+    std::shared_ptr<NamespaceRevocations> revocations, RouteInputs routes) {
+  KJ_REQUIRE(bool(revocations), "missing catalog deletion notifications");
+  bindDataHooks(shards, port, alarms, {std::move(expected),
+      [&catalog] { return catalog.checkMarker(); }, catalog.dispatch(), catalog.tenants(), recovery,
+      [&catalog](const state::NodeRegistration& member) { return catalog.admittedNode(member); },
+      std::move(revocations), std::make_shared<const RouteInputs>(std::move(routes))});
+  return writerChannels(port);
 }
 
 }  // namespace coworkerd::data
