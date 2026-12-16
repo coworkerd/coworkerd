@@ -5202,6 +5202,37 @@ void restartDuringSecondTrim(kj::WaitScope& wait) {
   KJ_REQUIRE(io.durable.empty() && io.streams.front().uploadedThrough == 2);
 }
 
+// The trim has removed the frames, but its reply never reaches the publisher.
+// The first finish after restart must still report this self-upload (§6.3).
+void restartAfterLostTrimReply(kj::WaitScope& wait) {
+  Fake io;
+  Record first{1};
+  const FileKey key{db, {File::SMALL_LOG, 1, 1, old}};
+  {
+    PartnerLog log("peer", io, 30000, io.limit, io);
+    confirmed(first.send(log).wait(wait), 1);
+    io.trimReply.hold = true;
+    auto finish = log.finish(shard, old, successor, {}, 1);
+    // Drive the trim without requiring finish to wait for local bookkeeping.
+    (void)finish.poll(wait);
+    KJ_REQUIRE(io.trimReply.waiting.size() == 1 && io.trimReply.waiting.front()->isWaiting());
+    KJ_REQUIRE(io.fenced(shard, old) && io.trims == 1 && io.durable.empty());
+    KJ_REQUIRE(io.bucket.size() == 1 && io.bucket.front().first == key && io.attempts.size() == 1);
+  }
+  KJ_REQUIRE(!io.trimReply.waiting.front()->isWaiting());
+  io.trimReply = {};
+
+  PartnerLog restarted("peer", io, 30000, io.limit, io);
+  auto row = io.lookup({db, shard.number, old, 1});
+  KJ_REQUIRE(row.has_value() && row->durable.through == 1 && row->uploadedThrough == 1 &&
+      row->uploadedChecksum == first.post && row->uploadedPageSize == pageSize &&
+      !row->notifiedThrough && !row->firstRetained && !row->lastRetained);
+  auto page = restarted.finish(shard, old, successor, {}, 1).wait(wait);
+  KJ_REQUIRE(page.nodeId == "peer" && page.shard == shard && page.term == old &&
+      page.databases == std::vector<Database>{db} && page.next.empty());
+  KJ_REQUIRE(io.attempts.size() == 1, "repeated PUT after durable trim");
+}
+
 // Frames of one commit with pages of any size. The last frame commits.
 std::string pagesOf(uint32_t size, std::initializer_list<uint32_t> numbers, uint32_t count) {
   std::string bytes;
@@ -6419,6 +6450,7 @@ int main() {
   facetSchedules(wait);
   scanSchedules(wait);
   restartDuringSecondTrim(wait);
+  restartAfterLostTrimReply(wait);
   deletedFacetOnFinish(wait);
   deletedFacetOnSilence(wait);
   deletedFacetReadFails(wait);
