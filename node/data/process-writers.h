@@ -16,6 +16,10 @@ struct WriterRoute {
   bool operator==(const WriterRoute&) const = default;
 };
 
+// After process exit, the one skipped reply can settle its original
+// ticket without opening the files. Other uncertain writes stay charged.
+kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
+
 class ProcessWriters {
 public:
   ProcessWriters(uint32_t pid, uint64_t generation);

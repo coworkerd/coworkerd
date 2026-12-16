@@ -115,7 +115,7 @@ struct WriterHost::Writer final: OwnerIO {
   std::shared_ptr<DurableLog::SocketTransitions> sockets;
   bool installing = true, draining = false;
   std::optional<uint64_t> retired;
-  std::optional<FileKey> published;
+  std::unique_ptr<PublicationReceipts> receipts;
 
   Writer(WriterHost& host, Opening input): host(host), opening(std::move(input)) {
     auto& first = *opening;
@@ -218,35 +218,9 @@ struct WriterHost::Writer final: OwnerIO {
     KJ_REQUIRE(leased() && answer, "expired owner file response");
     job->verify(*answer);
     if (auto coverage = std::get_if<OwnerCoverage>(&job->action))
-      published = coverage->accepted;
+      receipts->published(*coverage, answer->evidence);
   }
 
-  // Never wait for a cache hint on a commit or a physical RECORD.
-  // Only an idle, fully drained writer with no live child can promote
-  // its last synced cursor. A missing hint costs a replay on restart.
-  kj::Promise<void> rememberPublished() {
-    const auto& end = stream->sizes().current();
-    if (!published || !checkpoint->recorded || checkpoint->saving ||
-        published->database != end.database || published->file.term != end.term ||
-        published->file.kind != File::SMALL_LOG || published->file.end != end.through) co_return;
-    auto& cursor = *checkpoint->recorded;
-    if (cursor.tip.through != end.through || cursor.tip.pageSize != end.pageSize ||
-        cursor.checksum != stream->checksumAt(end.through)) co_return;
-    auto name = key(*published);
-    // This is an exact lookup. Any longer key sorts after this name.
-    auto page = co_await objects().listPage(name, 1);
-    if (!leased() || page.objects.empty() || page.objects.front().key != name) co_return;
-    auto& item = page.objects.front();
-    if (!item.size || item.etag.empty()) co_return;
-    auto& start = opening->start;
-    auto attempt = std::make_shared<const Database>(end.database);
-    ReplayJob job{end.database, end.term, start.local, start.epoch, attempt};
-    LocalCheckpoint mark{{end.term, end.through, cursor.checksum},
-        VerifiedEndpoint{*published, std::move(item.etag), item.size, cursor.checksum, end.pageSize, end.pageCount}};
-    job.position = CachedPosition{start.expected, start.local, end.term, std::move(mark)};
-    job.publishedCursor = cursor;
-    co_await host.log.stageDatabase(std::make_shared<const ReplayJob>(std::move(job)));
-  }
   kj::Promise<void> ensureHint(AlarmHint hint) {
     auto store = makeHintStore(objects(), state::formatOnlyBody(opening->start.expected.format),
         [this] { return leased(); }, opening->space.shards, opening->revocations);
@@ -284,6 +258,10 @@ struct WriterHost::Writer final: OwnerIO {
   kj::Promise<void> prepare() {
     auto& first = *opening;
     auto& policy = first.process.policy;
+    receipts = std::make_unique<PublicationReceipts>(first.image->history, first.term(),
+        first.start.expected, first.start.local, first.start.epoch, [this] { return leased(); },
+        [this](std::string name) { return objects().listPage(std::move(name), 1); },
+        [this](auto job) { return host.log.stageDatabase(std::move(job), opening); });
     PublicationHooks hooks;
     hooks.latest = [this](Term term) -> kj::Promise<bool> {
       KJ_REQUIRE(term == opening->term() && leased());
@@ -319,12 +297,16 @@ struct WriterHost::Writer final: OwnerIO {
       return &history == &stream->sizes() && &log == &stream->owner();
     };
     result.checksumAt = [this](uint64_t through) { return stream->checksumAt(through); };
-    result.recordCursor = [this, delivered = result.delivered, current = result.writerCurrent](WalCursor cursor) {
+    result.recordCursor = [this, delivered = result.delivered, current = result.writerCurrent](WalCursor cursor)
+        -> kj::Promise<void> {
       auto& start = opening->start;
       ReplayJob job{opening->db(), opening->term(), start.local, start.epoch, {}};
       job.position = CachedPosition{start.expected, start.local, opening->term()};
-      return recordWal(checkpoint, delivered, current, std::move(job),
+      co_await recordWal(checkpoint, delivered, current, std::move(job),
           [this](auto work) { return host.log.stageDatabase(std::move(work)); }, std::move(cursor));
+      auto& end = stream->sizes().current();
+      receipts->recorded(*checkpoint->recorded, {{end.database, end.term, end.through,
+          end.pageSize, end.pageCount}, stream->checksumAt(end.through)});
     };
     return result;
   }
@@ -558,21 +540,20 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   auto key = databasePrefix(expected->db());
   auto& writer = *streams.at(key);
   KJ_REQUIRE(writer.opening == expected && !writer.installing && !writer.draining &&
-      writer.child.expired() && !writer.requests && writer.leased(), "owner still bound or unavailable");
+      writer.child.expired() && !writer.requests && writer.relays.use_count() == 1 &&
+      writer.leased(), "owner still bound or unavailable");
   if (writer.retired) co_return *writer.retired;
   writer.draining = true;
   KJ_DEFER(writer.draining = false);
   writer.stream->stop();
-  KJ_REQUIRE(writer.writes->empty() && !writer.writes->fenced(),
-      "writer needs exclusive reconciliation");
+  co_await settleWriterExit(*writer.writes, writer.skippedGrant, [&] {
+    return writer.opening == expected && writer.leased() && writer.child.expired() &&
+        !writer.requests && !writer.checkpoint->saving;
+  });
+  KJ_REQUIRE(writer.leased() && !writer.checkpoint->saving, "expired writer settlement");
   co_await writer.stream->drain();
   KJ_REQUIRE(writer.leased() && writer.stream->owner().drained());
-  try {
-    co_await writer.rememberPublished();
-  } catch (const kj::Exception&) {
-    // No authority, publication or upload credit depends on a cache hit.
-    KJ_LOG(WARNING, "skipping cache receipt after owner drain");
-  }
+  co_await writer.receipts->drain();
   KJ_REQUIRE(writer.leased(), "owner lost during drain");
   auto through = writer.stream->sizes().current().through;
   growth.evictDatabase(expected->db());
@@ -585,28 +566,40 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
 // refer to the slot. Validate every old writer before detaching any.
 // Confirmed, unuploaded records stay charged on the shared node account.
 // OwnerRestart will read the journal again and prove coverage before OPEN.
-void WriterHost::settlePrevious(const TermRecord& previous) {
-  for (auto& [_, slot]: streams) {
-    auto& writer = *slot;
+kj::Promise<void> WriterHost::settlePrevious(std::shared_ptr<const TermRecord> previous,
+    std::function<bool()> current) {
+  auto unused = [&](const Writer& writer) {
     auto& input = *writer.opening;
-    if (input.winner.shard != previous.shard) continue;
-    KJ_REQUIRE(input.winner == previous && !input.start.current() && input.owner.expired() &&
-        input.admission.expired() && !writer.installing && !writer.draining &&
-        writer.child.expired() && !writer.requests && writer.relays.use_count() == 1,
-        "previous writer still in use");
-    KJ_REQUIRE(writer.writes->empty() && !writer.writes->fenced() && !writer.checkpoint->saving &&
-        !writer.stream->sizes().writesPending() && !writer.stream->owner().pending().count,
-        "previous writer needs exclusive reconciliation");
+    return current() && input.winner == *previous && !input.start.current() && input.owner.expired() &&
+        input.admission.expired() && !writer.installing && writer.child.expired() && !writer.requests &&
+        writer.relays.use_count() == 1 && !writer.checkpoint->saving;
+  };
+  // Pin the entire set before the first wait. A cancelled attempt can
+  // retry a settled prefix, but must never erase a later registration.
+  std::vector<Writer*> previousWriters;
+  for (auto& [_, slot]: streams) {
+    if (slot->opening->winner.shard != previous->shard) continue;
+    KJ_REQUIRE(!slot->draining && unused(*slot), "previous writer still in use");
+    previousWriters.push_back(slot.get());
   }
-  for (auto it = streams.begin(); it != streams.end();) {
-    auto& writer = *it->second;
-    if (writer.opening->winner != previous) {
-      ++it;
-      continue;
+  {
+    for (auto* writer: previousWriters) writer->draining = true;
+    KJ_DEFER(for (auto* writer: previousWriters) writer->draining = false);
+    for (auto* writer: previousWriters) {
+      writer->stream->stop();
+      co_await settleWriterExit(*writer->writes, writer->skippedGrant, [&, writer] { return unused(*writer); });
+      co_await writer->receipts->drain();
     }
-    writer.stream->stop();
-    if (!writer.retired) growth.evictDatabase(writer.opening->db());
-    it = streams.erase(it);
+    KJ_REQUIRE(current(), "previous writer settlement expired");
+    for (auto* writer: previousWriters) {
+      KJ_REQUIRE(unused(*writer) && writer->writes->drainable() && !writer->stream->sizes().writesPending() &&
+          !writer->stream->owner().pending().count, "previous writer needs exclusive reconciliation");
+    }
+  }
+  for (auto* writer: previousWriters) {
+    auto& db = writer->opening->db();
+    if (!writer->retired) growth.evictDatabase(db);
+    streams.erase(databasePrefix(db));
   }
 }
 
@@ -615,7 +608,8 @@ void WriterHost::settlePrevious(const TermRecord& previous) {
 // its entry. An unanswered drain can be asked again.
 void WriterHost::forget(Opening expected) {
   auto it = streams.find(databasePrefix(expected->db()));
-  if (it == streams.end() || it->second->opening != expected || it->second->installing) return;
+  if (it == streams.end() || it->second->opening != expected || it->second->installing ||
+      it->second->draining) return;
   if (!it->second->retired) {
     KJ_REQUIRE(expected->owner.expired() && !expected->served->load(), "lost live writer registration");
     if (auto child = it->second->child.lock(); child && child->connection)
@@ -649,11 +643,13 @@ kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) co
   SessionStart start{node->peers.bucket(), local, node->peers.ticket(local)};
   co_await port.end.ask<void>(port.shared.toLog, [](DurableLogPort::LogSide& side,
       SessionStart start, std::shared_ptr<const TermRecord> previous) {
-    KJ_REQUIRE(side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
-        !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
-        side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers,
-        "expired owner settlement");
-    side.writers->settlePrevious(*previous);
+    auto current = [&side, start] {
+      return side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
+          !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
+          side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers;
+    };
+    KJ_REQUIRE(current(), "expired owner settlement");
+    return side.writers->settlePrevious(std::move(previous), std::move(current));
   }, start, prior);
   KJ_REQUIRE(current() && start.current() && node->priorWriters.at(key) == prior,
       "obsolete owner settlement");

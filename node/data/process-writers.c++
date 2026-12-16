@@ -472,6 +472,24 @@ void ProcessWriters::reportExit() {
   }
 }
 
+kj::Promise<void> settleWriterExit(OwnerWrites& writes, WriteCheck skipped, std::function<bool()> exclusive) {
+  KJ_REQUIRE(exclusive(), "writer still in use");
+  if (auto check = writes.interrupted()) {
+    // No inference from an empty socket, a failed write or a missing
+    // settlement. These need an independent, exclusive image inspection.
+    KJ_REQUIRE(skipped == check && check->disconnectedAfterGrant, "writer needs exclusive image recovery");
+    WriterRestart restart;
+    restart.exit = [skipped](WriteCheck original) -> kj::Promise<WriterExit> {
+      KJ_REQUIRE(original == skipped);
+      return WriterExit{original, skipped->offer.attempt};
+    };
+    restart.current = [&](const WriteCheck& original) { return original == skipped && exclusive(); };
+    auto result = co_await reconcileWriterAdmission(writes, check, std::move(restart));
+    KJ_REQUIRE(result == WriterRecovery::Outcome::EXCLUDED);
+  }
+  KJ_REQUIRE(exclusive() && writes.drainable(), "writer still has unsettled records");
+}
+
 void ProcessWriters::drain(std::function<void()> closed) {
   if (!running) return;
   KJ_REQUIRE(!running->draining);

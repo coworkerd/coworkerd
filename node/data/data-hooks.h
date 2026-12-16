@@ -1,6 +1,7 @@
 #pragma once
 
 #include "control-peers.h"
+#include "retirement-view.h"
 
 #include <set>
 
@@ -76,6 +77,7 @@ struct NodeControl {
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<const TermRecord>> priorWriters = {};
   // A cold sibling lookup never walks another object's inventory.
   std::set<std::string> pendingSizes = {};
+  RetirementView retirements = {};
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();

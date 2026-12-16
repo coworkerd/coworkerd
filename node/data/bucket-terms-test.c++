@@ -153,6 +153,9 @@ struct Store {
     }
     return page;
   }
+  RetirementView retirements;
+  std::function<kj::Promise<bool>(std::string)> retired =
+      [](std::string id) -> kj::Promise<bool> { return id == "retired"; };
   std::function<kj::Promise<void>()> marker = [] { return kj::READY_NOW; };
   std::function<kj::Promise<void>(const TermRecord&)> afterCreate;
   std::function<kj::Promise<bool>(TermChecks::Attempt)> grant =
@@ -163,7 +166,7 @@ struct Store {
       [this] { return live; },
       [this]() -> kj::Promise<void> { ++markers; return marker(); },
       [this]() -> kj::Promise<bool> { ++checks; duringCheck(); return active; },
-      [](std::string node) -> kj::Promise<bool> { return node == "retired"; },
+      [this](std::string id) { return retired(std::move(id)); },
       [this]() -> kj::Promise<std::vector<Member>> {
         ++membershipReads;
         if (incomplete) failStorage("unfinished member list");
@@ -177,6 +180,7 @@ struct Store {
       [this](AlarmLocator locator) { return confirm(std::move(locator)); },
       [this] { return queued(); }, grant, afterCreate
     };
+    hooks.retirements = retirements;
     if (switching) hooks = switching->bind(std::move(hooks));
     return BucketTerms<Store, Codec, TestListingProgress>(*this, std::move(codec), shard, owner, std::move(hooks));
   }
@@ -1357,6 +1361,81 @@ void processTransport() {
   expect(WIFEXITED(status) && WEXITSTATUS(status) == 0, "partner process failed");
 }
 
+// One successor, two attempts. The first has A and B. While the
+// locator is pending another handle learns that A permanently retired.
+// With three original partners and two confirmations B alone cannot open.
+void retirementBeforeOpen(kj::WaitScope& wait) {
+  struct Answers final: TermPartners {
+    bool retry = false;
+    kj::Promise<void> finish(TermRecord, TermRecord, DatabaseSink, Answer answer) override {
+      answer("a", true);
+      answer("b", true);
+      if (retry) answer("c", true);
+      return kj::READY_NOW;
+    }
+  };
+  for (std::optional<Start> concurrent: std::array{std::optional<Start>{},
+           std::optional{Start::OPEN}, std::optional{Start::VOID}}) {
+    Store store;
+    store.current = {self};
+    store.listed = 1;
+    TermRecord old{shard, 1, {"previous", 8}, "previous", std::string(32, 'd'), "first", 10,
+        {}, 0, {"a", "b", "c"}, 2};
+    TermRecord next{shard, 2, self, "instance", std::string(32, 'e'), "takeover", 12, old.owner, 1, {}, 0};
+    TermCodecs codec{37};
+    store.bucket[name(1)] = codec.encodeTerm(old);
+    store.bucket[name(1, EpochKey::START)] = codec.encodeStart(Start::OPEN);
+    store.onWrite = [&]() -> kj::Promise<void> { store.listed = 2; return kj::READY_NOW; };
+    auto key = name(2, EpochKey::START);
+    auto locator = kj::newPromiseAndFulfiller<void>();
+    unsigned locators = 0;
+    store.confirm = [&](AlarmLocator clue) -> kj::Promise<AlarmLocator> {
+      if (!locators++) co_await locator.promise;
+      co_return clue;
+    };
+    auto terms = store.terms(codec);
+    Answers answers;
+    auto pending = takeOver(terms, answers, next, store.current, {});
+    expect(!pending.poll(wait) && locators == 1 && !store.bucket.contains(key), "missed locator wait");
+
+    auto late = kj::newPromiseAndFulfiller<void>();
+    bool delayed = true;
+    store.retired = [&](std::string id) -> kj::Promise<bool> {
+      if (std::exchange(delayed, false)) {
+        co_await late.promise;
+        co_return false;
+      }
+      co_return id == "a";
+    };
+    auto stale = terms.declaredLost("a");
+    expect(!stale.poll(wait), "missed late absence");
+    auto other = store.terms(codec);
+    expect(other.declaredLost("a").wait(wait) && terms.retirementSeen("a"), "retirement not shared");
+    late.fulfiller->fulfill();
+    expect(stale.wait(wait) && terms.retirementSeen("a"), "late absence undid retirement");
+    if (concurrent) store.bucket[key] = codec.encodeStart(*concurrent);
+    locator.fulfiller->fulfill();
+    auto result = pending.wait(wait);
+    auto openWrites = [&] {
+      return std::ranges::count(store.attempts, std::pair{key, codec.encodeStart(Start::OPEN)});
+    };
+    expect(!openWrites(), "sent OPEN with a retired answer");
+    if (concurrent) {
+      expect(result.status == (*concurrent == Start::OPEN ? Takeover::OPEN : Takeover::SUPERSEDED),
+          "ignored decided start at veto");
+      continue;
+    }
+    expect(result.status == Takeover::WAITING && result.received == 1 && result.required == 2 &&
+        result.retiredPartners.contains("a") && result.waitingFor == std::vector<std::string>{"c"} &&
+        !store.bucket.contains(key), "incorrect wait after retirement");
+    answers.retry = true;
+    auto resumed = takeOver(other, answers, next, store.current, {}).wait(wait);
+    expect(resumed.status == Takeover::OPEN && resumed.received == 2 && resumed.required == 2 &&
+        openWrites() == 1 && store.bucket.at(key) == codec.encodeStart(Start::OPEN),
+        "failed to open on B and C");
+  }
+}
+
 void finishBeforeOpen(kj::WaitScope& wait) {
   Store store;
   store.current = {self};
@@ -1698,7 +1777,7 @@ void restartBeforeOpen(kj::WaitScope& wait, bool stale) {
     co_await gate.promise;
     co_return clue;
   };
-  auto finish = [&]() -> kj::Promise<Start> {
+  auto finish = [&]() -> kj::Promise<std::optional<Start>> {
     for (const auto& id: first.partners) {
       auto disk = reopen(id);
       co_await checkHolder(*disk, first, facet, store);
@@ -1799,12 +1878,14 @@ void locatorRaces(kj::WaitScope& wait) {
       co_return clue;
     };
     expect(terms.createTerm(proposal(), original, {}).wait(wait) == Creation::MATCH, "missing claim");
-    auto pending = terms.createStart(shard, 9, Start::OPEN);
-    expect(!pending.poll(wait) && proofs == 1, "no pending locator");
+    unsigned checks = 0;
+    auto pending = terms.createStart(shard, 9, Start::OPEN, [&] { ++checks; return false; });
+    expect(!pending.poll(wait) && proofs == 1 && !checks, "no pending locator");
     expect(terms.createStart(shard, 9, Start::VOID).wait(wait) == Start::VOID && proofs == 1,
         "VOID waited for a locator");
     gate.fulfiller->fulfill();
-    expect(pending.wait(wait) == Start::VOID && proofs == 1, "lost competing VOID");
+    expect(pending.wait(wait) == Start::VOID && proofs == 1 && checks == (failed ? 0u : 1u) &&
+        store.writes == 2, "lost competing VOID");
   }
 
   Store store;
@@ -2049,6 +2130,16 @@ void watchedCreate(kj::WaitScope& wait) {
 }
 
 void fenced(kj::WaitScope& wait) {
+  {
+    Store store;
+    store.retired = [](std::string) -> kj::Promise<bool> { return true; };
+    auto first = store.terms();
+    auto second = store.terms();
+    expect(first.declaredLost("peer").wait(wait) &&
+        !second.membershipCurrent(shard, original).wait(wait), "retired partner in a fresh view");
+    rejected(second.declaredLost(self.nodeId), wait);
+    expect(first.fenced(proposal()) && store.terms().fenced(proposal()), "retired owner remained live");
+  }
   Store store;
   auto terms = store.terms();
   auto record = proposal();
@@ -2094,6 +2185,7 @@ int main() {
   finishAuthority(wait);
   interruptedFinish(wait);
   finishBeforeOpen(wait);
+  retirementBeforeOpen(wait);
   markerBeforeTerm(wait);
   locatorRaces(wait);
   restartBeforeOpen(wait, true);

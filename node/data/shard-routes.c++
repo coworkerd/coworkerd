@@ -179,7 +179,7 @@ private:
             -> kj::Promise<std::vector<data::RestartMark>> {
       if (observe) co_await observe(listing);
       co_return data::readRestartMarks(listing);
-    }, instance);
+    }, instance, control->retirements);
     data::NodeClaim claim{control->revocations,
         [this, key, live, self, instance](const data::TermRecord& candidate) {
       auto fence = service.ownerFenceThrough.find(key);

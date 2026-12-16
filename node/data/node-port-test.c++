@@ -343,8 +343,13 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   });
   NodeClaim claim{registry, [&](const TermRecord& record) { return record.instance != old.instance; }};
   unsigned dispatches = 0, created = 0, observed = 0;
+  Hold queued;
   claim.waitToDispatch = [&]() -> kj::Promise<void> {
     if (++dispatches == 1) co_await join("later");
+    if (dispatches == 3) {
+      queued.entered.fulfiller->fulfill();
+      co_await kj::mv(queued.gate.promise);
+    }
   };
   std::optional<std::string> inFlight;
   claim.sending = [&](const TermRecord& winner, bool sending) {
@@ -444,10 +449,23 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   refused(binding->change(), wait);
   KJ_REQUIRE(inFlight == encodeTerm(*second, format) && dispatches == 2 && !created &&
       terms.latest(scope).wait(wait) == old && !initial.writerCurrent());
+  // Losing the first reply and refusing its queued retry are different
+  // outcomes. Even if the partner goes away while queued, a fresh nonce
+  // cannot take the place of the unresolved conditional create.
+  auto queuedRetry = binding->change().fork();
+  queued.entered.promise.exclusiveJoin(queuedRetry.addBranch().then([](Takeover) {
+    KJ_FAIL_REQUIRE("replayed without waiting for dispatch");
+  })).wait(wait);
   links.connection({self, {"peer", 1}, 1, false});
+  queued.gate.fulfiller->reject(KJ_EXCEPTION(OVERLOADED, "retry withdrawn before dispatch"));
+  auto error = kj::runCatchingExceptions([&] { queuedRetry.addBranch().wait(wait); });
+  KJ_REQUIRE(KJ_ASSERT_NONNULL(error).getType() == kj::Exception::Type::OVERLOADED &&
+      dispatches == 3 && !created && !observed && terms.latest(scope).wait(wait) == old &&
+      terms.fenced(old) && !initial.writerCurrent() && binding->active(),
+      "queued refusal resolved the original partner change");
   KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
   refused(binding->change(), wait);
-  KJ_REQUIRE(dispatches == 3 && created == 1 && !observed && terms.latest(scope).wait(wait) == second &&
+  KJ_REQUIRE(dispatches == 4 && created == 1 && !observed && terms.latest(scope).wait(wait) == second &&
       !terms.start(scope, 2).wait(wait) && !initial.writerCurrent());
   shortfall = binding->reportFor(db);
   KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::OPENING);
@@ -459,8 +477,8 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(binding->active() && !initial.writerCurrent() && initial.holder->owns(db, prior));
   locator.gate.fulfiller->fulfill();
   auto result = attempt.addBranch().wait(wait);
-  KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 3 &&
-      worker.stops == 1 && worker.uploads == 5 && created == 1 && observed == 1);
+  KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 4 &&
+      worker.stops == 1 && worker.uploads == 6 && created == 1 && observed == 1);
   // No refresh, I/O or connection event between adoption and this
   // inspection. The new binding must replay the complete four-member
   // view, even though its accepted proposal predates the last join.
@@ -832,7 +850,7 @@ kj::Promise<void> pumpWriter(ProcessWriters& process, kj::AsyncIoStream& socket)
 }
 
 // A real LOG process channel, with the socket peer under fixture control.
-// No request is sent to the kernel. An empty root still owns a served slot.
+// An empty root still owns a served slot and can hold a precommit ticket.
 struct EmptyWriter {
   kj::AsyncIoContext& io;
   DurableLogPort& port;
@@ -854,6 +872,37 @@ struct EmptyWriter {
     peer->read(kj::arrayPtr(reply, sizeof(reply)).asBytes()).wait(io.waitScope);
     KJ_REQUIRE(std::string_view(reply, sizeof(reply)) ==
         little(13, 4) + little(5, 1) + little(4, 4) + little(generation, 8));
+  }
+
+  // Finish the empty open. Stop reading before the ATTACH reply, leaving
+  // the next PROPOSE in the exit tail or behind a broken return channel.
+  // Neither order can start the socket write for that grant.
+  void skipGrant() {
+    auto text = [](std::string_view v) { return little(v.size(), 2) + std::string(v); };
+    auto frame = [](std::string v) { return little(v.size(), 4) + v; };
+    auto write = [&](std::string bytes) {
+      peer->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes()).wait(io.waitScope);
+    };
+    auto action = [&](uint8_t n, std::string payload) {
+      return frame(little(12, 1) + little(n, 8) + little(1, 8) + little(n, 1) + payload);
+    };
+    auto ref = makeRootStorageRef(root.namespaceId, root.objectId, root.dataEpoch);
+    auto name = durableHostName(root.namespaceId, root.objectId, root.dataEpoch);
+    auto storage = text(ref.storageId) + little(0, 8) + text("");
+    write(action(1, text(name) + text(ref.uniqueKey) + storage));
+    char selected[4 + 19 + 176];
+    peer->read(kj::arrayPtr(selected, sizeof(selected)).asBytes()).wait(io.waitScope);
+    KJ_REQUIRE(!selected[4 + 18]);
+    auto page = std::string(selected + 4 + 19 + 128 + 4 + 16, 4);
+    write(action(3, {}) + frame(little(3, 1) + little(1, 8) + text(name + "/0") +
+        text(name) + storage + std::string(44, 0)));
+    char replies[4 + 19 + 4 + 10];
+    peer->read(kj::arrayPtr(replies, sizeof(replies)).asBytes()).wait(io.waitScope);
+    KJ_REQUIRE(!replies[4 + 18] && !replies[sizeof(replies) - 1]);
+    KJ_SYSCALL(::shutdown(KJ_ASSERT_NONNULL(peer->getFd()), SHUT_RD));
+    write(action(4, little(1, 8) + little(0, 4)) +
+        action(5, little(1, 8) + little(1, 8) + page + little(0, 4) + little(1, 4) +
+            little(1, 4) + little(1, 4) + little(0, 1)));
   }
 
   auto reserve(uint64_t epoch, uint64_t generation) {
@@ -2699,8 +2748,20 @@ void nodePortTest(std::string_view mode) {
             relay = nextPort.holdConnection(writer.root, "empty", 12);
             KJ_REQUIRE(!nextPort.authorizeSocketOpen(writer.root, 12, 1).wait(wait));
           }
+          Database emptyDb{{shard.namespaceId, writer.root.objectId}, 0};
+          auto freeBudget = [&] {
+            return bool(prior->reserve(emptyDb, {WRITE_GENERATION, writer.root.shardEpoch}, 4ull << 30));
+          };
+          KJ_REQUIRE(freeBudget());
+          if (!exitAfterRotation) {
+            request.hold.sent();
+            writer.skipGrant();
+          }
           writer.peer = nullptr;
-          if (!exitAfterRotation) channel->ended("empty-12").wait(wait);
+          if (!exitAfterRotation) {
+            channel->ended("empty-12").wait(wait);
+            KJ_REQUIRE(!freeBudget(), "skipped grant lost before re-registration");
+          }
           // Re-register without replacing LOG. The old startup scan is
           // no proof of settlement for work admitted by this daemon.
           auto rotated = kj::newPromiseAndFulfiller<void>();
@@ -2731,7 +2792,7 @@ void nodePortTest(std::string_view mode) {
             channel->ended("empty-12").wait(wait);
           } else {
             blocked();  // A request still owns the reaped generation.
-            request.hold.neverSent();
+            request.hold.finish();
             blocked();  // The independent connection hold still owns the slot.
             relay = nullptr;
           }
@@ -2744,6 +2805,7 @@ void nodePortTest(std::string_view mode) {
           KJ_REQUIRE(current->uploadBudget() == prior && winner.reason == "restart" &&
               winner.previousOwner == old.owner && winner.owner.nodeEpoch == 3 &&
               terms.start(shard, 2).wait(wait) == Start::OPEN);
+          KJ_REQUIRE(freeBudget(), "old registration retained the skipped grant");
           writer.launch(13);
           KJ_REQUIRE(!nextPort.reserveObject(writer.root, 2, "empty", 13, "v1").wait(wait).ready);
           writer.root.dataEpoch = writer.root.shardEpoch = 2;
@@ -2751,11 +2813,18 @@ void nodePortTest(std::string_view mode) {
           nextRequest.hold.neverSent();
           // Late generation-12 cleanup cannot discard the new writer.
           channel->ended("empty-12").wait(wait);
-          writer.reserve(3, 13).hold.neverSent();
+          auto live = writer.reserve(3, 13);
+          auto activeRelay = nextPort.holdConnection(writer.root, "empty", 13);
+          live.hold.sent();
+          writer.skipGrant();
+          live.hold.finish();
           writer.peer = nullptr;
           channel->ended("empty-13").wait(wait);
-          KJ_REQUIRE(current->drainWriter({{shard.namespaceId, writer.root.objectId}, 0},
-              {WRITE_GENERATION, 2}).wait(wait) == 0);
+          refused(current->drainWriter(emptyDb, {WRITE_GENERATION, 2}), wait);
+          KJ_REQUIRE(!freeBudget(), "skipped grant lost before live drain");
+          activeRelay = nullptr;
+          KJ_REQUIRE(current->drainWriter(emptyDb, {WRITE_GENERATION, 2}).wait(wait) == 0 &&
+              freeBudget(), "live drain retained the skipped grant");
           current->release({WRITE_GENERATION, 2});
           std::cout << "ox-rotated " << old.nonce << " " << winner.nonce << std::endl;
           KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
@@ -2789,6 +2858,16 @@ void nodePortTest(std::string_view mode) {
   KJ_REQUIRE(grant->adopt(term, [] { return true; }).wait(wait) && catalog.pins == 1);
   grant->release(term);
   KJ_REQUIRE(!catalog.pins);
+  if (!bucket) {
+    auto key = state::key(state::RetiredNodeKey{"retired"});
+    objects.put(key, encodeRetirement({"wrong", "lost", "operator", 1}, expected.format)).wait(wait);
+    refused(terms.declaredLost("retired"), wait);
+    KJ_REQUIRE(!terms.retirementSeen("retired"), "malformed retirement entered the view");
+    objects.put(key, encodeRetirement({"retired", "lost", "operator", 1}, expected.format)).wait(wait);
+    auto secondGrant = shards.dataGrant(scope).wait(wait);
+    KJ_REQUIRE(secondGrant->terms({}).declaredLost("retired").wait(wait) && terms.retirementSeen("retired"),
+        "separate node grants did not share retirement");
+  }
   registerNode(2);
   port.setNodeEpoch(2);
   KJ_REQUIRE(!grant->live());
@@ -2796,6 +2875,9 @@ void nodePortTest(std::string_view mode) {
   timer.timeoutAfter(5 * kj::SECONDS, kj::mv(next.promise)).wait(wait);
   auto fresh = shards.dataGrant(scope).wait(wait);
   KJ_REQUIRE(fresh->live() && reads == (bucket ? 7u : 5u));
+  if (!bucket) {
+    KJ_REQUIRE(fresh->terms({}).retirementSeen("retired"), "rotation forgot retirement");
+  }
   KJ_REQUIRE(bool(fresh->uploadBudget()) && fresh->uploadBudget() == grant->uploadBudget() &&
       fresh->retainedOwners() == grant->retainedOwners(), "registration reset the node owner account");
   if (proof) {
@@ -2805,6 +2887,23 @@ void nodePortTest(std::string_view mode) {
   namespaces.marked = true;
   KJ_REQUIRE(!fresh->terms({}).active(scope).wait(wait));
   refused(shards.dataGrant(scope), wait);
+  if (!bucket) {
+    // The blue namespace remains revoked. Check local retirement on
+    // a separate live namespace so deletion cannot mask a stale grant.
+    namespaces.marked = false;
+    catalog.other = Catalog::load(otherScope, "red");
+    auto& ns = namespaces.other.emplace(namespaces.record);
+    ns.namespaceId = otherScope.namespaceId;
+    ns.tenantId = "red";
+    auto red = shards.dataGrant(otherScope).wait(wait);
+    KJ_REQUIRE(red->live());
+    auto key = state::key(state::RetiredNodeKey{self.nodeId});
+    objects.put(key, encodeRetirement({self.nodeId, "lost", "operator", 2}, expected.format)).wait(wait);
+    auto observing = red->terms({});
+    refused(observing.declaredLost(self.nodeId), wait);
+    KJ_REQUIRE(!red->live() && !fresh->live(), "retired node retained a grant");
+    refused(shards.dataGrant(otherScope), wait);
+  }
   KJ_REQUIRE(port.stop(0).wait(wait) && !fresh->live());
 }
 
