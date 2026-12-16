@@ -625,10 +625,10 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
       break;
     }
     continuation = std::move(page.nextToken);
-    if (pagesScanned >= maxPages) {
-      // Budget exhausted for this pass: return a resumable cursor carrying any
-      // in-progress split object and bounded cycle state instead of failing on
-      // sparse listings (§12).
+    if (pagesScanned >= maxPages || (schedule && ctx.firstError != kj::none)) {
+      // A later failed LIST must not mask a scheduling error or replay
+      // the rejected object before the pending one. Return both the
+      // error and the completed page's split-object cursor together.
       KJ_IF_SOME(err, ctx.firstError) {
         if (sharedError == kj::none) sharedError = kj::mv(err);
       }

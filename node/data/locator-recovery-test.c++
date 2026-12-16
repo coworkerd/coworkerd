@@ -586,24 +586,45 @@ void minimumFirst(kj::WaitScope& wait) {
 }
 
 void midPassFailure(kj::WaitScope& wait) {
-  ColdCase f;
-  Object last{shard.namespaceId, "0000000000000803" + std::string(48, 'c')};
-  for (auto& object: {root.object, sibling, last}) {
-    f.store.names.insert(key(AlarmHint{shard, object.objectId, acquired, 1, 50}));
+  for (auto budget: {2u, 1u}) {
+    ColdCase f;
+    Object last{shard.namespaceId, "0000000000000803" + std::string(48, 'c')};
+    for (auto& object: {root.object, sibling, last}) {
+      f.store.names.insert(key(AlarmHint{shard, object.objectId, acquired, 1, 50}));
+    }
+    expect(!f.scanner.scan(f.source, f.scheduler()).wait(wait), "ended before second page");
+    std::vector<Object> rejected;
+    bool failNext = false;
+    f.store.onList = [&]() -> kj::Promise<void> {
+      if (std::exchange(failNext, false)) KJ_FAIL_REQUIRE("one failed LIST");
+      co_return;
+    };
+    auto refuse = [&](const std::string& ns, const std::string& id, auto...) {
+      rejected.push_back({ns, id});
+      failNext = true;
+      KJ_FAIL_REQUIRE("scheduler rejected A");
+    };
+    auto failure = [&](auto schedule) -> std::string {
+      try {
+        f.scanner.scan(f.source, schedule, budget).wait(wait);
+      } catch (const kj::Exception& e) {
+        return e.getDescription().cStr();
+      }
+      return {};
+    };
+    expect(failure(refuse).contains("scheduler rejected A") && failNext &&
+        rejected == std::vector<Object>{root.object} && f.store.requests.size() == 2,
+        "later LIST masked the scheduler error");
+    expect(failure(f.scheduler()).contains("one failed LIST") && !failNext &&
+        f.scheduled.empty(), "lost LIST failure");
+    expect(f.scanner.scan(f.source, f.scheduler(), budget).wait(wait) && f.scheduled.size() == 2 &&
+        f.scheduled[0].object == sibling && f.scheduled[1].object == last &&
+        f.store.requests.at(2) == f.store.requests.at(3), "replayed failed A before B");
+    expect(f.scanner.scan(f.source, f.scheduler(), 3).wait(wait) && f.scheduled.size() == 5 &&
+        f.scheduled[2].object == root.object && f.scheduled[3].object == sibling &&
+        f.scheduled[4].object == last && rejected.size() == 1, "next pass skipped rejected A");
   }
-  expect(!f.scanner.scan(f.source, f.scheduler()).wait(wait), "ended before second page");
-  auto refuse = [](auto&&...) { KJ_FAIL_REQUIRE("scheduler rejected A"); };
-  rejects([&] { f.scanner.scan(f.source, refuse).wait(wait); }, "lost scheduler failure mid-pass");
-  f.store.onList = []() -> kj::Promise<void> { KJ_FAIL_REQUIRE("one failed LIST"); };
-  rejects([&] { f.scanner.scan(f.source, f.scheduler()).wait(wait); }, "lost LIST failure");
-  f.store.onList = [] { return kj::READY_NOW; };
-  expect(f.scanner.scan(f.source, f.scheduler()).wait(wait) && f.scheduled.size() == 2 &&
-      f.scheduled[0].object == sibling && f.scheduled[1].object == last &&
-      f.store.requests.at(2) == f.store.requests.at(3), "replayed failed A before B");
-  expect(f.scanner.scan(f.source, f.scheduler(), 3).wait(wait) && f.scheduled.size() == 5 &&
-      f.scheduled[2].object == root.object, "next pass skipped rejected A");
 }
-
 
 void coldRaces(kj::WaitScope& wait) {
   for (bool duringRead: {false, true}) {

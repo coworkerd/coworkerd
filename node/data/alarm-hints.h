@@ -223,7 +223,8 @@ kj::Promise<WakePageResult> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
 
 // The scheduling pass visits each object at its earliest hint, including
 // future wakes. It shares the split-object cursor with wakeDuePage but
-// never opens a database or reconciles hints.
+// never opens a database or reconciles hints. On scheduler failure it
+// returns the first error and cursor at the end of that page.
 using ScheduleHint = std::function<void(const Object&, uint64_t)>;
 kj::Promise<WakePageResult> scheduleHintPage(HintStore&, AlarmSource&, Shard, Term,
     uint32_t shardCount, WakeScanCursor, size_t maxPages, ScheduleHint);
