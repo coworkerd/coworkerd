@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -221,6 +221,19 @@ try {
       const bashEnv = join(directory, 'accelerate-deadline.sh');
       await writeFile(bashEnv, 'sleep() { SECONDS=$((SECONDS + 121)); }\n');
       const entrypoint = fileURLToPath(new URL('../docker/entrypoint.sh', import.meta.url));
+      if (scenario === 'init-retried') {
+        // Check the generated hotload file. SeaweedFS 4.48 does not
+        // match a Read:bucket/path action without the trailing star.
+        await run('bash', [entrypoint, 'secrets'], {
+          env: { ...env, COWORKERD_SECRETS_DIR: directory, COWORKERD_STORAGE_BUCKET: 'coworkerd',
+            COWORKERD_NODE_IDS: 'node-1' },
+        });
+        const input = await readFile(join(directory, 'storage/hotload/node-1.weed'), 'utf8');
+        const actions = new Set(input.match(/ -actions=([^ ]+)/)?.[1].split(','));
+        for (const key of ['cluster/bucket', 'cluster/format/1', 'cluster/format/do-root-1'])
+          assert.ok(actions.has('Read:coworkerd/' + key + '*'), 'missing marker read for ' + key);
+        assert.ok(!actions.has('Read:coworkerd/cluster/*') && !actions.has('Read:coworkerd/credentials/*'));
+      }
       const init = run('bash', [entrypoint, 'init'], {
         env: {
           ...env,
