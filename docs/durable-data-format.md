@@ -332,14 +332,17 @@ database of this object. The check needs no scan of other objects.
 - Only the owner merges and writes snapshots, and one database does one of the two at a time, so file boundaries normally line up. The reading rules do not depend on that.
 - The owner lists the directory for first access after takeover or restart, including the size check in 4.1, and again to load an image if that check left the database closed. After every snapshot it lists the directory to remove covered files, including small logs uploaded by partners.
 - A snapshot is taken inside one read transaction of the kernel, at the commit number the transaction started at; writes are not paused. Before the upload the snapshot is checked against the log chain: the database checksum it computes must equal the chain's at that position, or it is not uploaded. A merged log is checked the same way (both checksums).
-- The snapshot rule bounds the total upload. For a snapshot through P,
+- The snapshot rule bounds each owner's upload. For a snapshot through P,
   count each selected log ending at or before P at its full encoded size.
   A log ending after P contributes nothing at P, even if it starts at or
   before P. It counts from its end position onward while selected, until
   a snapshot covers it. The logs counted for each snapshot must total at
-  least the size of the database at P. No log counts toward two published
-  snapshots. After deferring a snapshot, do not prepare it again while
-  nothing has changed.
+  least the size of the database at P. Each owner counts a log toward at
+  most one published snapshot in the history it selects for replay.
+  If a former owner sent a multipart completion while it held its term,
+  its snapshot may arrive under that term after the successor publishes
+  at the same end, without counting against the successor. After deferring
+  a snapshot, do not prepare it again while nothing has changed.
 - For example, 4 MiB of logs through 2 trigger preparation for a 4 MiB
   database. The read transaction pins position 3 at 8 MiB. An 8 MiB log
   [3,4] arrives just before or just after the final check. In either order
@@ -1162,19 +1165,24 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ## 10. Deleting namespaces, retention, restore to a point in time
 
-- Before `deleteAll()` clears a database, stop running descendants and
-  prevent any descendant from starting or being created during the call.
-  If that is impossible, refuse the call before clearing.
+- Before `deleteAll()` clears a database, stop running descendants at once
+  and prevent any descendant from starting or being created during the
+  call. If either step is impossible, refuse the call before clearing.
   The clear is an ordinary write under the snapshot rules in section 4.2.
   On definite refusal of the write, reopen the subtree unchanged.
   After the clear is confirmed, the owner creates deletion requests for
   every stored descendant facet at every depth before completing any of
   those deletions under section 2.1. Ancestors and siblings are untouched.
-  The call succeeds only after every `.deleted` is confirmed. An uncertain
-  deletion fails the call and leaves that number closed. A retry completes
-  the deletions even on an already empty database. If the process is lost
-  after the clear but before a descendant's request is confirmed, that
-  facet can still open with its old data until the call is repeated.
+  The call succeeds only after every `.deleted` is confirmed.
+  If a locally committed clear returns `NOT_CONFIRMED` (section 4.3),
+  the owner keeps the subtree closed while it holds that term and finishes
+  these steps when its confirmed position reaches that exact commit,
+  without a caller retry, a second clear or a change to the failed reply.
+  An uncertain deletion fails the call and leaves that number closed.
+  The owner can resume the deletions, and a retry completes them even on
+  an already empty database. If the owner loses the term or the process
+  stops after the clear but before a descendant's request is confirmed,
+  that facet can still open with its old data until the call is repeated.
 - Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
 - A partner stops accepting and acknowledging appends for a deleted namespace. Deletion is proven by
   the namespace mark or, for an id known to have been registered, a fresh read of the
