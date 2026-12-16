@@ -1921,6 +1921,7 @@ void previousBoot(const std::string& root, const state::Bucket& bucket, const Sh
 std::function<bool(NodeGrant&)> routeRestartTest(kj::WaitScope&, ObjectStore&, const state::Bucket&,
     std::filesystem::path, Shard, kj::LowLevelAsyncIoProvider&, DurableShards&, RouteInputs&,
     std::function<void()>, bool&);
+void settlementRestoreTest(kj::WaitScope&, ObjectStore&, const state::Bucket&);
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
     const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained);
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
@@ -2724,6 +2725,7 @@ void nodePortTest(std::string_view mode) {
     takeoverTest(io, objects, *fresh, members, expected.format, registry, catalog.pins, true, namespaces.probe,
         remote ? &nextPort : nullptr, expected.clusterId);
     KJ_REQUIRE(nextPort.stop(0).wait(wait));
+    if (remote) settlementRestoreTest(wait, objects, expected);
     return;
   }
   if (bucket) {

@@ -68,13 +68,14 @@ struct GuardedWrite {
   using BindSizes = std::function<ObjectSizeHooks(ObjectSizeHooks)>;
   GuardedWrite(const VerifiedHistory& image, const FileKey& cut, ShardOpenings& holder,
       OwnerStream& stream, const UploadPolicy& policy, kj::WaitScope& wait,
-      std::string tenant = "fixture", bool fileOffer = true, BindSizes bind = {})
+      std::string tenant = "fixture", bool fileOffer = true, BindSizes bind = {},
+      const kj::Clock& clock = kj::systemPreciseCalendarClock())
       : history(stream.sizes()),
         sizes(cut.database.object, cut.file.term, tenant, bind ? bind(hooks(holder)) : hooks(holder)),
         writes(history, sizes, growth, stream.owner(),
             PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
             [&stream](uint64_t frames) { return stream.recordBytes(frames); },
-            image.plan().through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE) {
+            image.plan().through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE, clock) {
     KJ_REQUIRE(history.current().database == cut.database && history.current().term == cut.file.term &&
         history.current().through == image.plan().through);
     growth.bindNamespace(cut.database.object.namespaceId, tenant);
