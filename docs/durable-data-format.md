@@ -1162,7 +1162,19 @@ Local files; the protocol and the tail log between owner and partners, which onl
 
 ## 10. Deleting namespaces, retention, restore to a point in time
 
-- Emptying an object (`deleteAll`) is an ordinary write; a small snapshot remains.
+- Before `deleteAll()` clears a database, stop running descendants and
+  prevent any descendant from starting or being created during the call.
+  If that is impossible, refuse the call before clearing.
+  The clear is an ordinary write under the snapshot rules in section 4.2.
+  On definite refusal of the write, reopen the subtree unchanged.
+  After the clear is confirmed, the owner creates deletion requests for
+  every stored descendant facet at every depth before completing any of
+  those deletions under section 2.1. Ancestors and siblings are untouched.
+  The call succeeds only after every `.deleted` is confirmed. An uncertain
+  deletion fails the call and leaves that number closed. A retry completes
+  the deletions even on an already empty database. If the process is lost
+  after the clear but before a descendant's request is confirmed, that
+  facet can still open with its old data until the call is repeated.
 - Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
 - A partner stops accepting and acknowledging appends for a deleted namespace. Deletion is proven by
   the namespace mark or, for an id known to have been registered, a fresh read of the
