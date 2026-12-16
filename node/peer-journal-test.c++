@@ -1804,7 +1804,7 @@ void runPeerJournalCreditTests() {
     DurableLog::Hooks tailHooks;
     tailHooks.peerJournal = tailWorker;
     kj::TimerImpl clock(timer.now());
-    DurableLog::Settings tailSettings{"receiver", "instance", stack, {}, true, 0, 1000};
+    DurableLog::Settings tailSettings{"receiver", "instance", stack, {}, true, 1000};
     tailSettings.config.recoverParallelism = 1;
     DurableLog holder(std::move(tailSettings), store, io.provider->getNetwork(), clock,
         *io.lowLevelProvider, member, std::move(tailHooks));

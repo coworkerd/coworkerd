@@ -180,7 +180,6 @@ public:
   // is killed -- what it runs ends with it, the facets of every object among it -- and a new one starts at once, empty.
   // Not a failure of the process: no backoff, no culprit. Returns how many generations were killed.
   uint32_t resetDurable(const std::string& reason);
-  kj::Promise<uint32_t> resetDurableAndWait(const std::string& reason, kj::Duration timeout);
   // The drain's close of the durable processes alone (as closeAll() closes every process), before the node lets its
   // shards go: no durable generation starts from then on. Resolves with the record once they exited. The log may still
   // read what they wrote last: its stop comes after that and has a limit, so nothing here waits for the log.

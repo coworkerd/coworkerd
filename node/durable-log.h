@@ -214,11 +214,10 @@ public:
     std::filesystem::path stackDirectory;
     DurableLogConfig config;
     bool objectStore = true;
-    uint32_t tailWaitMs = 25000, peerTimeoutMs = 2000;
+    uint32_t peerTimeoutMs = 2000;
   };
   struct Hooks {
     std::function<kj::Promise<kj::Own<PeerSink>>(std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq)> openStream;
-    std::function<kj::Promise<void>(std::string reason)> closeObjects;
     // The shipping startup leaves this empty until recovery and durable
     // retirement are available. File operations then go through the worker.
     std::shared_ptr<PeerJournalWorker> peerJournal;

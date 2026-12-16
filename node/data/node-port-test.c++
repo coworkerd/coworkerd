@@ -2234,7 +2234,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     DurableShards shards({"owner"}, config, io.provider->getNetwork(), timer, membership, [] { return false; });
     DurableLog::Settings settings{"owner", "one", root, {}};
     settings.config.segmentIntervalMs = 100;
-    DurableLogPort port(settings, config, timer, membership, lease, {});
+    DurableLogPort port(settings, config, timer, membership, lease);
     unsigned markers = 0;
     bool allow = false;
     bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
@@ -2407,7 +2407,7 @@ void seedPeer(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const sta
   PeerAuth auth({"peer.json", 30000}, "prior", timer);
   xs::SetupStore<ObjectStore> markers(objects);
   state::MemberFeatures member{"prior", bucket.clusterId, {}};
-  DurableLogPort port({"prior", "left", root, {}}, config, timer, membership, lease, {}, {&auth});
+  DurableLogPort port({"prior", "left", root, {}}, config, timer, membership, lease, {&auth});
   bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
     KJ_REQUIRE(!(co_await xs::check(markers, state::Access::READ, member)));
   }, dispatch, catalog, {*io.lowLevelProvider, scratch}, admittedPeer(bucket, {"peer", "two", 6})});
@@ -2575,7 +2575,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
     withDataListener(io, [&](DurableLogPort::PeerSessions sessions, std::shared_ptr<PeerPurposeRouter> router,
         uint16_t endpoint) {
       unsigned admissions = 0;
-      DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {}, sessions);
+      DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, sessions);
       bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
           [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }, registry});
       port.start(holder.nodeEpoch, std::move(router)).wait(wait);
@@ -2599,7 +2599,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
     return;
   }
   PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
-  DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {}, {&auth});
+  DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {&auth});
   bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
       [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
       registry});
@@ -2898,7 +2898,7 @@ void nodePortTest(std::string_view mode) {
     hooks.lookup = [&](const state::NodeRegistration& key) { return lookup(key); };
   }
   {
-    DurableLogPort blocked({"owner", "one", root, {}}, config, timer, membership, lease, {});
+    DurableLogPort blocked({"owner", "one", root, {}}, config, timer, membership, lease);
     bindDataHooks(shards, blocked, alarms, hooks);
     refused(blocked.start(1), wait);
     KJ_REQUIRE(reads == 1 && !std::filesystem::exists(std::filesystem::path(root) / "do/log"));
@@ -2941,7 +2941,7 @@ void nodePortTest(std::string_view mode) {
       DurableShards unattended({"owner"}, config, network, timer, membership, [] { return false; });
       DurableLog::Settings settings{"owner", "one", root, {}};
       settings.config.segmentIntervalMs = 100;
-      DurableLogPort idle(settings, config, timer, membership, lease, {});
+      DurableLogPort idle(settings, config, timer, membership, lease);
       bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
         KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
       }, observed, catalog, recovery, {}, registry});
@@ -3011,7 +3011,7 @@ void nodePortTest(std::string_view mode) {
     }
   } live{hooks};
   auto instance = kj::heap<DurableLogPort>(DurableLog::Settings{"owner", "one", root, {}},
-      config, timer, membership, lease, DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth});
+      config, timer, membership, lease, DurableLogPort::PeerSessions{&auth});
   auto& port = *instance;
   std::optional<ProcessPool::DurableChannel> channel;
   if (mode == "data-port-log") {
@@ -3102,7 +3102,7 @@ void nodePortTest(std::string_view mode) {
     // Keep this membership epoch and the exact winning proposal. Replace
     // the entire log loop and reopen the worker's private journal.
     DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
-    DurableLogPort nextPort({"owner", "one", root, {}}, config, timer, membership, lease, {}, {&auth});
+    DurableLogPort nextPort({"owner", "one", root, {}}, config, timer, membership, lease, {&auth});
     bindDataHooks(replacement, nextPort, alarms, hooks);
     nextPort.start(1).wait(wait);
     auto fresh = replacement.dataGrant(scope).wait(wait);
@@ -3157,7 +3157,7 @@ void nodePortTest(std::string_view mode) {
         auto freshRegistry = std::make_shared<NamespaceRevocations>();
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
-        DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {}, {&auth});
+        DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {&auth});
         DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry};
         std::function<bool(NodeGrant&)> route;
         if (mode == "data-port-resume") {

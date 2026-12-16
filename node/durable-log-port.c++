@@ -78,7 +78,7 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
           start.settings.instance, start.settings.peerTimeoutMs, start.peers.capabilities, start.peers.sockets}, log,
           *peerControl, io) : kj::Own<DurableLogPeers>()),
       log(std::move(start.settings), start.store, io.provider->getNetwork(), timer, *io.lowLevelProvider,
-          std::move(start.table.members), asking(start)),
+          std::move(start.table.members), asking()),
       commands(*this), end(*this, shared.toLog, timer, *this) {
   if (peers) peers->membersChanging(std::move(start.table.registrations));
   auto& toControl = *shared.toControl;
@@ -127,18 +127,11 @@ kj::Promise<void> LogSide::countTurns() {
   }
 }
 
-DurableLog::Hooks LogSide::asking(const Start& start) {
+DurableLog::Hooks LogSide::asking() {
   DurableLog::Hooks hooks;
   hooks.cutWriterForTest = [this](const std::string& channel) {
     return writers ? writers->cutForTest(channel) : std::nullopt;
   };
-  if (start.closesObjects) {
-    hooks.closeObjects = [this](std::string reason) {
-      return end.ask<void>(shared.toControl, [](DurableLogPort& port, std::string reason) {
-        return port.hooks.closeObjects(std::move(reason));
-      }, std::move(reason));
-    };
-  }
   hooks.line = [&shared = shared](std::string line) {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();
@@ -293,10 +286,10 @@ void DurableLogPort::runLog(Shared& shared, Start start) {
 // ---- The control loop's side ----
 
 DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Timer& timer,
-    const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooksParam, PeerSessions peers)
+    const MemberTable& members, std::shared_ptr<NodeLease> lease, PeerSessions peers)
     : nodeId(settings.nodeId), config(settings.config), logEnabled(DurableLog::enabled(settings, store)),
-      dataLease(lease), timer(timer),
-      hooks(std::move(hooksParam)), peerSessions(std::move(peers)), heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
+      dataLease(lease), timer(timer), peerSessions(std::move(peers)),
+      heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
       table(shared.toLog, [](LogSide& side, data::PeerTable&& next) {
         if (side.peers) side.peers->membersChanging(std::move(next.registrations));
         side.log.setMembers(std::move(next.members));
@@ -304,8 +297,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
       catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) { side.log.setCatalog(std::move(applied)); }),
       end(*this, shared.toControl, timer, *this), watching(watchTurns().eagerlyEvaluate(nullptr)),
       thread([&shared = shared, start = Start{std::move(settings), store,
-          {members, registrations.update(members)}, std::move(lease),
-          bool(hooks.closeObjects), peerSessions}]() mutable {
+          {members, registrations.update(members)}, std::move(lease), peerSessions}]() mutable {
         runLog(shared, std::move(start));
       }) {
   if (peerSessions.auth) peerSigning.emplace(*peerSessions.auth, peerHeaders);

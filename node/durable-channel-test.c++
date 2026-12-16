@@ -806,7 +806,7 @@ struct DurableLogChannelTest {
     membership.epoch = "9";
     membership.conditionalPutAtomic = "true";
     std::unique_ptr<DurableShards> shards;
-    DurableLogPort port({"node", "instance", temp, {}}, config, timer, membership, {}, {});
+    DurableLogPort port({"node", "instance", temp, {}}, config, timer, membership, {});
     duringLog(port, [](DurableLog& log) { return log.setNodeEpoch(9); }).wait(io.waitScope);
     AlarmSchedule schedule({.config = {}, .objectStore = false}, {}, io.provider->getNetwork(), timer, membership, {});
     schedule.setAlarmTakeoverHook({}, {}, {}, {}, [&](const std::string& ns, uint32_t shard) {
@@ -969,7 +969,7 @@ struct DurableLogChannelTest {
     store.directory = std::filesystem::path(temp) / "store";
     store.endpoint = "unused";
     MembershipView membership;
-    DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getTimer(), membership, {}, {});
+    DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getTimer(), membership, {});
     std::vector<uint64_t> written;
     port.listen({.epochWritten = [&](uint64_t epoch) { written.push_back(epoch); }});
     port.start(1).wait(io.waitScope);
@@ -1005,7 +1005,7 @@ struct DurableLogChannelTest {
   static void objectNews() {
     auto io = kj::setupAsyncIo();
     MembershipView membership;
-    DurableLogPort port({.config = {}, .objectStore = false}, {}, io.provider->getTimer(), membership, {}, {});
+    DurableLogPort port({.config = {}, .objectStore = false}, {}, io.provider->getTimer(), membership, {});
     std::vector<DurableLogPort::ObjectNews> heard;
     port.listen({.objectChanged = [&](const DurableLogPort::ObjectNews& news) { heard.push_back(news); }});
     onLog(port, [&](DurableLog& log) {
@@ -1051,7 +1051,7 @@ struct DurableLogChannelTest {
     MembershipView membership;
     const auto port = [&](const char* node) {
       auto made = kj::heap<DurableLogPort>(DurableLog::Settings{node, "instance", std::filesystem::path(temp) / node, {}},
-          store, clock, membership, std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
+          store, clock, membership, std::shared_ptr<NodeLease>());
       made->start(1).wait(io.waitScope);
       return made;
     };
@@ -2368,7 +2368,7 @@ struct DurableLogChannelTest {
       lease->begin(epoch);
       KJ_REQUIRE(lease->settled(lease->sent(epoch, false, 0, 0), true));
       port = kj::heap<DurableLogPort>(DurableLog::Settings{id, "instance-" + id, directory, {}}, store, timer, members,
-          lease, DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth, 0, sockets});
+          lease, DurableLogPort::PeerSessions{&auth, 0, sockets});
       fixture = data::bindListenerPort(io, *port, store, directory, bucket, id, epoch);
     }
 
@@ -2674,7 +2674,7 @@ struct DurableLogChannelTest {
     MembershipView membership;
     membership.heldEpochs.insert("1");
     auto port = kj::heap<DurableLogPort>(DurableLog::Settings{"node", "instance", directory, config}, store, timer,
-        membership, std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
+        membership, std::shared_ptr<NodeLease>());
     port->shared.toLog->send([](LogSide& side, uintptr_t address) {
       auto& held = *reinterpret_cast<std::atomic<uint32_t>*>(address);
       side.commands.add([](LogSide& side, std::atomic<uint32_t>& held) -> kj::Promise<void> {
@@ -2795,7 +2795,7 @@ struct DurableLogChannelTest {
     // It cannot even begin.
     DurableLogConfig config;
     config.segmentBytes = 1;
-    DurableLogPort unusable({"node", "instance", temp, config}, {}, io.provider->getTimer(), MembershipView(), {}, {});
+    DurableLogPort unusable({"node", "instance", temp, config}, {}, io.provider->getTimer(), MembershipView(), {});
     KJ_REQUIRE(failure(unusable.run()).find("segmentBytes") != std::string::npos);
     KJ_REQUIRE(failure(unusable.start(1)).find("segmentBytes") != std::string::npos);
     // Its mailbox keeps nothing that is sent to it.
@@ -3119,7 +3119,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(!log.channels.contains("d0-cut"));
 
     // The node opens a channel and ends it, and the log takes it over in the order of these words.
-    DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getTimer(), membership, {}, {});
+    DurableLogPort port({"node", "instance", temp, {}}, store, io.provider->getTimer(), membership, {});
     for (uint32_t generation = 1; generation <= 20; ++generation) {
       const auto next = "d0-" + std::to_string(generation);
       KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, ends));
@@ -3182,11 +3182,8 @@ struct DurableLogChannelTest {
     config.secretKey = "test-only";
     MembershipView membership;
     membership.heldEpochs.insert("1");
-    size_t closeCalls = 0;
-    DurableLog::Hooks hooks;
-    hooks.closeObjects = [&](std::string) -> kj::Promise<void> { ++closeCalls; co_return; };
     DurableLog log({"node", "instance", temp, {}}, config, io.provider->getNetwork(), timer,
-        *io.lowLevelProvider, membership, std::move(hooks));
+        *io.lowLevelProvider, membership, {});
     log.setNodeEpoch(1).wait(io.waitScope);
 
     const std::string ns(64, '1'), id(64, '2');
@@ -3200,6 +3197,8 @@ struct DurableLogChannelTest {
     object.state = DurableLog::ObjectState::LOCAL;
     object.shardEpoch = object.openEpoch = object.openGeneration = 1;
 
+    const int sibling = attachChannel(log, "d1-8", 8);
+    KJ_DEFER(::close(sibling));
     const int peer = attachChannel(log, "d0-7", 7);
     auto& channel = log.channels.at("d0-7");
     object.dispatchedChannel = channel.processId;
@@ -3215,7 +3214,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(object.state == DurableLog::ObjectState::REPAIR,
         "EOF with an open facet must mark the local image for repair");
     log.closeChannel("d0-7");  // The pool has reaped the old generation.
-    KJ_REQUIRE(object.state == DurableLog::ObjectState::REPAIR && closeCalls == 0,
+    KJ_REQUIRE(object.state == DurableLog::ObjectState::REPAIR && log.channels.at("d1-8").open,
         "losing one generation must preserve the other durable processes");
   }
 
@@ -4050,7 +4049,7 @@ struct DurableLogChannelTest {
     store.backend = "directory"; store.directory = temp; store.endpoint = "unused";
     MembershipView membership;
     auto portOwn = kj::heap<DurableLogPort>(DurableLog::Settings{"node", "instance", temp, {}}, store,
-        io.provider->getTimer(), membership, std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
+        io.provider->getTimer(), membership, std::shared_ptr<NodeLease>());
     auto& port = *portOwn;
     duringLog(port, [](DurableLog& log) { return log.setNodeEpoch(1); }).wait(io.waitScope);
     const auto settle = [&] { DurableLogChannelTest::settle(port, io.waitScope); };

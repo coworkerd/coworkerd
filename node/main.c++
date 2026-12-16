@@ -15861,24 +15861,13 @@ int run(Launch launch) {
       membership->view().backend == "objectStore", server.placementConfig().membership.ttlSeconds,
       server.placementConfig().membership.livenessGraceMs}, server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(), [&server]() { return server.draining(); });
-  // The objects' data: every commit's frames go to this node's replicator, which has K peers confirm them, puts them
-  // on the object store as segments, and rebuilds an object from that history when this node takes its shard over
-  // (node/durable-log.h).
+  // The log loop owns writer channels and registered partner sessions.
+  // Each database recovers from its verified LTX chain and retained records.
   coworkerd::DurableLogPort logPort({server.placementConfig().serverId, membership->view().instance, launch.stackDirectory,
       server.placementConfig().durableLog,
       membership->view().backend == "objectStore" && runtime.durableProcesses() > 0,
-      uint32_t(uint64_t(server.placementConfig().membership.ttlSeconds) * 1000 +
-          server.placementConfig().membership.livenessGraceMs), server.placementConfig().peerTimeoutMs},
+      server.placementConfig().peerTimeoutMs},
       server.placementConfig().desiredState.objectStore, timer, membership->view(), membership->lease(),
-      {.closeObjects = [&runtime, &server](std::string reason) -> kj::Promise<void> {
-         // Recovery can replace the image only after the pool has reaped the generations
-         // whose SQLite handles could still be live.
-         const auto killed = co_await runtime.resetDurableAndWait(reason, 5 * kj::SECONDS);
-         std::cout << "[do-log] {\"event\":\"objects-closed\",\"nodeId\":\""
-                   << jsonEscape(server.placementConfig().serverId) << "\",\"processesReset\":" << killed
-                   << ",\"reason\":\"" << jsonEscape(reason) << "\"}" << std::endl;
-         co_return;
-       }},
       // The log's own sessions with its peers, on its loop (node/durable-log-peers.h).
       {&peerAuth, peerCapabilities, runtime.invocationSocketBudget()});
   // The alarms of the objects whose shards this node holds (node/alarm-schedule.h).

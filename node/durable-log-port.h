@@ -79,10 +79,9 @@ public:
   };
 
   using PeerSessions = DurableLogPeerSessions;
-  // Starts the thread. Of the hooks, which are called on the control loop, it takes the one that reaches the durable
-  // processes (closeObjects); the others belong to a log that a test builds alone.
+  // Starts the log thread with the initial member table and peer credentials.
   DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Timer& timer,
-      const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks, PeerSessions peers = {});
+      const MemberTable& members, std::shared_ptr<NodeLease> lease, PeerSessions peers = {});
   // From here on nothing is delivered in either direction. What is still sent is dropped with what it holds. Waits for
   // the thread, which ends without waiting for anything that only this one could do.
   ~DurableLogPort() noexcept(false);
@@ -259,7 +258,6 @@ private:
     ObjectStoreConfig store;
     data::PeerTable table;
     std::shared_ptr<NodeLease> lease;
-    bool closesObjects;  // the hook that the node has
     PeerSessions peers;
   };
   // The thread of the log, from its first to its last turn.
@@ -297,7 +295,6 @@ private:
   bool writerChannels = false;
   bool started = false;
   kj::Timer& timer;
-  DurableLog::Hooks hooks;
   Events events;
   Shared shared;
   const PeerSessions peerSessions;
@@ -385,7 +382,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   LoopEnd<LogSide> end;
 
 private:
-  DurableLog::Hooks asking(const Start& start);
+  DurableLog::Hooks asking();
   // Changes what the node will hear of the object next.
   template <typename Change>
   void tell(const DurableLog::ObjectIdentity& object, Change change);
