@@ -660,21 +660,20 @@ void NodeControl::beginTakeover(const Member& local) {
   if (!waits) waits = std::make_shared<ShardWaitTracker>(*routes->departure, local.nodeEpoch);
 }
 
-std::string NodeControl::dataState() const {
-  std::vector<OpenDataState> open;
-  std::vector<WaitingShard> waiting;
+DataState NodeControl::dataState() const {
+  DataState state;
   if (waits && routes->departure->mayOpenOrOwnShard()) {
     for (auto& [_, held]: openings) {
       if (auto binding = held->partners.lock()) {
-        if (auto row = binding->snapshot()) open.push_back(std::move(*row));
+        if (auto row = binding->snapshot()) state.open.push_back(std::move(*row));
       }
     }
-    waiting = waits->allWaiting();
-    std::erase_if(waiting, [&](auto& row) {
+    state.waiting = waits->allWaiting();
+    std::erase_if(state.waiting, [&](auto& row) {
       return revocations->isRevoked(row.shard, {WRITE_GENERATION, row.candidate});
     });
   }
-  return dataStateJson(open, waiting, std::nullopt);
+  return state;
 }
 
 bool NodeControl::rotate(uint64_t epoch) {

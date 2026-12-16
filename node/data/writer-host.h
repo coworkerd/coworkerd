@@ -10,6 +10,7 @@ namespace coworkerd::data {
 
 class NamespaceRevocations;
 struct NodeControl;
+class DataAccounting;
 struct FacetHandle;
 
 kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
@@ -87,7 +88,7 @@ public:
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);
-  Pending unconfirmed() const;
+  Pending unconfirmed(DataAccounting&) const;
   kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
   std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
       const DurableLog::ObjectIdentity&, uint64_t generation, uint64_t openId);

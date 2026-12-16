@@ -4927,6 +4927,7 @@ async function durableThreadedFence(cluster) {
   assert.equal(child.lifecycle?.durableServer, 'threaded');
   const { durableLog: before } = await cluster.state(old.nodeId);
   assert.equal(before.confirm.unconfirmed, 0);
+  assert.deepEqual(before.data.pending, []);
   const gate = join(cluster.peerAckGate, 'hold');
   await writeFile(gate, '');
   const sentAt = performance.now();
@@ -4941,6 +4942,12 @@ async function durableThreadedFence(cluster) {
       const { durableLog } = await cluster.state(old.nodeId);
       assert.equal(durableLog.log.records, before.log.records + 1);
       assert.equal(durableLog.confirm.unconfirmed, 1);
+      // This write did not shrink the database. It still counts until a
+      // partner confirms it, under exactly the OPEN that served the write.
+      assert.deepEqual(durableLog.data.pending, [{
+        namespaceId, shard: old.shard, generation: 1, openTerm: String(old.epoch),
+        databases: '1', heldBytes: '0',
+      }]);
     }, { timeout: 3000, interval: 25 });
     await cluster.compose(['pause', old.nodeId]);
     paused = true;

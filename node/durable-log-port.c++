@@ -5,6 +5,7 @@
 #include "data/journal-entry.h"
 #include "data/local-partner.h"
 #include "data/writer-host.h"
+#include "data/data-state.h"
 #include "event-loop-trace.h"
 #include "memory-observation.h"
 #include "support.h"
@@ -15,6 +16,9 @@
 namespace coworkerd {
 
 using LogSide = DurableLogPort::LogSide;
+
+// The two row sets own their shard names, term numbers and missing ids.
+template <> inline constexpr bool crossesLoops<data::DataState> = plainStruct<data::DataState>;
 
 // ---- The log's side ----
 
@@ -641,18 +645,20 @@ uint64_t DurableLogPort::sqlWalFrameLimitBytes(const RootStorageRef& storage) co
 }
 
 kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
-  auto state = dataControl ? dataControl->dataState() : std::string();
-  return askForState([](LogSide& side, std::string alarms, std::string dataState) {
+  std::optional<data::DataState> state;
+  if (dataControl) state = dataControl->dataState();
+  return askForState([](LogSide& side, std::string alarms, std::optional<data::DataState> state) {
     eventLoopTrace::Span trace(eventLoopTrace::STATE_JSON);
-    auto pending = side.writers ? side.writers->unconfirmed() : data::Pending{};
+    std::optional<data::DataAccounting> accounting;
+    auto pending = side.writers ? side.writers->unconfirmed(accounting.emplace()) : data::Pending{};
     auto section = side.log.json(alarms, pending.count, pending.bytes);
     if (side.peers) {
       section.back() = ',';
       section += "\"peerSessions\":" + side.peers->json() + "}";
     }
-    if (!dataState.empty()) {
+    if (state) {
       section.back() = ',';
-      section += "\"data\":" + dataState + "}";
+      section += "\"data\":" + data::dataStateJson(state->open, state->waiting, accounting) + "}";
     }
     trace.finish(section.size());
     return section;

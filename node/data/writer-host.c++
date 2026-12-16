@@ -1,4 +1,5 @@
 #include "writer-host.h"
+#include "data-state.h"
 #include "facet-registry-owner.h"
 #include "object-size-account.h"
 #include "node-grant.h"
@@ -791,11 +792,15 @@ std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::stri
   return closed;
 }
 
-Pending WriterHost::unconfirmed() const {
+Pending WriterHost::unconfirmed(DataAccounting& accounting) const {
   Pending total{};
   for (const auto& [_, writer]: streams) {
     if (!writer->stream) continue;
-    auto pending = writer->stream->owner().unconfirmed();
+    // The stream stays here through detach and settlement. Each database
+    // appears once, even when a facet shares the root's size account.
+    auto& stream = *writer->stream;
+    accounting.add(stream.sizes(), writer->opening->space.shards, stream.owner());
+    auto pending = stream.owner().unconfirmed();
     total.count += pending.count;
     total.bytes += pending.bytes;
     total.oldestAgeMs = std::max(total.oldestAgeMs, pending.oldestAgeMs);

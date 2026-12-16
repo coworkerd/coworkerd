@@ -24,6 +24,7 @@ class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
 struct OpenedShard;
+struct DataState;
 struct RouteInputs;
 struct WriterOpening;
 struct TermRecord;
@@ -83,7 +84,7 @@ struct NodeControl {
   RetirementView retirements = {};
   std::shared_ptr<ShardWaitTracker> waits = {};
   void beginTakeover(const Member&);
-  std::string dataState() const;
+  DataState dataState() const;
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();
