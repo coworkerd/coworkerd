@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { withBarriers } from './barriers.mjs';
+import { deployBook, requireDeleted } from './combined-root.mjs';
+import { oxKeys } from './ox.mjs';
+import { peerLink, peerLinkOptions } from './peer-link.mjs';
+
+const put = e => e.method === 'PUT' && e.status === 200;
+
+export function latePartner(events, { held, boundary, denied }, { node, namespaceId, shard, id, epoch, peers }) {
+  assert.ok(Number.isSafeInteger(boundary) && held.length, 'no release boundary');
+  const registered = 'namespaces/' + namespaceId;
+  const registration = events.find(e => e.client === 'api' && e.key === registered && e.conditional && put(e));
+  const mark = events.find(e => e.client === 'api' && e.key === registered + '.deleted' && e.conditional && put(e));
+  assert.ok(registration && mark && mark.end <= boundary, 'missing permanent namespace mark');
+  assert.ok(denied.every(order => order < mark.end), 'owner still uploading after deletion');
+  const writes = events.filter(e => put(e) && e.parsed?.namespaceId === namespaceId);
+  const owner = kind => writes.find(e => e.client === node && e.parsed.kind === kind &&
+    e.parsed.shard === shard && e.parsed.term === '1');
+  const locator = owner('locator');
+  const start = owner('start');
+  assert.ok(locator && start && locator.parsed.nodeId === node && locator.parsed.memberEpoch === String(epoch) &&
+    registration.end < locator.start && locator.end < start.start, 'wrong owner or start');
+  const late = events.filter(e => e.method === 'PUT' && e.start > mark.end &&
+    (e.key.startsWith('do/' + namespaceId + '/') || e.parsed?.namespaceId === namespaceId));
+  const files = [];
+  for (const item of held) {
+    assert.ok(peers.includes(item.node) && item.conditional && item.order < mark.start, 'foreign or new request');
+    const index = late.findIndex(e => e.client === item.node && e.key === item.key);
+    assert.ok(index >= 0, 'held request never reached storage');
+    const [file] = late.splice(index, 1);
+    const p = file.parsed;
+    assert.ok(file.start > boundary && file.conditional && [200, 412].includes(file.status) &&
+      p?.kind === 'small-log' && p.objectId === id && p.number === 0 && p.term === '1' && p.first === '1',
+      'wrong partner file');
+    const hint = writes.find(e => e.client === item.node && e.parsed.kind === 'hint' &&
+      e.parsed.dueUnixMs === '0' && e.parsed.objectId === id && e.parsed.shard === shard &&
+      e.parsed.term === p.term && e.parsed.generation === p.generation && e.parsed.commit === p.last);
+    assert.ok(hint && start.end < hint.start && hint.end <= item.order, 'missing due-now partner hint');
+    files.push({ partner: item.node, hint: hint.end, received: item.order, stored: file.end, status: file.status });
+  }
+  assert.ok(files.some(f => f.status === 200), 'late upload did not land');
+  assert.equal(late.length, 0, 'new write after namespace deletion');
+  return { node, shard, epoch, start: start.end, deleted: mark.end, boundary, files };
+}
+
+async function run(cluster, barriers, parser) {
+  const command = async (operation, cleanup = false) => JSON.parse(await cluster.compose([
+    'exec', '-T', 'partner-relay', 'node', '/combined-partner-relay.mjs', operation,
+  ], { cleanup, timeout: 20000 }));
+  const tenant = await cluster.tenant('smoke');
+  const book = await deployBook(cluster, tenant, barriers);
+  const { node, namespaceId, id } = book;
+  const peers = cluster.nodes.filter(n => n !== node);
+  assert.equal(peers.length, 2);
+  const link = await peerLink(cluster, barriers, ...peers);
+  const { membership: { epoch } } = await cluster.state(node);
+  const step = barriers.step(node, 'partner-upload', namespaceId + '/' + id, 1);
+  const gate = barriers.hold(step);
+  barriers.onCleanup(() => command('release', true));
+  assert.deepEqual(await command('arm/' + node + '/' + namespaceId + '/' + id), { owner: node });
+  const row = await book.write();
+  await book.read(row);
+  console.log('Partnered root', { node, epoch, shard: book.shard, peers });
+  const waiting = barriers.reach(step, await command('held'));
+  const request = await gate.reached;
+  assert.ok(peers.includes(request.node));
+  let release;
+  const refused = await book.remove(async () => {
+    gate.release();
+    await waiting;
+    release = await command('release');
+  });
+  await link.sample();
+  assert.equal((await cluster.state(node)).membership.epoch, epoch);
+  const trace = await command('trace');
+  assert.ok(!trace.overflow);
+  const keys = await oxKeys(parser, trace.events.map(e => e.key), { signal: barriers.signal });
+  const evidence = latePartner(trace.events.map((e, i) => ({ ...e, parsed: keys[i].parsed })),
+    release, { ...book, epoch, peers });
+  barriers.observe(step, evidence);
+  console.log('Late partner upload', { refused, ...evidence });
+  requireDeleted(refused);
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const { runSuite } = await import('../run.mjs');
+  const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
+  const name = 'combined-partner';
+  const probe = cluster => withBarriers(name, b => run(cluster, b, parser), { signal: cluster.signal });
+  const peer = peerLinkOptions();
+  const options = {
+    ...peer, composeOverlay: fileURLToPath(new URL('./combined-partner.yml', import.meta.url)),
+    membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
+    configureNode: node => ({
+      ...peer.configureNode(node),
+      storage: { endpoint: 'http://partner-relay:' + (8334 + Number(node.at(-1))),
+        credentialsFile: '/var/lib/coworkerd-secrets/server.json' },
+      durableObjects: { segmentIntervalMs: 1000 },
+    }),
+  };
+  process.exitCode = await runSuite([[name, probe]], process.argv[2], new AbortController().signal, options);
+}

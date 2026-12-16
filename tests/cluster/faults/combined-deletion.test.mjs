@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 import test from 'node:test';
-import { checkLateCreate } from './combined-deletion.case.mjs';
+import { checkLateCreate, lateRefusal } from './combined-deletion.case.mjs';
 import { delayedCreate } from './combined-relay.mjs';
 import { keys } from './first-smoke-relay.mjs';
 
@@ -61,4 +61,12 @@ test('the competing create reaches storage first and does not release the held r
     const late = (await command('trace')).events.at(-1);
     assert.throws(() => check([...events, late]), /publication after/);
   }
+});
+
+test('the losing writer must refuse the edit with a known outcome', () => {
+  const reply = (status, code) => lateRefusal({ status, text: JSON.stringify({ code }) });
+  assert.equal(reply(409, 'CONFLICT'), 'CONFLICT');
+  assert.equal(reply(503, 'STORAGE_UNAVAILABLE'), 'STORAGE_UNAVAILABLE');
+  assert.throws(() => reply(503, 'DEPLOYMENT_OUTCOME_UNKNOWN'));
+  assert.throws(() => reply(200, 'CONFLICT'));
 });

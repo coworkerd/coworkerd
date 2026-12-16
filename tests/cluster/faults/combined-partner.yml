@@ -1,0 +1,25 @@
+services:
+  peer-link:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    command: ["node", "/peer-relay.mjs"]
+    volumes:
+      - ../tests/cluster/faults/peer-relay.mjs:/peer-relay.mjs:ro
+  partner-relay:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    depends_on:
+      storage:
+        condition: service_started
+    command: ["node", "/combined-partner-relay.mjs"]
+    volumes:
+      - ../tests/cluster/faults/combined-partner-relay.mjs:/combined-partner-relay.mjs:ro
+      - ../tests/cluster/faults/first-smoke-relay.mjs:/first-smoke-relay.mjs:ro
+  apiserver:
+    depends_on:
+      partner-relay:
+        condition: service_started
+    environment:
+      COWORKERD_STORAGE_ENDPOINT: http://partner-relay:8334

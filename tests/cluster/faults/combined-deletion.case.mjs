@@ -31,6 +31,13 @@ export function checkLateCreate({ events, overflow }, boundary, key, namespaces)
   return { permanent: mark.end, release: boundary, stored: put.end, scanned: scan.end };
 }
 
+export function lateRefusal(reply) {
+  const { code } = json(reply, reply.status, 'late PATCH');
+  assert.ok((reply.status === 409 && code === 'CONFLICT') ||
+    (reply.status === 503 && code === 'STORAGE_UNAVAILABLE'), 'late PATCH must fail definitively');
+  return code;
+}
+
 async function run(cluster, barriers) {
   async function command(operation, cleanup = false) {
     return JSON.parse(await cluster.compose(['exec', '-T', 'combined-relay', 'node', '/combined-relay.mjs',
@@ -72,7 +79,7 @@ async function run(cluster, barriers) {
   const release = await command('release');
   assert.equal(release.held, true);
   const reply = await edit;
-  assert.ok([409, 503].includes(reply.status), 'late PATCH must fail');
+  const code = lateRefusal(reply);
   // Capture before any subsequent API lookup could supply a missing check.
   const proof = checkLateCreate(await command('trace'), release.order, key, ids);
   barriers.observe(step, proof);
@@ -80,7 +87,7 @@ async function run(cluster, barriers) {
   assert.equal((await cluster.api('/v1/tenants', {
     method: 'POST', body: { id: 'smoke' }, status: 409,
   })).code, 'CONFLICT');
-  console.log('Late manifest', { revision, ...proof, status: reply.status, code: json(reply, reply.status).code });
+  console.log('Late manifest', { revision, ...proof, status: reply.status, code });
 }
 
 export default {
