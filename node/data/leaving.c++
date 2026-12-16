@@ -955,7 +955,7 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
       !validPartnerList(nextTerm.owner.nodeId, nextTerm.partners) ||
       !validNewTermConfirmations(nextTerm.partners.size(), nextTerm.confirmations) ||
       !guards.isTermOpen || !guards.revalidateProposal || !guards.proposalNeeded ||
-      !guards.checkPartners || !stillAuthorized()) {
+      !stillAuthorized()) {
     co_return out;
   }
 
@@ -966,6 +966,9 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
 
   bool retryingOwnNext = false;
   if (sameTermIdentity(*cur, oldTerm)) {
+    // Fresh creates require the complete planning snapshot and a final
+    // synchronous plan check. A recorded winner needs neither on retry.
+    if (!guards.checkPartners || guards.expectedMembers.empty()) co_return out;
     retryingOwnNext = false;
   } else if (exactSameProposal(*cur, nextTerm)) {
     retryingOwnNext = true;
@@ -1015,13 +1018,11 @@ kj::Promise<PartnerSwitchResult> switchPartnersWithoutRelease(TermStore& store, 
     if (!stillAuthorized()) co_return out;
     if (!co_await guards.revalidateProposal(nextTerm)) co_return out;
     if (!stillAuthorized()) co_return out;
-    if (!guards.expectedMembers.empty() &&
-        !(co_await store.membershipCurrent(nextTerm.shard, guards.expectedMembers))) {
-      co_return out;
-    }
+    if (!(co_await store.membershipCurrent(nextTerm.shard, guards.expectedMembers))) co_return out;
     const std::span<const Member> expectedSpan(guards.expectedMembers);
     TermStore::CheckPartners partnerCheck = [&] {
-      return stillAuthorized() && guards.checkPartners();
+      // Computing the plan can outlast the lease even without a yield.
+      return stillAuthorized() && guards.checkPartners() && stillAuthorized();
     };
     if (!partnerCheck()) co_return out;
     const auto created = co_await store.createTerm(nextTerm,

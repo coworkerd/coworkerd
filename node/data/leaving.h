@@ -243,9 +243,10 @@ struct PartnerSwitchGuards {
   // the last wait, right before a fresh fence: coverage that settles the last
   // waiting write during an earlier wait then skips the drain (§6.4).
   std::function<bool(const TermRecord& nextTerm)> proposalNeeded;
-  // Optional membership snapshot for the final read and any requeue.
+  // Complete ordered membership used to plan a fresh proposal. An empty
+  // snapshot cannot authorize a drain. Compare after upload and on requeue.
   std::vector<Member> expectedMembers = {};
-  // Required for dispatch and each requeue (§§4.1, 6.2). Recompute the
+  // Required only for fresh dispatch and each requeue (§§4.1, 6.2). Recompute the
   // fenced plan synchronously using current reachability and stable return
   // intervals. Reject uncertainty or a change to the list or confirmation count.
   TermStore::CheckPartners checkPartners;
