@@ -1,4 +1,5 @@
 #include "restore-source.h"
+#include "restore-point.h"
 #include "ltx.h"
 
 #include <kj/debug.h>
@@ -230,6 +231,18 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
   KJ_REQUIRE(bool(selected) && selected->unixMs == 200 && store.scans == 6 && selected->image.through == 2 &&
       selected->image.checksum == checksum && selected->image.pageCount == PAGES - 1, store.scans);
   auto point = selected->request.resolved;
+  auto bookmark = "\"through\":\"2\",\"checksum\":\"" + std::to_string(checksum) +
+      "\",\"imageSha256\":\"" + point.imageSha256 + "\"";
+  KJ_REQUIRE(restoreAddress(db, "{" + bookmark + "}") == RestoreAddress(point));
+  KJ_REQUIRE(restoreAddress(db, R"({"timestamp":"9223372036854775807"})") == RestoreAddress(INT64_MAX));
+  KJ_REQUIRE(beforeFirstFile(int64_t{199}, 200) && !beforeFirstFile(int64_t{200}, 200) &&
+      !beforeFirstFile(int64_t{199}, std::nullopt) && !beforeFirstFile(point, 200));
+  KJ_REQUIRE(restorePointJson(*selected) == "{\"namespaceId\":\"" + ns + "\"," + bookmark +
+      ",\"writtenAtUnixMs\":\"200\"}");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { restoreAddress(db, R"({"timestamp":250})"); }) != kj::none);
+  KJ_REQUIRE(kj::runCatchingExceptions([&] {
+    restoreAddress(db, "{\"timestamp\":\"250\"," + bookmark + "}");
+  }) != kj::none);
   auto run = [&](Database source, RestoreAddress requested) {
     KJ_REQUIRE(source == db);
     return store.lookup(dir, requested);

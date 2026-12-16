@@ -23,7 +23,7 @@ namespace {
 
 // Four maximum-size SQLite pages per transfer. Both object and file
 // ranges repeat for arbitrarily large inputs.
-constexpr uint64_t WINDOW = 256 * 1024;
+constexpr uint64_t WINDOW = RestoreWorkers::WINDOW_BYTES;
 
 std::string readBytes(const kj::ReadableFile& file, uint64_t at, size_t n) {
   std::string bytes(n, 0);
