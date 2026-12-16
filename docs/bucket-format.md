@@ -315,9 +315,10 @@ refusal with a correctly configured read budget.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
-6. Except for the `current` hints in section 4.1, a reader that meets an unknown `format` number
-   or a registered must-understand feature it does not
-   know, stops (section 11). A change-list entry has its own version and follows section 7.1.
+6. A reader that encounters a registered must-understand feature it does
+   not know stops (section 11), even when reading a `current` hint.
+   An unknown `format` number also stops the reader, except on a `current`
+   hint (section 4.1). A change-list entry has its own version and follows section 7.1.
    Read-only clients ignore unknown fields, even when repeated. A second
    occurrence of a known field is invalid. For example, repeating an unknown
    extension in a manifest's restore position leaves the decoded position
