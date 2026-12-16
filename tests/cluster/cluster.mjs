@@ -261,11 +261,9 @@ export class Cluster {
       await mkdir(this.recoveryRelayGate, { mode: 0o755 });
       overrides['recovery-relay'] = {
         image: 'node:22-trixie', command: ['node', '/relay.mjs'], networks: ['backend'],
-        depends_on: { secrets: { condition: 'service_completed_successfully' } },
         volumes: [
           { type: 'bind', source: join(root, 'tests/cluster/recovery-relay.mjs'), target: '/relay.mjs', read_only: true },
           { type: 'bind', source: this.recoveryRelayGate, target: '/gates', read_only: true },
-          { type: 'volume', source: 'secrets', target: '/store-secrets', read_only: true, volume: { subpath: 'apiserver' } },
         ],
       };
     }
@@ -458,13 +456,6 @@ export class Cluster {
     assert.ok(Number.isSafeInteger(pid) && pid > 0);
     const names = await this.compose(['exec', '-T', node, 'sh', '-c', 'cat /proc/"$1"/task/*/comm', 'sh', String(pid)]);
     return names.split('\n').filter(name => /^cow-ingress-\d+$/.test(name)).length;
-  }
-
-  async releaseShardForRecoveryTest(namespaceId, { nodeId, nodeEpoch, shard, epoch }) {
-    assert.ok(this.recoveryRelayGate);
-    assert.match(namespaceId, /^[a-f0-9]{64}$/);
-    await this.compose(['exec', '-T', 'recovery-relay', 'node', '/relay.mjs', '--release',
-      namespaceId, nodeId, String(nodeEpoch), String(shard), String(epoch)]);
   }
 
   async tenant(name, quotas) {

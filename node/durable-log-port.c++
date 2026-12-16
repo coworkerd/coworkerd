@@ -641,7 +641,8 @@ uint64_t DurableLogPort::sqlWalFrameLimitBytes(const RootStorageRef& storage) co
 }
 
 kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
-  return askForState([](LogSide& side, std::string alarms) {
+  auto state = dataControl ? dataControl->dataState() : std::string();
+  return askForState([](LogSide& side, std::string alarms, std::string dataState) {
     eventLoopTrace::Span trace(eventLoopTrace::STATE_JSON);
     auto pending = side.writers ? side.writers->unconfirmed() : data::Pending{};
     auto section = side.log.json(alarms, pending.count, pending.bytes);
@@ -649,9 +650,13 @@ kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
       section.back() = ',';
       section += "\"peerSessions\":" + side.peers->json() + "}";
     }
+    if (!dataState.empty()) {
+      section.back() = ',';
+      section += "\"data\":" + dataState + "}";
+    }
     trace.finish(section.size());
     return section;
-  }, std::move(alarms));
+  }, std::move(alarms), std::move(state));
 }
 
 kj::Promise<std::string> DurableLogPort::memoryJson(size_t reportedAlarms, size_t scheduledAlarms) {

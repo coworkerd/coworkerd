@@ -29,6 +29,7 @@ struct WriterOpening;
 struct TermRecord;
 struct OwnerInventory;
 class NodeUploadBudget;
+class ShardWaitTracker;
 class OpenScratch;
 
 // One reserved scratch pool and the CONTROL loop's file descriptor
@@ -80,6 +81,9 @@ struct NodeControl {
   // A cold sibling lookup never walks another object's inventory.
   std::set<std::string> pendingSizes = {};
   RetirementView retirements = {};
+  std::shared_ptr<ShardWaitTracker> waits = {};
+  void beginTakeover(const Member&);
+  std::string dataState() const;
   bool rotate(uint64_t epoch);
   void ended(uint64_t epoch);
   void releaseOpenings();

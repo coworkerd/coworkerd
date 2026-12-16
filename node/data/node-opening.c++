@@ -8,6 +8,8 @@
 #include "local-partner.h"
 #include "opening-image.h"
 #include "node-partners.h"
+#include "data-state.h"
+#include "shard-routes.h"
 #include "../durable-log-port.h"
 #include "../alarm-schedule.h"
 
@@ -651,14 +653,46 @@ void NodeControl::releaseOpenings() {
   port.refreshDataPeers();
 }
 
+void NodeControl::beginTakeover(const Member& local) {
+  // Isolated grants without registered routes have no node admission.
+  if (!routes || !routes->departure) return;
+  KJ_REQUIRE(peers.ready(local) && routes->departure->mayOpenOrOwnShard(), "expired shard admission");
+  if (!waits) waits = std::make_shared<ShardWaitTracker>(*routes->departure, local.nodeEpoch);
+}
+
+std::string NodeControl::dataState() const {
+  std::vector<OpenDataState> open;
+  std::vector<WaitingShard> waiting;
+  if (waits && routes->departure->mayOpenOrOwnShard()) {
+    for (auto& [_, held]: openings) {
+      if (auto binding = held->partners.lock()) {
+        if (auto row = binding->snapshot()) open.push_back(std::move(*row));
+      }
+    }
+    waiting = waits->allWaiting();
+    std::erase_if(waiting, [&](auto& row) {
+      return revocations->isRevoked(row.shard, {WRITE_GENERATION, row.candidate});
+    });
+  }
+  return dataStateJson(open, waiting, std::nullopt);
+}
+
 bool NodeControl::rotate(uint64_t epoch) {
+  auto prior = peers.epoch();
   if (!peers.rotate(epoch)) return false;
+  if (waits) {
+    if (epoch) waits->beginLocalEpoch(epoch);
+    else waits->expireLocalEpoch(prior);
+  }
   releaseOpenings();
   return true;
 }
 
 void NodeControl::ended(uint64_t epoch) {
-  if (peers.ended(epoch)) releaseOpenings();
+  if (peers.ended(epoch)) {
+    if (waits) waits->expireLocalEpoch(epoch);
+    releaseOpenings();
+  }
 }
 
 bool NodeGrant::canAcquire(const TermRecord& proposal) const {
@@ -815,6 +849,7 @@ kj::Promise<Takeover> NodePartners::change() {
       pending.reset();
       coverage.progress(original.number, PartnerBlocker::MEMBERSHIP);
     }
+    if (grant->node->waits) grant->node->waits->observeTakeover(original, result);
     co_return result;
   }
   auto& next = pending->next;
@@ -840,6 +875,7 @@ kj::Promise<Takeover> NodePartners::change() {
   };
   if (!authorized() || !co_await grant->adopt(term, authorized, install))
     result.status = Takeover::SUPERSEDED;
+  if (grant->node->waits) grant->node->waits->observeTakeover(original, result);
   co_return result;
 }
 

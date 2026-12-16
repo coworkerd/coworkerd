@@ -144,12 +144,18 @@ private:
     std::vector<Member> view;
     if (claim.selection) view = std::move(*claim.selection);
     else view = co_await members.read(shard);
+    node->beginTakeover(local);
     auto result = co_await takeOver(store, partners, proposal, std::move(view),
         std::move(markDue), uploadedSoleTerm, policy);
-    if (result.status != Takeover::OPEN) co_return result;
-    auto current = [&] { return !store.fenced(proposal); };
-    if (!co_await adopt({WRITE_GENERATION, proposal.number}, current, [&] { rememberOpen(proposal, uploadedSoleTerm); }))
-      result.status = Takeover::SUPERSEDED;
+    if (result.status == Takeover::OPEN) {
+      auto current = [&] { return !store.fenced(proposal); };
+      if (!co_await adopt({WRITE_GENERATION, proposal.number}, current,
+          [&] { rememberOpen(proposal, uploadedSoleTerm); })) result.status = Takeover::SUPERSEDED;
+    }
+    if (node->waits) {
+      if (result.lastOpen) node->waits->observeTakeover(store.lastOpen(result.lastOpen), result);
+      else node->waits->observeFirstTerm(shard, result);
+    }
     co_return result;
   }
 

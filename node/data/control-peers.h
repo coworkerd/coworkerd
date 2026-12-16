@@ -39,6 +39,8 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(ControlPeers);
 
+  uint64_t epoch() const { return local ? local->nodeEpoch : 0; }
+
   bool ended(uint64_t epoch) {
     return local && epoch == local->nodeEpoch && rotate(0);
   }

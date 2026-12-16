@@ -4851,55 +4851,60 @@ async function durableCopyReservationRefusal(cluster) {
 }
 
 async function durableSlowHolder(cluster) {
+  await waitForDurableMembership(cluster);
   const tenant = await takeoverWriter(cluster, 'slow-holder-test');
-  const [first] = cluster.nodes;
   const namespace = () => cluster.api(`${tenant.path}/workers/object/namespaces/Record`, { token: tenant.token });
-  await eventually('the original holder confirms the value', async () => {
-    const response = await workerCall(cluster, first, tenant, 'object', { method: 'POST', body: 19 });
-    assert.equal(json(response, 200, 'confirmed value'), 19);
-  });
+  const response = await workerCall(cluster, cluster.nodes[0], tenant, 'object', { method: 'POST', body: 19 });
+  assert.equal(json(response, 200, 'confirmed value'), 19);
   const { namespaceId, owners: [original] } = await namespace();
   assert.ok(original && !original.released);
-  const originalState = await cluster.state(original.nodeId);
-  const ingress = cluster.nodes.find(node => node !== first && node !== original.nodeId);
-  const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update('takeover').digest('hex');
-  const gate = join(cluster.recoveryRelayGate, original.nodeId);
+  const peers = await waitForWalPeers(cluster, original.nodeId);
+  const [successor, slow] = shardOwnerOrder(peers, namespaceId, original.shard);
+  const before = await cluster.state(slow);
+  const gate = join(cluster.recoveryRelayGate, slow);
+  const read = () => workerCall(cluster, successor, tenant, 'object');
+  const waiting = async () => {
+    const { durableLog } = await cluster.state(successor);
+    return durableLog.data.waiting.find(row => row.namespaceId === namespaceId && row.shard === original.shard);
+  };
+  const refused = async () => {
+    assert.equal(json(await read(), 503, 'a live partner still owes finish').code, 'DO_SHARD_WAITING');
+  };
+
+  // P=2, Q=1. The successor can finish its own copy. The other partner
+  // must also answer, even if the confirmed value is already in the bucket.
   await writeFile(gate, '');
   try {
-    // Inject the normal handoff marker while keeping the previous node and its
-    // heartbeat alive. The relay withholds Cap'n Proto replies from that node.
-    await cluster.releaseShardForRecoveryTest(namespaceId, { ...original, nodeEpoch: originalState.durableLog.nodeEpoch });
-    let answered = false;
-    const read = workerCall(cluster, ingress, tenant, 'object', { timeout: 34000 })
-      .then(value => { answered = value.status === 200; return { value }; }, error => ({ error }));
-    const takeover = await eventually('a successor has acquired the released shard', async () => {
-      const { owners } = await namespace();
-      const newOwner = owners.find(owner => owner.shard === original.shard);
-      assert.ok(newOwner && !newOwner.released && newOwner.nodeId !== original.nodeId &&
-        BigInt(newOwner.epoch) > BigInt(original.epoch));
-      return newOwner.nodeId;
+    await cluster.compose(['kill', '-s', 'SIGKILL', original.nodeId]);
+    const pending = await eventually('the successor is missing only the live partner', async () => {
+      const entry = await waiting();
+      assert.ok(entry && BigInt(entry.candidateTerm) > BigInt(original.epoch));
+      assert.equal(entry.lastOpenTerm, String(original.epoch));
+      assert.equal(entry.requiredAnswers, 2);
+      assert.equal(entry.receivedAnswers, 1);
+      assert.deepEqual(entry.missingPartners, [slow]);
+      return entry;
     });
-    await eventually('the successor is waiting past the deadline for the live holder', async () => {
-      const state = await cluster.state(takeover);
-      const entry = state.durableLog.recovery.scheduler.entries.find(row => row.object.startsWith(`${namespaceId}/${id}/`));
-      assert.ok(state.durableLog.recovery.cutsHeldOwnerLive > 0 && entry);
-      assert.equal(entry.owner, original.nodeId);
-      assert.equal(entry.ownerEpoch, originalState.durableLog.nodeEpoch);
-      assert.ok(entry.waitingMs >= 8500);
-      assert.equal(state.durableLog.objects.activeRebuilds, 0);
-      assert.ok(state.durableLog.peerSessions[original.nodeId].tailFailures > 0, 'a real page timeout marked its session');
-    }, { timeout: 22000, interval: 75 });
-    assert.equal(answered, false, 'the successor cannot serve the object while the holder is slow');
-    const stillAlive = await cluster.state(original.nodeId);
-    assert.equal(stillAlive.membership.selfExpired, false);
-    assert.equal(stillAlive.membership.leaseFences, originalState.membership.leaseFences);
+    await refused();
+    // Hold replies for a full membership loss window beyond the first
+    // timed-out round. The partner still renews its lease in the bucket.
+    const { ttlSeconds, livenessGraceMs } = cluster.membership;
+    await delay(ttlSeconds * 1000 + livenessGraceMs);
+    await refused();
+    assert.deepEqual(await waiting(), pending);
+    const after = await cluster.state(slow);
+    assert.equal(after.durableLog.nodeEpoch, before.durableLog.nodeEpoch);
+    assert.equal(after.membership.selfExpired, false);
+    assert.equal(after.membership.leaseFences, before.membership.leaseFences);
     await unlink(gate);
-    const { value, error } = await read;
-    if (error) throw error;
-    assert.deepEqual(json(value, 200, 'the successor read after the holder replied'), [19]);
-    const settled = await cluster.state(takeover);
-    assert.equal(settled.durableLog.recovery.ownerSilent, 0);
-    assert.equal(settled.durableLog.recovery.bounded, 0);
+    await eventually('the same candidate opens and serves the confirmed value after finish', async () => {
+      assert.deepEqual(json(await read(), 200, 'confirmed value after finish'), [19]);
+      const owner = (await namespace()).owners.find(row => row.shard === original.shard);
+      assert.equal(owner.nodeId, successor);
+      assert.equal(String(owner.epoch), pending.candidateTerm);
+      assert.equal(owner.released, false);
+      assert.equal(await waiting(), undefined);
+    });
   } finally {
     await unlink(gate).catch(error => { if (error.code !== 'ENOENT') throw error; });
   }
