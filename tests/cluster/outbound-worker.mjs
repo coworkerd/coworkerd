@@ -219,7 +219,11 @@ export async function outboundWorker(cluster) {
     }
   });
   for (const current of cluster.nodes) {
-    assert.equal((await call(current, first)).error, 'EGRESS_FAILED: outbound-unavailable');
+    const refusal = json(await request(cluster.urls[current],
+      `/${first.name}/caller`, {timeout: 10000}), 503, 'colliding outbound policy');
+    assert.equal(refusal.code, 'WORKER_INVALID');
+    assert.equal(refusal.reason, `Required outbound entry unavailable: ${platform.name}/policy`);
+    assert.equal(refusal.dispatched, false);
     assert.equal((await cluster.state(current)).executions.filter(row =>
       row.kind === 'outboundPolicy' && row.target === `${platform.name}/policy@v3`).length, 0,
       'a selected-version collision is refused before the policy invocation');

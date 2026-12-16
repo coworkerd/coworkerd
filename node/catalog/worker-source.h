@@ -66,6 +66,12 @@ public:
 
   const VersionPin& loaderPin() const { return loader; }
 
+  // A self export uses this Worker's loader identity. A stored service pin
+  // still needs a declared edge, even if it names this Worker.
+  bool matchesLoopbackPin(const VersionPin& requested) const {
+    return requested == loader && requested != bound().pin;
+  }
+
   const VersionDefinition& version() const { return closure->definition(loader.workerId); }
 
   // Keep the policy closure separate. It cannot supply a service pin
