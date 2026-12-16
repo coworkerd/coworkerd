@@ -192,6 +192,7 @@ public:
 
 private:
   template <typename> friend class CredentialRequests;
+  template <typename> friend class BucketRemoval;
   template <typename, typename> friend class InventoryRequests;
   const state::Bucket expected;
   const state::MemberFeatures local;
