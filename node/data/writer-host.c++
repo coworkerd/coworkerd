@@ -20,6 +20,55 @@ WriterRoute WriterOpening::route() const {
   return {durableHostName(ref.namespaceId, ref.objectId, ref.dataEpoch), ref.uniqueKey, ref.storageId};
 }
 
+// Only the owner of a reserved, unpublished slot can replace its files.
+// The source is O8's private verified image. No name from the channel
+// participates in directory or filename selection.
+void WriterOpening::installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const {
+  auto live = [&] {
+    KJ_REQUIRE(held() && owns() && !admission.expired() && !served->load(), "expired root installation");
+  };
+  live();
+  auto target = route();
+  KJ_REQUIRE(isObjectStorageDirectory(target.uniqueKey) && !image->physical);
+  auto fs = kj::newDiskFilesystem();
+  auto path = fs->getCurrentPath().evalNative(stack.string().c_str());
+  auto root = fs->getRoot().openSubdir(path, kj::WriteMode::MODIFY);
+  auto mode = kj::WriteMode::CREATE | kj::WriteMode::MODIFY;
+  auto objects = root->openSubdir(kj::Path({"do"}), mode);
+  auto folder = objects->openSubdir(kj::Path({target.uniqueKey.c_str()}), mode);
+  auto file = [&](const char* suffix) { return kj::Path({kj::str(target.storageId.c_str(), ".sqlite", suffix)}); };
+  // An interrupted K2 write requires exclusive reconciliation with its
+  // original ticket. A successful bucket replay does not release it.
+  KJ_REQUIRE(!folder->exists(file("-wal-pending")), "unsettled root WAL");
+  auto discardTail = [&] {
+    live();
+    for (auto suffix: {"-wal", "-shm", "-journal"}) folder->tryRemove(file(suffix));
+  };
+  auto& base = image->recovered.database;
+  if (base.pageCount) {
+    auto source = image->reader();
+    uint64_t size = uint64_t(base.pageSize) * base.pageCount;
+    KJ_REQUIRE(source->stat().size == size);
+    auto replacement = folder->replaceFile(file(""), mode);
+    auto buffer = kj::heapArray<kj::byte>(256u << 10);
+    for (uint64_t offset = 0; offset < size;) {
+      live();
+      auto part = buffer.first(std::min<uint64_t>(buffer.size(), size - offset));
+      KJ_REQUIRE(source->read(offset, part) == part.size(), "short verified root");
+      replacement->get().write(offset, part);
+      offset += part.size();
+    }
+    replacement->get().sync();
+    discardTail();
+    replacement->commit();
+  } else {
+    discardTail();
+    folder->tryRemove(file(""));
+  }
+  folder->sync();
+  live();
+}
+
 struct WriterHost::Process {
   uint64_t generation;
   size_t requests = 0;
@@ -49,6 +98,7 @@ struct WriterHost::Writer final: OwnerIO {
   Opening opening;
   std::shared_ptr<ShardOpenings> cuts;
   std::shared_ptr<CheckpointBinding> checkpoint = std::make_shared<CheckpointBinding>();
+  kj::Own<kj::ReadableFile> preimage;
   std::shared_ptr<OwnerStream> stream;
   std::unique_ptr<ObjectSize> sizes;
   std::unique_ptr<OwnerWrites> writes;
@@ -70,8 +120,8 @@ struct WriterHost::Writer final: OwnerIO {
     auto& first = *opening;
     auto& db = first.db();
     auto term = first.term();
-    KJ_REQUIRE(!db.number && first.winner.partners.empty() && !first.image->recovered.database.through &&
-        !first.image->recovered.database.pageCount && first.cut.start == 1 &&
+    KJ_REQUIRE(!db.number && first.winner.partners.empty() && !first.image->physical &&
+        first.cut.start && first.cut.start - 1 <= first.image->history.plan().through &&
         first.winner.owner == first.start.local && first.space.namespaceId == db.object.namespaceId &&
         first.process.dataEpoch &&
         first.process.policy.singleRequestBytes == DEFAULT_ENCODED_SMALL_LOG_LIMIT &&
@@ -141,7 +191,19 @@ struct WriterHost::Writer final: OwnerIO {
     KJ_REQUIRE(leased() && entry.database == opening->db() && entry.term == opening->term());
     return kj::READY_NOW;
   }
-  std::string oldPage(uint64_t, uint32_t) override { KJ_UNREACHABLE; }
+  std::string oldPage(uint64_t through, uint32_t number) override {
+    // Only O5 construction reads this fd. Never use the replaceable
+    // SQLite pathname to establish a checksum slot.
+    auto& base = opening->image->recovered.database;
+    KJ_REQUIRE(preimage.get() && base.through == through && number && number <= base.pageCount);
+    std::string page(base.pageSize, '\0');
+    auto offset = uint64_t(number - 1) * base.pageSize;
+    KJ_REQUIRE(preimage->read(offset, kj::arrayPtr(page.data(), page.size()).asBytes()) == page.size());
+    // Equal damage to two pages can cancel in the database XOR.
+    KJ_REQUIRE(ltx::pageChecksum(number, page) == opening->image->recovered.sidecar.checksums.at(number - 1),
+        "recovered page changed before owner attachment");
+    return page;
+  }
   kj::Promise<void> ensureFacet(Database, Term) override { KJ_UNREACHABLE; }
   kj::Promise<void> send(std::string, const Commit&, bool) override { KJ_UNREACHABLE; }
   void uploaded(std::string, const Database&, Term, uint64_t) override { KJ_UNREACHABLE; }
@@ -204,10 +266,13 @@ struct WriterHost::Writer final: OwnerIO {
     h.local = [this](auto&) { return std::vector{stream->sizes().current()}; };
     h.coldVersion = [this](auto& ns) { return host.growth.coldVersion(ns); };
     h.install = [this](const Object& object, auto, uint64_t version, auto charges) {
-      KJ_REQUIRE(charges.size() == 1 && charges.contains(0) && !charges.at(0).currentBytes &&
-          host.growth.coldVersion(object.namespaceId) == version && !host.growth.objectBytes(object));
-      host.growth.loadVerifiedObject(object, {{0, 0}});
-      host.growth.reopenEvictedDatabase(opening->db(), 0);
+      auto& base = opening->image->recovered.database;
+      auto bytes = uint64_t(base.pageSize) * base.pageCount;
+      auto previous = host.growth.objectBytes(object);
+      KJ_REQUIRE(charges.size() == 1 && charges.contains(0) && charges.at(0).currentBytes == bytes &&
+          host.growth.coldVersion(object.namespaceId) == version && (!previous || previous == bytes));
+      host.growth.loadVerifiedObject(object, {{0, bytes}});
+      host.growth.reopenEvictedDatabase(opening->db(), bytes);
     };
     h.update = [this](auto& db, auto charge) {
       return opening->db() == db && host.growth.databaseBytes(db) == charge.currentBytes;
@@ -226,18 +291,29 @@ struct WriterHost::Writer final: OwnerIO {
       co_return leased() && co_await host.latest(opening);
     };
     hooks.hint = [this](AlarmHint hint) { return ensureHint(std::move(hint)); };
+    auto& base = first.image->recovered.database;
+    if (base.through) {
+      PublicationPoint point{{first.db(), first.term(), base.through, base.pageSize, base.pageCount}, base.checksum};
+      hooks.point = [point](uint64_t through) {
+        KJ_REQUIRE(through == point.image.through, "missing live publication position");
+        return point;
+      };
+    }
+    if (base.pageCount) preimage = first.image->reader();
     stream = std::make_shared<OwnerStream>(first.image->history, first.winner, std::nullopt,
         *cuts, objects(), first.start.expected, *this, *host.budget,
         defaultPendingLimits(host.log.settings.config.confirmTimeoutMs), policy,
         std::move(hooks), first.image->recovered, first.listing,
         [this] { return leased(); }, [this](OwnerAction data) { return persist(std::move(data)); });
+    preimage = nullptr;
     checkpoint->stream = stream;
     sizes = std::make_unique<ObjectSize>(first.db().object, first.term(), first.space.tenantId, accounting());
     co_await sizes->prepare();
     KJ_REQUIRE(accepting() && sizes->prepared(first.db()));
     writes = std::make_unique<OwnerWrites>(stream->sizes(), *sizes, host.growth, stream->owner(),
         PublicationPolicy(ltxBlockEncoder(policy.singleRequestBytes)),
-        [this](uint64_t bytes) { return stream->recordBytes(bytes); }, OwnerWrites::Image::NEW_SQLITE_FILE);
+        [this](uint64_t bytes) { return stream->recordBytes(bytes); },
+        base.through ? OwnerWrites::Image::RECORDED : OwnerWrites::Image::NEW_SQLITE_FILE);
   }
 
   NodeImage binding() {
@@ -280,9 +356,14 @@ kj::Promise<void> WriterHost::install(Opening input) {
       "writer generation not active");
   KJ_REQUIRE(streams.emplace(key, std::move(slot)).second, "database already has an owner");
   bool installed = false;
-  KJ_DEFER(if (!installed) streams.erase(key));
+  KJ_DEFER(if (!installed) {
+    streams.erase(key);
+    growth.evictDatabase(input->db());
+  });
   co_await writer.prepare();
   KJ_REQUIRE(!child.draining && !child.ending, "process ended during registration");
+  co_await log.prepareWriterRoot(input);
+  KJ_REQUIRE(writer.accepting() && !child.draining && !child.ending, "lost writer during root installation");
   auto& object = input->db().object;
   DurableLog::ObjectIdentity source{object.namespaceId, object.objectId, input->space.tenantId,
       target.dataEpoch, input->winner.number, input->winner.shard.number};

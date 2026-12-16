@@ -48,6 +48,7 @@ struct WriterOpening {
   Term term() const { return {WRITE_GENERATION, winner.number}; }
   bool owns() const;
   WriterRoute route() const;
+  void installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const;
 };
 
 // All borrows into the account, the size history, O5 and its uploader

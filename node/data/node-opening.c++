@@ -301,6 +301,7 @@ struct FirstRoot final: LocalDatabase {
   Database db;
   Term term;
   std::optional<File> sent, confirmed;
+  std::optional<LocalPosition> selected;
   bool saved = false, served = false;
 
   FirstRoot(const std::shared_ptr<OpenedShard>& holder, Database db)
@@ -331,8 +332,17 @@ struct FirstRoot final: LocalDatabase {
   void finishFile(uint32_t, uint32_t) override { KJ_UNREACHABLE; }
   kj::Promise<void> checkpoint() override { KJ_UNREACHABLE; }
   void save(LocalCheckpoint check, ltx::Sidecar sums) override {
-    KJ_REQUIRE(!served && confirmed && confirmed->start == 1 && check.position == LocalPosition{} &&
-        !check.endpoint && sums.pageSize == 4096 && sums.checksums.empty(), "expected an empty root");
+    KJ_REQUIRE(!served && !saved && confirmed && selected == check.position &&
+        confirmed->start && confirmed->start - 1 <= check.position.through &&
+        bool(check.endpoint) == bool(check.position.through), "different root selection");
+    if (check.endpoint) {
+      auto& end = *check.endpoint;
+      KJ_REQUIRE(end.key.database == db && end.key.file.end == check.position.through &&
+          end.key.file.term == check.position.term && end.checksum == check.position.checksum &&
+          sums.pageSize == end.pageSize && sums.checksums.size() == end.pageCount);
+    } else {
+      KJ_REQUIRE(check.position == LocalPosition{} && sums.pageSize == 4096 && sums.checksums.empty());
+    }
     saved = true;
   }
   void serve() override {
@@ -348,9 +358,10 @@ kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr
   KJ_REQUIRE(grant->live() && !held->draining && held->cuts.owns(db, term) &&
       grant->registration() == held->registration, "lost root registration");
   auto slot = std::make_shared<FirstRoot>(held, db);
-  NodeOpen open{db, term, 4096, slot, {}, [](NodeImage image, auto) -> kj::Promise<void> {
+  NodeOpen open{db, term, 4096, slot, {}, [slot](NodeImage image, auto) -> kj::Promise<void> {
     KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor &&
-        !image.image->history.plan().through, "expected an unbound first root");
+        image.image->history.database() == slot->db, "expected an unbound first root");
+    slot->selected = verifiedPosition(image.image->history);
     return kj::READY_NOW;
   }};
   open.process = std::move(target);
@@ -986,7 +997,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   };
   if (request.process) {
     KJ_REQUIRE(!request.facet && !request.peer && held->winner.partners.empty() &&
-        !staged->recovered.database.through && node->revocations && !needsLocalSize(db),
+        !staged->physical && node->revocations && !needsLocalSize(db),
         "process requires a settled first root");
     // CONTROL installs the selected image. No callback in this view
     // may attach a second stream or bind a writer on the wrong loop.

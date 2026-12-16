@@ -1,5 +1,6 @@
 #include "durable-log.h"
 #include "data/replay-job.h"
+#include "data/writer-host.h"
 #include "data/owner-files.h"
 #include "data/owner-handover.h"
 #include "data/partner-disk.h"
@@ -6874,6 +6875,22 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
       return pool->running() && lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
     });
   });
+}
+
+// Hold the database's rebuild gate through completion even if CONTROL
+// abandons the request. No later selection may race this installation.
+kj::Promise<void> DurableLog::prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening) {
+  auto& owner = opening->start.local;
+  KJ_REQUIRE(opening->owns() && owner.nodeId == settings.nodeId && owner.nodeEpoch == nodeEpoch &&
+      registeredAt(nodeEpoch) && lease && enabled() && rebuildFileWorkers);
+  auto name = data::databasePrefix(opening->db());
+  return runRebuildFileJob(name, [opening = std::move(opening), lease = lease,
+      pool = rebuildFileWorkers.get(), root = settings.stackDirectory] {
+    opening->installRoot(root, [&] {
+      return pool->running() && lease->judge(opening->start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+    });
+    return true;
+  }).ignoreResult();
 }
 
 // Partner verification uses the same bounded worker pool as first

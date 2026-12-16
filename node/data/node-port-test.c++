@@ -938,7 +938,22 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
   bool maintenance = line == "namespace";
-  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance);
+  bool reopen = line == "reopen";
+  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance || reopen);
+  auto storage = makeRootStorageRef(db.object.namespaceId, db.object.objectId, 1);
+  constexpr std::string_view debris = "not a selected file";
+  auto seedStale = [&](const char* suffix, uint32_t facet = 0) {
+    auto path = storage.databasePath(stack, facet, suffix);
+    auto fs = kj::newDiskFilesystem();
+    auto file = fs->getRoot().openFile(fs->getCurrentPath().evalNative(path.string().c_str()),
+        kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    file->writeAll(kj::arrayPtr(debris.data(), debris.size()).asBytes());
+  };
+  if (reopen) {
+    std::filesystem::create_directories(storage.directory(stack));
+    for (auto suffix: {"", "-wal", "-journal", "-shm"}) seedStale(suffix);
+    seedStale("", 1);
+  }
   auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{"durable", 7, 1,
       {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}});
   auto request = NodeOpen{db, term, 4096, slot, {},
@@ -1019,6 +1034,11 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
       place.channelMissing, place.notReady, place.generationMustClose);
   auto firstPlace = kj::mv(firstRequest).wait(wait);
   KJ_REQUIRE(firstPlace.ready && grant.live() && !slot->served);
+  if (reopen) {
+    for (auto suffix: {"", "-wal", "-journal", "-shm"})
+      KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
+    KJ_REQUIRE(std::filesystem::exists(storage.databasePath(stack, 1)));
+  }
   place.hold.neverSent();
   firstPlace.hold.neverSent();
   refused(grant.openDatabase(request), wait);
@@ -1146,6 +1166,41 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   grant.openDatabase({db, term, 4096, restored, {}, restore}).wait(wait);
   KJ_REQUIRE(restored->served && restored->recorded()->position.through == 2);
   std::cout << "ox-replayed " << second->postChecksum << std::endl;
+  if (!reopen) return;
+
+  std::getline(std::cin, line);
+  auto next = uint32_t(std::stoul(line));
+  KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) ==
+      uint64_t(logical->endpoint->pageCount) * logical->endpoint->pageSize);
+  KJ_REQUIRE(channel.launch("durable-8", 8, next, kj::OwnFd(4)) == "3");
+  std::cout << "ox-restarting" << std::endl;
+  std::getline(std::cin, line);
+  KJ_REQUIRE(line == "ready");
+  for (auto suffix: {"", "-wal", "-journal", "-shm", "-wal-pending"}) seedStale(suffix);
+  // The marker requires separate reconciliation. An otherwise valid
+  // replay cannot clear it or replace the suspect WAL in passing.
+  auto denied = reserve(object, 8);
+  KJ_REQUIRE(!denied.ready && std::filesystem::file_size(storage.databasePath(stack, 0, "-wal")) == debris.size() &&
+      std::filesystem::file_size(storage.databasePath(stack, 0)) == debris.size());
+  KJ_REQUIRE(std::filesystem::remove(storage.databasePath(stack, 0, "-wal-pending")));
+  auto read = reserve(object, 8);
+  KJ_REQUIRE(read.ready, read.code.c_str(), read.reason.c_str());
+  auto bytes = uint64_t(logical->endpoint->pageCount) * logical->endpoint->pageSize;
+  KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) == bytes &&
+      std::filesystem::file_size(storage.databasePath(stack, 1)) == debris.size());
+  for (auto suffix: {"-wal", "-journal", "-shm"})
+    KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
+  read.hold.sent();
+  auto resumed = grant.writerAttached(db, term);
+  KJ_REQUIRE(!resumed.poll(wait));
+  std::cout << "ox-read-held" << std::endl;
+  std::getline(std::cin, line);
+  KJ_REQUIRE(line == "exited");
+  kj::mv(resumed).wait(wait);
+  read.hold.finish();
+  channel.ended("durable-8").wait(wait);
+  KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2 && disk.evidence().published == 2 &&
+      bool(budget->reserve(db, term, 4ull << 30)));
 }
 
 void firstDatabase(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shards, NodeGrant& grant,
@@ -2070,7 +2125,14 @@ void nodePortTest(std::string_view mode) {
       mode == "data-port-fenced" || rotate || restart;
   bool opening = mode == "data-port-open" || writer;
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
-  KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
+  if (mode == "data-port-log") {
+    // The second threaded process uses this same isolated stack. Never
+    // attach to or remove a directory that preceded the fixture.
+    root = (std::filesystem::current_path() / "ox-stack").string();
+    KJ_REQUIRE(std::filesystem::create_directory(root));
+  } else {
+    KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
+  }
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;

@@ -629,7 +629,31 @@ until the matching hold returns. A hold for another process cannot
 delay maintenance. This checks the node side of the relay contract.
 It does not run a WebSocket client.
 
-All three runs use the daemon's `openObject` and `reserveObject` calls.
+For the process restart case, use a fresh private working directory
+for both children and the fixture. The fixture creates `ox-stack` there
+exclusively and removes it at exit. Give the first child `run-shared`
+instead of `run`. Set `writerSockets.process.reopen` with a second
+process socket and these callbacks. Each generation has one connection
+for all its databases.
+
+- Pass the node end as `fd`. After exit and independent bucket replay,
+  `start()` starts the second child with its end and the argument
+  `reopen`, returning its pid. Use generation 8 after generation 7.
+- `waitForReady()` consumes the second child's `ready` line. After
+  registration, `dispatch()` writes `read` and a newline.
+- `waitForExit()` checks normal exit and returns the checksum from
+  `reopened 2 <checksum>` as a BigInt. Compare it with both the second
+  confirmation and the independently replayed image. The kernel also
+  checks that the single SQL row has value 42 and a 150000-byte payload.
+
+Before the initial dispatch the fixture seeds stale main, WAL, journal
+and shared memory files. Before the second it spoils them again. A
+synthetic pending WAL marker must first block replacement. After removing
+that fixture marker, require a fresh replay, no surviving WAL tail, a
+separate facet file left intact and a read with no new commit. The node
+and term stay live throughout this process restart.
+
+All four runs use the daemon's `openObject` and `reserveObject` calls.
 Two concurrent first reservations share a root slot, cut and account.
 An alarm waiter for the same activation joins that opening. An alarm
 from a different term, data epoch or tenant must return immediately.
