@@ -129,6 +129,9 @@ public:
   // identity included. Check the actual stored bytes after an ambiguous PUT.
   // The default uses the same complete manifest and typed quota errors as the tool.
   virtual std::string encode(const state::Manifest&, state::ManifestLimits) const;
+  // A storage failure without isWriteOutcomeUnknown means this call
+  // could not commit. Mark ambiguous dispatches, including a lost reply.
+  // Such a failure on a retry cannot settle an earlier dispatch.
   virtual kj::Promise<CreatedRevision> createRevision(state::ManifestKey, std::string bytes) = 0;
   virtual kj::Promise<void> publishCurrent(state::ManifestKey) = 0;
 };

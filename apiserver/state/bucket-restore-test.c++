@@ -200,7 +200,10 @@ void uncertain(kj::WaitScope& wait) {
   BucketRestore service(r.names.tenants, r.names, {});
   auto call = [&](int64_t time) { return service.activate("a", "db", db, restoreIntent, time); };
   r.o.beforeCreate = [&](auto k) {
-    if (k == rev(2)) failStorage("missing activation reply");
+    if (k != rev(2)) return;
+    auto error = storageFailure(kj::Exception::Type::FAILED, kj::str("missing activation reply"));
+    markWriteOutcomeUnknown(error);
+    kj::throwFatalException(kj::mv(error));
   };
   check(isWriteOutcomeUnknown(failed(wait, call(250))), "activation loss treated as rejection");
   r.o.beforeCreate = {};
