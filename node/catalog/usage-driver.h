@@ -24,6 +24,8 @@ public:
 
   void request(const std::string& tenant) { if (!closing) sampler.request(tenant); }
   void egress(const std::string& tenant, uint64_t bytes) { if (!closing) sampler.egress(tenant, bytes); }
+  // Only file membership can construct a driver without a row writer.
+  bool admitsLoad() const { return !closing && (!ledger || ledger->admitsLoad()); }
   kj::Promise<void> run();
   // Called after the pool closes. Stop both timers, join any outstanding
   // work, take the last sample and try every dirty identity.

@@ -15,7 +15,7 @@ class NodeDeployment final: public DesiredState {
 public:
   NodeDeployment(NodeBinding<Objects>& node, DesiredStateConfig config, kj::Timer& timer,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger,
+      DeploymentInvalidation& cache, LoadAdmission ledger,
       typename Live::Updates updates, ConsoleQuotas quotas)
       : node(node), settings(checkedConfig(node, std::move(config))), timer(timer),
         limits(limits), defaultHost(std::move(defaultHost)), revoked(revoked), cache(cache), ledger(ledger),
@@ -132,7 +132,7 @@ private:
   const std::string defaultHost;
   data::NamespaceRevocations& revoked;
   DeploymentInvalidation& cache;
-  TenantAccounting& ledger;
+  LoadAdmission ledger;
   typename Live::Updates updates;
   ConsoleQuotas quotas;
   const SecretsKey key;
