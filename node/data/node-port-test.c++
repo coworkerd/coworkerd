@@ -2711,6 +2711,55 @@ static void activeRootTest() {
   KJ_REQUIRE(nested != nullptr && *nested == *selected);
 }
 
+// The forwarding listener tests use the same marker, registration lookup and
+// CONTROL dependencies as the node port tests. Keep them alive until LOG exits.
+state::Bucket setupListenerBucket(kj::AsyncIoContext& io, const ObjectStoreConfig& config) {
+  ObjectStore objects(config, io.provider->getNetwork(), io.provider->getTimer());
+  auto bucket = state::newBucket(xs::FORMAT);
+  state::MemberFeatures member{"a", bucket.clusterId, {}};
+  Exclusive exclusion;
+  exclusion.store = &objects;
+  xs::SetupStore<ObjectStore> setup(objects, exclusion);
+  KJ_REQUIRE(!xs::setup(setup, member).wait(io.waitScope));
+  return bucket;
+}
+
+kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, const ObjectStoreConfig& config,
+    const std::filesystem::path& root, const state::Bucket& bucket, const std::string& id, uint64_t epoch) {
+  struct Fixture {
+    coworkerd::MembershipView membership;
+    Reader reader;
+    Catalog tenants;
+    std::shared_ptr<NamespaceRevocations> registry = std::make_shared<NamespaceRevocations>();
+    catalog::NamespaceDispatch dispatch{reader, tenants, *registry};
+    OpenScratch scratch{8u << 20, 4u << 20};
+    ObjectStore objects;
+    xs::SetupStore<ObjectStore> markers;
+    state::MemberFeatures member;
+    DurableShards shards;
+    AlarmSchedule alarms;
+
+    Fixture(kj::AsyncIoContext& io, const ObjectStoreConfig& config, const std::filesystem::path& root,
+        const state::Bucket& bucket, const std::string& id, uint64_t epoch)
+        : objects(config, io.provider->getNetwork(), io.provider->getTimer()), markers(objects),
+          member{id, bucket.clusterId, {}},
+          shards({id}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, [] { return false; }),
+          alarms({id, root, {}}, config, io.provider->getNetwork(), io.provider->getTimer(), membership, {}) {
+      membership.conditionalPutAtomic = "true";
+      membership.epoch = std::to_string(epoch);
+    }
+  };
+  auto fixture = kj::heap<Fixture>(io, config, root, bucket, id, epoch);
+  auto marker = [self = fixture.get()]() -> kj::Promise<void> {
+    KJ_REQUIRE(!(co_await xs::check(self->markers, state::Access::READ, self->member)));
+  };
+  auto remote = id == "a" ? state::NodeRegistration{"b", "instance-b", 9} :
+      state::NodeRegistration{"a", "instance-a", 7};
+  bindDataHooks(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
+      {*io.lowLevelProvider, fixture->scratch}, admittedPeer(bucket, remote), fixture->registry});
+  return kj::mv(fixture);
+}
+
 void nodePortTest(std::string_view mode) {
   if (mode == "data-port") activeRootTest();
   const bool remote = mode == "data-port-remote";

@@ -105,6 +105,11 @@ extern "C" ssize_t __wrap_recv(int fd, void* buffer, size_t size, int flags) {
 
 namespace coworkerd {
 
+namespace data {
+state::Bucket setupListenerBucket(kj::AsyncIoContext&, const ObjectStoreConfig&);
+kj::Own<void> bindListenerPort(kj::AsyncIoContext&, DurableLogPort&, const ObjectStoreConfig&,
+    const std::filesystem::path&, const state::Bucket&, const std::string&, uint64_t);
+}
 struct DurableLogChannelTest {
   // Returns the process's end of its channel, which the caller owns.
   static int attachChannel(DurableLog& log, const std::string& processId, uint64_t generation) {
@@ -2356,12 +2361,15 @@ struct DurableLogChannelTest {
               }),
           accepting(forwarding.run(timer).eagerlyEvaluate(nullptr)) {}
     std::string address() { return "127.0.0.1:" + std::to_string(forwarding.peerPort()); }
-    void open(const std::filesystem::path& directory, const MemberTable& members) {
+    void open(kj::AsyncIoContext& io, const std::filesystem::path& directory, const MemberTable& members,
+        const ObjectStoreConfig& store, const state::Bucket& bucket, uint64_t epoch) {
       std::filesystem::create_directories(directory);
-      ObjectStoreConfig store;
-      store.backend = "directory"; store.directory = directory / "store"; store.endpoint = "unused";
+      auto lease = std::make_shared<NodeLease>(60000, 5000);
+      lease->begin(epoch);
+      KJ_REQUIRE(lease->settled(lease->sent(epoch, false, 0, 0), true));
       port = kj::heap<DurableLogPort>(DurableLog::Settings{id, "instance-" + id, directory, {}}, store, timer, members,
-          std::shared_ptr<NodeLease>(), DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth, 0, sockets});
+          lease, DurableLog::Hooks{}, DurableLogPort::PeerSessions{&auth, 0, sockets});
+      fixture = data::bindListenerPort(io, *port, store, directory, bucket, id, epoch);
     }
 
     const std::string id;
@@ -2380,18 +2388,23 @@ struct DurableLogChannelTest {
     PeerTestIngress ingress;
     ForwardingLoops forwarding;
     kj::Promise<void> accepting;
+    kj::Own<void> fixture;
     kj::Own<DurableLogPort> port;
   };
-  // Node `a` owns the records (epoch 7), node `b` holds them (epoch 9).
-  static void openPeers(PeerNode& a, PeerNode& b, const std::filesystem::path& directory) {
+  struct PeerStore;
+  static void openPeers(kj::AsyncIoContext& io, PeerNode& a, PeerNode& b, const std::filesystem::path& directory,
+      const PeerStore& server) {
+    const auto& store = server.config;
+    const auto& bucket = server.bucket;
     MemberTable members;
-    members.members["a"] = {.id = "a", .address = a.address(), .epoch = "7", .startedAtUnixMs = 0};
-    members.members["b"] = {.id = "b", .address = b.address(), .epoch = "9", .startedAtUnixMs = 0};
-    auto forA = members;
-    forA.heldEpochs = {"7"};
+    members.members["a"] = {.id = "a", .address = a.address(), .epoch = "7", .startedAtUnixMs = 0,
+        .instance = "instance-a", .interNodeGeneration = INTER_NODE_GENERATION};
+    members.members["b"] = {.id = "b", .address = b.address(), .epoch = "9", .startedAtUnixMs = 0,
+        .instance = "instance-b", .interNodeGeneration = INTER_NODE_GENERATION};
+    members.heldEpochs = {"7"};
+    a.open(io, directory / "a", members, store, bucket, 7);
     members.heldEpochs = {"9"};
-    a.open(directory / "a", forA);
-    b.open(directory / "b", members);
+    b.open(io, directory / "b", members, store, bucket, 9);
   }
   // A CONNECT to a peer's log that `signer` signed, and the connection if it was accepted.
   struct Connected {
@@ -2412,22 +2425,12 @@ struct DurableLogChannelTest {
     const auto status = co_await kj::mv(tunnel.status);
     co_return Connected{status.statusCode, kj::mv(parsed), kj::mv(client), kj::mv(tunnel.connection)};
   }
-  // A record of node a's log at its epoch 2, and the question for what node b holds of them.
-  static std::string peerRecord(uint64_t seq) {
-    LogRecord r;
-    r.nodeEpoch = 2; r.nodeSeq = seq; r.shard = r.shardEpoch = 1;
-    r.objectName = durableHostName(std::string(64, '1'), std::string(64, '2'), 1); r.dataEpoch = 1;
-    r.kind = LogRecordKind::RESET; r.txn = seq;
-    return frameRecords({encodeLogRecord(r)});
-  }
-  static DurableTailAsk peerAsk() {
-    return {.namespaceId = std::string(64, '1'), .ownerNodeId = "a", .shard = 1, .shardEpoch = 1, .ownerNodeEpoch = 2};
+  static kj::Promise<void> notifyPeer(PeerNode& a, uint64_t at = 71000) {
+    return a.port->notifyOwner({"a", 7}, {"b", 9}, at);
   }
 
-  // A node's log opens its sessions to its peers on its own loop and takes there those that peers open to it: the
-  // records of a stream and the pages of a tail go from one log's loop to the other's, and the control loops only sign
-  // and judge the handshakes. What waits for an answer is counted on the loop where it waits, a peer refuses what is
-  // past its limits, and what the log keeps of a session it gives back when the session ends.
+  // Signed CONNECT sessions carry registered data RPCs between the log loops.
+  // CONTROL checks the identity and receives the authenticated stop notice.
   static void peerSessions() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-peer-sessions-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2439,9 +2442,10 @@ struct DurableLogChannelTest {
     writePeerKeys(dir / "a.json", {{"k1", '1'}});
     writePeerKeys(dir / "b.json", {{"k1", '1'}});
     writePeerKeys(dir / "c.json", {{"k9", '9'}});
+    PeerStore server(io);
     PeerNode a(io, "a", dir / "a.json"), b(io, "b", dir / "b.json", 150);
     PeerAuth stranger({(dir / "c.json").string(), 30000}, "c", timer);
-    openPeers(a, b, dir);
+    openPeers(io, a, b, dir, server);
     const auto connect = [&](PeerAuth& signer, std::string protocol = "2") {
       return connectPeer(io, *a.table, signer, "b", b.address(), protocol).wait(ws);
     };
@@ -2469,151 +2473,34 @@ struct DurableLogChannelTest {
     waitUntil(io, [&] { return b.port->fences.empty() && inbound() == Counts(0, 0, 0); },
         "what a session holds is not given back when it ends");
 
-    // The owner's stream, and the tail of what the peer holds of it, on one session.
-    const DurableTailTarget target{"b", b.address(), "9", "instance-b"};
-    const auto ask = peerAsk();
-    kj::Own<DurableLog::PeerSink> sink;           // a's log's
-    std::shared_ptr<DurableTailConnection> tail;  // a's log's
-    const auto sequences = [](const DurableTailAnswer& answer) {
-      std::vector<uint64_t> out;
-      for (const auto& each : answer.records) out.push_back(each.record.nodeSeq);
-      return out;
+    settle(*a.port, ws);
+    settle(*b.port, ws);
+    std::vector<uint64_t> received;
+    auto watch = watchStops(*b.port, {"b", 9}, [&](data::Member sender, std::optional<uint64_t> deadline) {
+      KJ_REQUIRE(sender.nodeId == "a" && sender.nodeEpoch == 7 && deadline.has_value());
+      received.push_back(*deadline);
+    });
+    const auto sessions = [](PeerNode& peer) {
+      return onSide(*peer.port, [](LogSide& side) { return side.peers->json(); });
     };
-    using Sequences = std::vector<uint64_t>;
-    duringSide(*a.port, [&](LogSide& side) -> kj::Promise<void> {
-      auto& hooks = side.log.hooks;
-      sink = co_await hooks.openStream("b", 2, 1);
-      auto first = sink->append(peerRecord(1), false, 0);
-      auto second = sink->append(peerRecord(2), false, 0);
-      auto third = sink->append(peerRecord(3), false, 0);
-      KJ_REQUIRE((co_await first).sequence == 1 && (co_await second).sequence == 2 && (co_await third).sequence == 3);
-      tail = co_await hooks.connectTail(target, {1, false});
-      auto page = co_await tail->page(ask);
-      KJ_REQUIRE(page.refusal.empty() && sequences(page) == Sequences({1, 2, 3}), page.refusal.c_str(), page.count);
-      co_await sink->trim(1);
-      co_await sink->drop({2});
-      page = co_await tail->page(ask);
-      KJ_REQUIRE(sequences(page) == Sequences({3}) && page.droppedTo == 1, page.count, page.droppedTo);
-      bool refused = false;
-      try { co_await hooks.openStream("c", 2, 1); } catch (const kj::Exception&) { refused = true; }
-      KJ_REQUIRE(refused, "a stream to a node that is no member was opened");
-    }).wait(ws);
-    const auto sessions = [&](PeerNode& node) {
-      return onSide(*node.port, [](LogSide& side) { return side.peers->json(); });
+    const auto opened = [](uint64_t attempts, uint64_t successes, uint64_t disconnects) {
+      return "{\"b\":{\"connected\":true,\"connecting\":false,\"connectAttempts\":" + std::to_string(attempts) +
+          ",\"successfulConnections\":" + std::to_string(successes) + ",\"disconnects\":" +
+          std::to_string(disconnects) + "}}";
     };
-    const auto opened = [](uint32_t attempts, uint32_t successes, uint32_t disconnects, uint32_t tailFailures) {
-      return ",\"connectAttempts\":" + std::to_string(attempts) + ",\"successfulConnections\":" +
-          std::to_string(successes) + ",\"disconnects\":" + std::to_string(disconnects) + ",\"tailFailures\":" +
-          std::to_string(tailFailures) + "}}";
-    };
-    KJ_REQUIRE(sessions(a) == "{\"b\":{\"connected\":true,\"connecting\":false" + opened(1, 1, 0, 0), sessions(a).c_str());
-    KJ_REQUIRE(sessions(b) == "{}", sessions(b).c_str());
-
-    // What waits for an answer is counted where it waits: the peer's calls on the peer's log loop, the owner's records
-    // on the owner's.
-    const auto load = [&](PeerNode& node, const std::string& name) {
-      const auto memory = node.port->memoryJson(0, 0).wait(ws), key = "\"" + name + "\":";
-      const auto at = memory.find(key);
-      KJ_REQUIRE(at != std::string::npos, memory.c_str());
-      return memory.substr(at + key.size(), memory.find('}', at) + 1 - at - key.size());
-    };
-    const auto entries = [](uint64_t calls, uint64_t bytes) {
-      return "{\"entries\":" + std::to_string(calls) + ",\"bytes\":" + std::to_string(bytes) + "}";
-    };
-    const auto gate = dir / "gate";
-    onSide(*b.port, [&](LogSide& side) { side.log.peerAckGateForTest = gate; });
-    std::ofstream(gate) << "closed";
-    kj::Promise<DurableLog::PeerSink::Accepted> held = nullptr;  // a's log's
-    onSide(*a.port, [&](LogSide&) { held = sink->append(peerRecord(4), false, 0); });
-    const auto four = peerRecord(4).size();
-    waitUntil(io, [&] { return load(b, "callsFromPeers") == entries(1, four); }, "a call that waits is not counted");
-    KJ_REQUIRE(load(a, "recordsToPeers") == entries(1, four), load(a, "recordsToPeers").c_str());
-    std::filesystem::remove(gate);
-    duringSide(*a.port, [&](LogSide&) -> kj::Promise<void> {
-      KJ_REQUIRE((co_await kj::mv(held)).sequence == 4);
-      held = nullptr;
-    }).wait(ws);
-    KJ_REQUIRE(load(b, "callsFromPeers") == entries(0, 0) && load(a, "recordsToPeers") == entries(0, 0));
-
-    // Past its limits the peer refuses what comes, and the owner sends it again. Here the calls that fill them are no
-    // calls, and nobody answers them.
-    std::vector<DurableLogPeers::Charge> charges;  // b's log's
-    const auto fill = [&](std::string node, uint64_t calls, uint64_t bytes = 0) {
-      onSide(*b.port, [&](LogSide& side) {
-        const auto load = side.peers->nodeLoad(node);
-        for (uint64_t i = 0; i < calls; ++i) charges.emplace_back(i == 0 ? bytes : 0, side.peers->fromPeers, load);
-      });
-    };
-    const auto release = [&]() { onSide(*b.port, [&](LogSide&) { charges.clear(); }); };
-    const auto full = [](const DurableLog::PeerSink::Accepted& answer) {
-      return answer.sequence == 0 && answer.refusal.starts_with("full: ");
-    };
-    const auto sending = [&](std::function<kj::Promise<void>(LogSide&)> func) { duringSide(*a.port, std::move(func)).wait(ws); };
-    sending([&](LogSide&) -> kj::Promise<void> {
-      KJ_REQUIRE((co_await sink->append(peerRecord(10), false, 0)).sequence == 10);
-      KJ_REQUIRE((co_await sink->append(peerRecord(11), false, 0)).sequence == 11);
+    notifyPeer(a).wait(ws);
+    notifyPeer(a, 72000).wait(ws);
+    KJ_REQUIRE(received == std::vector<uint64_t>({71000, 72000}));
+    KJ_REQUIRE(sessions(a) == opened(1, 1, 0), sessions(a).c_str());
+    KJ_REQUIRE(inbound() == Counts(0, 1, 1));
+    onSide(*b.port, [](LogSide& side) {
+      auto& peers = *side.peers;
+      auto full = peers.holdDataCall("a", DurableLogPeers::MAX_BYTES_PER_NODE);
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { peers.holdDataCall("a", 1); }) != kj::none);
+      KJ_REQUIRE(peers.fromPeers->calls == 1 && peers.fromPeers->bytes == DurableLogPeers::MAX_BYTES_PER_NODE);
+      full = nullptr;
+      KJ_REQUIRE(peers.fromPeers->calls == 0 && peers.fromPeers->bytes == 0);
     });
-    // The calls of one node. A trim is left to the next one, a drop is taken all the same, and a tail is answered.
-    fill("a", DurableLogPeers::MAX_CALLS_PER_NODE);
-    sending([&](LogSide& side) -> kj::Promise<void> {
-      KJ_REQUIRE(full(co_await sink->append(peerRecord(12), false, 0)), "a node's calls past its limit");
-      co_await sink->trim(11);
-      co_await sink->drop({10});
-      bool refused = false;
-      try {
-        co_await side.log.hooks.openStream("b", 3, 1);
-      } catch (const kj::Exception& error) {
-        refused = std::string_view(error.getDescription().cStr()).find("full: ") != std::string_view::npos;
-      }
-      KJ_REQUIRE(refused, "a stream was opened for a node past its limit");
-      auto page = co_await tail->page(ask);
-      KJ_REQUIRE(page.refusal.empty() && sequences(page) == Sequences({3, 4, 11}), page.refusal.c_str(), page.count);
-    });
-    release();
-    // The bytes of one node.
-    fill("a", 1, DurableLogPeers::MAX_BYTES_PER_NODE);
-    sending([&](LogSide&) -> kj::Promise<void> {
-      KJ_REQUIRE(full(co_await sink->append(peerRecord(12), false, 0)), "a node's bytes past its limit");
-    });
-    release();
-    // The end of a record whose first piece was taken. The piece does not spoil the next record, and the record after
-    // that may come in pieces again.
-    const auto thirteen = peerRecord(13), fifteen = peerRecord(15);
-    sending([&](LogSide&) -> kj::Promise<void> {
-      const auto piece = co_await sink->append(thirteen.substr(0, 5), true, 0);
-      KJ_REQUIRE(piece.refusal.empty(), piece.refusal.c_str());
-    });
-    fill("a", DurableLogPeers::MAX_CALLS_PER_NODE);
-    sending([&](LogSide&) -> kj::Promise<void> {
-      KJ_REQUIRE(full(co_await sink->append(thirteen.substr(5), false, 5)));
-    });
-    release();
-    sending([&](LogSide&) -> kj::Promise<void> {
-      const auto next = co_await sink->append(peerRecord(14), false, 0);
-      KJ_REQUIRE(next.sequence == 14, next.sequence, next.refusal.c_str());
-      KJ_REQUIRE((co_await sink->append(fifteen.substr(0, 5), true, 0)).refusal.empty());
-      KJ_REQUIRE((co_await sink->append(fifteen.substr(5), false, 5)).sequence == 15);
-    });
-    // The calls of all nodes: a tail is refused too.
-    static_assert(DurableLogPeers::MAX_CALLS == 4 * DurableLogPeers::MAX_CALLS_PER_NODE);
-    for (const char* node : {"w", "x", "y", "z"}) fill(node, DurableLogPeers::MAX_CALLS_PER_NODE);
-    sending([&](LogSide&) -> kj::Promise<void> {
-      KJ_REQUIRE(full(co_await sink->append(peerRecord(16), false, 0)), "the calls of all nodes past their limit");
-      const auto page = co_await tail->page(ask);
-      KJ_REQUIRE(page.refusal.starts_with("full: "), page.refusal.c_str());
-    });
-    release();
-    KJ_REQUIRE(load(b, "callsFromPeers") == entries(0, 0), load(b, "callsFromPeers").c_str());
-
-    // A failed page is counted once, and the session is not used for a tail again.
-    sending([&](LogSide&) -> kj::Promise<void> {
-      tail->failed();
-      tail->failed();
-      KJ_REQUIRE((co_await tail->page(ask)).sessionGone);
-      tail = nullptr;
-    });
-    KJ_REQUIRE(sessions(a) == "{\"b\":{\"connected\":true,\"connecting\":false" + opened(1, 1, 0, 1), sessions(a).c_str());
-
     // A key that leaves the key file ends the sessions that it signed, windowMs after it left. The owner lets its
     // session go, and the peer gives back what the session held.
     writePeerKeys(dir / "b.json", {{"k2", '2'}});
@@ -2629,19 +2516,13 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(b.auth.json().find("\"retiredSessions\":1") != std::string::npos, b.auth.json().c_str());
 
     // The owner's next session is signed with its new key.
-    bool refused = false;
-    sending([&](LogSide& side) -> kj::Promise<void> {
-      try { co_await side.log.hooks.openStream("b", 2, 16); } catch (const kj::Exception&) { refused = true; }
-    });
-    KJ_REQUIRE(refused, "a session signed with a key that the peer has not was opened");
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { notifyPeer(a).wait(ws); }) != kj::none);
+    KJ_REQUIRE(received.size() == 2);
     writePeerKeys(dir / "a.json", {{"k2", '2'}});
     KJ_REQUIRE(a.auth.checkReload());
-    sending([&](LogSide& side) -> kj::Promise<void> {
-      sink = co_await side.log.hooks.openStream("b", 2, 16);
-      KJ_REQUIRE((co_await sink->append(peerRecord(16), false, 0)).sequence == 16);
-      sink = nullptr;
-    });
-    KJ_REQUIRE(sessions(a) == "{\"b\":{\"connected\":true,\"connecting\":false" + opened(3, 2, 1, 1), sessions(a).c_str());
+    notifyPeer(a, 73000).wait(ws);
+    KJ_REQUIRE(received.size() == 3 && received.back() == 73000);
+    KJ_REQUIRE(sessions(a) == opened(3, 2, 1), sessions(a).c_str());
 
     // The peer goes. So does the owner's session, and nothing of either remains.
     b.port = nullptr;
@@ -2651,25 +2532,18 @@ struct DurableLogChannelTest {
         "the owner keeps a session that has ended");
     waitUntil(io, [&] { return inbound() == Counts(0, 0, 0); }, "a peer that has gone holds its sessions");
 
-    // From then on the listener answers a CONNECT for the log 503 again, and each stream of the owner dials anew.
+    // Once the registration goes away a fresh CONNECT is refused.
     KJ_REQUIRE(connect(a.auth).status == 503);
     const auto attempts = [&]() {
       return onSide(*a.port, [](LogSide& side) { return side.peers->states.at("b").connectAttempts; });
     };
-    for (int i = 0; i < 2; ++i) {
-      const auto before = attempts();
-      std::string refusal;
-      sending([&](LogSide& side) -> kj::Promise<void> {
-        try {
-          co_await side.log.hooks.openStream("b", 2, 17);
-        } catch (const kj::Exception& error) {
-          refusal = error.getDescription().cStr();
-        }
-      });
-      KJ_REQUIRE(refusal.find("statusCode = 503") != std::string::npos && attempts() == before + 1,
-          "the owner's stream is not refused by the listener, or is refused without a dial", refusal.c_str(), before,
-          attempts());
+    const auto before = attempts();
+    std::string refusal;
+    KJ_IF_SOME(error, kj::runCatchingExceptions([&] { notifyPeer(a).wait(ws); })) {
+      refusal = error.getDescription().cStr();
     }
+    KJ_REQUIRE(refusal.find("statusCode = 503") != std::string::npos && attempts() == before + 1,
+        refusal.c_str(), before, attempts());
     waitUntil(io, [&] { return inbound() == Counts(0, 0, 0); }, "the listener kept a refused handshake");
   }
 
@@ -2686,10 +2560,13 @@ struct DurableLogChannelTest {
     writePeerKeys(dir / "keys.json", {{"k1", '1'}});
     PeerAuth owner({(dir / "keys.json").string(), 30000}, "a", io.provider->getTimer());
     const auto standing = [&](uint64_t pendingHandshakes, uint32_t dials, uint32_t closed, uint64_t budgetRefused) {
+      PeerStore server(io);
       PeerNode b(io, "b", dir / "keys.json", 30000, pendingHandshakes);
       MemberTable members;
       members.heldEpochs = {"9"};
-      b.open(dir / std::to_string(pendingHandshakes), members);
+      members.members["b"] = {.id = "b", .address = b.address(), .epoch = "9", .startedAtUnixMs = 0,
+          .instance = "instance-b", .interNodeGeneration = INTER_NODE_GENERATION};
+      b.open(io, dir / std::to_string(pendingHandshakes), members, server.config, server.bucket, 9);
       b.port->start(9, b.router).wait(ws);
       std::atomic<bool> go = false;
       KJ_DEFER(go = true);
@@ -2731,8 +2608,7 @@ struct DurableLogChannelTest {
     standing(PEER_PENDING_HANDSHAKES_MAX, DurableLogPeers::WAITING_SESSIONS + 8, 8, 0);
   }
 
-  // Either log goes while its sessions have calls under way in both directions, or while a handshake is. Each thread
-  // destroys what it made, and nothing of the sessions remains.
+  // Tear down a signed session with a registered call waiting on CONTROL.
   static void peerSessionsEnd() {
     auto temp = (std::filesystem::temp_directory_path() / "coworkerd-peer-sessions-end-XXXXXX").string();
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
@@ -2741,45 +2617,33 @@ struct DurableLogChannelTest {
     auto io = kj::setupAsyncIo();
     auto& ws = io.waitScope;
     writePeerKeys(dir / "keys.json", {{"k1", '1'}});
-    uint32_t heldRounds = 0;
-    for (uint32_t round = 0; round < 12; ++round) {
-      const auto directory = dir / std::to_string(round);
+    {
+      PeerStore server(io);
       PeerNode a(io, "a", dir / "keys.json"), b(io, "b", dir / "keys.json");
-      openPeers(a, b, directory);
+      openPeers(io, a, b, dir, server);
       a.port->start(7, a.router).wait(ws);
       b.port->start(9, b.router).wait(ws);
-      const auto gate = directory / "gate";
-      std::ofstream(gate) << "closed";
-      onSide(*b.port, [&](LogSide& side) { side.log.peerAckGateForTest = gate; });
-      const DurableTailTarget target{"b", b.address(), "9", "instance-b"};
-      onSide(*a.port, [&](LogSide& side) {
-        side.commands.add([](LogSide& side, DurableTailTarget target) -> kj::Promise<void> {
-          auto sink = co_await side.log.hooks.openStream("b", 2, 1);
-          auto tail = co_await side.log.hooks.connectTail(target, {1, false});
-          kj::Vector<kj::Promise<void>> calls;
-          for (uint64_t seq = 1; seq <= 20; ++seq) calls.add(sink->append(peerRecord(seq), false, 0).ignoreResult());
-          calls.add(tail->page(peerAsk()).ignoreResult());
-          co_await kj::joinPromises(calls.releaseAsArray());
-          co_await kj::Promise<void>(kj::NEVER_DONE);
-        }(side, target).catch_([](kj::Exception&&) {}));
-      });
-      // In a handshake, or with appends that wait for the peer's log.
-      if (round % 3 != 0) {
-        waitUntil(io, [&] { return onSide(*b.port, [](LogSide& side) { return side.peers->fromPeers->calls; }) == 20; },
-            "the appends did not arrive");
-        ++heldRounds;
+      settle(*a.port, ws);
+      settle(*b.port, ws);
+      auto watch = watchStops(*b.port, {"b", 9}, [](data::Member, std::optional<uint64_t>) {});
+      notifyPeer(a).wait(ws);
+      auto pending = notifyPeer(a, 72000).eagerlyEvaluate(nullptr);
+      // The receiver has already identified the caller. Keep CONTROL still
+      // until LOG owns the second call and its inbound credit.
+      const auto until = monotonicTimeMs() + 5000;
+      while (!onSide(*b.port, [](LogSide& side) { return side.peers->fromPeers->calls; })) {
+        KJ_REQUIRE(monotonicTimeMs() < until, "the registered call did not arrive");
+        ::usleep(1000);
       }
-      if ((round / 3) % 2 == 0) {
-        b.port = nullptr;
-        waitUntil(io, [&] {
-          return onSide(*a.port, [](LogSide& side) {
-            const auto found = side.peers->states.find("b");
-            return found == side.peers->states.end() || found->second.connection == kj::none;
-          });
-        }, "the owner keeps a session that has ended");
-      }
-      a.port = nullptr;
       b.port = nullptr;
+      waitUntil(io, [&] {
+        return onSide(*a.port, [](LogSide& side) {
+          const auto found = side.peers->states.find("b");
+          return found == side.peers->states.end() || found->second.connection == kj::none;
+        });
+      }, "the owner keeps a session that has ended");
+      KJ_REQUIRE(kj::runCatchingExceptions([&] { pending.wait(ws); }) != kj::none);
+      a.port = nullptr;
       waitUntil(io, [&] {
         const auto budget = b.budget->snapshot();
         return budget.activeSessions == 0 && budget.pendingHandshakes == 0 &&
@@ -2787,7 +2651,6 @@ struct DurableLogChannelTest {
             a.sockets->snapshot().owned(InvocationSocket::PEER_OUTBOUND) == 0;
       }, "something of the sessions remains");
     }
-    KJ_REQUIRE(heldRounds == 8);
   }
 
   // What one thread made, uses and destroys alone.
@@ -2798,24 +2661,14 @@ struct DurableLogChannelTest {
     const std::thread::id home = std::this_thread::get_id();
     std::atomic<uint32_t>& alive;
   };
-  // A port whose log has two streams to a peer and the tail of another, with appends and pages there that are answered
-  // at once, later and never. `held` counts what exists for that, all of it on the log's side.
+  // Log tasks complete immediately, later, or only release their state at shutdown.
+  static kj::Promise<void> ownedCall(std::atomic<uint32_t>& held, kj::Promise<void> wait) {
+    OneThreadOnly call(held);
+    co_await kj::mv(wait);
+    call.check();
+  }
   static kj::Own<DurableLogPort> busyPort(const std::filesystem::path& directory, kj::Timer& timer, std::atomic<uint32_t>& held,
       DurableLogConfig config = {}) {
-    struct Sink final: DurableLog::PeerSink {
-      Sink(kj::Timer& timer, std::atomic<uint32_t>& held): timer(timer), control(held) {}
-      kj::Promise<Accepted> append(std::string records, bool, uint32_t) override {
-        OneThreadOnly call(control.alive);
-        if (records == "later") co_await timer.afterDelay(1 * kj::MILLISECONDS);
-        if (records == "never") co_await kj::Promise<void>(kj::NEVER_DONE);
-        call.check();
-        co_return Accepted{records.size(), ""};
-      }
-      kj::Promise<void> trim(uint64_t) override { control.check(); return kj::READY_NOW; }
-      kj::Promise<void> drop(std::vector<uint64_t>) override { control.check(); return kj::READY_NOW; }
-      kj::Timer& timer;
-      OneThreadOnly control;
-    };
     ObjectStoreConfig store;
     store.backend = "directory"; store.directory = directory / "store"; store.endpoint = "unused";
     MembershipView membership;
@@ -2824,33 +2677,12 @@ struct DurableLogChannelTest {
         membership, std::shared_ptr<NodeLease>(), DurableLog::Hooks{});
     port->shared.toLog->send([](LogSide& side, uintptr_t address) {
       auto& held = *reinterpret_cast<std::atomic<uint32_t>*>(address);
-      side.log.hooks.openStream = [&side, &held](std::string, uint64_t, uint64_t)
-          -> kj::Promise<kj::Own<DurableLog::PeerSink>> {
-        return kj::Own<DurableLog::PeerSink>(kj::heap<Sink>(side.timer, held));
-      };
-      side.log.hooks.connectTail = [&held](DurableTailTarget target, DurableTailRound)
-          -> kj::Promise<std::shared_ptr<DurableTailConnection>> {
-        auto connection = std::make_shared<DurableTailConnection>();
-        connection->target = std::move(target);
-        connection->page = [&held, own = std::make_shared<OneThreadOnly>(held)](DurableTailAsk ask)
-            -> kj::Promise<DurableTailAnswer> {
-          OneThreadOnly call(held);
-          if (ask.afterSeq == 1) co_await kj::Promise<void>(kj::NEVER_DONE);
-          co_return DurableTailAnswer{};
-        };
-        return connection;
-      };
       side.commands.add([](LogSide& side, std::atomic<uint32_t>& held) -> kj::Promise<void> {
         OneThreadOnly own(held);
-        auto first = co_await side.log.hooks.openStream("peer", 1, 1);
-        auto second = co_await side.log.hooks.openStream("peer", 1, 2);
-        auto tail = co_await side.log.hooks.connectTail(DurableTailTarget{"peer", "address", "5", "instance"}, {1, true});
-        auto never = first->append("never", false, 0);
-        auto neither = tail->page({.afterSeq = 1});
+        auto never = ownedCall(held, kj::NEVER_DONE);
         for (;;) {
-          auto later = second->append("later", false, 0);
-          second->append("now", false, 0).detach([](kj::Exception&&) {});
-          co_await tail->page({});
+          auto later = ownedCall(held, side.timer.afterDelay(1 * kj::MILLISECONDS));
+          ownedCall(held, kj::READY_NOW).detach([](kj::Exception&&) {});
           co_await later;
           own.check();
         }
@@ -4677,7 +4509,8 @@ struct DurableLogChannelTest {
           co_return;
         }
         auto found = objects.find(key);
-        co_await send(response, found == objects.end() ? 404 : 200, found == objects.end() ? std::string() : found->second);
+        co_await send(response, found == objects.end() ? 404 : 200,
+            found == objects.end() ? std::string("<Error><Code>NoSuchKey</Code></Error>") : found->second);
         co_return;
       }
       auto bytes = co_await body.readAllBytes();
@@ -4740,6 +4573,28 @@ struct DurableLogChannelTest {
     }
     const kj::HttpHeaderTable& table;
     kj::HttpHeaderId ifNoneMatch;
+  };
+
+  struct PeerStore {
+    kj::HttpHeaderTable::Builder builder;
+    kj::HttpHeaderId match = builder.add("If-None-Match");
+    kj::Own<kj::HttpHeaderTable> table = builder.build();
+    HeldStore store{*table, match};
+    kj::Own<kj::ConnectionReceiver> listener;
+    kj::HttpServer server;
+    kj::Promise<void> serving;
+    ObjectStoreConfig config;
+    state::Bucket bucket;
+
+    explicit PeerStore(kj::AsyncIoContext& io)
+        : listener(io.provider->getNetwork().parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen()),
+          server(io.provider->getTimer(), *table, store), serving(server.listenHttp(*listener).eagerlyEvaluate(nullptr)) {
+      config.bucket = "b";
+      config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
+      config.accessKey = "test-only";
+      config.secretKey = "test-only";
+      bucket = data::setupListenerBucket(io, config);
+    }
   };
 
   static std::vector<LogRecord> recoveryWal(const std::string& name,

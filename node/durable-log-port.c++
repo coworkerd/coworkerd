@@ -31,7 +31,7 @@ public:
   kj::Maybe<v1::rpc::PeerServer::Client> dataService(
       std::shared_ptr<const data::PeerRegistrations::View> view, std::weak_ptr<const uint8_t> socket,
       std::function<void()> ping) override {
-    if (!side.dataBound) return kj::none;
+    if (!side.dataBound || !side.dataSessions || !side.dataStart.current()) return kj::none;
     return side.inbound(std::move(view), std::move(socket), std::move(ping));
   }
 
@@ -132,14 +132,6 @@ DurableLog::Hooks LogSide::asking(const Start& start) {
   hooks.cutWriterForTest = [this](const std::string& channel) {
     return writers ? writers->cutForTest(channel) : std::nullopt;
   };
-  if (start.peers.auth) {
-    hooks.openStream = [this](std::string node, uint64_t ownerEpoch, uint64_t firstSeq) {
-      return peers->openStream(std::move(node), ownerEpoch, firstSeq);
-    };
-    hooks.connectTail = [this](DurableTailTarget target, DurableTailRound round) {
-      return peers->connectTail(std::move(target), round);
-    };
-  }
   if (start.closesObjects) {
     hooks.closeObjects = [this](std::string reason) {
       return end.ask<void>(shared.toControl, [](DurableLogPort& port, std::string reason) {

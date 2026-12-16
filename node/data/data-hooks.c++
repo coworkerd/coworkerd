@@ -309,7 +309,12 @@ kj::Promise<data::TransferReply> DurableLogPort::transfer(std::shared_ptr<const 
     auto held = [&side, epoch = input->owner.owner.nodeEpoch] {
       return side.requestedEpoch == epoch && side.log.holdsDataEpoch(epoch);
     };
-    return side.dataSessions->transfer(std::move(input), std::move(gate), std::move(held));
+    kj::Own<void> charge;
+    if (auto append = std::get_if<data::OwnerTransfer::Append>(&input->message)) {
+      KJ_REQUIRE(bool(append->record), "missing outgoing commit");
+      charge = side.peers->holdDataSend(append->record->payload.frames.size());
+    }
+    return side.dataSessions->transfer(std::move(input), std::move(gate), std::move(held)).attach(kj::mv(charge));
   }, request, gate);
   KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && dataPeer(id) == request->target &&
       reply.current(), "expired delivery");

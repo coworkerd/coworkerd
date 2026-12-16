@@ -188,58 +188,9 @@ struct DurableTailAnswer {
 // What this node holds itself. A page from its disk keeps the reservation of the staging through its consumption.
 struct DurableHeldTail: DurableTailAnswer { std::shared_ptr<void> staging; };
 
-// A recovery destination may have expired out of live membership. Its old epoch
-// is still addressed: lease expiry alone does not destroy a process's tail.
-struct DurableTailTarget {
-  std::string nodeId, address, destinationEpoch, instance;
-  // Store-clock observations for this recovery attempt, never wire fields.
-  uint64_t heartbeatUnixMs = 0, registeredUnixMs = 0, successorRegisteredUnixMs = 0;
-  uint32_t durableProcesses = 1;
-  bool timeVerified = false;
-  std::string key() const { return nodeId + "/" + destinationEpoch + "@" + address; }
-};
-
-struct DurableTailConnection {
-  DurableTailTarget target;
-  uint64_t generation = 0;
-  std::function<kj::Promise<DurableTailAnswer>(DurableTailAsk)> page;
-  std::function<void()> failed;
-  // For whoever keeps the connection for the next caller. A page finds it out by itself (DurableTailAnswer::sessionGone).
-  std::function<bool()> usable;
-};
-
-template <typename Transport, typename Fetch, typename Report>
-std::shared_ptr<DurableTailConnection> bindDurableTailConnection(DurableTailTarget target, kj::Rc<Transport> connection,
-    Fetch fetch, Report reportFailure) {
-  auto transport = std::make_shared<kj::Rc<Transport>>(kj::mv(connection));
-  auto handle = std::make_shared<DurableTailConnection>();
-  const auto epoch = target.destinationEpoch;
-  const auto generation = (*transport)->getGeneration();
-  handle->target = std::move(target);
-  handle->generation = generation;
-  handle->page = [transport, epoch, fetch = std::move(fetch)](DurableTailAsk ask) -> kj::Promise<DurableTailAnswer> {
-    if (!(*transport)->canFetchTails()) {
-      DurableTailAnswer answer;
-      answer.sessionGone = true;
-      return kj::mv(answer);
-    }
-    return fetch(transport, std::move(ask), epoch);
-  };
-  handle->failed = [transport, generation, report = std::move(reportFailure)]() {
-    if ((*transport)->markTailFailed()) report(generation);
-  };
-  handle->usable = [transport]() { return (*transport)->canFetchTails(); };
-  return handle;
-}
-
-struct DurableTailRound {
-  uint64_t tick;
-  bool final;
-};
-
 class DurableLog final: private kj::TaskSet::ErrorHandler {
 public:
-  // One peer's end of a log stream (DurableLogPeers carries the calls over a signed session of the log's own).
+  // Local record-stream fixture. Network sessions are owned by data::NodeSessions.
   class PeerSink {
   public:
     virtual ~PeerSink() noexcept(false) = default;
@@ -265,14 +216,9 @@ public:
     bool objectStore = true;
     uint32_t tailWaitMs = 25000, peerTimeoutMs = 2000;
   };
-  // `openStream` opens a log stream to one peer; `fetchTail` asks a node for what it holds of a previous owner's log
-  // for a shard; `closeObjects` closes every object of this node's durable processes, which is how an object whose
-  // write was not confirmed stops being served before its files are thrown away.
   struct Hooks {
     std::function<kj::Promise<kj::Own<PeerSink>>(std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq)> openStream;
-    std::function<kj::Promise<DurableTailAnswer>(std::string nodeId, DurableTailAsk ask)> fetchTail;
     std::function<kj::Promise<void>(std::string reason)> closeObjects;
-    std::function<kj::Promise<std::shared_ptr<DurableTailConnection>>(DurableTailTarget, DurableTailRound)> connectTail;
     // The shipping startup leaves this empty until recovery and durable
     // retirement are available. File operations then go through the worker.
     std::shared_ptr<PeerJournalWorker> peerJournal;
