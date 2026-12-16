@@ -200,22 +200,20 @@ private:
   void check() const { KJ_REQUIRE(live(), "facet tree lost its term"); }
 
   kj::Promise<void> credit(Database db, std::optional<FacetName> binding) {
-    auto pin = sizes.pinDeletion();
-    // A first-open failure with a local deletion decision has already
-    // closed this number. Save it before another bucket read can fail.
-    // External cold credits must instead prove the mark before adoption.
-    if (!binding) {
+    auto batch = std::make_shared<FacetBatch>(FacetBatch{db, {}, {db}});
+    // First open has already closed this number. Save the decision
+    // before even trying to pin a possibly unverified inventory.
+    if (binding) {
+      batch->parent.number = binding->parent;
+      batch->name = std::move(binding->name);
+    } else {
+      // An external cold credit must prove the mark before adoption.
+      batch->pin = sizes.pinDeletion();
       auto marked = co_await facetMarkerPresent(objects, key(FacetKey{db, true}));
       check();
       KJ_REQUIRE(marked, "permanent deletion not confirmed");
     }
-    auto batch = std::make_shared<FacetBatch>(FacetBatch{db, {}, {db}});
-    if (binding) {
-      batch->parent.number = binding->parent;
-      batch->name = std::move(binding->name);
-    }
     batch->sealed = db;
-    batch->pin = std::move(pin);
     holder.holdFacets(batch, term);
     accept(batch, ClearResult::CONFIRMED);
     co_await finish(std::move(batch));
@@ -290,6 +288,9 @@ private:
   kj::Promise<void> finish(std::shared_ptr<FacetBatch> batch) {
     KJ_REQUIRE(!batch->awaitingClear, "database clear needs reconciliation");
     if (batch->sealed && !batch->discovered) {
+      // Keep this exact batch closed if verification has to finish
+      // first. Every resume retries the pin before any settlement.
+      if (!batch->pin) batch->pin = sizes.pinDeletion();
       // A successor can seal the requested parent before its children.
       // Retain that exact number even if discovery or settlement fails.
       auto marked = co_await facetMarkerPresent(objects, key(FacetKey{*batch->sealed, true}));

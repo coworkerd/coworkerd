@@ -1178,6 +1178,42 @@ void successorSettlement(kj::WaitScope& wait) {
   }
 }
 
+void failedSuccessorPin(kj::WaitScope& wait) {
+  TreeObjects store;
+  ShardOpenings holder(shard, 4, term);
+  TreeFixture f(store, holder);
+  auto p = f.tree.root();
+  store.objects.emplace(key(FacetKey{facet, false}), encodeFacet({0, "old"}, expected.format));
+  store.objects.emplace(key(FacetIntentKey{facet, {1, 7}}), body);
+  f.growth.setDatabaseBytes(facet, 4096);
+  f.growth.evictDatabase(facet);
+  Object neighbor{object.namespaceId, std::string(64, 'c')};
+  f.growth.loadVerifiedObject(neighbor, {{0, 4096}});
+  f.growth.absorbIdleColdObjects("tenant");
+  reject(f.tree.bind(p, 1, "old", FacetAccess::CREATE), wait);
+  auto pending = holder.pendingFacets(object, term);
+  expect(store.objects.contains(key(FacetKey{facet, true})) && pending && pending->sealed == facet &&
+      !pending->pin && f.growth.objectBytes(object) == 4096, "failed pin forgot first-open settlement");
+  reject(f.tree.bind(p, 1, "old", FacetAccess::CREATE), wait);
+  reject(f.tree.resume(), wait);
+  expect(f.settled.empty() && f.growth.localTenantBytes("tenant") == 8192,
+      "settled before verification recovered");
+
+  // Independent recovery proves the only surviving image is the empty
+  // root. The evicted page remains charged until its own settlement.
+  auto hooks = f.accounting();
+  auto image = hooks.cold(root, term).wait(wait);
+  expect(hooks.facets(object).wait(wait).empty() && image.charge().has_value(), "incomplete recovery");
+  f.growth.loadVerifiedObject(object, {{0, image.charge()->currentBytes}});
+  f.tree.resume().wait(wait);
+  f.tree.resume().wait(wait);
+  f.sizes.prepare().wait(wait);
+  expect(f.settled == std::vector<uint32_t>{facet.number} && f.sizes.prepared(root) &&
+      !f.growth.objectBytes(object) && f.growth.absorbedColdTenantBytes("tenant") == 4096 &&
+      f.growth.localTenantBytes("tenant") == 4096, "wrong credit after pin retry");
+  expect(f.start(wait, p, 1, "old")->database.number > facet.number, "reused settled number");
+}
+
 void pinnedDeletion(kj::WaitScope& wait) {
   for (bool absorbed: {false, true}) {
     TreeObjects store;
@@ -1305,6 +1341,7 @@ int main() {
   lateDelete(wait);
   successorSubtree(wait);
   successorSettlement(wait);
+  failedSuccessorPin(wait);
   pinnedDeletion(wait);
   partialStop(wait);
   leaseDuringLatest(wait);
