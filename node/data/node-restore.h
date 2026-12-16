@@ -31,13 +31,15 @@ public:
   };
 
   virtual kj::Promise<Head> load() = 0;
-  // Compare the entire durable head and check ownership, the live binding
-  // and namespace at the write boundary. Install the replacement together
-  // with the page at expected.next, or finish through the LTX uploader
+  // Compare the entire durable head and check the current owner epoch,
+  // live reservation and deletion at the write boundary. Install the replacement
+  // together with the page at expected.next, or finish through the LTX uploader
   // when firstFileMs becomes positive. A grant advance changes only grant.
-  // Include previously admitted I/O in the ordering, even if the caller
-  // disappeared. Refusal changes nothing. Throw on an unknown outcome.
-  virtual kj::Promise<bool> replace(Head expected, Head replacement, std::string page) = 0;
+  // Before returning the settled head, settle or exclude all earlier
+  // admitted writes, including those of a stopped owner. A missing result
+  // means definite refusal with no effect. Throw on an unknown outcome.
+  virtual kj::Promise<std::optional<Head>> replace(Head expected, Head replacement,
+      std::string page) = 0;
   // Read staged bytes or the completed destination at exactly this head.
   virtual kj::Promise<std::string> read(Head, uint32_t number) = 0;
 };

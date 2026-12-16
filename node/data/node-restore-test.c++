@@ -207,7 +207,7 @@ struct Destination {
   Request& r;
   Head head;
   std::map<uint32_t, std::string> data;
-  std::optional<Step> hold, lose;
+  std::optional<Step> hold, lose, mismatch;
   std::optional<Update> queued;
   unsigned refused = 0, commits = 0;
   bool registered = true;
@@ -237,7 +237,7 @@ struct Destination {
     Destination& d;
     explicit Port(Destination& d): d(d) {}
     kj::Promise<Head> load() override { return d.head; }
-    kj::Promise<bool> replace(Head before, Head after, std::string page) override {
+    kj::Promise<std::optional<Head>> replace(Head before, Head after, std::string page) override {
       auto step = !page.empty() ? PAGE : after.grant != before.grant ? GRANT : FINISH;
       Update u{before, after, std::move(page)};
       if (d.hold == step) {
@@ -250,7 +250,10 @@ struct Destination {
         d.lose.reset();
         return KJ_EXCEPTION(DISCONNECTED, "lost destination reply");
       }
-      return ok;
+      if (!ok) return std::optional<Head>{};
+      auto settled = d.head;
+      if (d.mismatch == step) ++settled.next;
+      return std::optional<Head>(settled);
     }
     kj::Promise<std::string> read(Head snapshot, uint32_t number) override {
       KJ_REQUIRE(d.head == snapshot);
@@ -313,7 +316,8 @@ void appliedWithoutReply(kj::WaitScope& wait) {
     KJ_REQUIRE(r.stages == 1 && tenant.m.databases.at(r.call.name).status == "restoring");
     auto initialTime = r.written;
     KJ_REQUIRE(d.restart().wait(wait) == r.reservation.target);
-    KJ_REQUIRE(r.reads == 1 && r.stages == 1 && r.written == 201 && d.head.grant == 3,
+    KJ_REQUIRE(d.head.grant == 3, "grant did not advance after a lost reply");
+    KJ_REQUIRE(r.reads == 1 && r.stages == 1 && r.written == 201,
         "settled copy was rewritten");
     if (step == Destination::FINISH) {
       KJ_REQUIRE(initialTime == r.written);
@@ -385,6 +389,40 @@ void racingGrant(kj::WaitScope& wait) {
   d.registered = true;
   KJ_REQUIRE(!b->finish(db, second, r.image, 82).wait(wait), "refused grant reused");
   KJ_REQUIRE(!r.written);
+}
+
+void readPrefix(kj::WaitScope& wait) {
+  Tenant tenant;
+  auto& r = tenant.a;
+  auto& db = r.reservation.target;
+  Destination d(tenant, r);
+  auto copy = d.factory()(r.call, r.reservation);
+  auto image = r.image;
+  image.pageCount = 3;
+  auto grant = copy->fence(db).wait(wait);
+  for (unsigned n = 1; n <= 2; ++n) {
+    KJ_REQUIRE(copy->stage(db, grant, image, n, r.bytes).wait(wait));
+  }
+  struct Inspect final: RestorePages {
+    unsigned starts = 0, pages = 0;
+    kj::Promise<void> begin(const RestoreImage& image) override {
+      KJ_REQUIRE(image.pageCount == 3);
+      ++starts;
+      return kj::READY_NOW;
+    }
+    kj::Promise<void> page(uint32_t n, std::string_view) override {
+      ++pages;
+      KJ_REQUIRE(n == pages);
+      return kj::READY_NOW;
+    }
+  } inspect;
+  unsigned reads = 0;
+  d.onRead = [&] { ++reads; };
+  copy->readTarget(db, 2, inspect).wait(wait);
+  KJ_REQUIRE(inspect.starts == 1 && inspect.pages == 1 && reads == 1, "read beyond requested prefix");
+  KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->readTarget(db, 4, inspect).wait(wait); }) != kj::none,
+      "accepted an unavailable prefix");
+  KJ_REQUIRE(inspect.starts == 1 && reads == 1, "streamed an unavailable prefix");
 }
 
 void changedPrefix(kj::WaitScope& wait) {
@@ -461,6 +499,24 @@ void lateReservation(kj::WaitScope& wait) {
   KJ_REQUIRE(kj::runCatchingExceptions([&] { stale->fence(db).wait(wait); }) != kj::none,
       "advanced grant after activation");
   KJ_REQUIRE(d.data.at(1) == "live" && r.stages == 1);
+}
+
+void unexpectedResult(kj::WaitScope& wait) {
+  for (auto step : {Destination::GRANT, Destination::PAGE, Destination::FINISH}) {
+    Tenant tenant;
+    auto& r = tenant.a;
+    auto& db = r.reservation.target;
+    Destination d(tenant, r);
+    auto copy = d.factory()(r.call, r.reservation);
+    d.mismatch = step;
+    KJ_REQUIRE(kj::runCatchingExceptions([&] {
+      auto grant = copy->fence(db).wait(wait);
+      if (step == Destination::GRANT) return;
+      copy->stage(db, grant, r.image, 1, r.bytes).wait(wait);
+      if (step == Destination::FINISH) copy->finish(db, grant, r.image, 41).wait(wait);
+    }) != kj::none, "accepted a different settled head");
+    KJ_REQUIRE(kj::runCatchingExceptions([&] { copy->progress(db).wait(wait); }) != kj::none);
+  }
 }
 
 void invalidProgress(kj::WaitScope& wait) {
@@ -554,10 +610,12 @@ int main() {
   stoppedWriter(wait);
   guardTarget(wait);
   racingGrant(wait);
+  readPrefix(wait);
   changedPrefix(wait);
   lockBoundary(wait);
   interruptedVerification(wait);
   clearedTarget(wait);
   lateReservation(wait);
+  unexpectedResult(wait);
   invalidProgress(wait);
 }

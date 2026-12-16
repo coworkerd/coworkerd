@@ -255,11 +255,11 @@ void boundCopy(kj::WaitScope& wait, const kj::Directory& dir) {
     State& state;
     explicit Port(State& state): state(state) {}
     kj::Promise<Head> load() override { return state.head; }
-    kj::Promise<bool> replace(Head expected, Head next, std::string bytes) override {
-      if (expected != state.head) return false;
+    kj::Promise<std::optional<Head>> replace(Head expected, Head next, std::string bytes) override {
+      if (expected != state.head) return std::optional<Head>{};
       state.image += bytes;
       state.head = next;
-      return true;
+      return std::optional<Head>(state.head);
     }
     kj::Promise<std::string> read(Head h, uint32_t n) override {
       KJ_REQUIRE(h == state.head);

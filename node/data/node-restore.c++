@@ -60,8 +60,10 @@ class DestinationCopy final: public RestoreCopy {
   kj::Promise<bool> write(Head next, std::string bytes) {
     auto expected = *held;
     held.reset();
-    if (!co_await target->replace(expected, next, std::move(bytes))) co_return false;
-    held = next;
+    auto settled = co_await target->replace(expected, next, std::move(bytes));
+    if (!settled) co_return false;
+    KJ_REQUIRE(*settled == next, "unexpected restore write result");
+    held = *settled;
     co_return true;
   }
 
@@ -78,9 +80,10 @@ public:
     KJ_REQUIRE(before.grant < UINT64_MAX, "restore grant exhausted");
     auto after = before;
     ++after.grant;
-    KJ_REQUIRE(co_await target->replace(before, after, {}), "restore grant superseded");
-    held = after;
-    co_return after.grant;
+    auto settled = co_await target->replace(before, after, {});
+    KJ_REQUIRE(settled == after, "restore grant superseded");
+    held = *settled;
+    co_return settled->grant;
   }
 
   kj::Promise<Progress> progress(const Database& db) override {
@@ -101,10 +104,10 @@ public:
     KJ_REQUIRE(held.has_value() && held->image, "missing restore prefix");
     auto snapshot = *held;
     auto image = *snapshot.image;
-    KJ_REQUIRE(past == snapshot.next || (past == UINT32_MAX && snapshot.firstFileMs > 0),
+    KJ_REQUIRE(past <= snapshot.next || (past == UINT32_MAX && snapshot.firstFileMs > 0),
         "unavailable restore prefix");
     co_await sink.begin(image);
-    for (uint32_t n = 1; n < snapshot.next; n = following(n, image.pageSize)) {
+    for (uint32_t n = 1; n < snapshot.next && n < past; n = following(n, image.pageSize)) {
       auto page = co_await target->read(snapshot, n);
       KJ_REQUIRE(page.size() == image.pageSize, "short target page");
       co_await sink.page(n, page);
