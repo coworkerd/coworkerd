@@ -1,0 +1,20 @@
+# Relative to docker/docker-compose.yml. Only the API and node storage
+# requests pass through the observer. Keep the trial and client paths direct.
+services:
+  tenant-relay:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    depends_on:
+      storage:
+        condition: service_started
+    command: ["node", "/tenant-availability-relay.mjs"]
+    volumes:
+      - ../tests/cluster/faults/first-smoke-relay.mjs:/first-smoke-relay.mjs:ro
+      - ../tests/cluster/faults/tenant-availability-relay.mjs:/tenant-availability-relay.mjs:ro
+  apiserver:
+    depends_on:
+      tenant-relay:
+        condition: service_started
+    environment:
+      COWORKERD_STORAGE_ENDPOINT: http://tenant-relay:8334

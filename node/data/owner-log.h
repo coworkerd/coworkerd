@@ -319,6 +319,9 @@ public:
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
   Pending pending() const;
+  // Numbered commits beyond the confirmed prefix, without unused admission
+  // tickets. A client timeout does not release the underlying charge.
+  Pending unconfirmed() const;
   // Cumulative recovery guarantee, including answers after the caller's
   // deadline. Read on LOG with the corresponding size history.
   uint64_t confirmedThrough(const Database&, Term) const;

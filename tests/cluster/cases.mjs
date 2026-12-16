@@ -567,7 +567,7 @@ async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candid
     const created = await cluster.api(path, { method: 'POST', token: tenant.token });
     const { database } = created;
     change = created.change;
-    const [owner] = shardOwnerOrder(candidates, database.namespaceId, 0);
+    const [owner] = shardOwnerOrder(candidates, database.namespaceId, databaseShard(database));
     const selected = databases.get(owner);
     if (selected && selected.length < counts.get(owner)) {
       selected.push({ ...database, path, owner });
@@ -615,12 +615,19 @@ function shardOwnerOrder(nodes, namespaceId, shard) {
   return scores.map(([node]) => node);
 }
 
+// The database has one named root in its registered namespace.
+function databaseShard({ namespaceId, shards }) {
+  const root = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('namedatabase').digest();
+  return Number(root.readBigUInt64BE() % BigInt(shards));
+}
+
 async function databaseShardOwner(cluster, db) {
+  const expected = databaseShard(db);
   // The first request can fall back when the preferred node lacks this database's catalog.
   const holders = await Promise.all(cluster.nodes.map(async node => {
     const { durableShards } = await cluster.state(node);
     const namespace = durableShards.held.namespaces[db.namespaceId];
-    return namespace?.shards.some(({ shard }) => shard === 0) ? node : null;
+    return namespace?.shards.some(({ shard }) => shard === expected) ? node : null;
   }));
   const owners = holders.filter(Boolean);
   assert.equal(owners.length, 1, `${db.name} has exactly one shard owner`);
@@ -648,10 +655,12 @@ export async function waitForDurableMembership(cluster, candidates = cluster.nod
 
 async function waitForWalPeers(cluster, owner) {
   const peers = cluster.nodes.filter(node => node !== owner);
-  await eventually('the database owner has both WAL confirmation streams', async () => {
+  // Each append gets its own sink. The signed LOG sessions survive
+  // between sends. Only the flushed replies below prove a write.
+  await eventually('the owner has both WAL peer connections', async () => {
     const { durableLog } = await cluster.state(owner);
     assert.equal(durableLog.peers.want, peers.length);
-    assert.ok(peers.every(peer => durableLog.peers.streams.some(stream => stream.nodeId === peer && stream.open)));
+    for (const peer of peers) assert.equal(durableLog.peerSessions[peer]?.connected, true, peer);
   });
   return peers;
 }
@@ -683,6 +692,11 @@ INSERT INTO books VALUES (1, 'One');
     assert.equal(result.committedOffset, (await stat(join(cwd, file))).size);
   };
   await writeFile(join(cwd, 'seed.sql'), "INSERT INTO books VALUES (2, 'Two; 二')\n");
+  // The migration and the single seed INSERT are separate commits. Sample
+  // the owner's clock after migration so an older published point cannot
+  // satisfy the wait while the seed is still in the replicated log.
+  const sourceOwner = await databaseShardOwner(cluster, source);
+  const afterMigration = (await databaseDispatches(cluster, source, sourceOwner)).at(-1).observedAtUnixMs;
   await importFile(source.name, 'seed.sql');
   const rowsSql = 'SELECT id, title FROM books ORDER BY id';
   const rows = [{ id: 1, title: 'One' }, { id: 2, title: 'Two; 二' }];
@@ -696,18 +710,12 @@ INSERT INTO books VALUES (1, 'One');
   assert.equal(schema.length, 3);
   assert.deepEqual(await execute(source.name, rowsSql), rows);
 
-  const sourceOwner = await databaseShardOwner(cluster, source);
-  const log = async () => (await cluster.state(sourceOwner)).durableLog.log;
-  const publishedPoint = async () => {
-    const throughSeq = BigInt((await log()).nextSeq);
-    assert.ok(throughSeq > 0n);
-    // The write has returned, and the owner's seal advances after manifest publication.
-    await eventually(`${sourceOwner} publishes the source writes through sequence ${throughSeq}`, async () => {
-      assert.ok(BigInt((await log()).sealedSeq) >= throughSeq);
-    });
-    return (await cli('time-travel', 'info', source.name)).point;
-  };
-  const point = await publishedPoint();
+  const publishedPoint = after => eventually(`${sourceOwner} publishes the next database revision`, async () => {
+    const { point } = await cli('time-travel', 'info', source.name);
+    assert.ok(BigInt(point.revision) > after && BigInt(point.writtenAtUnixMs) > BigInt(afterMigration));
+    return point;
+  });
+  const point = await publishedPoint(0n);
   assert.ok(point.bookmark);
 
   const exported = await cli('export', source.name, '--output', 'backup.sql');
@@ -718,8 +726,7 @@ INSERT INTO books VALUES (1, 'One');
   await importFile(backup.name, 'backup.sql');
 
   await execute(source.name, "INSERT INTO books VALUES (3, 'After bookmark')");
-  const latest = await publishedPoint();
-  assert.ok(BigInt(latest.revision) > BigInt(point.revision));
+  await publishedPoint(BigInt(point.revision));
   const restored = await cli('time-travel', 'restore', source.name, '--bookmark', point.bookmark,
     '--to', 'books-restored', '--yes', '--timeout-ms', '45000');
   assert.equal(restored.phase, 'completed');
@@ -727,7 +734,9 @@ INSERT INTO books VALUES (1, 'One');
   assert.equal(restored.point.bookmark, point.bookmark);
   assert.notEqual(restored.namespaceId, source.namespaceId);
   await cluster.waitForChange(tenant.path, restored.change);
-  const historical = { name: restored.database, namespaceId: restored.namespaceId };
+  const { database: historical } = await cluster.api(`${tenant.path}/databases/${restored.database}`,
+    { token: tenant.token });
+  assert.equal(historical.namespaceId, restored.namespaceId);
   for (const db of [backup, historical]) {
     await eventually(`${db.name} serves the restored schema`, async () => {
       assert.deepEqual(await execute(db.name, schemaSql), schema);
@@ -782,7 +791,7 @@ async function threadedDatabaseAlarm(cluster) {
     const path = `${tenant.path}/databases/db-${i}`;
     const created = await cluster.api(path, { method: 'POST', token: tenant.token });
     change = created.change;
-    const [owner] = shardOwnerOrder(cluster.nodes, created.database.namespaceId, 0);
+    const [owner] = shardOwnerOrder(cluster.nodes, created.database.namespaceId, databaseShard(created.database));
     if (!databases.has(owner)) databases.set(owner, { ...created.database, path, owner });
   }
   assert.equal(databases.size, 2, 'two nodes own different databases');
@@ -979,8 +988,8 @@ async function threadedDatabasePlacement(cluster) {
 // bytes of a blob on the fixture's 4096-byte SQLite pages.
 const sqlWalFrames = 254;
 const sqlWalFrameBytes = 4096 + 24;
-const sqlWalHeaderBytes = 32;
-const sqlWalRecordBytes = sqlWalFrames * sqlWalFrameBytes + 116 + 129 + 64 + sqlWalHeaderBytes;
+// Owner record header and SHA-256 digest (durable-data-format.md).
+const sqlWalRecordBytes = sqlWalFrames * sqlWalFrameBytes + 209 + 32;
 const sqlWalPeerBufferBytes = sqlWalRecordBytes + 4096; // Peer RPC headroom.
 
 async function threadedSqlTransactionLimit(cluster) {
@@ -1022,18 +1031,31 @@ async function threadedSqlTransactionLimit(cluster) {
     { sql: 'CREATE TABLE ledger (id INTEGER PRIMARY KEY, value BLOB)' },
     { sql: 'INSERT INTO ledger VALUES (1, x\'01\')' },
   ]);
+  const peers = await waitForWalPeers(cluster, owner);
   const before = await log();
   assert.equal(before.threadedHomeIo.openSamples, 1);
-  assert.equal((await query(fill(2, 252))).success, true);
+  // A fragmented record uses a fresh sink. Observe the actual flushed
+  // replies for this transaction before allowing either to reach the owner.
+  const gate = join(cluster.peerAckGate, 'hold');
+  await writeFile(gate, '');
+  let settled = false;
+  const boundary = query(fill(2, 252)).catch(error => ({ error })).finally(() => { settled = true; });
+  try {
+    await eventually('both partners flushed the boundary record', async () => {
+      const states = await Promise.all(peers.map(node => cluster.state(node)));
+      assert.ok(states.every(s => s.durableLog.peers.heldAcksForTest > 0));
+    }, { timeout: 3000, interval: 25 });
+    assert.equal(settled, false, 'the boundary transaction needs a partner reply');
+  } finally {
+    await unlink(gate);
+  }
+  const answer = await boundary;
+  if (answer.error) throw answer.error;
+  assert.equal(answer.success, true);
   const atLimit = await log();
   assert.equal(atLimit.log.records - before.log.records, 1);
   assert.equal(atLimit.log.frames - before.log.frames, sqlWalFrames);
-  // The first record already sent the generation header. Its reserved 32 bytes
-  // still count against the transaction capacity.
-  assert.equal(Number(atLimit.log.bytes) - Number(before.log.bytes) + sqlWalHeaderBytes, sqlWalRecordBytes);
-  assert.equal(atLimit.confirm.confirmations - before.confirm.confirmations, 1);
-  assert.ok(atLimit.peers.streams.some(stream => stream.open &&
-    BigInt(stream.ackedSeq) >= BigInt(atLimit.log.nextSeq)), 'a peer acknowledged the boundary record');
+  assert.equal(Number(atLimit.log.bytes) - Number(before.log.bytes), sqlWalRecordBytes);
 
   const reason = 'the transaction exceeds one recoverable WAL record';
   const code = 'SQL_TRANSACTION_TOO_LARGE';
@@ -2243,6 +2265,9 @@ async function threadedSqlMemoryLimit(cluster) {
     return state;
   });
   assert.equal(before.threadedHomeIo.openSamples, 1);
+  assert.ok(before.threadedHomeIo.maxOpenNs > 0 && before.threadedHomeIo.maxCheckpointNs > 0);
+  // The failed batches below must leave a real, nonempty owner journal unchanged.
+  assert.ok(before.log.records > 0 && before.log.frames > 0 && BigInt(before.log.bytes) > 0n);
   assert.deepEqual((await query({ sql: 'SELECT length(value) AS bytes FROM checkpoint_probe' })).results,
     [{ bytes: 98304 }]);
   const committed = [{ id: 1, value: 'confirmed' }];
@@ -4043,16 +4068,20 @@ async function durablePeerAck(cluster) {
     assert.ok(!owners[0].released && cluster.nodes.includes(owners[0].nodeId));
     return owners[0].nodeId;
   });
-  const peers = cluster.nodes.filter(node => node !== owner);
   const warm = await workerCall(cluster, ingress, tenant, worker, { method: 'POST', body: 'warm' });
   assert.equal(json(warm, 200, 'warm write'), 'warm');
-  const before = await cluster.state(owner);
-  assert.equal(before.durableLog.peers.want, peers.length);
+  const peers = await waitForWalPeers(cluster, owner);
   const earlyResponses = [];
   for (const [suffix, value] of [['', 'http'], ['/rpc', 'rpc']]) {
     const early = await heldPeerWrite(cluster, peers, cluster.urls[ingress] + path + suffix, value, async () => {
       assert.deepEqual(await read('/neighbor'), { status: 200, text: 'neighbor' });
+      const { confirm } = (await cluster.state(owner)).durableLog;
+      assert.equal(confirm.unconfirmed, 1);
+      assert.ok(BigInt(confirm.unconfirmedBytes) > 0n);
     });
+    const { confirm } = (await cluster.state(owner)).durableLog;
+    assert.equal(confirm.unconfirmed, 0);
+    assert.equal(confirm.unconfirmedBytes, '0');
     if (early) earlyResponses.push(value);
     assert.equal(json(await read(''), 200, `${value} stored value`), value);
   }
@@ -4886,18 +4915,13 @@ async function durableThreadedFence(cluster) {
   });
   const { namespaceId, owners: [old] } = await namespace();
   assert.ok(old && cluster.nodes.includes(old.nodeId));
-  const objectId = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name').update('takeover').digest('hex');
-  const peers = cluster.nodes.filter(node => node !== old.nodeId);
+  const peers = await waitForWalPeers(cluster, old.nodeId);
+  assert.equal(peers.length, 2);
   const [ingress] = peers;
-  await eventually('both peers are reachable before the fence', async () => {
-    const { durableLog } = await cluster.state(old.nodeId);
-    assert.equal(durableLog.peers.want, 2);
-    assert.ok(peers.every(peer => durableLog.peers.streams.some(stream => stream.nodeId === peer && stream.open)));
-  });
   const child = await durableGeneration(cluster, old.nodeId);
   assert.equal(child.lifecycle?.durableServer, 'threaded');
   const { durableLog: before } = await cluster.state(old.nodeId);
-  const sequence = (BigInt(before.log.nextSeq) + 1n).toString();
+  assert.equal(before.confirm.unconfirmed, 0);
   const gate = join(cluster.peerAckGate, 'hold');
   await writeFile(gate, '');
   const sentAt = performance.now();
@@ -4910,7 +4934,7 @@ async function durableThreadedFence(cluster) {
       const states = await Promise.all(peers.map(peer => cluster.state(peer)));
       assert.ok(states.every(state => state.durableLog.peers.heldAcksForTest > 0));
       const { durableLog } = await cluster.state(old.nodeId);
-      assert.equal(durableLog.log.nextSeq, sequence);
+      assert.equal(durableLog.log.records, before.log.records + 1);
       assert.equal(durableLog.confirm.unconfirmed, 1);
     }, { timeout: 3000, interval: 25 });
     await cluster.compose(['pause', old.nodeId]);
@@ -4931,7 +4955,7 @@ async function durableThreadedFence(cluster) {
   }
   const result = await staleWrite;
   assert.ok(result.error || result.status >= 400, 'a write from the fenced generation never returned success');
-  await eventually('the old owner excludes the pending write because it lost ownership', async () => {
+  await eventually('the old owner fenced the term and dropped the shard', async () => {
     const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', old.nodeId]);
     const prefix = '[do-log] ';
     const events = logs.split('\n').filter(line => line.startsWith(prefix))
@@ -4939,15 +4963,16 @@ async function durableThreadedFence(cluster) {
     const fence = events.find(row => row.event === 'owner-fenced' && row.namespaceId === namespaceId &&
       row.shard === old.shard && BigInt(row.throughShardEpoch) >= BigInt(old.epoch));
     assert.ok(fence, `no fence for shard ${old.shard} epoch ${old.epoch} on ${old.nodeId}`);
-    const excluded = events.find(row => row.event === 'isolated' && row.object.startsWith(`${namespaceId}/${objectId}/`) &&
-      row.records === 1 && row.from === sequence);
-    assert.ok(excluded, `no isolation for held sequence ${sequence} on ${old.nodeId}`);
-    assert.ok(excluded.reason === fence.reason || excluded.reason === 'the node\'s membership lease ended before confirmation',
-      `unexpected reason for isolating sequence ${sequence} on ${old.nodeId}: ${excluded.reason}`);
+    const { durableShards } = await cluster.state(old.nodeId);
+    const held = durableShards.held.namespaces[namespaceId]?.shards ?? [];
+    assert.ok(!held.some(row => row.shard === old.shard && BigInt(row.epoch) <= BigInt(old.epoch)),
+      'the fenced shard is no longer held under the old term');
   });
   const saved = await recovery;
   if (saved.error) throw saved.error;
-  assert.ok(saved.includes(1), 'the later owner keeps the earlier confirmed write');
+  // Both partners had flushed the second write. Finishing the old term
+  // publishes it even though that owner could no longer return success.
+  assert.deepEqual(saved, [1, 2], 'the successor keeps the confirmed write and the flushed tail');
 }
 
 async function threadedAlarmTakeover(cluster) {
@@ -5016,6 +5041,7 @@ async function threadedAlarmTakeover(cluster) {
     assert.fail(`no ${label} object maps to shard ${shard}`);
   };
   const unconfirmed = sameShard('unconfirmed');
+  const untouched = sameShard('untouched');
   const rescheduled = sameShard('rescheduled');
   const ownerOfShard = async () => (await namespace()).owners.find(owner => owner.shard === shard && !owner.released);
   const call = (node, object, options) => workerCall(cluster, node, tenant, `alarms?object=${object}`, options);
@@ -5048,8 +5074,8 @@ async function threadedAlarmTakeover(cluster) {
   }, { timeout: 45000, interval: 500 });
 
   const at = Date.now() + 65000;
-  await eventually('both original schedules are confirmed under the same shard owner', async () => {
-    for (const object of [confirmed, unconfirmed, rescheduled]) {
+  await eventually('all four schedules are confirmed under the same shard owner', async () => {
+    for (const object of [confirmed, unconfirmed, rescheduled, untouched]) {
       assert.equal(json(await call(entry, object, { method: 'POST', body: at }), 200, object), at);
     }
   });
@@ -5097,19 +5123,31 @@ async function threadedAlarmTakeover(cluster) {
       200, 'replace the inherited schedule'), newTime);
   });
   assert.ok(Date.now() < at, 'the successor replaces the alarm before its former due time');
-  await eventually('the surviving owner delivers the alarm whose clear was unconfirmed', async () => {
-    assert.deepEqual(json(await call(survivor, unconfirmed), 200, 'unconfirmed clear recovery'),
+  // The partners flushed the clear before the old owner lost the shard.
+  // Finish publishes their records even when the client never got success.
+  assert.deepEqual(json(await call(survivor, unconfirmed), 200, 'clear with replies held'),
+    { at: null, fired: 0 });
+  // Leave this object cold until the successor actually delivers its alarm.
+  const untilDue = Math.max(0, at - Date.now());
+  await delay(untilDue);
+  await eventually('the successor fires only the untouched alarm', async () => {
+    assert.equal((await alarmEvents(untouched, ...peers)).filter(row => row.event === 'alarm-fired').length, 1);
+    assert.deepEqual(json(await call(survivor, untouched), 200, 'untouched schedule'),
       { at: null, fired: 1 });
+    assert.deepEqual(json(await call(survivor, unconfirmed), 200, 'clear after the old due time'),
+      { at: null, fired: 0 });
     assert.deepEqual(json(await call(survivor, confirmed), 200, 'confirmed clear recovery'),
       { at: null, fired: 0 });
     assert.deepEqual(json(await call(survivor, rescheduled), 200, 'superseded alarm hint'),
       { at: newTime, fired: 0 }, 'the previous due time cannot fire the replacement schedule');
-  }, { timeout: 85000, interval: 250 });
+  }, { timeout: 85000 - untilDue, interval: 250 });
   const previouslyConfirmed = (await alarmEvents(confirmed, ...peers)).length;
   assert.ok(Date.now() >= at, 'observe across the previous scheduled time');
   await delay(2500);
   assert.equal((await alarmEvents(confirmed, ...peers)).length, previouslyConfirmed,
     'the successor stops dispatching for the confirmed clear');
+  assert.deepEqual(json(await call(survivor, untouched), 200, 'the untouched alarm fired exactly once'),
+    { at: null, fired: 1 });
   assert.deepEqual(json(await call(survivor, rescheduled), 200, 'replacement after previous due time'),
     { at: newTime, fired: 0 });
 }
@@ -6712,7 +6750,7 @@ export const durableGatedCases = {
     test: threadedSqlDefaultMailbox, nodes: ['node-1'], holdPeerAcks: false,
   },
   'threaded-sql-transaction-limit': {
-    test: threadedSqlTransactionLimit, nodes: ['node-1'], holdPeerAcks: false,
+    test: threadedSqlTransactionLimit, nodes: ['node-1'], holdPeerAcks: true,
     // Only the owner uses the small record cap. Its two peers need room to
     // hold the schema record and the boundary record together.
     configureNode: node => node === 'node-1' ? ({

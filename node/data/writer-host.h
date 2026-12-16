@@ -10,6 +10,7 @@ namespace coworkerd::data {
 
 class NamespaceRevocations;
 struct NodeControl;
+struct FacetHandle;
 
 kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
     uint64_t nodeEpoch, bool requireWriter);
@@ -24,6 +25,10 @@ struct WriterDispatch {
   uint64_t generation;
   uint64_t dataEpoch;
   UploadPolicy policy;
+  // Only the registry owner supplies the association between the durable
+  // database number and this process's local SQLite slot.
+  std::shared_ptr<const FacetHandle> facet = {};
+  WriterRoute route(const Database&, Term) const;
 };
 
 // The selected image owns an immutable fd. No LocalDatabase, NodeImage,
@@ -51,7 +56,7 @@ struct WriterOpening {
   Term term() const { return {WRITE_GENERATION, winner.number}; }
   bool owns() const;
   WriterRoute route() const;
-  void installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const;
+  void installImage(const std::filesystem::path& stack, const std::function<bool()>& held) const;
 };
 
 // All borrows into the account, the size history, O5 and its uploader
@@ -61,17 +66,25 @@ class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, OwnerDelivery::Lookup, OwnerDelivery::Submit);
+  using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
+  using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
+  using StopFacet = std::function<kj::Promise<void>(Opening)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet,
+      OwnerDelivery::Lookup, OwnerDelivery::Submit);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
   kj::Promise<void> install(Opening);
   kj::Promise<void> launch(std::string channel, uint64_t generation, uint32_t pid, kj::OwnFd);
   kj::Promise<void> reaped(std::string channel);
+  std::optional<uint32_t> cutForTest(const std::string& channel);
   kj::Promise<void> rotate(const std::string& channel);
+  kj::Maybe<kj::Promise<void>> pendingClose(const DurableLog::ObjectIdentity&,
+      const std::string& processId, uint64_t generation);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
       uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);
+  Pending unconfirmed() const;
   kj::Own<void> holdConnection(const DurableLog::ObjectIdentity&, const std::string& processId, uint64_t generation);
   std::optional<DurableLog::SocketOpenAuthority> authorizeSocketOpen(
       const DurableLog::ObjectIdentity&, uint64_t generation, uint64_t openId);
@@ -93,10 +106,13 @@ private:
   kj::Timer& timer;
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
+  Measure measure;
+  OpenFacet openFacet;
+  StopFacet stopFacet;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   GrowthAccount growth;
-  std::map<std::string, std::unique_ptr<Writer>> streams;
+  std::map<std::string, std::shared_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from
   // any older generation must never reach a replacement.
   std::map<std::string, uint64_t> generations;

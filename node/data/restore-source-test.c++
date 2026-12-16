@@ -1,5 +1,6 @@
 #include "restore-source.h"
 #include "restore-point.h"
+#include "restore-destination.h"
 #include "ltx.h"
 
 #include <kj/debug.h>
@@ -37,6 +38,7 @@ struct Store {
   bool changeHead = false, driftReplay = false;
   std::function<void()> afterRange = [] {};
 
+  Database database = db;
   Store() {
     image.resize(WIDTH * PAGES);
     std::mt19937 gen(4);
@@ -61,7 +63,7 @@ struct Store {
     post = sum ^ corrupt;
   }
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string cursor) {
-    KJ_REQUIRE(prefix == databasePrefix(db) && limit == 1000);
+    KJ_REQUIRE(prefix == databasePrefix(database) && limit == 1000);
     ObjectListingPage p;
     p.dateUnixMs = clock;
     if (cursor.empty()) {
@@ -233,6 +235,9 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
   auto point = selected->request.resolved;
   auto bookmark = "\"through\":\"2\",\"checksum\":\"" + std::to_string(checksum) +
       "\",\"imageSha256\":\"" + point.imageSha256 + "\"";
+  KJ_REQUIRE(restoreOperation("/restore/copy-operation-123", "") == "copy-operation-123");
+  KJ_REQUIRE(!restoreOperation("/restore/copy-operation-123", "{}") &&
+      !restoreOperation("/restore/bad", "") && !restoreOperation("/restore/copy-operation-123/x", ""));
   KJ_REQUIRE(restoreAddress(db, "{" + bookmark + "}") == RestoreAddress(point));
   KJ_REQUIRE(restoreAddress(db, R"({"timestamp":"9223372036854775807"})") == RestoreAddress(INT64_MAX));
   KJ_REQUIRE(beforeFirstFile(int64_t{199}, 200) && !beforeFirstFile(int64_t{200}, 200) &&
@@ -292,6 +297,99 @@ void selectHistory(kj::WaitScope& wait, const kj::Directory& dir) {
 
 // Read the reserved bookmark through the worker adapter, then reopen the
 // target with a new port. Never select the original timestamp on a retry.
+// Only the first snapshot exists at the destination. The regular
+// retention reader below independently decodes the uploaded LTX bytes.
+struct TargetStore final: UploadStore {
+  Store& store;
+  FileKey file;
+  std::string parts;
+  TargetStore(Store& store, FileKey file): store(store), file(std::move(file)) {}
+  kj::Promise<std::optional<ListedObject>> probe(FileKey k) override {
+    KJ_REQUIRE(k == file);
+    if (!store.objects.contains(key(k))) co_return std::nullopt;
+    co_return co_await store.headObject(key(k));
+  }
+  kj::Promise<std::string> begin(FileKey k) override {
+    KJ_REQUIRE(k == file && store.objects.empty());
+    co_return "id";
+  }
+  kj::Promise<std::string> part(FileKey k, std::string id, uint32_t n, std::string bytes) override {
+    KJ_REQUIRE(k == file && id == "id" && n == 1 && parts.empty());
+    parts = std::move(bytes);
+    co_return "tag";
+  }
+  kj::Promise<void> complete(FileKey k, std::string id, std::vector<std::string> tags) override {
+    KJ_REQUIRE(k == file && id == "id" && tags == std::vector<std::string>{"tag"} && store.objects.empty());
+    store.objects[key(k)].bytes = std::move(parts);
+    return kj::READY_NOW;
+  }
+  kj::Promise<ObjectListingPage> list(Database, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<std::optional<ListedObject>> replacement(FileKey) override { KJ_UNREACHABLE; }
+  kj::Promise<std::string> range(FileKey, uint64_t, uint64_t, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<CreateResult> createSmallLog(FileKey, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> abort(FileKey, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<MultipartCandidates> multipart(Database, std::string, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<void> remove(FileKey) override { KJ_UNREACHABLE; }
+  kj::Promise<CreateResult> markFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> facetIntentPresent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<void> removeFacetIntent(FacetIntentKey) override { KJ_UNREACHABLE; }
+  kj::Promise<CreateResult> markFacetDeleted(FacetKey) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> facetDeleted(FacetKey) override { KJ_UNREACHABLE; }
+  kj::Promise<void> removeFacetObject(Database, std::string) override { KJ_UNREACHABLE; }
+};
+
+void firstDestination(kj::WaitScope& wait, const kj::Directory& dir) {
+  Store source, target;
+  auto point = source.lookup(dir).wait(wait)->request.resolved;
+  auto id = std::string(64, 'd');
+  target.database = {{id, state::databaseRootId(id)}, 0};
+  target.objects.clear();
+  Term term{WRITE_GENERATION, 7};
+  FileKey file{target.database, {File::SNAPSHOT, 1, point.through, term}};
+  RestoreCall call{"tenant", "copy", std::string(16, 'b'), db, int64_t{300}};
+  RestoreIO::Reservation reservation{target.database, point};
+  state::RestoreIntent intent{call.operationId, ns, int64_t{300},
+      {db.object.objectId, 0, point.through, point.checksum, point.imageSha256}};
+  state::Manifest m{};
+  m.tenantId = call.tenantId;
+  m.status = "active";
+  m.databases["source"] = {{ns, 1, "active", 1024}, {}, {}, {}};
+  m.databases[call.name] = {{id, 2, "restoring", 1024}, intent, {}, {}};
+  struct Names final: state::NamespaceReader {
+    kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
+      return std::optional<state::NamespaceRegistration>{{id, "tenant", state::NamespaceRegistration::DATABASE, 1024, 1}};
+    }
+    kj::Promise<bool> deleted(std::string) override { return false; }
+  } names;
+  RestoreWorkers workers(1, {1, 1, 1 << 20, 1 << 20}, [&](Database database, RestoreAddress address,
+      auto current, RestoreSize reserve) {
+    auto& bucket = database == db ? source : target;
+    KJ_REQUIRE(database == bucket.database);
+    kj::EventLoop loop;
+    kj::WaitScope scope(loop);
+    return lookupRestore(RestoreBucket::from(bucket), dir, database, address, 1000, current, reserve).wait(scope);
+  });
+  auto copy = [&](Term owner, LocalPosition original) {
+    RestoreDestination local(call, reservation, owner, 5, std::make_unique<TargetStore>(target, file));
+    auto open = [&](RestoreCall c, RestoreIO::Reservation r) {
+      return local.open(c, r, workers, {original, [] { return true; },
+          []() -> kj::Promise<void> { return kj::READY_NOW; },
+          []() -> kj::Promise<void> { KJ_UNREACHABLE; }});
+    };
+    return copyReservedDatabase(names, [&](auto) -> kj::Promise<state::Manifest> { return m; },
+        call.tenantId, call.name, id, call.operationId, open, [] { return 700; }).wait(wait);
+  };
+  KJ_REQUIRE(copy(term, {}) == 700 && target.objects.size() == 1 && target.objects.at(key(file)).reads);
+  auto before = source.scans;
+  source.objects.clear();
+  KJ_REQUIRE(copy({WRITE_GENERATION, 8}, {term, point.through, point.checksum}) == 700 &&
+      source.scans == before && target.objects.size() == 1);
+  auto error = kj::runCatchingExceptions([&] {
+    copy({WRITE_GENERATION, 9}, {term, point.through, point.checksum ^ 1});
+  });
+  KJ_REQUIRE(error != kj::none);
+}
+
 void boundCopy(kj::WaitScope& wait, const kj::Directory& dir, bool expired) {
   Store store;
   auto point = store.lookup(dir, int64_t{100}).wait(wait)->request.resolved;
@@ -599,6 +697,7 @@ int main() {
   kj::WaitScope wait(loop);
   auto dir = kj::newDiskDirectory(KJ_SYSCALL_FD(open(std::filesystem::temp_directory_path().c_str(),
       O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
+  firstDestination(wait, *dir);
   selectHistory(wait, *dir);
   failClosed(wait, *dir);
   boundCopy(wait, *dir, false);

@@ -365,6 +365,21 @@ kj::Promise<ResolvedTenants> Dependencies::resolve(Tenant source) {
   co_return RequestTenants{source, target};
 }
 
+std::optional<RequestTenants> Dependencies::resident(const Tenant& source) const {
+  if (!source || source->manifest.status != "active" || !state->catalog.isCurrent(source)) return {};
+  const auto& m = source->manifest;
+  if (!m.outbound) return RequestTenants{source, std::nullopt};
+  auto it = state->callers.find(m.tenantId);
+  if (it == state->callers.end()) return {};
+  const auto& link = *it->second;
+  if (!link.matches(m) || !link.valid.value_or(false)) return {};
+  if (link.provider == m.tenantId) return RequestTenants{source, source};
+  if (!link.linked) return {};
+  auto provider = state->providers.at(link.provider)->checked.lock();
+  if (!provider || !state->catalog.isCurrent(provider)) return {};
+  return RequestTenants{source, std::move(provider)};
+}
+
 uint64_t Dependencies::validationCount(const std::string& id) const {
   return state->callers.at(id)->validations;
 }

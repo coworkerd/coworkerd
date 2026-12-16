@@ -149,6 +149,35 @@ public:
 // state::formatOnlyBody as the alarm adapter for immutable deletion marks.
 std::unique_ptr<UploadStore> makeUploadStore(ObjectStore&, std::string formatBody);
 
+// The first file of a D1 restore is an already checked image, not a
+// sequence of local commits. Keep the multipart id with this destination
+// across retries. A returned publication still needs a full destination
+// read and digest check before activation (bucket-format.md section 9).
+class RestoreUploader {
+public:
+  RestoreUploader(UploadStore&, const ltx::Codec&, const ltx::Checksums&);
+  ~RestoreUploader();
+
+  using Stage = std::function<kj::Promise<void>(std::function<void()>)>;
+  struct Access {
+    std::string tenant;
+    // current checks the local grant, epoch, lease and answered cut without
+    // yielding. confirm also reads the live reservation and owner term.
+    std::function<bool()> current;
+    std::function<kj::Promise<void>()> confirm;
+    Stage stage;
+  };
+  kj::Promise<void> publish(FileKey, ltx::Header, uint64_t checksum, ltx::Pages, Access);
+  // Before releasing this term, resolve an interrupted multipart attempt.
+  // True means the interrupted operation left a visible file. Its bytes
+  // still require a fresh verified read on retry.
+  kj::Promise<bool> settle(FileKey, std::function<bool()> live);
+
+private:
+  struct State;
+  std::unique_ptr<State> state;
+};
+
 // One instance per database and owner term. A 409, 412 or unknown write
 // outcome requires a probe by exact name. If the multipart target is
 // absent, await abort (success or NoSuchUpload), then probe again. Only absence

@@ -4,6 +4,7 @@
 #include "bucket-members.h"
 #include "partner-links.h"
 #include "data-hooks.h"
+#include "restore-grant.h"
 #include "../catalog/namespace-owner.h"
 
 namespace coworkerd::data {
@@ -14,6 +15,7 @@ struct NodeFinish;
 struct NodeOpen;
 struct OpenedDatabase;
 struct NodeImage;
+struct FacetHandle;
 struct ObjectSizeHooks;
 class LocalDatabase;
 
@@ -50,6 +52,16 @@ public:
     co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
         std::move(local), objects, std::move(eligible), std::move(owner->registration)));
   }
+  static std::unique_ptr<NodeGrant> forRestore(std::shared_ptr<NodeControl> node, Member local,
+      ObjectStore& objects, std::function<bool()> eligible, std::shared_ptr<RestoreGrant> restore) {
+    KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible() &&
+        !node->retirements.seen(local.nodeId) && restore && restore->current(), "expired restore registration");
+    auto result = std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), restore->shard(),
+        std::move(local), objects, std::move(eligible), restore->record));
+    result->restore = std::move(restore);
+    return result;
+  }
+
   KJ_DISALLOW_COPY_AND_MOVE(NodeGrant);
 
   std::shared_ptr<NodeUploadBudget> uploadBudget() const { return node->uploads; }
@@ -62,7 +74,8 @@ public:
   state::NamespaceReader& reader() const { return node->dispatch.checkedReader(); }
   const state::NamespaceRegistration& registration() const { return record; }
   bool live() const {
-    return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible();
+    return !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible() &&
+        (!restore || restore->current());
   }
 
   BucketTerms<ObjectStore, TermCodecs> terms(TermChecks checks) const {
@@ -80,6 +93,7 @@ public:
     };
     checks.marker = [this] { return node->peers.check(local); };
     checks.active = [this]() -> kj::Promise<bool> {
+      if (restore) co_return co_await restore->confirm() && live();
       if (!co_await state::namespaceActive(reader(), shard.namespaceId, record.tenantId)) co_return false;
       auto result = co_await node->dispatch.resolve(shard.namespaceId);
       auto owner = std::get_if<catalog::NamespaceOwner>(&result);
@@ -87,6 +101,7 @@ public:
           node->tenants.isCurrent(owner->tenant) && live();
     };
     checks.grant = [this](TermChecks::Attempt attempt) {
+      if (restore) return restore->create(std::move(attempt));
       return node->dispatch.createTerm(shard, record.tenantId, std::move(attempt));
     };
     return {objects, {node->peers.bucket().format}, shard, local, std::move(checks)};
@@ -148,6 +163,14 @@ public:
   kj::Promise<bool> adopt(Term term, std::function<bool()> open, std::function<void()> install = {}) {
     KJ_REQUIRE(bool(open));
     auto allowed = [&] { return live() && open(); };
+    if (restore) {
+      // This grant pins only the pending copy. Ordinary admission obtains
+      // the normal dispatch pin after observing the exact activation.
+      if (!install || !(co_await restore->confirm()) || !allowed() ||
+          node->revocations->isRevoked(shard, term)) co_return false;
+      install();
+      co_return true;
+    }
     auto result = co_await node->dispatch.adopt(shard, term, allowed);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
     if (!owner) co_return false;
@@ -161,12 +184,14 @@ public:
     co_return true;
   }
 
+  kj::Promise<int64_t> copyRestore(RestoreWorkers&, Term);
   kj::Promise<void> scanAlarmHints(Term term);
   kj::Promise<void> openDatabase(NodeOpen request);
   // Historical evidence of an answered ATTACH, never a fresh route
   // grant or proof that the child has returned any SQL result.
   kj::Promise<void> writerAttached(Database db, Term term);
-  kj::Promise<uint64_t> drainWriter(Database db, Term term);
+  kj::Promise<uint64_t> drainWriter(Database db, Term term,
+      std::shared_ptr<const WriterOpening> expected = {});
   // A cold sibling uses the same slot and cut but has no prepare callback.
   kj::Promise<OpenedDatabase> measureDatabase(NodeOpen request);
   // Keep the local inventory, reservations and cold ledger on CONTROL.
@@ -174,9 +199,14 @@ public:
   // changes and settlements with ObjectSize.
   using LocalSlot = std::function<std::shared_ptr<LocalDatabase>(const Database&)>;
   ObjectSizeHooks sizeHooks(const NodeImage&, ObjectSizeHooks, LocalSlot, uint32_t emptyPageSize) const;
+  kj::Promise<DatabaseSize> measureSibling(std::shared_ptr<const WriterOpening>, Database);
+  kj::Promise<void> openFacet(std::shared_ptr<const WriterOpening> parent,
+      std::shared_ptr<const FacetHandle> handle);
   void release(Term term);
 
 private:
+  kj::Promise<DatabaseSize> measureSize(Database, Term, LocalSlot, uint32_t emptyPageSize,
+      std::function<bool()> allowed);
   friend class NodeFinishReceiver;
   friend class NodePartners;
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
@@ -198,6 +228,7 @@ private:
   ObjectStore& objects;
   std::function<bool()> eligible;
   state::NamespaceRegistration record;
+  std::shared_ptr<RestoreGrant> restore;
 };
 
 }  // namespace coworkerd::data

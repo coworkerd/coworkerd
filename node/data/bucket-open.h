@@ -146,6 +146,18 @@ public:
     if (it == slots.end() || it->second.deletion) return {};
     return it->second.cut;
   }
+  // LOG keeps a separate holder for each installed stream. Import only
+  // an already answered cut into the root's tree, including a cut retained
+  // across a change of partners on this owner.
+  void attachFacet(const ShardOpenings& stream, const Database& db, Term term) {
+    KJ_REQUIRE(db.number && shard == stream.shard && count == stream.count &&
+        owns(db, term) && stream.owns(db, term));
+    auto cut = stream.answeredCut(db);
+    auto& slot = slots[{db.object.objectId, db.number}];
+    KJ_REQUIRE(cut.has_value() && !slot.pending && !slot.deletion && (!slot.cut || slot.cut == cut),
+        "unanswered or contradictory facet cut");
+    slot.cut = cut;
+  }
   bool cutAnswered(const Database& db, Term requested) const {
     auto cut = answeredCut(db);
     return cut && (requested == current || requested == cut->term);

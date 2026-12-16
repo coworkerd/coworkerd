@@ -5,10 +5,10 @@
 
 #include <kj/async.h>
 
+#include <array>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -136,26 +136,19 @@ inline constexpr size_t MARK_DUE_MAX_IN_FLIGHT = 16;
 // resumption without hitting a hard scan limit (§§11, 12).
 inline constexpr size_t DEFAULT_WAKE_SCAN_PAGE_BUDGET = 1000;
 
-// Bounded-memory continuation cycle tracker carried inside WakeScanCursor so
-// resumed wakeDuePage calls detect repeating tokens across pass boundaries
-// without capping the number of unique sparse pages (§12).
-struct ContinuationCycleState {
-  std::deque<std::string> recentQueue;
-  std::unordered_set<std::string> recentSet;
-  bool hasTortoise = false;
-  std::string tortoise;
-  uint64_t power = 1;
-  uint64_t steps = 0;
-};
+// §12 requires stopping on the first repeat, even across empty pages and
+// ticks. Keep one SHA-256 digest per nonfinal page until this pass ends.
+// A collision fails the pass conservatively, as in ListingProgress.
+using ContinuationHistory = std::set<std::array<unsigned char, 32>>;
 
 struct WakeScanCursor {
   std::string continuation;
   std::optional<std::string> pendingObjectId;
   uint64_t pendingMinDueUnixMs = 0;
   bool done = false;
-  ContinuationCycleState cycleState;
+  ContinuationHistory history;
   // Until a first-page probe succeeds, retain the token, partial object,
-  // and cycle history. Only lastName crosses into a new pass, as its
+  // and token history. Only lastName crosses into a new pass, as its
   // temporary stopping boundary. An empty boundary requires a first name.
   std::string lastName;
   bool probeFirst = false;
@@ -248,14 +241,13 @@ kj::Promise<kj::Maybe<kj::Exception>> scheduleHintPage(HintStore&, AlarmSource&,
 
 // Ignore unknown names. Across pages wake on the earliest due time among
 // all hints of an object, independently of the ordering of their positions.
-// Resumes across arbitrarily many nonfinal pages while detecting repeating
-// continuation tokens with bounded memory.
+// The scan retains token digests across visits without imposing a page cap.
 kj::Promise<void> wakeDue(HintStore&, AlarmSource&, Shard, Term, uint64_t nowUnixMs,
     uint32_t shardCount);
 
 // Only after the cut for database zero is answered, and only when no local
 // commits wait for upload beyond `state.commit` (`!state.unuploadedLocalCommits`).
-// Streams per-object pages in bounded memory: ensures the exact hint if set,
+// Streams one page at a time, retaining token digests. Ensures the exact hint if set,
 // confirms latest in the bucket (revoking authority via `noteAuthorityLost` if
 // false), then deletes only OTHER hints at or below that position.
 kj::Promise<void> reconcileHints(HintStore&, AlarmSource&, Shard, Object, Term, AlarmState,

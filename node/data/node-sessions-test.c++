@@ -432,7 +432,8 @@ void overlappingTransfers(kj::WaitScope& wait) {
       },
       [](const PartnerPosition& p) { return p.database == db && p.shard == shard.number && p.term == term; },
       [] { return 27; }, {2, 2}, {},
-      [&](PartnerPosition) -> kj::Promise<bool> {
+      [&](PartnerPosition p, PartnerReply::Status result) -> kj::Promise<bool> {
+        KJ_REQUIRE(result == (p.through == 6 ? PartnerReply::FLUSHED : PartnerReply::OUT_OF_ORDER));
         if (++checks == 1) co_await release.promise;
         co_return true;
       }

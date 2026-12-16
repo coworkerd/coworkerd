@@ -2,6 +2,7 @@
 
 #include "event-loop.h"
 #include "data/node-sessions.h"
+#include "data/journal-entry.h"
 #include "data/local-partner.h"
 #include "data/writer-host.h"
 #include "event-loop-trace.h"
@@ -124,6 +125,9 @@ kj::Promise<void> LogSide::countTurns() {
 
 DurableLog::Hooks LogSide::asking(const Start& start) {
   DurableLog::Hooks hooks;
+  hooks.cutWriterForTest = [this](const std::string& channel) {
+    return writers ? writers->cutForTest(channel) : std::nullopt;
+  };
   if (start.peers.auth) {
     hooks.openStream = [this](std::string node, uint64_t ownerEpoch, uint64_t firstSeq) {
       return peers->openStream(std::move(node), ownerEpoch, firstSeq);
@@ -519,9 +523,19 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveRegistered
     uint64_t generation, std::string definition) {
   auto ask = [&] {
     return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t epoch,
-        std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
-      if (!side.log.holdsDataEpoch(epoch)) return {askedTooLate(), {}};
-      return side.reserveWriter(object, processId, generation, std::move(definition));
+        std::string processId, uint64_t generation, std::string definition) -> kj::Promise<ObjectReservation> {
+      if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
+      // A reset can reach LOG before SQLite releases the old binding. Do
+      // not dispatch another SELECT into that slot or retire a shared child.
+      KJ_IF_SOME(closing, side.writerHost().pendingClose(object, processId, generation)) {
+        try {
+          co_await kj::mv(closing);
+        } catch (const kj::Exception&) {
+          co_return ObjectReservation{{false, 503, "DO_UNAVAILABLE", "the previous writer has not closed"}, {}};
+        }
+        if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
+      }
+      co_return side.reserveWriter(object, processId, generation, std::move(definition));
     }, object, epoch, processId, generation, definition);
   };
   auto answer = co_await ask();
@@ -615,10 +629,21 @@ kj::Promise<std::string> DurableLogPort::askForState(Func func, Args... args) {
       .exclusiveJoin(timer.afterDelay(STATE_LIMIT_MS * kj::MILLISECONDS).then(kj::cp(noAnswer)));
 }
 
+uint64_t DurableLogPort::sqlWalFrameLimitBytes(const RootStorageRef& storage) const {
+  if (!writerChannels) return DurableLog::sqlWalFrameLimitBytes(config, storage);
+  // The owner journal stores complete frames and its own header and digest.
+  // The WAL file header never enters that record.
+  const auto limit = DurableLog::recordLimitBytes(config);
+  const auto overhead = data::ownerRecordBytes(0);
+  KJ_REQUIRE(limit > overhead, "the owner record cannot fit a SQL WAL frame");
+  return limit - overhead;
+}
+
 kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
   return askForState([](LogSide& side, std::string alarms) {
     eventLoopTrace::Span trace(eventLoopTrace::STATE_JSON);
-    auto section = side.log.json(alarms);
+    auto pending = side.writers ? side.writers->unconfirmed() : data::Pending{};
+    auto section = side.log.json(alarms, pending.count, pending.bytes);
     if (side.peers) {
       section.back() = ',';
       section += "\"peerSessions\":" + side.peers->json() + "}";

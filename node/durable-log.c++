@@ -3645,6 +3645,7 @@ kj::Promise<void> DurableLog::peerLoop() {
         KJ_IF_SOME(readError, kj::runCatchingExceptions([&] { processId = readFile(cutChannelForTest); })) {
           log("channel-test-trigger-read-failed", "\"reason\":" + quote(readError.getDescription().cStr()));
         }
+        std::optional<uint32_t> pid;
         auto found = channels.find(processId);
         if (found != channels.end() && found->second.open) {
           auto& channel = found->second;
@@ -3652,9 +3653,12 @@ kj::Promise<void> DurableLog::peerLoop() {
           channelEnded(channel, "fixture cut the durable channel");
           channel.writeChain = nullptr;
           channel.stream = nullptr;
-          log("channel-cut-for-test", "\"processId\":" + quote(processId) + ",\"pid\":" +
-              std::to_string(channel.pid));
+          pid = channel.pid;
+        } else if (hooks.cutWriterForTest) {
+          pid = hooks.cutWriterForTest(processId);
         }
+        if (pid) log("channel-cut-for-test", "\"processId\":" + quote(processId) + ",\"pid\":" +
+            std::to_string(*pid));
       }
     }
     drivePeers();
@@ -6886,14 +6890,20 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
 
 // Hold the database's rebuild gate through completion even if CONTROL
 // abandons the request. No later selection may race this installation.
-kj::Promise<void> DurableLog::prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening) {
+kj::Promise<void> DurableLog::prepareWriterImage(std::shared_ptr<const data::WriterOpening> opening) {
   auto& owner = opening->start.local;
   KJ_REQUIRE(opening->owns() && owner.nodeId == settings.nodeId && owner.nodeEpoch == nodeEpoch &&
       registeredAt(nodeEpoch) && lease && enabled() && rebuildFileWorkers);
+  // Two durable numbers can successively occupy the same process slot.
+  // Protect the physical file even while a cancelled install finishes.
   auto name = data::databasePrefix(opening->db());
+  if (opening->db().number) {
+    auto route = opening->route();
+    name = route.objectName + "/" + std::to_string(route.facet);
+  }
   return runRebuildFileJob(name, [opening = std::move(opening), lease = lease,
       pool = rebuildFileWorkers.get(), root = settings.stackDirectory] {
-    opening->installRoot(root, [&] {
+    opening->installImage(root, [&] {
       return pool->running() && lease->judge(opening->start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
     });
     return true;
@@ -10818,13 +10828,12 @@ std::string DurableLog::recoverySchedulerJson(double now) const {
   return out.str();
 }
 
-std::string DurableLog::json(const std::string& alarms) const {
+std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
   std::ostringstream out;
   uint64_t earlierRecords = 0;
   for (const auto& [epoch, pending] : earlier) earlierRecords += pending.size();
   for (const auto& [epoch, pending] : earlierExcluded) earlierRecords += pending.size();
   const auto now = monotonicTimeMs();
-  uint64_t unconfirmed = 0, unconfirmedBytes = 0;
   for (const auto& [sequence, flight] : inFlight) {
     ++unconfirmed;
     unconfirmedBytes += flight.bytes;

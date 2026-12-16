@@ -48,6 +48,13 @@ struct DurableShards::Registered final: Routes {
     if (auto control = service.dataControl.lock()) control->releaseOpenings();
   }
 
+  kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant> grant) override {
+    auto shard = grant->shard();
+    Key key{shard.namespaceId, shard.number};
+    KJ_REQUIRE(!current(key) && !pending.contains(key), "restore route already opening");
+    return select(key, session, std::move(grant));
+  }
+
   kj::Promise<ShardRoute> resolve(Key key) override {
     auto& slot = pending[key];
     auto flight = slot.lock();
@@ -212,6 +219,9 @@ private:
     auto& self = proposal.owner;
     auto& reason = proposal.reason;
     service.held[key] = {proposal.number, proposal.number, self.nodeEpoch, proposal.acquiredAtUnixMs, reason};
+    // The namespace API displays this hint. Route selection still reads
+    // the winning term, its start and release, never the hint.
+    service.writeHint(proposal.shard, proposal.number, self, false);
     ++service.takeovers[reason];
     if (service.shardTaken) service.shardTaken(key.first, key.second, proposal.number, reason);
     ShardRoute route;
@@ -242,7 +252,8 @@ private:
     co_return opened(key, attempt->proposal, answer->status);
   }
 
-  kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original) {
+  kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original,
+      std::shared_ptr<data::RestoreGrant> restore = {}) {
     auto control = service.dataControl.lock();
     KJ_REQUIRE(bool(control) && control->revocations && control->routes,
         "incomplete shard authority");
@@ -266,7 +277,9 @@ private:
         co_return co_await resume(key, it->second);
       returning.erase(it);
     }
-    auto grant = co_await service.dataGrant(shard);
+    std::unique_ptr<data::NodeGrant> grant;
+    if (restore) grant = data::NodeGrant::forRestore(control, self, *service.store, live, std::move(restore));
+    else grant = co_await service.dataGrant(shard);
     KJ_REQUIRE(live() && grant->live());
     auto members = readMembers(*control, self);
     data::NodeClaim claim{control->revocations,
@@ -439,6 +452,38 @@ private:
     co_return opened(key, proposal, answer.status);
   }
 };
+
+kj::Promise<std::optional<int64_t>> DurableShards::restoreDatabase(catalog::CatalogSource& source,
+    data::RestoreWorkers& workers, std::string tenant, std::string database, std::string destination,
+    std::string operation) {
+  auto control = dataControl.lock();
+  KJ_REQUIRE(bool(control) && routes && eligible() && restoring.insert(destination).second,
+      "restore unavailable or in progress");
+  KJ_DEFER(restoring.erase(destination));
+  auto grant = co_await data::RestoreGrant::bind(control->dispatch.checkedReader(), control->tenants,
+      source, std::move(tenant), std::move(database), destination, std::move(operation));
+  auto shard = grant->shard();
+  Key key{destination, shard.number};
+  const data::Member local{settings.nodeId, ownEpoch()};
+  auto ticket = control->peers.ticket(local);
+  auto live = [this, local, ticket, control, shard] {
+    return !ticket.expired() && eligible() && ownEpoch() == local.nodeEpoch &&
+        !control->revocations->isNamespaceDeleted(shard.namespaceId) &&
+        (!control->routes->departure || control->routes->departure->mayOpenOrOwnShard());
+  };
+  KJ_REQUIRE(live() && (co_await waitForAtomic()).kind != ShardRoute::Kind::REFUSE && live());
+  auto number = routes->current(key);
+  if (!number) {
+    auto selected = co_await routes->reserve(grant);
+    if (selected.kind == ShardRoute::Kind::FORWARD) co_return std::nullopt;
+    KJ_REQUIRE(selected.kind == ShardRoute::Kind::LOCAL && selected.nodeEpoch == local.nodeEpoch,
+        "restore shard unavailable");
+    number = selected.epoch;
+  }
+  KJ_REQUIRE(number && live() && routes->current(key) == number, "lost restore route");
+  auto owner = data::NodeGrant::forRestore(control, local, *store, live, std::move(grant));
+  co_return co_await owner->copyRestore(workers, {data::WRITE_GENERATION, number});
+}
 
 void DurableShards::useDataRoutes() {
   KJ_REQUIRE(!routes && held.empty() && acquiring.empty() && !dataControl.expired());
