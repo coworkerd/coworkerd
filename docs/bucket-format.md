@@ -654,6 +654,10 @@ Do not install the missing Worker in the manifest. Refuse an incomplete
 lock table, a conflicting label or an unavailable required secret before
 dispatch.
 
+For a locked Worker the node needs the definition, the package directory
+and the modules before dispatch. Asset bytes are fetched at their first
+request, as for any other Worker ([cluster state §6](cluster-state.md#6-code-distribution)).
+
 For a locked Worker missing from the receiving manifest, use the receiving
 tenant's CPU and memory limits, falling back to the node for each unset
 limit. Use the locked definition's subrequest limit if present, otherwise
