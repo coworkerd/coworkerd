@@ -134,7 +134,7 @@ kj::Promise<PartnerListingPage> LocalPartner::listDatabase(Database db, std::str
   PartnerListingPage result;
   for (auto& object: page.objects) {
     KJ_REQUIRE(object.key.starts_with(prefix));
-    result.names.push_back(object.key.substr(prefix.size()));
+    result.files.push_back({object.key.substr(prefix.size()), std::move(object.etag), object.size});
   }
   if (!page.nextToken.empty()) {
     // O6 passes this opaque handle back. Keep the S1 walk and real

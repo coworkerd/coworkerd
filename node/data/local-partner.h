@@ -103,7 +103,7 @@ private:
   PartnerNamespace namespaceState(std::string_view) const override;
   kj::Promise<bool> facetDeleted(Database) override;
   kj::Promise<PartnerListingPage> listDatabase(Database, std::string) override;
-  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<std::string>) override;
+  kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition, std::vector<PartnerListedFile>) override;
   bool diskFull() const override;
   bool membershipValid() const override;
   kj::Promise<void> ensureHint(AlarmHint) override;

@@ -38,6 +38,11 @@ public:
 
   void stopping() const { refresh.stopping(); }
 
+  kj::Promise<void> recheckHandover() {
+    KJ_REQUIRE(stopped && decision && authorized(), "missing retained partner drain");
+    return uploadAll(refresh.open);
+  }
+
   // A rival can win before a planned drain even starts. Stop just the
   // original streams, without publishing a release or adopting a plan.
   void displaced() { ensureStopped(refresh.open); }

@@ -21,10 +21,16 @@ public:
   ProcessWriters(uint32_t pid, uint64_t generation);
   ~ProcessWriters() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(ProcessWriters);
+  // The child reports state for an attached root. The registered
+  // opening supplies the tenant and both epochs to the control loop.
+  struct Reports {
+    std::function<void(uint64_t)> alarm;
+    std::function<void(std::string_view)> reset;
+  };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
       std::function<void()> beforeProposal = {},
-      kj::Own<kj::PromiseFulfiller<void>> attached = {});
+      kj::Own<kj::PromiseFulfiller<void>> attached = {}, Reports reports = {});
   void discardUnused(const WriterRoute& route);
 
   // Bodies exclude the length prefix. Do not wait for peer votes or the

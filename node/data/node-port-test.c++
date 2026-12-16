@@ -328,8 +328,19 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   claim.waitToDispatch = [&]() -> kj::Promise<void> {
     if (++dispatches == 1) co_await join("later");
   };
+  std::optional<std::string> inFlight;
+  claim.sending = [&](const TermRecord& winner, bool sending) {
+    // Model an outstanding request with neither a visible write nor a
+    // definite refusal. The retry itself uses the real conditional store.
+    KJ_REQUIRE(sending && !inFlight && dispatches == 2);
+    inFlight = encodeTerm(winner, format);
+    auto lost = KJ_EXCEPTION(DISCONNECTED, "indeterminate term dispatch");
+    markWriteOutcomeUnknown(lost);
+    kj::throwFatalException(kj::mv(lost));
+  };
   claim.afterCreate = [&](const TermRecord& winner) -> kj::Promise<void> {
-    KJ_REQUIRE(winner.nonce == std::string(32, 'd') && !created);
+    KJ_REQUIRE(winner.nonce == std::string(32, 'd') && !created &&
+        inFlight == encodeTerm(winner, format));
     ++created;
     KJ_FAIL_REQUIRE("lost second term reply");
   };
@@ -413,7 +424,12 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   auto second = binding->propose(std::string(32, 'd'), 3);
   KJ_REQUIRE(second.has_value() && second->nonce != first->nonce && second->partners == first->partners);
   refused(binding->change(), wait);
-  KJ_REQUIRE(created == 1 && !observed && terms.latest(scope).wait(wait) == second &&
+  KJ_REQUIRE(inFlight == encodeTerm(*second, format) && dispatches == 2 && !created &&
+      terms.latest(scope).wait(wait) == old && !initial.writerCurrent());
+  links.connection({self, {"peer", 1}, 1, false});
+  KJ_REQUIRE(binding->propose(std::string(32, 'e'), 4) == second);
+  refused(binding->change(), wait);
+  KJ_REQUIRE(dispatches == 3 && created == 1 && !observed && terms.latest(scope).wait(wait) == second &&
       !terms.start(scope, 2).wait(wait) && !initial.writerCurrent());
   shortfall = binding->reportFor(db);
   KJ_REQUIRE(shortfall.has_value() && shortfall->blocker == PartnerBlocker::OPENING);
@@ -425,8 +441,8 @@ Term growPartners(kj::WaitScope& wait, ObjectStore& objects, NodeGrant& grant, N
   KJ_REQUIRE(binding->active() && !initial.writerCurrent() && initial.holder->owns(db, prior));
   locator.gate.fulfiller->fulfill();
   auto result = attempt.addBranch().wait(wait);
-  KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 2 &&
-      worker.stops == 1 && worker.uploads == 4 && created == 1 && observed == 1);
+  KJ_REQUIRE(result.status == Takeover::OPEN && !binding->active() && dispatches == 3 &&
+      worker.stops == 1 && worker.uploads == 5 && created == 1 && observed == 1);
   // No refresh, I/O or connection event between adoption and this
   // inspection. The new binding must replay the complete four-member
   // view, even though its accepted proposal predates the last join.
@@ -635,7 +651,22 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
     int fd[2];
     KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
     auto caller = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[1]));
-    channel.launch(name, generation, 123, kj::OwnFd(fd[0]));
+    auto version = channel.launch(name, generation, 123, kj::OwnFd(fd[0]));
+    using Probe = ProcessPool::DurableChannel::WalProbe;
+    Probe probe{version};
+    KJ_REQUIRE(!probe.accepts(true) && probe.accepts(false));
+    probe.observe("3");
+    KJ_REQUIRE(probe.accepts(true) && !probe.accepts(false));
+    probe.observe("3");
+    KJ_REQUIRE(!probe.accepts(true));
+    for (auto value: {"", "1", "2", "03", "3x"}) {
+      Probe wrong{version};
+      wrong.observe(value);
+      KJ_REQUIRE(!wrong.accepts(true));
+    }
+    Probe noReceiver{""};
+    noReceiver.observe("");
+    KJ_REQUIRE(!noReceiver.accepts(true));
     auto place = [&] { return port.reserveObject(object, 1, "slot", generation, "v").wait(wait); };
     auto pending = place();
     KJ_REQUIRE(!pending.ready && pending.notReady && !pending.channelMissing);
@@ -919,11 +950,27 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   auto slot = std::make_shared<ProbeSlot>();
   slot->term = term;
   KJ_REQUIRE(!channel.opened && channel.spawned);
-  channel.launch("durable-7", 7, pid, kj::OwnFd(3));
+  KJ_REQUIRE(channel.launch("durable-7", 7, pid, kj::OwnFd(3)) == "3");
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
   bool maintenance = line == "namespace";
-  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance);
+  bool marker = line == "reopen-blocked";
+  bool reopen = marker || line == "reopen";
+  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance || reopen);
+  auto storage = makeRootStorageRef(db.object.namespaceId, db.object.objectId, 1);
+  constexpr std::string_view debris = "not a selected file";
+  auto seedStale = [&](const char* suffix, uint32_t facet = 0) {
+    auto path = storage.databasePath(stack, facet, suffix);
+    auto fs = kj::newDiskFilesystem();
+    auto file = fs->getRoot().openFile(fs->getCurrentPath().evalNative(path.string().c_str()),
+        kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
+    file->writeAll(kj::arrayPtr(debris.data(), debris.size()).asBytes());
+  };
+  if (reopen) {
+    std::filesystem::create_directories(storage.directory(stack));
+    for (auto suffix: {"", "-wal", "-journal", "-shm"}) seedStale(suffix);
+    seedStale("", 1);
+  }
   auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{"durable", 7, 1,
       {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}});
   auto request = NodeOpen{db, term, 4096, slot, {},
@@ -952,6 +999,24 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     request.observe = {};
   }
   DurableLog::ObjectIdentity object{scope.namespaceId, db.object.objectId, "blue", 1, 1, scope.number};
+  bool reported = false, reset = false;
+  auto resetEvent = kj::newPromiseAndFulfiller<void>();
+  port.listen({.objectChanged = [&](const DurableLogPort::ObjectNews& news) {
+    auto& source = news.object;
+    KJ_REQUIRE(source.namespaceId == object.namespaceId && source.objectId == object.objectId &&
+        source.tenant == object.tenant && source.dataEpoch == object.dataEpoch &&
+        source.shardEpoch == object.shardEpoch && source.shard == object.shard);
+    if (news.alarmAtUnixMs) {
+      KJ_REQUIRE(*news.alarmAtUnixMs == 0);
+      reported = true;
+    }
+    if (news.reset) {
+      KJ_REQUIRE(!reset && *news.reset == "DO_CODE_UPDATED");
+      reset = true;
+      resetEvent.fulfiller->fulfill();
+    }
+  }});
+  KJ_DEFER(port.listen({}));
   auto reserve = [&](DurableLog::ObjectIdentity target, uint64_t generation = 7, std::string code = "v1") {
     return port.reserveObject(std::move(target), 1, "durable", generation, std::move(code)).wait(wait);
   };
@@ -986,6 +1051,11 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
       place.channelMissing, place.notReady, place.generationMustClose);
   auto firstPlace = kj::mv(firstRequest).wait(wait);
   KJ_REQUIRE(firstPlace.ready && grant.live() && !slot->served);
+  if (reopen) {
+    for (auto suffix: {"", "-wal", "-journal", "-shm"})
+      KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
+    KJ_REQUIRE(std::filesystem::exists(storage.databasePath(stack, 1)));
+  }
   place.hold.neverSent();
   firstPlace.hold.neverSent();
   refused(grant.openDatabase(request), wait);
@@ -1015,7 +1085,8 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   std::getline(std::cin, line);
   bool graceful = line == "checkpointed";
   kj::mv(attached).wait(wait);
-  place.hold.finish();
+  if (graceful) timer.timeoutAfter(5 * kj::SECONDS, kj::mv(resetEvent.promise)).wait(wait);
+  if (!reopen) place.hold.finish();
   auto fs = kj::newDiskFilesystem();
   auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
   CachedPosition receipt{bucket, self, term};
@@ -1045,6 +1116,17 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     KJ_REQUIRE(close().empty() && !authorize() && !reserve(object, 7, "v2").ready);
     active.hold.neverSent();
     KJ_REQUIRE(close().empty());
+    // CLOSED is ordered on LOG. Only the matching request for this
+    // closed route may ask the shared process to rotate.
+    auto until = timer.now() + 10 * kj::SECONDS;
+    for (;;) {
+      auto current = reserve(object, 7, "v2");
+      KJ_REQUIRE(!current.ready && timer.now() < until);
+      if (current.generationMustClose) break;
+      timer.afterDelay(5 * kj::MILLISECONDS).wait(wait);
+    }
+    auto obsolete = reserve(other, 7, "v2");
+    KJ_REQUIRE(!obsolete.ready && obsolete.status == 409 && !obsolete.generationMustClose);
     timer.timeoutAfter(10 * kj::SECONDS, channel.drain("durable-7")).wait(wait);
     // CLOSED alone cannot release a root while its real relay is live.
     // A stray relay for another process must not keep it busy.
@@ -1068,6 +1150,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   channel.ended("durable-7").wait(wait);
   if (!graceful) kj::mv(rotating).wait(wait);
   KJ_REQUIRE(reserve(object).channelMissing);
+  KJ_REQUIRE(reported && reset == graceful);
   std::cout << "ox-writer-attached" << std::endl;
 
   auto records = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
@@ -1087,8 +1170,52 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   KJ_REQUIRE(saved.has_value() && !saved->tip.frames && saved->tip.through == 2 &&
       saved->checksum == second->postChecksum, "missing checkpoint receipt");
   KJ_REQUIRE(!receipt.run(*root, db, CachedPosition::boot(), [] {}));
-  KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2 &&
-      disk.evidence().published == 2 && !disk.read(1) && !disk.read(2));
+  if (reopen) {
+    std::getline(std::cin, line);
+    auto next = uint32_t(std::stoul(line));
+    auto bytes = std::filesystem::file_size(storage.databasePath(stack, 0));
+    KJ_REQUIRE(bytes > 0);
+    KJ_REQUIRE(channel.launch("durable-8", 8, next, kj::OwnFd(4)) == "3");
+    std::cout << "ox-restarting" << std::endl;
+    std::getline(std::cin, line);
+    KJ_REQUIRE(line == "ready");
+    // A reaped child with a live request cannot be replaced. A wrong
+    // tenant cannot provoke publication, even after that request ends.
+    auto busy = reserve(object, 8);
+    KJ_REQUIRE(!busy.ready && busy.notReady && !disk.evidence().published);
+    place.hold.finish();
+    auto wrong = object;
+    wrong.tenant = "someone-else";
+    KJ_REQUIRE(!reserve(wrong, 8).ready && !disk.evidence().published);
+    KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
+    for (auto suffix: {"", "-wal", "-journal", "-shm"}) seedStale(suffix);
+    if (marker) {
+      seedStale("-wal-pending");
+      // The marker requires separate reconciliation. An otherwise valid
+      // replay cannot clear it or replace the suspect WAL in passing.
+      auto denied = reserve(object, 8);
+      KJ_REQUIRE(!denied.ready && std::filesystem::file_size(storage.databasePath(stack, 0, "-wal")) == debris.size() &&
+          std::filesystem::file_size(storage.databasePath(stack, 0)) == debris.size());
+      KJ_REQUIRE(std::filesystem::remove(storage.databasePath(stack, 0, "-wal-pending")));
+    }
+    auto read = reserve(object, 8);
+    KJ_REQUIRE(read.ready, read.code.c_str(), read.reason.c_str());
+    KJ_REQUIRE(std::filesystem::file_size(storage.databasePath(stack, 0)) == bytes &&
+        std::filesystem::file_size(storage.databasePath(stack, 1)) == debris.size());
+    for (auto suffix: {"-wal", "-journal", "-shm"})
+      KJ_REQUIRE(!std::filesystem::exists(storage.databasePath(stack, 0, suffix)));
+    read.hold.sent();
+    auto resumed = grant.writerAttached(db, term);
+    KJ_REQUIRE(!resumed.poll(wait));
+    std::cout << "ox-read-held" << std::endl;
+    std::getline(std::cin, line);
+    KJ_REQUIRE(line == "exited");
+    kj::mv(resumed).wait(wait);
+    read.hold.finish();
+    channel.ended("durable-8").wait(wait);
+  }
+  KJ_REQUIRE(grant.drainWriter(db, term).wait(wait) == 2);
+  KJ_REQUIRE(disk.evidence().published == 2 && !disk.read(1) && !disk.read(2));
   KJ_REQUIRE(bool(budget->reserve(db, term, 4ull << 30)));
 
   auto logical = receipt.run(*root, db, CachedPosition::boot(), [] {});
@@ -1551,9 +1678,11 @@ void previousBoot(const std::string& root, const state::Bucket& bucket, const Sh
       prior->endpoint->etag == saved->endpoint->etag && !receipt.run(*stack, db, boot, [] {}));
 }
 
+std::function<void(NodeGrant&)> routeRestartTest(kj::WaitScope&, ObjectStore&, const state::Bucket&,
+    std::filesystem::path, Shard, kj::LowLevelAsyncIoProvider&, DurableShards&, RouteInputs&,
+    std::function<void()>);
 void ownerRestartTest(kj::WaitScope&, kj::Timer&, ObjectStore&, NodeGrant&, const state::Bucket&,
-    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained,
-    kj::LowLevelAsyncIoProvider*);
+    const std::filesystem::path&, Shard, std::shared_ptr<NamespaceRevocations>, bool successor, bool retained);
 void partnerDiskTest(kj::AsyncIoContext&, std::filesystem::path);
 
 void takeoverJournal(kj::WaitScope&, std::filesystem::path, ObjectStore&, uint64_t, bool seed, bool remote = false);
@@ -2035,7 +2164,14 @@ void nodePortTest(std::string_view mode) {
       mode == "data-port-fenced" || rotate || restart;
   bool opening = mode == "data-port-open" || writer;
   auto root = (std::filesystem::temp_directory_path() / "coworkerd-data-port-XXXXXX").string();
-  KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
+  if (mode == "data-port-log") {
+    // The second threaded process uses this same isolated stack. Never
+    // attach to or remove a directory that preceded the fixture.
+    root = (std::filesystem::current_path() / "ox-stack").string();
+    KJ_REQUIRE(std::filesystem::create_directory(root));
+  } else {
+    KJ_REQUIRE(::mkdtemp(root.data()) != nullptr);
+  }
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(root, ignored); });
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
@@ -2383,14 +2519,48 @@ void nodePortTest(std::string_view mode) {
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
         DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {}, {&auth});
-        bindDataHooks(replacement, nextPort, alarms,
-            {expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry});
+        DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry};
+        std::function<void(NodeGrant&)> route;
+        if (mode == "data-port-resume") {
+          membership.instance = "two";
+          membership.grantedTtlSeconds = 60;
+          membership.livenessGraceMs = 1000;
+          routeProbe.afterDispatch = &namespaces.probe;
+          auto inputs = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS, {},
+              [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
+          route = routeRestartTest(wait, objects, expected, root, scope, *io.lowLevelProvider,
+              replacement, *inputs, [&] { routeProbe.failAt = routeProbe.scans + 2; });
+          nextHooks.routes = std::move(inputs);
+        }
+        bindDataHooks(replacement, nextPort, alarms, std::move(nextHooks));
+        if (route) channel = writerChannels(nextPort);
         nextPort.start(2).wait(wait);
         auto fresh = replacement.dataGrant(scope).wait(wait);
+        if (route) {
+          route(*fresh);
+          // Re-register without replacing LOG. The old startup scan is
+          // no proof of settlement for work admitted by this daemon.
+          auto rotated = kj::newPromiseAndFulfiller<void>();
+          nextPort.listen({.epochWritten = [&](uint64_t n) {
+            if (n == 3) rotated.fulfiller->fulfill();
+          }});
+          auto again = memberRecordJson({"owner", "127.0.0.1:1234", "active", "two", 3, 3, 3, 1, 0, 2});
+          KJ_REQUIRE(objects.createOnce(memberRegistrationKey("owner", 3), again).wait(wait).created);
+          KJ_REQUIRE(objects.createOnce(memberHeartbeatKey("owner", 3), again).wait(wait).created);
+          registerNode(3);
+          nextPort.setNodeEpoch(3);
+          timer.timeoutAfter(5 * kj::SECONDS, kj::mv(rotated.promise)).wait(wait);
+          auto pending = replacement.route(scope.namespaceId, scope.number).wait(wait);
+          KJ_REQUIRE(pending.kind == ShardRoute::Kind::REFUSE && pending.code == "DO_SHARD_WAITING" &&
+              !objects.exists(key(EpochKey{scope, 3, EpochKey::TERM})).wait(wait),
+              "previous startup scan authorized a later registration", pending.reason.c_str());
+          nextPort.listen({});
+          KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
+          return;
+        }
         if (restart) {
           ownerRestartTest(wait, timer, objects, *fresh, expected, root, scope, freshRegistry,
-              mode == "data-port-release" || mode == "data-port-tail-release", retained,
-              mode == "data-port-resume" ? io.lowLevelProvider.get() : nullptr);
+              mode == "data-port-release" || mode == "data-port-tail-release", retained);
           KJ_REQUIRE(!catalog.pins && nextPort.stop(0).wait(wait));
           return;
         }

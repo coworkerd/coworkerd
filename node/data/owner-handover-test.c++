@@ -22,7 +22,9 @@ struct Bucket final: kj::HttpService {
   kj::HttpHeaderTable table;
   std::map<std::string, std::string> files{{key(cut), "cut"}};
   std::vector<bool> visibility;
-  unsigned lists = 0, reads = 0, puts = 0;
+  unsigned lists = 0, heads = 0, reads = 0, puts = 0;
+  unsigned omitOnList = 0;
+  std::string noSize, noTag;
   unsigned hideThrough = 0;
   std::vector<uint64_t> hints;
 
@@ -38,8 +40,12 @@ struct Bucket final: kj::HttpService {
       for (auto& [name, value]: files) {
         if (!visible && name == key(first)) continue;
         if (lists <= hideThrough && name != key(first) && name != key(cut)) continue;
-        xml += "<Contents><Key>" + name + "</Key><LastModified>2026-03-01T12:34:00.987Z</LastModified>"
-            "<Size>" + std::to_string(value.size()) + "</Size><ETag>v1</ETag></Contents>";
+        xml += "<Contents><Key>" + name + "</Key><LastModified>2026-03-01T12:34:00.987Z</LastModified>";
+        if (lists != omitOnList || name != noSize) {
+          xml += "<Size>" + std::to_string(value.size()) + "</Size>";
+        }
+        if (lists != omitOnList || name != noTag) xml += "<ETag>v1</ETag>";
+        xml += "</Contents>";
       }
       xml += "</ListBucketResult>";
       auto output = response.send(200, "OK", out, xml.size());
@@ -63,6 +69,7 @@ struct Bucket final: kj::HttpService {
     const auto& bytes = files.at(path.substr(6));
     out.addPtr("ETag", kj::str("\"v1\""));
     if (method == kj::HttpMethod::HEAD) {
+      ++heads;
       response.send(200, "OK", out, bytes.size());
       co_return;
     }
@@ -138,6 +145,31 @@ void movingListing(kj::AsyncIoContext& io) {
   auto again = f.capture().wait(io.waitScope);
   KJ_REQUIRE(f.bucket.lists == 4 && f.bucket.reads == 2 && again->history.checksum() == sum,
       "accepted nonconsecutive owner listings");
+
+  // A complete HEAD cannot supply either missing LIST field. Once
+  // the snapshot wins, the skipped log no longer needs a validator.
+  auto incomplete = [&](std::string name) {
+    for (auto field: {&f.bucket.noTag, &f.bucket.noSize}) {
+      *field = name;
+      // The first scan is complete. Only the selecting scan omits a field.
+      f.bucket.omitOnList = f.bucket.lists + 2;
+      auto heads = f.bucket.heads;
+      auto reads = f.bucket.reads;
+      auto error = kj::runCatchingExceptions([&] { f.capture().wait(io.waitScope); });
+      KJ_REQUIRE(error != kj::none && isStorageFailure(KJ_ASSERT_NONNULL(error)) &&
+          f.bucket.heads == heads && f.bucket.reads == reads, "pinned an incomplete owner listing");
+      field->clear();
+    }
+  };
+  incomplete(key(first));
+  auto snapshot = key(FileKey{db, {File::SNAPSHOT, 1, 1, term}});
+  f.bucket.files[snapshot] = f.bucket.files.at(key(first));
+  incomplete(snapshot);
+  f.bucket.omitOnList = f.bucket.lists + 2;
+  f.bucket.noTag = key(first);
+  auto covered = f.capture().wait(io.waitScope);
+  KJ_REQUIRE(covered->history.plan().snapshot.has_value() && covered->history.checksum() == sum,
+      "required metadata for a skipped owner log");
 }
 
 uint64_t sumOf(std::string_view page) {

@@ -43,11 +43,15 @@ struct WriterOpening {
   std::shared_ptr<NodeUploadBudget> uploads;
   std::weak_ptr<const uint8_t> owner, admission;
   std::shared_ptr<const std::atomic<bool>> served;
+  // Only LOG can observe that this particular process was reaped and
+  // every last hold returned. This never means the stream has drained.
+  std::shared_ptr<std::atomic<bool>> detached = std::make_shared<std::atomic<bool>>(false);
 
   const Database& db() const { return image->history.database(); }
   Term term() const { return {WRITE_GENERATION, winner.number}; }
   bool owns() const;
   WriterRoute route() const;
+  void installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const;
 };
 
 // All borrows into the account, the size history, O5 and its uploader

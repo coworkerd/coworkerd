@@ -399,6 +399,7 @@ kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart star
     }
     control->pendingSizes = std::move(pending);
     control->retained = std::move(inventory);
+    control->restoredAt = start.epoch;
     control->uploads = std::move(budget);
   }, start, std::move(inventory));
 }

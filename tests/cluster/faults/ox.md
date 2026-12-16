@@ -629,7 +629,39 @@ until the matching hold returns. A hold for another process cannot
 delay maintenance. This checks the node side of the relay contract.
 It does not run a WebSocket client.
 
-All three runs use the daemon's `openObject` and `reserveObject` calls.
+For the process restart case, use a fresh private working directory
+for both children and the fixture. The fixture creates `ox-stack` there
+exclusively and removes it at exit. Give the first child `run-shared`
+instead of `run`. Set `writerSockets.process.reopen` with a second
+process socket and these callbacks. Each generation has one connection
+for all its databases.
+
+- Pass the node end as `fd`. After the first child exits,
+  `start()` starts the second child with its end and the argument
+  `reopen`, returning its pid. Use generation 8 after generation 7.
+- `waitForReady()` consumes the second child's `ready` line. After
+  registration, `dispatch()` writes `read` and a newline.
+- `waitForExit()` checks normal exit and returns the checksum from
+  `reopened 2 <checksum>` as a BigInt. Compare it with both the second
+  confirmation and the independently replayed image. The kernel also
+  checks that the single SQL row has value 42 and a 150000-byte payload.
+
+Hold the first request open across process exit. The next reservation
+must wait for that hold, and a wrong tenant cannot retire the owner.
+Once the hold returns, the next valid reservation drives the original
+owner through upload and drain before replay. Check both published
+records and the return of the exact upload allowance.
+
+Before the initial dispatch the fixture seeds stale main, WAL, journal
+and shared memory files. Before the second it spoils them again. Run
+once without a marker, then again with `reopen.blocked` set to true.
+In the latter case a synthetic pending WAL marker must first block
+replacement. After removing it, retry the same request. In both cases
+require a fresh replay, no surviving WAL tail, a
+separate facet file left intact and a read with no new commit. The node
+and term stay live throughout this process restart.
+
+All four runs use the daemon's `openObject` and `reserveObject` calls.
 Two concurrent first reservations share a root slot, cut and account.
 An alarm waiter for the same activation joins that opening. An alarm
 from a different term, data epoch or tenant must return immediately.
@@ -643,6 +675,10 @@ The graceful case also withdraws a provisional registration at
 `writerSockets.process.attached` for
 evidence that the child passed verification and OPEN and the node
 wrote the ATTACH reply. The callback runs after the control thread resumes.
+The threaded fixture reports the stored alarm even when a new root has
+none. Both writes must still reach confirmation. On a graceful close
+it also sends a root reset. Check both notifications on the control loop
+against the registered tenant, object, shard and epochs.
 Neither observation establishes a successful SQL read or client result.
 
 Before draining, read the two owner records, the exposure watermark
@@ -734,7 +770,15 @@ They do not describe the daemon transport.
    writes a local SQLite row containing 99 without a node grant and exits
    without a checkpoint.
 2. Wait for exit before running the second kernel writer with `resume`
-   on the new pair. The port has to recover the original bucket endpoint
+   on the new pair. Route the first call under the replacement node epoch.
+   Before departure recovery and again without the old registration receipt,
+   require refusal with no new term or release. Lose the namespace check
+   after the term PUT. Temporarily withdraw the old receipt again. Require
+   no OPEN, then restore it and issue two calls together. Both must select
+   the original winning term, including its nonce in the actual locator.
+   Re-register once more after the write with the same log loop and no
+   new settlement proof. The startup scan alone must never authorize
+   term 3. The port has to recover the original bucket endpoint
    through the same-boot receipt and the selected chain. The new control
    socket first carries the node's saved open id, commit, page size, frame
    number, database checksum and 16-byte WAL boundary. The writer

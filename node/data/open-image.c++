@@ -1,4 +1,5 @@
 #include "open-image.h"
+#include "partner-log.h"
 
 #include <kj/async-io.h>
 #include <fcntl.h>
@@ -89,22 +90,22 @@ VerifiedHistory stageHistory(const OpenBoundary::Directory& directory, const Dat
 }
 
 std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term, uint64_t previous,
-    std::span<const std::string> names, ObjectStore& objects, const kj::File& staging,
+    std::span<const PartnerListedFile> files, ObjectStore& objects, const kj::File& staging,
     kj::WaitScope& wait, const std::function<void()>& live) {
   live();
   const auto prefix = databasePrefix(db);
   OpenBoundary::Directory capture;
-  for (const auto& name: names) {
-    requireStorage(capture.objects.empty() || capture.objects.back().key < prefix + name,
+  for (const auto& file: files) {
+    requireStorage(capture.objects.empty() || capture.objects.back().key < prefix + file.name,
         "partner listing out of order");
-    capture.objects.push_back({prefix + name, 0, {}, 0});
+    capture.objects.push_back({prefix + file.name, 0, file.etag, file.size});
   }
   // No re-list between selection and replay. Pin each selected file
   // with HEAD and use that strong validator on every range.
   auto planner = bucketReadRules().newPlanner();
   do {
-    for (auto& name: names) {
-      std::string_view relative = name;
+    for (auto& file: files) {
+      std::string_view relative = file.name;
       planner->add({&relative, 1});
     }
   } while (planner->repeat());
@@ -126,14 +127,14 @@ std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term,
 }
 
 std::optional<PartnerBoundary> readPartnerPrefix(ObjectStoreConfig config, const std::filesystem::path& scratch,
-    const Database& db, Term term, uint64_t previous, std::span<const std::string> names,
+    const Database& db, Term term, uint64_t previous, std::span<const PartnerListedFile> files,
     const std::function<void()>& live) {
   live();
   auto io = kj::setupAsyncIo();
   ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
   auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(scratch.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
   auto staging = directory->createTemporary();
-  auto result = stagePartnerPrefix(db, term, previous, names, objects, *staging, io.waitScope, live);
+  auto result = stagePartnerPrefix(db, term, previous, files, objects, *staging, io.waitScope, live);
   live();
   return result;
 }

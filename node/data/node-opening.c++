@@ -301,6 +301,7 @@ struct FirstRoot final: LocalDatabase {
   Database db;
   Term term;
   std::optional<File> sent, confirmed;
+  std::optional<LocalPosition> selected;
   bool saved = false, served = false;
 
   FirstRoot(const std::shared_ptr<OpenedShard>& holder, Database db)
@@ -331,8 +332,17 @@ struct FirstRoot final: LocalDatabase {
   void finishFile(uint32_t, uint32_t) override { KJ_UNREACHABLE; }
   kj::Promise<void> checkpoint() override { KJ_UNREACHABLE; }
   void save(LocalCheckpoint check, ltx::Sidecar sums) override {
-    KJ_REQUIRE(!served && confirmed && confirmed->start == 1 && check.position == LocalPosition{} &&
-        !check.endpoint && sums.pageSize == 4096 && sums.checksums.empty(), "expected an empty root");
+    KJ_REQUIRE(!served && !saved && confirmed && selected == check.position &&
+        confirmed->start && confirmed->start - 1 <= check.position.through &&
+        bool(check.endpoint) == bool(check.position.through), "different root selection");
+    if (check.endpoint) {
+      auto& end = *check.endpoint;
+      KJ_REQUIRE(end.key.database == db && end.key.file.end == check.position.through &&
+          end.key.file.term == check.position.term && end.checksum == check.position.checksum &&
+          sums.pageSize == end.pageSize && sums.checksums.size() == end.pageCount);
+    } else {
+      KJ_REQUIRE(check.position == LocalPosition{} && sums.pageSize == 4096 && sums.checksums.empty());
+    }
     saved = true;
   }
   void serve() override {
@@ -343,14 +353,28 @@ struct FirstRoot final: LocalDatabase {
 };
 
 kj::Promise<void> installRoot(std::shared_ptr<NodeControl> node, std::shared_ptr<OpenedShard> held,
-    Database db, Term term, std::shared_ptr<const WriterDispatch> target) {
+    Database db, Term term, std::shared_ptr<const WriterDispatch> target,
+    std::shared_ptr<ProcessPin> previous) {
   auto grant = co_await node->shards.dataGrant(held->winner.shard);
-  KJ_REQUIRE(grant->live() && !held->draining && held->cuts.owns(db, term) &&
-      grant->registration() == held->registration, "lost root registration");
+  auto current = [&] {
+    auto entry = node->openings.find({db.object.namespaceId, held->winner.shard.number});
+    return grant->live() && entry != node->openings.end() && entry->second == held && !held->draining &&
+        held->cuts.owns(db, term) && grant->registration() == held->registration;
+  };
+  KJ_REQUIRE(current(), "lost root registration");
+  if (previous) {
+    // Close the original ledger first. Failed or cancelled drains leave
+    // exactly this pin for a retry, including any interrupted write.
+    KJ_REQUIRE(held->writers.at({db.object.objectId, 0}) == previous &&
+        previous->opening->detached->load(std::memory_order_acquire));
+    co_await grant->drainWriter(db, term);
+    KJ_REQUIRE(current(), "lost root during writer replacement");
+  }
   auto slot = std::make_shared<FirstRoot>(held, db);
-  NodeOpen open{db, term, 4096, slot, {}, [](NodeImage image, auto) -> kj::Promise<void> {
+  NodeOpen open{db, term, 4096, slot, {}, [slot](NodeImage image, auto) -> kj::Promise<void> {
     KJ_REQUIRE(!image.attachOwner && !image.writerCurrent() && !image.recordCursor &&
-        !image.image->history.plan().through, "expected an unbound first root");
+        image.image->history.database() == slot->db, "expected an unbound first root");
+    slot->selected = verifiedPosition(image.image->history);
     return kj::READY_NOW;
   }};
   open.process = std::move(target);
@@ -372,8 +396,12 @@ DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>& node,
   auto pin = held.writers.find({target.objectId, 0});
   if (pin == held.writers.end() || !pin->second->served->load()) {
     if (requireWriter) return stale;
-  } else if (pin->second->opening->process.dataEpoch != target.dataEpoch ||
-      !pin->second->admission || !pin->second->current()) return stale;
+  } else {
+    auto& active = *pin->second;
+    if (active.opening->process.dataEpoch != target.dataEpoch || !active.current()) return stale;
+    bool detached = active.opening->detached->load(std::memory_order_acquire);
+    if (detached ? requireWriter : !active.admission) return stale;
+  }
   return {};
 }
 
@@ -390,6 +418,14 @@ kj::Promise<void> waitForRoot(const NodeControl& node, const DurableLog::ObjectI
   auto route = entry->second.lock();
   if (!route || route->target->dataEpoch != target.dataEpoch) return kj::READY_NOW;
   return route->opening.addBranch().attach(std::move(route));
+}
+
+// The live writer and retained publisher use the same single-request
+// limit as admission (format sections 4.2, 10 and 12).
+UploadPolicy writerPolicy(const state::NamespaceRegistration& space) {
+  auto retention = space.kind == state::NamespaceRegistration::DATABASE
+      ? 7ull * 24 * 60 * 60 * 1000 : 0ull;
+  return {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT};
 }
 
 // The process is chosen after openObject(). Only the selected, ready
@@ -411,19 +447,17 @@ kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl> no
   if (route) {
     if (!matches(*route->target)) co_return busy;
   } else {
-    auto pin = held->writers.find(key);
-    if (pin != held->writers.end()) {
-      if (!matches(pin->second->opening->process)) co_return busy;
-      co_return checkRoot(node, target, epoch, true);
+    std::shared_ptr<ProcessPin> previous;
+    if (auto pin = held->writers.find(key); pin != held->writers.end()) {
+      if (matches(pin->second->opening->process)) co_return checkRoot(node, target, epoch, true);
+      if (!pin->second->opening->detached->load(std::memory_order_acquire)) co_return busy;
+      previous = pin->second;
     }
-    // Format sections 4.2, 10 and 12. Use the same conditional limit
-    // in the precommit check and in the publisher.
-    auto retention = held->registration.kind == state::NamespaceRegistration::DATABASE
-        ? 7ull * 24 * 60 * 60 * 1000 : 0ull;
-    auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{processId, generation, target.dataEpoch,
-        {30000, 64, 32u << 20, 4u << 20, 300000, retention, DEFAULT_ENCODED_SMALL_LOG_LIMIT}});
+    auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{
+        processId, generation, target.dataEpoch, writerPolicy(held->registration)});
     Database db{{target.namespaceId, target.objectId}, 0};
-    route = std::make_shared<RootRoute>(RootRoute{spec, installRoot(node, held, db, held->term, spec).fork()});
+    route = std::make_shared<RootRoute>(RootRoute{spec,
+        installRoot(node, held, db, held->term, spec, std::move(previous)).fork()});
     weak = route;
   }
   KJ_DEFER({
@@ -584,23 +618,24 @@ kj::Promise<Takeover> NodePartners::change() {
   changing = true;
   KJ_DEFER(changing = false);
   auto terms = store();
-  terms.observeChange({original, pending->next, dispatched, [this] { stepBack(); }});
+  terms.observeChange({original, pending->next, dispatch, [this] { stepBack(); }});
+  co_await terms.replayChange([this] { return transition.recheckHandover(); });
   auto result = co_await transition.change(terms, *pending);
   if (result.status != Takeover::OPEN) {
     if (result.status == Takeover::NAMESPACE_GONE) stepBack();
-    // A failed or cancelled create leaves the original bytes for
-    // read-back. A stale selection can be replaced while we still own
+    // Keep an uncertain send for exact replay. A stale selection
+    // can be replaced only before dispatch while we still own
     // the shard. Never undo an existing drain to do so.
     if (!active()) {
       pending.reset();
     } else if (result.status == Takeover::UNCHANGED || result.status == Takeover::DRAINING) {
       // Membership or coverage changed before this proposal was sent.
       // Retire just the selection. A previous fence still owns its drain.
-      KJ_REQUIRE(!dispatched && held->draining == (result.status == Takeover::DRAINING),
+      KJ_REQUIRE(!dispatch.sent && held->draining == (result.status == Takeover::DRAINING),
           "inconsistent partner fence");
       pending.reset();
       coverage.progress(original.number, PartnerBlocker::ELIGIBILITY);
-    } else if (!dispatched && (result.status == Takeover::INELIGIBLE ||
+    } else if (!dispatch.sent && (result.status == Takeover::INELIGIBLE ||
         (result.status == Takeover::SUPERSEDED && !terms.fenced(pending->next)))) {
       pending.reset();
       coverage.progress(original.number, PartnerBlocker::MEMBERSHIP);
@@ -986,7 +1021,7 @@ kj::Promise<OpenedDatabase> NodeGrant::recover(std::shared_ptr<OpenedShard> held
   };
   if (request.process) {
     KJ_REQUIRE(!request.facet && !request.peer && held->winner.partners.empty() &&
-        !staged->recovered.database.through && node->revocations && !needsLocalSize(db),
+        !staged->physical && node->revocations && !needsLocalSize(db),
         "process requires a settled first root");
     // CONTROL installs the selected image. No callback in this view
     // may attach a second stream or bind a writer on the wrong loop.

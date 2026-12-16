@@ -1079,18 +1079,21 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   kj::Promise<std::optional<PartnerImage>> readPredecessor(StreamId id, uint64_t n) {
     std::optional<std::vector<std::string>> previous;
     for (;;) {
-      std::vector<std::string> names;
+      std::vector<PartnerListedFile> files;
       std::string cursor;
       std::set<std::string> cursors;
       do {
         auto page = co_await io.listDatabase(id.database, cursor);
         KJ_REQUIRE(page.next.empty() || cursors.insert(page.next).second, "stalled database listing");
-        names.insert(names.end(), std::make_move_iterator(page.names.begin()),
-            std::make_move_iterator(page.names.end()));
+        files.insert(files.end(), std::make_move_iterator(page.files.begin()),
+            std::make_move_iterator(page.files.end()));
         cursor = std::move(page.next);
       } while (!cursor.empty());
-      if (previous == names) co_return co_await io.verifyChain(id.position(n), std::move(names));
-      previous = std::move(names);
+      if (previous && std::ranges::equal(files, *previous, {}, &PartnerListedFile::name))
+        co_return co_await io.verifyChain(id.position(n), std::move(files));
+      auto& names = previous.emplace();
+      names.reserve(files.size());
+      for (auto& file: files) names.push_back(std::move(file.name));
     }
   }
 

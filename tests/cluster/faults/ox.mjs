@@ -414,7 +414,7 @@ export async function oxFirstTerm(binary, keys, {
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
-  let winner;
+  let winner, returned;
   const logWriter = typeof processWriter?.waitForExit === 'function';
   if (logWriter) {
     assert.equal(typeof processWriter.waitForReady, 'function');
@@ -423,6 +423,14 @@ export async function oxFirstTerm(binary, keys, {
   const closeWriter = logWriter && typeof processWriter.waitForCheckpoint === 'function';
   if (closeWriter) assert.equal(typeof processWriter.releaseExit, 'function');
   if (processWriter?.namespaceClose) assert.ok(closeWriter);
+  const reopen = processWriter?.reopen;
+  if (reopen) {
+    assert.ok(logWriter && !closeWriter && Number.isInteger(reopen.fd) &&
+      reopen.fd >= 3 && reopen.fd !== processWriter.fd);
+    for (const callback of ['start', 'waitForReady', 'dispatch', 'waitForExit'])
+      assert.equal(typeof reopen[callback], 'function');
+  }
+  let restarting = false, restarted = false, selection;
   const mode = logWriter ? 'data-port-log' : processWriter ? 'data-port-process' : resumed ? 'data-port-resume' : returning === 'reopen' ? (retained ? 'data-port-tail-return' : 'data-port-return') :
     returning === 'release' ? (retained ? 'data-port-tail-release' : 'data-port-release') :
     rotate ? switchMode : fenced ? 'data-port-fenced' : cold ? 'data-port-cold' :
@@ -432,6 +440,7 @@ export async function oxFirstTerm(binary, keys, {
   if (processWriter) stdio.push(processWriter.fd);
   else if (writerSockets) stdio.push(writerSockets.admission, writerSockets.frames);
   if (resumed) stdio.push(resumed.admission, resumed.frames, resumed.cursor);
+  if (reopen) stdio.push(reopen.fd);
   const child = spawn(imageDirectory ? resolve(binary) : binary, [mode], {
     cwd: imageDirectory,
     signal: stop, env: { PATH: process.env.PATH }, stdio,
@@ -447,6 +456,11 @@ export async function oxFirstTerm(binary, keys, {
     let sequence = 0;
     let clusterId;
     for await (const line of lines) {
+      if (line.startsWith('ox-return ')) {
+        assert.ok(resumed && !returned);
+        [, returned] = /^ox-return ([a-f0-9]{32})$/.exec(line);
+        continue;
+      }
       if (line.startsWith('ox-winner ')) {
         assert.ok(logWriter && !winner && !introduced);
         [, winner] = /^ox-winner ([a-f0-9]{32})$/.exec(line);
@@ -457,7 +471,8 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(logWriter && !introduced);
         await processWriter.waitForReady();
         introduced = true;
-        child.stdin.write(processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' : 'ready\n');
+        child.stdin.write(reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
+          processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' : 'ready\n');
         continue;
       }
       if (line === 'ox-control-held') {
@@ -485,6 +500,11 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(held && !attached && closedWriter === closeWriter);
         attached = true;
         await processWriter.attached?.();
+        if (reopen) {
+          const pid = await reopen.start();
+          assert.ok(Number.isInteger(pid) && pid > 0 && pid <= 0xffffffff);
+          child.stdin.write(String(pid) + '\n');
+        }
         continue;
       }
       if (line.startsWith('ox-replayed ')) {
@@ -494,6 +514,22 @@ export async function oxFirstTerm(binary, keys, {
         if (fenced) await writerSockets.replayed(BigInt(checksum));
         else await writerSockets.confirmed(BigInt(checksum));
         replayed = true;
+        if (reopen) assert.equal(selection, BigInt(checksum));
+        continue;
+      }
+      if (line === 'ox-restarting') {
+        assert.ok(reopen && attached && !replayed && !restarting);
+        await reopen.waitForReady();
+        restarting = true;
+        child.stdin.write('ready\n');
+        continue;
+      }
+      if (line === 'ox-read-held') {
+        assert.ok(restarting && !replayed && !restarted);
+        await reopen.dispatch();
+        selection = await reopen.waitForExit();
+        restarted = true;
+        child.stdin.write('exited\n');
         continue;
       }
       if (line.startsWith('ox-write ')) {
@@ -537,8 +573,10 @@ export async function oxFirstTerm(binary, keys, {
     }
     const [code] = await closed;
     assert.equal(code, 0, 'first term process failed');
+    if (reopen) assert.ok(restarted);
     if (writerSockets) assert.ok(replayed);
     else if (imageDirectory) assert.equal(turn, 8);
+    if (resumed) assert.ok(returned, 'missing registered return proposal');
     assert.ok(!race || operations.length === 0, 'missing term event');
   } finally {
     close();
@@ -574,7 +612,7 @@ export async function oxFirstTerm(binary, keys, {
       expected.push({ kind: 'release', ...term });
     } else {
       expected.push({ kind: 'start', ...next },
-        { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '2', presence: 'c'.repeat(32) });
+        { kind: 'locator', ...next, nodeId: 'owner', memberEpoch: '2', presence: resumed ? returned : 'c'.repeat(32) });
     }
   }
   if (imageDirectory) {

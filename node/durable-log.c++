@@ -1,5 +1,6 @@
 #include "durable-log.h"
 #include "data/replay-job.h"
+#include "data/writer-host.h"
 #include "data/owner-files.h"
 #include "data/owner-handover.h"
 #include "data/partner-disk.h"
@@ -6876,10 +6877,26 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
   });
 }
 
+// Hold the database's rebuild gate through completion even if CONTROL
+// abandons the request. No later selection may race this installation.
+kj::Promise<void> DurableLog::prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening) {
+  auto& owner = opening->start.local;
+  KJ_REQUIRE(opening->owns() && owner.nodeId == settings.nodeId && owner.nodeEpoch == nodeEpoch &&
+      registeredAt(nodeEpoch) && lease && enabled() && rebuildFileWorkers);
+  auto name = data::databasePrefix(opening->db());
+  return runRebuildFileJob(name, [opening = std::move(opening), lease = lease,
+      pool = rebuildFileWorkers.get(), root = settings.stackDirectory] {
+    opening->installRoot(root, [&] {
+      return pool->running() && lease->judge(opening->start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
+    });
+    return true;
+  }).ignoreResult();
+}
+
 // Partner verification uses the same bounded worker pool as first
 // open. Cancellation releases the wait but not the active worker slot.
 kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
-    PartnerPosition pos, std::vector<std::string> names) {
+    PartnerPosition pos, std::vector<PartnerListedFile> files) {
   auto auth = active.at(pos.database.object.namespaceId).authority;
   KJ_REQUIRE(current(auth) && log.lease && pos.term.generation == WRITE_GENERATION &&
       pos.shard == shardOf(pos.database.object.objectId, auth.registration.shards));
@@ -6887,14 +6904,14 @@ kj::Promise<std::optional<data::PartnerImage>> data::LocalPartner::verifyChain(
   if (!log.rebuildFileWorkers)
     log.rebuildFileWorkers = std::make_unique<DurableLog::RebuildFileWorkers>(log.settings.config.rebuildConcurrency);
   auto result = co_await log.runRebuildFileJob(tag, [auth, lease = log.lease, pool = log.rebuildFileWorkers.get(),
-      pos = std::move(pos), names = std::move(names), config = log.workerStoreConfig,
+      pos = std::move(pos), files = std::move(files), config = log.workerStoreConfig,
       root = log.settings.stackDirectory]() mutable -> std::optional<PartnerImage> {
     auto live = [&] {
       KJ_REQUIRE(pool->running() && auth.start.current() &&
           lease->judge(auth.start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD &&
           !auth.revocations->isNamespaceDeleted(auth.registration.namespaceId), "lost partner prefix authority");
     };
-    auto point = readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, names, live);
+    auto point = readPartnerPrefix(std::move(config), root, pos.database, pos.term, pos.through, files, live);
     if (!point) return std::nullopt;
     return PartnerImage{point->image.through, point->checksum, point->image.pageSize};
   });
