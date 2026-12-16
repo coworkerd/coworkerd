@@ -181,6 +181,18 @@ test('the direct kernel probe requires distinct private admission and frame sock
   }
 });
 
+test('two tenants require a single active threaded generation', async () => {
+  const base = { fd: 3, pid: 1, twoTenants: true };
+  const active = { ...base, waitForReady() {}, dispatch() {}, waitForExit() {} };
+  for (const process of [base, { ...active, waitForCheckpoint() {}, releaseExit() {} },
+    { ...active, reopen: { fd: 4, start() {}, waitForReady() {}, dispatch() {}, waitForExit() {} } }]) {
+    await assert.rejects(oxFirstTerm('unused', 'unused', {
+      ...bucket, bucket: bucket.name, list: () => [], imageDirectory: tmpdir(),
+      writerSockets: { process, confirmed() {} },
+    }), { code: 'ERR_ASSERTION', message: 'two tenants share one active generation' });
+  }
+});
+
 test('a competing term is confined to the partner switch fixture', async () => {
   for (const settings of [{ contest: 'void' }, { switchPartners: true, contest: 'unknown' }]) {
     await assert.rejects(oxFirstTerm('unused', 'unused', {

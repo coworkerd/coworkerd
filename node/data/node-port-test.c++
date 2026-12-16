@@ -31,6 +31,7 @@ namespace {
 namespace xs = state::integration;
 const Shard scope{std::string(64, 'a'), 3};
 const Member self{"owner", 1};
+const Shard otherScope{std::string(64, 'b'), scope.number};
 
 struct Reader final: state::NamespaceReader {
   bool marked = false;
@@ -38,14 +39,16 @@ struct Reader final: state::NamespaceReader {
   std::function<kj::Promise<void>()> beforeRegistration;
   ObjectStore* bucket = nullptr;
   state::NamespaceRegistration record{scope.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1};
+  std::optional<state::NamespaceRegistration> other;
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string id) override {
-    KJ_REQUIRE(id == scope.namespaceId);
+    KJ_REQUIRE(id == scope.namespaceId || (other && other->namespaceId == id));
+    auto expected = id == scope.namespaceId ? record : *other;
     if (auto pause = std::exchange(beforeRegistration, {})) co_await pause();
-    if (!bucket) co_return record;
+    if (!bucket) co_return expected;
     auto response = co_await bucket->get(state::key(state::NamespaceKey{id, false}));
     if (response.status == 404 && objectErrorCode(response.bytes) == "NoSuchKey") co_return std::nullopt;
-    KJ_REQUIRE(response.status == 200 && state::decodeNamespaceRegistration(response.bytes) == record);
-    auto value = record;
+    KJ_REQUIRE(response.status == 200 && state::decodeNamespaceRegistration(response.bytes) == expected);
+    auto value = std::move(expected);
     if (probe.fault == FinishProbe::CHANGED) {
       ++value.createdUnixMs;
       probe.fault = FinishProbe::NONE;
@@ -53,7 +56,7 @@ struct Reader final: state::NamespaceReader {
     co_return value;
   }
   kj::Promise<bool> deleted(std::string id) override {
-    KJ_REQUIRE(id == scope.namespaceId);
+    KJ_REQUIRE(id == scope.namespaceId || (other && other->namespaceId == id));
     if (probe.fault == FinishProbe::UNKNOWN) {
       probe.fault = FinishProbe::NONE;
       KJ_FAIL_REQUIRE("unknown namespace deletion");
@@ -69,15 +72,15 @@ struct Reader final: state::NamespaceReader {
 
 struct Catalog final: catalog::TenantAccess {
   unsigned pins = 0;
-  std::shared_ptr<catalog::LoadedTenant> loaded = std::make_shared<catalog::LoadedTenant>();
-  Catalog() {
+  static catalog::Tenant load(const Shard& shard, std::string id) {
+    auto loaded = std::make_shared<catalog::LoadedTenant>();
     auto& view = loaded->manifest;
     view.status = "active";
-    view.tenantId = "blue";
+    view.tenantId = std::move(id);
     view.revision = 1;
     view.computation[0] = 1;
     auto& worker = view.workers["work"];
-    worker.namespaces["Count"] = {scope.namespaceId, 1, "active", 1024};
+    worker.namespaces["Count"] = {shard.namespaceId, 1, "active", 1024};
     VersionDefinition version;
     version.versionId = "v1";
     version.compatibilityDate = "2025-01-01";
@@ -89,14 +92,28 @@ struct Catalog final: catalog::TenantAccess {
     worker.active = ManifestPointer{version.versionId, definition.key.hash, {}};
     loaded->content = std::make_shared<const std::vector<state::CodeObject>>(
         std::vector<state::CodeObject>{std::move(definition)});
+    return loaded;
   }
+  catalog::Tenant loaded = load(scope, "blue"), other;
+  unsigned otherPins = 0;
   kj::Promise<catalog::Lookup> byId(std::string id) override {
+    if (other && id == other->manifest.tenantId) return catalog::Lookup{other};
     KJ_REQUIRE(id == "blue");
     return catalog::Lookup{loaded};
   }
-  bool isCurrent(const catalog::Tenant& tenant) const override { return tenant == loaded; }
-  void pin(const catalog::Tenant& tenant) override { KJ_REQUIRE(isCurrent(tenant)); ++pins; }
-  void unpin(std::string id) override { KJ_REQUIRE(id == "blue" && pins); --pins; }
+  bool isCurrent(const catalog::Tenant& tenant) const override {
+    return tenant == loaded || (other && tenant == other);
+  }
+  void pin(const catalog::Tenant& tenant) override {
+    KJ_REQUIRE(isCurrent(tenant));
+    ++(tenant == loaded ? pins : otherPins);
+  }
+  void unpin(std::string id) override {
+    KJ_REQUIRE(id == "blue" || (other && id == other->manifest.tenantId));
+    auto& n = id == "blue" ? pins : otherPins;
+    KJ_REQUIRE(n);
+    --n;
+  }
 };
 
 struct Exclusive final: xs::SetupExclusion<ObjectStore> {
@@ -940,8 +957,8 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
 // threaded child uses LOG. The caller answers only after child exit.
 // No event on the control loop can help a grant, flush, ACK or RECORD.
 void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, NodeGrant& grant,
-    const ProcessPool::DurableChannel& channel, Reader& namespaces,
-    const state::Bucket& bucket, const std::string& stack) {
+    const ProcessPool::DurableChannel& channel, Reader& namespaces, Catalog& catalog,
+    DurableShards& shards, const state::Bucket& bucket, const std::string& stack) {
   std::string line;
   std::getline(std::cin, line);
   auto pid = uint32_t(std::stoul(line));
@@ -956,7 +973,25 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   bool maintenance = line == "namespace";
   bool marker = line == "reopen-blocked";
   bool reopen = marker || line == "reopen";
-  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance || reopen);
+  bool pair = line == "pair";
+  KJ_REQUIRE(line == "ready" || line == "retry" || maintenance || reopen || pair);
+  const Database empty{{otherScope.namespaceId, db.object.objectId}, 0};
+  DurableLog::ObjectIdentity red{otherScope.namespaceId, empty.object.objectId, "red", 1, 1, otherScope.number};
+  std::unique_ptr<NodeGrant> other;
+  if (pair) {
+    catalog.other = Catalog::load(otherScope, red.tenant);
+    auto& ns = namespaces.other.emplace(namespaces.record);
+    ns.namespaceId = red.namespaceId;
+    ns.tenantId = red.tenant;
+    auto keyName = state::key(state::NamespaceKey{red.namespaceId, false});
+    KJ_REQUIRE(namespaces.bucket->createOnce(keyName, state::encodeRegistration(ns)).wait(wait).created);
+    auto route = shards.route(red.namespaceId, red.shard).wait(wait);
+    KJ_REQUIRE(route.kind == ShardRoute::Kind::LOCAL && route.epoch == 1 && route.dataEpoch == 1);
+    other = shards.dataGrant(otherScope).wait(wait);
+    auto winner = other->terms({}).latest(otherScope).wait(wait);
+    KJ_REQUIRE(winner.has_value() && winner->owner == self && winner->number == 1 && catalog.otherPins == 1);
+    std::cout << "ox-second " << winner->nonce << std::endl;
+  }
   auto storage = makeRootStorageRef(db.object.namespaceId, db.object.objectId, 1);
   constexpr std::string_view debris = "not a selected file";
   auto seedStale = [&](const char* suffix, uint32_t facet = 0) {
@@ -999,15 +1034,28 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     request.observe = {};
   }
   DurableLog::ObjectIdentity object{scope.namespaceId, db.object.objectId, "blue", 1, 1, scope.number};
-  bool reported = false, reset = false;
+  bool reported = false, reset = false, emptyReported = false, emptyReset = false;
   auto resetEvent = kj::newPromiseAndFulfiller<void>();
   port.listen({.objectChanged = [&](const DurableLogPort::ObjectNews& news) {
     auto& source = news.object;
+    if (pair && source.namespaceId == red.namespaceId) {
+      KJ_REQUIRE(source.objectId == red.objectId && source.tenant == red.tenant &&
+          source.dataEpoch == red.dataEpoch && source.shardEpoch == red.shardEpoch && source.shard == red.shard);
+      if (news.alarmAtUnixMs) {
+        KJ_REQUIRE(!reported && !emptyReported && *news.alarmAtUnixMs == 0);
+        emptyReported = true;
+      }
+      if (news.reset) {
+        KJ_REQUIRE(emptyReported && !emptyReset && *news.reset == "DO_CODE_UPDATED");
+        emptyReset = true;
+      }
+      return;
+    }
     KJ_REQUIRE(source.namespaceId == object.namespaceId && source.objectId == object.objectId &&
         source.tenant == object.tenant && source.dataEpoch == object.dataEpoch &&
         source.shardEpoch == object.shardEpoch && source.shard == object.shard);
     if (news.alarmAtUnixMs) {
-      KJ_REQUIRE(*news.alarmAtUnixMs == 0);
+      KJ_REQUIRE(*news.alarmAtUnixMs == 0 && (!pair || (emptyReported && emptyReset)));
       reported = true;
     }
     if (news.reset) {
@@ -1075,9 +1123,16 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     auto stale = reserve(wrong);
     KJ_REQUIRE(!stale.ready && stale.status == 409 && !stale.generationMustClose);
   }
+  DurableLogPort::ObjectReservation firstTenant;
+  if (pair) {
+    KJ_REQUIRE(port.openObject(red, 1).wait(wait).ready);
+    firstTenant = reserve(red);
+    KJ_REQUIRE(firstTenant.ready, firstTenant.code.c_str(), firstTenant.reason.c_str());
+    firstTenant.hold.sent();
+  }
   place.hold.sent();
   kj::Promise<void> rotating = kj::READY_NOW;
-  if (!maintenance) {
+  if (!maintenance && !pair) {
     rotating = channel.drain("durable-7");
     KJ_REQUIRE(!rotating.poll(wait) && reserve(object, 7, "v2").notReady);
   }
@@ -1087,6 +1142,10 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   kj::mv(attached).wait(wait);
   if (graceful) timer.timeoutAfter(5 * kj::SECONDS, kj::mv(resetEvent.promise)).wait(wait);
   if (!reopen) place.hold.finish();
+  if (pair) {
+    other->writerAttached(empty, term).wait(wait);
+    firstTenant.hold.finish();
+  }
   auto fs = kj::newDiskFilesystem();
   auto root = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(stack.c_str()), kj::WriteMode::MODIFY);
   CachedPosition receipt{bucket, self, term};
@@ -1150,7 +1209,12 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   channel.ended("durable-7").wait(wait);
   if (!graceful) kj::mv(rotating).wait(wait);
   KJ_REQUIRE(reserve(object).channelMissing);
-  KJ_REQUIRE(reported && reset == graceful);
+  KJ_REQUIRE(reported && reset == graceful && emptyReported == pair && emptyReset == pair);
+  if (pair) {
+    KJ_REQUIRE(other->drainWriter(empty, term).wait(wait) == 0);
+    shards.fenceOwner(red.namespaceId, red.shard, 1);
+    KJ_REQUIRE(!catalog.otherPins && catalog.pins == 1);
+  }
   std::cout << "ox-writer-attached" << std::endl;
 
   auto records = root->openSubdir(kj::Path({"owner-records"}), kj::WriteMode::MODIFY);
@@ -2478,7 +2542,7 @@ void nodePortTest(std::string_view mode) {
     if (channel) {
       routeWriter(wait, objects, shards, *grant, routeProbe, membership, expected.format);
       KJ_REQUIRE(catalog.pins == 1);
-      logWriter(wait, timer, port, *grant, *channel, namespaces, expected, root);
+      logWriter(wait, timer, port, *grant, *channel, namespaces, catalog, shards, expected, root);
       shards.fenceOwner(scope.namespaceId, scope.number, 1);
       KJ_REQUIRE(!catalog.pins && registry->isRevoked(scope, term) && !shards.heldCount() &&
           !shards.heldShardEpoch(scope.namespaceId, scope.number) &&

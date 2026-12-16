@@ -27,7 +27,7 @@ int main(int argc, char** argv) {
     while (!log.ready()) co_await timer.afterDelay(kj::MILLISECONDS);
   };
   timer.timeoutAfter(15 * kj::SECONDS, ready()).wait(io.waitScope);
-  bool drain = false, shared = reopen;
+  bool drain = false, shared = reopen, pair = false;
   if (argc == 3) {
     // The process is ready, but the node has not yet dispatched an
     // invocation. This private fixture delivers it on stdin.
@@ -35,8 +35,9 @@ int main(int argc, char** argv) {
     std::string event;
     std::getline(std::cin, event);
     drain = event == "run-close";
-    if (!reopen) shared = event == "run-shared";
-    KJ_REQUIRE(reopen ? event == "read" : drain || shared || event == "run");
+    pair = event == "run-pair";
+    if (!reopen) shared = pair || event == "run-shared";
+    KJ_REQUIRE((reopen ? event == "read" : drain || shared || event == "run"));
   }
   DurableStorage storage(shared ? fs->getCurrent().openSubdir(kj::Path({"ox-stack", "do"}), kj::WriteMode::MODIFY)
                                 : fs->getCurrent().clone());
@@ -45,6 +46,23 @@ int main(int argc, char** argv) {
     KJ_REQUIRE(drain && reason == ThreadedWalLog::CloseReason::DRAIN && close.fulfiller->isWaiting());
     close.fulfiller->fulfill(kj::mv(id));
   });
+  // Keep a different tenant's empty root attached to the same Home
+  // while the next root commits. Deliberately reuse the object id.
+  ThreadedWalLog::PreparedOpen::Writer empty;
+  if (pair) {
+    auto key = kj::str("coworkerd-do-root-v1-", std::string(64, 'b').c_str());
+    auto object = kj::str(std::string(64, 'b').c_str(), "/0000000000000003", std::string(48, 'f').c_str(), "/1");
+    auto storageId = kj::str("79ff91c50ef6d95313cdee25309f4478ec2e5a5b8667a84aa9c801551bdcf221");
+    auto image = storage.walImage(key, storageId, 0);
+    auto first = log.prepareOpen(kj::mv(image.storageKey), 1, 0).wait(io.waitScope);
+    empty = first.open(storage, key, {.objectName = kj::mv(object), .storageId = kj::mv(storageId)},
+        SqliteObserver::DEFAULT, timer, *home, 0, 64u << 20, kj::maxValue, {});
+    auto initial = readDurableAlarm(*empty.database);
+    KJ_REQUIRE(initial == kj::none && !empty.shipper->position().through);
+    empty.shipper->reportAlarm(initial);
+    home->waitForOpen(empty.shipper->getOpenId(), timer).wait(io.waitScope);
+    empty.shipper->reportActorReset("DO_CODE_UPDATED"_kj);
+  }
   auto unique = kj::str("coworkerd-do-root-v1-", std::string(64, 'a').c_str());
   auto name = kj::str(std::string(64, 'a').c_str(), "/0000000000000003", std::string(48, 'f').c_str(), "/1");
   // Independent durableHostId vector for this namespace and data epoch.
@@ -81,6 +99,10 @@ int main(int argc, char** argv) {
   KJ_REQUIRE(writer.database->run("SELECT SUM(value) FROM proof").getInt(0) == 42);
   shipper.onCheckpointAsked();
   KJ_REQUIRE(!shipper.position().frames && shipper.position().through == 2);
+  if (pair) {
+    KJ_REQUIRE(shipper.getOpenId() != empty.shipper->getOpenId() &&
+        !empty.shipper->position().through && !empty.shipper->hasPendingWrites());
+  }
   if (drain) {
     shipper.reportActorReset("DO_CODE_UPDATED"_kj);
     std::cout << "checkpointed" << std::endl;

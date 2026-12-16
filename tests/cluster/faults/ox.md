@@ -610,6 +610,19 @@ The node blocks the control thread on stdin until child exit. It can
 only make progress on the durable log loop and its workers. Compare
 the second checksum with the subsequent `confirmed` callback.
 
+For the two-tenant case set `writerSockets.process.twoTenants` to true
+and have `dispatch()` write `run-pair` and a newline. Use the same private
+working directory for the child and the port. Keep this generation live
+through both commits. Skip the rotation and restart callbacks. The red
+and blue tenants share an object id and shard number in different
+registered namespaces. Red opens first, reports an unset alarm and sends
+an actor reset. Leave it attached. Blue must then open, report its own
+unset alarm, commit twice and checkpoint on the same connection. Require
+the notifications on their original tenant and epochs, a separate term,
+OPEN, locator and cut per namespace, and only one small log, for blue.
+Release red while blue still holds its grant. Replay blue and check the
+second checksum and SQL row as above.
+
 For a graceful rotation write `run-close` instead. Add
 `waitForCheckpoint()` to collect both confirmations and the subsequent
 `checkpointed` line. CONTROL resumes at this point and returns the

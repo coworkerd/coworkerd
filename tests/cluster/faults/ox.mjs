@@ -414,7 +414,7 @@ export async function oxFirstTerm(binary, keys, {
   if (contest !== undefined) assert.ok(rotate && ['term', 'void'].includes(contest));
   const switchMode = contest === 'term' ? 'data-port-contest' : contest === 'void' ? 'data-port-void' : 'data-port-switch';
   let introduced = false, attached = false, held = false, closedWriter = false;
-  let winner, returned;
+  let winner, second, returned;
   const logWriter = typeof processWriter?.waitForExit === 'function';
   if (logWriter) {
     assert.equal(typeof processWriter.waitForReady, 'function');
@@ -424,6 +424,8 @@ export async function oxFirstTerm(binary, keys, {
   if (closeWriter) assert.equal(typeof processWriter.releaseExit, 'function');
   if (processWriter?.namespaceClose) assert.ok(closeWriter);
   const reopen = processWriter?.reopen;
+  const pair = processWriter?.twoTenants === true;
+  if (pair) assert.ok(logWriter && !closeWriter && !reopen, 'two tenants share one active generation');
   if (reopen) {
     assert.ok(logWriter && !closeWriter && Number.isInteger(reopen.fd) &&
       reopen.fd >= 3 && reopen.fd !== processWriter.fd);
@@ -472,11 +474,16 @@ export async function oxFirstTerm(binary, keys, {
         await processWriter.waitForReady();
         introduced = true;
         child.stdin.write(reopen ? (reopen.blocked ? 'reopen-blocked\n' : 'reopen\n') :
-          processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' : 'ready\n');
+          processWriter.namespaceClose ? 'namespace\n' : closeWriter ? 'retry\n' : pair ? 'pair\n' : 'ready\n');
+        continue;
+      }
+      if (line.startsWith('ox-second ')) {
+        assert.ok(pair && introduced && !held && !second);
+        [, second] = /^ox-second ([a-f0-9]{32})$/.exec(line);
         continue;
       }
       if (line === 'ox-control-held') {
-        assert.ok(introduced && !held);
+        assert.ok(introduced && !held && (!pair || second));
         held = true;
         await processWriter.dispatch();
         if (closeWriter) {
@@ -620,6 +627,12 @@ export async function oxFirstTerm(binary, keys, {
       namespaceId: term.namespaceId, objectId: '0000000000000003' + 'f'.repeat(48),
       number: 0, generation: 1, term: term.term, first: '1',
     };
+    if (pair) {
+      const red = { ...term, namespaceId: 'b'.repeat(64) };
+      expected.push({ kind: 'term', ...red }, { kind: 'start', ...red },
+        { kind: 'locator', ...red, nodeId: 'owner', memberEpoch: '1', presence: second },
+        { kind: 'cut', ...database, namespaceId: red.namespaceId, last: '1', previousCut: null });
+    }
     if (rotate) {
       expected.push({ kind: 'cut', ...database, objectId: '0000000000000003' + 'e'.repeat(48),
         last: '1', previousCut: null });
@@ -645,8 +658,8 @@ export async function oxFirstTerm(binary, keys, {
   assert.equal(authority.length, expected.length, 'unexpected data keys after first term attempt');
   for (const entry of expected) {
     assert.deepEqual(authority.find(row =>
-      row.parsed?.kind === entry.kind && row.parsed.term === entry.term &&
-      row.parsed.objectId === entry.objectId && row.parsed.number === entry.number &&
+      row.parsed?.kind === entry.kind && row.parsed.namespaceId === entry.namespaceId &&
+      row.parsed.term === entry.term && row.parsed.objectId === entry.objectId && row.parsed.number === entry.number &&
       row.parsed.first === entry.first)?.parsed, entry);
   }
   return records;
