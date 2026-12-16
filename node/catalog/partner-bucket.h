@@ -41,8 +41,8 @@ public:
     for (auto& item: page.objects) {
       requireStorage(item.key.starts_with(prefix), "foreign partner database entry");
       item.key.erase(0, prefix.size());
-      requireStorage(out.names.empty() || out.names.back() < item.key, "unordered database page");
-      out.names.push_back(std::move(item.key));
+      requireStorage(out.files.empty() || out.files.back().name < item.key, "unordered database page");
+      out.files.push_back({std::move(item.key), std::move(item.etag), item.size});
     }
     co_return out;
   }
