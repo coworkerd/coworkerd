@@ -349,13 +349,21 @@ void writerSocket(kj::WaitScope& wait, SizeHistory& history, ObjectSize& sizes, 
 // The caller supplies the process barrier and the exclusive image proof.
 // Use real admission, size and upload reservations on both sides of them.
 struct Restart {
+  struct WallClock final: kj::Clock {
+    int64_t ms = 100;
+    mutable unsigned samples = 0;
+    kj::Date now() const noexcept override {
+      ++samples;
+      return kj::UNIX_EPOCH + ms * kj::MILLISECONDS;
+    }
+  } clock;
   Stream stream{0, cut, makeNodeUploadBudget(1200)};
   SizeHistory history{{db, term, 1, 0, 512, 0}};
   GrowthAccount growth;
   ObjectSize sizes{db.object, term, "tenant", hooks()};
   OwnerWrites writes{history, sizes, growth, stream.owner,
       PublicationPolicy(ltxBlockEncoder(ltx::codec().outputFormat(), DEFAULT_ENCODED_SMALL_LOG_LIMIT)),
-      [](uint64_t frames) { return frames + 64; }};
+      [](uint64_t frames) { return frames + 64; }, OwnerWrites::Image::RECORDED, clock};
   WriterAdmission gate{writes};
   KernelWrite offer{db, {29, 1}, 512, 0, 1, 1, 1};
   WriteCheck check;
@@ -429,6 +437,7 @@ struct Restart {
   kj::Promise<Resolution> run() { return reconcileWriterAdmission(writes, check, callbacks()); }
 
   void retained() {
+    expect(!clock.samples, "sampled a write without proof");
     expect(writes.interrupted() == check && !writes.drainable() && !writes.committedBytes() &&
         !history.current().through && growth.reservedTenantBytes("tenant") == 512 &&
         stream.owner.pending().bytes == 600 && !stream.budget->reserve(db, term, 601),
@@ -454,7 +463,7 @@ void unsentTail(kj::WaitScope& wait) {
   expect(pending.wait(wait) == Resolution::EXCLUDED && r.exits == 1 && !r.inspections &&
       r.writes.drainable() && r.writes.fenced() && !r.writes.interrupted() &&
       !r.stream.owner.pending().bytes && !r.growth.reservedTenantBytes("tenant") &&
-      !r.history.current().through, "did not exclude the skipped grant");
+      !r.history.current().through && !r.clock.samples, "did not exclude the skipped grant");
   auto otherHold = r.growth.hold(other, 512);
   expect(std::holds_alternative<std::unique_ptr<GrowthHold>>(otherHold), "quota still blocked");
   auto upload = r.stream.budget->reserve(other, term, 1200);
@@ -493,7 +502,7 @@ void staleExit(kj::WaitScope& wait) {
   r.retained();
   r.image.outcome = Resolution::EXCLUDED;
   expect(r.run().wait(wait) == Resolution::EXCLUDED && r.inspections == 1 &&
-      r.writes.drainable(), "lost answer did not need exclusive inspection");
+      r.writes.drainable() && !r.clock.samples, "lost answer did not need exclusive inspection");
 }
 
 void uncertainImage(kj::WaitScope& wait) {
@@ -541,6 +550,42 @@ void uncertainImage(kj::WaitScope& wait) {
   r.stream.disk.flushes.at(0)->fulfill();
   expect(reply.wait(wait) == Confirmation::CONFIRMED, "original ticket could not confirm");
   r.stream.source.published(one);
+}
+
+void settlementClock(kj::WaitScope& wait) {
+  Restart r(wait);
+  r.grant();
+  r.clock.ms = 200;
+  r.gate.answer(admission::Action::COMMITTED, r.offer.attempt, true);
+  expect(r.clock.samples == 1, "ordinary commit missed its settlement time");
+
+  ++r.offer.attempt.sequence;
+  ++r.offer.firstFrame;
+  r.offer.previousPageCount = 1;
+  r.clock.ms = 300;
+  r.interrupt();
+  r.clock.ms = 400;
+  expect(r.run().wait(wait) == Resolution::UNKNOWN && r.clock.samples == 1,
+      "sampled an interrupted or unverified write");
+
+  auto reopen = kj::newPromiseAndFulfiller<void>();
+  r.reopening = &reopen.promise;
+  r.image.outcome = Resolution::ADOPTED;
+  auto pending = r.run();
+  expect(!pending.poll(wait) && r.clock.samples == 1, "sampled before recovery verified the commit");
+  r.clock.ms = 500;
+  reopen.fulfiller->fulfill();
+  expect(pending.wait(wait) == Resolution::ADOPTED && r.clock.samples == 2,
+      "missing recovery time");
+  reject([&] { r.run().wait(wait); });
+
+  auto frames = Stream::payload(1).frames;
+  for (auto now: {600, 700}) {
+    r.clock.ms = now;
+    auto batch = r.writes.deliveries(1, 2, 2, 512, frames + frames);
+    expect(batch.size() == 2 && batch[0].unixMs == 200 && batch[1].unixMs == 500 &&
+        r.clock.samples == 2, "delivery lost the original settlement times");
+  }
 }
 
 void committedPrefix(kj::WaitScope& wait) {
@@ -1002,6 +1047,7 @@ int main() {
   unsentTail(wait);
   staleExit(wait);
   uncertainImage(wait);
+  settlementClock(wait);
   committedPrefix(wait);
   kernelWrites(wait);
 }

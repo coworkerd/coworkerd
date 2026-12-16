@@ -4,7 +4,7 @@
 #include "commit-publication.h"
 #include "object-size.h"
 
-#include <chrono>
+#include <kj/time.h>
 #include <memory>
 
 namespace coworkerd::data {
@@ -72,11 +72,13 @@ public:
   enum class Image { RECORDED, NEW_SQLITE_FILE };
   using RecordSize = std::function<uint64_t(uint64_t frameBytes)>;
 
+  // The clock must outlive this ledger and provide a nonthrowing reading
+  // in the synchronous settlement path.
   OwnerWrites(SizeHistory& history, ObjectSize& sizes, GrowthAccount& account,
       PendingAdmission& owner, PublicationPolicy policy, RecordSize measure,
-      Image image = Image::RECORDED)
+      Image image = Image::RECORDED, const kj::Clock& clock = kj::systemPreciseCalendarClock())
       : history(history), sizes(sizes), account(account), owner(owner),
-        policy(std::move(policy)), measure(std::move(measure)), image(image) {}
+        policy(std::move(policy)), measure(std::move(measure)), image(image), clock(clock) {}
   KJ_DISALLOW_COPY_AND_MOVE(OwnerWrites);
 
   std::optional<Refusal> propose(KernelWrite request) {
@@ -145,12 +147,6 @@ public:
   template <class Outcome>
   bool settle(WriteAttempt id, Outcome result) noexcept {
     if (!waiting() || entries.back().offer.attempt != id) return false;
-    // Timestamp the individual local settlement. The later shipper
-    // message can batch several commits or wait behind an earlier ACK.
-    if (result == Outcome::COMMITTED || result == Outcome::RECOVERY_REQUIRED) {
-      entries.back().unixMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count();
-    }
     if (result == Outcome::RECOVERY_REQUIRED) {
       entries.back().state = State::UNCERTAIN;
       retired = true;
@@ -259,6 +255,7 @@ private:
   PublicationPolicy policy;
   RecordSize measure;
   Image image;
+  const kj::Clock& clock;
   std::list<Entry> entries;
   std::optional<WriteAttempt> last;
   friend class WriterAdmission;
@@ -269,6 +266,10 @@ private:
   void finish(bool committed) noexcept {
     if (committed) {
       auto& item = entries.back();
+      // Sample once on local settlement or, after a lost notice, when
+      // recovery first verifies the commit. Batched and repeated
+      // deliveries carry that same reading.
+      item.unixMs = (clock.now() - kj::UNIX_EPOCH) / kj::MILLISECONDS;
       item.hold.growth->commit();
       item.change.commit();
       item.state = State::COMMITTED;
