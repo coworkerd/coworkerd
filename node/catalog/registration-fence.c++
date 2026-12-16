@@ -1,8 +1,11 @@
 #include "registration-fence.h"
+#include "peer-capabilities.h"
+#include "state/record-json.h"
 
 #include <kj/io.h>
 
 #include <fcntl.h>
+#include <set>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -38,6 +41,38 @@ std::string readAt(int root, const char* name, size_t limit) {
   KJ_SYSCALL(n = ::read(fd, bytes.data(), bytes.size()));
   KJ_REQUIRE(n == stat.st_size, "short node publication read", name);
   return bytes;
+}
+
+// decodeNodeRegistration checks the tuple, role, cluster and features.
+// Check the remaining fields as written by the original publisher. A
+// live peer reader can round counts or mask capabilities during upgrades.
+bool validRequest(std::string_view bytes) {
+  capnp::MallocMessageBuilder message;
+  auto root = message.initRoot<json::Json>();
+  auto tokens = state::decodeRecordJson(bytes, root);
+  if (!tokens) return false;
+  std::set<std::string_view> seen;
+  for (auto field: root.asReader().getObject()) {
+    std::string_view name(field.getName().begin(), field.getName().size());
+    auto value = field.getValue();
+    if (name == "format") return false;
+    if (name == "address" || name == "state" || name == "peerCapabilities") {
+      if (!value.isString()) return false;
+      std::string_view text(value.getString().begin(), value.getString().size());
+      if (text.find('\0') != text.npos || (name == "state" && text != "active") ||
+          (name == "peerCapabilities" && !parsePeerCapabilities(text))) return false;
+    } else if (name == "startedAtUnixMs" || name == "writtenAtUnixMs" ||
+        name == "durableProcesses" || name == "interNodeGeneration") {
+      if (!value.isNumber()) return false;
+      auto number = state::exactInteger((*tokens)(value));
+      if (!number || (name == "durableProcesses" && *number > 64) ||
+          (name == "interNodeGeneration" && *number > UINT32_MAX)) return false;
+    } else {
+      continue;
+    }
+    if (!seen.insert(name).second) return false;
+  }
+  return seen.size() == 7;
 }
 
 std::string row(const state::NodeRegistration& id) {
@@ -145,8 +180,7 @@ std::optional<std::string> RegistrationFence::prepare(const ObjectStore& client,
     files->checkHistory(saved);
     bytes = readAt(files->root, REQUEST, MAX_REQUEST);
     auto prior = state::decodeNodeRegistration(bytes, saved.back());
-    auto original = parseMemberRecord(bytes);
-    KJ_REQUIRE(prior.has_value() && state::sameCluster(expected, *prior) && original && original->state == "active",
+    KJ_REQUIRE(prior.has_value() && state::sameCluster(expected, *prior) && validRequest(bytes),
         "damaged pending registration request");
     // Replay the original bytes even across an upgrade. Current features
     // authorize this process, they do not describe the previous process.

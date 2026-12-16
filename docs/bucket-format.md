@@ -1233,11 +1233,17 @@ kept per node. An ordinary record with an address and a few feature names
 uses hundreds of bytes.
 
 A successful create settles the request. After a lost reply, only a
-successful read of the exact key or a successful create settles it. A
-different winner also prevents a late conditional create and does not
-prove this directory's identity. Remove the link and flush the directory
-before removing the request file. A crash, cancellation, timeout or
-negative read cannot settle the request.
+successful read of the exact key or a successful create settles it.
+If the gate finds the winner while checking directory continuity, settle
+immediately without sending another create. A different winner does
+not prove this directory's identity. Remove the link and flush the
+directory before removing the request file. A crash, cancellation,
+timeout or negative read cannot settle the request.
+
+A winner blocks a late conditional create only while the key is occupied.
+Pruning keeps the newest two registrations, so epoch 2 can be removed
+only after epoch 4 has registered. A late create can then restore the key
+for 2 without reopening the local request or granting service under 2.
 
 At the ordinary registration retry interval, run the complete gate again
 under this process's ownership and exclusion. Check directory continuity,

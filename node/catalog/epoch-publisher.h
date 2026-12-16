@@ -95,7 +95,7 @@ private:
 
   kj::Promise<void> publish(state::Bucket bucket, state::MemberFeatures member) override {
     publishing = true;
-    const auto name = memberRegistrationKey(identity.nodeId, identity.epoch);
+    const auto name = state::key(state::MemberKey{identity.nodeId, identity.epoch, state::MemberKey::REGISTRATION});
     if (!heldFor(markers, bucket, member)) co_return;
     if (mode == Mode::VERIFY) {
       if (settleMs) co_await timer.afterDelay(settleMs * kj::MILLISECONDS);

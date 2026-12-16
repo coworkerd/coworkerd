@@ -307,12 +307,15 @@ private:
     auto candidate = *found;
     auto response = co_await objects->get(state::key(state::MemberKey{node, epoch, state::MemberKey::REGISTRATION}));
     requireStorage(response.status == 200, "cannot verify newest registration");
-    // A competing immutable winner settles the create, but cannot
-    // establish directory continuity. An independent reader cannot
-    // release a reservation on behalf of the gate.
-    if (replaying && attempt == candidate && preparing && response.bytes != *replaying) {
-      if (pending && owned()) settled();
-      KJ_FAIL_REQUIRE("another registration won the pending epoch");
+    // A verified winner ends the request immediately. Only the gate
+    // may settle it, never a concurrent directory observer. The same
+    // bytes allow a fresh proposal, a different winner stops this node.
+    if (replaying && attempt == candidate && preparing) {
+      if (pending && owned()) {
+        settled();
+        if (response.bytes == *replaying) replayed = candidate.epoch;
+      }
+      KJ_REQUIRE(response.bytes == *replaying, "another registration won the pending epoch");
     }
     auto member = state::decodeNodeRegistration(response.bytes, candidate);
     KJ_REQUIRE(member.has_value() && state::sameCluster(expected, *member), "node registration identity changed");
@@ -320,8 +323,9 @@ private:
   }
   kj::Promise<bool> bindAndFlush(Registration next) override {
     if (!heldFor(*objects, expected, local, next)) co_return false;
-    // The pending hard link must keep naming this very snapshot.
-    if (replaying) co_return recorded(next);
+    // The gate's read may already have settled the request. Otherwise
+    // the pending hard link must keep naming this very snapshot.
+    if (replaying) co_return pending && recorded(next);
     // Verification cannot replace the snapshot or prepare a new write.
     if (confirmed && confirmed->epoch == next.epoch) co_return latest == next && recorded(next);
     history->save(latest, next);
