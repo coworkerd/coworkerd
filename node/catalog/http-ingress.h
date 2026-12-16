@@ -21,6 +21,22 @@ public:
     return live.bindPolicy(std::move(child), limits, open);
   }
 
+  std::shared_ptr<const WorkerSource> actorSource(
+      const std::string& worker, const std::string& version) override {
+    try {
+      auto request = live.actorRequest(worker, version);
+      if (!request) return {};
+      auto execution = bind(*request);
+      if (!execution) return {};
+      auto pin = execution->source.workers.at(worker).pin;
+      return WorkerSource::take(std::move(*execution), pin);
+    } catch (const kj::Exception&) {
+      return {};
+    } catch (const std::exception&) {
+      return {};
+    }
+  }
+
   const RuntimeConsumers& installedRuntime() const override { return live.consumers(); }
   const ResidentSecrets& currentSecrets() const override { return live.currentSecrets(); }
   uint64_t manifestReadBudget() const override { return live.manifestReadBudget(); }

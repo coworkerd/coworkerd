@@ -58,6 +58,8 @@ public:
 
   using PreparedBinding = std::variant<std::shared_ptr<const WorkerSource>, Refusal>;
   virtual kj::Promise<PreparedBinding> bindPolicy(std::shared_ptr<const WorkerSource> child) = 0;
+  virtual std::shared_ptr<const WorkerSource> actorSource(
+      const std::string& worker, const std::string& version) = 0;
 
   // A normal service call made by a policy Worker can wait for another
   // tenant. The pending call ends with its caller or its original lease.

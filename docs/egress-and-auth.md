@@ -405,11 +405,12 @@ node checker directly. Service Bindings, Durable Object calls and D1 keep their 
 
 ### Failures and policy changes
 
-A configured policy never falls back to a direct connection. Proposed stable caller messages are:
+A configured policy never falls back to a direct connection. The result depends on when the failure occurs.
 
 | Condition | Caller result |
 | --- | --- |
-| No active target, deleted target, missing entrypoint or load failure | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
+| The node cannot prepare the required outbound entry before starting the caller, for example because a policy binding conflicts with an attachment parameter | The request returns HTTP 503 `WORKER_INVALID` with `dispatched: false`. Neither the caller nor the policy runs. |
+| A running caller's `fetch()` finds no active target, a deleted target or a missing entrypoint | `fetch()` rejects with `EGRESS_FAILED: outbound-unavailable` |
 | Handler throws or cannot produce a response | `fetch()` rejects with `EGRESS_FAILED: outbound-error` |
 | Policy response headers do not arrive before the egress deadline | `fetch()` rejects with `EGRESS_FAILED: timeout` |
 | Local node has no capacity for the policy, or policy execution is refused or ends at a CPU/memory/resource limit | `fetch()` rejects with `EGRESS_FAILED: outbound-limit`; no second placement candidate |

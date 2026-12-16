@@ -1,18 +1,105 @@
 import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { hash } from '../storage/s3-request.mjs';
 import { eventually, json } from '../cluster.mjs';
 import { checkTenantOutage } from './tenant-availability.mjs';
+import { keys } from './first-smoke-relay.mjs';
 
-const caller = `export default { async fetch() {
-  const reply = await fetch('https://policy.invalid/');
+const caller = tenant => `export default { async fetch() {
+  const reply = await fetch('https://policy.invalid/${tenant}');
   return reply;
 } };`;
 const policy = `export default { fetch(request, env) {
+  if (new URL(request.url).pathname !== '/' + env.COWORKERD_OUTBOUND_SOURCE.tenant)
+    return new Response('caller bytes do not match source', { status: 409 });
   return Response.json({ policy: 'guard-v1', source: env.COWORKERD_OUTBOUND_SOURCE });
 } };`;
+
+// The relay returns keys and whole-object SHA-256 digests, never bodies.
+// Keep separate windows so a trial read cannot satisfy a request assertion.
+async function trace(cluster) {
+  const result = JSON.parse(await cluster.compose([
+    'exec', '-T', 'tenant-relay', 'node', '/first-smoke-relay.mjs', 'read',
+  ]));
+  assert.ok(!result.overflow, 'incomplete bucket trace');
+  return result;
+}
+
+const digest = value => hash(JSON.stringify(value));
+
+// The same v2 input produces three content-addressed objects (bucket format 4.1).
+function content(workerId, pkg) {
+  const directory = JSON.parse(pkg);
+  const packageHash = digest({ format: 1, directory });
+  const definition = digest({
+    format: 1, workerId, versionId: 'v1', compatibilityDate: '2026-10-01', compatibilityFlags: [],
+    mainModule: 'index.js', package: packageHash, bindings: [], variables: [], assets: false,
+    assetsNotFoundHandling: '', assetsRunWorkerFirst: false, assetsRunWorkerFirstRules: [], secrets: [],
+    durableObjects: [], declaredClasses: [], deletedClasses: [], renamedClasses: [], subrequestLimit: null,
+  });
+  return { definitions: definition, packages: packageHash, modules: directory.modules[0].sha256 };
+}
+
+const write = e => e.method === 'PUT' || e.method === 'POST';
+
+// Maintenance may prune older revisions in any window, never the latest two.
+// Every deletion needs a newer committed manifest for that same tenant.
+function checkPruning(events, commits) {
+  for (const e of events.filter(e => e.method === 'DELETE')) {
+    assert.ok(e.client === 'api' && commits.some(({ tenant, revision, manifest }) =>
+      manifest.end < e.start && BigInt(revision) > 2n &&
+      e.key === keys.manifest(String(BigInt(revision) - 2n), tenant)), 'unexpected delete ' + e.key);
+  }
+}
+
+export function publication(events, { tenant, revision, change, code }) {
+  const writes = events.filter(write);
+  function put(key, expected) {
+    const matches = writes.filter(e => e.key === key && e.status === 200);
+    assert.equal(matches.length, 1, 'expected one write to ' + key);
+    const [e] = matches;
+    assert.equal(e.client, 'api');
+    assert.equal(e.method, 'PUT');
+    assert.match(e.digest, /^[0-9a-f]{64}$/);
+    if (expected) assert.equal(e.digest, expected, 'wrong bytes at ' + key);
+    return e;
+  }
+  const prefix = 'tenants/' + tenant + '/';
+  const manifest = put(keys.manifest(revision, tenant));
+  const current = put(prefix + 'current', digest({ format: 1, revision }));
+  const position = put(keys.position(change.writer, change.sequence), digest({
+    format: 1, revisions: { [tenant]: revision }, deletedNamespaces: [], claimedHostnames: [],
+  }));
+  assert.ok(manifest.conditional && position.conditional, 'unconditional publication');
+  assert.ok(manifest.end < current.start && current.end < position.start, 'out of order publication');
+  const objects = Object.entries(code ?? {}).map(([kind, sha]) => {
+    const object = put(prefix + kind + '/' + sha, sha);
+    assert.ok(object.end < manifest.start, 'content staged after manifest');
+    return object;
+  });
+  assert.equal(writes.length, objects.length + 3, 'unexpected bucket mutation during ' + tenant + ' publication');
+  return { manifest, objects };
+}
+
+// Each caller must load its own bytes. Only the policy is deliberately shared.
+export function checkLoads(events, warm, cold, afterRecovery, policy = []) {
+  const reads = events.filter(e => e.client === 'node' && e.method === 'GET' && [200, 206].includes(e.status));
+  const same = (e, object) => e.key === object.key && e.digest === object.digest;
+  function requireReads(objects, window) {
+    for (const object of objects) {
+      assert.ok(reads.some(e => window(e) && same(e, object)), 'missing exact readback of ' + object.key);
+    }
+  }
+  requireReads([...warm, ...policy], e => e.end <= afterRecovery);
+  requireReads(cold, e => e.start > afterRecovery);
+  for (const e of reads.filter(e => /(^|\/)(definitions|packages|modules)\//.test(e.key))) {
+    const caller = e.start > afterRecovery ? cold : warm;
+    assert.ok([...caller, ...policy].some(o => same(e, o)), 'unexpected code read ' + e.key);
+  }
+}
 
 // Follow the exact publication even when the version is already visible via
 // the API. Confirmation does not imply that the tenant is resident.
@@ -32,7 +119,7 @@ async function confirm(cluster, tenant, { change, revision, workerId }) {
     if (result.complete === true) {
       assert.deepEqual(result, { confirmed: 1, unconfirmed: 0, complete: true });
       console.log('Confirmed change', { target: workerId ?? tenant.name, revision, writer, sequence });
-      return;
+      return { tenant: tenant.name, revision, change };
     }
     assert.equal(result.complete, false);
     assert.equal(result.confirmed, 0);
@@ -73,7 +160,7 @@ async function deploy(cluster, tenant, worker, source) {
   assert.equal(receipt.activated, true);
   assert.equal(receipt.record.trial.enabled, true);
   assert.equal(receipt.record.revision, receipt.revision);
-  await confirm(cluster, tenant, receipt);
+  return { ...await confirm(cluster, tenant, receipt), code: content(workerId, pkg) };
 }
 
 export default {
@@ -81,18 +168,34 @@ export default {
   options: {
     singleNode: true,
     nodeComposeResources: { cpus: 2 },
-    configureNode: () => ({ egress: { defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'] } }),
+    composeOverlay: fileURLToPath(new URL('./tenant-availability.yml', import.meta.url)),
+    configureNode: () => ({
+      storage: { endpoint: 'http://tenant-relay:8335', credentialsFile: '/var/lib/coworkerd-secrets/server.json' },
+      egress: { defaultPolicy: 'deny', clusterAddresses: ['apiserver:8940'] },
+    }),
   },
   async run(cluster, barriers) {
     const warm = await cluster.tenant('warm');
     const cold = await cluster.tenant('cold');
-    await deploy(cluster, warm, 'guard', policy);
+    const { order: start } = await trace(cluster);
+    const commits = [];
+    let order = start;
+    async function published(receipt) {
+      const snapshot = await trace(cluster);
+      const result = publication(snapshot.events.filter(e => e.start > order), receipt);
+      commits.push({ ...receipt, manifest: result.manifest });
+      order = snapshot.order;
+      return result;
+    }
+    const guard = await published(await deploy(cluster, warm, 'guard', policy));
+    const loads = {};
     for (const tenant of [warm, cold]) {
       const receipt = await cluster.api(tenant.path, {
         method: 'PATCH', body: { outbound: { worker: 'warm/guard' } },
       });
-      await confirm(cluster, tenant, receipt);
-      await deploy(cluster, tenant, 'caller', caller);
+      await published(await confirm(cluster, tenant, receipt));
+      const { manifest, objects } = await published(await deploy(cluster, tenant, 'caller', caller(tenant.name)));
+      loads[tenant.name] = [manifest, ...objects];
     }
     // Activation trials can load the published base and its policy provider.
     // Start clean before warming either request path.
@@ -112,6 +215,14 @@ export default {
     assert.ok(residentTenants.includes('default'), 'missing default on fresh node');
     assert.ok(!residentTenants.includes('warm') && !residentTenants.includes('cold'),
       'an ordinary tenant was resident before the first request');
-    await checkTenantOutage(cluster, barriers);
+    const ready = (await trace(cluster)).order;
+    let recovered;
+    await checkTenantOutage(cluster, barriers, undefined, async () => {
+      recovered = (await trace(cluster)).order;
+    });
+    const { events } = await trace(cluster);
+    checkPruning(events.filter(e => e.start > start), commits);
+    assert.ok(!events.some(e => e.start > order && write(e)), 'write after last publication');
+    checkLoads(events.filter(e => e.start > ready), loads.warm, loads.cold, recovered, guard.objects);
   },
 };
