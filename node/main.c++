@@ -8,6 +8,9 @@
 #include "catalog/trial-input.h"
 #include "catalog/worker-loads.h"
 #include "data/active-root.h"
+#include "data/departure-store.h"
+#include "data/lazy-open.h"
+#include "data/writer-channels.h"
 #include "invocation-contract.h"
 #include "invocation-leases.h"
 #include "websocket-handoff-progress.h"
@@ -101,6 +104,7 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -126,7 +130,6 @@
 #include <strings.h>
 #include <fcntl.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/un.h>
 #include <set>
 #include <string>
@@ -15167,31 +15170,6 @@ public:
   ServerCore* server = nullptr;
 };
 
-// Until the data plane supplies its departure controller, admit only a
-// directory with no departure record. Never treat an unreadable record as
-// permission to rejoin or overwrite one on behalf of a leaving node.
-class NoDeparture final: public coworkerd::data::VoluntaryDepartureStore {
-  using State = coworkerd::data::VoluntaryDepartureState;
-public:
-  NoDeparture(const std::filesystem::path& directory, std::string node)
-      : path(directory / "node-departure"), node(std::move(node)) {}
-
-  kj::Promise<std::optional<State>> load(std::string id) override {
-    struct stat info;
-    KJ_REQUIRE(id == node && ::lstat(path.c_str(), &info) < 0 && errno == ENOENT,
-        "cannot exclude a prior departure");
-    co_return std::nullopt;
-  }
-
-  kj::Promise<State> update(std::string, std::function<void(State&)>) override {
-    KJ_FAIL_REQUIRE("departure controller unavailable");
-  }
-
-private:
-  const std::filesystem::path path;
-  const std::string node;
-};
-
 int run(Launch launch) {
   KJ_REQUIRE(shutdownSignals != nullptr);
   auto io = kj::setupAsyncIo();
@@ -15277,6 +15255,7 @@ int run(Launch launch) {
   auto admissionStop = kj::newPromiseAndFulfiller<int>();
   std::optional<catalog::RegistrationFence> registration;
   std::unique_ptr<coworkerd::data::VoluntaryDepartureStore> departures;
+  std::shared_ptr<coworkerd::data::VoluntaryDepartureController> departure;
   std::optional<catalog::NodeAdmission> admission;
   auto membership = coworkerd::newMembership(serverConfig.membership, serverConfig.serverId,
       serverConfig.peerListenAddress, serverConfig.peers,
@@ -15395,7 +15374,11 @@ int run(Launch launch) {
       registration.emplace(stackDirectory, bucket, local, view.instance,
           [&view, instance = view.instance]() { return !view.identityTaken && view.instance == instance; });
       auto owns = [&registration]() { return registration->owns(); };
-      departures = std::make_unique<NoDeparture>(stackDirectory, local.memberId);
+      departures = coworkerd::data::makeDepartureStore(
+          registration->duplicateDirectory(), bucket, local.memberId, owns);
+      departure = std::make_shared<coworkerd::data::VoluntaryDepartureController>(local.memberId, *departures);
+      departure->recover().exclusiveJoin(shutdown.addBranch().ignoreResult()).wait(waitScope);
+      if (shuttingDown) return 0;
       admission.emplace(catalog::nodeAdmission(stackDirectory, bucket, local, view.instance,
           *departures, *registration, owns, [&admissionStop]() {
         if (admissionStop.fulfiller->isWaiting()) admissionStop.fulfiller->fulfill(int(SIGTERM));
@@ -15469,6 +15452,7 @@ int run(Launch launch) {
       server, io.provider->getNetwork(), timer, *headerTable, httpOverCapnpFactory, peerAuth, peerCapabilities,
       runtime.invocationSocketBudget());
   // Durable Object shards: which this node owns, and where each request to an object runs (durable-shards.h).
+  std::optional<coworkerd::data::OpenScratch> scratch;
   coworkerd::DurableShards shards({server.placementConfig().serverId, runtime.durableProcesses(),
       membership->view().backend == "objectStore", server.placementConfig().membership.ttlSeconds,
       server.placementConfig().membership.livenessGraceMs}, server.placementConfig().desiredState.objectStore,
@@ -15498,6 +15482,20 @@ int run(Launch launch) {
       server.placementConfig().durableLog, logPort.enabled()}, server.placementConfig().desiredState.objectStore,
       io.provider->getNetwork(), timer, membership->view(),
       {[&shards](const std::string& namespaceId, uint32_t shard) { return shards.knownShardEpoch(namespaceId, shard); }, {}});
+  kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
+  if (logPort.enabled()) {
+    KJ_REQUIRE(deployment && admission && departure && departure->recovered(),
+        "durable storage requires an admitted catalog and recovered directory");
+    // Listing streams spool to anonymous temporary files on the recovery
+    // workers. Leave half the free volume for other users and split the
+    // remaining budget so one tenant cannot consume the entire pool.
+    const auto budget = std::filesystem::space(P_tmpdir).available / 2;
+    scratch.emplace(budget, budget / 2);
+    auto finishTimeout = server.placementConfig().durableLog.confirmTimeoutMs * kj::MILLISECONDS;
+    durableChannel = coworkerd::data::bindWriterChannels(shards, logPort, alarmSchedule,
+        binding->checked(), deployment->catalog(), {*io.lowLevelProvider, *scratch},
+        revocations, {finishTimeout, {}, {}, admission->directory, departure});
+  }
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
     logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
@@ -15521,15 +15519,6 @@ int run(Launch launch) {
         if (news.local) alarmSchedule.objectLocal(news.object, *news.local);
       },
       .rootChanged = [&rootGuard]() { if (rootGuard) rootGuard->fence(); }});
-  kj::Maybe<coworkerd::ProcessPool::DurableChannel> durableChannel;
-  if (logPort.enabled()) {
-    durableChannel = coworkerd::ProcessPool::DurableChannel{
-      .opened = [&logPort](const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
-        logPort.channelOpened(processId, generation, kj::mv(nodeEnd));
-      },
-      .ended = [&logPort](const std::string& processId) { return logPort.processEnded(processId); },
-      .drain = [&logPort](const std::string& processId) { return logPort.drainChannel(processId); }};
-  }
   runtime.setDurableChannel(kj::mv(durableChannel), server.placementConfig().durableLog);
   shards.onShardGone([&server, &logPort, &alarmSchedule](const std::string& namespaceId, uint32_t shard,
                          uint64_t shardEpoch, const std::string& reason) {
