@@ -300,7 +300,7 @@ struct Fake final: PartnerIO, TestCodec {
     auto it = objectFiles.find(markOf(d));
     return it == objectFiles.end() ? files : it->second;
   }
-  Gate imageRead, markGate;
+  Gate imageRead, markGate, verifyGate, createReply, settleReply;
   unsigned holdMark = 0;  // the mark read markGate holds, counting from one
   bool failMarkRead = false, failImageRead = false, cycleListing = false;
   unsigned markReads = 0, listed = 0, verified = 0, listPages = 0;
@@ -351,6 +351,7 @@ struct Fake final: PartnerIO, TestCodec {
       std::vector<std::string> names) override {
     ++verified;
     calls += 'V';
+    co_await verifyGate.pass();
     auto& files = filesOf(pos.database);
     std::vector<const BucketFile*> named;
     std::map<Term, const BucketFile*> cuts;
@@ -455,6 +456,7 @@ struct Fake final: PartnerIO, TestCodec {
     durable.erase(durable.lower_bound({index, 0}), durable.upper_bound({index, *s.settledThrough}));
     refresh(s);
     ++settles;
+    co_await settleReply.pass();
     KJ_REQUIRE(!loseDiscardReply, "lost settlement reply");
   }
 
@@ -616,6 +618,7 @@ struct Fake final: PartnerIO, TestCodec {
     KJ_REQUIRE(!unknownExistence, "unresolved existence");
     if (std::none_of(bucket.begin(), bucket.end(), [&](auto& entry) { return key == entry.first; }))
       bucket.emplace_back(key, std::move(bytes));
+    co_await createReply.pass();
   }
 
   kj::Promise<PartnerRecovery> trim(PartnerPosition pos, bool owner, uint64_t now) override {
@@ -4939,6 +4942,76 @@ void schedules(kj::WaitScope& wait) {
   KJ_REQUIRE(count == 5040);
 }
 
+// Start with proof through 1 but no local page size. Split 2 and 3.
+// Delete during the first mark read, during verification, or after 2
+// reached the bucket but before its reply. Restart once at every reachable
+// wait, including both sides of settlement persistence, for each scan.
+void facetSchedules(kj::WaitScope& wait) {
+  enum Step { MARK, VERIFY, CREATED, CLOSED, SETTLED };
+  for (bool scoped : {false, true}) {
+    for (auto deletion : {MARK, VERIFY, CREATED}) {
+      for (auto restart : {MARK, VERIFY, CREATED, CLOSED, SETTLED}) {
+        if (restart == CREATED && deletion != CREATED) continue;
+        KJ_CONTEXT(scoped, int(deletion), int(restart));
+        Fake io;
+        io.limit = 620;
+        io.files = {{"1-1", {1, 1, checksumBit | 1, pageSize}}};
+        auto open = [&] { return std::make_unique<PartnerLog>("peer", io, 30000, io.limit, io); };
+        auto log = open();
+        Record first{2, facet};
+        first.proven = true;
+        confirmed(first.send(*log).wait(wait), 2, facet);
+        confirmed(Record{3, facet}.send(*log).wait(wait), 3, facet);
+        std::optional<kj::Promise<void>> scan;
+        const std::array gates{&io.markGate, &io.verifyGate, &io.createReply, &io.discardGate, &io.settleReply};
+        auto start = [&] {
+          io.holdMark = io.markReads + 1;
+          for (auto gate : gates) gate->hold = true;
+          scan.emplace(scoped ? log->finish(shard, old, successor, {}, 1).ignoreResult() : log->tick(90000));
+        };
+        start();
+        bool restarted = false;
+        for (size_t step = MARK; step < gates.size();) {
+          auto gate = gates[step];
+          KJ_REQUIRE(!scan->poll(wait) && gate->waiting.size() == 1, step);
+          auto& row = io.streams.front();
+          bool created = deletion == CREATED && step >= CREATED;
+          KJ_REQUIRE(io.bucket.size() == unsigned(created) && io.attempts.size() == io.bucket.size());
+          KJ_REQUIRE(row.uploadedThrough == (created && step > CREATED ? 2 : 1));
+          KJ_REQUIRE(io.durable.contains({0, 2}) == (step < SETTLED && row.uploadedThrough < 2));
+          KJ_REQUIRE(io.durable.contains({0, 3}) == (step < SETTLED));
+          KJ_REQUIRE(row.closedThrough.value_or(0) == (step >= CLOSED ? 3 : 0));
+          KJ_REQUIRE(row.settledThrough.value_or(0) == (step == SETTLED ? 3 : 0));
+          if (step == deletion) io.deletedFacets.insert(Fake::markOf(facet));
+          if (step == restart && !restarted) {
+            scan.reset();
+            log.reset();
+            for (auto pending : gates) pending->release();
+            log = open();
+            restarted = true;
+            if (step >= deletion) break;
+            // Crash before deletion. Replay the interrupted reads.
+            start();
+            step = MARK;
+          } else {
+            gate->release();
+            step = step == VERIFY && deletion != CREATED ? CLOSED : step + 1;
+          }
+        }
+        if (scan) scan->wait(wait);
+        auto page = log->finish(shard, old, successor, {}, 1).wait(wait);
+        KJ_REQUIRE(restarted && page.databases == std::vector<Database>{facet} && page.next.empty());
+        KJ_REQUIRE(io.settles == 1 && io.streams.front().settledThrough == 3 && io.durable.empty());
+        KJ_REQUIRE(io.attempts.size() == unsigned(deletion == CREATED) && io.bucket.size() == io.attempts.size());
+        if (!io.bucket.empty()) {
+          auto& key = io.bucket.front().first;
+          KJ_REQUIRE(key.database == facet && key.file.start == 2 && key.file.end == 2);
+        }
+      }
+    }
+  }
+}
+
 // Frames of one commit with pages of any size. The last frame commits.
 std::string pagesOf(uint32_t size, std::initializer_list<uint32_t> numbers, uint32_t count) {
   std::string bytes;
@@ -6037,6 +6110,7 @@ int main() {
   proofDurability(wait);
   hintsBeforeLogs(wait);
   schedules(wait);
+  facetSchedules(wait);
   deletedFacetOnFinish(wait);
   deletedFacetOnSilence(wait);
   deletedFacetReadFails(wait);
