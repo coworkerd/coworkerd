@@ -1011,6 +1011,15 @@ function formatAge(ms) {
   return remM ? `${hours}h ${remM}m` : `${hours}h`;
 }
 
+// An administrator can see this node's catalog, including first reads in
+// progress. Worker statistics may be omitted to fit the member summary.
+function catalogStatus(progress) {
+  if (progress?.coverage !== "loaded") return "";
+  const { tenants, workers } = progress;
+  const tracked = `  ${tenants} ${tenants === 1 ? "tenant" : "tenants"} tracked`;
+  return workers === undefined ? tracked : tracked + `, ${workers} Worker ${workers === 1 ? "entry" : "entries"}`;
+}
+
 async function status(args) {
   const { options, positional } = parse(args, { json: "flag" });
   if (positional.length) throw usage("status takes no arguments");
@@ -1018,28 +1027,25 @@ async function status(args) {
   const answer = (await call(config, "GET", "/v1/status")).json;
   if (options.json) { console.log(JSON.stringify(answer, null, 2)); return; }
   const control = answer.apiserver?.version ?? {};
-  console.log(`control plane ${config.controlPlane}: coworkerd-apiserver ${control.server ?? "?"} (source ${control.source ?? "?"}), tenants revision ${answer.storage?.tenantsRevision ?? "?"}, credentials revision ${answer.storage?.credentialsRevision ?? "?"}` +
+  console.log(`control plane ${config.controlPlane}: coworkerd-apiserver ${control.server ?? "?"} (source ${control.source ?? "?"})` +
     (answer.caller?.admin ? "" : `; tenant ${answer.caller?.tenant}`));
   if (!answer.nodes.length) console.log("no node has registered");
   for (const m of answer.nodes) {
     const age = formatAge(m.summaryAgeMs);
     const ageText = age ? ` (summary ${age} old)` : "";
+    const catalog = catalogStatus(m.deployment?.progress);
     if (!m.reachable) {
       console.log(`${m.nodeId}  ${m.state}  unreachable${m.address ? ` at ${m.address}` : ""}${m.problem ? `: ${m.problem}` : ""}`);
       if (!m.version && !m.processes) continue;
       if (!m.processes) { console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}`); continue; }
       const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
-      const deployment = m.deployment ?? {};
-      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}${m.drain?.draining ? " (draining)" : ""}  ` +
-        `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}`);
+      console.log(`  last known${ageText}: coworkerd ${m.version?.server ?? "?"}${m.drain?.draining ? " (draining)" : ""}${catalog}`);
       console.log(`  processes: ${processes.join(", ") || "none"}`);
       continue;
     }
     if (!m.processes) { console.log(`${m.nodeId}  ${m.state}  coworkerd ${m.version?.server ?? "?"}${ageText}`); continue; }
     const processes = (m.processes ?? []).map(p => `${p.processId} ${p.state ?? "?"} (pid ${p.pid}, generation ${p.generation})`);
-    const deployment = m.deployment ?? {};
-    console.log(`${m.nodeId}  ${m.state}${m.drain?.draining ? " (draining)" : ""}  coworkerd ${m.version?.server ?? "?"}  ` +
-      `${deployment.validWorkerCount ?? "?"}/${deployment.workerCount ?? "?"} Workers valid at revision ${deployment.revision ?? "?"}${ageText}`);
+    console.log(`${m.nodeId}  ${m.state}${m.drain?.draining ? " (draining)" : ""}  coworkerd ${m.version?.server ?? "?"}${catalog}${ageText}`);
     console.log(`  processes: ${processes.join(", ") || "none"}`);
   }
 }

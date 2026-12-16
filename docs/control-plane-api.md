@@ -23,13 +23,13 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 
 | Method and path | Scope | Purpose |
 | --- | --- | --- |
-| `GET /v1/status` | Any credential | The answering control plane, the caller, the desired state's revisions, and every node, reduced for tenants |
+| `GET /v1/status` | Any credential | The answering control plane, the caller and each node's latest summary, reduced for tenants |
 | `GET /v1/nodes`, `GET /v1/nodes/{node}` | Administrator | Each node's stored state summary: processes, sandbox, rotation, suspects |
 | `GET /v1/usage` | Administrator | Hourly usage of every tenant |
 | `POST /v1/tenants`, `GET /v1/tenants` | Administrator | Create, list tenants |
 | `GET /v1/tenants/{t}` | The tenant or the administrator | The tenant's record, its counts and its usage of the last 24 hours |
 | `GET /v1/tenants/{t}/deployment?writer={writer}&sequence={sequence}` | The tenant or the administrator | Confirm one published change against current membership |
-| `PATCH /v1/tenants/{t}`, `DELETE /v1/tenants/{t}` | Administrator | Change hostnames, quotas, default limits, outbound policy and network grant; delete the tenant record, credentials and eligible code objects; retained durable history is described in section 6 |
+| `PATCH /v1/tenants/{t}`, `DELETE /v1/tenants/{t}` | Administrator | Change hostnames, quotas, default limits, outbound policy and network grant; delete the tenant and purge its namespaces and credentials (section 6) |
 | `POST /v1/tenants/{t}/credentials`, `GET /v1/tenants/{t}/credentials` | Administrator | Issue, list the tenant's credentials |
 | `DELETE /v1/tenants/{t}/credentials/{keyId}` | The tenant or the administrator | Revoke a credential |
 | `GET /v1/tenants/{t}/usage` | The tenant or the administrator | The tenant's hourly usage |
@@ -51,9 +51,37 @@ Every request carries `Authorization: Bearer <credential>`. Answers are JSON, ap
 
 Below `/v1/tenants/{t}/`, a tenant that is being deleted accepts only reads: a write is refused with `409 CONFLICT` (`tenant <t> is being deleted`).
 
-**The status answer** names the answering control plane (`apiserver`: its version, its instance and when it started; for the administrator also `storageEndpoint` and `pathRouting`), the caller, the desired state's revisions as this control plane's mirror holds them -- `storage.tenantsRevision` and `storage.credentialsRevision`, with `storage.client`, what its object store client met (requests, retries, timeouts, creates decided by reading back) -- and every member. Two fields of earlier versions stay, always `null`: `etcdRevision`, and the administrator view's `apiserver.etcdEndpoint`. Both `/v1/status` and `/v1/nodes` answer from the object store's `members/` listing and each live member's ETag-cached `members/<nodeId>/<epoch>.summary` object (and `members/<nodeId>/<epoch>.suspects` for `/v1/nodes`), without calling `GET /__coworkerd/state` on nodes (`GET /__coworkerd/state` stays on each node for inspecting one node directly). Every node entry carries `summaryAgeMs` (how old the summary is by the store's clock, advancing on the monotonic clock during a store outage, or `null` when no summary has been read); administrator views also carry `backend` (`objectStore`) and `lastHeartbeatAgeMs`. `reachable` is `true` when the member's heartbeat, at its current age, is within `membership.ttlSeconds + membership.livenessGraceMs` and its summary could be read; during a store outage, once the heartbeat age exceeds that limit, `reachable` becomes `false` with a `problem` naming since when the store could not be read while the last known fields and `summaryAgeMs` remain in the answer (and `cowctl status` / `cowctl node list` print them with their age). A live member without a summary object reports `reachable: false`, `summaryAgeMs: null`, and a `problem` naming the missing summary; one whose heartbeat object cannot be read or is invalid stays in the answer with `reachable: false` and a `problem` rather than disappearing. Members carry `storage.appliedTenantsRevision` whenever a summary is present -- the tenant index revision the node has applied, which `cowctl deploy`, `rollback` and `secret put` wait for (section 6). In `/v1/nodes`, `suspects` is `null` when a listed `.suspects` object cannot be read or parsed and no cached copy is available (otherwise a list of active entries, `[]` when none is present), and `usage` and `tenants` stay present as `null` (per-tenant usage is served by `GET /v1/usage` and `GET /v1/tenants/{t}/usage`, keeping per-tenant data out of `.summary`).
+**The status answer** identifies the control plane by version, instance and start time.
+Administrators also see `storageEndpoint` and `pathRouting`. The reply includes the caller
+and object store client counters in `storage.client`. In 0.7, `storage.tenantsRevision`,
+`storage.credentialsRevision` and a reporting node's `storage.appliedTenantsRevision` are
+`null`. Use the [deployment endpoint](#deployment-confirmation-in-07) to check a write.
 
-**The control plane keeps no state of its own; it holds a mirror.** At startup it reads the whole desired state from the object store -- the cluster's marker, the tenant index, every manifest the index names and the credentials index -- and refuses to start on a bucket without the marker. Every authentication, and every read of tenants, credentials and secrets' names, is answered from that mirror, so those reads go on while the store cannot be reached, and every write updates the mirror as it commits; a read of a tenant's Workers also needs their version definitions, which the control plane fetches from the store the first time it needs them and keeps -- until then that read answers `503 STORAGE_UNAVAILABLE` while the store cannot be reached. Every `control.pollIntervalMs` (5 s) it reads the two indexes' hints again and reads what another control plane on the same bucket changed. It can be stopped at any time: an interrupted request leaves at most immutable objects, or a committed revision whose hint or tenant index entry is still missing, which the next poll of any control plane on the bucket, or the next start of one, completes -- never a half-written change; an interrupted deletion leaves the tenant `deleting` until it is deleted again (section 6). It is not on the request path: a cluster serves calls while the control plane is down, and only changes wait. The members and their state summaries come from the store too: a listing of `members/`, each epoch's heartbeat once for the address, and ETag-cached `.summary` and `.suspects` objects; direct calls from the control plane to nodes are limited to one-off operations (trial loads, SQL statements, live logs, and per-namespace object inspection).
+`/v1/status` and `/v1/nodes` read the membership listing and cache each epoch's
+`members/<nodeId>/<epoch>.summary` by ETag. Operators can still inspect one node directly
+at `GET /__coworkerd/state`. Each node reports `summaryAgeMs` by the store's clock.
+A missing summary gives `null` and `reachable: false`. An unreadable or invalid heartbeat
+also leaves the node in the answer as unreachable. Administrators see `backend`,
+`lastHeartbeatAgeMs` and a `problem` for an unreachable node.
+
+During an outage the ages advance on the monotonic clock. Once the heartbeat age exceeds
+`membership.ttlSeconds` plus `membership.livenessGraceMs`, the node becomes unreachable.
+The reply retains the last known summary and reports when the outage started.
+`cowctl status` and `cowctl node list` show its age.
+
+In an administrator's summary, [`deployment.progress`](cluster-state.md#3-membership)
+covers only tenants tracked by that node. `tenants` includes pending first reads.
+The optional `workers` count covers all Worker entries in installed manifests.
+`cowctl status` omits this count when the summary omits it. In `/v1/nodes`, `suspects`
+is a list of active entries, empty when no record exists, or `null` when the listed
+`.suspects` record is unreadable and no cached copy exists. `usage` and `tenants`
+remain `null` at the node level. Read usage from the [usage endpoints](#9-usage).
+
+**Tenant reads** use the bucket on demand. The control plane checks the bucket marker
+at startup. Tenant authentication looks up the specific credential and revocation mark
+and checks the tenant's state. A read that cannot establish the current record can return
+`503 STORAGE_UNAVAILABLE`. Nodes can continue serving installed Workers while the
+control plane is down.
 
 ### Tenant outbound policy
 
@@ -183,7 +211,25 @@ edit its manifest, delete it or issue credentials for it.
 
 ## 4. Writers of the desired state
 
-The control plane writes the desired state -- the tenant index, the tenants' manifests and the credentials index under `cluster/` and `tenants/` in the bucket -- and so does the operations tool (`coworkerd-apiserver tool init`, `apply`, `upsert`, `remove`, `secret`), with the same deploy identity and the same protocol: compose's `init` step runs `tool init` for the marker and the empty indexes -- only `init` creates the marker: the tool's other commands refuse a bucket without it and name the bucket -- and a running control plane sees the tool's writes through its poll. The store's identities keep the nodes out: a node's identity reads the deployment state and the tenants but not the credentials, and writes its own membership and usage plus Durable Object ownership and data prefixes. Each change of a tenant is its manifest's next revision, computed from the mirror and created only if absent, so it commits whole or not at all; when another writer created that revision first, the change is read and computed again -- up to 9 attempts for uploads, activations, route changes, Worker removals and secrets, and 8 for the other changes, with jittered pauses -- before it gives up before creating the manifest with `409 CONFLICT` and nothing written (the operations tool's `apply` tries once unless `--max-retries` says otherwise) (a secret's write whose failure reason would contain the value -- one of 8 bytes or more -- answers `422 SECRET_REFUSED`, the reason withheld). A change is complete, and answered as done, once it is visible: its revision created, the hint naming it and the tenant index naming it; when the hint or the index cannot be written after the revision was created, uploads (including those without activation), activations and route changes answer `503 DEPLOYMENT_OUTCOME_UNKNOWN`; other writes retain their existing error. The revision stays, and the next write, the next poll or the next start of a control plane completes it (a request repeated meanwhile finds its change made and completes it too). The tenant's record is part of the manifest a change writes, so a write that began before the tenant was marked `deleting` meets the deletion's revision, reads it and is refused. In one control plane the changes of one tenant wait for each other, and changes of different tenants do not, apart from queueing for the tenant index's next revision. The checks that span tenants -- a hostname belongs to one tenant, no route of another tenant is taken over -- are made against the mirror before the write, and the hostnames once more in the tenant index's own turn, where every tenant's entry meets: a tenant's revision that would give it a hostname another tenant's entry holds is refused there with `409 CONFLICT`, and the tenant goes back to the revision the index names (a tenant just created is removed again). The quotas too are checked against one read of the mirror before the write, so concurrent requests can together take a tenant over `workers`, `versionsPerWorker` or `secrets`. The object cleanup of a version's or a tenant's deletion removes an object only when no definition the mirror holds references it and the store's clock says it is older than `control.cleanupGraceMs` (1 hour); a younger one is listed below `cluster/cleanup/` and removed by a later sweep of the control plane if it is still unreferenced. An upload that finds an object present writes it again when it is older than half that grace, and once its manifest is committed checks every object it found and writes a missing one again, so an upload and a cleanup that meet do not leave a definition without its objects. [Cluster state](cluster-state.md) describes the layout, the identities and the write protocol.
+The control plane and the deployment tool share the [bucket protocol](bucket-format.md).
+Compose runs `tool init` for the bucket marker and the system tenant. The other commands
+require an initialized bucket. The deploy identity can change tenant state. Nodes can
+read deployments and write membership, usage and durable data, with no access to tenant
+credentials.
+
+A writer reads one tenant's current manifest and computes its next revision.
+It checks the tenant's status and quotas against that state and creates the revision only
+if absent. If another writer won, the writer must read the current state again before
+recomputing. A tenant marked `deleting` refuses further ordinary changes.
+Hostname claims and namespace registrations have their own keys. The tool's `apply`
+makes one attempt by default. Use `--max-retries` to allow retries on a confirmed conflict.
+
+Before acknowledging a publication, the writer verifies newly referenced objects and
+registrations, completes the hostname claims, writes the tenant's `current` hint and
+appends to its change stream. The response identifies the committed tenant revision
+and the writer position to [confirm](#deployment-confirmation-in-07).
+A write can commit even when its publication could not be confirmed. Read the
+current tenant state before deciding whether to submit another edit.
 
 ## 5. Quotas and limits
 
@@ -261,17 +307,23 @@ the inherited trial budget stale, activation answers `409 CONFLICT`; retry again
 
 ## 6. Versions and deployments
 
-- **Upload** (`PUT .../versions/{v}`): the package is a [tar archive of a manifest and the version's files](#61-upload-archive). The control plane validates it (format, names, sizes, compatibility date and flags, quotas), stores its modules and assets in object storage by hash, writes the definition `definitions/<hash>` (created only if absent; an existing one must hold the same bytes), and, when the upload activates the version, has a node **trial-load** it in a quarantine process before the tenant's manifest names it: an active version exists only if it loads (one with only static assets has nothing to load and is not tried). A failed trial load answers `422 LOAD_FAILED` with a category; when no node can try, the answer is `503 TRIAL_UNAVAILABLE`.
+- **Upload** (`PUT .../versions/{v}`): the package is a [tar archive of a manifest and the version's files](#61-upload-archive). The control plane validates it (format, names, sizes, compatibility date and flags, quotas), stores its modules and assets in object storage by hash, writes the definition `tenants/<tenant id>/definitions/<hash>` (created only if absent; an existing one must hold the same bytes), and, when the upload activates the version, has a node **trial-load** it in a quarantine process before the tenant's manifest names it: an active version exists only if it loads (one with only static assets has nothing to load and is not tried). A failed trial load answers `422 LOAD_FAILED` with a category; when no node can try, the answer is `503 TRIAL_UNAVAILABLE`.
 - **Versions are immutable.** A version id that already has a different definition is refused (`409 VERSION_EXISTS`); uploading the same content again keeps the definition; an activating upload may still change Worker limits. `cowctl deploy` names versions `v1`, `v2`, ... by itself and takes the next number on a conflict.
 - **Upload and activate** (`?activate=true`) is checked before anything is published: the Worker must be valid afterwards -- every declared secret has a value, every Binding target is valid and has Worker code, the closure has at most 64 Workers -- and the activation must not invalidate any other active Worker. A violation returns `422 DEPLOYMENT_REFUSED`. A failure of the object store is `503 STORAGE_UNAVAILABLE`, told by the failure's kind rather than by the words of its reason, so a refusal whose reason mentions the store is 422 like any other. An upload without it publishes the version without a trial load and checks none of this -- its activation does both (the answer's `record.trial` is `{"enabled":false,"atActivation":true}`) -- and lists no routes: one whose manifest lists routes or Worker limits is refused with `400 INVALID_REQUEST`, since routes are written by an activating upload or `PUT .../routes`.
 - **Activate** (`:activate`) moves the active pointer to a version uploaded before and keeps the Worker's routes; it is validated like an activating upload and trial-loads the version again unless it is already active with unchanged limits, or has only static assets. A rollback is activating an older version.
-- **The nodes follow** within a poll interval: each node reads the tenant index's hint every `desiredState.pollIntervalMs` (5 s) and applies what changed, so for up to that long after an answer a node may still serve the previous version, or answer `404 ROUTE_NOT_FOUND` for a new route ([cluster state](cluster-state.md), section 4). Each node reports the tenant index revision it has applied (`storage.appliedTenantsRevision` in `/v1/nodes` and the status answer), and `cowctl deploy`, `rollback` and `secret put` wait until every node that is not draining reports at least the answer's `revision` -- at most 15 s, after which they name the nodes still behind and succeed all the same; `--no-wait` returns at once.
+- **Deployment visibility.** Each node follows the writers' change streams. Until it processes a change, it may still serve the previous version or return `404 ROUTE_NOT_FOUND` for a new route. Check the [writer position](#deployment-confirmation-in-07) returned by this operation.
 
-An upload (including `?activate=false`), activation or `PUT …/routes` can answer `503 DEPLOYMENT_OUTCOME_UNKNOWN` if the manifest write may have applied but its read-back, hint, index, or post-commit object repair cannot be confirmed. This includes exhausting the index's attempts after the manifest committed. A hostname refusal whose revert completed remains `409 CONFLICT`. A lost create reply whose read-back matches the submitted bytes still succeeds. A 404 after a gateway failure does not rule out an earlier PUT finishing later.
+An upload (including `?activate=false`), activation or `PUT …/routes` can answer
+`503 DEPLOYMENT_OUTCOME_UNKNOWN` if the manifest write may have applied but the writer
+could not verify the result or finish publication. A missing revision immediately after
+a lost reply cannot rule out a late write.
 
-From 0.6.3 this code takes over the uncertain deployment outcomes previously reported as `STORAGE_UNAVAILABLE` through 0.6.2. A failure known to precede the manifest write keeps its existing code. It is safe to repeat the same package and options with `cowctl deploy --version vN …`, or the same `cowctl rollback vN`. The CLI prints this command and exits with 3. `cowctl versions` reads the control plane's mirror; absence there does not prove the store lacks the version. Same-version resubmission completes unfinished publication without creating a second version. With one writer it adds no manifest revision when the change is already current; after another writer changed the active pointer, repeating the activation can create a new revision restoring the requested version.
+On an uncertain deployment or rollback, `cowctl` exits with status 3. Check the current
+Worker with `cowctl versions` and keep the original version label and package if you decide
+to submit again. Another writer may have changed the active version in the meantime.
+Activating the original version again can change which version serves traffic.
 
-- **Delete a version**: only an inactive one. First the objects in object storage that no other definition of any tenant references go -- modules, then packages and bundles, then the definition, so that a cleanup stopped half way finds the rest again; then the version leaves the manifest. An object younger than `control.cleanupGraceMs` (1 hour, by the store's clock), and every candidate while a remaining definition cannot be read, is not removed but listed for the control plane's sweep (`cluster/cleanup/`), which removes it later if nothing references it then; modules stay, with the packages that list them, when more than 1,000 packages remain or a remaining package's manifest cannot be read, and are listed the same way. When the store cannot be reached or refuses a removal, the answer is `503 STORAGE_UNAVAILABLE` and the version stays in the manifest: deleting it again goes on. Nothing is cleaned when the deleted version's own definition cannot be read. The answer's `objects` counts what was deleted, kept (still referenced) and deferred (`deferredObjects`).
+- **Delete a version.** Only an inactive version can be removed. The write removes the version entry from the tenant manifest. The 0.7 sweep reports unreferenced content and leaves it in storage. The response sets `objects.deletedObjects` to zero and both `objects.keptObjects` and `objects.deferredObjects` to `null`.
 - **Remove a Worker** (`DELETE .../workers/{w}`). Removing an active Worker clears its active pointer and routes. Its versions and secrets stay. An empty entry has no active version, stored version, secret or namespace entry. Deleting it succeeds and releases the name and its quota slot. Any other Worker without an active version returns `404`.
   The control plane refuses removal while another active Worker binds the target, even if that Worker is invalid. An inactive reference alone does not block removal. The tenant's outbound setting is separate.
 - **Delete a tenant (0.7).** Deletion starts purging data immediately. The tenant stops serving, its namespaces and credentials are removed and the permanent deletion mark prevents reuse of the id. Retry an interrupted deletion to finish it. Worker names can be reused after deletion within a live tenant. Class and database names become available after namespace deletion completes, with fresh namespace ids.
@@ -484,7 +536,10 @@ A node keeps its history epoch on restart with the same files. Its next sequence
 
 ## 11. The version promise
 
-From 0.3.0, `/v1` changes only by adding fields and endpoints until 1.0, and error codes keep their meanings; removing something or changing its meaning goes into a new prefix. A field whose source went away stays, `null`: `etcdRevision` and `apiserver.etcdEndpoint` of the status answer. `ETCD_UNAVAILABLE`, which 0.3 answered on every endpoint while etcd could not be reached, is no longer answered: 0.4 answers most reads from the control plane's mirror, and the writes, the usage endpoints and a read of Workers whose definitions this control plane has not fetched yet (section 2) answer `503 STORAGE_UNAVAILABLE` while the object store cannot be reached.
+From 0.3.0 until 1.0, `/v1` adds fields and endpoints and preserves error code meanings.
+A source that has gone away leaves a `null` field in status. This applies to `etcdRevision`,
+the administrator's `apiserver.etcdEndpoint` and the former index revisions in section 2.
+Requests that need an unavailable object store can return `503 STORAGE_UNAVAILABLE`.
 
 ## 12. Durable Object and database operations
 
@@ -492,7 +547,10 @@ Class namespaces are created by deploying migrations, not by a separate create e
 
 `POST /v1/tenants/{t}/databases/{d}` creates a tenant-scoped database (an already active database is returned unchanged). `GET` of that path reads its record, `GET .../databases` lists records, and `DELETE` marks it deleting. `POST .../databases/{d}/query` routes SQL to its object; bodies and answers use the D1 SQL protocol with row objects. `/execute` is not a public route, and `resultsFormat` is ignored. See the [database guide](guide/databases.md). The namespace quota includes databases and deleting namespaces. In 0.7 deletion begins the purge immediately. Wait for it to complete before reusing the database name.
 
-Create and delete return `tenantIndexRevision`, the decimal string compared to each node's `storage.appliedTenantsRevision` in `/v1/status`. The existing numeric `revision` is the tenant manifest revision and is omitted when create returns an already active database.
+Database creation and deletion return the tenant manifest `revision` as a decimal string
+and a `change` for [deployment confirmation](#deployment-confirmation-in-07).
+Creating an already active database keeps its namespace id and creation revision.
+The reply identifies the current tenant revision and a fresh writer position.
 
 | Failure | HTTP / code | Meaning |
 | --- | --- | --- |

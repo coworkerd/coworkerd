@@ -24,28 +24,32 @@ async function runCowctl(args, { cwd, token }) {
 
 test('cowctl status and node list print summary ages and last known fields when reachable is false', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'cowctl-status-nodes-'));
+  const progress = {
+    coverage: 'loaded', tenants: 2, through: { '0123456789abcdef': '9007199254740993' },
+    writersCut: false, pending: [], pendingCut: false,
+  };
   const statusResponse = {
-    apiserver: { version: { server: '0.6.4', source: 'test' }, instance: 'apiserver:1', startedAtUnixMs: 1700000000000 },
+    apiserver: { version: { server: '0.7.0', source: 'test' }, instance: 'apiserver:1', startedAtUnixMs: 1700000000000 },
     caller: { admin: true },
-    storage: { tenantsRevision: '12', credentialsRevision: '3', client: {} },
+    storage: { tenantsRevision: null, credentialsRevision: null, client: {} },
     nodes: [
       {
         nodeId: 'node-1', state: 'active', reachable: true, address: '10.0.0.1:8934', epoch: '1',
         lastHeartbeatAgeMs: 1200, summaryAgeMs: 4300,
-        version: { server: '0.6.4' },
-        storage: { appliedTenantsRevision: '12' },
+        version: { server: '0.7.0' },
+        storage: { appliedTenantsRevision: null },
         drain: { draining: false, phase: 'none' },
-        deployment: { revision: '12', workerCount: 3, validWorkerCount: 3 },
+        deployment: { progress: { ...progress, workers: 0, digest: 'a'.repeat(64) } },
         processes: [{ processId: 'p0', processClass: 'ordinary', generation: 1, pid: 101, state: 'ready', rotationCount: 0 }],
       },
       {
         nodeId: 'node-2', state: 'active', reachable: false, address: '10.0.0.2:8934', epoch: '1',
         lastHeartbeatAgeMs: 28000, summaryAgeMs: 35000,
         problem: 'object store could not be read since 2026-12-11T04:15:00Z (HTTP 503)',
-        version: { server: '0.6.4' },
-        storage: { appliedTenantsRevision: '11' },
+        version: { server: '0.7.0' },
+        storage: { appliedTenantsRevision: null },
         drain: { draining: false, phase: 'none' },
-        deployment: { revision: '11', workerCount: 2, validWorkerCount: 2 },
+        deployment: { progress: { ...progress, tenants: 1 } },
         processes: [{ processId: 'p0', processClass: 'ordinary', generation: 2, pid: 202, state: 'ready', rotationCount: 1 }],
       },
       {
@@ -102,17 +106,20 @@ test('cowctl status and node list print summary ages and last known fields when 
   }));
 
   const statusOut = (await runCowctl(['status'], { cwd: dir, token: 'admin-token' })).stdout;
-  assert.match(statusOut, /node-1\s+active\s+coworkerd 0\.6\.4\s+3\/3 Workers valid at revision 12 \(summary 4\.3 s old\)/);
+  assert.doesNotMatch(statusOut, /revision/);
+  assert.match(statusOut, /node-1\s+active\s+coworkerd 0\.7\.0\s+2 tenants tracked, 0 Worker entries \(summary 4\.3 s old\)/);
   assert.match(statusOut, /node-2\s+active\s+unreachable at 10\.0\.0\.2:8934: object store could not be read since 2026-12-11T04:15:00Z/);
-  assert.match(statusOut, /last known \(summary 35 s old\): coworkerd 0\.6\.4\s+2\/2 Workers valid at revision 11/);
+  assert.match(statusOut, /last known \(summary 35 s old\): coworkerd 0\.7\.0\s+1 tenant tracked$/m);
   assert.match(statusOut, /p0 ready \(pid 202, generation 2\)/);
   assert.match(statusOut, /node-3\s+active\s+unreachable at 10\.0\.0\.3:8934: node summary is missing/);
 
+  const raw = await runCowctl(['status', '--json'], { cwd: dir, token: 'admin-token' });
+  assert.deepEqual(JSON.parse(raw.stdout), statusResponse);
   const nodeOut = (await runCowctl(['node', 'list'], { cwd: dir, token: 'admin-token' })).stdout;
-  assert.match(nodeOut, /node-1\s+active\s+coworkerd 0\.6\.4.*\(summary 4\.3 s old\)/);
+  assert.match(nodeOut, /node-1\s+active\s+coworkerd 0\.7\.0.*\(summary 4\.3 s old\)/);
   assert.match(nodeOut, /suspects: unavailable/);
   assert.match(nodeOut, /node-2\s+active\s+unreachable at 10\.0\.0\.2:8934: object store could not be read since 2026-12-11T04:15:00Z/);
-  assert.match(nodeOut, /last known \(summary 35 s old\): coworkerd 0\.6\.4\s+2 processes \+ 1 quarantine/);
+  assert.match(nodeOut, /last known \(summary 35 s old\): coworkerd 0\.7\.0\s+2 processes \+ 1 quarantine/);
   assert.match(nodeOut, /suspect: tenant acme \(acme\/bad\)/);
   assert.match(nodeOut, /node-3\s+active\s+unreachable at 10\.0\.0\.3:8934: node summary is missing/);
 });
