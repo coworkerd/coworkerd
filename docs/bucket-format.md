@@ -24,6 +24,8 @@ overwrite, a conditional delete, an append or versioning. On a store whose creat
 cluster has one writer of desired state, as today. What object data needs in addition is in
 durable-data-format.md.
 
+A listing made after a create returned contains that object.
+
 ## 3. Principles
 
 1. No object grows with the number of tenants. One object holds one tenant, one hostname, one namespace or one
