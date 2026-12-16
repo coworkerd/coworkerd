@@ -1440,6 +1440,12 @@ private:
 
   kj::Promise<void> send(ControlResponse& response, const ApiAnswer& result) {
     if (result.status == 200) return sendJson(response, 200, result.body);
+    // Registration can lose its reply after reserving an id or publishing
+    // revision one. Keep the attempted identity without issuing a receipt.
+    if (result.status == 503 && result.code == "DEPLOYMENT_OUTCOME_UNKNOWN" && !result.body.empty()) {
+      response.code = result.code;
+      return sendJson(response, result.status, result.body);
+    }
     return fail(response, result.status, result.code.c_str(), result.reason);
   }
   kj::Promise<void> fail(ControlResponse& response, uint status, const char* code, const std::string& reason) {
