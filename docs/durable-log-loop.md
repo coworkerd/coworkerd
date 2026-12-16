@@ -82,6 +82,8 @@ The node stops admitting requests, drains durable processes and stops scheduling
 
 Even a successful local stop does not prove a term released or a node permanently retired. Registered routes require the corresponding durable evidence. On teardown the port removes the listener registration, closes its inbox and mailboxes, and joins the thread.
 
+The owner and partner journals use one ordered file worker. A registration change waits for earlier jobs on that worker, even if a caller has stopped waiting. Shutdown drains the same queue. The disk usage sample covers both journals and the database cache. Only the cache depends on the kernel boot ID. Keep both journals across restarts.
+
 ## 4. Memory and limits
 
 The peer inbox holds up to 32 sessions awaiting the log. The receiver accounts for up to 4,096 pending calls across nodes, with at most 1,024 calls and 8 MiB per sending node. The charges live until completion or cancellation. The log reports outstanding inbound calls as `callsFromPeers` and outgoing records as `recordsToPeers`. Connection and dial counts appear under `durableLog.peerSessions`.
@@ -97,5 +99,9 @@ If the log stops making progress, object questions fail after the larger of one 
 ## 6. Following a write
 
 For a live writer, [WriterFrames](../node/data/writer-frames.c++) pairs the reserved transaction with its delivered WAL frames. The owner records the commit and collects the evidence for confirmation. The process receives a positive result only for a current writer and a confirmed batch. Database size history follows the confirmed position even if the original waiter has timed out.
+
+The [WAL validator](../node/durable-transaction.c++) checks the open ID, complete commit boundaries, frame positions, salts and rolling checksums. After a verified reopen, the next batch must continue the saved checksum chain or start a new WAL generation at frame 1.
+
+In `durableLog.confirm`, `confirmations` counts commits when the log prepares a positive reply. `failures` counts negative replies to delivered batches. A single reply can cover several commits. Socket delivery can still fail after the decision. `durableLog.recovery.recordLimitRefusals` counts incoming batches that exceed the bytes reserved on that open. A proposal rejected before the child commits never sends such a batch.
 
 A later upload makes the commit recoverable from the bucket. On a restart the node selects the eligible history, verifies checksums and positions and reconciles retained records. Request admission, client confirmation and upload coverage are three different observations. Check all three when investigating an apparent loss.

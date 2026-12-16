@@ -326,7 +326,8 @@ every 100 ms. Rotation can wait behind another rotation on the node.
 `rotation.termGraceMs` (5,000 ms by default) gives the child time to exit after `SIGTERM` before `SIGKILL`.
 Reaping, successor startup, and any storage rebuild add to the time before the object answers.
 `durableObjects.confirmTimeoutMs` sets the deadline for pending write confirmations during drain.
-`durableObjects.recoverTimeoutMs` limits how long a request waits for a storage rebuild.
+If another writer still holds the opening, the selected process can return `503 DO_RECOVERING`
+before execution. Retry once the owner has verified the database and installed the new writer.
 The management endpoint `/__coworkerd/rotation` records the `unconfirmed-close` reason and the queue,
 drain, exit, and readiness timing.
 
@@ -410,10 +411,13 @@ While opening the next term, wait for its verified OPEN before assuming it prote
 ### What can be retried
 
 A refusal before commit leaves that transaction unwritten. A confirmation timeout or lost
-reply after commit leaves the caller uncertain. The write may survive takeover. For the
-counter above, retrying `POST` blindly can increment twice. Give each increment an operation
-ID and store the ID, increment and resulting value in the same transaction. On a retry,
-return that stored result.
+reply after commit leaves the caller uncertain. The owner retains the commit and keeps
+trying to replicate it. A timeout alone does not trigger a rebuild. The write may survive
+takeover.
+
+For the counter above, retrying `POST` blindly can increment twice. Give each increment an
+operation ID and store the ID, increment and resulting value in the same transaction.
+On a retry, return that stored result.
 
 Each database confirms independently. A root can commit an order and a facet can fail to
 record the corresponding stock change. Check each outcome before retrying. Put changes
