@@ -311,6 +311,22 @@ test('settle competing proposals before control admission and serve only the sco
       assert.equal(result.status, status, method + ' ' + path + ' ' + (value.code || '') + ' ' + (value.reason || ''));
       return value;
     };
+    // Exercise system tenant protection through the same handlers as other tenants.
+    // The control plane may renew its own registration during these requests.
+    const systemState = () => [...objects].filter(([k]) => /^(tenant-ids|tenants|credentials)\/default(\/|$)/.test(k));
+    const beforeSystem = systemState();
+    const system = await request('GET', 'tenants/default', admin);
+    assert.equal(system.tenant.id, 'default');
+    await request('POST', 'tenants', admin, { id: 'default' }, 400);
+    for (const [method, suffix, body] of [
+      ['PATCH', '', { quotas: { workers: 1 } }], ['DELETE', ''],
+      ['POST', '/credentials', {}], ['POST', '/databases/blocked'], ['DELETE', '/databases/blocked'],
+      ['DELETE', '/workers/app/namespaces/Counter'], ['DELETE', '/workers/app'],
+    ]) {
+      const refused = await request(method, 'tenants/default' + suffix, admin, body, 403);
+      assert.equal(refused.code, 'FORBIDDEN');
+    }
+    assert.deepEqual(systemState(), beforeSystem);
     const own = await request('POST', 'tenants', admin, { id: 'a' });
     assert.equal(own.revision, '1');
     assert.ok(own.change.writer);
