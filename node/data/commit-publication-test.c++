@@ -211,17 +211,24 @@ void jointInventory(kj::WaitScope& wait) {
   enum Case { FIT, PARTIAL, RETAINED, LATE, DEBT };
   for (auto mode: {FIT, PARTIAL, RETAINED, LATE, DEBT}) {
     uint64_t revision = 1;
-    bool fenced = false, stopped = false, drained = false, installed = false;
+    bool installed = false;
+    struct Steps {
+      unsigned stop = 0, settle = 0, drain = 0, empty = 0;
+      bool all(unsigned n) const { return stop == n && settle == n && drain == n && empty == n; }
+    } ownerSteps, partnerSteps;
     bool debt = mode == DEBT;
     auto late = kj::newPromiseAndFulfiller<void>();
     auto scan = kj::newPromiseAndFulfiller<void>();
     auto next = [] { return PublicationPolicy(ltxBlockEncoder({3, 0}, 696)); };
     PublicationPath owners{
       [](PublicationSwitch::Check check) -> kj::Promise<bool> { return check(600, 512, 536, false); },
-      [&] { fenced = true; },
-      [&] { expect(stopped, "owner settled before partner stop"); return kj::READY_NOW; },
-      [&] { drained = true; return kj::READY_NOW; },
-      [&] { return drained; }};
+      [&] { ++ownerSteps.stop; },
+      [&] {
+        expect(partnerSteps.stop == ++ownerSteps.settle, "owner settled before partner stop");
+        return kj::READY_NOW;
+      },
+      [&] { ++ownerSteps.drain; return kj::READY_NOW; },
+      [&] { return ++ownerSteps.empty == ownerSteps.drain; }};
     PublicationPath partners{
       [&](PublicationSwitch::Check check) -> kj::Promise<bool> {
         // The original reservation can exceed the current body size.
@@ -230,22 +237,23 @@ void jointInventory(kj::WaitScope& wait) {
         co_await scan.promise;
         co_return mode != PARTIAL;
       },
-      [&] { stopped = true; },
+      [&] { ++partnerSteps.stop; },
       [&]() -> kj::Promise<void> {
-        if (!drained) co_await late.promise;
+        if (++partnerSteps.settle == 1) co_await late.promise;
       },
-      [] { return kj::READY_NOW; },
-      [&] { return !debt; }};
+      [&] { ++partnerSteps.drain; return kj::READY_NOW; },
+      [&] { ++partnerSteps.empty; return !debt; }};
     NodePublicationSwitch node([&] { return revision; }, std::move(owners), std::move(partners),
         [&](PublicationPolicy, uint64_t limit) { installed = limit == 900; });
     auto change = node.change(next(), 900);
-    expect(!change.poll(wait) && !installed && !fenced, "changed during partner inventory");
+    expect(!change.poll(wait) && !installed && !ownerSteps.stop, "changed during partner inventory");
     expect(kj::runCatchingExceptions([&] { node.change(next(), 900).wait(wait); }) != kj::none,
         "accepted overlapping encoder change");
     if (mode == LATE || mode == DEBT) ++revision;
     scan.fulfiller->fulfill();
     if (mode != FIT) {
-      expect(!change.poll(wait) && fenced && stopped && !drained, "missed joint publication fence");
+      expect(!change.poll(wait) && ownerSteps.stop && partnerSteps.stop && !ownerSteps.drain,
+          "missed joint publication fence");
       late.fulfiller->fulfill();
     }
     if (debt) {
@@ -256,7 +264,9 @@ void jointInventory(kj::WaitScope& wait) {
       change = node.change(next(), 900);
     }
     change.wait(wait);
-    expect(installed && drained == (mode != FIT), "wrong joint publication decision");
+    unsigned expected = mode == FIT ? 0 : mode == DEBT ? 2 : 1;
+    expect(installed && ownerSteps.all(expected) && partnerSteps.all(expected),
+        "wrong joint publication decision");
   }
 }
 

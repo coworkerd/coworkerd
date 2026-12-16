@@ -1589,11 +1589,32 @@ void failedPrune() {
     for (unsigned i: {3, 4, 5}) budget->recover(db, term, i, 10, false);
     dir.steps.clear();
     auto restored = PublicationRanges(dir, db, term).restore();
-    expect(dir.steps.empty() && restored == std::vector{four, five}, "prune lost a durable credit");
+    expect(dir.steps == std::vector{D::DIR_SYNC} && restored == std::vector{four, five},
+        "prune lost a durable credit");
     for (auto& file: restored) budget->covered(file);
     expect(!budget->reserve(tenant, term, 21) && budget->reserve(tenant, term, 20),
         "lost another tenant's headroom");
   }
+}
+
+void visibleIndex() {
+  using D = FaultDirectory;
+  D dir;
+  RecoveryJournal journal(dir, db, term);
+  journal.registered(space);
+  journal.expose(2);
+  dir.fail = D::DIR_SYNC;
+  reject([&] { PublicationRanges(dir, db, term).record(two); });
+  auto restart = [&] { return PublicationRanges(dir, db, term).restore(); };
+  dir.fail = D::DIR_SYNC;
+  reject([&] { (void)restart(); });
+  expect(restart() == std::vector{two}, "restart lost a visible index");
+  dir.fail = D::DIR_SYNC;
+  reject([&] { journal.published({db, {File::SMALL_LOG, 1, 2, term}}); });
+  dir.fail = D::DIR_SYNC;
+  reject([&] { (void)restart(); });
+  expect(dir.listNames().size() == 2, "pruned against unsynced journal");
+  expect(restart().empty() && dir.listNames().size() == 1, "durable journal did not prune");
 }
 
 void visibleJournal(kj::WaitScope& wait) {
@@ -1798,6 +1819,7 @@ int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   failedPrune();
+  visibleIndex();
   visibleJournal(wait);
   individualCredit(wait);
   interruptedCleanup();

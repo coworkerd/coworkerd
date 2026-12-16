@@ -147,6 +147,10 @@ void PublicationRanges::remove() {
 }
 
 std::vector<FileKey> PublicationRanges::restore() {
+  // A previous process can have died between rename and directory
+  // sync, for either the journal or the index. Stabilize both names
+  // before trusting an advance or pruning its only independent proof.
+  directory.sync();
   auto saved = RecoveryJournal(directory, db, term).read();
   try {
     if (saved.settled || !saved.registered || saved.published >= saved.exposed) {
