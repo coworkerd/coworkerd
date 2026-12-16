@@ -5,7 +5,6 @@
 #include "deployment.h"
 #include "membership.h"
 #include "object-store.h"
-#include "peer-journal.h"
 #include "recovery-gate.h"
 #include "root-objects.h"
 #include "tenants.h"
@@ -46,7 +45,6 @@ struct OwnerIndexReply;
 }
 class DurableRootGuard;
 
-class PeerJournalWorker;
 namespace data { struct PartnerQueue; class LocalPartner; class WriterHost; class GrowthAccount; }
 struct TransactionPart {
   uint64_t firstSequence;  // owner sequence of part zero in this source epoch, object and facet
@@ -166,28 +164,6 @@ private:
 std::string nodeDurableUsageKey(const std::string& nodeId);
 
 // ---- The replicator ----
-// What a node asks another for when it rebuilds an object of a shard it took over.
-struct DurableTailAsk {
-  std::string namespaceId, ownerNodeId;
-  uint32_t shard = 0;
-  uint64_t shardEpoch = 0, ownerNodeEpoch = 0, afterSeq = 0;
-  std::string objectId;  // Empty means the legacy shard-wide request.
-  bool acceptMultipart = false;
-};
-struct DurableTailAnswer {
-  std::vector<TransactionRecord> records;
-  uint64_t firstSeq = 0, lastSeq = 0, droppedTo = 0;
-  uint32_t count = 0;
-  bool more = false;
-  std::string refusal;
-  // Local metadata, negotiated by the authenticated CONNECT response, never a wire field.
-  bool ownerConfirmed = false;
-  // The session had failed before this page was asked for. Nothing was sent, and another session can be asked.
-  bool sessionGone = false;
-};
-// What this node holds itself. A page from its disk keeps the reservation of the staging through its consumption.
-struct DurableHeldTail: DurableTailAnswer { std::shared_ptr<void> staging; };
-
 class DurableLog final: private kj::TaskSet::ErrorHandler {
 public:
   // Local record-stream fixture. Network sessions are owned by data::NodeSessions.
@@ -218,12 +194,6 @@ public:
   };
   struct Hooks {
     std::function<kj::Promise<kj::Own<PeerSink>>(std::string nodeId, uint64_t ownerEpoch, uint64_t firstSeq)> openStream;
-    // The shipping startup leaves this empty until recovery and durable
-    // retirement are available. File operations then go through the worker.
-    std::shared_ptr<PeerJournalWorker> peerJournal;
-    // Component fixture for testing append receipts independently of the worker.
-    std::function<kj::Promise<PeerJournalFile::Position>(PeerJournalSource, std::shared_ptr<const std::string>)>
-        appendPeerJournal;
     // Takes the log's lines. Without it they go to the standard output.
     std::function<void(std::string line)> line;
     // The existing channel-loss fixture names one exact process generation.
@@ -409,47 +379,14 @@ public:
   // What the tenant's objects hold in the whole cluster, as the nodes last published it.
   uint64_t tenantBytes(const std::string& tenant) const;
 
-  // ---- As a peer ----
-  // A log stream another node opens here: "" and a stream id, or the refusal.
-  std::string openIncoming(const std::string& nodeId, uint64_t nodeEpoch, const std::string& instance,
-      const std::string& destinationEpoch, uint64_t firstSeq, uint64_t& streamId, bool persistent = false, bool multipart = false);
-  struct AppendResult {
-    uint64_t accepted = 0;
-    std::string refusal;
-  };
-  AppendResult appendIncoming(uint64_t streamId, std::string_view records, bool partial = false);
-  // A piece was refused before it came here: what the pieces before it have begun cannot be completed any more.
-  void incomingGap(uint64_t streamId);
-  kj::Promise<AppendResult> appendPersistentIncoming(
-      uint64_t streamId, std::string_view records, bool partial, uint32_t recordOffset);
+  // The registered receiver waits here after a durable partner append.
   bool peerAckGateClosedForTest() const;
   kj::Promise<void> waitForPeerAckGateForTest();
-  void trimIncoming(uint64_t streamId, uint64_t upTo);
-  void dropIncoming(uint64_t streamId, const std::vector<uint64_t>& sequences);
-  // Only protected sinks on an authenticated peer CONNECT may enter this path.
-  kj::Promise<void> trimPersistentIncoming(uint64_t streamId, uint64_t through);
-  // The reader is used synchronously after validating authority and reserving space.
-  kj::Promise<void> dropPersistentIncoming(uint64_t streamId, size_t positions,
-      kj::FunctionParam<uint64_t(size_t)> readPosition);
-  bool persistentPeerControlsEnabled() const;
-  kj::Promise<DurableHeldTail> readRemoteTail(DurableTailAsk ask);
-  // A node may serialize one disk-backed holder reply into the transport at
-  // a time. The returned reservation is independent of disk read staging.
-  kj::Own<void> tryReservePeerTailReply();
-  // Before a tail is answered, a newer epoch of the shard than this node knows raises the node's floor for the
-  // shard -- only once the object store shows that epoch (an epoch object is created by its owner alone, and only if
-  // absent). Nothing this node holds is dropped; appends of older epochs are refused from then on. A number the store
-  // does not show raises nothing; an older one lowers nothing. In memory only: a restart forgets it.
-  kj::Promise<void> raisePeerFence(DurableTailAsk ask);
   static constexpr uint32_t FULL_RETRY_FIRST_MS = 100, FULL_RETRIES = 5;
   // A check of a shard epoch that failed is read again in the background, OWNER_REREAD_MS doubled each time, at
   // most this many times, while the epoch is still not known.
   static constexpr double OWNER_REREAD_MS = 1000;
   static constexpr uint32_t FENCE_REREADS = 5;
-  bool canAnswerRestoredTail(const DurableTailAsk& ask, const std::string& destinationEpoch,
-      std::string* refusal = nullptr);
-  // Whether the node holds the epoch that a peer addresses, as far as the log knows.
-  bool holdsEpoch(const std::string& epoch) const { return membership.heldEpochs.contains(epoch); }
   void objectFailed(const std::string& namespaceId, const std::string& objectId, uint64_t shardEpoch,
       const std::string& step, const std::string& reason);
 
@@ -467,11 +404,7 @@ private:
   bool namespaceRegistered(const std::string& namespaceId) const;
   // What this node's own objects of the tenant hold.
   uint64_t tenantBytesHere(const std::string& tenant) const;
-  // Only the tests call these two: the end of a stream, and a tail from the buffers alone, without disk I/O.
-  void closeIncoming(uint64_t streamId);
-  DurableTailAnswer tailFor(const DurableTailAsk& ask, bool remote = true);
-  // The floor of one shard raised to `epoch` once the object store shows that epoch (shared with raisePeerFence:
-  // one read at a time per epoch, failures kept and read again in the background). `reason` names what asked.
+  // Recheck an owner epoch after a fenced refusal.
   kj::Promise<void> raiseFloor(std::string namespaceId, uint32_t shard, uint64_t epoch, std::string reason);
 
   // One database of one object as this node's log knows it.
@@ -606,98 +539,6 @@ private:
     struct Retry { uint32_t attempts = 0; bool pending = false; };
     std::map<uint64_t, Retry> fullRetries;
   };
-  // One reservation per holder for peer journal recovery staging. A pipelined
-  // retry may share it across pieces of the same record, within the send window.
-  struct PeerRecoveryStaging { uint64_t retryBytes = 0; };
-  struct PeerTailReplyReservation {};
-  struct JournalRetry {
-    uint64_t sequence, receiverEpoch;
-    PeerJournalDataLocation location;
-  };
-  struct FragmentedJournalRetry {
-    JournalRetry receipt;
-    uint32_t framedLength;
-    uint32_t admittedThrough = 0, verifiedThrough = 0;
-    bool failed = false;
-    std::weak_ptr<PeerRecoveryStaging> staging;
-  };
-  // What this node buffers for one owner it is a peer of.
-  struct PeerBuffer {
-    std::string nodeId, instance;
-    uint64_t nodeEpoch = 0, streamId = 0;
-    uint64_t receiverEpoch = 0;  // Receiver epoch negotiated by the current protected stream.
-    bool multipart = false;
-    std::optional<kj::ForkedPromise<void>> appendTail;
-    // An uncompleted retry is compared at admission so pipelined calls can
-    // release their payloads before the ordered completion runs.
-    struct HeldRetry { uint64_t sequence; size_t nextOffset; };
-    struct HeldMatch { uint64_t sequence; bool diskOnly; uint32_t declaredRecordBytes = 0; };
-    std::optional<HeldRetry> heldRetry;
-    std::shared_ptr<FragmentedJournalRetry> fragmentedJournalRetry;
-    bool needsAppendStart = false;
-    std::optional<HeldMatch> matchHeldAppend(std::string_view chunk, bool partial, uint32_t recordOffset);
-    uint64_t acceptedSeq = 0, droppedTo = 0, bytes = 0, records = 0, refusedRecords = 0;
-    double openedAtMs = 0, lastAppendMs = 0;
-    std::string fragment;                  // the pieces of a record whose last call has not come yet
-    // An empty payload with a journal receipt denotes a disk-only record.
-    std::map<uint64_t, std::string> held;  // nodeSeq -> the encoded record
-    struct HeldPosition {
-      LogRecord record;  // validated metadata without frame/header bytes
-      uint64_t receiverEpoch;  // epoch in the append receipt, zero for legacy RAM admission
-      std::optional<TransactionPart> part;
-      std::optional<PeerJournalDataLocation> journalLocation;
-      std::vector<uint32_t> retryChunkChecksums;
-      uint32_t encodedLength;
-      uint64_t indexCharge;
-    };
-    std::map<uint64_t, HeldPosition> positions;
-    // Appended records awaiting a successful credit check. Keep their bytes
-    // for exact retry matching and leave them out of the live recovery tail.
-    std::set<uint64_t> uncredited;
-    std::map<std::string, std::set<uint64_t>, std::less<>> byObject;
-    uint64_t forgetPosition(uint64_t sequence);
-    std::set<uint64_t> isolated;          // a late append cannot undo DROP on a replacement stream
-    // Records refused as fenced that no drop or trim has covered. The sequence answered stays below the lowest of
-    // them, so no later record makes the refused one count as held at an owner that reads the answers cumulatively
-    // (an older implementation). Only the fence holds answers back: a full buffer does not, or one refusal would stall
-    // every later record of the stream until the owner gives the refused one up.
-    std::set<uint64_t> fencedSeqs;
-    size_t pendingControls = 0;
-    bool controlFailed = false;
-    bool controlBlocksCredit() const { return pendingControls != 0 || controlFailed; }
-    bool holdsFramed(std::string_view framed) const;
-    uint64_t answeredSeq() const {
-      if (controlBlocksCredit()) return 0;
-      return fencedSeqs.empty() ? acceptedSeq : std::min(acceptedSeq, *fencedSeqs.begin() - 1);
-    }
-  };
-
-  bool incomingRoom(uint64_t bytes) const;
-  void clearIncomingFragment(PeerBuffer& buffer);
-  AppendResult prepareIncoming(PeerBuffer& buffer, std::string_view& bytes, bool partial, std::string& reassembled);
-  bool holdIncoming(PeerBuffer& buffer, LogRecord&& record, const std::string& encoded,
-      uint64_t receiptEpoch = 0, std::optional<TransactionPart> part = std::nullopt,
-      std::optional<PeerJournalDataLocation> journalLocation = std::nullopt,
-      std::vector<uint32_t> retryChunkChecksums = {}, uint64_t indexCharge = 0);
-  uint64_t peerJournalIndexLimit() const;
-  static uint64_t peerJournalRecordCharge(const LogRecord& record, size_t retryChecksumCapacity);
-  PeerBuffer* currentPersistentIncoming(uint64_t streamId);
-  bool persistentControlOwner(const PeerBuffer& buffer) const;
-  kj::Promise<void> controlPersistentIncoming(uint64_t streamId, size_t positions,
-      bool fenceOnRefusal,
-      kj::FunctionParam<PeerJournalControl::Operation(const PeerBuffer&)> materialize);
-  std::string persistentRecordRefusal(PeerBuffer& buffer, const LogRecord& record);
-  AppendResult creditPersistentRecord(PeerBuffer& buffer, uint64_t sequence, bool partial);
-  kj::Promise<AppendResult> appendPersistentRecord(
-      uint64_t streamId, std::string bytes, bool partial, uint32_t recordOffset,
-      std::chrono::steady_clock::time_point admittedAt);
-  static bool holdsJournalReceipt(const PeerBuffer& buffer, const JournalRetry& retry);
-  kj::Promise<AppendResult> retryPersistentJournal(uint64_t streamId, JournalRetry retry, std::string encoded);
-  std::string admitFragmentedJournalRetry(PeerBuffer& buffer, FragmentedJournalRetry& retry, uint32_t recordOffset,
-      size_t bytes, bool partial, std::shared_ptr<PeerRecoveryStaging>& staging, uint32_t& checksum);
-  kj::Promise<AppendResult> retryPersistentJournalPiece(uint64_t streamId, std::shared_ptr<FragmentedJournalRetry> retry,
-      uint32_t recordOffset, uint32_t endOffset, uint32_t checksum, std::string encoded);
-
   void taskFailed(kj::Exception&& error) override;
   void recordConfirmations(uint64_t commits, double elapsedMs);
   void log(const std::string& event, const std::string& fields) const;
@@ -771,10 +612,6 @@ private:
   kj::Promise<void> prepareWriterImage(std::shared_ptr<const data::WriterOpening> opening,
       std::weak_ptr<const data::IdleClose> idle = {});
   friend struct DurableLogChannelTest;
-  friend struct DurableTailTest;
-  friend void runPeerJournalCreditTests();
-  friend void runPeerJournalReceiverEpochTests();
-  friend void runProtectedPeerControlTests();
   kj::Promise<void> readChannel(Channel& channel);
   void closeChannel(const std::string& processId);
   void channelRequestEnded(const std::string& processId);
@@ -808,40 +645,6 @@ private:
     // Checksums of payload bytes covered by each framed RPC chunk.
     std::vector<uint32_t> chunks;
   };
-  struct OwnerTailRead {
-    std::tuple<uint64_t, uint64_t, uint64_t> position;  // node epoch, sequence, shard epoch
-    std::tuple<uint64_t, uint64_t, ObjectState> owner;  // live shard epoch, ownership loss generation, state
-    size_t slot;
-    OwnerWalPart part;
-  };
-  struct PeerTailRead {
-    std::tuple<uint64_t, uint64_t, uint64_t> position;
-    PeerJournalSource source;
-    PeerJournalDataLocation location;
-    uint64_t stream, liveReceiverEpoch;
-    uint32_t size, shard, facet;
-    uint64_t dataEpoch, txn;
-    LogRecordKind kind;
-    std::string objectName;
-    std::optional<TransactionPart> part;
-    size_t slot;
-    bool operator==(const PeerTailRead&) const = default;
-  };
-  struct TailDiskPage {
-    std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-    std::shared_ptr<PeerRecoveryStaging> holderPermit;
-    std::vector<OwnerTailRead> reads;
-    std::vector<TransactionRecord> loaded;
-    std::vector<PeerTailRead> peerReads;
-    std::vector<TransactionRecord> peerLoaded;
-    bool revalidated = false;
-  };
-  DurableTailAnswer tailForPage(const DurableTailAsk& ask, bool remote, size_t pageBytes,
-      TailDiskPage* disk = nullptr);
-  kj::Promise<DurableHeldTail> readRemoteTailPage(DurableTailAsk ask, size_t pageBytes);
-  kj::Promise<DurableHeldTail> readTailPage(DurableTailAsk ask, bool remote, size_t pageBytes);
-  kj::Promise<DurableHeldTail> readSelectedTailPage(DurableTailAsk ask, bool remote, size_t pageBytes, TailDiskPage disk);
-  kj::Promise<TransactionRecord> pageOwnerTailRecord(OwnerTailRead read);
   void noteOwnerWalRead(size_t bytes);
   static OwnerWalPart locateOwnerWalPart(TransactionPart part, uint64_t offset, uint64_t device, uint64_t inode,
       std::string_view bytes);
@@ -893,7 +696,7 @@ private:
   kj::Promise<void> openPeer(std::string nodeId);
   void retryRefused(const std::string& nodeId, uint64_t session, uint64_t sequence);
   // One read of a shard epoch's object at a time for each (namespace, shard, epoch); a failure is kept for
-  // OWNER_REREAD_MS (the tail is answered at once meanwhile) and read once more in the background.
+  // OWNER_REREAD_MS and retried in the background.
   struct FenceCheck {
     kj::ForkedPromise<void> done;
     kj::TimePoint at;
@@ -992,7 +795,6 @@ private:
   std::map<uint64_t, std::shared_ptr<const std::string>> records;
   std::map<std::pair<uint64_t, uint64_t>, OwnerWalPart> ownerWalParts;
   uint64_t ownerWalReads = 0, ownerWalReadBytes = 0, largestOwnerWalRead = 0;
-  std::function<void()> ownerTailReadHookForTest;
   std::map<uint64_t, LogRecord> parsed;
   // Sequences in `parsed`, ordered within the logical object (including its facets).
   std::map<std::string, std::set<uint64_t>, std::less<>> unsealedByObject;
@@ -1026,21 +828,9 @@ private:
     std::set<std::pair<std::string, uint64_t>> startupUnsealed;
     // Publication is tracked per shard, independently of the current batch.
     std::map<std::pair<std::string, uint32_t>, uint64_t> unpublishedShards;
-    // The same count per object (a record's objectName: namespace/object id), for tail requests naming it,
-    // and per shard the part of unpublishedShards that these per-object counts account for (always all of it in a
-    // running node; a request naming an object is answered for the shard when it is not).
-    std::map<std::string, uint64_t> unpublishedObjects;
-    std::map<std::pair<std::string, uint32_t>, uint64_t> unpublishedTracked;
   };
   std::map<uint64_t, PredecessorLog> predecessorLogs;
   void noteEarlierUnpublished(PredecessorLog& info, const LogRecord& record);
-  // Whether a restored epoch still holds a record of one object that no manifest names: its count, its indexed
-  // records and its excluded ones (any of them is enough).
-  bool restoredObjectPending(const PredecessorLog& info, uint64_t epoch, const std::string& objectName) const;
-  std::map<std::string, std::pair<uint64_t, uint32_t>> fencedTailReadAttempts;
-  // Tests only: deliberately wrong per-object tail decisions, for the negative controls.
-  enum class RestoredTailControl : uint8_t { NONE, SHARD_ONLY };
-  RestoredTailControl restoredTailControlForTest = RestoredTailControl::NONE;
   std::set<std::string> carriedRecoveryObjects;
 
   // For what may be given back after the log has gone: null from then on.
@@ -1049,9 +839,7 @@ private:
   // A complete remote owner proof freezes every earlier ownership in this
   // process. Keep the boundary even when no object of an epoch is resident.
   std::map<std::pair<std::string, uint32_t>, uint64_t> ownerFenceThrough;
-  // Not forgotten when the node's map of the shards drops an entry: what this log refuses as a peer, after it has given
-  // a newer owner the tail, may rest on it (raiseFloor). It has one entry for each shard at most, and those of a
-  // namespace go with it (forgetNamespaces).
+  // Retain the highest observed epoch per shard until the namespace goes away.
   std::map<std::pair<std::string, uint32_t>, uint64_t> learnedShardEpochs;
   // For a shard that this node holds: the epoch at which it took it, and what it read of the one before.
   struct PredecessorEpoch {
@@ -1078,8 +866,6 @@ private:
   uint64_t threadedHomeOpenSamples = 0, threadedHomeOpenMaxNs = 0;
   uint64_t threadedHomeCheckpointSamples = 0, threadedHomeCheckpointMaxNs = 0;
   uint64_t threadedHomeCheckpointMaxWalBytes = 0;
-  // Disk-backed inbound RPC replies stage at most one page on this node.
-  RecoveryGate ownerTailPages{timer, 1};
   // What each node published of its tenants' Durable Object bytes, and what this node published last.
   std::map<std::string, std::map<std::string, uint64_t>> publishedBytes;  // nodeId -> tenant -> bytes
   double lastUsagePublishMs = 0, lastUsageReadMs = 0;
@@ -1089,15 +875,6 @@ private:
   uint64_t nextPeerSession = 0;
   bool stopped = false;
   std::map<uint64_t, InFlight> inFlight;         // nodeSeq -> what waits for its peers
-  uint64_t nextStreamId = 0, incomingBytes = 0, pendingPeerAppendBytes = 0;
-  uint64_t peerJournalIndexBytes = 0;  // Protected record reservations and retained index entries.
-  std::weak_ptr<PeerRecoveryStaging> peerRecoveryStaging;
-  std::weak_ptr<PeerTailReplyReservation> peerTailReply;
-  static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS = 4096;
-  static constexpr size_t MAX_PENDING_PEER_APPEND_CALLS_PER_OWNER = MAX_PENDING_PEER_APPEND_CALLS / 4;
-  size_t pendingPeerAppendCalls = 0;
-  std::map<std::string, size_t, std::less<>> pendingPeerAppendCallsByOwner;
-  std::map<uint64_t, PeerBuffer> incoming;       // streamId -> what this node buffers as a peer
   std::set<std::string> pendingRebuildFiles;
 
   // Counters for the state endpoint.
@@ -1107,10 +884,8 @@ private:
   uint64_t recordsTaken = 0, framesTaken = 0, bytesTaken = 0, overLimitAnswers = 0;
   uint64_t leaseRefusals = 0, leaseWaits = 0, leaseLosses = 0;
   uint64_t restoredUnaccountedRecords = 0, restoredUnaccountedBytes = 0;
-  uint64_t restoredEmptyAnswers = 0, restoredLogUnavailableAnswers = 0;
-  uint64_t restoredObjectAnswers = 0;
   uint64_t objectFailures = 0;
-  uint64_t tailAnswers = 0, fencedRecords = 0, bufferRefusals = 0, recordLimitRefusals = 0;
+  uint64_t fencedRecords = 0, recordLimitRefusals = 0;
   uint64_t peerFenceChecks = 0, peerFenceRaises = 0, peerFenceUnverified = 0, fullRetriesSent = 0;
   uint64_t fencedShardChecks = 0, fencedShardsLost = 0;
   uint64_t walCutBacks = 0, walCutBackFailures = 0, positionMismatches = 0, diskUsedBytes = 0;

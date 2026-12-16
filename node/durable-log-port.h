@@ -4,7 +4,6 @@
 #include "data/owner-transfer.h"
 #include "durable-log.h"
 #include "durable-log-peers.h"
-#include "durable-tail-rpc.h"
 #include "loop-lines.h"
 #include "loop-mailbox.h"
 
@@ -24,14 +23,9 @@ template <> inline constexpr bool crossesLoops<MemberTable> = plainStruct<Member
 template <> inline constexpr bool crossesLoops<data::SessionStart> = plainStruct<data::SessionStart>;
 template <> inline constexpr bool crossesLoops<data::SessionEvent> = plainStruct<data::SessionEvent>;
 template <> inline constexpr bool crossesLoops<data::PeerTable> = plainStruct<data::PeerTable>;
-template <> inline constexpr bool crossesLoops<DurableTailAsk> = plainStruct<DurableTailAsk>;
-template <> inline constexpr bool crossesLoops<DurableTailAnswer> = plainStruct<DurableTailAnswer>;
-template <> inline constexpr bool crossesLoops<DurableTailRecords> = plainStruct<DurableTailRecords>;
 template <> inline constexpr bool crossesLoops<DurableLog::Catalog> = plainStruct<DurableLog::Catalog>;
 template <> inline constexpr bool crossesLoops<DurableLog::ObjectIdentity> = plainStruct<DurableLog::ObjectIdentity>;
 template <> inline constexpr bool crossesLoops<DurableLog::ObjectReady> = plainStruct<DurableLog::ObjectReady>;
-template <> inline constexpr bool crossesLoops<DurableLog::AppendResult> = plainStruct<DurableLog::AppendResult>;
-template <> inline constexpr bool crossesLoops<DurableLog::PeerSink::Accepted> = plainStruct<DurableLog::PeerSink::Accepted>;
 // Of the log it has the pointer alone: only the control loop reads and writes what it points to, and any thread may
 // drop it.
 template <> inline constexpr bool crossesLoops<DurableLog::SocketOpenAuthority> = plainStruct<DurableLog::SocketOpenAuthority>;

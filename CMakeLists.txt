@@ -151,9 +151,6 @@ add_library(coworkerd-node OBJECT
   node/durable-log.c++
   node/durable-log-peers.c++
   node/durable-log-port.c++
-  node/durable-tail-rpc.c++
-  node/peer-journal.c++
-  node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/alarm-schedule.c++
@@ -229,25 +226,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # A component test against the actual durable log and reader, without running a cluster.
-capnp_generate_cpp(DURABLE_TAIL_TEST_SOURCES DURABLE_TAIL_TEST_HEADERS
-  "${CMAKE_CURRENT_SOURCE_DIR}/common/schema/durable-tail-legacy-test.capnp")
 add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
   node/durable-channel-test.c++
-  node/durable-tail-test.c++
   node/durable-transaction-test.c++
-  node/peer-journal-test.c++
   node/forwarding-loop.c++
   node/native-execution-transport.c++
   node/tenants.c++
-  ${DURABLE_TAIL_TEST_SOURCES}
-  ${DURABLE_TAIL_TEST_HEADERS}
   node/memory-watermark.c++
   node/durable-log.c++
   node/durable-log-peers.c++
   node/durable-log-port.c++
-  node/durable-tail-rpc.c++
-  node/peer-journal.c++
-  node/peer-journal-worker.c++
   node/alarm-publication.c++
   node/alarm-discovery.c++
   node/alarm-schedule.c++
@@ -260,9 +248,7 @@ add_executable(coworkerd-durable-channel-test EXCLUDE_FROM_ALL
 target_include_directories(coworkerd-durable-channel-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/node")
 target_link_libraries(coworkerd-durable-channel-test PRIVATE common kj-tls-local)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  target_link_options(coworkerd-durable-channel-test PRIVATE
-    "LINKER:--wrap=fsync" "LINKER:--wrap=fdatasync" "LINKER:--wrap=close" "LINKER:--wrap=writev"
-    "LINKER:--wrap=pread" "LINKER:--wrap=recv")
+  target_link_options(coworkerd-durable-channel-test PRIVATE "LINKER:--wrap=recv")
 endif()
 
 # This gate runs the already built unit/component tests without starting a cluster.
@@ -382,20 +368,7 @@ add_test(NAME durable-log-short-silences COMMAND coworkerd-durable-channel-test 
 add_test(NAME durable-log-stands-still COMMAND coworkerd-durable-channel-test log-stands-still)
 add_test(NAME durable-log-loop-trace COMMAND coworkerd-durable-channel-test log-loop-trace)
 add_test(NAME durable-index COMMAND coworkerd-durable-channel-test index)
-add_test(NAME durable-tail-equivalence COMMAND coworkerd-durable-channel-test tail)
-add_test(NAME durable-tail-negative-controls COMMAND coworkerd-durable-channel-test tail-negative)
-add_test(NAME durable-peer-journal COMMAND coworkerd-durable-channel-test peer-journal)
-add_test(NAME durable-peer-journal-controls COMMAND coworkerd-durable-channel-test peer-journal-controls)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  add_test(NAME durable-peer-journal-worker COMMAND coworkerd-durable-channel-test peer-journal-worker)
-  add_test(NAME durable-peer-journal-credit COMMAND coworkerd-durable-channel-test peer-journal-credit)
-  add_test(NAME durable-peer-journal-epoch COMMAND coworkerd-durable-channel-test peer-journal-epoch)
-  add_test(NAME durable-protected-peer-controls COMMAND coworkerd-durable-channel-test protected-peer-controls)
-endif()
-add_test(NAME durable-persistent-peer-append COMMAND coworkerd-durable-channel-test persistent-peer-append)
 add_test(NAME durable-peer-connect-capabilities COMMAND coworkerd-durable-channel-test peer-connect-capabilities)
-add_test(NAME durable-persistent-peer-multipart-ingress COMMAND coworkerd-durable-channel-test persistent-peer-multipart-ingress)
-add_test(NAME durable-persistent-peer-append-queue-limit COMMAND coworkerd-durable-channel-test persistent-peer-append-queue-limit)
 add_test(NAME durable-recovery-transaction-exclusion COMMAND coworkerd-durable-channel-test recovery-transaction-exclusion)
 add_test(NAME durable-transaction-boundaries COMMAND coworkerd-durable-channel-test transaction-boundaries)
 foreach(case 4 12 rotation append-failure)
@@ -403,22 +376,14 @@ foreach(case 4 12 rotation append-failure)
 endforeach()
 add_test(NAME durable-peer-multipart-confirmation COMMAND coworkerd-durable-channel-test peer-multipart-confirmation)
 add_test(NAME durable-peer-multipart-confirmation-identity COMMAND coworkerd-durable-channel-test peer-multipart-confirmation-identity)
-add_test(NAME durable-restored-tail COMMAND coworkerd-durable-channel-test restored-tail)
-add_test(NAME durable-restored-tail-negative-controls COMMAND coworkerd-durable-channel-test restored-tail-negative)
 # Freed memory is overwritten, so that a load touching its destroyed cache fails this test instead of passing by luck.
 add_test(NAME durable-lease-tracker COMMAND coworkerd-durable-channel-test lease-tracker)
 foreach(case held expired stale-timer slow-flush closed-elsewhere stopped rotate completion-error wait wait-expired old-epoch
     not-held)
   add_test(NAME durable-lease-${case} COMMAND coworkerd-durable-channel-test lease-confirm ${case})
 endforeach()
-foreach(case raise unverified old-ask coalesce outage)
-  add_test(NAME durable-peer-fence-${case} COMMAND coworkerd-durable-channel-test peer-fence ${case})
-endforeach()
-foreach(case fenced full full-resend resend-held)
-  add_test(NAME durable-refused-peer-${case} COMMAND coworkerd-durable-channel-test refused-peer ${case})
-endforeach()
 foreach(case fenced full cut-short limit corrupt fenced-reconnect full-reconnect cut-short-reconnect limit-reconnect
-    corrupt-reconnect chunk pair-full pair-fenced fenced-drop fenced-unshown full-keeps fenced-drop-resend fenced-known
+    corrupt-reconnect chunk fenced-drop fenced-unshown full-keeps fenced-drop-resend fenced-known
     reacquired unreachable late-receipt)
   add_test(NAME durable-refused-owner-${case} COMMAND coworkerd-durable-channel-test refused-owner ${case})
 endforeach()
