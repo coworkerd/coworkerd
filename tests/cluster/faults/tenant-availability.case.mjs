@@ -52,6 +52,8 @@ async function deploy(cluster, tenant, worker, source) {
   const manifest = {
     workers: [{ workerId: worker, activeVersion: 'v1', versions: [{
       versionId: 'v1', format: 'v2', mainModule: 'index.js', compatibilityDate: '2026-10-01', contentHash: hash(pkg),
+      // Both callers need one outbound policy invocation even when the node default changes.
+      ...(worker === 'caller' && { limits: { subrequests: 1 } }),
     }] }],
     routes: [{ host: '*', pathPrefix: '/' + workerId, workerId: worker }],
   };
