@@ -102,6 +102,10 @@ struct Catalog final: catalog::TenantAccess {
   }
   catalog::Tenant loaded = load(scope, "blue"), other;
   unsigned otherPins = 0;
+  void replace(catalog::Tenant next) {
+    loaded = std::move(next);
+    notifyReplacement(loaded->manifest);
+  }
   kj::Promise<catalog::Lookup> byId(std::string id) override {
     if (other && id == other->manifest.tenantId) return catalog::Lookup{other};
     KJ_REQUIRE(id == "blue");
@@ -173,7 +177,8 @@ void restoreAdmission(kj::WaitScope& wait) {
   unsigned sent = 0;
   auto send = [&]() -> kj::Promise<bool> { ++sent; co_return true; };
   KJ_REQUIRE(tenants.pins == 1 && grant->shard().number == shardOf(state::databaseRootId(id), 1024));
-  KJ_REQUIRE(grant->create(send).wait(wait));
+  tenants.replace(std::make_shared<catalog::LoadedTenant>(*ticket));
+  KJ_REQUIRE(!tenants.isCurrent(ticket) && grant->current() && grant->create(send).wait(wait));
   auto& target = live.manifest.databases.at("copy");
   target.status = "active";
   target.restoreReceipt = std::exchange(target.restore, {});
@@ -181,8 +186,10 @@ void restoreAdmission(kj::WaitScope& wait) {
   KJ_REQUIRE(!grant->create(send).wait(wait) && sent == 1);
   auto active = std::make_shared<catalog::LoadedTenant>();
   active->manifest = live.manifest;
-  tenants.loaded = active;
+  tenants.replace(active);
   KJ_REQUIRE(!grant->current() && grant->activated({active, reader.record, {}, "copy", {}}));
+  tenants.replace(ticket);
+  KJ_REQUIRE(!grant->current(), "a stale replacement restored a withdrawn grant");
   grant.reset();
   KJ_REQUIRE(!tenants.pins);
 }

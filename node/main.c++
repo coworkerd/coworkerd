@@ -9305,21 +9305,36 @@ public:
   static constexpr double DURABLE_WAIT_MS = 5000;
   DurableDispatch(ServerCore& server, PeerForwarder& peerForwarder, coworkerd::DurableShards& shards,
       coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
-      const kj::HttpHeaderTable& headerTable, kj::Timer& timer, coworkerd::catalog::NamespaceDispatch* namespaces,
-      coworkerd::catalog::CatalogSource* restoreSource, std::filesystem::path restoreScratch)
+      const kj::HttpHeaderTable& headerTable, kj::Timer& timer,
+      coworkerd::catalog::LiveCatalog<coworkerd::ObjectStore>* catalog, std::filesystem::path restoreScratch)
       : server(server), peerForwarder(peerForwarder), shards(shards), logPort(logPort),
-        alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer), namespaces(namespaces),
-        restoreSource(restoreSource), restoreScratch(std::move(restoreScratch)) {}
+        alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer),
+        namespaces(catalog ? &catalog->dispatch() : nullptr), catalog(catalog),
+        restoreScratch(std::move(restoreScratch)) {}
 
   // A disconnected peer may have left a conditional upload in flight.
   // The owner keeps it and the destination exclusion until settlement.
   kj::Promise<std::optional<int64_t>> copyDatabase(std::string tenant, std::string name,
       std::string id, std::string operation) {
-    KJ_REQUIRE(namespaces && restoreSource);
-    auto copy = shards.restoreDatabase(*restoreSource, restorePool(), std::move(tenant),
+    KJ_REQUIRE(catalog);
+    auto& source = catalog->restoreSource();
+    // The preview may have loaded the tenant before the reservation
+    // was published. Bring that resident through normal catalog admission
+    // to at least the published revision. The owner verifies the full
+    // reservation again at the term and publication boundaries.
+    {
+      auto latest = co_await source.read(tenant);
+      KJ_REQUIRE(latest.has_value() && latest->tenantId == tenant && latest->status == "active",
+          "restore tenant unavailable");
+      auto loaded = co_await catalog->restoreBase(tenant, latest->revision);
+      auto ticket = std::get_if<coworkerd::catalog::Tenant>(&loaded);
+      KJ_REQUIRE(ticket && *ticket && (*ticket)->manifest.revision >= latest->revision &&
+          catalog->tenants().isCurrent(*ticket), "restore revision unavailable");
+    }
+    auto copy = shards.restoreDatabase(source, restorePool(), std::move(tenant),
         std::move(name), std::move(id), std::move(operation)).fork();
     restoreJobs.add(copy.addBranch().ignoreResult());
-    return copy.addBranch();
+    co_return co_await copy.addBranch();
   }
 
   // A preview and a subsequent copy use the same D1 retention policy
@@ -9994,7 +10009,7 @@ private:
   const kj::HttpHeaderTable& headerTable;
   kj::Timer& timer;
   coworkerd::catalog::NamespaceDispatch* namespaces;
-  coworkerd::catalog::CatalogSource* restoreSource;
+  coworkerd::catalog::LiveCatalog<coworkerd::ObjectStore>* catalog;
   std::filesystem::path restoreScratch;
   std::optional<coworkerd::data::RestoreWorkers> restoreWorkers;
   struct RestoreErrors final: kj::TaskSet::ErrorHandler {
@@ -15804,8 +15819,7 @@ int run(Launch launch) {
     }
   });
   DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable,
-      timer, deployment ? &deployment->catalog().dispatch() : nullptr,
-      deployment ? &deployment->catalog().restoreSource() : nullptr, stackDirectory);
+      timer, deployment ? &deployment->catalog() : nullptr, stackDirectory);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   BindingDispatch::LocalOpen socketOpen;
