@@ -185,6 +185,10 @@ test('outbound tenant records persist, validate and expose only authorized confi
   assert.deepEqual(writes, []);
   const query = await request('tenants/default/databases/blocked/query', 'POST', { sql: 'SELECT 1' });
   assert.equal(query.status, 404, 'a database query does not edit the manifest');
+  const progress = 'tenants/default/database-restores/';
+  assert.deepEqual(ok(await request(progress + 'Restore-00000001')), { known: false });
+  assert.equal((await request(progress + 'bad')).status, 400);
+  assert.equal((await request(progress + 'Restore-00000001', 'POST', {})).status, 405);
   assert.deepEqual(ok(await request('tenants/default')).tenant, before.tenant);
   const alias = ok(await request('tenants', 'POST', { id: 'east', name: 'east' })).tenant;
   assert.equal(alias.name, 'east');

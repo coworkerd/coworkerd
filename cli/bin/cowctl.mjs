@@ -828,15 +828,22 @@ async function d1TimeTravel(args) {
   console.error(`operation id: ${saved.operationId}`);
   const started = Date.now(), limit = Number(options["timeout-ms"] ?? 600000);
   if (!Number.isSafeInteger(limit) || limit < 1) throw usage("--timeout-ms must be a positive integer");
-  const submit = async () => (await call(config, "POST", `${path}/restore`, { body: JSON.stringify({ name: options.to, bookmark: saved.point.bookmark, operationId: saved.operationId }), headers: { "content-type": "application/json" } })).json;
-  let answer = await submit();
-  while (answer.phase !== "completed") {
+  let answer = (await call(config, "POST", `${path}/restore`, { body: JSON.stringify({ name: options.to, bookmark: saved.point.bookmark, operationId: saved.operationId }), headers: { "content-type": "application/json" } })).json;
+  const destination = answer.namespaceId;
+  for (;;) {
     if (answer.phase === "failed") throw new Failure(`restore failed: ${answer.node?.errorCode ?? "RESTORE_FAILED"}: ${answer.node?.error ?? "unknown reason"}`);
+    // A released operation id can belong to a different destination now.
+    if (answer.known !== true || answer.operationId !== saved.operationId || answer.database !== options.to ||
+        !/^[0-9a-f]{64}$/.test(destination) || answer.namespaceId !== destination ||
+        answer.point?.bookmark !== saved.point.bookmark || answer.point?.revision !== saved.point.revision)
+      throw new Failure("restore no longer matches the requested database and bookmark");
+    if (answer.phase === "completed") break;
     if (Date.now() - started >= limit) throw new Failure(`restore is still pending; rerun this command (operation ${saved.operationId})`);
     await new Promise(done => setTimeout(done, 200));
     answer = (await call(config, "GET", `${tenantPath(tenant)}/database-restores/${saved.operationId}`)).json;
-    if (answer.known === false) answer = await submit();
   }
+  // Only the source preview carries the source file's time.
+  answer.point = saved.point;
   answer.elapsedSeconds = Number(((Date.now() - started) / 1000).toFixed(3));
   if (options.json) show(answer);
   else console.log(`database ${tenant}/${answer.database}: restored revision ${answer.point.revision}, ${new Date(Number(answer.point.writtenAtUnixMs)).toISOString()}, ${answer.elapsedSeconds}s`);

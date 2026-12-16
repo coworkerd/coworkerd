@@ -581,6 +581,11 @@ private:
       if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
       co_return co_await usage(caller, tenant, query, response);
     }
+    if (area == "database-restores" && n == 5) {
+      if (!is(kj::HttpMethod::GET)) co_return co_await methodNotAllowed(response, "GET");
+      co_return co_await send(response, co_await coworkerd::control::readRestoreProgress(
+          writer, caller, tenant, segments[4]));
+    }
     if (area == "databases" && n == 6 && segments[5] == "query") {
       if (!is(kj::HttpMethod::POST)) co_return co_await methodNotAllowed(response, "POST");
       auto target = co_await coworkerd::control::readTenantNamespaces(writer, caller, tenant, std::nullopt, segments[4]);
@@ -683,7 +688,7 @@ private:
       if (auto it = query.find("activate"); it != query.end()) activate = it->second;
       co_return co_await send(response, co_await upload(caller, tenant, segments[4], segments[6], activate, body));
     }
-    if (area == "workers" || area == "databases" || area == "database-restores")
+    if (area == "workers" || area == "databases")
       co_return co_await unavailable(response);
     co_return co_await fail(response, 404, "NOT_FOUND", "no such endpoint");
   }

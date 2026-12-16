@@ -124,6 +124,44 @@ test('cowctl status and node list print summary ages and last known fields when 
   assert.match(nodeOut, /node-3\s+active\s+unreachable at 10\.0\.0\.3:8934: node summary is missing/);
 });
 
+test('restore follows the same destination and retains the confirmed source time', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'cowctl-restore-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const operationId = 'Restore-00000001';
+  const point = { bookmark: 'source-bookmark', revision: '12' };
+  const preview = { ...point, writtenAtUnixMs: '1730000000000' };
+  const started = { known: true, operationId, namespaceId: 'a'.repeat(64), database: 'copy', phase: 'started', point };
+  const completed = { ...started, phase: 'completed', revision: '30', change: { writer: 'd'.repeat(16), sequence: '8' } };
+  let progress = completed;
+  let posts = 0;
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url.endsWith('/info?bookmark=source-bookmark')) return res.end(JSON.stringify({ point: preview }));
+    if (req.method === 'POST' && req.url.endsWith('/time-travel/restore')) {
+      ++posts;
+      return res.end(JSON.stringify(started));
+    }
+    assert.equal(req.url, '/v1/tenants/customer/database-restores/' + operationId);
+    res.end(JSON.stringify(progress));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const controlPlane = `http://127.0.0.1:${server.address().port}`;
+  await writeFile(join(cwd, 'cowctl.json'), JSON.stringify({ controlPlane, tenant: 'customer' }));
+  const restore = () => exec(process.execPath, [cowctl, 'd1', 'time-travel', 'restore', 'books',
+    '--to', 'copy', '--yes', '--json', '--operation-id', operationId, '--bookmark', point.bookmark],
+  { cwd, env: { ...process.env, HOME: cwd, COWCTL_TOKEN: 'fixture' }, timeout: 10000 });
+  const answer = JSON.parse((await restore()).stdout);
+  assert.deepEqual(answer.point, preview);
+  assert.deepEqual(answer.change, completed.change);
+  progress = { ...completed, namespaceId: 'b'.repeat(64) };
+  await assert.rejects(restore(), /restore no longer matches/);
+  progress = { known: false };
+  await assert.rejects(restore(), /restore no longer matches/);
+  assert.equal(posts, 3, 'a released reservation must not trigger another POST');
+});
+
 test('a deployment wait observes one tenant and one exact writer position', async t => {
   const cwd = await mkdtemp(join(tmpdir(), 'cowctl-wait-'));
   const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };

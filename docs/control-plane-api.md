@@ -567,41 +567,28 @@ A SQL statement error is a D1 `{success:false,error}` answer, not necessarily an
 
 ## Database time travel
 
-All operations use the existing tenant authorization. The source must be an active database of the path's tenant.
+These operations use tenant authorization. A new restore requires an active source database.
+The [restore rules](bucket-format.md#9-namespaces) bind each operation to one destination in the tenant manifest.
+See [retained restore points](durable-data-format.md#10-deleting-namespaces-retention-restore-to-a-point-in-time)
+for timestamp selection and checksum verification.
 
 - `GET /v1/tenants/{tenant}/databases/{database}/time-travel/info[?timestamp=<Unix-ms>|bookmark=<opaque-token>]`
-  returns `{database,point:{revision,writtenAtUnixMs,bookmark}}`; numbers in `point` are decimal strings.
-  Without a selector, `point` is the latest published revision. Timestamp resolution uses exact revision GETs, no listing.
-  Each lookup has at most 128 history GETs (256 HTTP attempts including one retry per GET), including latest lookup.
-  Exceeding this returns 422 `HISTORY_READ_LIMIT`; retry the same request to continue from cached owner intervals.
-  A revision is fetched at most once per request. The control plane retains up to 64 library caches, each with 256
-  immutable revision records, 128 owner boundaries and 16 unfinished timestamp searches. Deletion/recreation invalidates
-  the cache; restart or eviction starts afresh. Eviction first selects the requesting tenant's own oldest cache.
-  Continuation checkpoints are saved only after an owner interval has been excluded. A bookmark needs at most one GET.
+  returns `{database,point:{revision,writtenAtUnixMs,bookmark}}`. Both numbers are decimal strings.
+  Without a selector it returns the latest eligible file end. Keep the bookmark to request the exact source image.
 - `POST /v1/tenants/{tenant}/databases/{database}/time-travel/restore` takes
   `{name,operationId,bookmark}` or `{name,operationId,timestamp:"<Unix-ms>"}`.
-  It prechecks name/quota and starts the target owner. An existing manifest 1 with no manifest 2 goes directly to
-  full content verification and registration without restarting node materialization. It returns `{known:true,operationId,phase:"started",point}`
-  or the completed answer below. Concurrent starts for an operation already verifying its target return `phase:"registering"`.
-  `operationId` is a client-generated random 16–128-character alphanumeric/hyphen id.
-  Additional caller-supplied namespace ids are never used.
-- `GET /v1/tenants/{tenant}/database-restores/{operationId}` returns `{known:false}` after memory state is lost,
-  or `{known:true,operationId,phase,point,node}` while working. A node failure has `phase:"failed"`, with
-  `node.errorCode`, `node.error`, `node.resource`, `node.required` and `node.limit`. Completion is
-  `{known:true,phase:"completed",operationId,database,namespaceId,point}` after exact manifest verification and conditional
-  registration. Verification checks manifest identity/digest, the complete snapshot index and HEAD lengths for every
-  part after the node reports completion. When a repeated start discovers manifest 1 itself, it also downloads and hashes
-  all parts before registration. A competing name/quota change can still refuse registration. Retry the start with the same bookmark/id.
+  Choose a random, case-sensitive operation id of 16–128 ASCII letters, digits or hyphens.
+  The control plane reserves the name and a fresh namespace id before the owner writes the first snapshot.
+  An identical retry follows that reservation or its active receipt. Changing the request while the id is bound
+  is a conflict. A restoring database counts against quota and returns `NOT_FOUND` on an exact database lookup.
+- `GET /v1/tenants/{tenant}/database-restores/{operationId}` reads the current tenant manifest.
+  An unbound operation returns `{"known":false}`. A reservation returns `known:true`, `phase:"started"`,
+  `operationId`, `database`, `namespaceId` and `point:{revision,bookmark}`. The point identifies the original
+  source commit. Keep the source time from the preview. The destination's first snapshot has its own time.
+  On completion the control plane verifies the destination registration and active receipt, republishes the
+  current tenant revision without editing it, and returns `phase:"completed"` with the additional fields
+  `revision` and `change:{writer,sequence}`. Use that position to check deployment on the nodes.
 
-Target N is HMAC-SHA256 of the canonical tuple tenant, source N, revision, raw-manifest SHA-256 and operation id.
-Each UTF-8 field is encoded as decimal byte-length, `:`, and bytes; revision is canonical decimal. The subkey is
-HMAC-SHA256 of the existing secrets master key with domain `coworkerd/d1-time-travel/namespace/v1`; it never leaves
-control-plane computation. Registration recomputes N and checks the tenant-scoped namespace inside the tenant conditional update; the index does not scan unrelated tenants.
-The old arbitrary-N `tool database-register` has been removed. No persistent job table or directory state is added.
-
-Restore intents are bounded to 16 pending requests per tenant and 1024 overall. Unfinished idle entries expire
-after 60 seconds, terminal receipts after 10 minutes (or earlier eviction); progress polling and the start before its first await refresh activity. Active starts pin their shared entry;
-concurrent unaccepted callers cannot remove one another's entry, and a retry clears the cached failure.
-A request accepted by no node is not cached. Per-tenant saturation returns 429 RESTORE_BUSY; a full global cache
-returns 503 RESTORE_BUSY. Malformed restore JSON or non-string/missing required fields return 400 INVALID_REQUEST;
-unsupported methods on info/restore return 405. Repeating a registered operation still requires an active source.
+The receipt survives restarts, later writes to the destination and removal of source history.
+Marking the destination for deletion releases the operation id. When following a restore, check the
+destination name, namespace id and bookmark before accepting completion. Stop if the binding disappears.

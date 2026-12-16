@@ -412,67 +412,32 @@ cowctl d1 time-travel restore books --timestamp 2026-11-16T04:00:00Z --to books-
 cowctl d1 time-travel restore books --bookmark BOOKMARK --to books-restored --yes
 ```
 
-Without a timestamp, `info` returns the latest published revision. Its bookmark captures the database state
-in that revision's snapshot and sealed log segments. A successful SQL write or import can return before its
-records are published, so `info` can still show an earlier point. The default segment interval is about 30 seconds.
-A bookmark identifies one immutable revision and can only be used with its source database.
+Without a timestamp, `info` returns the latest retained file end. A successful SQL write or import can
+return before its log is uploaded, so the latest point can still be earlier. A bookmark identifies the exact
+source image. By default D1 retains history for seven days.
 
-The restore command displays the resolved revision and its publication time **before** asking for confirmation or
-starting (`--yes` skips the question). `--timestamp` accepts ISO time with timezone or Unix milliseconds. It selects the
-highest published revision whose generation time is no later than T. A write made before T can be absent if its
-records were still unpublished at T. A time before all matching history fails. A time after the latest publication selects that
-latest revision. If clocks differ at an owner takeover, revision order wins. The lookup searches revision numbers
-with exact GETs, splitting owner epochs before searching their times.
-A lookup is limited to 128 history reads (up to 256 HTTP attempts if each read retries once). Exceeding this returns
-422 `HISTORY_READ_LIMIT`; retry the same request to continue from the cached owner intervals. A bookmark needs at
-most one history read. The control plane retains up to 64 library caches, each with 256 revision records, 128 owner
-boundaries and 16 unfinished timestamp searches. Deleting or recreating a library invalidates its cache; restarting
-the control plane or cache eviction starts the search afresh.
+The restore command shows the source revision and its recorded time before asking for confirmation.
+`--yes` skips the question. `--timestamp` accepts ISO time with a timezone or Unix milliseconds.
+It selects the highest retained commit at an eligible file end with an unbroken history through that end.
+If the requested time splits a file, that file is excluded. See the [selection rules](../durable-data-format.md#10-deleting-namespaces-retention-restore-to-a-point-in-time).
 
 The CLI saves its random operation id and **resolved bookmark**, without a credential, under
 `~/.cowctl/restore-operations/`. If interrupted, rerun the same command to resume; `--operation-id ID` can specify a
 stable id explicitly (16–128 letters/digits/hyphens). Keep the saved state when moving a retry to another machine.
 After showing a completed result, the CLI removes that command's local operation record. Running the same command
 again without an explicit id creates a new operation and is refused because the destination name already exists.
-The control plane and nodes keep progress only in memory; after a restart they may answer unknown. Resubmission
-recognizes the already published first snapshot, and registration returns the same database if it already happened,
-provided the source database still exists and is active. Resubmitting after deleting the source is refused because
-the source is resolved first; this does not affect the already restored database.
-A different new operation can use a new `--operation-id`. Reusing an operation with changed parameters is refused while
-its request is cached. If the destination name is taken at the final registration, the restore fails; its unreferenced
-history remains and no database is registered. Deleted database records still count against namespace quota.
+The tenant manifest holds the reservation and then the receipt. A retry checks the receipt even if the source
+history has expired. A new restore needs a new operation id and an available destination name.
+The name counts against quota from reservation until deletion finishes.
 
-History currently never expires. Future reclamation will retain at least the latest **7 days**. This feature is for
-D1 databases only; KV and R2 time travel are unsupported. A target is registered only after its complete first snapshot
-has been verified. Do not bind a database intended as a stable export source:
+The CLI checks that progress still names the same destination and bookmark. If the binding disappears or changes,
+it stops. Check whether the destination was deleted before issuing another command. The operation id can be reused
+once deletion starts. See the [progress response](../control-plane-api.md#database-time-travel).
+
+D1 restores become available only after the destination owner publishes and verifies the first snapshot.
+To export that fixed image, leave the new database unbound and avoid writes until export finishes.
 
 ```bash
 cowctl d1 time-travel restore books --bookmark BOOKMARK --to books-export --yes
 cowctl d1 export books-export --output books-at-bookmark.sql
 ```
-
-Leave that new database unbound and do not write to it during export. This uses the existing exporter; there is no
-`export --bookmark` mode.
-
-Each node runs one restore at a time. Retained records for the selected object are limited to **128 MiB of payload**
-and **100,000 records**; other objects in a shared segment do not count. A shared segment's transient decode is
-separately bounded at **384 MiB**, with a total incremental memory budget of **512 MiB**. Snapshot hashing streams data.
-The total estimate includes retained payload, the peak transient decode, a 16 MiB reserve and
-`2 × sizeof(TransactionRecord) + 192` bytes per retained record. This charges the in-memory
-multipart identity slot even for legacy records. On Linux arm64 and macOS arm64 this adds 48 bytes
-per retained record (4,800,000 bytes at the record limit) compared with the legacy reader.
-A restore near the 512 MiB limit can therefore return `SEED_RESOURCE_LIMIT` on the same history.
-The segment cache charges one record slot per decoded entry, 24 additional bytes on these builds,
-so it can retain fewer segments within its byte limit.
-
-Disk admission refuses a reservation larger than the node limit before evicting cache files; otherwise it first
-evicts eligible cold cache files, then reserves two images under the node's existing disk limit.
-A resource refusal reports the resource, required amount and limit as `SEED_RESOURCE_LIMIT`; it never truncates
-history or silently chooses a newer point. Name and tenant quotas are checked before work and again at registration.
-`RESTORE_UNAVAILABLE` can be retried with the saved operation and bookmark; a used target returns `SEED_TARGET_IN_USE`
-at the node. A lost SQL reply is still `RESULT_UNCERTAIN` and must not be blindly replayed.
-
-The control plane caches at most 16 pending restore requests per tenant and 1024 requests overall. Idle unfinished
-requests expire after 60 seconds; completed/failed receipts expire after 10 minutes and can be evicted sooner.
-Requests accepted by no node are removed immediately. Polling refreshes the idle timeout. An expired request can
-be resubmitted with the saved bookmark and operation id; the immutable snapshot remains its receipt.

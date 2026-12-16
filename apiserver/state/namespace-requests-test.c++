@@ -98,6 +98,56 @@ void records(kj::WaitScope& wait) {
   check(marked.response.status == 503 && !marked.activeId, "returned an active class after deletion");
 }
 
+void restoreProgress(kj::WaitScope& wait) {
+  Request r(wait);
+  auto& o = r.o;
+  auto read = [&](std::string operation = restoreIntent.operationId) {
+    return readRestoreProgress(r.api, owner, "a", operation).wait(wait);
+  };
+  o.events.clear();
+  check(read("short").status == 400 &&
+      readRestoreProgress(r.api, owner, "b", restoreIntent.operationId).wait(wait).status == 403 &&
+      o.events.empty(), "read restore outside tenant scope");
+  check(read().body == R"({"known":false})", "ordinary database matched an operation");
+
+  auto head = o.revision(1);
+  auto& target = head.databases.at("db");
+  head.revision = 2;
+  target.status = "restoring";
+  target.restore = restoreIntent;
+  o.seed(head);
+  auto pending = read();
+  check(pending.status == 200 && pending.body.contains(R"("phase":"started")") && !pending.body.contains("change") &&
+      pending.body.contains(R"("database":"db")") && pending.body.contains(db) &&
+      readTenantNamespaces(r.api, owner, "a", {}, "db").wait(wait).response.status == 404,
+      "missing reservation or served a restoring database");
+
+  // No source registration or data remains. The destination's own first
+  // file time is different from the source time and must not replace it.
+  head.revision = 3;
+  target.status = "active";
+  target.restoreReceipt = std::exchange(target.restore, std::nullopt);
+  target.restoredAtUnixMs = 250;
+  o.seed(head);
+  auto complete = read();
+  r.receipt(complete, 3);
+  check(!o.data.contains(key(ManifestKey{"a", 4})), "progress rewrote the restored database");
+  auto bookmark = "cwk2_" + other + ".2.9223372036854775825." + db;
+  check(complete.status == 200 && complete.body.contains(R"("phase":"completed")") &&
+      complete.body.contains(restoreIntent.operationId) && complete.body.contains(R"("revision":"2")") &&
+      complete.body.contains(bookmark) && pending.body.contains(bookmark) && !complete.body.contains("writtenAtUnixMs") &&
+      read("restore-00000001").body == R"({"known":false})", "lost the exact source point or operation id");
+  o.data.erase(key(NamespaceKey{db, false}));
+  check(read().status == 503, "confirmed an unregistered destination");
+  o.add(database);
+  head.revision = 4;
+  target.status = "deleting";
+  target.restoreReceipt.reset();
+  target.restoredAtUnixMs.reset();
+  o.seed(head);
+  check(read().body == R"({"known":false})", "served a released restore receipt");
+}
+
 void scope(kj::WaitScope& wait) {
   Request r(wait);
   auto& o = r.o;
@@ -211,6 +261,7 @@ int main() try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
   records(wait);
+  restoreProgress(wait);
   scope(wait);
   release(wait);
   interrupted(wait);
