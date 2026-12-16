@@ -52,7 +52,7 @@ do/<namespace>/
 - A facet database's number is assigned by the owner and lies above every number the object's registry ever held, deleted ones included. Its registry entry is created, only if absent, before the owner sends, uploads or confirms the first commit, even on a single node (4.1). The registry entry and a permanent `.deleted` mark stay for the life of the namespace. The deletion request and the mark each carry only the format number in their body.
 - A database is one SQLite database. An object has one of its own, number 0, which has no registry entry; an object that uses facets has one more per facet. Every database has its own directory and its own commit numbers. A database number is assigned when the database is created and never reused: a facet deleted and created again under the same name gets a new number.
 - Commit numbers start at 1 and grow by 1 per commit, without gaps. Where a name needs the position before a database's first commit, it says commit 0 (section 11).
-- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Sorting by name is sorting by position, and a listing can start from a position. The shard number is decimal without padding, as in 0.6.
+- Numbers in names are fixed-width lowercase hexadecimal: commit numbers, terms and times (milliseconds) 16 digits, generation and database number 8 digits. Within one database, names with the same kind prefix sort by the first position in the name. A listing under that prefix can start at a given position. Across kinds, section 3 determines replay order. The shard number is decimal without padding, as in 0.6.
 - An object id is 64 lowercase hexadecimal digits. Its shard is the number its first 16 digits spell, modulo the namespace's number of shards, as in 0.6.
 - D1 uses database number 0 of the root object named `database`. To derive
   its object id, decode the namespace id from hexadecimal to 32 bytes. Append
@@ -351,7 +351,8 @@ The limits apply to records held at once. A scan can pass over more snapshots th
 at once, or choose one covering merge without expanding every log it supersedes.
 This also applies to irregular log ranges and snapshots excluded by a later cut.
 
-A complete, contiguous walk ending below the uploader's installed plan
+At the start of each walk the uploader records the position of its
+installed plan. A complete, contiguous walk ending below that position
 has no gap under section 3, rule 6. The installed plan supplies no listed
 file. As a separate safeguard the uploader walks again from the start.
 Two walks ending at the same shorter position give a storage error.
@@ -359,6 +360,11 @@ If the shorter position changes, defer the pass. A walk that reaches
 the installed position permits normal planning. With 5 installed, 3 then
 3 fails, 3 then 4 defers and 3 then 5 permits planning. Never roll back
 the plan, combine walks or prune from the shorter prefix.
+
+Keep local publications confirmed during the walk. For example, start
+with 5 installed, confirm the PUT for 6 while the listing reply is pending,
+then receive a contiguous listing through 5. That single walk suffices.
+The confirmed PUT gives coverage through 6.
 
 Restore compares names, validators and modification times across two successive complete listings
 (section 3). Page boundaries may differ. On agreement it uses the second listing, preserving each
@@ -555,8 +561,13 @@ lands, the replay can still win. If either send finds a conflict, read
 back the winner. Exact bytes verify this proposal. Other bytes mean
 another writer won. Apply section 6.1 before taking authority. If a
 partner has left, open a winning 8 with its recorded list and follow
-the ordinary partner change rules for 9. A refusal known to precede
-dispatch still permits a fresh proposal for 8 (6.1).
+the ordinary partner change rules for 9.
+
+A refusal before dispatch permits a fresh proposal for 8 (6.1) only
+if no earlier dispatch for 8 remains unresolved. For example, send 8,
+lose the reply, then refuse a queued retry before it leaves. Even if the
+partner plan changes, the next permitted replay must still use the
+original bytes and nonce.
 
 ### 6.3 After the owner is lost
 
@@ -874,7 +885,10 @@ The upload and handover duties in sections 4 and 6 apply while the namespace exi
 Once deletion is proven under section 10, settle the records locally even during
 recovery. Departure need not wait for removal of the registration.
 
-A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record. It keeps admission closed even if the reply is lost.
+A node leaving for good first closes admission to partner appends for all shards. Admission stays closed across restarts. It settles every append it already admitted, then meets section 6.1 for every live namespace, including records held for other owners. For a deleted namespace it completes local reclamation instead (section 10). Only after this work and the releases for its live shards does it create the retirement record.
+It uses its own node identity to create only `cluster/retired-nodes/<its own id>`
+if absent. This requires no permission to overwrite or delete a record or
+to retire another id. It keeps admission closed even if the reply is lost.
 
 When a departing partner notifies an owner, a delayed reply must not
 hold up recovery of a missing predecessor page size (section 6.3).
@@ -1092,7 +1106,7 @@ Local files; the protocol and the tail log between owner and partners, which onl
 | Addition | How | Existing data |
 | --- | --- | --- |
 | Other intervals and thresholds | Configuration | Untouched |
-| More merge levels | One more level directory; reading does not look at levels | Untouched |
+| More merge levels | Keep every merged log under `log1-`, including a merge of merged logs. Readers use its range and term. Older readers skip unknown prefixes. | Untouched |
 | Small logs in another bucket, or an aggregation tier | Only the `log0-` prefix goes elsewhere | Untouched |
 | Retention, restore to a point in time | Wait longer before deleting | Untouched |
 | Restoring single pages of a large database | The page index is in every file | Untouched |

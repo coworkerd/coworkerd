@@ -64,6 +64,9 @@ credentials/<tenant id>/<key id>.revoked      its revocation, created once
 namespaces/<namespace id>                     a namespace's registration, created once
 namespaces/<namespace id>.deleted             the mark of a deleted namespace, created once
 
+members/control-plane-<id>                   control plane address and capabilities
+members/tool-<id>                            reserved for a participating tool
+
 members/...   nodes/<node id>/...             written by nodes (section 12)
 nodes/<node id>/usage/<hour>                 legacy total for a node and UTC hour
 nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   one absolute replacement
@@ -75,6 +78,7 @@ do/<namespace id>/...                         object data and ownership (durable
 A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
 order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
+Node epoch registrations and state summaries have no `format` field (section 12).
 The objects under `tenants/<tenant id>/modules/` are raw module or asset bytes, without a wrapper.
 Definitions and package directories are JSON. Verify the digest of the bytes as stored, then
 validate their fields. Equivalent JSON escapes can give different hashes. A reader need not
@@ -86,6 +90,11 @@ matters. Compare a numeric `format` by its exact decimal value before rounding.
 A record that specifies an integer token requires that spelling (sections 6.3, 9 and 11).
 A byte count, quota, sequence or other integer field must be exact. Reject a value that
 would round before checking a limit.
+
+Only a name with no further slash after `members/` can identify a control plane or tool.
+For example, `members/tool-a` is reserved even though tools publish no such record in 0.7.0.
+It supplies neither a control plane address nor a node for placement.
+An epoch under `members/tool-a/epochs/` belongs to the node `tool-a`.
 
 The other parts of a name have a fixed form as well: a `<tenant id>` as in section 8; a `<hostname>` in
 lowercase, at most 253 characters, of at least two labels of letters, digits and hyphens that neither start nor
@@ -318,9 +327,10 @@ refusal with a correctly configured read budget.
 4. A namespace exists when it has a registration and no deleted mark. A registration never changes.
 5. A version's identity is the hash of its definition. Whoever reads a definition, a package directory or a
    module checks its hash.
-6. Except for the `current` hints in section 4.1, a reader that meets an unknown `format` number
-   or a registered must-understand feature it does not
-   know, stops (section 11). A change-list entry has its own version and follows section 7.1.
+6. A reader that encounters a registered must-understand feature it does
+   not know stops (section 11), even when reading a `current` hint.
+   An unknown `format` number also stops the reader, except on a `current`
+   hint (section 4.1). A change-list entry has its own version and follows section 7.1.
    Read-only clients ignore unknown fields, even when repeated. A second
    occurrence of a known field is invalid. For example, repeating an unknown
    extension in a manifest's restore position leaves the decoded position
@@ -442,8 +452,14 @@ the slot. A new ordinary page stops if its admission check sees `deleting` (sect
 
 For a deleted tenant, its permanent deletion mark substitutes for the later revision, even if no manifest remains.
 In both cases the sweep checks, in order, that the registration is older than the sweep age by the store's
-clock, that its data prefix is empty and that no retained revision refers to it. If too much time passes on
-its monotonic clock it repeats the checks. It sends the mark once and follows section 9. The sweep reports
+clock, that its data prefix is empty and that no retained revision refers to it.
+Measure the window on the sweep's monotonic clock from before the age check
+through the final writer check, immediately before dispatch. If the elapsed
+time exceeds the window, recheck the registration and repeat the checks.
+For example, a writer check that waits 150 ms in a 100 ms window invalidates
+the earlier observations. If data appeared or the registration disappeared
+during that wait, send no mark. Otherwise, once the checks pass within the
+window, send the mark once and follow section 9. The sweep reports
 references to missing, mismatched or marked registrations and to missing content. Nodes name affected
 versions and do not run them.
 
@@ -1409,8 +1425,11 @@ proven. Return **7 marked incomplete**. Once A's count is proven, return
 For each hourly total, count every node whose `usage-retention/` prefix the query
 lists as a node read in the query. Include live, offline and
 retired nodes, with or without usage rows. If a retired node's only object
-is its marker, that marker still supplies its bound. Cleanup may remove a
-row only after the corresponding node's marker permits it.
+is its marker, that marker still supplies its bound. Retention cleanup may
+remove an hour's rows and proof only when that node's marker permits it.
+Within a retained hour the writer may prune a replacement only after
+confirming its successor as described above. It keeps the highest revision
+and the proof.
 
 The incomplete mark on an hourly total warns that it may be smaller than the
 amount recorded. It applies only when the query delivers at least one count
