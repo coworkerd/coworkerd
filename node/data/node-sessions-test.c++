@@ -145,7 +145,7 @@ struct Fixture {
   coworkerd::Member& target() { return table.members.at(other.nodeId); }
   coworkerd::Member& self() { return table.members.at(local.nodeId); }
 
-  explicit Fixture(uint32_t generation = 2) {
+  explicit Fixture(uint32_t generation = INTER_NODE_GENERATION) {
     table.members[local.nodeId] = {"owner", "a", "23", 1, "active", 0, 0, 1, "left", 0, generation};
     table.members[other.nodeId] = {"peer", "b", "41", 2, "active", 0, 0, 1, "right", 0, generation};
     delivered = registrations.update(table);
@@ -193,9 +193,11 @@ void registration(kj::WaitScope& wait) {
   ++wrong.epoch;
   reject(f.peers->connect(wrong), wait);
   reject(f.peers->connect({{local.nodeId, bucket.clusterId, {}}, local.nodeEpoch}), wait);
-  f.target().interNodeGeneration = 3;
+  f.target().interNodeGeneration = 1;
   reject(f.peers->connect(remote), wait);
-  f.target().interNodeGeneration = 2;
+  f.target().interNodeGeneration = INTER_NODE_GENERATION + 1;
+  reject(f.peers->connect(remote), wait);
+  f.target().interNodeGeneration = INTER_NODE_GENERATION;
   f.target().durableProcesses = 0;
   reject(f.peers->connect(remote), wait);
   f.target().durableProcesses = 1;
