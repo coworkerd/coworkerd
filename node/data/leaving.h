@@ -99,6 +99,9 @@ public:
   virtual kj::Promise<OwnedTermPage> partnerTermsPage(std::string cursor, size_t maxTerms);
   virtual kj::Promise<void> publishPartnerHintsBeforeUpload(TermRecord term);
   virtual kj::Promise<void> uploadPartnerTermRecords(TermRecord term);
+  // A node with a PartnerLog can reuse its durable, paged global drain.
+  virtual kj::Promise<void> drainPartnersForDeparture(const Member&);
+  virtual kj::Promise<void> ownerTermDrained(TermRecord);
 };
 
 // On return as the sole holder, upload the retained log under its original

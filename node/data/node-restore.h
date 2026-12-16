@@ -12,13 +12,14 @@ using NodeRestoreSelector = std::function<kj::Promise<std::optional<RestoreReque
 NodeRestoreSelector nodeRestoreSelector(OpenRestoreSource, uint64_t retentionMs);
 
 // Open a private copy adapter only for a validated pending reservation.
-// Only the destination's durable grant authority is shared across copies.
+// The owner issues grants locally for copies of this destination.
 // Take both values by ownership: selection can be skipped on any retry.
 using OpenRestoreCopy = std::function<std::unique_ptr<RestoreCopy>(RestoreCall, RestoreIO::Reservation)>;
 
 // The destination owner binds one port to the exact call and reservation.
-// Every port for the same destination sees one durable head, including after
-// owner replacement. No grant is required to serve an activated database.
+// Ports on that owner share a local restore head. If the owner is lost,
+// its replacement verifies any published first snapshot or copies again
+// from the reserved bookmark. Serving an activated database needs no grant.
 class RestoreTarget {
 public:
   virtual ~RestoreTarget() = default;
@@ -67,6 +68,13 @@ public:
 using OpenRestoreTarget = std::function<std::unique_ptr<RestoreTarget>(RestoreCall, RestoreIO::Reservation)>;
 using ReadRestorePoint = std::function<kj::Promise<bool>(Bookmark, RestorePages&)>;
 OpenRestoreCopy nodeRestoreCopy(ReadRestorePoint, OpenRestoreTarget);
+
+// The internal request identifies the reservation, never its source
+// pages or position. Resolve those exclusively from the live manifest.
+// Return the verified first file time to the tenant writer for activation.
+kj::Promise<int64_t> copyReservedDatabase(state::NamespaceReader&, ReadRestoreManifest,
+    std::string tenant, std::string name, std::string destination, std::string operation,
+    OpenRestoreCopy, std::function<int64_t()> wallClockMs);
 
 // Borrow the tenant adapters on their owning event loop through completion.
 // Neither a completed receipt nor an invalid reservation opens a copy.

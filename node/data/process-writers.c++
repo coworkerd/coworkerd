@@ -174,7 +174,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   struct Lane {
     kj::ForkedPromise<void> tail = kj::Promise<void>(kj::READY_NOW).fork();
     uint64_t queued = 0;
-    bool closing = false, recording = false;
+    bool closing = false, recording = false, closed = false;
   };
   ProcessWriters& process;
   kj::AsyncIoStream& socket;
@@ -297,7 +297,14 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     lane.queued -= bytes;
     auto reply = co_await process.receive(std::move(body), until);
     if (!bytes) lane.recording = false;
-    if (lane.closing && slot.closed) checkDrained();
+    if (lane.closing && slot.closed) {
+      // MSG_CLOSED has no reply. All earlier deliveries, including
+      // their socket writes, completed before this command.
+      KJ_REQUIRE(reply.empty());
+      lane.closed = true;
+      checkDrained();
+      co_return;
+    }
     co_await send(&slot, std::move(reply));
   }
 
@@ -425,6 +432,20 @@ kj::Promise<void> ProcessWriters::run(kj::AsyncIoStream& socket, std::function<u
 bool ProcessWriters::available(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   return it != routes.end() && it->second->route == route && !it->second->closed;
+}
+
+bool ProcessWriters::detachClosed(const WriterRoute& route) {
+  if (!ready() || failed() || !running || running->ended || running->draining) return false;
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end()) return false;
+  auto& slot = *it->second;
+  if (slot.route != route || !slot.closed || slot.unconfirmed || !slot.receiver.get() ||
+      !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
+  auto lane = running->deliveries.find(slot.open);
+  if (lane == running->deliveries.end() || !lane->second.closed) return false;
+  running->deliveries.erase(lane);
+  routes.erase(it);
+  return true;
 }
 
 bool ProcessWriters::unconfirmed(const WriterRoute& route) const {

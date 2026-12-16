@@ -24,6 +24,8 @@ overwrite, a conditional delete, an append or versioning. On a store whose creat
 cluster has one writer of desired state, as today. What object data needs in addition is in
 durable-data-format.md.
 
+A listing made after a create returned contains that object.
+
 ## 3. Principles
 
 1. No object grows with the number of tenants. One object holds one tenant, one hostname, one namespace or one
@@ -993,13 +995,18 @@ A retry of the same operation and request resumes with the same destination.
 While a reservation or receipt exists, reject use of that operation id for another
 name or request in the tenant. Refuse another intent under the reserved name.
 
-The destination owner may acquire the shard for this operation alone
-under a live reservation and matching grant (section 7.2). The usual term,
-lease and cut rules apply. Record the owner's epoch in the restore head.
+The destination shard's owner may acquire the shard for this operation
+alone under a live reservation and a matching local grant (section 7.2).
+The usual term, lease and cut rules apply. Record the owner's epoch in
+its local restore head.
 Only that owner may publish the first snapshot through the uploader,
 with its term in the file name. Before publication require the recorded
 epoch to match the owner's current epoch. A retry that finds the first
 file verifies it without copying it again.
+
+The restore head, grant and staged pages exist only on the owner's
+machine and are lost with it, so the next owner copies again from the
+reserved bookmark and fails the copy if that history is gone.
 
 Until activation the term admits no other write and serves no request.
 A lookup of the restoring database returns `NOT_FOUND`. If the reservation

@@ -276,12 +276,18 @@ async function setup() {
     JSON.stringify({ compatibilityDate: '2026-10-01', routes, workers }));
   cluster.env.COWORKERD_PROJECT_DIR = packageDir;
   // One desired-state update leaves deployment and trial loading outside all timing windows.
-  await cluster.compose(['run', '--rm', '-T', '--no-deps', 'tool', 'upsert', '--manifest', '/work/manifest.json',
+  const report = await cluster.compose(['run', '--rm', '-T', '--no-deps', 'tool', 'upsert', '--manifest', '/work/manifest.json',
     '--tenant', tenantName, '--no-trial'], { timeout: 240000 });
-  await eventually('all Worker routes applied on the owner', async () => {
+  await cluster.waitForChange(tenant.path, JSON.parse(report).change, { timeout: 120000 });
+  // Reading the scoped Worker records leaves the measured owner cold.
+  const installed = await cluster.api(tenant.path + '/workers', { token: tenant.token });
+  assert.deepEqual(installed.workers.filter(w => w.valid && w.activeVersion === 'v1')
+    .map(w => w.workerId).sort(), targets.map(name => tenantName + '/' + name).sort());
+  assert.deepEqual(installed.workers.flatMap(w => w.routes.filter(r => r.effective)
+    .map(r => [w.workerId, r.host, r.pathPrefix])).sort(),
+    routes.map(r => [tenantName + '/' + r.workerId, r.host, r.pathPrefix]).sort());
+  await eventually('the owner sees all active members', async () => {
     const state = await cluster.state(owner);
-    assert.equal(state.deployment.validWorkerCount, targets.length);
-    assert.equal(state.deployment.effectiveRouteCount, targets.length);
     const members = state.membership.members.filter(member => member.state === 'active');
     assert.deepEqual(members.map(member => member.nodeId).sort(), [...cluster.nodes].sort());
     assert.deepEqual(members.filter(member => member.durableProcesses > 0).map(member => member.nodeId), [owner]);
@@ -784,18 +790,15 @@ async function runIdleReopen(lastReadCompleted) {
 
 async function provisionAdmissionDatabases() {
   const tenant = await cluster.tenant(tenantName, { durableObjectNamespaces: databases.length });
-  let revision = 0;
+  let revision, change;
   const catalog = [];
   for (const name of databases) {
     const created = await cluster.api(tenant.path + '/databases/' + name, { method: 'POST', token: tenant.token });
-    revision = Math.max(created.revision, revision);
+    ({ revision, change } = created);
     catalog.push(created.database);
   }
-  assert.ok(revision > 0, 'database creation returns a catalog revision');
-  await eventually('owner applies the database catalog', async () => {
-    const state = await cluster.state(owner);
-    assert.ok(Number(state.storage.appliedTenantsRevision) >= revision);
-  });
+  assert.match(revision, /^[1-9][0-9]*$/);
+  await cluster.waitForChange(tenant.path, change);
   return { tenant, revision, catalog };
 }
 

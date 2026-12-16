@@ -960,7 +960,7 @@ private:
   // ---- the channel to a durable process ----
   friend class data::LocalPartner;
   friend class data::WriterHost;
-  kj::Promise<void> prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening);
+  kj::Promise<void> prepareWriterImage(std::shared_ptr<const data::WriterOpening> opening);
   friend struct DurableLogChannelTest;
   friend struct DurableTailTest;
   friend void runPeerJournalCreditTests();

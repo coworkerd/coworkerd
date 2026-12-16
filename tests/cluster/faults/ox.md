@@ -631,7 +631,9 @@ registered namespaces. Red opens first, reports an unset alarm and sends
 an actor reset. Leave it attached. Blue must then open, report its own
 unset alarm, commit twice and checkpoint on the same connection. Require
 the notifications on their original tenant and epochs, a separate term,
-OPEN, locator and cut per namespace, and only one small log, for blue.
+OPEN, locator and root cut per namespace, and only one small log, for
+blue. Only blue has a registered empty facet. Root admission must leave a
+cut at 1 under its database number without dispatching a facet request.
 Release red while blue still holds its grant. Replay blue and check the
 second checksum and SQL row as above.
 

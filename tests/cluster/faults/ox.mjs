@@ -700,7 +700,9 @@ export async function oxFirstTerm(binary, keys, {
       const red = { ...term, namespaceId: 'b'.repeat(64) };
       expected.push({ kind: 'term', ...red }, { kind: 'start', ...red },
         { kind: 'locator', ...red, nodeId: 'owner', memberEpoch: '1', presence: second },
-        { kind: 'cut', ...database, namespaceId: red.namespaceId, last: '1', previousCut: null });
+        { kind: 'cut', ...database, namespaceId: red.namespaceId, last: '1', previousCut: null },
+        { kind: 'facet', namespaceId: database.namespaceId, objectId: database.objectId, number: 1 },
+        { kind: 'cut', ...database, number: 1, last: '1', previousCut: null });
     }
     if (rotate) {
       expected.push({ kind: 'cut', ...database, objectId: '0000000000000003' + 'e'.repeat(48),

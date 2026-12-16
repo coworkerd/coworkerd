@@ -164,6 +164,19 @@ public:
     co_return std::move(result);
   }
 
+  // Only replace routes. The active version is unchanged, so there is
+  // no trial. Reuse the same conditional publication and no-op notice
+  // as a staged version, with no new content.
+  kj::Promise<PublishedTenant> replaceRoutes(std::string id, std::string worker, bool pathRouting,
+      Edit build, std::optional<state::RouteError>& rejected) {
+    requireReady();
+    auto role = servesApi() ? state::RouteWriter::API : state::RouteWriter::TOOL;
+    std::set<std::string> submitted{std::move(worker)};
+    auto checked = co_await prepareRouteEdit(reader.claims, role, id, options.defaultHost,
+        pathRouting, std::move(build), std::move(submitted), &rejected);
+    co_return co_await publishOrAnnounce(std::move(id), std::move(checked));
+  }
+
   using Trial = std::function<kj::Promise<void>(const state::Manifest&, const state::Manifest&)>;
 
   // The trial reads immutable content by its tenant keys. Only the exact
@@ -171,21 +184,31 @@ public:
   // route check, proposal and trial. Never retry a failed publication.
   kj::Promise<PublishedTenant> activate(std::string id, std::string worker, bool pathRouting,
       Edit build, Trial trial) {
+    KJ_REQUIRE(!worker.empty(), "missing activation target");
+    return activateBatch(std::move(id), {std::move(worker)}, pathRouting, std::move(build), std::move(trial), 9);
+  }
+
+  // Tool batches may contain only staged versions. Even then validate
+  // changes to routes and active pointers against the retained Workers.
+  kj::Promise<PublishedTenant> activateBatch(std::string id, std::set<std::string> workers,
+      bool pathRouting, Edit build, Trial trial, unsigned attempts) {
     requireReady();
-    KJ_REQUIRE(bool(build) && bool(trial) && !worker.empty(), "missing activation input");
+    KJ_REQUIRE(bool(build) && bool(trial) && attempts, "missing activation input");
+    KJ_REQUIRE(!servesApi() || workers.size() == 1, "only the deployment tool can activate a batch");
     const auto role = servesApi() ? state::RouteWriter::API : state::RouteWriter::TOOL;
-    // Keep the API's nine attempts for a deployment racing other writers.
-    for (unsigned attempt = 0; attempt < 9; ++attempt) {
+    for (unsigned attempt = 0; attempt < attempts; ++attempt) {
       auto checked = co_await prepareRouteEdit(reader.claims, role, id, options.defaultHost,
-          pathRouting, std::ref(build), worker);
+          pathRouting, std::ref(build), workers);
       auto base = co_await read(id);
       if (!base || base->status != "active") failConflict("activation requires an active tenant");
       auto proposed = checked(*base);
       auto& edit = proposed.manifest;
-      auto target = edit.workers.find(worker);
-      KJ_REQUIRE(target != edit.workers.end() && target->second.active.has_value() &&
-          edit.revision == base->revision && edit.computation == base->computation &&
+      KJ_REQUIRE(edit.revision == base->revision && edit.computation == base->computation &&
           edit.outbound == base->outbound, "invalid activation proposal");
+      for (const auto& worker: workers) {
+        auto target = edit.workers.find(worker);
+        KJ_REQUIRE(target != edit.workers.end() && target->second.active.has_value(), "missing activation pointer");
+      }
       co_await stageContent(id, proposed.content);
       co_await storage.checkWriter();
       co_await trial(*base, edit);
@@ -222,7 +245,10 @@ public:
 private:
   template <typename> friend class CredentialRequests;
   template <typename> friend class BucketRemoval;
+  template <typename> friend class RestoreRequests;
+  template <typename> friend class WorkerManagement;
   template <typename, typename> friend class InventoryRequests;
+  template <typename, typename, typename> friend class MaintenanceDriver;
   const state::Bucket expected;
   const state::MemberFeatures local;
   const Options options;

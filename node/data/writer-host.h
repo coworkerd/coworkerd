@@ -10,8 +10,9 @@ namespace coworkerd::data {
 
 class NamespaceRevocations;
 struct NodeControl;
+struct FacetHandle;
 
-DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>&, const DurableLog::ObjectIdentity&,
+kj::Promise<DurableLog::ObjectReady> checkRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
     uint64_t nodeEpoch, bool requireWriter);
 kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
     uint64_t nodeEpoch, std::string processId, uint64_t generation);
@@ -24,6 +25,10 @@ struct WriterDispatch {
   uint64_t generation;
   uint64_t dataEpoch;
   UploadPolicy policy;
+  // Only the registry owner supplies the association between the durable
+  // database number and this process's local SQLite slot.
+  std::shared_ptr<const FacetHandle> facet = {};
+  WriterRoute route(const Database&, Term) const;
 };
 
 // The selected image owns an immutable fd. No LocalDatabase, NodeImage,
@@ -43,15 +48,15 @@ struct WriterOpening {
   std::shared_ptr<NodeUploadBudget> uploads;
   std::weak_ptr<const uint8_t> owner, admission;
   std::shared_ptr<const std::atomic<bool>> served;
-  // Only LOG can observe that this particular process was reaped and
-  // every last hold returned. This never means the stream has drained.
+  // LOG has observed either process exit or a confirmed database
+  // close, and every hold has returned. The stream still needs draining.
   std::shared_ptr<std::atomic<bool>> detached = std::make_shared<std::atomic<bool>>(false);
 
   const Database& db() const { return image->history.database(); }
   Term term() const { return {WRITE_GENERATION, winner.number}; }
   bool owns() const;
   WriterRoute route() const;
-  void installRoot(const std::filesystem::path& stack, const std::function<bool()>& held) const;
+  void installImage(const std::filesystem::path& stack, const std::function<bool()>& held) const;
 };
 
 // All borrows into the account, the size history, O5 and its uploader
@@ -61,7 +66,8 @@ class WriterHost {
 public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest);
+  using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OwnerDelivery::Lookup, OwnerDelivery::Submit);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
 
@@ -93,6 +99,9 @@ private:
   kj::Timer& timer;
   std::shared_ptr<NodeUploadBudget> budget;
   Latest latest;
+  Measure measure;
+  OwnerDelivery::Lookup lookup;
+  OwnerDelivery::Submit submit;
   GrowthAccount growth;
   std::map<std::string, std::unique_ptr<Writer>> streams;
   // One high-water mark per process pool slot. An exit or drain from

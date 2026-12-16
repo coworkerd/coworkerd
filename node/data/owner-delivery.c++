@@ -18,17 +18,16 @@ void OwnerDelivery::taskFailed(kj::Exception&& error) {
   KJ_LOG(ERROR, error);
 }
 
-PeerIdentity OwnerDelivery::target(const std::string& partner) const {
+kj::Promise<PeerIdentity> OwnerDelivery::target(const std::string& partner) const {
   KJ_REQUIRE(notices.contains(partner), "unrecorded owner destination");
-  auto peer = hooks.resolve(partner);
+  auto peer = co_await hooks.resolve(partner);
   KJ_REQUIRE(peer.has_value() && peer->matches(expected, partner), "unverified owner destination");
-  return std::move(*peer);
+  co_return std::move(*peer);
 }
 
 kj::Promise<void> OwnerDelivery::send(std::string partner, const Commit& commit, bool prefixInBucket) {
   KJ_REQUIRE(commit.database == db && commit.term == term && commit.shard == owner.shard.number &&
       commit.number && hooks.current(true), "obsolete owner send");
-  auto peer = target(partner);
   // OwnerLog never changes an admitted commit. Share one immutable copy
   // across overlapping sends. No borrowed bytes survive cancellation.
   auto number = commit.number;
@@ -38,6 +37,8 @@ kj::Promise<void> OwnerDelivery::send(std::string partner, const Commit& commit,
   KJ_DEFER({
     if (!--entry.sends) copies.erase(number);
   });
+  auto peer = co_await target(partner);
+  KJ_REQUIRE(hooks.current(true), "lost owner during partner lookup");
   auto reply = co_await hooks.submit(std::make_shared<const OwnerTransfer>(
       OwnerTransfer{owner, std::move(peer), OwnerTransfer::Append{entry.record, prefixInBucket}}));
   if (reply.kind == TransferReply::NONE) co_return;
@@ -75,8 +76,10 @@ kj::Promise<void> OwnerDelivery::notify(std::string partner, Notice& pending) {
     auto through = pending.through;
     bool sent = false;
     try {
+      auto peer = co_await target(partner);
+      if (!hooks.current(false)) co_return;
       auto reply = co_await hooks.submit(std::make_shared<const OwnerTransfer>(OwnerTransfer{
-          owner, target(partner), PartnerPosition{db, owner.shard.number, term, through}}));
+          owner, std::move(peer), PartnerPosition{db, owner.shard.number, term, through}}));
       sent = reply.kind == TransferReply::NONE && reply.current();
     } catch (const kj::Exception&) {
       // A failed dial or lost notice must not block another partner.

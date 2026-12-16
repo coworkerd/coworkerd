@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { eventually, json, request } from './cluster.mjs';
+import { eventually, json } from './cluster.mjs';
+import { directTrial } from './direct-trial.mjs';
 
 // Use the real package converter, then submit the archive through the public upload API.
 // This also lets the tests exercise manifest fields independently of cowctl's options.
@@ -146,19 +147,12 @@ async function checkTrialLimits(cluster, tenant, worker, source, low, high, limi
   });
   json({ status: response.status, text: await response.text() }, 200, 'stage a version without activating');
   const before = await cluster.api(path, { token: tenant.token });
-  const version = before.versions.find(entry => entry.versionId === 'v1');
-  assert.ok(version);
-  const body = {
-    workerId: `${tenant.name}/${worker}`, versionId: 'v1', definitionHash: version.definitionHash,
-    contentHash: version.contentHash, routed: true,
-  };
-  const trial = async limits => json(await request(cluster.urls[cluster.nodes[0]], '/__coworkerd/trial-load', {
-    method: 'POST', token: cluster.management, body: { ...body, limits }, timeout: 10000,
-  }), 200, 'trial with prospective limits');
-  for (const limits of [null, { cpuMs: 0 }, { memoryMiB: -1 }, { cpuMs: 1.5 }, { other: 1 }]) {
-    json(await request(cluster.urls[cluster.nodes[0]], '/__coworkerd/trial-load', {
-      method: 'POST', token: cluster.management, body: { ...body, limits },
-    }), 400, 'malformed prospective limits');
+  const send = await directTrial(cluster, cluster.nodes[0], tenant, worker, 'v1');
+  const full = limits => ({ ...limits, subrequests: 0, d1Queries: 0 });
+  const trial = async limits => json(await send(full(limits)), 200, 'trial with prospective limits');
+  const valid = full(high);
+  for (const limits of [null, { cpuMs: 0 }, { ...valid, memoryMiB: -1 }, { ...valid, cpuMs: 1.5 }, { ...valid, other: 1 }]) {
+    json(await send(limits), 400, 'malformed prospective limits');
   }
   const refused = await trial(low);
   assert.equal(refused.ok, false, JSON.stringify(refused));

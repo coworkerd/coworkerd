@@ -6,9 +6,25 @@
 #include "tenant-response.h"
 
 #include <charconv>
+#include <iostream>
 #include <map>
 
 namespace coworkerd::control {
+
+struct ControlReports {
+  void reportMissing(std::string, std::string, std::string, coworkerd::state::CodeKey) {
+    std::cerr << "[control] missing tenant content" << std::endl;
+  }
+  void reportDeleted(std::string, std::string) {
+    std::cerr << "[control] deleted namespace still referenced" << std::endl;
+  }
+  void reportUnreferenced(coworkerd::state::CodeKey, uint64_t) {
+    std::cerr << "[control] unreferenced tenant content" << std::endl;
+  }
+  void unprovenUsage(const coworkerd::state::HourlyUsageKey&, const std::string&) {
+    std::cerr << "[control] unproven usage contribution" << std::endl;
+  }
+};
 
 // One binding per admitted API. Only the stateless storage adapters live
 // across requests. The inventory, its guards and its sums never do.
@@ -26,6 +42,19 @@ public:
     KJ_REQUIRE(writer.local.role == state::MemberFeatures::CONTROL_PLANE, "expected the control plane");
   }
   KJ_DISALLOW_COPY_AND_MOVE(InventoryRequests);
+
+  // Tool inspection needs the same verified read and page traversal as
+  // administration. It never schedules repair or obtains API privileges.
+  static kj::Promise<void> visitTool(BucketWriter<Objects>& writer, Reports& reports,
+      std::optional<std::string> tenant, TenantInventory::Visitor visit) {
+    KJ_REQUIRE(writer.local.role == state::MemberFeatures::TOOL, "expected the deployment tool");
+    writer.requireReady();
+    Storage storage(writer.transport.objects, writer.storage, reports);
+    BucketMaintenance<Objects, Reports> maintenance(writer.reader.names, reports, writer.options.minimumAgeMs);
+    Source source(storage, writer.reader.names.tenants, maintenance.jobs);
+    TenantInventory inventory(source, 1000);
+    co_await inventory.visit(DeploymentTool{}, std::move(tenant), std::move(visit));
+  }
 
   // One administrative page. The consumer retains the continuation
   // history across HTTP calls, including empty intermediate pages.

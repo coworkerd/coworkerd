@@ -330,7 +330,6 @@ void storedClaims(kj::WaitScope& wait) {
     Store store(b);
     auto& m = b.tenants.at("a");
     m.writer = std::string(16, 'a');
-    m.generation = 1;
     m.deletion = "null";
     m.hostnames[host] = {number, 1};
     m = decodeManifest(encodeManifest(m, {}), "a", 1);

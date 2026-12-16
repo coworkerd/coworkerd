@@ -26,7 +26,8 @@ export async function workerHistory(cluster) {
     console.log(new URL(request.url).pathname.split('/').at(-1));
     return new Response('logged');
   } };`;
-  for (const name of ['writer', 'other']) await cluster.deploy(tenant, name, source);
+  await cluster.deploy(tenant, 'writer', source);
+  const deployed = await cluster.deploy(tenant, 'other', source);
   const emit = async (node, name, message) => {
     const reply = await request(cluster.urls[node], '/' + tenant.name + '/' + name + '/' + message);
     assert.deepEqual(reply, { status: 200, text: 'logged' });
@@ -79,10 +80,8 @@ export async function workerHistory(cluster) {
     assert.deepEqual(after.lines, before.lines);
     assert.equal(after.keptLines, 0);
     assert.deepEqual((await direct(first, '&after=' + before.next)).lines, []);
-    await eventually('the returning node serves the deployed version', async () => {
-      const state = await cluster.state(first);
-      assert.equal(String(state.storage.appliedTenantsRevision), String((await cluster.api('/v1/status')).storage.tenantsRevision));
-    });
+    // The second publication includes both Workers of this tenant.
+    await cluster.waitForChange(tenant.path, deployed);
     await emit(first, 'writer', 'after-restart');
     const saved = await snapshot(first, ['one', 'three', 'after-restart']);
     assert.ok(saved.lines.at(-1).seq > before.next);

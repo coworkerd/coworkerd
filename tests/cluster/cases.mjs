@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertStatus, eventually, json, request } from './cluster.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
+import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
 import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 import { nodeModuleGuide } from './node-module-guide.mjs';
@@ -522,27 +523,18 @@ export async function webSocketLocalPlacement(cluster) {
   }
 }
 
-async function waitForDatabaseCatalog(cluster) {
-  const { storage } = await cluster.api('/v1/status');
-  const revision = BigInt(storage.tenantsRevision);
-  await eventually('every node has applied the database catalog', async () => {
-    await Promise.all(cluster.nodes.map(async node => {
-      const { storage } = await cluster.state(node);
-      assert.ok(BigInt(storage.appliedTenantsRevision) >= revision, node);
-    }));
-  });
-}
-
 async function sqlAtomicity(cluster) {
   const { path, token } = await cluster.tenant('sql-test');
   const database = `${path}/databases/ledger`;
-  const { database: created, revision, tenantIndexRevision } = await cluster.api(database, { method: 'POST', token });
-  const { storage } = await cluster.api('/v1/status');
-  assert.equal(tenantIndexRevision, storage.tenantsRevision);
+  const { database: created, revision, change } = await cluster.api(database, { method: 'POST', token });
   assert.equal(revision, created.createdRevision);
   const retried = await cluster.api(database, { method: 'POST', token });
-  assert.deepEqual(retried, { tenant: 'sql-test', tenantIndexRevision, database: created });
-  await waitForDatabaseCatalog(cluster);
+  assert.equal(retried.tenant, 'sql-test');
+  assert.equal(retried.revision, revision);
+  assert.deepEqual(retried.database, created);
+  assert.notDeepEqual(retried.change, change);
+  await cluster.waitForChange(path, change);
+  await cluster.waitForChange(path, retried.change);
   const query = (body) => cluster.api(`${database}/query`, { method: 'POST', token, body, timeout: 35000 });
   // The database's namespace can take time to become visible on the nodes.
   await eventually('database serves SELECT', async () => {
@@ -569,11 +561,12 @@ async function sqlAtomicity(cluster) {
 // one run in 450 found fewer than five for one of them. A tenant's quota has to allow the limit.
 async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candidates = cluster.nodes } = {}) {
   const databases = new Map([...counts.keys()].map(node => [node, []]));
-  let revision = 0;
+  let change;
   for (let i = 0; i < limit && [...counts].some(([node, count]) => databases.get(node).length < count); i++) {
     const path = `${tenant.path}/databases/db-${i}`;
-    const { database, revision: createdAt } = await cluster.api(path, { method: 'POST', token: tenant.token });
-    revision = Math.max(revision, createdAt);
+    const created = await cluster.api(path, { method: 'POST', token: tenant.token });
+    const { database } = created;
+    change = created.change;
     const [owner] = shardOwnerOrder(candidates, database.namespaceId, 0);
     const selected = databases.get(owner);
     if (selected && selected.length < counts.get(owner)) {
@@ -581,23 +574,17 @@ async function createDatabaseHomes(cluster, tenant, counts, { limit = 64, candid
     }
   }
   for (const [node, count] of counts) assert.equal(databases.get(node).length, count, `database placement on ${node}`);
-  assert.ok(revision > 0, 'database creation returns a catalog revision');
-  // Avoid opening a shard while its designated owner is still waiting for the namespace catalog.
-  await eventually('all peers have applied the database catalog', async () => {
-    await Promise.all(cluster.nodes.map(async node => {
-      const state = await cluster.state(node);
-      assert.ok(Number(state.storage.appliedTenantsRevision) >= revision, `${node} has applied revision ${revision}`);
-    }));
-  });
-  return { databases, revision };
+  // The last serial creation includes all the earlier names in this tenant.
+  await cluster.waitForChange(tenant.path, change);
+  return { databases, change };
 }
 
 export async function threadedDatabaseRelease(cluster) {
   const tenant = await cluster.tenant('sql-release');
   const path = `${tenant.path}/databases/ledger`;
   await waitForDurableMembership(cluster);
-  const { database } = await cluster.api(path, { method: 'POST', token: tenant.token });
-  await waitForDatabaseCatalog(cluster);
+  const { database, change } = await cluster.api(path, { method: 'POST', token: tenant.token });
+  await cluster.waitForChange(tenant.path, change);
   const result = await cluster.api(`${path}/query`, {
     method: 'POST', token: tenant.token, body: { sql: 'SELECT 1 AS ready' },
   });
@@ -679,9 +666,8 @@ async function threadedSqlCliParity(cluster) {
   const cli = async (...args) => JSON.parse(await cluster.runCowctl(
     ['d1', ...args, '--json'], { cwd, token: tenant.token, env: { HOME: cwd } }));
 
-  // Let the fixture wait on the tenant index before any SQL claims the shard.
-  const { database: source } = await cli('create', 'books', '--no-wait');
-  await waitForDatabaseCatalog(cluster);
+  const { database: source, change: sourceChange } = await cli('create', 'books', '--no-wait');
+  await cluster.waitForChange(tenant.path, sourceChange);
   const migration = await cli('migrations', 'create', source.name, 'create books');
   await writeFile(join(migration.directory, migration.created), `CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
 CREATE UNIQUE INDEX book_title ON books(title);
@@ -727,8 +713,8 @@ INSERT INTO books VALUES (1, 'One');
   const exported = await cli('export', source.name, '--output', 'backup.sql');
   assert.equal(exported.success, true);
   assert.equal(exported.mode, 'atomic');
-  const { database: backup } = await cli('create', 'books-backup', '--no-wait');
-  await waitForDatabaseCatalog(cluster);
+  const { database: backup, change: backupChange } = await cli('create', 'books-backup', '--no-wait');
+  await cluster.waitForChange(tenant.path, backupChange);
   await importFile(backup.name, 'backup.sql');
 
   await execute(source.name, "INSERT INTO books VALUES (3, 'After bookmark')");
@@ -740,7 +726,7 @@ INSERT INTO books VALUES (1, 'One');
   assert.equal(restored.database, 'books-restored');
   assert.equal(restored.point.bookmark, point.bookmark);
   assert.notEqual(restored.namespaceId, source.namespaceId);
-  await waitForDatabaseCatalog(cluster);
+  await cluster.waitForChange(tenant.path, restored.change);
   const historical = { name: restored.database, namespaceId: restored.namespaceId };
   for (const db of [backup, historical]) {
     await eventually(`${db.name} serves the restored schema`, async () => {
@@ -791,23 +777,17 @@ INSERT INTO books VALUES (1, 'One');
 async function threadedDatabaseAlarm(cluster) {
   const tenant = await cluster.tenant('sql-alarm', { durableObjectNamespaces: 64 });
   const databases = new Map();
-  let revision = 0;
+  let change;
   for (let i = 0; i < 64 && databases.size < 2; i++) {
     const path = `${tenant.path}/databases/db-${i}`;
     const created = await cluster.api(path, { method: 'POST', token: tenant.token });
-    revision = Math.max(revision, created.revision);
+    change = created.change;
     const [owner] = shardOwnerOrder(cluster.nodes, created.database.namespaceId, 0);
     if (!databases.has(owner)) databases.set(owner, { ...created.database, path, owner });
   }
   assert.equal(databases.size, 2, 'two nodes own different databases');
-  await eventually('each peer has the database catalog and full durable membership', async () => {
-    await Promise.all(cluster.nodes.map(async node => {
-      const state = await cluster.state(node);
-      assert.ok(Number(state.storage.appliedTenantsRevision) >= revision, `${node} has applied revision ${revision}`);
-      const candidates = state.membership.members.filter(member => member.durableProcesses > 0 && member.state === 'active');
-      assert.deepEqual(candidates.map(member => member.nodeId).sort(), cluster.nodes, `${node} sees every candidate`);
-    }));
-  });
+  await cluster.waitForChange(tenant.path, change);
+  await waitForDurableMembership(cluster);
 
   await Promise.all([...databases.values()].map(async db => {
     const query = body => cluster.api(`${db.path}/query`, { method: 'POST', token: tenant.token, body });
@@ -865,7 +845,7 @@ async function threadedDatabasePlacement(cluster) {
   const candidates = [threaded, secondOwner];
   await waitForDurableMembership(cluster, candidates);
   const counts = new Map([[threaded, 2], [secondOwner, 1]]);
-  const { databases, revision } = await createDatabaseHomes(cluster, tenant, counts, { candidates });
+  const { databases, change } = await createDatabaseHomes(cluster, tenant, counts, { candidates });
   const selected = [...databases.values()].flat();
   const peerUrls = new Map(await Promise.all([threaded, secondOwner].map(async node => {
     const address = await cluster.compose(['port', node, '8934']);
@@ -873,7 +853,7 @@ async function threadedDatabasePlacement(cluster) {
     return [node, `http://${address}`];
   })));
   const sqlAt = async (ingress, db, body) => json(await request(peerUrls.get(ingress),
-    `/__coworkerd/databases/${tenant.name}/${db.name}/query`,
+    `/__coworkerd/databases/${tenant.name}/${db.name}/${db.namespaceId}/query`,
     { method: 'POST', token: cluster.management, body, timeout: 15000 }), 200, `${ingress} SQL to ${db.name}`);
   const publicSql = (db, body) => cluster.api(`${db.path}/query`, {
     method: 'POST', token: tenant.token, body, timeout: 35000,
@@ -986,13 +966,12 @@ async function threadedDatabasePlacement(cluster) {
   await cluster.refreshUrl(secondOwner);
   await eventually('the secondOwner node rejoins before the threaded owner is killed', async () => {
     await durableGeneration(cluster, secondOwner);
-    const state = await cluster.state(secondOwner);
-    assert.ok(Number(state.storage.appliedTenantsRevision) >= revision);
     await Promise.all(cluster.nodes.filter(node => node !== secondOwner).map(async node => {
       const { membership } = await cluster.state(node);
       assert.ok(membership.members.some(member => member.nodeId === secondOwner && member.durableProcesses > 0));
     }));
   }, { timeout: 45000 });
+  await cluster.waitForChange(tenant.path, change);
   await takeOver(threaded, secondOwner);
 }
 
@@ -1351,8 +1330,8 @@ async function durableDatabaseOwnerDrain(cluster) {
   const tenant = await cluster.tenant('durable-db-owner-drain');
   const path = `${tenant.path}/databases/ledger`;
   await waitForDurableMembership(cluster);
-  await cluster.api(path, { method: 'POST', token: tenant.token });
-  await waitForDatabaseCatalog(cluster);
+  const { change } = await cluster.api(path, { method: 'POST', token: tenant.token });
+  await cluster.waitForChange(tenant.path, change);
   const query = body => cluster.api(`${path}/query`, { method: 'POST', body, token: tenant.token });
   const traces = () => cluster.compose(['logs', '--no-color', '--no-log-prefix', node]);
   const executions = async () => (await cluster.state(node)).executions.filter(row =>
@@ -1549,7 +1528,7 @@ async function durableHomeReuse(cluster, placeWaiter = false) {
   for (const name of ['home-first', 'home-second', 'home-third']) {
     const tenant = await cluster.tenant(name);
     tenants.push(tenant);
-    await cluster.deploy(tenant, 'worker', `
+    tenant.change = await cluster.deploy(tenant, 'worker', `
       import { DurableObject } from 'cloudflare:workers';
       let copy;
       export class Counter extends DurableObject {
@@ -1594,7 +1573,7 @@ async function durableHomeReuse(cluster, placeWaiter = false) {
     assert.equal(child.lifecycle.durableAdmission.homeReservedBytes, 0);
     return child;
   });
-  await waitForDatabaseCatalog(cluster);
+  for (const tenant of tenants) await cluster.waitForChange(tenant.path, tenant.change);
   const roots = new Map();
   for (const tenant of [first, second]) {
     const copies = [];
@@ -3150,7 +3129,7 @@ async function threadedSqlColdRegistration(cluster) {
   const peerAddress = await cluster.compose(['port', owner, '8934']);
   assert.match(peerAddress, /^127\.0\.0\.1:\d+$/);
   const ownerControl = `http://${peerAddress}`;
-  const path = `/__coworkerd/databases/${tenant.name}/${db.name}/query`;
+  const path = `/__coworkerd/databases/${tenant.name}/${db.name}/${db.namespaceId}/query`;
   const query = sql => request(ownerControl, path, {
     method: 'POST', token: cluster.management, body: { sql }, timeout: 35000,
   });
@@ -3437,12 +3416,10 @@ async function invocationBudgets(cluster, { timeout } = {}) {
 async function d1InvocationBudgets(cluster) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant('d1-budget');
-  await cluster.api(tenant.path, { method: 'PATCH', body: { defaultLimits: { subrequests: 5, d1Queries: 2 } } });
-  const { storage: { tenantsRevision } } = await cluster.api('/v1/status');
-  await eventually('the D1 budget is visible on every node', async () => {
-    const states = await Promise.all(cluster.nodes.map(id => cluster.state(id)));
-    assert.ok(states.every(state => BigInt(state.storage.appliedTenantsRevision) >= BigInt(tenantsRevision)));
+  const { change } = await cluster.api(tenant.path, {
+    method: 'PATCH', body: { defaultLimits: { subrequests: 5, d1Queries: 2 } },
   });
+  await cluster.waitForChange(tenant.path, change);
   await cluster.api(`${tenant.path}/databases/budget-db`, { method: 'POST', token: tenant.token });
   await cluster.deploy(tenant, 'budget-child', respondWith('ok'));
   await cluster.deploy(tenant, 'd1-edge', `
@@ -3534,12 +3511,8 @@ async function invocationBudgetLifetime(cluster, withD1) {
   const [node] = cluster.nodes;
   const tenant = await cluster.tenant(budgetLifetime.tenant);
   if (withD1) {
-    await cluster.api(tenant.path, { method: 'PATCH', body: { defaultLimits: { d1Queries: 1 } } });
-    const { storage: { tenantsRevision } } = await cluster.api('/v1/status');
-    await eventually('the lifetime fixture has the new D1 limit', async () => {
-      const states = await Promise.all(cluster.nodes.map(id => cluster.state(id)));
-      assert.ok(states.every(state => BigInt(state.storage.appliedTenantsRevision) >= BigInt(tenantsRevision)));
-    });
+    const { change } = await cluster.api(tenant.path, { method: 'PATCH', body: { defaultLimits: { d1Queries: 1 } } });
+    await cluster.waitForChange(tenant.path, change);
     await cluster.api(`${tenant.path}/databases/lifetime-db`, { method: 'POST', token: tenant.token });
   }
   await cluster.deploy(tenant, 'budget-lifetime', `
@@ -3716,13 +3689,11 @@ async function cpuIsolation(cluster) {
   } };`;
   await cluster.deploy(tenant, 'burner', burner);
   await cluster.deploy(tenant, 'neighbor', respondWith('neighbor'));
-  await cluster.api(`${tenant.path}/workers/burner`, {
+  const { change } = await cluster.api(`${tenant.path}/workers/burner`, {
     token: tenant.token, method: 'PATCH', body: { limits: { cpuMs: 1500 } },
   });
+  await cluster.waitForChange(tenant.path, change);
   await eventually('both Workers warm in the target node', async () => {
-    const state = await cluster.state(node);
-    const status = await cluster.api('/v1/status');
-    assert.equal(String(state.storage.appliedTenantsRevision), String(status.storage.tenantsRevision));
     assert.deepEqual(await workerCall(cluster, node, tenant, 'burner'), { status: 200, text: 'warm' });
     assert.deepEqual(await workerCall(cluster, node, tenant, 'neighbor'), { status: 200, text: 'neighbor' });
   });
@@ -4672,11 +4643,6 @@ async function durableCopyReservationRefusal(cluster) {
   const tenant = await cluster.tenant('copy-reservation-refusal', { durableObjectNamespaces: 64 });
   const { databases } = await createDatabaseHomes(cluster, tenant, new Map([[owner, 1]]));
   const [db] = databases.get(owner);
-  const { storage: { tenantsRevision } } = await cluster.api('/v1/status');
-  await eventually('each node applies the tenant index containing the ledger', async () => {
-    const states = await Promise.all(cluster.nodes.map(node => cluster.state(node)));
-    assert.ok(states.every(state => BigInt(state.storage.appliedTenantsRevision) >= BigInt(tenantsRevision)));
-  });
   const sql = sql => request(cluster.urls.apiserver, `${db.path}/query`, {
     method: 'POST', token: tenant.token, body: { sql }, timeout: 10000,
   });
@@ -5386,12 +5352,8 @@ async function durableRotationRecovery(cluster) {
     migrations: [{ tag: 'v1', new_sqlite_classes: ['Record'] }],
   };
   for (const name of ['writer', 'reader']) await cluster.deploy(tenant, name, worker, { wrangler });
-  const { workerId, versions: [{ versionId, definitionHash, contentHash }] } =
-    await cluster.api(`${tenant.path}/workers/writer`, { token: tenant.token });
-  const trial = json(await request(cluster.urls[threaded], '/__coworkerd/trial-load', {
-    method: 'POST', token: cluster.management, timeout: 10000,
-    body: { workerId, versionId, definitionHash, contentHash, routed: true },
-  }), 200, 'trial load on a threaded node');
+  const send = await directTrial(cluster, threaded, tenant, 'writer');
+  const trial = json(await send(), 200, 'trial load on a threaded node');
   assert.equal(trial.ok, true, trial.message);
   assert.equal(trial.dispatched, true);
   assert.match(trial.processId, /^q\d+$/);

@@ -6886,14 +6886,20 @@ kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
 
 // Hold the database's rebuild gate through completion even if CONTROL
 // abandons the request. No later selection may race this installation.
-kj::Promise<void> DurableLog::prepareWriterRoot(std::shared_ptr<const data::WriterOpening> opening) {
+kj::Promise<void> DurableLog::prepareWriterImage(std::shared_ptr<const data::WriterOpening> opening) {
   auto& owner = opening->start.local;
   KJ_REQUIRE(opening->owns() && owner.nodeId == settings.nodeId && owner.nodeEpoch == nodeEpoch &&
       registeredAt(nodeEpoch) && lease && enabled() && rebuildFileWorkers);
+  // Two durable numbers can successively occupy the same process slot.
+  // Protect the physical file even while a cancelled install finishes.
   auto name = data::databasePrefix(opening->db());
+  if (opening->db().number) {
+    auto route = opening->route();
+    name = route.objectName + "/" + std::to_string(route.facet);
+  }
   return runRebuildFileJob(name, [opening = std::move(opening), lease = lease,
       pool = rebuildFileWorkers.get(), root = settings.stackDirectory] {
-    opening->installRoot(root, [&] {
+    opening->installImage(root, [&] {
       return pool->running() && lease->judge(opening->start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD;
     });
     return true;

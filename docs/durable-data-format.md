@@ -103,6 +103,13 @@ do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b
 
 ### 2.1 Deleting a facet
 
+Explicitly deleting a facet deletes that facet and every stored descendant.
+Follow parent numbers in the registry, even through a marked entry. Apply
+the steps below to each number. A successor may mark the parent first,
+but it cannot report success for the deletion until every number in the
+subtree has a confirmed `.deleted`. Clearing a database instead keeps
+the selected database (section 10).
+
 1. The owner stops admitting work on that number and settles work already admitted. It creates its term's deletion request, confirms its presence, **then** checks that its term is still the shard's latest. Only then, under its lease, may it create `.deleted`. Only a confirmed `.deleted` allows a successful reply, reuse of the name or removal of the directory. A lost reply followed by a failed or empty probe leaves the outcome unknown and the number closed to writes.
 2. Before choosing its first cut on a facet, a successor lists that number's deletion
    requests, checks `.deleted` and, if unmarked, reads the directory. A cut of a
@@ -118,6 +125,12 @@ do/949958e7f6fb0d19c93335377d8a71f474a972b6826623e15d640c6db1437e93/objects/df6b
    remove only exact names for that number from the current or earlier terms.
    Leave higher terms' requests in place. No cut is needed for this cleanup.
    Later passes catch late requests.
+
+For example, confirm requests for a parent and child, then change owners
+before either mark lands. On the first attempt to open the parent, the
+successor marks it instead and finishes the child's deletion too.
+If the parent is already marked on retry, its registration still leads
+to the child. A missing live name alone cannot establish success.
 
 ## 3. Reading a database
 
@@ -1627,17 +1640,30 @@ The four properties of [cluster state](cluster-state.md), section 1, and for thi
   as part of a complete scan. Check each continuation before using its page.
 
   For an object listing that keeps a continuation T across visits, report
-  a failed request using T and credit no page. If the store gave no answer,
-  keep T. If it answered with a failure, recheck ownership on the next visit
-  and request the first page of the same listing. If that too fails, keep T.
-  A successful first page establishes that the store rejected T, regardless
-  of error code. It ends the old pass and starts a new one with that page.
+  a failed request using T and credit no page. Keep T if the reply was lost,
+  including a lost body after successful headers. If the store answered
+  with a failure, recheck ownership on the next visit and request the first
+  page of the same listing. If that too fails, keep T. A successful first
+  page establishes that the store rejected T, regardless of error code.
+  It ends the old pass and starts a new one with that page.
 
-  Carry over only the last name processed in the old pass, in memory.
-  Start at the beginning even when that name is known. Do not pause at a
-  page boundary until the scan has passed that name or reached the end.
-  This lets a scan reach later pages even if every saved token is rejected.
-  Check a repeated alarm wake against database zero again (section 11).
+  Discard the old token history and any partial object. The boundary is
+  the last name processed in the pass just replaced. Keep only that name
+  in memory and start at the beginning. Do not pause between pages until
+  the scan has passed that name or reached the end.
+
+  For alarm hints, a scheduling error cannot force a pause before that
+  boundary is passed. Repeated interruptions must not keep a later hint
+  waiting when a restart can reach it. For example, list A, B and a due C
+  on separate pages with a budget of one page per visit. The store rejects
+  the token after B. On a slow restart it rejects the token after A before
+  the scan passes B. A fast restart passes A at B and pauses. Repeat the
+  two rejections. This time the fast restart runs through C without
+  pausing at B. After the second interruption while catching up, continue
+  to the end despite the page budget or an earlier scheduling error.
+  A failed listing or loss of ownership can still stop it. Report
+  scheduling errors. Completing the pass restores the ordinary budget.
+  Check any repeated alarm wake against database zero (section 11).
 - On a truncated multipart page, pass the returned key marker and upload id
   marker back together as an opaque cursor. Require a fresh, complete pair within the
   prefix. Follow it even on an empty page or when it differs from the last
