@@ -154,6 +154,12 @@ struct WakeScanCursor {
   uint64_t pendingMinDueUnixMs = 0;
   bool done = false;
   ContinuationCycleState cycleState;
+  // An answered failure is tentative until a fresh first page succeeds.
+  // Keep the original cursor for a failed probe. A restart may cross
+  // the page budget to get beyond this name, never to skip names.
+  std::string lastName;
+  bool probeFirst = false;
+  bool catchingUp = false;
 };
 
 // Result of one bounded-page wakeDuePage pass. Returns BOTH the updated
@@ -221,6 +227,8 @@ kj::Promise<WakePageResult> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
     uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor = {},
     size_t maxPages = DEFAULT_WAKE_SCAN_PAGE_BUDGET);
 
+// A rejected continuation reports the failed LIST via firstError. Retain
+// the returned cursor even on error and check authority on the next visit.
 // The scheduling pass visits each object at its earliest hint, including
 // future wakes. It shares the split-object cursor with wakeDuePage but
 // never opens a database or reconciles hints. On scheduler failure it

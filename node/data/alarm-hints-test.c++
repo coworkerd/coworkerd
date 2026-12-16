@@ -2666,6 +2666,7 @@ public:
   uint64_t putCalls = 0;
   uint64_t headCalls = 0;
   uint64_t listCalls = 0;
+  std::function<bool(const std::string&)> rejectList;
   uint64_t deleteCalls = 0;
   size_t pageSize = 2;
 
@@ -2808,6 +2809,10 @@ private:
       const auto delimiter = queryParam(query, "delimiter");
       const auto startAfter = queryParam(query, "start-after");
       const auto token = queryParam(query, "continuation-token");
+      if (rejectList && rejectList(token)) {
+        co_await sendHttp(*stream, 400, "Bad Request", "");
+        co_return;
+      }
       const auto maxKeysStr = queryParam(query, "max-keys");
       const uint32_t maxKeys = maxKeysStr.empty() ? 1000 : static_cast<uint32_t>(std::stoul(maxKeysStr));
 
@@ -2977,6 +2982,85 @@ private:
   kj::Own<kj::ConnectionReceiver> listener;
   kj::TaskSet tasks;
 };
+
+// One page per visit. Use the real LIST client so a failed HTTP reply
+// is distinguishable from losing the connection without an answer.
+void testRejectedContinuation(kj::AsyncIoContext& io) {
+  auto& wait = io.waitScope;
+  auto& network = io.provider->getNetwork();
+  RawLoopbackS3Server s3(network.parseAddress("127.0.0.1", 0).wait(wait)->listen());
+  s3.pageSize = 1;
+  ObjectStoreConfig cfg;
+  cfg.backend = "s3";
+  cfg.endpoint = "http://127.0.0.1:" + std::to_string(s3.port());
+  cfg.bucket = "coworkerd";
+  cfg.accessKey = cfg.secretKey = "test-only";
+  ObjectStore objects(cfg, network, io.provider->getTimer());
+  FakeAlarmSource source;
+  source.revocations = std::make_shared<NamespaceRevocations>();
+  auto hints = makeHintStore(objects, FORMAT_BODY, alwaysValidLease(), SHARD_COUNT, source.revocations);
+  auto name = [&](const std::string& id, uint64_t due) {
+    return key(AlarmHint{SHARD_A, id, source.ownedTerm, 2, due});
+  };
+  s3.objects[name(OBJ_1, 5)] = FORMAT_BODY;
+  s3.objects[name(OBJ_2, 10)] = FORMAT_BODY;
+  s3.objects[name(OBJ_3, 0)] = FORMAT_BODY;
+  s3.objects[name(OBJ_COLD, 90)] = FORMAT_BODY;
+  WakeScanCursor cursor;
+  std::vector<std::pair<std::string, uint64_t>> wakes;
+  std::vector<std::string> requests;
+  bool refuse = false;
+  s3.rejectList = [&](const auto& token) {
+    requests.push_back(token);
+    return std::exchange(refuse, false);
+  };
+  auto visit = [&](bool fail = false) {
+    requests.clear();
+    refuse = fail;
+    auto page = scheduleHintPage(*hints, source, SHARD_A, source.ownedTerm, SHARD_COUNT,
+        cursor, 1, [&](const Object& object, uint64_t due) { wakes.emplace_back(object.objectId, due); })
+        .wait(wait);
+    KJ_REQUIRE((page.firstError != kj::none) == fail, "lost LIST result");
+    if (fail) {
+      KJ_REQUIRE(!page.cursor.done && requests.size() == 1, "credited a rejected page");
+    }
+    cursor = std::move(page.cursor);
+  };
+  visit();
+  visit(true);
+  KJ_REQUIRE(requests.front() == "1" && wakes.empty(), "wrong rejected page");
+  visit(true);
+  KJ_REQUIRE(requests.front().empty(), "did not check first page");
+  visit();
+  KJ_REQUIRE(requests.size() == 1 && requests.front() == "1" && wakes.size() == 1, "lost token after failed first page");
+
+  // Each restart must pass the previous name, even with a one-page
+  // budget. A changed first page must replace the old split object.
+  cursor = {};
+  wakes.clear();
+  visit();
+  for (size_t pass = 1; pass <= 3; ++pass) {
+    visit(true);
+    KJ_REQUIRE(requests.front() == std::to_string(pass), "wrong continuation");
+    if (pass == 1) {
+      s3.objects.erase(name(OBJ_1, 5));
+      s3.objects[key(AlarmHint{SHARD_A, OBJ_1, source.ownedTerm, 1, 6})] = FORMAT_BODY;
+    }
+    wakes.clear();
+    visit();
+    KJ_REQUIRE(requests.size() == pass + 1 && requests.front().empty(), "restart made no progress");
+    KJ_REQUIRE(!wakes.empty() && wakes.front().first == OBJ_1 && wakes.front().second == 6,
+        "used discarded split hint");
+  }
+  KJ_REQUIRE(cursor.done && wakes.size() == 4 && wakes[2].first == OBJ_3 && wakes[2].second == 0,
+      "starved due alarm");
+  cursor = {};
+  visit();
+  visit(true);
+  source.owner = false;
+  visit();
+  KJ_REQUIRE(cursor.done && requests.empty(), "probed after losing owner");
+}
 
 // Items 3, 4, 12, 14, 18, 20: Full real-HTTP coverage of BOTH makeHintStore(ObjectStore&, ...)
 // (via ObjectStore::createOnce from #581) AND makeLocatorStore(ObjectStore&, ...) over
@@ -3518,6 +3602,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
 int main() {
   auto io = kj::setupAsyncIo();
   auto& wait = io.waitScope;
+  coworkerd::data::testRejectedContinuation(io);
   coworkerd::data::testHintFormattingGenerationLeaseAndPlacement(wait);
   coworkerd::data::testEarliestDueAcrossPagesSplitObjectsAndColdObjects(wait);
   coworkerd::data::testMarkDueTakeoverBoundedCountsLeaseExpiryAndFacets(wait);
