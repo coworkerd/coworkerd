@@ -458,7 +458,7 @@ ApiAnswer inspectWorkers(const WorkerSnapshot& view, std::span<const SecretsKey>
     return ApiAnswer::ok(read.describe(*worker, *w));
   }
   auto out = R"({"tenant":)" + quote(m.tenantId) + R"(,"revision":)" + quote(std::to_string(m.revision)) +
-      R"(,"generation":)" + std::to_string(m.generation) + R"(,"workers":[)";
+      R"(,"workers":[)";
   for (auto& [name, w]: m.workers) {
     if (out.back() != '[') out += ',';
     out += read.describe(name, w);

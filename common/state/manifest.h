@@ -85,7 +85,7 @@ struct HostnamePair {
 struct Manifest {
   std::string tenantId, status;
   std::optional<std::string> note;
-  uint64_t revision, generation, createdAtUnixMs, updatedAtUnixMs;
+  uint64_t revision, createdAtUnixMs, updatedAtUnixMs;
   std::string writer;  // same 16 lowercase hex digits as ChangeKey::writer (§7.1)
   ComputationId computation;  // fresh per computation, stable across retries of its bytes
   ManifestQuotas quotas;

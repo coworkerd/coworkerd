@@ -55,7 +55,6 @@ struct Fixture {
     m.tenantId = "a";
     m.status = "active";
     m.revision = 9007199254740995ull;
-    m.generation = 11;
     m.updatedAtUnixMs = 700;
     m.hostnames["example.org"] = {claims.front().number, 4};
     add("app", "z", 2);
@@ -105,6 +104,9 @@ void inspect() {
   auto record = message.initRoot<json::Json>();
   capnp::JsonCodec().decodeRaw(kj::arrayPtr(list.body.data(), list.body.size()), record);
   auto workers = json::field(record, "workers").getArray();
+  for (auto field: record.getObject()) {
+    check(field.getName() != "generation", "Workers list printed generation");
+  }
   check(list.status == 200 && json::integer(record, "revision") == f.m.revision &&
       workers.size() == 2 && json::text(workers[0], "workerId") == "a/app", "wrong tenant list");
   auto app = workers[0];
