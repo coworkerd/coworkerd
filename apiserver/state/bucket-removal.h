@@ -25,18 +25,26 @@ public:
 
   kj::Promise<void> removeNamespace(std::string tenant, Record::Kind kind, std::string id,
       uint64_t started = Writer::nowUnixMs()) {
+    return releaseNamespace(std::move(tenant), kind, std::move(id), started).ignoreResult();
+  }
+
+  // A retired registration or a permanent tenant deletion can finish
+  // cleanup without a release revision. Neither supplies an API receipt.
+  kj::Promise<std::optional<PublishedTenant>> releaseNamespace(std::string tenant, Record::Kind kind,
+      std::string id, uint64_t started) {
     KJ_REQUIRE(state::validTenantId(tenant) && (tenant != DEFAULT_TENANT || !writer.servesApi()),
         "invalid tenant for namespace removal");
-    return request([tenant = std::move(tenant), kind, id = std::move(id), started](Names& names)
-        -> kj::Promise<void> {
+    std::optional<PublishedTenant> receipt;
+    co_await request([&](Names& names) -> kj::Promise<void> {
       auto record = co_await names.registration(id);
       if (!record) co_return;
       requireStorage(record->tenantId == tenant && record->kind == kind, "namespace identity mismatch");
       // The conditional mark checks this id against every winning base.
       // Only the revision removing it after purge returns its quota. The
       // local stop hook and the earlier deletion notice cannot do so.
-      co_await names.removeExact(*record, started);
+      co_await names.removeExact(*record, started, &receipt);
     });
+    co_return std::move(receipt);
   }
 
   // Each maintenance call handles one candidate. A bare tenant reservation

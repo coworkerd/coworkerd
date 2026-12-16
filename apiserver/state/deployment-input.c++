@@ -7,6 +7,8 @@
 namespace coworkerd::control {
 namespace {
 
+constexpr kj::Exception::DetailTypeId VERSION_CONFLICT = 0x636f776b2d766572ull;
+
 // These are names in the unpacker's in-memory file map only. Never use a
 // supplied path as the name of an object to upload. A tool batch can include
 // additional versions, so walk only the files reached from this definition.
@@ -22,6 +24,10 @@ TenantRefusal quota(const char* name, uint64_t attempted, uint64_t limit) {
 }
 
 }  // namespace
+
+bool isVersionConflict(const kj::Exception& error) {
+  return error.getDetail(VERSION_CONFLICT) != kj::none;
+}
 
 DeploymentVersion DeploymentVersion::prepare(const std::string& tenant, const std::string& worker,
     const std::string& label, const VersionDefinition& source, const DeploymentCode& files) {
@@ -101,13 +107,19 @@ std::variant<Revision, TenantRefusal> DeploymentVersion::propose(
   if (assetBytes > q.assetBytes) return quota("assetBytes", assetBytes, q.assetBytes);
 
   auto worker = workerNameOf(stored.workerId);
-  if (!base.workers.contains(worker) && base.workers.size() >= q.workers)
-    return quota("workers", base.workers.size() + 1, q.workers);
+  const auto workerCount = base.workers.size() + (base.workers.contains(worker) ? 0 : 1);
+  if (workerCount > q.workers) return quota("workers", workerCount, q.workers);
   Revision edit{base};
   auto& versions = edit.manifest.workers[worker].versions;
   auto [at, added] = versions.try_emplace(stored.versionId, ManifestVersion{stored.definitionHash, base.revision + 1});
-  if (!added && at->second.definitionHash != stored.definitionHash)
-    failConflict("deployment label conflict: publish the changed definition under a new versionId");
+  if (!added && at->second.definitionHash != stored.definitionHash) {
+    try {
+      failConflict("deployment label conflict: publish the changed definition under a new versionId");
+    } catch (kj::Exception& error) {
+      error.setDetail(VERSION_CONFLICT, kj::heapArray<kj::byte>(0));
+      throw;
+    }
+  }
   if (versions.size() > q.versionsPerWorker)
     return quota("versionsPerWorker", versions.size(), q.versionsPerWorker);
 
