@@ -156,8 +156,21 @@ private:
       if (!parsed) continue;
       if (marks) {
         auto name = std::get_if<state::NamespaceKey>(&*parsed);
-        if (!name || !name->deleted) continue;
-        co_await marked(name->namespaceId, scan.retirement);
+        if (!name) continue;
+        if (name->deleted) {
+          co_await marked(name->namespaceId, scan.retirement);
+        } else {
+          // §6.3 late data or an unfinished upload can arrive without
+          // either a namespace mark or a surviving tenant manifest.
+          // Let the mark entry handle marked ids, including retirement.
+          auto& names = writer.reader.names;
+          auto record = co_await names.registration(name->namespaceId);
+          if (record && record->tenantId != DEFAULT_TENANT &&
+              (co_await writer.storage.deleted(record->tenantId)) &&
+              !(co_await names.deleted(name->namespaceId))) {
+            co_await removal.resumeNamespace(name->namespaceId);
+          }
+        }
         ++scan.index;
         co_return false;
       }

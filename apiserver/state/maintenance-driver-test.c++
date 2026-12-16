@@ -313,6 +313,22 @@ void cancellation(kj::WaitScope& wait) {
       w.o.count("list " + namespacesPrefix()) == 1, "replayed a completed id or lost failed id");
 }
 
+void deletedOwners(kj::WaitScope& wait) {
+  World w(wait);
+  auto& o = w.o;
+  o.add(database);
+  o.add(worker);
+  o.add(Record{other, "b", Record::CLASS, 1024, 1});
+  o.data[dead] = encodeDeletion(TenantDeletion{"a", 1});
+  o.data[mark] = encodeDeletion(NamespaceDeletion{db, 2});
+  w.driver.startNamespaceMarks();
+  w.finish();
+  check(w.recovery.namespaces == std::vector<std::string>{db, cls},
+      "lost unmarked registration of a deleted owner or revisited a marked id");
+  check(!o.count("list " + state::tenantPrefix("a")) &&
+      !o.count("list " + state::manifestsPrefix("a")), "required a surviving tenant manifest");
+}
+
 void retirement(kj::WaitScope& wait) {
   World w(wait);
   auto& o = w.o;
@@ -414,6 +430,7 @@ int main() {
   inventory(wait);
   cycles(wait);
   cancellation(wait);
+  deletedOwners(wait);
   retirement(wait);
   interrupted(wait);
 }
