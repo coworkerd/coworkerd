@@ -49,7 +49,6 @@
 #include "durable-log.h"
 #include "durable-log-port.h"
 #include "alarm-schedule.h"
-#include "durable-transaction.h"
 #include "durable-shards.h"
 #include "durable-root-guard.h"
 #include "parked-websocket.h"
