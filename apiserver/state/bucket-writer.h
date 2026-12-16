@@ -2,6 +2,7 @@
 
 #include "bucket-claims.h"
 #include "bucket-registry.h"
+#include "route-edit.h"
 #include "state/bucket-changes.h"
 
 #include <kj/debug.h>
@@ -133,6 +134,45 @@ public:
     }
     if (!stopped) idle.push_back(kj::mv(stream));
     co_return std::move(result);
+  }
+
+  using Trial = std::function<kj::Promise<void>(const state::Manifest&, const state::Manifest&)>;
+
+  // The trial reads immutable content by its tenant keys. Only the exact
+  // base it saw may publish the proposal. A proven winner requires a new
+  // route check, proposal and trial. Never retry a failed publication.
+  kj::Promise<PublishedTenant> activate(std::string id, std::string worker, bool pathRouting,
+      Edit build, Trial trial) {
+    requireReady();
+    KJ_REQUIRE(bool(build) && bool(trial) && !worker.empty(), "missing activation input");
+    const auto role = servesApi() ? state::RouteWriter::API : state::RouteWriter::TOOL;
+    // Keep the API's nine attempts for a deployment racing other writers.
+    for (unsigned attempt = 0; attempt < 9; ++attempt) {
+      auto checked = co_await prepareRouteEdit(reader.claims, role, id, options.defaultHost,
+          pathRouting, std::ref(build), worker);
+      auto base = co_await read(id);
+      if (!base || base->status != "active") failConflict("activation requires an active tenant");
+      auto proposed = checked(*base);
+      auto& edit = proposed.manifest;
+      auto target = edit.workers.find(worker);
+      KJ_REQUIRE(target != edit.workers.end() && target->second.active.has_value() &&
+          edit.revision == base->revision && edit.computation == base->computation &&
+          edit.outbound == base->outbound, "invalid activation proposal");
+      for (const auto& object: proposed.content)
+        KJ_REQUIRE(object.key.tenantId == id && state::verifyContent(object), "invalid activation content");
+      for (auto& object: proposed.content) co_await storage.upload(std::move(object));
+      proposed.content.clear();
+      co_await storage.checkWriter();
+      co_await trial(*base, edit);
+      // TenantStore will verify the entire graph and recheck new references
+      // at commit. The synchronous edit can be called again after a conflict.
+      auto result = co_await publish(id, [&](const state::Manifest& current) -> std::optional<Revision> {
+        if (current != *base || edit == current) return {};
+        return proposed;
+      });
+      if (result.change || result.manifest == *base) co_return result;
+    }
+    failConflict("tenant changed during activation");
   }
 
   // One request, never an automatic replay. Only a completed operation
