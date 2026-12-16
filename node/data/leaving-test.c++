@@ -2104,10 +2104,10 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
 
     // B stays reachable for a full stability interval (> LOSS_MS), then announces restart!
     const uint64_t tStop = LOSS_MS + 500;
-    tracker.onStoppingNotice("node-b", stopNotice.asReader(), tStop, /*memberEpoch=*/1);
-
     const auto termWithB = makeTerm(SHARD_1, 1, NODE_A, {"node-b"}, 1);
     const std::vector<Member> mEpoch1 = {NODE_A, NODE_B, NODE_C};
+    tracker.onMembership(termWithB, mEpoch1);
+    tracker.onStoppingNotice("node-b", stopNotice.asReader(), tStop, /*memberEpoch=*/1);
     KJ_REQUIRE(tracker.evaluate(termWithB, mEpoch1, false, tStop, LOSS_MS) == PartnerChange::REPLACE);
 
     // Owner switches to term with only C (vacant slot in 3-node cluster).
@@ -2205,6 +2205,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     - Fresh stopping notice on C breaking confirmations acts immediately even when idle!
     {
       PartnerTracker r35(0);
+      r35.onMembership(t3, m4);
       r35.onReachability("node-b", true, 0, 1);
       r35.onReachability("node-c", true, 0, 1);
       r35.onReachability("node-d", true, 0, 1);
@@ -2226,6 +2227,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     and retries keep returning REPLACE while the decisive stop & shortage persist!
     {
       PartnerTracker item25(0);
+      item25.onMembership(t3, m4);
       item25.onReachability("node-b", true, 0, 1);
       item25.onReachability("node-c", true, 0, 1);
       item25.onReachability("node-d", true, 0, 1);
@@ -2253,6 +2255,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     A NEVER regained 2 partners, so retrying while idle MUST still return REPLACE!
     for (const bool evalBeforeChurn : {true, false}) {
       PartnerTracker churn(0);
+      churn.onMembership(t3, m4);
       churn.onReachability("node-b", true, 0, 1);
       churn.onReachability("node-c", true, 0, 1);
       churn.onReachability("node-d", true, 0, 1);
@@ -2271,6 +2274,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
     //     so a pending write immediately gets REPLACE (not KEEP)!
     {
       PartnerTracker item31(0);
+      item31.onMembership(t1, m2);
       item31.onReachability("node-b", true, 0, 1);
       item31.onStoppingNotice("node-b", stopNotice.asReader(), 100, 1);  // Announces restart on epoch 1!
       item31.onReachability("node-b", false, 200, 1);                  // Disconnects at t=200!
@@ -2291,6 +2295,7 @@ void testPartnerTrackerSilenceEpochReadmissionCapAndRuling35() {
       // Without Item 31's fix, B's silence timer resets to 0, leaving only C long-silent
       // (3 - 1 = 2 >= confirmations), wrongly returning KEEP on a pending write!
       PartnerTracker item31Disp(0);
+      item31Disp.onMembership(t3, m4);
       item31Disp.onReachability("node-b", true, 0, 1);
       item31Disp.onReachability("node-c", true, 0, 1);
       item31Disp.onReachability("node-d", true, 0, 1);

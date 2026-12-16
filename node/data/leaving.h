@@ -10,7 +10,6 @@
 #include <functional>
 #include <map>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -167,6 +166,10 @@ class PartnerTracker {
 public:
   explicit PartnerTracker(uint64_t startMonotonicMs);
 
+  // Use one tracker per shard. On adoption, before delivering notices,
+  // and on each membership change, record which open partners still count.
+  // A drop can precede a stop even when no decision ran between the two.
+  void onMembership(const TermRecord& open, std::span<const Member> bucketMembers);
   // Records peer reachability and its required positive membership epoch
   // (`memberEpoch > 0`). Observing a new membership epoch clears any stopping
   // notice from an earlier epoch and starts a fresh reachability stability
@@ -183,9 +186,11 @@ public:
   void pruneDepartedPeers(std::span<const Member> bucketMembers,
       std::span<const std::string> pinnedPartners = {});
   size_t trackedPeerCount() const;
+  size_t stopHistorySize() const;
 
   std::vector<Connection> snapshot(uint64_t nowMonotonicMs) const;
-  // Evaluates partner action. Healthy partners in `currentTerm.partners` are
+  // Also records the supplied membership if first observed here.
+  // Healthy partners in `currentTerm.partners` are
   // never displaced when new nodes join (§13); readmission occurs only into
   // vacant partner slots (`currentTerm.partners.size() < targetPartners`).
   // Pass `draining = true` when confirmations for `currentTerm` were already
@@ -194,36 +199,30 @@ public:
       std::span<const Member> bucketMembersInShardOrder,
       bool writesPending, uint64_t nowMonotonicMs, uint64_t membershipLossMs,
       std::optional<uint32_t> configuredPartners = std::nullopt,
-      bool draining = false) const;
+      bool draining = false);
 
 private:
   struct PeerState {
     bool reachable = false;
     bool announcedStop = false;
     uint64_t memberEpoch = 0;
-    uint64_t stopEpoch = 0;
+    Connection::Notice notice = Connection::Notice::FRESH;
     uint64_t unchangedSinceMs = 0;
   };
-  struct StopTransition {
-    std::string nodeId;
-    bool becameAvailable = false;
-    bool isFreshStop = false;
-  };
-  void recordAvailabilityTransition(const std::string& nodeId, bool becameAvailable, bool isFreshStop);
-  void maybeCompactStopHistory();
+  void updateMembership(std::span<const Member> bucketMembers);
+  void rememberStops();
 
   uint64_t trackingStartMs = 0;
   std::map<std::string, PeerState> peers;
-  // Chronological availability transitions starting from the first active
-  // stopping notice so a decisive stop is preserved across subsequent
-  // disconnects/recoveries until confirmations actually recover (§6.4, ruling 35).
-  std::set<std::string> baseAvailableAtFirstStop;
-  std::vector<StopTransition> stopHistory;
+  // One membership bit per open partner. Each peer holds its own notice
+  // decision, so connection changes never append to the history (§6.4).
+  std::map<std::string, bool> partnerPresent;
+  uint32_t confirmations = 0;
   // First-observation monotonic timestamp for partners with no connection
   // record yet, so evaluating long after boot still observes a full silence
   // interval before requesting replacement (§6.3) and an explicit unreachable
   // observation preserves uninterrupted silence.
-  mutable std::map<std::string, uint64_t> unobservedSinceMs;
+  std::map<std::string, uint64_t> unobservedSinceMs;
 };
 
 // Authority, OPEN-predecessor, and proposal-revalidation guards required before

@@ -8,7 +8,6 @@
 #include <limits>
 #include <set>
 #include <stdexcept>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -635,20 +634,45 @@ kj::Promise<void> leavePermanently(PermanentDepartureIO& io, StopPlan plan) {
 
 PartnerTracker::PartnerTracker(uint64_t startMonotonicMs) : trackingStartMs(startMonotonicMs) {}
 
-void PartnerTracker::recordAvailabilityTransition(const std::string& nodeId,
-    bool becameAvailable, bool isFreshStop) {
-  if (!stopHistory.empty() || isFreshStop) {
-    stopHistory.push_back(StopTransition{nodeId, becameAvailable, isFreshStop});
-  }
+void PartnerTracker::onMembership(const TermRecord& open, std::span<const Member> bucketMembers) {
+  partnerPresent.clear();
+  for (const auto& id : open.partners) partnerPresent.emplace(id, false);
+  confirmations = open.confirmations;
+  updateMembership(bucketMembers);
 }
 
-void PartnerTracker::maybeCompactStopHistory() {
-  if (stopHistory.empty()) return;
-  for (const auto& [_, st] : peers) {
-    if (st.announcedStop || !st.reachable) return;
+void PartnerTracker::updateMembership(std::span<const Member> bucketMembers) {
+  // As in evaluate(), an empty snapshot supplies no membership information.
+  for (auto& [_, present] : partnerPresent) present = bucketMembers.empty();
+  for (const auto& m : bucketMembers) {
+    auto it = partnerPresent.find(m.nodeId);
+    if (it != partnerPresent.end()) it->second = true;
   }
-  baseAvailableAtFirstStop.clear();
-  stopHistory.clear();
+  rememberStops();
+}
+
+void PartnerTracker::rememberStops() {
+  // Classify a fresh notice once, as in PartnerView::rememberStops. Only
+  // actual quorum recovery can make a required stop dispensable, even if
+  // several links change between decisions or a change attempt fails.
+  uint32_t available = 0;
+  for (const auto& [id, present] : partnerPresent) {
+    const auto it = peers.find(id);
+    if (present && it != peers.end() && it->second.reachable && !it->second.announcedStop) {
+      ++available;
+    }
+  }
+  using Notice = Connection::Notice;
+  for (const auto& [id, _] : partnerPresent) {
+    const auto it = peers.find(id);
+    if (it == peers.end()) continue;
+    auto& st = it->second;
+    if (available >= confirmations) {
+      st.notice = st.announcedStop ? Notice::DISPENSABLE : Notice::FRESH;
+    } else if (st.announcedStop && st.notice == Notice::FRESH) {
+      st.notice = Notice::REQUIRED;
+    }
+  }
 }
 
 void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
@@ -667,7 +691,6 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     it->second.reachable = reachable;
     it->second.announcedStop = false;
     it->second.memberEpoch = memberEpoch;
-    it->second.stopEpoch = 0;
     if (!reachable && priorUnobserved) {
       // Explicit unreachable observation for a peer already observed missing:
       // preserve uninterrupted silence start time (§6.3).
@@ -675,10 +698,7 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     } else {
       it->second.unchangedSinceMs = nowMonotonicMs;
     }
-    if (reachable) {
-      recordAvailabilityTransition(nodeId, /*becameAvailable=*/true, /*isFreshStop=*/false);
-    }
-    maybeCompactStopHistory();
+    if (reachable) rememberStops();
     return;
   }
   auto& st = it->second;
@@ -694,7 +714,8 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     const bool wasUnreachable = !st.reachable;
     st.memberEpoch = memberEpoch;
     st.announcedStop = false;
-    st.stopEpoch = 0;
+    // A new epoch alone does not prove that confirmations recovered.
+    if (st.notice != Connection::Notice::REQUIRED) st.notice = Connection::Notice::FRESH;
     if (!reachable && wasUnreachable) {
       st.reachable = false;
     } else {
@@ -706,10 +727,7 @@ void PartnerTracker::onReachability(const std::string& nodeId, bool reachable,
     st.unchangedSinceMs = nowMonotonicMs;
   }
   const bool nowAvailable = st.reachable && !st.announcedStop;
-  if (nowAvailable != wasAvailable) {
-    recordAvailabilityTransition(nodeId, nowAvailable, /*isFreshStop=*/false);
-  }
-  maybeCompactStopHistory();
+  if (nowAvailable && !wasAvailable) rememberStops();
 }
 
 void PartnerTracker::onStoppingNotice(const std::string& nodeId, rpc::Stopping::Reader,
@@ -730,30 +748,16 @@ void PartnerTracker::onStoppingNotice(const std::string& nodeId, rpc::Stopping::
     }
   }
 
-  // Snapshot the pre-notice available peer set when starting a fresh stop timeline.
-  if (stopHistory.empty()) {
-    baseAvailableAtFirstStop.clear();
-    for (const auto& [id, st] : peers) {
-      if (st.reachable && !st.announcedStop) {
-        baseAvailableAtFirstStop.insert(id);
-      }
-    }
-  }
-
   auto [it, inserted] = peers.try_emplace(nodeId);
+  auto& st = it->second;
   if (inserted) {
-    it->second.reachable = true;
-    it->second.announcedStop = true;
-    it->second.memberEpoch = memberEpoch;
-    it->second.stopEpoch = memberEpoch;
-    it->second.unchangedSinceMs = nowMonotonicMs;
-  } else {
-    auto& st = it->second;
-    st.memberEpoch = memberEpoch;
-    st.announcedStop = true;
-    st.stopEpoch = memberEpoch;
+    st.reachable = true;
+    st.unchangedSinceMs = nowMonotonicMs;
   }
-  recordAvailabilityTransition(nodeId, /*becameAvailable=*/false, /*isFreshStop=*/true);
+  st.memberEpoch = memberEpoch;
+  st.announcedStop = true;
+  st.notice = Connection::Notice::FRESH;
+  rememberStops();
 }
 
 void PartnerTracker::noteCommitPending(uint64_t) {
@@ -773,16 +777,16 @@ void PartnerTracker::pruneDepartedPeers(std::span<const Member> bucketMembers,
     if (!keep.contains(it->first)) it = unobservedSinceMs.erase(it);
     else ++it;
   }
-  for (auto it = baseAvailableAtFirstStop.begin(); it != baseAvailableAtFirstStop.end(); ) {
-    if (!keep.contains(*it)) it = baseAvailableAtFirstStop.erase(it);
-    else ++it;
-  }
-  std::erase_if(stopHistory, [&](const StopTransition& ev) { return !keep.contains(ev.nodeId); });
-  maybeCompactStopHistory();
+  std::erase_if(partnerPresent, [&](const auto& p) { return !keep.contains(p.first); });
+  updateMembership(bucketMembers);
 }
 
 size_t PartnerTracker::trackedPeerCount() const {
   return peers.size() + unobservedSinceMs.size();
+}
+
+size_t PartnerTracker::stopHistorySize() const {
+  return partnerPresent.size();
 }
 
 std::vector<Connection> PartnerTracker::snapshot(uint64_t nowMonotonicMs) const {
@@ -793,6 +797,7 @@ std::vector<Connection> PartnerTracker::snapshot(uint64_t nowMonotonicMs) const 
         ? nowMonotonicMs - st.unchangedSinceMs
         : 0;
     result.push_back(Connection{nodeId, st.reachable, st.announcedStop, elapsed});
+    result.back().notice = st.notice;
   }
   return result;
 }
@@ -800,30 +805,25 @@ std::vector<Connection> PartnerTracker::snapshot(uint64_t nowMonotonicMs) const 
 PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
     std::span<const Member> bucketMembersInShardOrder, bool writesPending,
     uint64_t nowMonotonicMs, uint64_t membershipLossMs,
-    std::optional<uint32_t> configuredPartners, bool draining) const {
+    std::optional<uint32_t> configuredPartners, bool draining) {
+  onMembership(currentTerm, bucketMembersInShardOrder);
   if (draining) return PartnerChange::REPLACE;
-
-  std::unordered_map<std::string, uint64_t> memberEpochById;
-  memberEpochById.reserve(bucketMembersInShardOrder.size());
-  for (const auto& m : bucketMembersInShardOrder) {
-    memberEpochById.emplace(m.nodeId, m.nodeEpoch);
-  }
-
-  std::set<std::string> currentPartners(currentTerm.partners.begin(), currentTerm.partners.end());
 
   uint32_t available = 0;
   uint32_t longSilentCount = 0;
   uint32_t announcedStopCount = 0;
   uint32_t droppedCount = 0;
+  bool decisiveStop = false;
 
-  for (const auto& partnerId : currentTerm.partners) {
-    if (!bucketMembersInShardOrder.empty() && !memberEpochById.contains(partnerId)) {
+  for (const auto& [partnerId, present] : partnerPresent) {
+    const auto it = peers.find(partnerId);
+    if (it != peers.end() && it->second.notice == Connection::Notice::REQUIRED) decisiveStop = true;
+    if (!present) {
       // A membership drop excludes the partner whatever its connection
       // reports, as planPartners() does (§6.4).
       ++droppedCount;
       continue;
     }
-    const auto it = peers.find(partnerId);
     if (it == peers.end()) {
       // A partner with no established connection is NOT reachable (§6.3).
       // Anchor silence at first observation (never at 0 when constructed or
@@ -849,38 +849,7 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
     }
   }
 
-  // Rule 3 (announced stop, §6.4 & ruling 35):
-  // Replay chronological availability transitions for `currentTerm.partners`:
-  // - A fresh stop notice that leaves fewer than `confirmations` reachable
-  //   partners triggers immediate REPLACE even while idle, and that decisive
-  //   stop stays active across subsequent disconnects/recoveries until
-  //   reachable partners actually recover to `>= confirmations`!
-  // - A prior dispensable stop notice (leaving >= confirmations reachable)
-  //   does NOT turn a later disconnect into an idle change, and duplicate
-  //   notices are ignored.
-  if (!stopHistory.empty() && available < currentTerm.confirmations) {
-    std::set<std::string> replayAvail;
-    for (const auto& p : currentTerm.partners) {
-      if (baseAvailableAtFirstStop.contains(p)) replayAvail.insert(p);
-    }
-    bool decisiveStop = false;
-    for (const auto& ev : stopHistory) {
-      if (!currentPartners.contains(ev.nodeId)) continue;
-      if (ev.becameAvailable) {
-        replayAvail.insert(ev.nodeId);
-      } else {
-        replayAvail.erase(ev.nodeId);
-      }
-      if (ev.isFreshStop && replayAvail.size() < currentTerm.confirmations) {
-        decisiveStop = true;
-      } else if (replayAvail.size() >= currentTerm.confirmations) {
-        decisiveStop = false;
-      }
-    }
-    if (decisiveStop) {
-      return PartnerChange::REPLACE;
-    }
-  }
+  if (decisiveStop && available < currentTerm.confirmations) return PartnerChange::REPLACE;
 
   // Rule 3 (unannounced silence, including after a prior dispensable stop):
   // require pending writes, insufficient available partners, AND long silence
@@ -910,7 +879,7 @@ PartnerChange PartnerTracker::evaluate(const TermRecord& currentTerm,
 
   for (const auto& m : bucketMembersInShardOrder) {
     if (m.nodeId == currentTerm.owner.nodeId) continue;
-    if (currentPartners.contains(m.nodeId)) continue;
+    if (partnerPresent.contains(m.nodeId)) continue;
     const auto it = peers.find(m.nodeId);
     if (it == peers.end()) continue;  // Never observed reachable.
     const auto& st = it->second;
