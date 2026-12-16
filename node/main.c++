@@ -9268,9 +9268,9 @@ public:
   static constexpr double DURABLE_WAIT_MS = 5000;
   DurableDispatch(ServerCore& server, PeerForwarder& peerForwarder, coworkerd::DurableShards& shards,
       coworkerd::DurableLogPort& logPort, coworkerd::AlarmSchedule& alarmSchedule, capnp::HttpOverCapnpFactory& factory,
-      const kj::HttpHeaderTable& headerTable, kj::Timer& timer)
+      const kj::HttpHeaderTable& headerTable, kj::Timer& timer, coworkerd::catalog::NamespaceDispatch* namespaces)
       : server(server), peerForwarder(peerForwarder), shards(shards), logPort(logPort),
-        alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer) {}
+        alarmSchedule(alarmSchedule), factory(factory), headerTable(headerTable), timer(timer), namespaces(namespaces) {}
 
   using RemoteOpen = std::function<kj::Promise<InvocationAttempt>(
       std::string, ObjectInvocationData, std::string, double, const VersionDefinition&)>;
@@ -9286,6 +9286,7 @@ public:
     std::optional<PeerSocketHandoffOffer> peerSocketHandoff;
     BindingDispatch::LocalOpen localOpen;
     RemoteOpen remoteOpen;
+    std::optional<coworkerd::catalog::NamespaceOwner> forwardedOwner;
   };
 
   // A request from a caller on this node -- a stateless Worker's Binding call, or an object's call. The object's shard
@@ -9453,6 +9454,36 @@ public:
     if (!coworkerd::acceptsForwardedAlarm(request.target.alarmAtUnixMs)) {
       co_return refused(server.refusal("NOT_SUPPORTED", "the threaded durable role only accepts local alarm dispatch", 501));
     }
+    // The sender's tree carries a deadline, not an admitted Worker. Load
+    // the namespace on this owner, even when its tenant is cold.
+    std::unique_ptr<coworkerd::catalog::PendingPlacement> placement;
+    if (auto* catalog = server.catalogIngress(); catalog && request.allocation &&
+        !request.target.isDatabase() && request.target.hops <= MAX_DURABLE_HOPS) {
+      KJ_REQUIRE(namespaces != nullptr);
+      auto& caller = *request.allocation;
+      auto lookup = co_await namespaces->resolve(request.target.namespaceId);
+      if (auto error = std::get_if<coworkerd::catalog::LookupError>(&lookup);
+          error && *error != coworkerd::catalog::LookupError::NOT_FOUND)
+        co_return refused(server.refusal("STORAGE_UNAVAILABLE", "cannot verify the object namespace"));
+      auto owner = std::get_if<coworkerd::catalog::NamespaceOwner>(&lookup);
+      auto pins = owner ? coworkerd::data::forwardedRootPins(catalog->installedRuntime(), *owner,
+          request.workerId, request.target.className) : nullptr;
+      if (!pins) co_return refused(server.refusal("DO_NAMESPACE_UNAVAILABLE",
+          "the forwarded Worker is not active for this Durable Object namespace", 409));
+      auto prepared = co_await catalog->receiveUntil(request.workerId, pins, timer, deadline);
+      if (auto error = std::get_if<coworkerd::catalog::Refusal>(&prepared)) {
+        auto failure = server.refusal(error->code, error->reason, error->status);
+        failure.retryable = error->retryable;
+        co_return refused(failure);
+      }
+      if (requestLeaseEnded(caller.requestLease))
+        co_return refused(server.refusal("LEASE_EXPIRED", "lease expired during object lookup", 410));
+      auto& admitted = std::get<coworkerd::catalog::ReceivedWorker>(prepared);
+      placement = std::move(admitted.placement);
+      caller.workerSource = std::move(admitted.source);
+      caller.pins = std::move(pins);
+      request.forwardedOwner = std::move(*owner);
+    }
     std::string code, reason;
     auto version = checked(request, line, code, reason);
     if (!version) co_return refused(server.refusal(code, reason, code == "DO_HOP_LIMIT" ? 508 : code == "DO_NAMESPACE_UNAVAILABLE" ? 409 : 503));
@@ -9475,7 +9506,8 @@ public:
       co_return refused(server.refusal(immediate->code, immediate->reason, immediate->status));
     }
     auto open = [this, request = std::move(request), version = std::move(version), line, started, deadline,
-            pendingRoute = kj::mv(pendingRoute), shard, expectedEpoch, from = std::move(from)]() mutable
+            placement = std::move(placement), pendingRoute = kj::mv(pendingRoute), shard, expectedEpoch,
+            from = std::move(from)]() mutable
             -> kj::Promise<BindingDispatch::Dispatched> {
       auto route = co_await pendingRoute.addBranch().catch_([](kj::Exception&& error) {
         return coworkerd::ShardRoute::refuse(503, "STORAGE_UNAVAILABLE",
@@ -9646,6 +9678,12 @@ private:
       if (alarm && (!held || !alarmSchedule.alarmFireIsCurrent(*alarm)))
         return server.refusal("DO_ALARM_STALE", "the alarm lost its dispatch authority", 409);
       if (!held) return server.refusal("DO_SHARD_EPOCH_MISMATCH", "the object's shard changed before dispatch", 409);
+      if (request.forwardedOwner && !namespaces->forwarded(*request.forwardedOwner,
+          {target.namespaceId, target.shard}, {coworkerd::data::WRITE_GENERATION, target.shardEpoch},
+          {target.namespaceId, target.objectId},
+          {object.tenant, version->workerId, target.className, {}, "active", request.forwardedOwner->registration.shards},
+          &slot->workerSource->bound().pin))
+        return server.refusal("DO_NAMESPACE_UNAVAILABLE", "the forwarded object binding changed before dispatch", 409);
       if (request.allocation && requestLeaseEnded(request.allocation->requestLease)) {
         server.rejectExpiredLease("lease expired before object execution");
         return server.refusal("LEASE_EXPIRED", "lease expired before object execution", 410);
@@ -9788,6 +9826,7 @@ private:
   capnp::HttpOverCapnpFactory& factory;
   const kj::HttpHeaderTable& headerTable;
   kj::Timer& timer;
+  coworkerd::catalog::NamespaceDispatch* namespaces;
 };
 
 // One request the node makes of an object itself, through the ordinary dispatch: the shard's owner runs it, which
@@ -15545,7 +15584,8 @@ int run(Launch launch) {
     auto owner = server.namespaceOwner(namespaceId);
     alarmSchedule.shardTaken(namespaceId, shard, shardEpoch, owner ? owner->tenant : std::string());
   });
-  DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable, timer);
+  DurableDispatch durable(server, peerForwarder, shards, logPort, alarmSchedule, httpOverCapnpFactory, *headerTable,
+      timer, deployment ? &deployment->catalog().dispatch() : nullptr);
   KJ_DEFER(runtime.dropPendingAdmissions());
   KJ_DEFER(server.webSockets().stopManagedTransports());
   BindingDispatch::LocalOpen socketOpen;
