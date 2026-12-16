@@ -8,11 +8,18 @@
 
 namespace coworkerd::data {
 
+// A mismatching HEAD is an observation of a particular replacement.
+// A conditional range refusal alone does not identify the new bytes.
+struct SelectedRead {
+  std::optional<ltx::Metadata> metadata;
+  std::optional<ListedObject> changedHead;
+};
+
 // Called only on a recovery worker with its own event loop and S3 client.
 // Never use an unpinned range, or conflate a missing object, corrupt input
 // or storage failure with a changed validator. The opener owns retries.
 template <class Store, class Live>
-std::optional<ltx::Metadata> readSelected(Store& store, const FileKey& file, const ListedObject& item,
+SelectedRead readSelectedWithEvidence(Store& store, const FileKey& file, const ListedObject& item,
     const ltx::Codec& codec, const ltx::Page& page, kj::WaitScope& wait, Live live) {
   auto name = key(file);
   requireStorage(file.file.kind != File::CUT && item.key == name && item.size &&
@@ -23,7 +30,8 @@ std::optional<ltx::Metadata> readSelected(Store& store, const FileKey& file, con
   requireStorage(head && head->key == name && ObjectStore::strongETag(head->etag) &&
       head->size, "cannot pin selected input");
   auto tag = std::string_view(head->etag);
-  if (item.etag != tag && item.etag != tag.substr(1, tag.size() - 2)) return {};
+  if (item.etag != tag && item.etag != tag.substr(1, tag.size() - 2))
+    return {std::nullopt, std::move(head)};
   requireStorage(head->size == item.size, "length changed under one validator");
 
   struct Changed {};
@@ -49,10 +57,17 @@ std::optional<ltx::Metadata> readSelected(Store& store, const FileKey& file, con
       page(n, data);
     });
     live();
-    return result;
+    return {std::move(result), std::nullopt};
   } catch (const Changed&) {
     return {};
   }
+}
+
+// Other replay paths restart their entire selection on any change.
+template <class Store, class Live>
+std::optional<ltx::Metadata> readSelected(Store& store, const FileKey& file, const ListedObject& item,
+    const ltx::Codec& codec, const ltx::Page& page, kj::WaitScope& wait, Live live) {
+  return readSelectedWithEvidence(store, file, item, codec, page, wait, std::move(live)).metadata;
 }
 
 }  // namespace coworkerd::data
