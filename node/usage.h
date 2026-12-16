@@ -14,6 +14,12 @@
 
 namespace coworkerd {
 
+struct UsageSources {
+  std::function<std::map<std::string, uint64_t>()> takeCpuNs;         // per tenant since the last call
+  std::function<std::map<std::string, uint64_t>()> residentIsolates;  // per tenant, now
+  std::function<kj::Promise<std::string>()> logLines;                 // the drainer's counts (WorkerdOutput::tenantLines)
+};
+
 // Each tenant's usage on this node (control-plane-api.md section 4): requests (each execution of one of its
 // Workers here), CPU milliseconds (the `completed` rows of those executions, the metering the CPU limit already
 // has), egress bytes (counted through egress()), log lines (the lines the drainer kept for it) and isolate
@@ -27,11 +33,7 @@ namespace coworkerd {
 // those of wallTimeMsForTest() (clockOffsetMsForTest moves them, for the tests of the retention).
 class TenantUsage final {
 public:
-  struct Sources {
-    std::function<std::map<std::string, uint64_t>()> takeCpuNs;         // per tenant since the last call
-    std::function<std::map<std::string, uint64_t>()> residentIsolates;  // per tenant, now
-    std::function<kj::Promise<std::string>()> logLines;                 // the drainer's counts (WorkerdOutput::tenantLines)
-  };
+  using Sources = UsageSources;
   // `store`: where the usage objects go (the node's own identity), or none: counted only.
   TenantUsage(UsageSettings settings, std::string nodeId, std::optional<ObjectStoreConfig> store, kj::Network& network,
       kj::Timer& timer, Sources sources);

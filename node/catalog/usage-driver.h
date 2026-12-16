@@ -11,10 +11,14 @@ namespace coworkerd::catalog {
 // membership and the writer through flushNow(), including on cancellation.
 class UsageDriver {
 public:
-  template <typename Writer>
-  UsageDriver(Writer& writer, UsageSettings settings, TenantUsage::Sources sources, kj::Timer& timer,
+  // Only file membership has no bucket writer. Failure to admit a store
+  // writer must fail startup, never select this constructor.
+  UsageDriver(const MembershipConfig&, UsageSettings, UsageSources, kj::Timer&, std::function<uint64_t()> wallMs);
+
+  template <typename Writer> requires requires(Writer& w) { w.ledger(); }
+  UsageDriver(Writer& writer, UsageSettings settings, UsageSources sources, kj::Timer& timer,
       std::function<uint64_t()> wallMs)
-      : UsageDriver(writer.ledger(), [&writer](uint64_t now) { return writer.sweep(now); },
+      : UsageDriver(&writer.ledger(), [&writer](uint64_t now) { return writer.sweep(now); },
             settings, std::move(sources), timer, std::move(wallMs)) {}
   KJ_DISALLOW_COPY_AND_MOVE(UsageDriver);
 
@@ -32,9 +36,12 @@ public:
 
 private:
   using Sweep = std::function<kj::Promise<void>(uint64_t)>;
-  UsageDriver(TenantAccounting&, Sweep, UsageSettings, TenantUsage::Sources, kj::Timer&,
+  UsageDriver(TenantAccounting*, Sweep, UsageSettings, UsageSources, kj::Timer&,
       std::function<uint64_t()>);
-  TenantAccounting& ledger;
+  size_t dirtyCount() const { return ledger ? ledger->dirtyCount() : 0; }
+  std::string backend() const { return ledger ? "objectStore" : "none"; }
+
+  TenantAccounting* const ledger;
   Sweep sweep;
   UsageSettings settings;
   kj::Timer& timer;

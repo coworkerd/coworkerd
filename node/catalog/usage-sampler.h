@@ -9,9 +9,9 @@ namespace coworkerd::catalog {
 // Neither the process pool nor the log drainer needs a resident tenant.
 class UsageSampler {
 public:
-  UsageSampler(TenantAccounting& ledger, TenantUsage::Sources sources, const kj::MonotonicClock& clock,
+  UsageSampler(TenantAccounting& ledger, UsageSources sources, const kj::MonotonicClock& clock,
       std::function<uint64_t()> wallMs)
-      : ledger(ledger), sources(std::move(sources)), clock(clock), wallMs(std::move(wallMs)), last(clock.now()) {}
+      : UsageSampler(&ledger, std::move(sources), clock, std::move(wallMs)) {}
   KJ_DISALLOW_COPY_AND_MOVE(UsageSampler);
 
   void request(const std::string& tenant);
@@ -22,6 +22,10 @@ public:
 
 private:
   friend class UsageDriver;
+  UsageSampler(TenantAccounting* ledger, UsageSources sources, const kj::MonotonicClock& clock,
+      std::function<uint64_t()> wallMs)
+      : ledger(ledger), sources(std::move(sources)), clock(clock), wallMs(std::move(wallMs)), last(clock.now()) {}
+
   // The management view holds only this process's observations for the
   // current and previous hours. It never supplies a writer baseline.
   void charge(const std::string&, const std::string&, UsageCounts);
@@ -30,8 +34,8 @@ private:
   std::string hoursJson() const;
   std::map<std::string, std::map<std::string, std::optional<UsageCounts>>> hours;
   std::string previousHour;
-  TenantAccounting& ledger;
-  TenantUsage::Sources sources;
+  TenantAccounting* const ledger;
+  UsageSources sources;
   const kj::MonotonicClock& clock;
   std::function<uint64_t()> wallMs;
   kj::TimePoint last;
