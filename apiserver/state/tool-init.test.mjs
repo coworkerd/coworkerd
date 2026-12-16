@@ -24,6 +24,10 @@ test('settle competing proposals before control admission and serve only the sco
   let delayed, trials = 0, rejectTrial = false;
   const batchTrials = [];
   const statements = [];
+  const selected = { through: '9007199254740993', checksum: '9223372036854775809', imageSha256: 'a'.repeat(64) };
+  const selections = [], copies = [];
+  const latestTenant = () => JSON.parse(objects.get([...objects.keys()]
+    .filter(name => name.startsWith('tenants/a/manifest/')).sort().at(-1)));
   let failure;
   const server = createServer(async (req, res) => {
     try {
@@ -64,6 +68,26 @@ test('settle competing proposals before control admission and serve only the sco
         return reply(200, '<ListBucketResult><IsTruncated>' + more + '</IsTruncated>' + tail + entries + '</ListBucketResult>');
       }
       if (req.method === 'POST' && url.pathname.startsWith('/__coworkerd/databases/')) {
+        const [, , , tenant, name, namespaceId, action, operationId] = url.pathname.split('/');
+        if (action === 'restore-point' || action === 'restore') {
+          assert.equal(req.headers['x-coworkerd-sql-remaining-ms'], undefined);
+          assert.equal(tenant, 'a');
+          const db = latestTenant().databases[name];
+          assert.equal(db.id, namespaceId);
+          if (action === 'restore-point') {
+            assert.equal(name, 'books');
+            const input = JSON.parse(Buffer.concat(chunks));
+            selections.push(input);
+            if (input.timestamp === '10') return reply(404, '{"code":"RESTORE_POINT_NOT_FOUND"}');
+            return reply(200, JSON.stringify({ namespaceId, ...selected, writtenAtUnixMs: '200' }));
+          }
+          assert.equal(Buffer.concat(chunks).length, 0);
+          assert.equal(db.status, 'restoring');
+          assert.equal(db.restore.operationId, operationId);
+          assert.equal(db.restore.resolved.checksum, selected.checksum);
+          copies.push(namespaceId);
+          return reply(200, JSON.stringify({ namespaceId, operationId, firstFileUnixMs: '450' }));
+        }
         const remaining = Number(req.headers['x-coworkerd-sql-remaining-ms']);
         assert.ok(remaining > 0 && remaining <= 30000);
         const body = JSON.parse(Buffer.concat(chunks));
@@ -138,7 +162,9 @@ test('settle competing proposals before control admission and serve only the sco
       }
       const tag = '"' + createHash('sha256').update(stored).digest('hex') + '"';
       res.setHeader('etag', tag);
-      res.setHeader('last-modified', new Date().toUTCString());
+      const modified = new Date().toUTCString();
+      res.setHeader('date', modified);
+      res.setHeader('last-modified', modified);
       if (req.headers.range) {
         assert.equal(req.headers['if-match'], tag);
         const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range);
@@ -592,6 +618,36 @@ test('settle competing proposals before control admission and serve only the sco
     const uncertain = await request('POST', bookPath + '/query?resultsFormat=ROWS_AND_COLUMNS', key.credential, insert, 503);
     assert.equal(uncertain.code, 'RESULT_UNCERTAIN');
     assert.deepEqual(statements.slice(1), [{ url: target + 'ROWS_AND_COLUMNS', body: insert }]);
+    const info = bookPath + '/time-travel/info';
+    const restore = bookPath + '/time-travel/restore';
+    const bookmark = `cwk2_${database.namespaceId}.${selected.through}.${selected.checksum}.${selected.imageSha256}`;
+    await request('GET', info + '?timestamp=1&timestamp=2', key.credential, undefined, 400);
+    await request('GET', info + '?bookmark=invalid', key.credential, undefined, 400);
+    await request('GET', info + '?timestamp=10', key.credential, undefined, 404);
+    assert.deepEqual(await request('GET', info, key.credential), {
+      database: 'books', point: { revision: selected.through, writtenAtUnixMs: '200', bookmark },
+    });
+    const operationId = 'restore-books-001';
+    const copy = { name: 'copy', operationId, bookmark };
+    await request('POST', restore, key.credential, { ...copy, timestamp: '250' }, 400);
+    const completed = await request('POST', restore, key.credential, copy);
+    assert.equal(completed.phase, 'completed');
+    assert.equal(completed.operationId, operationId);
+    assert.equal(completed.database, 'copy');
+    assert.notEqual(completed.namespaceId, database.namespaceId);
+    assert.deepEqual(completed.point, { revision: selected.through, bookmark });
+    const active = latestTenant().databases.copy;
+    assert.equal(active.id, completed.namespaceId);
+    assert.equal(active.restoredAtUnixMs, '450');
+    assert.equal(active.restore, null);
+    assert.equal(active.restoreReceipt.sourceNamespaceId, database.namespaceId);
+    assert.deepEqual(active.restoreReceipt.resolved, active.restoreReceipt.requested);
+    const replay = await request('POST', restore, key.credential, copy);
+    assert.equal(replay.namespaceId, completed.namespaceId);
+    assert.equal(replay.revision, completed.revision);
+    await request('POST', restore, key.credential, { ...copy, name: 'other' }, 409);
+    assert.deepEqual(selections, [{ timestamp: '10' }, { timestamp: '9223372036854775807' }, selected]);
+    assert.deepEqual(copies, [completed.namespaceId]);
     await request('DELETE', 'tenants/a/credentials/' + key.keyId, admin);
     await request('GET', 'tenants/a', key.credential, undefined, 401);
     const member = [...objects.keys()].find(k => k.startsWith('members/control-plane-'));

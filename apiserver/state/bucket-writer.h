@@ -245,6 +245,7 @@ public:
 private:
   template <typename> friend class CredentialRequests;
   template <typename> friend class BucketRemoval;
+  template <typename> friend class RestoreRequests;
   template <typename> friend class WorkerManagement;
   template <typename, typename> friend class InventoryRequests;
   template <typename, typename, typename> friend class MaintenanceDriver;
