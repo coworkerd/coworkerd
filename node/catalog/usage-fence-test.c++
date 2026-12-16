@@ -38,6 +38,7 @@ struct Store {
   std::map<std::string, std::string> data;
   std::vector<std::string> mutations;
   size_t lists = 0;
+  size_t failedReads = 0;
   kj::Promise<void>* gate = nullptr;
   kj::Promise<void>* listing = nullptr;
   kj::Promise<void>* reading = nullptr;
@@ -69,7 +70,10 @@ struct Store {
 
   kj::Promise<ObjectResponse> get(std::string name) {
     if (reading) co_await *std::exchange(reading, nullptr);
-    if (name == failedRead) failStorage("failed fixture GET");
+    if (name == failedRead) {
+      ++failedReads;
+      failStorage("failed fixture GET");
+    }
     if (!data.contains(name)) co_return ObjectResponse{404, "<Error><Code>NoSuchKey</Code></Error>"};
     co_return ObjectResponse{200, data.at(name)};
   }
@@ -403,7 +407,8 @@ void definitiveReplies(kj::WaitScope& wait) {
     f.store.failedRead = key(row);
     usage->ledger().charge("x", hour, {5});
     check(!flushUsageBatch(usage->ledger(), 1).wait(wait) && f.store.mutations.empty() &&
-        owner.held("n") && f.journal().ends_with("clean\n"), "failed seed did not stay clean");
+        f.store.failedReads == 1 && owner.held("n") && f.journal().ends_with("clean\n"),
+        "failed seed did not stay clean");
     f.store.failedRead.clear();
     auto reply = owner.createOnce(key(row), encodeUsageRecord(row, {8})).wait(wait);
     check(!reply.created && reply.status == 412 && owner.held("n") && f.journal().ends_with("clean\n"),
@@ -553,7 +558,7 @@ void dirtyLimit(kj::WaitScope& wait) {
   check(!ledger.admitsLoad(), "dirty limit not reached");
   UsageId id{"n", hour, "x"};
   check(ledger.flush(id).wait(wait) && !ledger.isDirty(id) && ledger.dirtyCount() == DIRTY_LIMIT - 1 &&
-      ledger.admitsLoad() && f.store.mutations == std::vector{key(row)} &&
+      ledger.admitsLoad() && !f.store.failedReads && f.store.mutations == std::vector{key(row)} &&
       f.store.data.at(key(row)) == encodeUsageRecord(row, {1}), "first row did not free its dirty slot");
 }
 
