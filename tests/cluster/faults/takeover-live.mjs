@@ -1,5 +1,5 @@
 // Run explicitly with the development build's coworkerd-data-ox-keys.
-// node tests/cluster/faults/takeover-live.mjs <kernel> both|missing
+// node tests/cluster/faults/takeover-live.mjs <kernel> two|both|missing|four
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -75,9 +75,12 @@ async function fence(cluster, node, term) {
   return { node, fenced: Buffer.from(bytes, 'base64').equals(expected) };
 }
 
-async function run(cluster, barriers, missing) {
+async function run(cluster, barriers, mode) {
   const { order, namespaceId, shard, object } = await place(cluster);
-  const [first, next, other] = order;
+  const [first, next, other, fourth] = order;
+  const missing = mode === 'missing' || mode === 'four';
+  const initial = mode === 'two' ? [first, next] : order;
+  const survivors = mode === 'two' ? [next] : [next, other];
   const position = namespaceId + '/' + shard + '/1';
   async function call(node, action, body, attempt = 1) {
     const result = await request(cluster.urls[node], '/takeover/probe', {
@@ -94,7 +97,10 @@ async function run(cluster, barriers, missing) {
     return snap;
   }
 
-  const owner = await active(cluster, first, order);
+  // Deploy with every service running. In the two-member case the
+  // third node leaves before the namespace receives its first request.
+  if (mode === 'two') await stop(barriers, other, 'before-first-use', position, {});
+  const owner = await active(cluster, first, initial);
   const value = randomUUID();
   const confirmed = await call(first, 'confirmed', value);
   assert.deepEqual(json(confirmed, 200, 'original write'), { id: object, value });
@@ -102,10 +108,13 @@ async function run(cluster, barriers, missing) {
   const [old] = readTerms(before.entries);
   assert.equal(old.shard, shard);
   assert.equal(old.namespaceId, namespaceId);
-  assert.deepEqual([...old.partners].sort(), [next, other].sort());
+  assert.deepEqual([...old.partners].sort(), initial.slice(1).sort());
   await stop(barriers, first, 'after-confirmation', position, { owner, old });
+  // For P=3,Q=2 one of the original partners remains absent even
+  // after the second answer becomes available.
+  if (fourth) await stop(barriers, fourth, 'absent-through-open', position, { old });
   const gate = missing && await stop(barriers, other, 'before-takeover', position, { old });
-  const successor = await active(cluster, next, missing ? [next] : [next, other]);
+  const successor = await active(cluster, next, missing ? [next] : survivors);
   let pending;
   if (gate) {
     const rejected = await call(next, 'blocked-write', randomUUID());
@@ -125,8 +134,8 @@ async function run(cluster, barriers, missing) {
     await gate.restore();
     await active(cluster, other, [next, other]);
     assert.deepEqual(await active(cluster, next, [next, other]), successor);
-  } else {
-    await active(cluster, other, [next, other]);
+  } else if (mode === 'both') {
+    await active(cluster, other, survivors);
   }
   let recovered = await call(next, 'successor-read');
   if (gate) {
@@ -143,21 +152,23 @@ async function run(cluster, barriers, missing) {
     const start = pending.find(row => row.key.endsWith('/0000000000000002')).key + '.start';
     assert.deepEqual(after.entries.filter(row => row.key !== start), pending, 'replaced the waiting proposal');
   }
-  const journals = await Promise.all(old.partners.map(node => fence(cluster, node, old)));
+  const journals = await Promise.all(survivors.map(node => fence(cluster, node, old)));
   const parser = join(process.env.COWORKERD_CLUSTER_BIN_DIR ?? 'build', 'coworkerd-data-ox-keys');
   const parsed = await oxKeys(parser, after.keys, { signal: barriers.signal });
-  checkPublishedRoot({ before, after, parsed, owner, successor, confirmed, recovered, journals });
+  checkPublishedRoot({ before, after, parsed, owner, successor, confirmed, recovered, journals,
+    members: initial.length, absent: fourth });
   console.log('Takeover', { shard, owner, successor, journals });
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const { runSuite } = await import('../run.mjs');
   const [kernel, mode] = process.argv.slice(2);
-  assert.ok(kernel && ['both', 'missing'].includes(mode), 'expected kernel directory and both or missing');
+  assert.ok(kernel && ['two', 'both', 'missing', 'four'].includes(mode), 'expected kernel directory and case');
   const name = 'takeover-' + mode;
-  const probe = cluster => withBarriers(name, b => run(cluster, b, mode === 'missing'),
+  const probe = cluster => withBarriers(name, b => run(cluster, b, mode),
     { signal: cluster.signal, processes: fixtureProcesses(cluster) });
   const options = {
+    fourNodes: mode === 'four',
     nodeComposeResources: { cpus: 2 },
     membership: { ttlSeconds: 6, heartbeatIntervalMs: 1000, livenessGraceMs: 3000, listIntervalMs: 200 },
     composeOverlay: fileURLToPath(new URL('./takeover-store.yml', import.meta.url)),

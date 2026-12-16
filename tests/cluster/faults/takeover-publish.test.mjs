@@ -64,3 +64,30 @@ test('a final bucket listing cannot prove publication before the successor opene
     assert.throws(() => checkPublishedRoot(input), assert.AssertionError);
   }
 });
+
+test('the sole partner suffices for two members and two of three suffice for four', () => {
+  for (const members of [2, 4]) {
+    const input = sample();
+    input.members = members;
+    const bytes = JSON.parse(input.before.entries[0].body);
+    if (members === 2) {
+      bytes.partners = ['b'];
+      input.journals.pop();
+    } else {
+      bytes.partners = ['b', 'c', 'd'];
+      bytes.confirmations = 2;
+      input.absent = 'd';
+    }
+    input.before.entries[0].body = JSON.stringify(bytes);
+    checkPublishedRoot(input);
+    assert.throws(() => checkPublishedRoot({ ...input, members: 3 }), assert.AssertionError);
+    assert.throws(() => checkPublishedRoot({ ...input, journals: input.journals.slice(1) }), assert.AssertionError);
+    assert.throws(() => checkPublishedRoot({ ...input, absent: 'b' }), assert.AssertionError);
+    if (members === 4) {
+      assert.throws(() => checkPublishedRoot({ ...input, absent: 'outside' }), assert.AssertionError);
+      bytes.confirmations = 1;
+      input.before.entries[0].body = JSON.stringify(bytes);
+      assert.throws(() => checkPublishedRoot(input), assert.AssertionError);
+    }
+  }
+});

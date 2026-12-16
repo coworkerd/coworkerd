@@ -7,13 +7,17 @@ const digest = text => createHash('sha256').update(text).digest('hex');
 // One fresh root and one confirmed commit. Match the keys decoded by oxKeys
 // to a successful request on the storage relay. A later GET, an attempt
 // still in flight or a failed conditional create cannot prove publication.
-export function checkPublishedRoot({ before, after, parsed, confirmed, recovered, owner, successor, journals }) {
+export function checkPublishedRoot({ before, after, parsed, confirmed, recovered, owner, successor, journals,
+  members = 3, absent }) {
   const [old, extra] = readTerms(before.entries);
   assert.ok(old && !extra && old.start === 'open' && !old.released);
   assert.equal(old.owner, owner.nodeId);
   assert.equal(old.nodeEpoch, owner.epoch);
-  assert.equal(old.partners.length, 2);
-  assert.equal(old.confirmations, 1);
+  assert.ok([2, 3, 4].includes(members));
+  assert.equal(old.partners.length, members - 1);
+  assert.equal(old.confirmations, members === 4 ? 2 : 1);
+  if (members === 4) assert.ok(old.partners.includes(absent) && absent !== successor.nodeId);
+  else assert.equal(absent, undefined);
   assert.ok(old.partners.includes(successor.nodeId));
   const history = readTerms(after.entries);
   assert.equal(history.length, 2);
@@ -59,6 +63,7 @@ export function checkPublishedRoot({ before, after, parsed, confirmed, recovered
 
   // These disk receipts are sampled after service. They cannot establish
   // the order of earlier finish replies or replace the missing-peer case.
-  assert.deepEqual(journals.map(row => row.node).sort(), [...old.partners].sort());
+  const expected = old.partners.filter(node => node !== absent);
+  assert.deepEqual(journals.map(row => row.node).sort(), expected.sort());
   for (const row of journals) assert.equal(row.fenced, true, 'missing partner fence');
 }

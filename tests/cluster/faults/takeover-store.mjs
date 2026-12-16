@@ -1,4 +1,4 @@
-// Runs only in the backend of an isolated three-node case.
+// Runs only in the backend of an isolated takeover case.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -42,7 +42,7 @@ function relay() {
   let seq = 0;
   let overflow = false;
   const events = [];
-  for (const index of [1, 2, 3]) {
+  for (const index of [1, 2, 3, 4]) {
     createServer((incoming, outgoing) => {
       const { headers, method, url } = incoming;
       const [path, query] = url.split('?', 2);
