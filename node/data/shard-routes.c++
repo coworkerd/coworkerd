@@ -309,6 +309,50 @@ private:
       co_await inputs.refreshMembers();
       KJ_REQUIRE(live() && grant->live(), "expired during member refresh");
     }
+    data::NodeFinish finish{service.timer, inputs.finishTimeout,
+      [control](const std::string& id) { return control->port.dataPeer(id); }};
+    auto returnWork = [&] {
+      // During a live epoch change the old budget and writers survive.
+      // Settle the original LOG slots before freezing the file inventory.
+      data::OwnerRestart::Work work;
+      work.stop = [control, live, key](const data::TermRecord& prior) {
+        KJ_REQUIRE(live() && !control->openings.contains(key),
+            "previous writer is still active");
+        control->revocations->revokeTerm(prior.shard, {data::WRITE_GENERATION, prior.number});
+      };
+      work.settle = [owner = grant.get()](data::TermRecord prior) {
+        return owner->settlePreviousWriters(std::move(prior));
+      };
+      work.policy = data::writerPolicy(grant->registration());
+      return work;
+    };
+    if (latest && !start && latest->owner != self && inputs.directory && inputs.departure) {
+      // The successor cannot get past a sole OPEN until its holder
+      // returns. Follow only decided VOID links. Never decide a start
+      // on behalf of the successor or use a locator as an upload grant.
+      auto cursor = *latest;
+      while (cursor.previousTerm) {
+        auto prior = co_await terms.previous(shard, cursor.number);
+        KJ_REQUIRE(prior.has_value() && prior->shard == shard && prior->number == cursor.previousTerm &&
+            prior->owner == cursor.previousOwner, "inconsistent predecessor");
+        auto opened = co_await terms.start(shard, prior->number);
+        if (opened == data::Start::VOID) {
+          cursor = std::move(*prior);
+          continue;
+        }
+        if (opened == data::Start::OPEN && prior->owner.nodeId == self.nodeId &&
+            prior->owner.nodeEpoch < self.nodeEpoch && prior->partners.empty() &&
+            !(co_await terms.release(shard, prior->number))) {
+          KJ_REQUIRE(live() && grant->live());
+          data::OwnerRestart holder(*grant, *members, claim, finish, *inputs.directory,
+              {self.nodeId, instance, self.nodeEpoch}, *inputs.departure, *prior,
+              std::nullopt, returnWork(), inputs.policy);
+          auto answer = co_await holder.run();
+          KJ_REQUIRE(!answer && live() && grant->live(), "obsolete sole-holder return");
+        }
+        break;
+      }
+    }
     bool retry = latest && !released && latest->owner == self;
     bool restart = false;
     std::optional<state::NodeRegistration> originalOwner;
@@ -381,21 +425,8 @@ private:
         unresolved.erase(it);
       }
     };
-    data::NodeFinish finish{service.timer, inputs.finishTimeout,
-      [control](const std::string& id) { return control->port.dataPeer(id); }};
     if (restart && !originalOwner) {
-      // During a live epoch change the old budget and writers survive.
-      // Settle the original LOG slots before freezing the file inventory.
-      data::OwnerRestart::Work work;
-      work.stop = [control, live, key](const data::TermRecord& prior) {
-        KJ_REQUIRE(live() && !control->openings.contains(key),
-            "previous writer is still active");
-        control->revocations->revokeTerm(prior.shard, {data::WRITE_GENERATION, prior.number});
-      };
-      work.settle = [owner = grant.get()](data::TermRecord prior) {
-        return owner->settlePreviousWriters(std::move(prior));
-      };
-      work.policy = data::writerPolicy(grant->registration());
+      auto work = returnWork();
       auto attempt = std::make_shared<Return>(proposal, std::move(grant), std::move(members));
       attempt->restart.emplace(*attempt->grant, *attempt->members, std::move(claim), std::move(finish),
           *inputs.directory, state::NodeRegistration{self.nodeId, instance, self.nodeEpoch},

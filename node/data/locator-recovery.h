@@ -57,7 +57,12 @@ public:
     // normal directory-checked restart while the member is protected.
     bool returning = local && local->nodeId == latest->owner.nodeId &&
         local->nodeEpoch > latest->owner.nodeEpoch;
-    if (release || returning || hooks.lost(latest->owner)) co_await hooks.consider(std::move(*latest));
+    // A live successor may itself be waiting for this node's older
+    // OPEN to publish. The route checks the chain and both receipts.
+    bool priorLocal = local && local->nodeId == clue.nodeId && clue.memberEpoch < local->nodeEpoch &&
+        clue.shardEpoch < latest->number && !(co_await terms.start(clue.shard, latest->number));
+    if (release || returning || priorLocal || hooks.lost(latest->owner))
+      co_await hooks.consider(std::move(*latest));
   }
 
   // Supply retirement evidence to the alarm module. The only candidate
