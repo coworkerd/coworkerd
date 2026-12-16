@@ -573,8 +573,9 @@ private stdin pipe and add these callbacks to `writerSockets.process`.
 Use a bounded outer timeout.
 
 - `waitForReady()` consumes the child's `ready` line after revision 3
-  negotiation. The node has registered the actual child pid, generation
-  and inherited socket through the process pool's launch callback.
+  negotiation. The node uses the same launch callback as the process
+  pool, with the actual pid, generation and inherited socket supplied
+  by the fixture. Only after READY does this fixture request service.
 - `dispatch()` writes `run` and a newline to the child once the node
   holds the reservation. The node has also started rotating the process
   and rejected a new request. The outstanding hold protects this one.
@@ -595,9 +596,16 @@ SQLite, send CLOSED and keep running. Only after the node reports
 drain does `releaseExit()` write `exit` and a newline to the child.
 Here `waitForExit()` only needs to collect the exit status.
 
-This case withdraws a provisional registration at `serve`, retries the
-same cut and rejects a conflicting dispatch. `serve` means the node
-has selected the image. Observe `writerSockets.process.attached` for
+Both runs use the daemon's `openObject` and `reserveObject` calls.
+Two concurrent first reservations share a root slot, cut and account.
+Return both holds unsent before changing the code identity. The
+subsequent dispatch keeps that identity until it exits. A missing
+generation, stale epoch, wrong tenant or different shard must fail.
+
+The graceful case also withdraws a provisional registration at
+`serve`, retries the same cut and rejects a conflicting dispatch.
+`serve` means the node has selected the image. Observe
+`writerSockets.process.attached` for
 evidence that the child passed verification and OPEN and the node
 wrote the ATTACH reply. The callback runs after the control thread resumes.
 Neither observation establishes a successful SQL read or client result.
@@ -609,8 +617,9 @@ remainder. Only the latter should fit. After draining and checking
 the publication receipt, the full allowance should fit again. Replay
 from the fresh bucket and verify the checksum and SQL as above. This
 case covers a new root with no partners or existing siblings. The fixture
-supplies process registration, lease and local slot. Daemon dispatch and
-the first routed client result need separate coverage.
+supplies the process launch, lease and invocation. The node creates its
+own slot. Actual daemon launch and the first routed client result need
+separate coverage.
 
 For timing, replace the payload insert with 512 separate
 `INSERT INTO proof VALUES(42,NULL)` transactions after the confirmed

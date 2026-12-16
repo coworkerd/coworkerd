@@ -9,6 +9,12 @@
 namespace coworkerd::data {
 
 class NamespaceRevocations;
+struct NodeControl;
+
+DurableLog::ObjectReady checkRoot(const std::shared_ptr<NodeControl>&, const DurableLog::ObjectIdentity&,
+    uint64_t nodeEpoch, bool requireWriter);
+kj::Promise<DurableLog::ObjectReady> prepareRoot(std::shared_ptr<NodeControl>, DurableLog::ObjectIdentity,
+    uint64_t nodeEpoch, std::string processId, uint64_t generation);
 
 // Supplied by the process registration, never decoded from the child.
 struct WriterDispatch {
@@ -58,7 +64,7 @@ public:
   kj::Promise<void> reaped(std::string channel);
   kj::Promise<void> rotate(const std::string& channel);
   DurableLog::ObjectReady reserve(uint64_t hold, const DurableLog::ObjectIdentity&, const std::string& processId,
-      uint64_t generation, std::string definition);
+      uint64_t generation, std::string definition, bool& needsRoot);
   void release(uint64_t hold, bool sent);
   kj::Promise<void> attached(Opening);
   kj::Promise<uint64_t> drain(Opening);

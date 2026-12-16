@@ -289,7 +289,7 @@ kj::Promise<void> WriterHost::rotate(const std::string& channel) {
 }
 
 DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::ObjectIdentity& object,
-    const std::string& processId, uint64_t generation, std::string definition) {
+    const std::string& processId, uint64_t generation, std::string definition, bool& needsRoot) {
   auto found = children.find(processId + "-" + std::to_string(generation));
   DurableLog::ObjectReady refusal{false, 503, "DO_UNAVAILABLE", "writer generation is unavailable"};
   if (found == children.end() || found->second->ending || found->second->connection->failed()) {
@@ -303,7 +303,19 @@ DurableLog::ObjectReady WriterHost::reserve(uint64_t hold, const DurableLog::Obj
   }
   auto key = databasePrefix({{object.namespaceId, object.objectId}, 0});
   auto it = streams.find(key);
-  if (it == streams.end() || it->second->child.lock() != found->second || it->second->installing) {
+  if (it == streams.end()) {
+    needsRoot = true;
+    refusal.notReady = true;
+    return refusal;
+  }
+  if (it->second->child.lock() != found->second) {
+    refusal.notReady = true;
+    return refusal;
+  }
+  if (it->second->installing || !it->second->opening->served->load(std::memory_order_acquire)) {
+    // The owner may already be on LOG while CONTROL still has to
+    // recheck the term. Join that opening before taking the hold.
+    needsRoot = true;
     refusal.notReady = true;
     return refusal;
   }
@@ -441,7 +453,9 @@ DurableLogPort::ObjectReservation DurableLogPort::LogSide::reserveWriter(
     const DurableLog::ObjectIdentity& object, const std::string& processId, uint64_t generation,
     std::string definition) {
   auto number = ++lastObjectHold;
-  ObjectReservation answer{writerHost().reserve(number, object, processId, generation, std::move(definition)), {}};
+  bool needsRoot = false;
+  auto status = writerHost().reserve(number, object, processId, generation, std::move(definition), needsRoot);
+  ObjectReservation answer{std::move(status), {}, needsRoot};
   if (answer.ready) {
     answer.hold = ObjectHold(LoopHandle<LogSide, bool>(shared.toLog, [](LogSide& side, uint64_t number, bool sent) {
       side.writers->release(number, sent);

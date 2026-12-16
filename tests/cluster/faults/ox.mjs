@@ -449,7 +449,7 @@ export async function oxFirstTerm(binary, keys, {
         assert.ok(logWriter && !introduced);
         await processWriter.waitForReady();
         introduced = true;
-        child.stdin.write('ready\n');
+        child.stdin.write(closeWriter ? 'retry\n' : 'ready\n');
         continue;
       }
       if (line === 'ox-control-held') {

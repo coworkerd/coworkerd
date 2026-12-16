@@ -182,7 +182,10 @@ public:
     explicit ObjectHold(LoopHandle<LogSide, bool> place): place(kj::mv(place)) {}
     LoopHandle<LogSide, bool> place;
   };
-  struct ObjectReservation: DurableLog::ObjectReady { ObjectHold hold; };
+  struct ObjectReservation: DurableLog::ObjectReady {
+    ObjectHold hold;
+    bool needsRoot = false;
+  };
   // The check and the registration of one request for this generation of a process (DurableLog::reserveObject).
   kj::Promise<ObjectReservation> reserveObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       std::string processId, uint64_t generation, std::string definition);
@@ -298,6 +301,8 @@ private:
   const bool logEnabled;
   const std::shared_ptr<NodeLease> dataLease;
   std::shared_ptr<data::NodeControl> dataControl;
+  kj::Promise<ObjectReservation> reserveRegistered(DurableLog::ObjectIdentity, uint64_t epoch,
+      std::string processId, uint64_t generation, std::string definition);
   bool writerChannels = false;
   bool started = false;
   kj::Timer& timer;

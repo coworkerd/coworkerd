@@ -480,6 +480,7 @@ kj::Promise<Answer> DurableLogPort::askAboutObject(Func func, Args... args) {
 
 kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
     bool background, bool waitForRebuild) {
+  if (writerChannels) return data::checkRoot(dataControl, object, nodeEpoch, false);
   return askAboutObject<DurableLog::ObjectReady>([](LogSide& side, DurableLog::ObjectIdentity object,
       uint64_t nodeEpoch, bool background, bool waitForRebuild) -> kj::Promise<DurableLog::ObjectReady> {
     if (!side.log.registeredAt(nodeEpoch)) return askedTooLate();
@@ -495,10 +496,11 @@ kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity
 
 kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(DurableLog::ObjectIdentity object,
     uint64_t nodeEpoch, std::string processId, uint64_t generation, std::string definition) {
+  if (writerChannels)
+    return reserveRegistered(std::move(object), nodeEpoch, std::move(processId), generation, std::move(definition));
   return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
-      std::string processId, uint64_t generation, std::string definition, bool writers) -> ObjectReservation {
+      std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
     if (!side.log.registeredAt(nodeEpoch)) return {askedTooLate(), {}};
-    if (writers) return side.reserveWriter(object, processId, generation, std::move(definition));
     auto reserved = side.log.reserveObject(object, processId, generation, definition);
     ObjectReservation answer{std::move(static_cast<DurableLog::ObjectReady&>(reserved)), {}};
     if (!answer.ready) return answer;
@@ -508,7 +510,30 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(Dur
     }, ++side.lastObjectHold, false));
     side.objectHolds.emplace(side.lastObjectHold, kj::mv(reserved.hold));
     return answer;
-  }, std::move(object), nodeEpoch, std::move(processId), generation, std::move(definition), writerChannels);
+  }, std::move(object), nodeEpoch, std::move(processId), generation, std::move(definition));
+}
+
+kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveRegistered(
+    DurableLog::ObjectIdentity object, uint64_t epoch, std::string processId,
+    uint64_t generation, std::string definition) {
+  auto ask = [&] {
+    return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t epoch,
+        std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
+      if (!side.log.holdsDataEpoch(epoch)) return {askedTooLate(), {}};
+      return side.reserveWriter(object, processId, generation, std::move(definition));
+    }, object, epoch, processId, generation, definition);
+  };
+  auto answer = co_await ask();
+  if (answer.needsRoot) {
+    auto ready = co_await data::prepareRoot(dataControl, object, epoch, processId, generation);
+    if (!ready.ready) co_return ObjectReservation{std::move(ready), {}};
+    answer = co_await ask();
+  }
+  if (answer.ready) {
+    auto current = data::checkRoot(dataControl, object, epoch, true);
+    if (!current.ready) co_return ObjectReservation{std::move(current), {}};
+  }
+  co_return kj::mv(answer);
 }
 
 kj::Own<void> DurableLogPort::holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation) {

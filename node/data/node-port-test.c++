@@ -658,11 +658,22 @@ void processRegistration(DurableLogPort& port, kj::AsyncIoContext& io) {
       KJ_REQUIRE(!timer.timeoutAfter(kj::SECONDS, kj::mv(read)).wait(wait));
       KJ_REQUIRE(place().channelMissing);
       auto drained = channel.drain(name);
+      // Order a full LOG round trip after the drain command before
+      // asking whether the failure was mistaken for a close receipt.
+      KJ_REQUIRE(place().channelMissing);
+      channel.ended(previous).wait(wait);
       KJ_REQUIRE(!drained.poll(wait));
       channel.ended(name).wait(wait);
       timer.timeoutAfter(kj::SECONDS, kj::mv(drained)).wait(wait);
     }
     KJ_REQUIRE(place().channelMissing);
+    // Recreating the same channel after exit would let a late end or
+    // drain act on a different process with a recycled descriptor.
+    KJ_SYSCALL(::socketpair(AF_UNIX, SOCK_STREAM, 0, fd));
+    auto recycled = io.lowLevelProvider->wrapSocketFd(kj::OwnFd(fd[1]));
+    channel.launch(name, generation, 124, kj::OwnFd(fd[0]));
+    KJ_REQUIRE(place().channelMissing);
+    KJ_REQUIRE(!timer.timeoutAfter(kj::SECONDS, recycled->tryRead(reply, 1, sizeof(reply))).wait(wait));
   }
 }
 
@@ -781,7 +792,7 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
   channel.launch("durable-7", 7, pid, kj::OwnFd(3));
   std::cout << "ox-writer-started" << std::endl;
   std::getline(std::cin, line);
-  KJ_REQUIRE(line == "ready");
+  KJ_REQUIRE(line == "ready" || line == "retry");
   auto spec = std::make_shared<const WriterDispatch>(WriterDispatch{"durable", 7, 1,
       {30000, 64, 32u << 20, 4u << 20, 300000, 0, 68u << 20}});
   auto request = NodeOpen{db, term, 4096, slot, {},
@@ -790,46 +801,57 @@ void logWriter(kj::WaitScope& wait, kj::Timer& timer, DurableLogPort& port, Node
     return kj::READY_NOW;
   }};
   request.process = spec;
-  // Fail after LOG has accepted the provisional route. A retry must
-  // find the same cut and may bind only the replacement registration.
-  bool rejected = false;
-  request.observe = [&](OpenEvent event) -> kj::Promise<void> {
-    if (event.operation == "serve") {
-      rejected = true;
-      KJ_FAIL_REQUIRE("withdraw provisional process dispatch");
-    }
-    return kj::READY_NOW;
-  };
-  refused(grant.openDatabase(request), wait);
-  KJ_REQUIRE(rejected && !slot->served);
-  request.observe = {};
-  auto open = grant.openDatabase(request);
-  auto duplicate = request;
-  duplicate.process = std::make_shared<const WriterDispatch>(*spec);
-  refused(grant.openDatabase(duplicate), wait);
-  kj::mv(open).wait(wait);
-  KJ_REQUIRE(slot->served && grant.live());
-  refused(grant.openDatabase(request), wait);
-  auto attached = grant.writerAttached(db, term);
-  KJ_REQUIRE(!attached.poll(wait), "slot installation reported a child open");
+  // One case loses a provisional registration after the LOG handoff.
+  // The other starts directly at the same call site as a daemon request.
+  if (line == "retry") {
+    bool rejected = false;
+    request.observe = [&](OpenEvent event) -> kj::Promise<void> {
+      if (event.operation == "serve") {
+        rejected = true;
+        KJ_FAIL_REQUIRE("withdraw provisional process dispatch");
+      }
+      return kj::READY_NOW;
+    };
+    auto open = grant.openDatabase(request);
+    auto duplicate = request;
+    duplicate.process = std::make_shared<const WriterDispatch>(*spec);
+    refused(grant.openDatabase(duplicate), wait);
+    refused(kj::mv(open), wait);
+    KJ_REQUIRE(rejected && !slot->served);
+    request.observe = {};
+  }
   DurableLog::ObjectIdentity object{scope.namespaceId, db.object.objectId, "blue", 1, 1, scope.number};
   auto reserve = [&](DurableLog::ObjectIdentity target, uint64_t generation = 7, std::string code = "v1") {
     return port.reserveObject(std::move(target), 1, "durable", generation, std::move(code)).wait(wait);
   };
+  KJ_REQUIRE(!port.openObject(object, 2).wait(wait).ready);
+  KJ_REQUIRE(port.openObject(object, 1).wait(wait).ready);
   KJ_REQUIRE(reserve(object, 6).channelMissing);
+  auto firstRequest = port.reserveObject(object, 1, "durable", 7, "v1");
   auto place = reserve(object);
-  KJ_REQUIRE(place.ready, place.code.c_str(), place.reason.c_str(), place.channelMissing, place.notReady, place.generationMustClose);
+  KJ_REQUIRE(place.ready, place.code.c_str(), place.reason.c_str(),
+      place.channelMissing, place.notReady, place.generationMustClose);
+  auto firstPlace = kj::mv(firstRequest).wait(wait);
+  KJ_REQUIRE(firstPlace.ready && grant.live() && !slot->served);
   place.hold.neverSent();
+  firstPlace.hold.neverSent();
+  refused(grant.openDatabase(request), wait);
+  auto attached = grant.writerAttached(db, term);
+  KJ_REQUIRE(!attached.poll(wait), "slot installation reported a child open");
+  place = reserve(object, 7, "v2");
+  KJ_REQUIRE(place.ready && reserve(object).generationMustClose);
+  // A stale identity cannot request closure of the current generation
+  // by naming an older code version. Reject it before checking code.
   for (auto change: {0, 1, 2, 3}) {
     auto wrong = object;
     if (change == 0) ++wrong.dataEpoch;
     if (change == 1) ++wrong.shardEpoch;
     if (change == 2) ++wrong.shard;
     if (change == 3) wrong.tenant = "other";
-    KJ_REQUIRE(reserve(wrong).status == 409);
+    KJ_REQUIRE(!port.openObject(wrong, 1).wait(wait).ready);
+    auto stale = reserve(wrong);
+    KJ_REQUIRE(!stale.ready && stale.status == 409 && !stale.generationMustClose);
   }
-  place = reserve(object, 7, "v2");
-  KJ_REQUIRE(place.ready && reserve(object).generationMustClose);
   place.hold.sent();
   auto rotating = channel.drain("durable-7");
   KJ_REQUIRE(!rotating.poll(wait) && reserve(object, 7, "v2").notReady);
