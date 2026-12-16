@@ -9,9 +9,6 @@ namespace coworkerd::control {
 
 enum class UsageView { RANGE, TOTAL };
 
-kj::Promise<ApiAnswer> readUsage(ObjectStore& storage, UsageCache& cache, std::optional<std::string> tenant,
-    uint64_t from, uint64_t to, UsageView view);
-
 // Embed the exact JSON value from the TOTAL view. JsonValue numbers are doubles.
 std::string tenantUsageField(ApiAnswer day);
 

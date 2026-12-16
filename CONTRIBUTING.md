@@ -93,6 +93,11 @@ A pull request that changes only modules of 0.7 that nothing calls yet (files be
 `apiserver/state/` and `node/catalog/`, with or without documents) runs the builds and the unit tests and skips the
 cluster; the required check passes on the Linux build and unit tests. A cut-over pull request of 0.7 ends this for the
 directories it wires in.
+A pull request whose base is not `main` is a part of a larger one: it runs the Linux build and the unit tests only
+(the document check, when it changes only documents) and reports them as
+**`Build and unit tests of a part (linux-x86_64)`**. That name does not satisfy the required check: when the base of
+such a pull request is changed to `main`, ask for a new run. The cluster and the macOS build run for the pull request
+of the base branch before it reaches `main`; a base branch with no pull request of its own gets neither.
 **`Build and unit tests (macos-arm64)`** reports the macOS job independently.
 Both runners build the daemons with `scripts/build.sh` and run the `check` target. The Ubuntu runner also builds the
 Linux launcher. Build dependencies come from Ubuntu or the macOS runner image, with the pinned Cap'n Proto source
@@ -215,7 +220,8 @@ runner to check all cases, one case or a shard on Linux.
 ## What to test before a review
 
 The hosted checks are the build, the unit and component tests and all cluster shards, on the pull request's merge
-with its base branch. They run on request, not on a push: one run when the pull request is about to merge
+with its base branch (a part of a larger pull request: the Linux build with those tests, without the cluster). They
+run on request, not on a push: one run when the pull request is about to merge
 ([Asking for the hosted run](#asking-for-the-hosted-run)). A review does not wait for them. Until then a change is
 built and tested on its author's machine, and what is asked for there is small on purpose.
 

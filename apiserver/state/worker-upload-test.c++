@@ -334,6 +334,53 @@ void repair(kj::WaitScope& wait) {
   }
 }
 
+void durable(kj::WaitScope& wait) {
+  Fixture f(wait);
+  auto& v = f.version.stored;
+  v.format = "v2";
+  v.declaredClasses = {"Note"};
+  v.durableObjects = {{"NOTES", "Note", ""}};
+  v.definitionHash.clear();
+  f.version.root = state::definition("a", "app", v);
+  v = readDefinition(f.version.root);
+  f.input.versions[v.key()] = std::make_shared<const VersionDefinition>(v);
+  f.input.active[v.workerId] = versionPin(v);
+  auto result = f.send(wait, f.request());
+  check(result.status == 200 && f.trials == 1, "class activation refused");
+  auto m = f.o.revision(2);
+  auto note = m.workers.at("app").namespaces.at("Note");
+  auto name = key(NamespaceKey{note.id, false});
+  auto registration = decodeNamespaceRegistration(f.o.data.at(name));
+  check(note.createdRevision == 2 && note.shards == 1024 && registration &&
+      registration->kind == NamespaceRegistration::CLASS && registration->tenantId == "a" &&
+      registration->namespaceId == note.id && registration->shards == note.shards, "missing class registration");
+  auto write = [&](const std::string& k) { return std::ranges::find(f.o.events, "write " + k); };
+  check(write(name) < write(key(ManifestKey{"a", 2})), "manifest preceded registration");
+  auto again = f.send(wait, f.request());
+  check(again.status == 200 && f.o.count("write " + name) == 1 && !f.o.data.contains(key(ManifestKey{"a", 3})),
+      "duplicate class activation allocated a new namespace");
+
+  auto rename = v;
+  rename.renamedClasses = {{"Note", "Draft"}, {"Draft", "Page"}};
+  rename.declaredClasses = {"Page"};
+  rename.durableObjects.front().className = "Page";
+  Revision staged{m};
+  check(!workerNamespaces(staged, rename, false) && staged.manifest == m && staged.registrations.empty(),
+      "staging moved a class or allocated a second namespace");
+  check(!workerNamespaces(staged, rename, true) && staged.registrations.empty() &&
+      staged.manifest.workers.at("app").namespaces.at("Page") == note, "rename lost the registered namespace");
+  auto deleted = v;
+  deleted.durableObjects.clear();
+  deleted.declaredClasses.clear();
+  deleted.deletedClasses = {"Page"};
+  check(!workerNamespaces(staged, deleted, true) &&
+      staged.manifest.workers.at("app").namespaces.at("Page").status == "deleting" &&
+      workerNamespaces(staged, rename, true).has_value(), "redeployed a deleting class");
+  staged.manifest.quotas.durableObjectNamespaces = 1;
+  auto limited = workerNamespaces(staged, v, true);
+  check(limited && limited->code == "QUOTA_EXCEEDED" && staged.registrations.empty(), "released quota before purge");
+}
+
 void failure(kj::WaitScope& wait) {
   for (std::string kind: {"scope", "system", "target", "route", "prefix", "host", "limits", "archive", "reject", "winner", "lost", "namespace"}) {
     Fixture f(wait);
@@ -348,8 +395,8 @@ void failure(kj::WaitScope& wait) {
     if (kind == "route") request.pathRouting = false;
     if (kind == "prefix") request.routes[0].pathPrefix = "/aa/";
     if (kind == "namespace") {
-      f.version.stored.declaredClasses.push_back("Counter");
-      status = 503;
+      f.version.stored.durableObjects.push_back({"DB", DATABASE_CLASS_NAME, "missing"});
+      status = 422;
     }
     if (kind == "host") request.routes[0].host = "other.test";
     if (kind == "limits") { request.limits->cpuMs = 50000; status = 422; }
@@ -408,5 +455,6 @@ int main() {
   upload(wait);
   competingLimits(wait);
   repair(wait);
+  durable(wait);
   failure(wait);
 }

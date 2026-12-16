@@ -128,6 +128,7 @@ public:
     saved.swap(updated);
   }
 
+  int directory() const { return root.get(); }
   std::vector<Registration> saved;
 
 private:
@@ -152,7 +153,7 @@ public:
   }
 
   kj::Promise<bool> activate(ObjectStore& client, MemberRecord record, kj::Timer& timer, uint32_t delay) {
-    if (attempt || pending || !matches(record) || !owned()) co_return false;
+    if (attempt || !matches(record) || !owned()) co_return false;
     if (!objects) {
       objects = &client;
       retirements = data::makeRetirementStore(client, expected.format);
@@ -162,10 +163,44 @@ public:
     // Membership only requests a new epoch after closing the previous
     // lease. A failed replacement must never restore the gate's old epoch.
     proposed = record.epoch;
-    attempt = Registration{record.nodeId, record.instance, record.epoch};
-    KJ_DEFER(attempt.reset());
-    EpochPublisher<ObjectStore> publisher(client, *this, expected, local, record, timer, delay, [this] { halt(); });
     try {
+      auto replay = window.prepare(client, history->directory(), expected, local, record, history->saved);
+      if (pending && !replay) co_return false;
+      if (replay) {
+        KJ_REQUIRE(!history->saved.empty(), "pending registration lacks a proposal");
+        const auto& prior = history->saved.back();
+        pending = true;
+        record.nodeId = prior.nodeId;
+        record.instance = prior.instance;
+        record.epoch = prior.epoch;
+      } else if (record.epoch <= replayed) {
+        co_return false;
+      }
+      attempt = Registration{record.nodeId, record.instance, record.epoch};
+      KJ_DEFER(attempt.reset());
+      using Publisher = EpochPublisher<ObjectStore>;
+      const bool verify = confirmed && confirmed->epoch == record.epoch;
+      // A retry must agree with the original create even if both the
+      // caller's record and the read-back have changed in the same way.
+      if (verify && !replay) {
+        KJ_REQUIRE(memberRecordJson(*confirmed) == memberRecordJson(record), "changed registration candidate");
+      }
+      auto mode = replay ? Publisher::Mode::REPLAY :
+          verify ? Publisher::Mode::VERIFY : Publisher::Mode::CREATE;
+      Publisher publisher(client, *this, expected, local, record, timer, delay, [this] { halt(); },
+          mode, replay ? *replay : std::string{});
+      if (replay) {
+        // A new permission for the old create can settle it, never grant
+        // its epoch. A separate gate keeps it out of the live lease.
+        data::NodeRegistrationGate recovery(local.memberId, record.instance, *retirements, *this, departures);
+        replaying = &*replay;
+        KJ_DEFER(replaying = nullptr);
+        KJ_DEFER(if (publisher.confirmed()) replayed = record.epoch);
+        co_await recovery.registerAndActivateEpoch(record.epoch, publisher);
+        if (recovery.stoppedForGood()) halt();
+        co_return false;
+      }
+      KJ_DEFER(if (publisher.confirmed() && !verify) confirmed = std::move(record));
       bool ok = co_await gate->registerAndActivateEpoch(record.epoch, publisher);
       if (gate->stoppedForGood()) halt();
       co_return ok && current(record);
@@ -174,6 +209,8 @@ public:
       throw;
     }
   }
+
+  bool skip(uint64_t epoch) const { return epoch && epoch == replayed; }
 
   bool current(const MemberRecord& record) const {
     return matches(record) && record.epoch == proposed && gate && gate->activeEpoch() == record.epoch && owned();
@@ -188,7 +225,8 @@ private:
   RegistrationWindow<ObjectStore>& window;
   std::function<bool()> owns;
   std::function<void()> stop;
-  uint64_t proposed = 0;
+  uint64_t proposed = 0, replayed = 0;
+  const std::string* replaying = nullptr;
   bool pending = false;
   mutable bool stopped = false;
   std::unique_ptr<History> history;
@@ -196,6 +234,7 @@ private:
   std::unique_ptr<data::RetirementStore> retirements;
   std::optional<data::NodeRegistrationGate> gate;
   std::optional<Registration> attempt, latest;
+  std::optional<MemberRecord> confirmed;
 
   void halt() const {
     if (!std::exchange(stopped, true)) stop();
@@ -213,8 +252,9 @@ private:
     return attempt == id && owned() && window.heldFor(client, bucket, member, id);
   }
   bool begin() override {
-    pending = window.begin();
-    return pending;
+    if (!window.begin()) return false;
+    pending = true;
+    return true;
   }
   void settled() override {
     window.settled();
@@ -232,11 +272,11 @@ private:
     return retirements->retired(std::move(node));
   }
   kj::Promise<std::optional<Registration>> newest(std::string node) override {
-    latest = co_await readNewest(std::move(node));
+    latest = co_await readNewest(std::move(node), true);
     co_return latest;
   }
 
-  kj::Promise<std::optional<Registration>> readNewest(std::string node) {
+  kj::Promise<std::optional<Registration>> readNewest(std::string node, bool preparing = false) {
     const auto prefix = state::memberEpochsPrefix(node);
     ListingProgress progress(ListingProgress::Scope::INCREMENTAL);
     uint64_t epoch = 0;
@@ -267,17 +307,32 @@ private:
     auto candidate = *found;
     auto response = co_await objects->get(state::key(state::MemberKey{node, epoch, state::MemberKey::REGISTRATION}));
     requireStorage(response.status == 200, "cannot verify newest registration");
+    // A verified winner ends the request immediately. Only the gate
+    // may settle it, never a concurrent directory observer. The same
+    // bytes allow a fresh proposal, a different winner stops this node.
+    if (replaying && attempt == candidate && preparing) {
+      if (pending && owned()) {
+        settled();
+        if (response.bytes == *replaying) replayed = candidate.epoch;
+      }
+      KJ_REQUIRE(response.bytes == *replaying, "another registration won the pending epoch");
+    }
     auto member = state::decodeNodeRegistration(response.bytes, candidate);
     KJ_REQUIRE(member.has_value() && state::sameCluster(expected, *member), "node registration identity changed");
     co_return candidate;
   }
   kj::Promise<bool> bindAndFlush(Registration next) override {
     if (!heldFor(*objects, expected, local, next)) co_return false;
+    // The gate's read may already have settled the request. Otherwise
+    // the pending hard link must keep naming this very snapshot.
+    if (replaying) co_return pending && recorded(next);
+    // Verification cannot replace the snapshot or prepare a new write.
+    if (confirmed && confirmed->epoch == next.epoch) co_return latest == next && recorded(next);
     history->save(latest, next);
     co_return true;
   }
   bool activateIfCurrent(const Registration& id) override {
-    return latest == id && heldFor(*objects, expected, local, id);
+    return !replaying && latest == id && heldFor(*objects, expected, local, id);
   }
 };
 
@@ -348,7 +403,8 @@ NodeAdmission nodeAdmission(std::filesystem::path directory, state::Bucket expec
     [session](ObjectStore& client, MemberRecord record, kj::Timer& timer, uint32_t delay) {
       return session->activate(client, std::move(record), timer, delay).attach(kj::cp(session));
     },
-    [session](const MemberRecord& record) { return session->current(record); }
+    [session](const MemberRecord& record) { return session->current(record); },
+    [session](uint64_t epoch) { return session->skip(epoch); }
   };
   return {std::move(hooks), std::make_shared<Evidence>(std::move(session))};
 }

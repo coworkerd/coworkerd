@@ -279,8 +279,12 @@ run refuses anything else. The containers, network and volumes are removed at th
 instead.
 
 The full series writes up to 18 million objects. Run it on a dedicated runner with the manual **Bucket fill**
-workflow, one dispatch per store and series. It removes preinstalled toolchains, gives the store an XFS
-file system of its own in a file on the runner's largest file system (XFS allocates inodes as files are created),
+workflow, one dispatch per store and series. A separate job first checks the product key builders against
+[the fill fixture](../fixtures/bucket-fill-keys.txt) at the dispatched commit. Only if both CTests pass does
+the measurement job start. It checks the JS names against the same fixture before filling the store.
+
+The measurement job removes preinstalled toolchains, gives the store an XFS file system of its own in a
+file on the runner's largest file system (XFS allocates inodes as files are created),
 stops the fill at 300 minutes and uploads `report.md`, `report.json`, the fill log and the runner's details.
 
 ```sh

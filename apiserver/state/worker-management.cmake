@@ -1,0 +1,5 @@
+target_sources(coworkerd-control PRIVATE apiserver/state/worker-management.c++)
+add_executable(coworkerd-worker-management-test EXCLUDE_FROM_ALL apiserver/state/worker-management-test.c++)
+target_link_libraries(coworkerd-worker-management-test PRIVATE coworkerd-control)
+add_test(NAME state-worker-management COMMAND coworkerd-worker-management-test)
+add_dependencies(check coworkerd-worker-management-test)

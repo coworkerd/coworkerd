@@ -8,6 +8,13 @@
 
 namespace coworkerd::state {
 
+// §12. The startup report and the first retained UTC hour use the same
+// window. The hour containing the cutoff is kept in full.
+constexpr uint32_t effectiveUsageRetentionHours(uint32_t configured) {
+  constexpr uint32_t maximum = 31 * 24;
+  return configured && configured <= maximum ? configured : maximum;
+}
+
 // §12. There is no membership lookup. A complete empty listing is the
 // only evidence for an empty bound. Keep one raw page and one S1 guard
 // per scan. A late create can add an older marker after a sweep.

@@ -124,7 +124,7 @@ async function checkIdentities(hosts, backend, deploy, denials) {
       const credential = await credentials(`nodes/${node}/server.json`);
       const peer = peerOf(node);
       const deny = async (method, key, options = {}) => {
-        const target = key || 'LIST without a prefix';
+        const target = key || (options.query?.prefix ? 'LIST ' + options.query.prefix : 'LIST without a prefix');
         const response = await s3(host, method, key, { ...options, credential });
         denials.push({ host, node, method, target, status: response.status, code: s3Code(response) });
         expectDenied(response, `${host}: ${node} denied ${method} ${target}`);
@@ -133,8 +133,8 @@ async function checkIdentities(hosts, backend, deploy, denials) {
       const shared = [`do/storage-acceptance/shards/0/probe-${node}`,
         `do/storage-acceptance/objects/probe-${node}`, `alarm-wake/by-owner/${peer}/probe-${node}`];
       await check(s3(host, 'GET', moduleKey, { credential }), [200], `${node} reads tenant modules`);
-      await check(s3(host, 'GET', 'cluster/format/1', { credential }), [200], `${node} reads format`);
-      for (const listPrefix of ['members/', 'cluster/tenants/', 'tenants/', 'do/', 'nodes/', 'alarm-wake/by-owner/']) {
+      await check(s3(host, 'GET', 'cluster/bucket', { credential }), [200], `${node} reads format`);
+      for (const listPrefix of ['members/', 'cluster/features/', 'cluster/changes/', 'hostnames/', 'tenants/', 'do/', 'nodes/', 'alarm-wake/by-owner/']) {
         await check(list(host, listPrefix, credential), [200], `${node} lists ${listPrefix}`);
       }
       for (const own of [`members/${node}/probe/storage-acceptance`, `nodes/${node}/probe/storage-acceptance`, ...shared]) {
@@ -149,7 +149,8 @@ async function checkIdentities(hosts, backend, deploy, denials) {
         assert.equal(remaining.headers.etag, seedEtags.get(disallowed), 'protected ETag retained');
       }
       await deny('GET', '', { query: { 'list-type': '2', 'max-keys': '1000' } });
-      await check(s3(host, 'GET', 'cluster/credentials/current', { credential }), [403], `${node} denied credential index`);
+      for (const suffix of ['', '.revoked']) await deny('GET', 'credentials/default/0000000000000000' + suffix);
+      await deny('GET', '', { query: { 'list-type': '2', prefix: 'credentials/' } });
       await check(list(host, prefix, credential), [403], `${node} denied unrelated prefix`);
     }
   }

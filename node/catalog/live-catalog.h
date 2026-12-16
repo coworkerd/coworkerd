@@ -11,7 +11,7 @@
 #include "worker-source.h"
 #include "state/bucket-changes.h"
 #include "state/node-bucket.h"
-#include "tenant-accounting.h"
+#include "usage-driver.h"
 #include "../invocation-rejection.h"
 
 #include <kj/debug.h>
@@ -45,6 +45,19 @@ struct ConsoleQuotas {
   }
 };
 
+// The catalog borrows its admission check from the local usage owner.
+// Standalone embeddings can supply the same ledger directly. Neither
+// path permits a missing or stopped store writer to select file mode.
+class LoadAdmission {
+public:
+  LoadAdmission(TenantAccounting& ledger): allowed([&ledger] { return ledger.admitsLoad(); }) {}
+  LoadAdmission(UsageDriver& driver): allowed([&driver] { return driver.admitsLoad(); }) {}
+  bool admitsLoad() const { return allowed(); }
+
+private:
+  std::function<bool()> allowed;
+};
+
 // One per node on the control loop. Supply the same checkedHeads result
 // to the catalog and the single change reader before loading default.
 // The caller owns the timer and cancels run() before draining on shutdown.
@@ -61,7 +74,7 @@ public:
   static kj::Promise<kj::Own<LiveCatalog>> open(Objects& objects, state::Bucket expected,
       state::MemberFeatures local, std::filesystem::path directory, uint64_t readBudget,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas,
+      DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
       const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock()) {
     auto markers = kj::heap<state::integration::SetupStore<Objects>>(objects);
     auto bucket = kj::heap<state::integration::NodeBucket>(
@@ -75,7 +88,7 @@ public:
   // Recheck it before taking change heads and retain its stop state.
   static kj::Promise<kj::Own<LiveCatalog>> open(NodeBinding<Objects>& node, uint64_t readBudget,
       CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas,
+      DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
       const kj::MonotonicClock& clock = kj::systemPreciseMonotonicClock()) {
     node.checked();
     return openOn(node.objects, *node.bucket, readBudget, limits, std::move(defaultHost),
@@ -85,7 +98,7 @@ public:
 private:
   static kj::Promise<kj::Own<LiveCatalog>> openOn(Objects& objects, state::integration::NodeBucket& bucket,
       uint64_t readBudget, CatalogLimits limits, std::string defaultHost, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas,
+      DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas,
       const kj::MonotonicClock& clock) {
     auto listing = kj::heap<state::BucketChanges<Objects>>(objects);
     auto changes = kj::heap<state::PagedChangeStore>(*listing, 1000);
@@ -109,7 +122,7 @@ public:
   LiveCatalog(state::integration::NodeBucket& bucket, BucketSource<Objects>& source,
       CatalogLimits limits, std::string defaultHost,
       state::ChangeStore& changes, state::Cursor heads, data::NamespaceRevocations& revoked,
-      DeploymentInvalidation& cache, TenantAccounting& ledger, Updates updates, ConsoleQuotas quotas)
+      DeploymentInvalidation& cache, LoadAdmission ledger, Updates updates, ConsoleQuotas quotas)
       : bucket(bucket), source(source), limits(limits), defaultHost(std::move(defaultHost)), cache(cache),
         ledger(ledger), updates(std::move(updates)), quotas(std::move(quotas)), progress(heads),
         catalog(source, limits, this->defaultHost, source.contentGraph(), this),
@@ -492,7 +505,7 @@ private:
   CatalogLimits limits;
   std::string defaultHost;
   DeploymentInvalidation& cache;
-  TenantAccounting& ledger;
+  LoadAdmission ledger;
   Updates updates;
   ConsoleQuotas quotas;
   DeploymentProgress progress;

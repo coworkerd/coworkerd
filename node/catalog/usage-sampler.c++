@@ -25,7 +25,7 @@ json::Json::Reader fieldOnce(json::Json::Reader object, kj::StringPtr name) {
 }  // namespace
 
 void UsageSampler::charge(const std::string& tenant, const std::string& hour, UsageCounts delta) {
-  ledger.charge(tenant, hour, delta);
+  if (ledger) ledger->charge(tenant, hour, delta);
   observed(tenant, hour, delta);
 }
 
@@ -127,8 +127,12 @@ kj::Promise<void> UsageSampler::sample() {
   for (const auto& [tenant, kept]: totals) {
     auto& cursor = logs[tenant];
     const auto before = cursor.epoch == generation ? cursor.kept : 0;
-    KJ_REQUIRE(ledger.logs(tenant, hour, cursor, cursor.sequence + 1, generation, kept),
-        "nonconsecutive drainer sample");
+    if (ledger) {
+      KJ_REQUIRE(ledger->logs(tenant, hour, cursor, cursor.sequence + 1, generation, kept),
+          "nonconsecutive drainer sample");
+    } else if (kept > before) {
+      cursor = {cursor.sequence + 1, generation, kept};
+    }
     if (cursor.kept > before) observed(tenant, hour, {.logLines = cursor.kept - before});
   }
 }

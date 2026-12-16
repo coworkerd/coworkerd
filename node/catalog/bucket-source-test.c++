@@ -1850,6 +1850,20 @@ void deploymentStartup(kj::WaitScope& wait) {
     check(reads == store.reads && !deployment->watchConnected() && !queued, "retried or published a timed out catalog");
   }
 
+  {
+    MembershipConfig local;
+    local.backend = "file";
+    UsageDriver driver(local, {200, 1, 100}, {}, timer, [] { return uint64_t(0); });
+    NodeDeployment<Store> instance(node, config, timer, defaultCatalogLimits(60000), "*",
+        revoked, cache, driver, [](auto) {}, ConsoleQuotas{1 << 20, [](auto, auto, auto) {}});
+    instance.start().wait(wait);
+    auto& live = instance.catalog();
+    check(live.deployment().resident("default"), "local accounting blocked the eager load");
+    driver.stop();
+    check(std::get<LookupError>(live.tenants().byId("a").wait(wait)) == LookupError::STORAGE_UNAVAILABLE &&
+        !store.reads.contains(key(TenantIdKey{"a", false})), "loaded through a stopped driver");
+    live.drain().wait(wait);
+  }
   auto deployment = create();
   DesiredState& base = *deployment;
   kj::HttpHeaderTable table;
@@ -1897,7 +1911,6 @@ void deploymentStartup(kj::WaitScope& wait) {
   refusedBucket([&] { base.refresh().wait(wait); });
   refusedBucket([&] { base.reload(); });
   refusedBucket([&] { base.onApplied([] {}); });
-  refusedBucket([&] { base.onTenants([](auto&, auto, auto) { return TenantView::IngressView{}; }); });
   check(reads == store.reads && directories == store.directories, "legacy read reached the object store");
 
   auto& view = members.current;

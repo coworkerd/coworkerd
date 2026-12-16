@@ -57,7 +57,7 @@ struct Node {
   Counters cpu, isolates;
   std::string answer = R"({"tenants":{}})";
   kj::Promise<void>* gate = nullptr;
-  TenantUsage::Sources sources() {
+  UsageSources sources() {
     return {[&] { return std::exchange(cpu, {}); },
         [&] { return isolates; },
         [&]() -> kj::Promise<std::string> {
@@ -217,6 +217,80 @@ struct Writer {
   }
 };
 
+void fileOnly(kj::WaitScope& wait) {
+  kj::TimerImpl timer{kj::origin<kj::TimePoint>()};
+  auto now = boundary - 1;
+  Counters cpu{{"app", 1250000}};
+  std::string answer = R"({"epoch":"8","tenants":{"app":{"keptLines":4}}})";
+  unsigned queries = 0;
+  MembershipConfig membership;
+  for (auto backend: {"objectStore", ""}) {
+    membership.backend = backend;
+    check(kj::runCatchingExceptions([&] {
+      UsageDriver invalid(membership, {200, 0, 100}, {}, timer, [&] { return now; });
+    }) != kj::none, "accepted local counters without file membership");
+  }
+  membership.backend = "file";
+  UsageDriver local(membership, {200, 0, 100}, {
+      [&] { return std::exchange(cpu, {}); },
+      [] { return Counters{{"app", 2}}; },
+      [&]() -> kj::Promise<std::string> { ++queries; co_return answer; }
+  }, timer, [&] { return now; });
+  check(local.admitsLoad(), "file membership requires a row writer");
+  auto loop = local.run();
+  auto tick = [&] {
+    timer.advanceTo(timer.now() + 100 * kj::MILLISECONDS);
+    check(!loop.poll(wait), "file sampler ended daemon join");
+  };
+  check(!loop.poll(wait) && queries == 0, "unexpected startup query");
+  local.request("app");
+  local.egress("app", 17);
+  tick();
+  auto status = local.json();
+  check(status.starts_with(R"({"backend":"none","retentionHours":0,)") &&
+      status.find(R"("app":{"requests":1,"cpuMs":1.25,"egressBytes":17,"logLines":4,"isolateMs":200})") != status.npos,
+      "wrong file counters");
+  now = boundary;
+  // An older counter in this generation cannot lower the cursor. Restart
+  // with a smaller random epoch and take the final sample exactly once.
+  answer = R"({"epoch":"8","tenants":{"app":{"keptLines":2}}})";
+  tick();
+  answer = R"({"epoch":"8","tenants":{"app":{"keptLines":5}}})";
+  tick();
+  answer = R"({"epoch":"3","tenants":{"app":{"keptLines":2}}})";
+  cpu = {{"app", 2500000}};
+  auto result = local.flushNow().wait(wait);
+  check(!local.admitsLoad(), "file drain admitted another load");
+  check(queries == 4 && result.starts_with(R"({"backend":"none","stopped":false,"sampled":true,"unwrittenRows":0,)") &&
+      local.flushNow().wait(wait) == result, "file drain reported pending publication");
+  local.request("app");
+  local.egress("app", 20);
+  tick();
+  status = local.json();
+  check(queries == 4 && status.find(first) != status.npos && status.find(next) != status.npos &&
+      status.find(R"("app":{"requests":0,"cpuMs":2.5,"egressBytes":0,"logLines":3,"isolateMs":400})") != status.npos &&
+      status.find(R"("flushes":0,"flushFailures":0,"prunes":0,"pruneFailures":0)") != status.npos &&
+      local.memoryJson().find(R"("dirtyRows":{"entries":0})") != status.npos,
+      "file mode attempted storage, lost a sample or restarted after drain");
+}
+
+void loadAdmission(kj::WaitScope& wait) {
+  Node n;
+  struct Limited {
+    TenantAccounting rows;
+    TenantAccounting& ledger() { return rows; }
+    kj::Promise<void> sweep(uint64_t) { KJ_UNREACHABLE; }
+  } writer{{n.store, "n", n.now, 1, 1}};
+  UsageDriver driver(writer, {200, 1, 100}, n.sources(), n.timer, [&] { return n.now; });
+  check(driver.admitsLoad(), "refused an empty ledger");
+  driver.request("site");
+  check(!driver.admitsLoad(), "ignored the dirty row limit");
+  check(writer.rows.flush({"n", first, "site"}).wait(wait) && driver.admitsLoad(),
+      "a confirmed flush did not reopen admission");
+  driver.stop();
+  check(!driver.admitsLoad(), "admitted a load after losing the writer");
+}
+
 void oneClock(kj::WaitScope& wait) {
   Writer w;
   auto& node = w.node;
@@ -254,7 +328,7 @@ void schedule(kj::WaitScope& wait) {
   check(w.sweeps.size() == 3 && w.sweeps.back() == boundary &&
       n.store.rows.at({"n", next, "site"}).counts.egressBytes == 9, "sweep not retried");
   auto status = driver.json();
-  check(status.find(R"("retentionHours":1)") != status.npos && status.find(first) != status.npos &&
+  check(status.starts_with(R"({"backend":"objectStore","retentionHours":1,)") && status.find(first) != status.npos &&
       status.find(next) != status.npos && status.find(R"("egressBytes":9)") != status.npos &&
       driver.memoryJson().find("site") == status.npos, "bad usage diagnostics");
   n.now = boundary - 1;
@@ -409,6 +483,8 @@ int main() {
   history(wait);
   failures(wait);
   sealed(wait);
+  fileOnly(wait);
+  loadAdmission(wait);
   oneClock(wait);
   schedule(wait);
   drain(wait);

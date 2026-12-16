@@ -116,3 +116,149 @@ test('cowctl status and node list print summary ages and last known fields when 
   assert.match(nodeOut, /suspect: tenant acme \(acme\/bad\)/);
   assert.match(nodeOut, /node-3\s+active\s+unreachable at 10\.0\.0\.3:8934: node summary is missing/);
 });
+
+test('a deployment wait observes one tenant and one exact writer position', async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'cowctl-wait-'));
+  const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };
+  const tenant = '/v1/tenants/shop';
+  const base = tenant + '/workers/app';
+  const query = tenant + '/deployment?writer=' + change.writer + '&sequence=' + change.sequence;
+  const calls = [];
+  const answers = [];
+  let position = change, unchanged = false;
+  const server = createServer((req, res) => {
+    calls.push([req.method, req.url]);
+    req.resume();
+    const reply = body => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+    if (req.url === base) return reply({ activeVersion: 'v2', routes: ['/'] });
+    if (req.url === query) {
+      const next = answers.shift();
+      if (next === 'hold') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.write('{"complete":');
+      }
+      if (next === 'unavailable') return res.writeHead(503).end();
+      return reply(next ?? { confirmed: 3, unconfirmed: 0, complete: true });
+    }
+    if (req.url.endsWith('/query')) return reply({ ok: true });
+    return reply({ change: position, unchanged, revision: 17, tenantIndexRevision: '9999999999999999999',
+      database: { namespaceId: 'e'.repeat(64), status: 'active' }, created: true, bytes: 4 });
+  });
+  t.after(async () => {
+    await new Promise(done => { server.close(done); server.closeAllConnections(); });
+    await rm(cwd, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await writeFile(join(cwd, 'cowctl.json'), JSON.stringify({
+    controlPlane: 'http://127.0.0.1:' + server.address().port, tenant: 'shop', worker: 'app',
+  }));
+  await writeFile(join(cwd, 'value'), 'test');
+  const invoke = args => runCowctl(args, { cwd, token: 'test' });
+  const rollback = ['rollback', 'v1'];
+  const write = [['GET', base], ['POST', base + '/versions/v1:activate']];
+  answers.push('unavailable', { confirmed: 0, unconfirmed: 0, complete: true },
+    { confirmed: 3, unconfirmed: 0, complete: false },
+    { confirmed: 2, unconfirmed: 1, complete: true },
+    { confirmed: 2, unconfirmed: 1, complete: false });
+  const result = await invoke(rollback);
+  assert.match(result.stdout, /confirmed by 3 nodes \(writer 0123456789abcdef, sequence 9007199254740993\)/);
+  assert.deepEqual(calls.splice(0), [...write, ...Array(6).fill(['GET', query])]);
+
+  await invoke([...rollback, '--no-wait']);
+  assert.deepEqual(calls.splice(0), write);
+  for (const bad of [undefined, { ...change, writer: '0123456789ABCDEf' },
+    ...[0, 7, '0', '01', '1&writer=x', '18446744073709551616'].map(sequence => ({ ...change, sequence }))]) {
+    position = bad;
+    const output = await invoke(rollback);
+    assert.match(output.stdout, /deployment unconfirmed/);
+    assert.deepEqual(calls.splice(0), write);
+  }
+  // Repairing a notice leaves the active pointer unchanged. Its new
+  // writer position still needs confirmation.
+  unchanged = true;
+  position = change;
+  const repair = await invoke(rollback);
+  assert.match(repair.stdout, /already the active version/);
+  assert.match(repair.stdout, /confirmed by 3 nodes/);
+  assert.deepEqual(calls.splice(0), [...write, ['GET', query]]);
+  await invoke([...rollback, '--no-wait']);
+  assert.deepEqual(calls.splice(0), write);
+  position = null;
+  const noop = await invoke(rollback);
+  assert.doesNotMatch(noop.stdout, /confirmed/);
+  assert.deepEqual(calls.splice(0), write);
+  position = change;
+  unchanged = false;
+  await invoke(['secret', 'put', 'VALUE', '--from-file', 'value']);
+  assert.deepEqual(calls.splice(0), [['PUT', base + '/secrets/VALUE'], ['GET', query]]);
+
+  for (const op of ['create', 'delete']) {
+    const path = tenant + '/databases/demo';
+    const output = await invoke(['d1', op, 'demo', '--json', ...(op === 'delete' ? ['--yes'] : [])]);
+    assert.deepEqual(JSON.parse(output.stdout).change, change);
+    assert.equal(output.stderr, '');
+    assert.deepEqual(calls.splice(0), op === 'create' ?
+      [['POST', path], ['GET', query], ['POST', path + '/query']] : [['DELETE', path], ['GET', query]]);
+  }
+
+  // Hold the body beyond the wait. One deadline covers every poll and
+  // the last completed observation survives the interrupted read.
+  answers.push({ confirmed: 1, unconfirmed: 2, complete: false,
+    confirmedNodes: ['ready'], unconfirmedNodes: ['cold', 'slow'] }, 'hold');
+  const start = performance.now();
+  const timeout = await exec(process.execPath, [cowctl, ...rollback], {
+    cwd, env: { ...process.env, COWCTL_TOKEN: 'test' }, timeout: 22000,
+  });
+  assert.ok(performance.now() - start >= 14900);
+  assert.match(timeout.stdout, /unconfirmed after 15 s .*change is made.*2 nodes unconfirmed .*cold.*slow/);
+  assert.deepEqual(calls, [...write, ['GET', query], ['GET', query]]);
+});
+
+test('deploy waits for the upload receipt only when activating with a wait', { timeout: 60000 }, async t => {
+  const cwd = await mkdtemp(join(tmpdir(), 'cowctl-upload-'));
+  const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };
+  const tenant = '/v1/tenants/shop';
+  const worker = tenant + '/workers/app';
+  const calls = [];
+  const server = createServer((req, res) => {
+    calls.push([req.method, req.url]);
+    req.resume();
+    req.once('end', () => {
+      const send = body => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+      if (req.url === worker) return send({ versions: [] });
+      if (req.method === 'PUT') {
+        const activated = req.url.endsWith('?activate=true');
+        return send({ tenant: 'shop', worker: 'app', workerId: 'shop/app', versionId: 'v1', activated,
+          files: 2, revision: '7', change, record: { revision: '7', trial: { enabled: activated } } });
+      }
+      return send({ confirmed: 1, unconfirmed: 0, complete: true });
+    });
+  });
+  t.after(async () => {
+    await new Promise(done => { server.close(done); server.closeAllConnections(); });
+    await rm(cwd, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await writeFile(join(cwd, 'cowctl.json'), JSON.stringify({
+    controlPlane: 'http://127.0.0.1:' + server.address().port, tenant: 'shop',
+  }));
+  await writeFile(join(cwd, 'wrangler.json'), JSON.stringify({
+    name: 'app', main: 'index.js', compatibility_date: '2026-10-01',
+  }));
+  await writeFile(join(cwd, 'index.js'), 'export default { fetch: () => new Response("ready") };');
+  const deploy = (...flags) => exec(process.execPath, [cowctl, 'deploy', '--version', 'v1', ...flags], {
+    cwd, signal: t.signal, env: { ...process.env, COWCTL_TOKEN: 'test', WRANGLER_SEND_METRICS: 'false' },
+  });
+  const upload = worker + '/versions/v1';
+  const activate = [['GET', worker], ['PUT', upload + '?activate=true']];
+  const result = await deploy();
+  assert.match(result.stdout, /confirmed by 1 node \(writer 0123456789abcdef, sequence 9007199254740993\)/);
+  assert.deepEqual(calls.splice(0), [...activate,
+    ['GET', tenant + '/deployment?writer=' + change.writer + '&sequence=' + change.sequence]]);
+  for (const flag of ['--no-wait', '--no-activate']) {
+    assert.doesNotMatch((await deploy(flag)).stdout, /confirmed/);
+    assert.deepEqual(calls.splice(0), flag === '--no-wait' ? activate : [['GET', worker], ['PUT', upload]]);
+  }
+});

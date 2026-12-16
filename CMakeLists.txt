@@ -163,9 +163,7 @@ add_library(coworkerd-node OBJECT
   node/platform-definition.c++
   node/bundle-cache.c++
   node/desired-state.c++
-  node/desired-state-store.c++
   node/tenants.c++
-  node/usage.c++
   node/storage-probe.c++
   node/storage-format-probe.c++
   node/egress.c++
@@ -362,7 +360,7 @@ set_tests_properties(node-log-generations node-secret-rotations node-secret-limi
   node-secret-pinned-rotation node-secret-rotation-cooldown node-log-stale PROPERTIES TIMEOUT 60)
 add_executable(coworkerd-node-contract-test EXCLUDE_FROM_ALL
   node/node-contract-test.c++ node/memory-watermark.c++ node/bundle-cache.c++ node/tenants.c++
-  node/desired-state.c++ node/desired-state-store.c++ apiserver/manifests.c++)
+  node/desired-state.c++ apiserver/manifests.c++)
 target_include_directories(coworkerd-node-contract-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/apiserver")
 target_link_libraries(coworkerd-node-contract-test PRIVATE common)
 add_test(NAME durable-channel COMMAND coworkerd-durable-channel-test)

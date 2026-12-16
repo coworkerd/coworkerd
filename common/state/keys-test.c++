@@ -1,7 +1,9 @@
 #include "keys.h"
 #include "object-store.h"
 #include "object-state.h"
+#include "support.h"
 
+#include <fstream>
 #include <stdexcept>
 
 namespace {
@@ -19,6 +21,29 @@ void roundTrip(const Key& value, const std::string& expected) {
   check(!parseKey(expected + "/"), "accepted extra slash");
 }
 
+void checkFillKeys(const char* path) {
+  std::ifstream input(path);
+  check(input.is_open(), "cannot open bucket fill key fixture");
+  // The data-keys test checks the six database keys before the blank line.
+  std::string expected;
+  do {
+    check(bool(std::getline(input, expected)), "missing tenant section");
+  } while (!expected.empty());
+
+  auto compare = [&](const Key& value) {
+    check(bool(std::getline(input, expected)), "missing tenant key");
+    roundTrip(value, expected);
+  };
+  for (int index : {7, 9, 19}) {
+    const auto id = "t" + coworkerd::sha256Hex("tenant/" + std::to_string(index)).substr(0, 16);
+    compare(TenantIdKey{id, false});
+    compare(ManifestKey{id, 1});
+    compare(ManifestKey{id, std::nullopt});
+    if (index == 9 || index == 19) compare(TenantIdKey{id, true});
+  }
+  check(!std::getline(input, expected) && input.eof(), "unexpected extra tenant key");
+}
+
 void prefix(const std::string& actual, const std::string& expected) {
   check(actual == expected, "wrong prefix for " + expected);
   check(ObjectStore::stateKey(actual, true), "store rejected prefix " + actual);
@@ -34,7 +59,10 @@ void invalid(const Key& value) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  check(argc == 2, "expected the bucket fill key fixture");
+  checkFillKeys(argv[1]);
+
   const std::string digest(64, 'a'), id(16, 'b');
   roundTrip(Marker::BUCKET, "cluster/bucket");
   roundTrip(Marker::LEGACY_CLUSTER, "cluster/format/1");
