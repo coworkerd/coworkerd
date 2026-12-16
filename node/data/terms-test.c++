@@ -2817,6 +2817,71 @@ struct Scheduled: Client, TermPartners {
   }
 };
 
+// A has already read the absence of a release when B sees it (§6.4).
+// Keep both creates in flight, then deliver the loser's conflict while
+// the winner is still waiting to read back its lost reply.
+void delayedReleaseRace(kj::WaitScope& wait) {
+  auto old = proposal(A);
+  while (old.number < 4) old = proposal(A, {}, &old);
+  Member back{"a", A.nodeEpoch + 1};
+  auto returning = proposal(back, {"b"}, &old);
+  auto successor = proposal(B, {"a"}, &old);
+
+  // Leave the named operation pending, or run to completion if omitted.
+  auto runTo = [&](Lane& lane, std::string_view stop = {}) {
+    while (!lane.task->poll(wait)) {
+      check(lane.ready.get() != nullptr, "unexpected wait during delayed release");
+      if (lane.op == stop) return true;
+      auto ready = kj::mv(lane.ready);
+      ready->fulfill();
+    }
+    return false;
+  };
+  for (bool aWins : {false, true}) {
+    Bucket bucket;
+    bucket.seed(old);
+    bucket.currentMembers = std::vector{back, B};
+    NoDeparture departures;
+    ShardWaitTracker aState(A.nodeId, departures), bState(B.nodeId, departures);
+    aState.recoverAdmissionState().wait(wait);
+    bState.recoverAdmissionState().wait(wait);
+    Lane a, b;
+    Scheduled holder(bucket, a), next(bucket, b);
+    a.task.emplace(takeOver(holder, holder, returning, *bucket.currentMembers, {}));
+    check(runTo(a, "release?4") && runTo(a, "marker") && !bucket.terms.contains(5),
+        "A did not pass the negative release lookup before dispatch");
+    bucket.releases.insert(4);
+    b.task.emplace(takeOver(next, next, successor, *bucket.currentMembers, {}));
+    check(runTo(b, "release?4") && runTo(b, "term") && runTo(a, "term") && !bucket.terms.contains(5),
+        "B did not race A after seeing the release");
+
+    auto& winner = aWins ? a : b;
+    auto& loser = aWins ? b : a;
+    auto& winningState = aWins ? aState : bState;
+    auto& losingState = aWins ? bState : aState;
+    auto& expected = aWins ? returning : successor;
+    (aWins ? holder : next).loseReply = true;
+    check(runTo(winner, "readBack") && bucket.terms.at(5) == expected && !bucket.starts.contains(5),
+        "winner skipped read-back after losing the term 5 reply");
+    runTo(loser);
+    auto rejected = loser.task->wait(wait);
+    losingState.observeTakeover(old, rejected);
+    check(rejected.status == Takeover::SUPERSEDED && loser.op == "readBack",
+        "loser continued with another proposal");
+    check(runTo(winner, "open5") && !bucket.starts.contains(5) &&
+        aState.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD &&
+        bState.checkRequest(SHARD).action == ShardRequestAction::NOT_HELD,
+        "served before opening term 5");
+    runTo(winner);
+    auto opened = winner.task->wait(wait);
+    winningState.observeTakeover(old, opened);
+    check(opened.status == Takeover::OPEN && opened.candidate == 5 && opened.lastOpen == 4 &&
+        bucket.starts.at(5) == Start::OPEN && bucket.terms.at(5) == expected &&
+        winningState.checkRequest(SHARD).writesAllowed && !losingState.checkRequest(SHARD).writesAllowed,
+        "only the winning proposal may serve after OPEN");
+  }
+}
+
 struct Scenario {
   TermRecord first;
   std::vector<TermRecord> candidates;
@@ -2990,6 +3055,7 @@ int main() {
     soleHolder(wait);
     releasedReturn(wait);
     releasedReturnMembership(wait);
+    delayedReleaseRace(wait);
     restartedSoleHolder(wait);
     restartDuringReclamation(wait);
     paging(wait);
