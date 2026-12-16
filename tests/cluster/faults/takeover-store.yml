@@ -1,0 +1,35 @@
+# A private listener per node on the disposable project's backend.
+# The snapshot command reads the same store directly, outside the trace.
+services:
+  takeover-store:
+    image: node:22-trixie
+    user: "10001:10001"
+    networks: [backend]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    command: ["node", "/takeover-store.mjs"]
+    volumes:
+      - type: bind
+        source: ../tests/cluster/faults/takeover-store.mjs
+        target: /takeover-store.mjs
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../tests/cluster/storage
+        target: /storage
+        read_only: true
+        bind: {create_host_path: false}
+      - {type: volume, source: secrets, target: /store, read_only: true, volume: {subpath: nodes/node-1}}
+  node-1:
+    depends_on:
+      takeover-store:
+        condition: service_started
+  node-2:
+    depends_on:
+      takeover-store:
+        condition: service_started
+  node-3:
+    depends_on:
+      takeover-store:
+        condition: service_started
