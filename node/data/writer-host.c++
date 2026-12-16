@@ -731,6 +731,18 @@ std::vector<std::string> WriterHost::closeNamespaces(const std::vector<std::stri
   return closed;
 }
 
+Pending WriterHost::unconfirmed() const {
+  Pending total{};
+  for (const auto& [_, writer]: streams) {
+    if (!writer->stream) continue;
+    auto pending = writer->stream->owner().unconfirmed();
+    total.count += pending.count;
+    total.bytes += pending.bytes;
+    total.oldestAgeMs = std::max(total.oldestAgeMs, pending.oldestAgeMs);
+  }
+  return total;
+}
+
 void WriterHost::release(uint64_t hold, bool sent) {
   auto entry = requests.extract(hold);
   if (entry.empty()) return;

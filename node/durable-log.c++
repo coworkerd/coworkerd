@@ -10824,13 +10824,12 @@ std::string DurableLog::recoverySchedulerJson(double now) const {
   return out.str();
 }
 
-std::string DurableLog::json(const std::string& alarms) const {
+std::string DurableLog::json(const std::string& alarms, uint64_t unconfirmed, uint64_t unconfirmedBytes) const {
   std::ostringstream out;
   uint64_t earlierRecords = 0;
   for (const auto& [epoch, pending] : earlier) earlierRecords += pending.size();
   for (const auto& [epoch, pending] : earlierExcluded) earlierRecords += pending.size();
   const auto now = monotonicTimeMs();
-  uint64_t unconfirmed = 0, unconfirmedBytes = 0;
   for (const auto& [sequence, flight] : inFlight) {
     ++unconfirmed;
     unconfirmedBytes += flight.bytes;

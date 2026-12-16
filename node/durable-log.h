@@ -611,7 +611,7 @@ public:
 
   // The state endpoint's "durableLog" section. The alarm schedule's part of it is shown there too: `alarms`, and the
   // two counts of its tables among the memory's.
-  std::string json(const std::string& alarms) const;
+  std::string json(const std::string& alarms, uint64_t unconfirmed = 0, uint64_t unconfirmedBytes = 0) const;
   std::string memoryJson(size_t reportedAlarms, size_t scheduledAlarms) const;
   bool enabled() const { return store.has_value(); }
   // The same, before there is a log.

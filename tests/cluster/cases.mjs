@@ -4075,7 +4075,13 @@ async function durablePeerAck(cluster) {
   for (const [suffix, value] of [['', 'http'], ['/rpc', 'rpc']]) {
     const early = await heldPeerWrite(cluster, peers, cluster.urls[ingress] + path + suffix, value, async () => {
       assert.deepEqual(await read('/neighbor'), { status: 200, text: 'neighbor' });
+      const { confirm } = (await cluster.state(owner)).durableLog;
+      assert.equal(confirm.unconfirmed, 1);
+      assert.ok(BigInt(confirm.unconfirmedBytes) > 0n);
     });
+    const { confirm } = (await cluster.state(owner)).durableLog;
+    assert.equal(confirm.unconfirmed, 0);
+    assert.equal(confirm.unconfirmedBytes, '0');
     if (early) earlyResponses.push(value);
     assert.equal(json(await read(''), 200, `${value} stored value`), value);
   }
