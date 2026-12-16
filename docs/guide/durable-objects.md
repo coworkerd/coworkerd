@@ -372,6 +372,34 @@ partner needs a full stable interval. As soon as an increase is possible the own
 confirmations, uploads outstanding data and opens a new term. A failed upload can prolong
 that pause. A partial increase can leave the shard below the default.
 
+### Inspect a shard without opening its databases
+
+Read the [node management endpoint](install.md) `GET /__coworkerd/state` with the management
+token. To inspect a saved response, run this from the repository root with Node.js.
+Both filters are optional. Use the full namespace ID from `cowctl do list --json` or
+`cowctl d1 list --json`.
+
+```bash
+node node/data/inspect-state.mjs < state.json
+node node/data/inspect-state.mjs --namespace "$NAMESPACE_ID" --shard 3 < state.json
+```
+
+The tool reads just that node's `durableLog.data`. Check the owner for missing copies and
+the successor for waits. Repeat on other nodes if ownership has changed. No rows means
+no matching conditions were reported in this sample. It says nothing about other nodes.
+
+| Field | How to read it |
+| --- | --- |
+| `shortfalls` | Each row covers every database on that namespace and shard, even a cold facet. `partners 0/2 default` means the open term recorded zero partners and current membership calls for two. `local flush alone yes` means the term still allows confirmation without a partner, subject to the ordinary write checks. |
+| `pending` | Counts local databases with commits awaiting confirmation in that exact generation and open term. A reservation alone does not count. Bytes held after shrink are the excess still protected for recovery, separate from log upload debt. An unavailable sample appears as `null`. |
+| `waiting` | Compare the candidate and last open terms, answers received and required, and missing holders. Restore contact with the holders and check their uploads. Once enough answers arrive the candidate can still be waiting for OPEN. |
+
+The blocker describes the partner change. While checking eligibility or membership,
+check peer reachability and the latest complete membership read. A policy blocker calls
+for checking the confirmation count against eligible partners. During a drain, check
+pending writes and upload progress. After an upload failure, restore access to storage.
+While opening the next term, wait for its verified OPEN before assuming it protects writes.
+
 ### What can be retried
 
 A refusal before commit leaves that transaction unwritten. A confirmation timeout or lost

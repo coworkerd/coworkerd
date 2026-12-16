@@ -60,6 +60,14 @@ struct PartnerShortfall {
   PartnerBlocker blocker;
 };
 
+// CONTROL copies one entry for each active OPEN, including idle shards
+// with no writer and full terms that may still have pending commits.
+struct OpenDataState {
+  Shard shard;
+  Term term;
+  std::optional<PartnerShortfall> shortfall;
+};
+
 class PartnerCoverage {
 public:
   // The term module owns eligibility, policy and partner selection.
@@ -112,6 +120,11 @@ public:
     if (!shortfall()) return {};
     return PartnerShortfall{shard, opened->number, static_cast<uint32_t>(opened->partners.size()),
         *target, opened->confirmations == 0 && !fenced(*opened), blocker};
+  }
+
+  std::optional<OpenDataState> snapshot() const {
+    if (!opened) return {};
+    return OpenDataState{shard, {WRITE_GENERATION, opened->number}, report()};
   }
 
   // All facets follow the object's placement. No database enumeration,
