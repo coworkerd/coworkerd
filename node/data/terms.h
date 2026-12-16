@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -64,11 +65,11 @@ std::optional<Release> decodeRelease(std::string_view, uint64_t format);
 // 1, 2, 3, 4+ members give 0/0, 1/1, 2/1, 3/2. With P partners the
 // minimum for a new term is ceil(P/2), including a larger configured P.
 // A recorded term keeps its original count regardless of this policy.
-// Recovery needs P-C+1 distinct partners when P > 0. At P == 0 there
-// are no partners to ask and only the holder can supply a release.
+// Recovery needs P-Q+1 distinct finish answers, capped at the number
+// of non-retired partners. The sole-holder rule is separate (§6.3).
 Quorum quorum(uint32_t members, std::optional<uint32_t> partners = {},
     std::optional<uint32_t> confirmations = {});
-uint32_t answersNeeded(Quorum);
+uint32_t answersNeeded(Quorum, uint32_t retired = 0);
 struct Connection {
   std::string nodeId;
   bool reachable, announcedStop;
@@ -172,6 +173,8 @@ struct Takeover {
   // a number that was never created. Bucket facts survive that change.
   uint64_t localEpoch;
   uint64_t closedThrough = 0;  // a later term exists, or a release/VOID won
+  // Neither missing nor answered. Preserve identities across WAITING updates.
+  std::set<std::string> retiredPartners = {};
 };
 
 // The store fake schedules late creates and races. Creation is conditional.
@@ -209,7 +212,12 @@ public:
   // changing partners. Recheck the lease, term and live registration
   // after waits. A locator grants no authority. VOID and read-back of
   // a decided start need no new locator.
-  virtual kj::Promise<Start> createStart(Shard, uint64_t term, Start) = 0;
+  // If provided, call checkOpen immediately before OPEN dispatch, after
+  // any queue or locator wait. Return nullopt only when it vetoes the
+  // write. An already decided start always returns its actual winner.
+  using CheckOpen = std::function<bool()>;
+  virtual kj::Promise<std::optional<Start>> createStart(
+      Shard, uint64_t term, Start, CheckOpen checkOpen = {}) = 0;
   // Reads return nullopt only for a confirmed absence. A malformed
   // known record or an uncertain read must reject the promise.
   virtual kj::Promise<std::optional<Start>> start(Shard, uint64_t term) = 0;
@@ -221,11 +229,15 @@ public:
   // Observing our own retirement permanently fences every term.
   // Check it again at use.
   virtual bool fenced(const TermRecord&) const = 0;
-  // A retirement record is the only evidence that substitutes for a
-  // missing answer. Count that recorded partner once with no databases.
+  // Only a retirement record removes a partner from the live set.
+  // Remove any answer already received from that partner, too.
   // Membership loss alone never supplies such evidence (§6.3).
   // On observing local retirement stop the node before replying (§12).
   virtual kj::Promise<bool> declaredLost(std::string nodeId) = 0;
+  // Synchronous successor-wide view, shared even by distinct store
+  // handles. Publish verified records before resolving a positive read.
+  // Neither a later absence nor a timeout may undo that observation.
+  virtual bool retirementSeen(const std::string& nodeId) const = 0;
 };
 class TermPartners {
 public:
@@ -304,7 +316,7 @@ PartnerGrowth checkPartnerGrowth(TermStore&, OwnerDrain&, const TermRecord& open
 // loss. Keep planned restarts protected until their deadline. Walk back
 // creating VOID until OPEN. Unless released, wait for its partners' uploads.
 // With no partners, wait for the returning holder's release through the
-// bucket or its retirement. Zero partner answers never suffice by themselves.
+// bucket or its retirement.
 // Pass every page to markDue before creating OPEN. For database zero use
 // the successor's term, commit 0 and due time 0. Skip facets. A failed hint write
 // cannot count as success. Open no databases. Losing OPEN to VOID fences
