@@ -5,6 +5,7 @@
 #include <bit>
 #include <charconv>
 #include <fstream>
+#include <mutex>
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -68,16 +69,23 @@ std::string readReceipt(const kj::Directory& stack, const kj::Path& path,
   return {};
 }
 
-bool writeReceipt(const kj::Directory& stack, const kj::Path& path,
+bool writeReceipt(const kj::Directory& stack, const Database& db, const kj::Path& path,
     std::string data, const std::function<void()>& live, const std::function<bool()>& matches = {}) {
   data += sha256Hex(data);
   KJ_REQUIRE(data.size() <= MAX_RECEIPT);
   auto replacement = stack.replaceFile(path, kj::WriteMode::CREATE | kj::WriteMode::MODIFY);
   replacement->get().writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
   replacement->get().sync();
-  if (matches && !matches()) return false;
-  live();
-  replacement->commit();
+  // RECORD and publication run on separate workers. Serialize the
+  // compare-and-rename with either replacement of this database. Keep
+  // HTTP, staging and both syncs outside the critical section.
+  static std::array<std::mutex, 256> locks;
+  {
+    std::lock_guard lock(locks[std::hash<std::string>{}(databasePrefix(db)) % locks.size()]);
+    if (matches && !matches()) return false;
+    live();
+    replacement->commit();
+  }
   stack.sync();
   return true;
 }
@@ -131,7 +139,7 @@ std::optional<WalCursor> CachedPosition::cursor(const kj::Directory& stack, cons
     append(tip.pageSize);
     append(tip.frames);
     bytes.append(reinterpret_cast<const char*>(tip.end.data()), tip.end.size());
-    writeReceipt(stack, path, std::move(bytes), live);
+    writeReceipt(stack, db, path, std::move(bytes), live);
     return store;
   }
   auto bytes = readReceipt(stack, path, prefix, live);
@@ -180,7 +188,7 @@ std::optional<LocalCheckpoint> CachedPosition::run(const kj::Directory& stack, c
         endpoint.pageSize == published->tip.pageSize && endpoint.checksum == published->checksum &&
         cursor(stack, db, currentBoot, live) == published);
   };
-  if (writeReceipt(stack, path, std::move(data), live, matches) && published) return save;
+  if (writeReceipt(stack, db, path, std::move(data), live, matches) && published) return save;
   return {};
 }
 

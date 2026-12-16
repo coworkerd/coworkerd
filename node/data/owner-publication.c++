@@ -175,10 +175,19 @@ void PublicationRanges::record(FileKey accepted) {
   KJ_REQUIRE(accepted.database == db && file.term == term && file.kind != File::CUT &&
       saved.registered && file.end <= (saved.settled ? saved.settled : saved.exposed),
       "unrelated owner coverage");
-  // A damaged index contributes nothing. The new independent answer
-  // still stands on its own if its replacement can be made durable.
-  auto ranges = restore();
-  if (saved.settled || file.end <= saved.published) return;
+  if (saved.settled || file.end <= saved.published) {
+    // The journal rename may be visible after a failed directory sync.
+    // Retry that sync before the caller can release this charge.
+    directory.sync();
+    return;
+  }
+  // Never use restart's empty fallback as the basis for a replacement.
+  // Fold pruning and insertion into one write. A failed read or write
+  // leaves this answer charged and cannot displace earlier credits.
+  auto ranges = read(saved.exposed);
+  if (std::erase_if(ranges, [&](auto& item) { return item.file.end <= saved.published; })) {
+    directory.sync();
+  }
   auto at = std::ranges::lower_bound(ranges, fileName(file), {}, [](auto& item) { return fileName(item.file); });
   if (at == ranges.end() || *at != accepted) {
     KJ_REQUIRE(ranges.size() < MAX_PLANNING_RECORDS, "owner coverage index full");

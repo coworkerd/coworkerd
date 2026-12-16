@@ -902,6 +902,134 @@ struct NoDeletion final: state::NamespaceReader {
   kj::Promise<std::optional<state::NamespaceRegistration>> registration(std::string) override { KJ_UNREACHABLE; }
 };
 
+// Forward real journal and index operations, with a single failure at
+// one persistence boundary. A rename can be visible but not durable.
+struct FaultDirectory final: kj::Directory {
+  using Path = kj::PathPtr;
+  using Mode = kj::WriteMode;
+  template<class T> using Own = kj::Own<T>;
+  template<class T> using Maybe = kj::Maybe<T>;
+  Own<kj::Directory> disk = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+  enum Step { NONE, FILE_SYNC, RENAME, DIR_SYNC };
+  mutable Step fail = NONE;
+  mutable unsigned skip = 0;
+  mutable std::vector<Step> steps;
+  void hit(Step step) const {
+    steps.push_back(step);
+    if (fail == step) {
+      if (skip) { --skip; return; }
+      fail = NONE;
+      KJ_FAIL_REQUIRE("injected persistence failure", unsigned(step));
+    }
+  }
+  struct Replacement final: Replacer<kj::File>, kj::File {
+    const FaultDirectory& dir;
+    Own<Replacer<kj::File>> next;
+    const kj::File& file;
+    Replacement(Mode mode, const FaultDirectory& dir, Own<Replacer<kj::File>> next)
+        : Replacer(mode), dir(dir), next(kj::mv(next)), file(this->next->get()) {}
+    const kj::File& get() override { return *this; }
+    bool tryCommit() override { dir.hit(RENAME); return next->tryCommit(); }
+    void write(uint64_t at, kj::ArrayPtr<const kj::byte> bytes) const override { file.write(at, bytes); }
+    void truncate(uint64_t size) const override { file.truncate(size); }
+    void sync() const override { dir.hit(FILE_SYNC); file.sync(); }
+    void datasync() const override { KJ_UNREACHABLE; }
+    Metadata stat() const override { return file.stat(); }
+    Own<const FsNode> cloneFsNode() const override { KJ_UNREACHABLE; }
+    size_t read(uint64_t, kj::ArrayPtr<kj::byte>) const override { KJ_UNREACHABLE; }
+    kj::Array<const kj::byte> mmap(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+    kj::Array<kj::byte> mmapPrivate(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+    Own<const kj::WritableFileMapping> mmapWritable(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+    void zero(uint64_t, uint64_t) const override { KJ_UNREACHABLE; }
+  };
+  Own<Replacer<kj::File>> replaceFile(Path path, Mode mode) const override {
+    return kj::heap<Replacement>(mode, *this, disk->replaceFile(path, mode));
+  }
+  void sync() const override { hit(DIR_SYNC); disk->sync(); }
+  bool exists(Path path) const override { return disk->exists(path); }
+  bool tryRemove(Path path) const override { return disk->tryRemove(path); }
+  Maybe<Own<const kj::ReadableFile>> tryOpenFile(Path path) const override { return disk->tryOpenFile(path); }
+  Maybe<Own<const kj::File>> tryOpenFile(Path, Mode) const override { KJ_UNREACHABLE; }
+  Maybe<Own<const kj::ReadableDirectory>> tryOpenSubdir(Path) const override { KJ_UNREACHABLE; }
+  Maybe<Own<const Directory>> tryOpenSubdir(Path, Mode) const override { KJ_UNREACHABLE; }
+  Maybe<Own<kj::AppendableFile>> tryAppendFile(Path, Mode) const override { KJ_UNREACHABLE; }
+  Own<Replacer<Directory>> replaceSubdir(Path, Mode) const override { KJ_UNREACHABLE; }
+  Own<const kj::File> createTemporary() const override { KJ_UNREACHABLE; }
+  bool trySymlink(Path, kj::StringPtr, Mode) const override { KJ_UNREACHABLE; }
+  Maybe<kj::String> tryReadlink(Path) const override { KJ_UNREACHABLE; }
+  kj::Array<kj::String> listNames() const override { return disk->listNames(); }
+  kj::Array<Entry> listEntries() const override { KJ_UNREACHABLE; }
+  Maybe<Metadata> tryLstat(Path) const override { KJ_UNREACHABLE; }
+  Metadata stat() const override { KJ_UNREACHABLE; }
+  void datasync() const override { KJ_UNREACHABLE; }
+  Own<const FsNode> cloneFsNode() const override { KJ_UNREACHABLE; }
+};
+
+void failedPrune() {
+  using D = FaultDirectory;
+  const FileKey four{db, {File::SMALL_LOG, 4, 4, term}}, five{db, {File::SMALL_LOG, 5, 5, term}};
+  Database tenant{{std::string(64, 'e'), db.object.objectId}, 1};
+  for (auto step: {D::FILE_SYNC, D::RENAME, D::DIR_SYNC}) {
+    D dir;
+    RecoveryJournal journal(dir, db, term);
+    journal.registered(space);
+    journal.expose(5);
+    PublicationRanges ranges(dir, db, term);
+    ranges.record(two);
+    ranges.record(four);
+    journal.published({db, {File::SMALL_LOG, 1, 2, term}});
+    dir.fail = step;
+    dir.skip = step == D::DIR_SYNC;  // Fail after the range rename.
+    reject([&] { ranges.record(five); });
+    expect(dir.fail == D::NONE, "missed persistence boundary");
+    dir.steps.clear();
+    ranges.record(five);
+    std::vector<D::Step> order{D::FILE_SYNC, D::RENAME, D::DIR_SYNC};
+    if (step != D::DIR_SYNC) order.insert(order.begin(), D::DIR_SYNC);
+    expect(dir.steps == order,
+        "bad journal and replacement order");
+    auto budget = makeNodeUploadBudget(30);
+    for (unsigned i: {3, 4, 5}) budget->recover(db, term, i, 10, false);
+    dir.steps.clear();
+    auto restored = PublicationRanges(dir, db, term).restore();
+    expect(dir.steps.empty() && restored == std::vector{four, five}, "prune lost a durable credit");
+    for (auto& file: restored) budget->covered(file);
+    expect(!budget->reserve(tenant, term, 21) && budget->reserve(tenant, term, 20),
+        "lost another tenant's headroom");
+  }
+}
+
+void visibleJournal(kj::WaitScope& wait) {
+  FaultDirectory dir;
+  RecoveryJournal journal(dir, db, term);
+  journal.registered(space);
+  journal.expose(1);
+  auto path = kj::Path::parse(dir.listNames()[0]);
+  auto durable = dir.openFile(path)->readAllText();
+  dir.fail = FaultDirectory::DIR_SYNC;
+  reject([&] { journal.published(one); });
+  expect(journal.read().published == 1, "failed rename was not visible");
+  auto budget = makeNodeUploadBudget(10);
+  budget->recover(db, term, 1, 10, false);
+  PublicationRanges ranges(dir, db, term);
+  SettlementHooks hooks;
+  hooks.recordCoverage = [&](FileKey file) -> kj::Promise<void> { ranges.record(file); co_return; };
+  RecordBorrows borrows;
+  NoDeletion reader;
+  OwnerSettlement<DeletionRecovery, DeletedStream, DeletionProof, NamespaceDeletion>
+      settlement(db, term, reader, borrows, std::move(hooks));
+  dir.fail = FaultDirectory::DIR_SYNC;
+  reject([&] { settlement.covered(*budget, one).wait(wait); });
+  // A power loss can retain the last durable journal after both failures.
+  dir.disk->openFile(path, kj::WriteMode::MODIFY)->writeAll(durable.asBytes());
+  Database other{db.object, 8};
+  expect(journal.read().published == 0 && ranges.restore().empty() && !budget->reserve(other, term, 1),
+      "returned credit for an unsynced journal");
+  journal.published(one);
+  settlement.covered(*budget, one).wait(wait);
+  expect(bool(budget->reserve(other, term, 10)), "lost durable credit");
+}
+
 void individualCredit(kj::WaitScope& wait) {
   auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
   RecoveryJournal journal(*dir, db, term);
@@ -995,8 +1123,8 @@ void rangeCapacity() {
     data.back() ^= 1;
     file->writeAll(kj::arrayPtr(data.data(), data.size()).asBytes());
     expect(ranges.restore().empty(), "damaged index granted credit");
-    ranges.record(three);
-    expect(ranges.restore() == std::vector{three}, "invalid index blocked a fresh independent proof");
+    reject([&] { ranges.record(three); });
+    expect(file->readAllText() == data.c_str(), "overwrote an unreadable index");
     ranges.remove();
     expect(dir->listNames().size() == 1, "superseded term left its index");
     return;
@@ -1017,6 +1145,8 @@ void pendingFlush(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  failedPrune();
+  visibleJournal(wait);
   individualCredit(wait);
   interruptedCleanup();
   rangeCapacity();
