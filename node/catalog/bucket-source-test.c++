@@ -4033,7 +4033,6 @@ void dispatchPlans() {
   std::string ns(64, 'b'), db(64, 'c'), object(64, 'd');
   w.namespaces["Owner"] = {ns, 1};
   f.tenant.databases["orders"].id = db;
-  f.tenant.generation = 37;
   auto objects = std::make_shared<const std::vector<CodeObject>>(
       std::vector{directory, f.asset, f.script, code, child});
   auto bind = [&] {
@@ -4064,7 +4063,7 @@ void dispatchPlans() {
   auto selection = json::field(descriptor, "rootSelection");
   auto versions = json::field(selection, "serviceVersions");
   auto spaces = json::field(selection, "durableObjectBindings");
-  check(json::boolean(selection, "activePlan") && json::field(selection, "catalogGeneration").getNumber() == 37 &&
+  check(json::boolean(selection, "activePlan") && !wire.contains("\"catalogGeneration\"") &&
       json::text(json::field(versions, "NEXT"), "definitionHash") == child.key.hash &&
       json::text(json::field(versions, "STATIC"), "contentHash") == selected.contentHash &&
       json::text(json::field(spaces, "OBJECT"), "namespaceId") == ns &&
@@ -4106,6 +4105,19 @@ void dispatchPlans() {
   refuse([&] { describe(version, nullptr, nullptr, "", ""); });
   refuse([&] { describe(version, nullptr, &files, "", ""); });
   files.apply({{deploymentSecretKey(version.workerId, "CONFIG"), secretRecordJson("file", 19)}}, false, 1);
+  // The old file catalog still invalidates a cached plan on either
+  // counter. Neither counter is part of the dispatch selection.
+  PlainPlanCache cache;
+  auto legacy = [&] { return preparePlainDispatch(files, version, {}, 7, 128, &cache); };
+  auto original = legacy();
+  check(cache.plans.size() == 1 && !original.selection.contains("catalogGeneration"), "legacy selection");
+  for (auto counter: {&cache.generation, &cache.revision}) {
+    cache.plans.begin()->second = "stale";
+    check(legacy().plan == "stale", "legacy cache missed a matching catalog");
+    counter->reset();
+    check(legacy().plan == original.plan && cache.generation == files.generation() &&
+        cache.revision == files.revision(), "legacy cache retained stale plan");
+  }
   describe(version, nullptr, &files, "file", selected.contentHash);
   describe(version, &source, nullptr, "original", source.loaderPin().contentHash);
   describe(updated.version(), &updated, nullptr, "replacement", source.loaderPin().contentHash);
