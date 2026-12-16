@@ -782,22 +782,23 @@ struct RouteProbe {
   unsigned scans = 0;
   bool unknown = false;
   unsigned protectAt = 0;
+  uint64_t now = 0;
+  std::function<kj::Promise<void>()> beforeDispatch;
   Hold* pause = nullptr;
   Member peer{"prior-2", 8};
   FinishProbe* afterDispatch = nullptr;
   unsigned failAt = 0;
 
-  kj::Promise<std::vector<BucketMembers::Restart>> marks(const ObjectListing& listing) {
+  kj::Promise<void> observe(const ObjectListing& listing) {
     KJ_REQUIRE(listing.pages && listing.dateUnixMs && !unknown, "membership unavailable");
     ++scans;
     if (auto* gate = std::exchange(pause, nullptr)) {
       gate->entered.fulfiller->fulfill();
       co_await kj::mv(gate->gate.promise);
     }
-    std::vector<BucketMembers::Restart> result;
-    if (protectAt == scans) result.push_back({peer, listing.dateUnixMs + 60000});
+    now = listing.dateUnixMs;
+    if (protectAt == scans + 1) co_await beforeDispatch();
     if (failAt == scans) afterDispatch->fault = FinishProbe::UNKNOWN;
-    co_return result;
   }
 };
 
@@ -825,19 +826,35 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   auto record = memberRecordJson({id, "127.0.0.1:4567", "active", "other", 8, 1, 1, 1, 0, 2});
   KJ_REQUIRE(objects.createOnce(memberRegistrationKey(id, 8), record).wait(wait).created);
   membership.members[id] = {id, "127.0.0.1:4567", "8", 1, "active", 0, 0, 1, "other", 0, 2};
-  probe.protectAt = probe.scans + 1;
+  auto deadline = probe.now + 300000;
+  RestartMark mark{probe.peer, deadline, state::key(state::MemberKey{id, 8, state::MemberKey::RESTARTING, deadline})};
+  auto protect = [&] {
+    return writeRestartMark(objects, probe.peer, deadline, [&](const Member& member) { return member == probe.peer; });
+  };
+  auto reset = [&] {
+    auto removed = objects.remove(mark.key).wait(wait);
+    KJ_REQUIRE(removed.status == 204 || removed.status == 200);
+  };
+  protect().wait(wait);
+  protect().wait(wait);
+  auto listing = objects.list(MEMBERS_PREFIX, 1).wait(wait);
+  KJ_REQUIRE(listing.pages > 1 && readRestartMarks(listing) == std::vector{mark});
   membership.members[id].epoch = "9";
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait));
   membership.members[id].epoch = "8";
-  probe.protectAt = probe.scans + 1;
   auto forward = request().wait(wait);
   KJ_REQUIRE(forward.kind == Kind::FORWARD && forward.nodeId == id && forward.nodeEpoch == 8 &&
       !forward.epoch && !terms.latest(scope).wait(wait));
-  probe.protectAt = probe.scans + 1;
   KJ_REQUIRE(accept(0).wait(wait).status == 409, "forwarded a forwarded request");
+  reset();
+  KJ_REQUIRE(readRestartMarks(listing) == std::vector{mark});
+  KJ_REQUIRE(readRestartMarks(objects.list(MEMBERS_PREFIX).wait(wait)).empty());
+  probe.beforeDispatch = protect;
   probe.protectAt = probe.scans + 3;
   KJ_REQUIRE(request().wait(wait).kind == Kind::REFUSE && !terms.latest(scope).wait(wait) &&
       probe.scans == probe.protectAt, "sent after membership changed");
+  reset();
+  probe.beforeDispatch = {};
   membership.members.erase(id);
 
   Hold lost;
@@ -855,7 +872,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
   auto original = terms.latest(scope).wait(wait);
   KJ_REQUIRE(original.has_value() && original->owner == self && original->partners.empty() &&
       !terms.start(scope, 1).wait(wait) && probe.afterDispatch->fault == FinishProbe::NONE);
-  probe.protectAt = probe.scans + 1;
+  protect().wait(wait);
   Hold gate;
   probe.pause = &gate;
   auto before = probe.scans;
@@ -884,6 +901,7 @@ void routeWriter(kj::WaitScope& wait, ObjectStore& objects, DurableShards& shard
       winner->instance == "one" && winner->partners.empty() && !winner->confirmations &&
       terms.start(scope, 1).wait(wait) == Start::OPEN && !terms.release(scope, 1).wait(wait) &&
       objects.get(key(termLocator(*winner))).wait(wait).status == 200);
+  reset();
   std::cout << "ox-winner " << winner->nonce << std::endl;
 }
 
@@ -2108,7 +2126,7 @@ void nodePortTest(std::string_view mode) {
     membership.livenessGraceMs = 1000;
     routeProbe.afterDispatch = &namespaces.probe;
     hooks.routes = std::make_shared<const RouteInputs>(RouteInputs{
-        [&](const ObjectListing& listing) { return routeProbe.marks(listing); }, 2 * kj::SECONDS});
+        2 * kj::SECONDS, {}, [&](const ObjectListing& listing) { return routeProbe.observe(listing); }});
   }
   auto lookup = admittedPeer(expected, {holder.nodeId, "two", holder.nodeEpoch});
   if (!bucket || remote) {

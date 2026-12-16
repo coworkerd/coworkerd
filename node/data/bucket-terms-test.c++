@@ -99,6 +99,12 @@ struct Store {
   std::function<kj::Promise<void>()> queued = [] { return kj::READY_NOW; };
   std::function<void()> afterRead = [] {};
   std::function<void()> atRelease = [] {};
+  unsigned heads = 0;
+  kj::Promise<std::optional<uint64_t>> headSize(std::string path) {
+    ++heads;
+    if (!bucket.contains(path)) return std::optional<uint64_t>{};
+    return std::optional<uint64_t>{bucket.at(path).size()};
+  }
   unsigned writes = 0, reads = 0, lists = 0, markers = 0, checks = 0;
   std::map<std::string, std::string> bucket;
   std::function<kj::Promise<void>()> onWrite = [] { return kj::READY_NOW; };
@@ -220,6 +226,49 @@ struct Switching {
   auto terms() { return store.terms(codec, self, &owner); }
   auto proposal() { return owner.propose(std::string(32, 'b'), 11).value(); }
 };
+
+void restartMarks(kj::WaitScope& wait) {
+  Store store;
+  auto live = [&](const Member& member) { return store.live && member == self; };
+  auto put = [&](uint64_t deadline = 10001) { return writeRestartMark(store, self, deadline, live); };
+  store.live = false;
+  rejected(put(), wait);
+  store.live = true;
+  rejected(put(0), wait);
+  expect(!store.writes, "sent an invalid restart mark");
+  auto path = state::key(state::MemberKey{"local", 19, state::MemberKey::RESTARTING, 10001});
+  store.mode = Store::IN_FLIGHT;
+  rejected(put(), wait);
+  store.mode = Store::LOST;
+  put().wait(wait);
+  expect(store.heads == 2 && store.bucket.at(path).empty(), "wrong restart probe or body");
+  store.mode = Store::NORMAL;
+  put().wait(wait);
+  expect(store.heads == 2 && store.bucket.size() == 1, "retried another restart name");
+  store.mode = Store::FAILED;
+  rejected(put(), wait);
+  store.mode = Store::NORMAL;
+  store.onWrite = [&] { store.live = false; return kj::READY_NOW; };
+  rejected(put(), wait);
+  auto newer = state::key(state::MemberKey{"local", 20, state::MemberKey::RESTARTING, 11001});
+  ObjectListing listing{{{memberHeartbeatKey("local", 19)}, {path}, {newer},
+      {"members/control-plane-a.restarting-1"}, {"members/tool-x"}, {"members/a/other"}}, 10001, 2};
+  auto marks = readRestartMarks(listing);
+  expect(marks == std::vector<RestartMark>{{self, 10001, path}, {{"local", 20}, 11001, newer}} &&
+      !store.reads && !store.lists, "wrong restart name, epoch or deadline");
+  auto invalid = [&] {
+    try { readRestartMarks(listing); } catch (const kj::Exception&) { return; }
+    throw std::runtime_error("accepted uncertain restart listing");
+  };
+  listing.objects.push_back({"members/local/19.restarting-10001"});
+  invalid();
+  listing.objects.pop_back();
+  listing.dateUnixMs = 0;
+  invalid();
+  listing.dateUnixMs = 10001;
+  listing.pages = 0;
+  invalid();
+}
 
 void bucketMembers() {
   using Directory = BucketMembers;
@@ -1959,6 +2008,7 @@ int main() {
   winners(wait);
   queuedCreate(wait);
   returningPartner(wait);
+  restartMarks(wait);
   bucketMembers();
   guardedSwitches(wait);
   displacedSwitch(wait);

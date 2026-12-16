@@ -91,7 +91,7 @@ private:
 
   kj::Promise<ShardRoute> select(Key key, std::weak_ptr<const uint8_t> original) {
     auto control = service.dataControl.lock();
-    KJ_REQUIRE(bool(control) && control->revocations && control->routes && control->routes->restarts,
+    KJ_REQUIRE(bool(control) && control->revocations && control->routes,
         "incomplete shard authority");
     const auto& inputs = *control->routes;
     const auto& view = service.membership;
@@ -110,7 +110,11 @@ private:
     auto ttl = view.grantedTtlSeconds ? view.grantedTtlSeconds : service.settings.ttlSeconds;
     auto grace = view.grantedTtlSeconds ? view.livenessGraceMs : service.settings.livenessGraceMs;
     data::BucketMembers members(*service.store, control->peers.bucket().format, self, ttl, grace,
-        [this] { return anchor(); }, inputs.restarts, instance);
+        [this] { return anchor(); },
+        [&](const ObjectListing& listing) -> kj::Promise<std::vector<data::RestartMark>> {
+      if (inputs.observeListing) co_await inputs.observeListing(listing);
+      co_return data::readRestartMarks(listing);
+    }, instance);
     data::NodeClaim claim{control->revocations, [&](const data::TermRecord& candidate) {
       auto fence = service.ownerFenceThrough.find(key);
       return !live() || candidate.instance != instance || candidate.owner != self ||

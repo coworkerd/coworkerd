@@ -568,8 +568,11 @@ independently fixed test vector. Update the two fixture binaries together.
 
 ### Route the first request through a registered shard
 
-For `data-port-log`, the fixture supplies a registered lease, namespace,
-restart observations and process launch. The node reads the bucket to
+For `data-port-log`, the fixture supplies a registered lease, namespace
+and process launch. Write the protected peer's actual restart mark twice,
+then read it from a listing with one key per page. After removal, verify
+the old listing still yields the exact key and the next one omits it.
+Put it back between selection and dispatch. The node reads the bucket to
 select the owner. Before the first term, check that an unreadable listing
 or a different instance cannot authorize a PUT. Protect a peer whose
 heartbeat is absent but whose registration remains. Check the destination

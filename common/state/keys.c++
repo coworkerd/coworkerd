@@ -81,6 +81,7 @@ std::string build(const RetiredNodeKey& retired) {
   return retiredNodesPrefix() + retired.nodeId;
 }
 std::string build(const MemberKey& member) {
+  require((member.kind == MemberKey::RESTARTING) == (member.backByUnixMs != 0));
   auto base = number(member.kind == MemberKey::REGISTRATION ? memberEpochsPrefix(member.nodeId)
                                                             : memberPrefix(member.nodeId), member.epoch);
   switch (member.kind) {
@@ -89,6 +90,7 @@ std::string build(const MemberKey& member) {
     case MemberKey::DRAINING: return base + ".draining";
     case MemberKey::SUSPECTS: return base + ".suspects";
     case MemberKey::SUMMARY: return base + ".summary";
+    case MemberKey::RESTARTING: return number(base + ".restarting-", member.backByUnixMs);
   }
   throw std::invalid_argument("unknown member key kind");
 }
@@ -272,6 +274,14 @@ std::optional<Key> parseKey(View name) {
     else if (strip(name, ".draining")) kind = MemberKey::DRAINING;
     else if (strip(name, ".suspects")) kind = MemberKey::SUSPECTS;
     else if (strip(name, ".summary")) kind = MemberKey::SUMMARY;
+    else if (name.size() > DECIMAL_WIDTH) {
+      auto epoch = decimal(name.substr(0, DECIMAL_WIDTH));
+      name.remove_prefix(DECIMAL_WIDTH);
+      if (!epoch || !*epoch || !consume(name, ".restarting-")) return std::nullopt;
+      if (auto deadline = decimal(name); deadline && *deadline)
+        return MemberKey{node, *epoch, MemberKey::RESTARTING, *deadline};
+      return std::nullopt;
+    }
     if (auto epoch = decimal(name); epoch && *epoch) return MemberKey{node, *epoch, kind};
   } else if (consume(name, nodesPrefix())) {
     auto node = component(name);

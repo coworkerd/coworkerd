@@ -2,6 +2,7 @@
 
 #include "bucket-terms.h"
 #include "leaving.h"
+#include "restart-marks.h"
 #include "object-state.h"
 #include "shard-state.h"
 
@@ -18,10 +19,7 @@ public:
     uint64_t untilUnixMs = 0;
     std::vector<Member> previous;
   };
-  struct Restart {
-    Member member;
-    uint64_t backByUnixMs;
-  };
+  using Restart = RestartMark;
   struct Candidate {
     Member member;
     bool heartbeat;
