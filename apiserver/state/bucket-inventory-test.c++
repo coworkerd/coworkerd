@@ -538,14 +538,12 @@ struct UsageObjects {
     }
     if (reverse) std::reverse(page.objects.begin(), page.objects.end());
     if (page.objects.size() > limit) {
-      check(page.objects.size() == 2 && limit == 1, "unexpected usage page size");
-      if (token.empty()) {
-        page.objects.pop_back();
-        page.nextToken = "next";
-      } else {
-        check(token == "next", "wrong row continuation");
-        page.objects.erase(page.objects.begin());
-      }
+      auto offset = token.empty() ? 0 : std::stoul(token);
+      check(offset < page.objects.size(), "wrong row continuation");
+      auto count = std::min<size_t>(limit, page.objects.size() - offset);
+      if (offset + count < page.objects.size()) page.nextToken = std::to_string(offset + count);
+      page.objects.erase(page.objects.begin(), page.objects.begin() + offset);
+      page.objects.resize(count);
     }
     co_return page;
   }
@@ -782,6 +780,128 @@ void prunedRows(kj::WaitScope& wait) {
   objects.sealAfter = seal;
   failed(read());
   check(objects.repeated == std::vector<std::string>{"", "A", "B"}, "continued a cyclic fresh listing");
+}
+
+// Batches limit the selection, not a node's retention or retry scope.
+void usageReadOrder(kj::WaitScope& wait) {
+  const std::string first = "2026-01-01T05", second = "2026-01-01T06";
+  const auto from = usageHourStartMs(first);
+  const auto marker = key(UsageRetentionKey{"a", second});
+  const auto retention = usageRetentionPrefix("a");
+  fixture::Rig rig;
+  Store reports;
+  UsageObjects objects;
+  auto& data = objects.data;
+  auto put = [&](UsageRowKey row, uint64_t count) {
+    data[key(row)] = encodeUsageRecord(row, {count});
+  };
+  auto read = [&] {
+    BucketInventoryStorage storage(objects, rig.storage, reports);
+    BucketInventory source(storage, rig.names.tenants, reports);
+    return source.usageAnswer(InventoryAdmin{}, {}, from, from + 7200000, {}, 1).wait(wait);
+  };
+  auto verify = [](const ApiAnswer& result, const std::string& hour, std::map<std::string, unsigned> expected) {
+    check(result.status == 200, "usage read failed");
+    capnp::MallocMessageBuilder message;
+    auto root = message.initRoot<json::Json>();
+    capnp::JsonCodec().decodeRaw(kj::arrayPtr(result.body.data(), result.body.size()), root);
+    auto rows = json::field(root, "rows").getArray();
+    check(rows.size() == expected.size(), "returned a sealed hour or lost a retained share");
+    unsigned requests = 0;
+    for (auto row: rows) {
+      auto it = expected.find(json::text(row, "tenant"));
+      check(it != expected.end() && json::text(row, "hour") == hour && json::boolean(row, "complete") &&
+          json::field(row, "requests").getNumber() == it->second, "wrong retained share");
+      requests += it->second;
+      expected.erase(it);
+    }
+    auto sum = json::field(root, "total");
+    check(json::field(sum, "requests").getNumber() == requests && json::boolean(sum, "complete"),
+        "wrong retained total");
+  };
+
+  // Each tenant has its own two fresh listings even in the same hour.
+  put({"a", "x", first, 1}, 5);
+  put({"a", "y", first, 1}, 15);
+  objects.beforeGet = [&](const auto& name) {
+    auto row = std::get<UsageRowKey>(*parseKey(name));
+    if (row.revision == 3) return;
+    ++row.revision;
+    put(row, (row.tenantId == "x" ? 4 : 14) + row.revision);
+    data.erase(name);
+  };
+  verify(read(), first, {{"x", 7}, {"y", 17}});
+  for (auto tenant: {"x", "y"}) check(objects.starts[usageRevisionsPrefix("a", tenant, first)] == 2,
+      "shared the fresh listing budget between tenants");
+
+  // The last exact read fails as the cleaner seals its hour. Even a
+  // successful earlier batch must not escape as a partial result.
+  objects = {};
+  put({"a", "x", first, 1}, 4);
+  put({"departed", "x", first, 6}, 6);
+  objects.beforeGet = [&](const auto& name) {
+    auto row = std::get<UsageRowKey>(*parseKey(name));
+    if (row.nodeId == "a") return;
+    if (row.revision == 8) {
+      data[key(UsageRetentionKey{"departed", second})] = "{}";
+      objects.broken = name;
+      return;
+    }
+    ++row.revision;
+    put(row, row.revision);
+    data.erase(name);
+  };
+  auto failed = read();
+  check(!objects.broken.empty() && objects.starts[usageRevisionsPrefix("departed", "x", first)] == 2 &&
+      failed.status == 503 && failed.code == "STORAGE_UNAVAILABLE" && failed.body.empty(),
+      "a later seal hid a failed read or exposed a subtotal");
+
+  // One hour per batch. The seal advances during the final reread of
+  // the second hour, after the first hour has already been selected.
+  objects = {};
+  UsageRowKey old{"a", "x", first, 5}, stale{"a", "x", second, 7}, fresh{"a", "x", second, 8};
+  put(old, 5);
+  put(stale, 7);
+  objects.beforeGet = [&](const auto& name) {
+    if (name == key(stale)) {
+      put(fresh, 8);
+      data.erase(name);
+    }
+    if (name == key(fresh)) data[marker] = "{}";
+  };
+  verify(read(), second, {{"x", 8}});
+  check(objects.reads == std::vector{key(old), key(stale), key(fresh)} &&
+      objects.starts[usageRowsPrefix("a")] == 2 && objects.starts[retention] == 1,
+      "checked retention before finishing the node's rereads");
+
+  // A complete node can fill several response pages. Deliver those
+  // pages from the one checked selection, with the original scope.
+  objects = {};
+  put(old, 5);
+  put(fresh, 8);
+  UsageRowKey third{"a", "x", "2026-01-01T07", 1};
+  put(third, 9);
+  put({"departed", "x", first, 1}, 11);
+  BucketInventoryStorage storage(objects, rig.storage, reports);
+  BucketInventory source(storage, rig.names.tenants, reports);
+  auto one = source.usage("x", {}, 1).wait(wait);
+  check(one.hours.size() == 1 && one.hours[0].hour == first && !one.continuation.empty() &&
+      objects.reads == std::vector{key(old), key(fresh), key(third)} && objects.starts[retention] == 1,
+      "published a split node too early or exceeded the page limit");
+  rejected(wait, source.usage("y", one.continuation, 1));
+  rejected(wait, source.usage("x", "other", 1));
+  data.erase(key(fresh));
+  auto two = source.usage("x", one.continuation, 1).wait(wait);
+  check(two.hours.size() == 1 && two.hours[0].tenants.at("x").requests == 8 &&
+      objects.reads.size() == 3 && !two.continuation.empty(), "reread buffered output");
+  auto three = source.usage("x", two.continuation, 1).wait(wait);
+  check(three.hours.size() == 1 && three.hours[0].hour == third.hour && !three.continuation.empty(),
+      "dropped an intermediate batch");
+  // A later append cannot reopen the completed node on the next scan.
+  put({"a", "x", "2026-01-01T08", 1}, 12);
+  auto last = source.usage("x", three.continuation, 1).wait(wait);
+  check(last.hours.size() == 1 && last.hours[0].nodeId == "departed" && last.continuation.empty() &&
+      objects.starts[retention] == 1, "lost the next node after buffered output");
 }
 
 void exactUsage(kj::WaitScope& wait) {
@@ -1361,6 +1481,7 @@ int main() {
   exactUsage(wait);
   objectHistory(wait);
   prunedRows(wait);
+  usageReadOrder(wait);
   rangeResponse(wait);
   retention(wait);
   usageBudget(wait);
