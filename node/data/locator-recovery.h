@@ -1,5 +1,6 @@
 #pragma once
 
+#include "alarm-hints.h"
 #include "state/namespaces.h"
 #include "terms.h"
 
@@ -77,6 +78,101 @@ private:
     KJ_REQUIRE(latest.has_value() && latest->shard == clue.shard && latest->number >= clue.shardEpoch,
         "missing or unrelated locator history");
     co_return latest;
+  }
+};
+
+// §11. The scheduler retains the identity of the OPEN that adopted the
+// hint. A due time of zero requests a wake, including after partner replay.
+struct ColdWake {
+  Object object;
+  uint32_t shard;
+  Term term;
+  std::string tenant;
+  uint64_t dueUnixMs;
+};
+
+// One cursor per verified class registration and acquired OPEN. The
+// caller follows the locator and completes takeover before binding this
+// scanner. Neither the clue's owner nor the term in a hint is a grant.
+class ColdAlarms {
+public:
+  using Schedule = std::function<void(const std::string&, const std::string&,
+      uint32_t, uint64_t, const std::string&, uint64_t)>;
+  enum class Action { NOT_DUE, FIRE };
+  using Accept = std::function<bool(const ColdWake&, const AlarmState&, Action)>;
+
+  ColdAlarms(HintStore& store, state::NamespaceRegistration registration, Shard shard, Term term)
+      : store(store), registration(std::move(registration)), shard(std::move(shard)), term(term) {
+    KJ_REQUIRE(this->registration.kind == state::NamespaceRegistration::CLASS &&
+        this->registration.namespaceId == this->shard.namespaceId &&
+        !this->registration.tenantId.empty() && this->shard.number < this->registration.shards &&
+        term.generation == WRITE_GENERATION && term.number != 0, "invalid cold alarm binding");
+    (void)alarmsPrefix(this->shard);
+  }
+  ColdAlarms(const ColdAlarms&) = delete;
+  ColdAlarms& operator=(const ColdAlarms&) = delete;
+
+  // Returns true at end of pass. On a scheduler error, keep progress
+  // past the failed object. The next full pass retries the untouched hint.
+  // The source and scanner must outlive the pending call.
+  kj::Promise<bool> scan(AlarmSource& source, Schedule schedule, size_t maxPages = 1) {
+    KJ_REQUIRE(!scanning && schedule != nullptr && maxPages > 0, "invalid cold scan");
+    scanning = true;
+    KJ_DEFER(scanning = false);
+    if (!current(source)) co_return true;
+    auto page = co_await scheduleHintPage(store, source, shard, term, registration.shards,
+        cursor, maxPages, [&](const Object& object, uint64_t due) {
+      if (current(source)) {
+        schedule(object.namespaceId, object.objectId, shard.number, term.number, registration.tenantId, due);
+      }
+    });
+    const bool done = page.cursor.done;
+    if (done) cursor = {};
+    else cursor = std::move(page.cursor);
+    KJ_IF_SOME(error, page.firstError) {
+      kj::throwFatalException(kj::mv(error));
+    }
+    co_return done;
+  }
+
+  // Bind source to this invocation's database-zero observation. Accept
+  // synchronously checks the same opening, local SQL revision, owner and
+  // cut, including when the uploaded commit did not change. A queued fire
+  // must repeat that check at delivery. False or failure permits retry.
+  // Reconcile only against a confirmed position via reconcileHints.
+  kj::Promise<bool> fire(AlarmSource& source, ColdWake wake,
+      std::function<uint64_t()> nowUnixMs, Accept accept) {
+    KJ_REQUIRE(nowUnixMs != nullptr && accept != nullptr, "missing cold alarm callback");
+    if (wake.shard != shard.number || wake.term != term || wake.tenant != registration.tenantId ||
+        !objectOnShard(wake.object, shard, registration.shards) ||
+        wake.dueUnixMs > nowUnixMs() || !current(source)) co_return false;
+
+    auto sql = co_await source.readAlarm(wake.object, term);
+    if (!current(source) || !source.cutAnswered(wake.object, term)) co_return false;
+    if (!(co_await store.latest(shard, term))) {
+      source.noteAuthorityLost(shard, term, store.namespaceDeleted(shard.namespaceId));
+      co_return false;
+    }
+
+    const auto action = sql.dueUnixMs && *sql.dueUnixMs <= nowUnixMs() ? Action::FIRE : Action::NOT_DUE;
+    if (!current(source) || !source.cutAnswered(wake.object, term)) co_return false;
+    co_return accept(wake, sql, action);
+  }
+
+private:
+  HintStore& store;
+  state::NamespaceRegistration registration;
+  Shard shard;
+  Term term;
+  WakeScanCursor cursor;
+  bool scanning = false;
+
+  bool current(const AlarmSource& source) const {
+    auto revoked = store.sharedRevocations();
+    KJ_REQUIRE(revoked != nullptr && revoked == source.sharedRevocations(),
+        "cold alarms require a shared revocation registry");
+    return !store.namespaceDeleted(shard.namespaceId) &&
+        !revoked->isRevoked(shard, term) && source.stillOwner(shard, term);
   }
 };
 

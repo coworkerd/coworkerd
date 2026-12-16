@@ -503,12 +503,13 @@ struct WakeDueContext {
   Term term;
   uint64_t nowUnixMs;
   uint32_t shardCount;
+  const ScheduleHint* schedule;
   bool stopShard = false;
   kj::Maybe<kj::Exception> firstError;
 };
 
 kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, uint64_t minDue) {
-  if (ctx.stopShard || minDue > ctx.nowUnixMs) co_return;
+  if (ctx.stopShard || (!ctx.schedule && minDue > ctx.nowUnixMs)) co_return;
   if (ctx.store.namespaceDeleted(ctx.shard.namespaceId) ||
       !ctx.source.stillOwner(ctx.shard, ctx.term)) {
     ctx.stopShard = true;
@@ -518,6 +519,10 @@ kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, ui
   const Object object{ctx.shard.namespaceId, std::move(objectId)};
   std::optional<AlarmState> state;
   try {
+    if (ctx.schedule) {
+      (*ctx.schedule)(object, minDue);
+      co_return;
+    }
     state = co_await ctx.source.readAlarm(object, ctx.term);
   } catch (...) {
     // A failed open leaves every hint untouched for retry.
@@ -554,7 +559,7 @@ kj::Promise<void> processDueObject(WakeDueContext& ctx, std::string objectId, ui
 
 kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& source, Shard shard,
     Term term, uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages,
-    kj::Maybe<kj::Exception>& sharedError) {
+    kj::Maybe<kj::Exception>& sharedError, const ScheduleHint* schedule = nullptr) {
   validateShard(shard);
   validateWriteTerm(term);
   validateShardCount(shardCount);
@@ -567,7 +572,7 @@ kj::Promise<WakeScanCursor> wakeDuePageImpl(HintStore& store, AlarmSource& sourc
     co_return WakeScanCursor{{}, std::nullopt, 0, true, {}};
   }
 
-  WakeDueContext ctx{store, source, shard, term, nowUnixMs, shardCount};
+  WakeDueContext ctx{store, source, shard, term, nowUnixMs, shardCount, schedule};
   std::optional<std::string> currentObject = std::move(cursor.pendingObjectId);
   uint64_t currentMinDue = cursor.pendingMinDueUnixMs;
   std::string continuation = std::move(cursor.continuation);
@@ -804,6 +809,15 @@ kj::Promise<WakePageResult> wakeDuePage(HintStore& store, AlarmSource& source, S
   auto nextCursor = co_await wakeDuePageImpl(store, source, std::move(shard), term, nowUnixMs,
       shardCount, std::move(cursor), maxPages, error);
   co_return WakePageResult{std::move(nextCursor), kj::mv(error)};
+}
+
+kj::Promise<WakePageResult> scheduleHintPage(HintStore& store, AlarmSource& source, Shard shard,
+    Term term, uint32_t shardCount, WakeScanCursor cursor, size_t maxPages, ScheduleHint schedule) {
+  KJ_REQUIRE(schedule != nullptr, "missing cold alarm scheduler");
+  kj::Maybe<kj::Exception> error;
+  auto next = co_await wakeDuePageImpl(store, source, std::move(shard), term, 0,
+      shardCount, std::move(cursor), maxPages, error, &schedule);
+  co_return WakePageResult{std::move(next), kj::mv(error)};
 }
 
 kj::Promise<void> wakeDue(HintStore& store, AlarmSource& source, Shard shard, Term term,

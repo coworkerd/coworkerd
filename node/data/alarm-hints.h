@@ -213,6 +213,13 @@ kj::Promise<WakePageResult> wakeDuePage(HintStore&, AlarmSource&, Shard, Term,
     uint64_t nowUnixMs, uint32_t shardCount, WakeScanCursor cursor = {},
     size_t maxPages = DEFAULT_WAKE_SCAN_PAGE_BUDGET);
 
+// The scheduling pass visits each object at its earliest hint, including
+// future wakes. It shares the split-object cursor with wakeDuePage but
+// never opens a database or reconciles hints.
+using ScheduleHint = std::function<void(const Object&, uint64_t)>;
+kj::Promise<WakePageResult> scheduleHintPage(HintStore&, AlarmSource&, Shard, Term,
+    uint32_t shardCount, WakeScanCursor, size_t maxPages, ScheduleHint);
+
 // Ignore unknown names. Across pages wake on the earliest due time among
 // all hints of an object, independently of the ordering of their positions.
 // Resumes across arbitrarily many nonfinal pages while detecting repeating
