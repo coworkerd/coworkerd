@@ -53,6 +53,7 @@
 #include "desired-state.h"
 #include "object-store.h"
 #include "state/keys.h"
+#include "state/node-bucket.h"
 #include "process-pool.h"
 #include "async-log.h"
 #include "memory-watermark.h"
@@ -15775,7 +15776,7 @@ int run(Launch launch) {
 // starts with -- the configuration itself, the object store (with this node's identity), the
 // desired state there (the cluster's marker, the secrets key) and the sandbox's prerequisites: the process pool's startup check, which runs the
 // launcher's --check when the sandbox is on (it prints its own [sandbox] line). One [check] line per check, then the
-// result; exits 0 when this node would start, 1 otherwise. It changes nothing: the startup check runs in a
+// result. Only the membership probe writes to the bucket. The startup check runs in a
 // temporary directory, not in the node's stack. `coworkerd check storage ENDPOINT BUCKET` is the object store's own
 // self-check.
 int runSelfCheck(const std::vector<std::string>& args) {
@@ -15844,7 +15845,28 @@ int runSelfCheck(const std::vector<std::string>& args) {
     report("peer-auth", false, ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
   }
   const auto& store = c.desiredState.objectStore;
+  // Use the node reader's format and features, but leave a fresh directory
+  // unbound. Never probe under a different cluster id later in this check.
+  std::optional<coworkerd::state::Bucket> bucket;
+  {
+    const auto& d = c.desiredState;
+    std::string fields = ",\"backend\":\"" + jsonEscape(d.backend) + "\",\"pollIntervalMs\":" + std::to_string(d.pollIntervalMs) +
+        ",\"secretsKeyFile\":\"" + jsonEscape(d.secretsKeyFile) + "\"";
+    try {
+      auto key = coworkerd::SecretsKey::load(d.secretsKeyFile);
+      fields += ",\"secretsKey\":\"" + key.fingerprint() + "\"";
+      coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
+      auto inspected = coworkerd::state::integration::inspectNodeBucket(
+          storage, c.serverId, launch->stackDirectory).wait(io.waitScope);
+      coworkerd::checkRootStorageFormat(launch->stackDirectory, false);
+      bucket = std::move(inspected);
+      report("desiredState", true, fields + ",\"clusterFormat\":true");
+    } catch (const kj::Exception& error) {
+      report("desiredState", false, fields + ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
+    }
+  }
   try {
+    KJ_REQUIRE(bucket.has_value(), "no checked node bucket");
     coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
     // An object that does not exist: the store answers, and accepts this node's identity, without a write.
     auto name = coworkerd::state::key(coworkerd::state::CodeKey{
@@ -15855,34 +15877,6 @@ int runSelfCheck(const std::vector<std::string>& args) {
   } catch (const kj::Exception& error) {
     report("storage", false, ",\"backend\":\"" + jsonEscape(store.backend) + "\",\"endpoint\":\"" + jsonEscape(store.endpoint) +
         "\",\"bucket\":\"" + jsonEscape(store.bucket) + "\",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
-  }
-  // The desired state on the object store: the secrets key opens (its file, its format), the bucket holds the cluster's
-  // marker (without it the node refuses to start), and the tenant index's hint reads.
-  {
-    const auto& d = c.desiredState;
-    std::string fields = ",\"backend\":\"" + jsonEscape(d.backend) + "\",\"pollIntervalMs\":" + std::to_string(d.pollIntervalMs) +
-        ",\"secretsKeyFile\":\"" + jsonEscape(d.secretsKeyFile) + "\"";
-    try {
-      auto key = coworkerd::SecretsKey::load(d.secretsKeyFile);
-      fields += ",\"secretsKey\":\"" + key.fingerprint() + "\"";
-      coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
-      const auto marker = storage.get(coworkerd::CLUSTER_FORMAT_KEY).wait(io.waitScope);
-      KJ_REQUIRE(marker.status == 200 || marker.status == 404, "object store read failed", marker.status);
-      const auto rootFormat = storage.get(coworkerd::DO_ROOT_FORMAT_KEY).wait(io.waitScope);
-      KJ_REQUIRE(rootFormat.status == 200 || rootFormat.status == 404, "object store read failed", rootFormat.status);
-      const bool rootFormatOk = rootFormat.status == 200 && rootFormat.bytes == coworkerd::DO_ROOT_FORMAT_BYTES;
-      coworkerd::checkRootStorageFormat(launch->stackDirectory, false);
-      auto hint = coworkerd::readHintRevision(storage, coworkerd::indexHintKey(coworkerd::TENANT_INDEX_PREFIX)).wait(io.waitScope);
-      fields += std::string(",\"clusterFormat\":") + (marker.status == 200 ? "true" : "false") + ",\"tenantsRevision\":" +
-          (hint ? "\"" + std::to_string(*hint) + "\"" : std::string("null"));
-      if (marker.status != 200)
-        fields += ",\"reason\":\"the bucket holds no cluster/format/1 (the cluster's init writes it): the node would not start\"";
-      else if (!rootFormatOk)
-        fields += ",\"reason\":\"the bucket has no compatible cluster/format/do-root-1; run coworkerd-apiserver tool init\"";
-      report("desiredState", marker.status == 200 && rootFormatOk, fields);
-    } catch (const kj::Exception& error) {
-      report("desiredState", false, fields + ",\"reason\":\"" + jsonEscape(cleanReason(error.getDescription().cStr())) + "\"");
-    }
   }
   // The membership's backend; on the object store also what the node's start needs: a listing of members/ (List)
   // whose Date header is near this machine's clock, and a write and removal below the node's own prefix.
@@ -15896,6 +15890,11 @@ int runSelfCheck(const std::vector<std::string>& args) {
           std::to_string(m.listIntervalMs) + ",\"livenessGraceMs\":" + std::to_string(m.livenessGraceMs) +
           ",\"clockSkewToleranceMs\":" + std::to_string(m.clockSkewToleranceMs) + ",\"createSettleMs\":" + std::to_string(m.createSettleMs);
       coworkerd::ObjectStore storage(store, io.provider->getNetwork(), timer);
+      KJ_REQUIRE(bucket.has_value(), "no checked node bucket");
+      auto recheck = [&] {
+        coworkerd::state::integration::inspectNodeBucket(
+            storage, c.serverId, launch->stackDirectory, bucket).wait(io.waitScope);
+      };
       coworkerd::ClockSample sample;
       sample.sentUnixMs = coworkerd::realClockUnixMs();
       auto listing = storage.list(coworkerd::MEMBERS_PREFIX).wait(io.waitScope);
@@ -15903,10 +15902,14 @@ int runSelfCheck(const std::vector<std::string>& args) {
       sample.dateUnixMs = listing.dateUnixMs;
       const auto clock = coworkerd::checkClock(sample, m.clockSkewToleranceMs);
       const auto live = coworkerd::liveMembers(coworkerd::readMemberListing(listing), m.ttlSeconds, m.livenessGraceMs);
-      const auto key = coworkerd::memberProbePrefix(c.serverId) + "check-" + std::to_string(sample.sentUnixMs) + "-" +
-          std::to_string(getpid());
-      const auto created = storage.create(key, "coworkerd check --config\n").wait(io.waitScope);
-      storage.remove(key).wait(io.waitScope);
+      const auto key = coworkerd::state::key(coworkerd::state::ProbeKey{c.serverId,
+          coworkerd::state::ProbeKey::MEMBER, "check-" + std::to_string(sample.sentUnixMs) + "-" + std::to_string(getpid())});
+      recheck();
+      const auto created = storage.createOnce(key, "coworkerd check --config\n").wait(io.waitScope);
+      if (created.created) {
+        recheck();
+        storage.remove(key).wait(io.waitScope);
+      }
       const bool clockOk = clock.readable && !clock.exceeds;
       fields += ",\"liveMembers\":" + std::to_string(live.size()) + ",\"dateHeader\":" + (clock.readable ? "true" : "false") +
           ",\"clockSkewMs\":" + std::to_string(clock.skewMs) + ",\"ownPrefixWritable\":" + (created.created ? "true" : "false");

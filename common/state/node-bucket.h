@@ -6,6 +6,11 @@
 
 namespace coworkerd::state::integration {
 
+// For check --config only. Check a complete marker round and any existing
+// directory binding without creating one. Carry the result across probes.
+kj::Promise<Bucket> inspectNodeBucket(ObjectStore&, std::string nodeId,
+    std::filesystem::path directory, std::optional<Bucket> previous = {});
+
 // One node control loop, one fixed object client and one exclusively
 // owned data directory. Check before reading change heads or local data.
 // Pass the checked proposal to the data adapters. Each term attempt and

@@ -690,8 +690,18 @@ curl http://127.0.0.1:8930/__coworkerd/ready        # ready
 ```
 
 At startup the node prints one line with the effective configuration (`[server] {"event":"configuration",...}`; credentials and tokens show only whether they are set); without a token it does not start, unless `management.allowWithoutToken` is `true`, and then it prints a warning (`[server] {"event":"management",...}`).
-`coworkerd check --config /etc/coworkerd/config.json` checks a node without starting it -- the configuration, the management token (a node without one would not start), egress, the peer key, the object store with this node's identity, the desired state (the secrets key opens, the bucket holds the marker),
-the membership (a listing of `members/`, this machine's clock against the store's `Date`, a write and a removal below `members/<nodeId>/`) and the sandbox's prerequisites --, one `[check]` line each, then the result; it exits 0 when the node would start. With `sandbox.mode` `auto` its `sandbox` line is ok even when the prerequisites are not met; the `[sandbox]` line it prints says whether the sandbox would be in effect.
+`coworkerd check --config /etc/coworkerd/config.json` checks the configuration, management token,
+egress, peer key, secrets key and sandbox prerequisites without starting the node. It prints one
+`[check]` line per check and exits with status 1 if any check fails. With `sandbox.mode` set to
+`auto`, read the `[sandbox]` line to see whether the sandbox would be active.
+
+Run this check only after setup has settled. With the node's storage identity it checks
+`cluster/bucket`, both legacy markers and the feature registry. It compares any existing
+`cluster-id` in the data directory without creating or replacing it. It checks read access to
+the system tenant's modules, lists `members/` and compares the store's `Date` with the local
+clock. It also conditionally creates a temporary key under `members/<nodeId>/probe/` and
+removes it after confirming creation. A lost reply or a change of cluster can leave a probe
+behind. The check never registers the node or writes a heartbeat.
 
 ## 5. Configuration reference
 
