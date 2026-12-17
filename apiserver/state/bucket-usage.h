@@ -28,7 +28,8 @@ public:
   }
 
   // No synthetic continuation spans multiple directories. A pass keeps
-  // one node page, one key page and at most one decoded object at a time.
+  // one node page, one tenant page, one key page and at most one decoded
+  // object at a time.
   template <typename Batch>
   kj::Promise<void> scanHours(const std::optional<std::string>& filter, uint32_t limit,
       const UsageResponse* range, Batch& batch) {
