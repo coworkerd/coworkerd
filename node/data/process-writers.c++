@@ -932,8 +932,9 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto started = kj::systemPreciseMonotonicClock().now();
     auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
     if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) slot.unconfirmed = true;
-    if (!slot.unconfirmed && slot.clear && slot.clear->through > before &&
-        slot.clear->through <= slot.receiver->position()) {
+    bool clearing = slot.clear && slot.clear->through > before &&
+        slot.clear->through <= slot.receiver->position();
+    if (clearing && !slot.unconfirmed) {
       // A clear is an ordinary confirmed commit. Only this delivery may
       // finish its saved subtree, before this or a later ACK can escape.
       try {
@@ -942,6 +943,16 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       } catch (const kj::Exception&) {
         slot.unconfirmed = true;
       }
+    } else if (clearing && slot.reports.lateClear) {
+      // The commit left the owner and is never withdrawn (4.3). The
+      // reply stays a timeout. The subtree stays closed until the
+      // confirmed position reaches this commit, then finishes as above.
+      auto& base = slot.history.current();
+      auto finish = std::move(slot.clear->finish);
+      auto through = slot.clear->through;
+      slot.clear.reset();
+      slot.reports.lateClear(slot.owner.reached(base.database, base.term, through)
+          .then([finish = std::move(finish)] { return finish(true); }));
     }
     out.byte(1);
     out.id(request);
