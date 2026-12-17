@@ -2630,18 +2630,22 @@ async function threadedObjectSqlHeap(cluster) {
   };
   assert.deepEqual(json(await call(0, 'hold-cursor'), 200, 'keep a live cursor until retirement'), first);
   const count = 256;
-  // Open serially to keep cold storage recovery load low. Each root's waitUntil
-  // hold lasts at most 30 seconds after its response; idle retirement follows
-  // ten seconds later. Observe within the first hold's 30-second window, so a
-  // slower setup fails with its elapsed time before relying on expired work.
-  for (let index = 1; index < count; ++index) {
+  const openRoot = async index => {
     const response = await call(index, 'probe', { hold: '1' });
     if (response.status === 503) {
       console.error('Last storage rebuild error:', (await logs()).objects.lastError);
     }
     const reply = json(response, 200, `open ordinary object ${index}`);
     assert.deepEqual(reply.values, [{ value: 1 }]);
-    checkHoldWindow(index + 1);
+  };
+  // Overlap first opens in small batches to limit concurrent bucket recovery.
+  // Finish both observations within the first root's 30-second waitUntil hold,
+  // before the additional ten seconds of idle time until retirement.
+  const batchSize = 8;
+  for (let start = 1; start < count; start += batchSize) {
+    const length = Math.min(batchSize, count - start);
+    await Promise.all(Array.from({ length }, (_, offset) => openRoot(start + offset)));
+    checkHoldWindow(start + length);
   }
   const opensElapsedMs = checkHoldWindow(count);
   const allOpen = async () => {
