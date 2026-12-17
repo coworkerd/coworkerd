@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { afterRefusal, checkMembership, checkUnopened } from './restart-root.case.mjs';
+import { afterRefusal, checkDisconnected, checkMembership, checkUnopened } from './restart-root.case.mjs';
 import { applyWal, cursorState, digest, history, position, servingTerm } from './restart-root-files.mjs';
 
 test('a returning owner cannot stand in for either partner’s membership view', () => {
@@ -84,6 +84,27 @@ test('only a proven wait before the new OPEN permits one more read', () => {
     { bucket: [term, { ...term, key: term.key + '.start' }] },
     { bucket: [term, { key, method: 'GET' }] },
   ]) assert.throws(() => check(bad));
+});
+
+test('a missing finish answer requires observed session loss on the same returning node', () => {
+  const current = { instance: 'new', epoch: '2' };
+  const retired = { connected: false, connecting: false, disconnects: 1 };
+  const active = { connected: true, connecting: false, disconnects: 0 };
+  const state = { membership: current, durableLog: { nodeEpoch: '2', peerSessions: { b: active, c: retired } } };
+  checkDisconnected(state, current, ['c']);
+  const both = () => checkDisconnected(state, current, ['b', 'c']);
+  for (const b of [undefined, active, { ...retired, disconnects: 0 },
+    { ...retired, connected: true }, { ...retired, connecting: true }]) {
+    state.durableLog.peerSessions.b = b;
+    assert.throws(both);
+  }
+  state.durableLog.peerSessions.b = retired;
+  both();
+  state.membership = { ...current, instance: 'old' };
+  assert.throws(both);
+  state.membership = current;
+  state.durableLog.nodeEpoch = '1';
+  assert.throws(both);
 });
 
 test('replay uses only confirmed files and checks actual conditional bytes', () => {

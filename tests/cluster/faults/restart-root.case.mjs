@@ -162,6 +162,22 @@ export function checkUnopened(response, { owner, bucket }, root, current) {
   assert.ok(!bucket.some(e => e.method === 'GET' && e.key.startsWith(root.scope)), 'read before OPEN');
 }
 
+// Discovery can dial before a partner sees the returning epoch. Inbound
+// binds that registration for the life of the connection. A failed
+// keepalive retires the session, membership agreement alone does not.
+export function checkDisconnected({ membership, durableLog }, current, missing) {
+  assert.equal(membership.instance, current.instance);
+  assert.equal(membership.epoch, current.epoch);
+  assert.equal(durableLog.nodeEpoch, current.epoch);
+  for (const id of missing) {
+    const peer = durableLog.peerSessions[id];
+    assert.ok(peer?.disconnects > 0, id + ' has not retired a session');
+    assert.equal(peer.connected, false, id + ' still connected');
+    assert.equal(peer.connecting, false, id + ' still dialing');
+  }
+  return durableLog.peerSessions;
+}
+
 async function run(cluster, barriers) {
   const root = await deploy(cluster);
   const { node, object, scope } = root;
@@ -191,6 +207,11 @@ async function run(cluster, barriers) {
       barriers.observe(step('after-refusal', stage), observed);
       console.log('Restart refusal', JSON.stringify({ response, observed }));
       checkUnopened(response, observed, root, returned);
+      const missing = observed.owner.waiting[0].missingPartners;
+      const sessions = await eventually('missing partners disconnected', async () =>
+        checkDisconnected(await cluster.state(node), returned, missing));
+      barriers.observe(step('disconnected', stage), sessions);
+      console.log('Restart peer sessions', JSON.stringify(sessions));
       response = await send(2);
     }
     const result = json(response, 200, stage);
