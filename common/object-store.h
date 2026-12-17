@@ -282,6 +282,10 @@ public:
   const ObjectStoreStats& stats() const { return statistics; }
 
 private:
+  enum class PageOrder { KEY, CHECK_IN_MEMBER_SCAN };
+  kj::Promise<ObjectListingPage> readListPage(std::string prefix, uint32_t maxKeys,
+      std::string token, std::string delimiter, std::string startAfter, PageOrder order);
+
   // One request. Reads (GET, HEAD, a listing) are signed in the query and writes in the Authorization header:
   // SeaweedFS 3.97 wants Write during a header signature's verification even for reads (node/storage-probe.c++).
   struct Call {
