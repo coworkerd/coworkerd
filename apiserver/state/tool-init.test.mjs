@@ -29,14 +29,15 @@ test('settle competing proposals before control admission and serve only the sco
   const latestTenant = () => JSON.parse(objects.get([...objects.keys()]
     .filter(name => name.startsWith('tenants/a/manifest/')).sort().at(-1)));
   let failure;
-  const server = createServer(async (req, res) => {
+  // Both listeners serve the same bucket. Control polls must not count as tool reads.
+  const bucket = trace => createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://localhost');
       const key = url.pathname.replace(/^\/fresh\/?/, '');
       const listing = url.searchParams.has('list-type');
       const target = listing ? url.searchParams.get('prefix') : key;
       assert.doesNotMatch(target, /^cluster\/(?:tenants|credentials)/, 'used an aggregate index');
-      requests.push(listing ? 'LIST ' + target : req.method + ' ' + target);
+      trace.push(listing ? 'LIST ' + target : req.method + ' ' + target);
       if (req.method === 'DELETE') {
         objects.delete(key);
         return res.writeHead(204).end();
@@ -177,14 +178,21 @@ test('settle competing proposals before control admission and serve only the sco
       req.socket.destroy();
     }
   });
+  const toolRequests = [];
+  const server = bucket(requests);
+  const toolServer = bucket(toolRequests);
   t.after(async () => {
-    server.close();
-    server.closeAllConnections();
+    for (const listener of [server, toolServer]) {
+      listener.close();
+      listener.closeAllConnections();
+    }
     await rm(dir, { recursive: true, force: true });
     if (failure) throw failure;
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  for (const listener of [server, toolServer]) {
+    listener.listen(0, '127.0.0.1');
+    await once(listener, 'listening');
+  }
   const init = (...args) => run(process.argv[2], ['tool', 'init', '--storage-endpoint',
     'http://127.0.0.1:' + server.address().port, '--storage-bucket', 'fresh', ...args], {
     timeout: 5000, env: { AWS_ACCESS_KEY_ID: randomBytes(12).toString('hex'),
@@ -536,23 +544,25 @@ test('settle competing proposals before control admission and serve only the sco
     checkPosition(repaired);
     assert.equal(trials, 2);
     assert.ok(!objects.has('tenants/a/manifest/00000000000000000004'));
+    const toolEndpoint = 'http://127.0.0.1:' + toolServer.address().port;
     const tool = async (...args) => {
-      const command = run(process.argv[2], ['tool', ...args, '--storage-endpoint', storage.endpoint,
+      const command = run(process.argv[2], ['tool', ...args, '--storage-endpoint', toolEndpoint,
         '--storage-bucket', storage.bucket, '--secrets-key-file', keyFile], { env, timeout: 5000 });
       if (args[0] === 'secret' && args[1] === 'put') command.child.stdin.end('sample-value\n');
       return JSON.parse((await command).stdout);
     };
-    requests.length = 0;
     const focused = await tool('show', '--tenant', 'a');
     assert.deepEqual(focused.tenants.map(t => [t.tenant, t.revision]), [['a', '3']]);
     assert.equal(focused.tenants[0].workers[0].activeVersion, 'v');
     assert.deepEqual((await tool('secret', 'list', 'app', '--tenant', 'a')).secrets, []);
-    assert.ok(!requests.some(k => k === 'LIST tenant-ids/' || / tenants\/(idle|default)\//.test(k)));
+    assert.ok(toolRequests.some(k => k.startsWith('GET tenants/a/manifest/')));
+    assert.ok(!toolRequests.some(k => k === 'LIST tenant-ids/' || / tenants\/(idle|default)\//.test(k)));
     await assert.rejects(tool('show', '--tenant', 'BAD'), e => e.code === 1 && !e.stdout);
+    toolRequests.length = 0;
     const inventory = await tool('show');
     assert.deepEqual(inventory.tenants.map(t => t.tenant), ['a', 'default', 'idle']);
     assert.deepEqual(inventory.tenants[0], focused.tenants[0]);
-    assert.ok(requests.filter(k => k === 'LIST tenant-ids/').length >= 3);
+    assert.ok(toolRequests.filter(k => k === 'LIST tenant-ids/').length >= 3);
     const secret = await tool('secret', 'put', 'app', 'TOKEN', '--tenant', 'a', '--max-retries', '0');
     assert.equal(secret.created, true);
     assert.equal(secret.declaredByActiveVersion, false);
