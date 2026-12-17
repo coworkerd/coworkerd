@@ -91,3 +91,32 @@ test('both tenant histories require matching records, publication and a later bu
     assert.throws(() => checkBucket(input), assert.AssertionError);
   }
 });
+
+test('only the scoped owner hint may change while the old OPEN stays authoritative', () => {
+  const input = sample();
+  const { namespaceId, shard } = input.roots[0];
+  const key = 'do/' + namespaceId + '/shards/' + shard + '/owner';
+  const old = { epoch: '1', nodeId: 'a', nodeEpoch: '7', released: false, writtenAtUnixMs: 10 };
+  const next = { ...old, epoch: '2', nodeId: 'b', nodeEpoch: '9', writtenAtUnixMs: 20 };
+  input.before.entries.push({ key, body: JSON.stringify(old) });
+  input.after.entries.push({ key, body: JSON.stringify(next) });
+  input.parsed.push({ key, parsed: { kind: 'owner-hint', namespaceId, shard } });
+  checkBucket(input);
+  const stale = structuredClone(input);
+  stale.after.entries.at(-1).body = JSON.stringify(old);
+  checkBucket(stale);
+
+  for (const change of [
+    s => { s.parsed.at(-1).parsed.shard++; },
+    s => { s.after.entries.at(-1).body = JSON.stringify({ ...next, nodeEpoch: '7' }); },
+    s => { s.before.entries.at(-1).body = JSON.stringify(next); },
+    s => { s.after.entries.at(-1).body = JSON.stringify({ ...next, released: true }); },
+    s => { s.after.entries.at(-1).body = JSON.stringify({ ...next, writtenAtUnixMs: -1 }); },
+    s => { s.before.entries[0] = { ...s.before.entries[0], body: s.before.entries[0].body + ' ' }; },
+    s => { s.after.entries[3].body = JSON.stringify({ format, start: 'void' }); },
+  ]) {
+    const changed = structuredClone(input);
+    change(changed);
+    assert.throws(() => checkBucket(changed), assert.AssertionError);
+  }
+});
