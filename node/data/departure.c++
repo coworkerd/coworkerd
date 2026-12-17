@@ -151,6 +151,26 @@ kj::Promise<void> NodeDeparture::run(StopPlan plan) {
   co_await leave(*this, std::move(plan));
 }
 
+kj::Promise<void> DepartureSession::run(StopPlan plan, DepartureAuthority& current, DepartureWork work) {
+  KJ_REQUIRE(!running && plan.member == current.member(), "unrelated or concurrent departure");
+  running = true;
+  KJ_DEFER({
+    running = false;
+    grants.cancel("departure attempt ended");
+  });
+  if (!attempt || (attempt->restarting() && plan.reason == StopReason::PERMANENT)) {
+    attempt.emplace(objects, format, local, retirement, current, std::move(work));
+    bound = &current;
+  }
+  KJ_REQUIRE(bound == &current, "departure authority changed during retry");
+  co_await attempt->run(std::move(plan));
+}
+
+kj::Promise<void> DepartureSession::authorizePublication(TermRecord term) {
+  KJ_REQUIRE(running && attempt, "no active departure");
+  return grants.wrap(attempt->authorizePublication(std::move(term)));
+}
+
 void NodeDeparture::closeOwners() {
   if (ownersStopped) return;
   work.stopOwners();
@@ -269,19 +289,22 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
   }
   auto worklist = debt;
   for (const auto& [where, _]: rosters) worklist.insert(where);
+  // CONTROL can still hold the fenced OPEN after a successor won the
+  // term. Keep its exact publication and release obligation even when
+  // the last upload has already emptied the journal.
+  for (const auto& [where, _]: owned) worklist.insert(where);
   if (durable) {
     for (const auto& id: local.state().pendingLiveUploads) {
       if (id.starts_with(OBLIGATION)) worklist.insert(decodePosition(id));
     }
     std::set<std::string> obligations;
     for (const auto& where: worklist) obligations.insert(obligation(where));
-    for (const auto& [where, _]: owned) obligations.insert(obligation(where));
     if (!obligations.empty()) co_await local.beginDeparture({}, std::move(obligations));
   }
   for (const auto& where: worklist) {
-    if (owned.contains(where)) continue;
     if (!(co_await namespaceActive(where.shard.namespaceId))) {
       co_await reclaimDeletedNamespace(where.shard.namespaceId);
+      owned.erase(where);
       if (durable) co_await clear(where);
       continue;
     }
@@ -296,9 +319,17 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
       KJ_REQUIRE(roster->second == term, "local roster differs from term");
     }
     if (co_await store->start(where.shard, where.number) != Start::OPEN) {
-      KJ_REQUIRE(rosters.contains(where) && !debt.contains(where), "unopened retained owner term");
+      KJ_REQUIRE(!owned.contains(where) && rosters.contains(where) && !debt.contains(where),
+          "unopened retained owner term");
       if (durable) co_await clear(where);
       continue;
+    }
+    if (auto it = owned.find(where); it != owned.end()) {
+      KJ_REQUIRE(it->second == term, "departure OPEN identity changed");
+      if (*highest == term) continue;
+      // Only the independent journal reader can publish from here.
+      // authorizePublication() still requires the writer's highest term.
+      owned.erase(it);
     }
     insert(retained, term);
   }

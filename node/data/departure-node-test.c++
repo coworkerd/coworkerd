@@ -315,9 +315,9 @@ void writerFence(Fence fence) {
   auto disk = f.scratch.load();
   VoluntaryDepartureController local(self.nodeId, *disk);
   f.wait(local.recover());
-  NodeDeparture io(f.objects, FORMAT, local, *f.retirement, f.authority, f.work());
+  DepartureSession io(f.objects, FORMAT, local, *f.retirement);
   f.writerGrant = [&](TermRecord term) { return io.authorizePublication(std::move(term)); };
-  auto pending = io.run(plan()).eagerlyEvaluate(nullptr);
+  auto pending = io.run(plan(), f.authority, f.work()).eagerlyEvaluate(nullptr);
   f.wait(kj::mv(started.promise));
   KJ_REQUIRE(f.inventoryTaken && f.bucket.files.contains(hintKey) && !f.bucket.files.contains(logKey),
       "writer did not pause after freezing the inventory");
@@ -344,6 +344,40 @@ void writerFence(Fence fence) {
   } else {
     KJ_FAIL_REQUIRE("departure writer did not reject fenced publication");
   }
+  if (fence == Fence::TERM) {
+    // CONTROL still has the old OPEN. A retry must reclassify it without
+    // asking the writer to publish under a term it no longer owns.
+    f.writerGrant = {};
+    f.publicationGate = kj::READY_NOW;
+    f.wait(io.run(plan(), f.authority, f.work()));
+    KJ_REQUIRE(f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
+        !f.bucket.files.contains(key(EpochKey{shard, successor().number, EpochKey::RELEASED})) &&
+        local.state().pendingLiveUploads.empty() && f.bucket.files.contains(retirementKey),
+        "superseded OPEN lost its retained upload or release");
+  }
+}
+
+void changePlan() {
+  Fixture f;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureAuthority current(f.directory, *f.retirement, registration, f.view,
+      [] { return true; }, [&] { ++f.stops; });
+  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  auto restart = f.work();
+  restart.settleAndFreeze = [&]() -> kj::Promise<DepartureWork::Inventory> {
+    KJ_REQUIRE(f.ownersStopped && !f.partnerClosed);
+    return DepartureWork::Inventory{};
+  };
+  f.wait(session.run({self, StopReason::RESTART, 1234, {}, {}}, f.authority, std::move(restart)));
+  auto mark = state::key(state::MemberKey{self.nodeId, self.nodeEpoch, state::MemberKey::RESTARTING, 1234});
+  KJ_REQUIRE(f.bucket.files.contains(mark) && local.mayOpenOrOwnShard() && !f.inventoryTaken);
+  f.wait(session.run(plan(), current, f.work()));
+  KJ_REQUIRE(f.inventoryTaken && f.partnerDrained && local.state().retirementDispatched &&
+      f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
+      f.bucket.files.contains(retirementKey) && std::ranges::count(f.bucket.puts, mark) == 1,
+      "permanent departure reused the restart inventory or deadline");
 }
 
 void selfRetirement() {
@@ -413,6 +447,7 @@ int main(int argc, char** argv) try {
   KJ_REQUIRE(argc == 2);
   std::string_view selected = argv[1];
   if (selected == "publication") publication();
+  else if (selected == "change-plan") changePlan();
   else if (selected == "retained-inventory") retainedInventory();
   else if (selected == "self-retirement") selfRetirement();
   else if (selected == "writer-replaced") writerFence(Fence::TERM);

@@ -81,6 +81,7 @@ public:
       DepartureAuthority&, DepartureWork);
   KJ_DISALLOW_COPY_AND_MOVE(NodeDeparture);
   kj::Promise<void> run(StopPlan);
+  bool restarting() const { return reason == StopReason::RESTART; }
   // CONTROL uses this in the final upload grant for an existing writer.
   // The immutable writer opening and its LOG-side lease must still match.
   kj::Promise<void> authorizePublication(TermRecord);
@@ -141,6 +142,29 @@ private:
   kj::Promise<OwnedTermPage> retainedOwnerLogsPage(std::string, size_t) override;
   kj::Promise<void> ownerTermDrained(TermRecord) override;
   kj::Promise<void> retire(Member) override;
+};
+
+// CONTROL keeps this with the registration. A restart can turn into a
+// permanent stop. Only the durable controller survives that change of
+// plan, never the restart deadline or its snapshot of the writers.
+class DepartureSession {
+public:
+  DepartureSession(ObjectStore& objects, uint64_t format, VoluntaryDepartureController& local,
+      RetirementStore& retirement)
+      : objects(objects), format(format), local(local), retirement(retirement) {}
+  KJ_DISALLOW_COPY_AND_MOVE(DepartureSession);
+  kj::Promise<void> run(StopPlan, DepartureAuthority&, DepartureWork);
+  kj::Promise<void> authorizePublication(TermRecord);
+
+private:
+  ObjectStore& objects;
+  uint64_t format;
+  VoluntaryDepartureController& local;
+  RetirementStore& retirement;
+  std::optional<NodeDeparture> attempt;
+  DepartureAuthority* bound = nullptr;
+  bool running = false;
+  kj::Canceler grants;
 };
 
 }  // namespace coworkerd::data
