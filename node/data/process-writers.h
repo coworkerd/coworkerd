@@ -60,6 +60,8 @@ public:
     // An idle CLOSE can race an already reserved root dispatch. Only
     // its owner can authorize another verification of the same image.
     std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
+    // A changed prefix requires a full drain and a new registration.
+    std::function<kj::Promise<bool>()> reinstall;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
@@ -106,7 +108,7 @@ public:
 private:
   struct Slot;
   struct Channel;
-  kj::Promise<std::optional<NodeImage>> reopenIdle(Slot& slot, uint64_t binding);
+  kj::Promise<std::shared_ptr<bool>> reopenIdle(const std::string& key, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;
   uint64_t generation;

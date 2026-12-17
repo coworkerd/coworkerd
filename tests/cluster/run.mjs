@@ -49,6 +49,7 @@ import { admissionCopyLingerMs, durableWebSocketAdmission, forwardedWebSocketAdm
 import { parkedWebSocketDefaultPlacement, forwardedParkedWebSocketHandoff, parkedWebSocketHomePeerProof, parkedWebSocketLifecycle, parkedWebSocketBusyHandoff }
   from './parked-websocket.mjs';
 import { acceptingBinding, acceptingDurableBinding, acceptingBindingUpgrade, acceptingBindingTreeLease } from './accepting-binding.mjs';
+import { idleReopen } from './idle-reopen.mjs';
 import { startedLimitOutcome } from './started-limit-outcome.mjs';
 import { acceptingNativeHttp } from './accepting-native-http.mjs';
 import { acceptingNativeExit } from './accepting-native-exit.mjs';
@@ -244,7 +245,7 @@ function defaultSuites() {
     } },
     // The response limit check requires a two-CPU quota while the Object is streaming.
     {
-      selected: [['accepting-started-limit-outcome', startedLimitOutcome]], options: {
+      selected: [['accepting-started-limit-outcome', startedLimitOutcome], ['idle-reopen', idleReopen]], options: {
         singleNode: true, holdPeerAcks: false,
         nodeComposeResources: { cpus: 2 },
         configureNode: () => ({ ingressPlacement: false, placement: { subcalls: 'local' },

@@ -69,12 +69,14 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
   const Term term{WRITE_GENERATION, 1};
   const Database db{{std::string(64, 'a'), "0000000000000003" + std::string(48, 'f')}, 0};
   constexpr uint64_t bytes = 512 + 24;
-  enum Order { NO_RESERVATION, IDLE_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
-  for (auto order: {NO_RESERVATION, IDLE_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
+  enum Order { NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY };
+  for (auto order: {NO_RESERVATION, IDLE_CLOSE, WRITTEN_CLOSE, PARTNER_CLOSE, FACET_CLEAR, NODE_TIMEOUT, CHILD_TIMEOUT, LATE_PARTNER, EXIT_TAIL, FAILED_SEND, BAD_TAIL, RECOVERY}) {
     bool childFirst = order == CHILD_TIMEOUT;
     bool exiting = order == EXIT_TAIL || order == FAILED_SEND || order == BAD_TAIL || order == RECOVERY;
     auto budget = makeNodeUploadBudget((order == LATE_PARTNER ? 3 : 2) * bytes);
     Root a, b;
+    std::unique_ptr<GuardedWrite> replacement;
+    std::function<kj::Promise<bool>()> reinstall;
     ProcessWriters channel(123, 7);
     auto pipe = kj::newTwoWayPipe();
     int fd[2];
@@ -188,7 +190,8 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
           next.writerBound = std::make_shared<bool>(false);
           next.delivered = std::make_shared<WalDelivery>();
           return std::optional<NodeImage>(std::move(next));
-        }
+        },
+        .reinstall = [&] { return reinstall(); }
       });
       auto name = text(route.objectName);
       auto storage = text(route.storageId) + le(0, 8) + text("");
@@ -364,6 +367,60 @@ inline void writerTimeouts(kj::AsyncIoContext& io, ObjectStore& objects, const s
       send(le(8, 1) + le(id, 8) + le(request, 8) + text(route.objectName + "/0") + le(42, 8));
     };
     auto ack = [&](uint64_t request, uint8_t status) { read(le(1, 1) + le(request, 8) + le(status, 1)); };
+    if (order == WRITTEN_CLOSE) {
+      // Finish a real commit, then put SELECT directly behind CLOSE.
+      // The empty image used at the first ATTACH is now obsolete.
+      commit(a, 31);
+      a.disk.landed.fulfiller->fulfill();
+      ack(31, 0);
+      auto& r = a.route;
+      auto& guard = *a.guard;
+      KJ_REQUIRE(guard.history.current().through == 1);
+      auto paused = kj::newPromiseAndFulfiller<void>();
+      FileKey cut{db, {File::CUT, 1, 1, term}};
+      std::vector<ListedObject> listing{{key(cut)},
+          {key(FileKey{db, {File::SMALL_LOG, 1, 1, term}}), 1, "\"v\"", 512}};
+      std::ranges::sort(listing, {}, &ListedObject::key);
+      auto page = ltx::pageChecksum(1, std::string(512, 0));
+      auto sum = ltx::databaseChecksum(512, std::vector<uint64_t>{page});
+      auto history = std::get<VerifiedHistory>(VerifiedHistory::resolve(db, listing, [&](auto&, auto&) {
+        return AppliedFile{{true, 0, sum, sum}, 512, 1, 1};
+      }));
+      RecoveredImage recovered{{1, sum, 512, 1}, {512, {page}}};
+      NodeImage image{std::make_shared<ReplayResult>(history, recovered, ReplayFd{}),
+          a.holder, cut.file, a.winner, bucket, [] { return true; }, [] { return true; }};
+      image.ownsWriter = [&](SizeHistory& h, OwnerLog& log) {
+        return &h == &a.stream->sizes() && &log == &a.stream->owner();
+      };
+      reinstall = [&]() -> kj::Promise<bool> {
+        KJ_REQUIRE(channel.detachClosed(r));
+        a.guard.reset();
+        co_await kj::mv(paused.promise);
+        channel.registerWriter(r, std::move(image), replacement->writes, replacement->history,
+            replacement->sizes, a.stream->owner());
+        co_return true;
+      };
+      send(le(7, 1) + le(a.id, 8) + text(r.objectName + "/0") + std::string(16, 0));
+      a.id = 23;
+      auto cmd = le(++index, 8) + le(a.id + 10, 8) + le(1, 1);
+      auto storage = text(r.storageId) + le(0, 8) + text("");
+      send(le(12, 1) + cmd + text(r.objectName) + text(r.uniqueKey) + storage);
+      action(b, 10, text("other"));
+      KJ_REQUIRE(paused.fulfiller->isWaiting() && channel.attached(b.route, b.id));
+      KJ_REQUIRE(!a.guard);
+      auto policy = writerPolicy({db.object.namespaceId, "blue", state::NamespaceRegistration::CLASS, 1024, 1});
+      replacement = std::make_unique<GuardedWrite>(history, cut, *a.holder, *a.stream, policy, wait, "blue", false);
+      paused.fulfiller->fulfill();
+      read(le(9, 1) + cmd + le(0, 1) + db.object.namespaceId + db.object.objectId +
+          std::string(12, 0) + le(1, 8) + le(512, 4) + le(1, 4) + std::string(20, 0));
+      action(a, 2, le(1, 4) + std::string(512, 0));
+      action(a, 3, {});
+      send(le(3, 1) + le(a.id, 8) + text(r.objectName + "/0") + text(r.objectName) + storage + std::string(44, 0));
+      read(le(7, 1) + le(a.id, 8) + le(0, 1));
+      action(a, 4, le(a.id, 8) + le(0, 4));
+      KJ_REQUIRE(channel.attached(r, a.id) && channel.attached(b.route, b.id) && !running.poll(wait));
+      continue;
+    }
     if (order == FACET_CLEAR) {
       action(a, 10, text("busy"), 1);
       action(a, 10, text("Cold/leaf"));
