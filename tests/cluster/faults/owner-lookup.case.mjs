@@ -27,6 +27,7 @@ export function checkOwnerLookup(root, before, after) {
   }
   const events = after.traffic.events.filter(e => e.node === reader);
   for (const event of events) {
+    assert.doesNotMatch(event.key, /\/epochs\/\d{20}(?:\.|$)/, 'legacy epoch lookup');
     assert.ok(['GET', 'LIST', 'HEAD'].includes(event.method), 'non-hosting node wrote ' + event.key);
   }
   assert.ok(events.some(e => e.start > before.traffic.seq && e.method === 'GET' &&
@@ -61,9 +62,11 @@ async function run(cluster, barriers) {
 
   await agree({ [first]: '1', [next]: '1', [reader]: '1' });
   await call(first, 'confirm', true);
+  await call(reader, 'initial owner');
   await cluster.compose(['stop', '--timeout', '45', first], { timeout: 70000 });
   await agree({ [next]: '1', [reader]: '1' });
   await call(next, 'take over');
+  await call(reader, 'new owner');
   await cluster.compose(['start', first]);
   await cluster.refreshUrl(first);
   await agree({ [first]: '2', [next]: '1', [reader]: '1' });
