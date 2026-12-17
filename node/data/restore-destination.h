@@ -26,6 +26,10 @@ public:
   std::unique_ptr<RestoreCopy> open(const RestoreCall&, const RestoreIO::Reservation&,
       RestoreWorkers&, Lease);
 
+  // One sample per term, even if the same owner has to reopen the
+  // reservation with a fresh grant before publication is settled.
+  int64_t firstFileTime(const std::function<int64_t()>& now);
+
 private:
   class Port;
   RestoreCall call;
@@ -35,6 +39,7 @@ private:
   std::unique_ptr<UploadStore> store;
   RestoreUploader uploader;
   RestoreTarget::Head head;
+  std::optional<int64_t> sampledMs;
   RestoreSelection staged;
   bool busy = false;
 };

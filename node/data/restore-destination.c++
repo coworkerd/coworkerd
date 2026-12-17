@@ -46,6 +46,12 @@ RestoreDestination::RestoreDestination(RestoreCall call, RestoreIO::Reservation 
       "invalid restore destination");
 }
 
+int64_t RestoreDestination::firstFileTime(const std::function<int64_t()>& now) {
+  KJ_REQUIRE(busy && head.ownerEpoch == epoch && !head.firstFileMs, "no pending restore publication");
+  if (!sampledMs) sampledMs = now();
+  return *sampledMs;
+}
+
 class RestoreDestination::Port final: public RestoreTarget {
   RestoreDestination& owner;
   RestoreWorkers& workers;

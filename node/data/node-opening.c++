@@ -464,7 +464,8 @@ kj::Promise<int64_t> NodeGrant::copyRestore(RestoreWorkers& workers, Term term) 
   };
   auto time = co_await copyReservedDatabase(reader(), [this](std::string tenant) {
     return restore->read(std::move(tenant));
-  }, seed.tenant, seed.database, seed.destination, seed.operation, open, [] { return realClockUnixMs(); });
+  }, seed.tenant, seed.database, seed.destination, seed.operation, open,
+      [&destination] { return destination->firstFileTime(realClockUnixMs); });
   co_await confirm();
   KJ_REQUIRE(admitted() && time > 0);
   co_return time;

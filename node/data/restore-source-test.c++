@@ -369,23 +369,38 @@ void firstDestination(kj::WaitScope& wait, const kj::Directory& dir) {
     kj::WaitScope scope(loop);
     return lookupRestore(RestoreBucket::from(bucket), dir, database, address, 1000, current, reserve).wait(scope);
   });
-  auto copy = [&](Term owner, LocalPosition original) {
-    RestoreDestination local(call, reservation, owner, 5, std::make_unique<TargetStore>(target, file));
+  unsigned samples = 0;
+  bool unavailable = true;
+  auto confirm = [&]() -> kj::Promise<void> {
+    KJ_REQUIRE(!unavailable || !samples, "term lookup unavailable");
+    return kj::READY_NOW;
+  };
+  auto copy = [&](RestoreDestination& local, LocalPosition original) {
     auto open = [&](RestoreCall c, RestoreIO::Reservation r) {
-      return local.open(c, r, workers, {original, [] { return true; },
-          []() -> kj::Promise<void> { return kj::READY_NOW; },
-          []() -> kj::Promise<void> { KJ_UNREACHABLE; }});
+      return local.open(c, r, workers, {original, [] { return true; }, confirm, confirm});
     };
     return copyReservedDatabase(names, [&](auto) -> kj::Promise<state::Manifest> { return m; },
-        call.tenantId, call.name, id, call.operationId, open, [] { return 700; }).wait(wait);
+        call.tenantId, call.name, id, call.operationId, open,
+        [&] { return local.firstFileTime([&] { return 700 + samples++; }); }).wait(wait);
   };
-  KJ_REQUIRE(copy(term, {}) == 700 && target.objects.size() == 1 && target.objects.at(key(file)).reads);
+  // Without a term confirmation the owner can neither publish nor release.
+  // A fresh grant under the same term must use the original header time.
+  RestoreDestination owner(call, reservation, term, 5, std::make_unique<TargetStore>(target, file));
+  auto refused = kj::runCatchingExceptions([&] { copy(owner, {}); });
+  KJ_REQUIRE(refused != kj::none && samples == 1 && target.objects.empty());
+  unavailable = false;
+  KJ_REQUIRE(copy(owner, {}) == 700 && samples == 1 && target.objects.size() == 1 &&
+      target.objects.at(key(file)).reads);
   auto before = source.scans;
   source.objects.clear();
-  KJ_REQUIRE(copy({WRITE_GENERATION, 8}, {term, point.through, point.checksum}) == 700 &&
-      source.scans == before && target.objects.size() == 1);
+  RestoreDestination successor(call, reservation, {WRITE_GENERATION, 8}, 6,
+      std::make_unique<TargetStore>(target, file));
+  KJ_REQUIRE(copy(successor, {term, point.through, point.checksum}) == 700 &&
+      samples == 1 && source.scans == before && target.objects.size() == 1);
   auto error = kj::runCatchingExceptions([&] {
-    copy({WRITE_GENERATION, 9}, {term, point.through, point.checksum ^ 1});
+    RestoreDestination later(call, reservation, {WRITE_GENERATION, 9}, 7,
+        std::make_unique<TargetStore>(target, file));
+    copy(later, {term, point.through, point.checksum ^ 1});
   });
   KJ_REQUIRE(error != kj::none);
 }
