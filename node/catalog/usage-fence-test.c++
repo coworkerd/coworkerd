@@ -54,15 +54,22 @@ struct Store {
     ++lists;
     if (failConfirmation && prefix == usageRetentionPrefix("n") && data.contains(seal))
       failStorage("failed final retention listing");
-    check(delimiter.empty() && limit > 0, "unexpected list");
+    check((delimiter.empty() || (delimiter == "/" && prefix == usageRowsPrefix("n"))) && limit > 0, "unexpected list");
     ObjectListingPage page;
+    std::string last;
     for (auto& [name, bytes]: data) {
-      if (!name.starts_with(prefix) || name <= token) continue;
-      if (page.objects.size() == limit) {
-        page.nextToken = page.objects.back().key;
+      if (!name.starts_with(prefix)) continue;
+      // The sweep first lists the node's tenant directories.
+      auto slash = delimiter.empty() ? std::string::npos : name.find('/', prefix.size());
+      auto entry = slash == std::string::npos ? name : name.substr(0, slash + 1);
+      if (entry <= token || entry == last) continue;
+      if (page.objects.size() + page.commonPrefixes.size() == limit) {
+        page.nextToken = last;
         break;
       }
-      page.objects.push_back({name});
+      last = entry;
+      if (slash == std::string::npos) page.objects.push_back({entry});
+      else page.commonPrefixes.push_back(entry);
     }
     if (listing && prefix == usageRetentionPrefix("n")) co_await *std::exchange(listing, nullptr);
     co_return page;

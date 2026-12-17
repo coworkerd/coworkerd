@@ -65,7 +65,7 @@ public:
       requireStorage((response.status == 200 || response.status == 204) && response.bytes.empty(),
           "cannot remove expired usage");
     };
-    co_await state::scanUsageKeys<state::UsageRowKey>(objects, state::usageRowsPrefix(node), limit, remove);
+    co_await state::scanNodeUsageRows(objects, node, limit, remove);
     state::UsageRetention retention(objects);
     co_await retention.prune(node, fence);
     requireStorage(fence.held(node), "lost usage writer after sweep");

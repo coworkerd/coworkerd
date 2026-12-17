@@ -5,6 +5,7 @@
 
 #include <capnp/message.h>
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <limits>
@@ -513,7 +514,9 @@ struct UsageObjects {
   std::map<std::string, unsigned> starts;
   std::function<void(const std::string&)> beforeGet;
   std::string broken, missing, cycle, wrong, sealAfter, ambiguous;
-  bool reverse = false;
+  // `directories` lists as the bundled store does: one directory at a
+  // time, so `acme/` before `acme-staging/`, with the client's order check.
+  bool reverse = false, directories = false;
 
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit, std::string token,
       std::string delimiter = {}) {
@@ -530,13 +533,41 @@ struct UsageObjects {
       check(token == "next", "wrong node continuation");
       co_return ObjectListingPage{{}, {nodePrefix("departed"), nodePrefix("sealed")}};
     }
-    check(delimiter.empty(), "unexpected usage grouping");
+    auto order = [&](std::string name) {
+      if (directories) std::replace(name.begin(), name.end(), '/', '\x01');
+      return name;
+    };
     ObjectListingPage page;
+    if (!delimiter.empty()) {
+      check(delimiter == "/" && prefix.ends_with("/usage-rows/"), "unexpected usage grouping");
+      for (const auto& [name, bytes]: data) {
+        if (!name.starts_with(prefix)) continue;
+        auto group = name.substr(0, name.find('/', prefix.size()) + 1);
+        if (std::find(page.commonPrefixes.begin(), page.commonPrefixes.end(), group) == page.commonPrefixes.end())
+          page.commonPrefixes.push_back(std::move(group));
+      }
+      auto& groups = page.commonPrefixes;
+      std::sort(groups.begin(), groups.end(), [&](const auto& a, const auto& b) { return order(a) < order(b); });
+      auto offset = token.empty() ? 0 : std::stoul(token);
+      check(offset < groups.size() || groups.empty(), "wrong tenant continuation");
+      groups.erase(groups.begin(), groups.begin() + std::min(offset, groups.size()));
+      if (groups.size() > limit) {
+        groups.resize(limit);
+        page.nextToken = std::to_string(offset + limit);
+      }
+      co_return page;
+    }
     if (prefix == wrong) page.objects.push_back({key(UsageRowKey{"a", "y", "2026-01-01T05", 1})});
     for (const auto& [name, bytes]: data) {
       if (name.starts_with(prefix)) page.objects.push_back({name});
     }
     if (reverse) std::reverse(page.objects.begin(), page.objects.end());
+    if (directories) {
+      std::sort(page.objects.begin(), page.objects.end(),
+          [&](const auto& a, const auto& b) { return order(a.key) < order(b.key); });
+      for (size_t i = 1; i < page.objects.size(); ++i)
+        requireStorage(page.objects[i - 1].key < page.objects[i].key, "invalid or unordered object page entry");
+    }
     if (page.objects.size() > limit) {
       auto offset = token.empty() ? 0 : std::stoul(token);
       check(offset < page.objects.size(), "wrong row continuation");
@@ -902,6 +933,33 @@ void usageReadOrder(kj::WaitScope& wait) {
   auto last = source.usage("x", three.continuation, 1).wait(wait);
   check(last.hours.size() == 1 && last.hours[0].nodeId == "departed" && last.continuation.empty() &&
       objects.starts[retention] == 1, "lost the next node after buffered output");
+}
+
+// Decision 174: tenants `acme` and `acme-staging` with rows on one node, on
+// a store that lists directory by directory. The query of every tenant
+// counts both.
+void tenantPrefixes(kj::WaitScope& wait) {
+  const std::string hour = "2026-01-01T05";
+  const auto from = usageHourStartMs(hour);
+  fixture::Rig rig;
+  Store reports;
+  UsageObjects objects;
+  objects.directories = true;
+  for (const auto& [tenant, count]: {std::pair<std::string, uint64_t>{"acme", 5}, {"acme-staging", 7}}) {
+    UsageRowKey row{"a", tenant, hour, 1};
+    objects.data[key(row)] = encodeUsageRecord(row, {count});
+  }
+  BucketInventoryStorage storage(objects, rig.storage, reports);
+  BucketInventory source(storage, rig.names.tenants, reports);
+  auto reply = source.usageAnswer(InventoryAdmin{}, {}, from, from + 3600000, {}, 10).wait(wait);
+  check(reply.status == 200, "the query of every tenant failed");
+  capnp::MallocMessageBuilder message;
+  auto root = message.initRoot<json::Json>();
+  capnp::JsonCodec().decodeRaw(kj::arrayPtr(reply.body.data(), reply.body.size()), root);
+  std::map<std::string, double> rows;
+  for (auto row: json::field(root, "rows").getArray()) rows[json::text(row, "tenant")] = json::field(row, "requests").getNumber();
+  check(rows == std::map<std::string, double>{{"acme", 5}, {"acme-staging", 7}} &&
+      json::field(json::field(root, "total"), "requests").getNumber() == 12, "lost a tenant of the node");
 }
 
 void exactUsage(kj::WaitScope& wait) {
@@ -1482,6 +1540,7 @@ int main() {
   objectHistory(wait);
   prunedRows(wait);
   usageReadOrder(wait);
+  tenantPrefixes(wait);
   rangeResponse(wait);
   retention(wait);
   usageBudget(wait);

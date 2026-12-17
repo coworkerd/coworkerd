@@ -28,22 +28,27 @@ public:
   }
 
   // No synthetic continuation spans multiple directories. A pass keeps
-  // one node page, one key page and at most one decoded object at a time.
+  // one node page, one tenant page, one key page and at most one decoded
+  // object at a time.
   template <typename Batch>
   kj::Promise<void> scanHours(const std::optional<std::string>& filter, uint32_t limit,
       const UsageResponse* range, Batch& batch) {
+    auto observe = [&](state::UsageRowKey id) -> kj::Promise<void> {
+      if (range && !range->includes(id.hour)) co_return;
+      batch.observe({id.nodeId, id.hour}, id.tenantId, id.revision, 0, std::nullopt);
+    };
     ListingProgress discovery(ListingProgress::Scope::INCREMENTAL);
     std::string token;
     do {
       auto page = co_await state::readUsageNodes(objects, std::move(token));
       discovery.advance(page.next);
       for (const auto& node: page.nodes) {
-        auto prefix = filter ? state::usageRowsPrefix(node, *filter) : state::usageRowsPrefix(node);
-        co_await state::scanUsageKeys<state::UsageRowKey>(objects, std::move(prefix), limit,
-            [&](state::UsageRowKey id) -> kj::Promise<void> {
-          if (range && !range->includes(id.hour)) co_return;
-          batch.observe({id.nodeId, id.hour}, id.tenantId, id.revision, 0, std::nullopt);
-        });
+        if (filter) {
+          co_await state::scanUsageKeys<state::UsageRowKey>(objects, state::usageRowsPrefix(node, *filter), limit,
+              observe);
+        } else {
+          co_await state::scanNodeUsageRows(objects, node, limit, observe);
+        }
       }
       token = std::move(page.next);
     } while (!token.empty());

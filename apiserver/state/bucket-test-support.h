@@ -139,13 +139,25 @@ struct Objects final: MarkerStore, ChangeStore {
   kj::Promise<ObjectListingPage> listPage(std::string p, uint32_t limit, std::string token,
       std::string delimiter = {}, std::string start = {}) {
     ObjectListingPage page;
-    check(limit > 0 && (delimiter.empty() || (delimiter == "/" && p == nodesPrefix() && listing)),
+    const bool tenants = p.starts_with(nodesPrefix()) && p.ends_with("/usage-rows/");
+    check(limit > 0 && (delimiter.empty() || (delimiter == "/" && ((p == nodesPrefix() && listing) || tenants))),
         "invalid listing");
     events.push_back("list " + p);
     if (p == featuresPrefix() && checkingFeatures) co_await *std::exchange(checkingFeatures, nullptr);
     if (listing) {
       auto custom = listing(p, limit, token);
       if (custom) co_return std::move(*custom);
+    }
+    if (!delimiter.empty() && tenants) {
+      // The tenant directories of a node's usage rows, in one page.
+      check(token.empty() && start.empty(), "unexpected cursor");
+      for (const auto& [k, v]: data) {
+        if (!k.starts_with(p)) continue;
+        auto group = k.substr(0, k.find('/', p.size()) + 1);
+        if (page.commonPrefixes.empty() || page.commonPrefixes.back() != group) page.commonPrefixes.push_back(group);
+      }
+      check(page.commonPrefixes.size() <= limit, "tenant page exceeds its limit");
+      co_return page;
     }
     check(delimiter.empty(), "missing node discovery page");
     if (p == namespacesPrefix() && cycle) {
