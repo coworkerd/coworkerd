@@ -93,4 +93,33 @@ kj::Promise<void> scanUsageKeys(Objects& objects, std::string prefix, uint32_t l
   } while (!token.empty());
 }
 
+// Every row of one node, one tenant directory at a time. A store that lists
+// directory by directory returns `acme/` before `acme-staging/`, which is not
+// byte order across them (decision 174); each tenant's own prefix is. Every
+// tenant prefix of a page is checked before any of them is scanned.
+template <typename Objects, typename Visit>
+kj::Promise<void> scanNodeUsageRows(Objects& objects, const std::string& node, uint32_t limit, Visit visit) {
+  requireStorage(limit && limit <= 1000, "invalid usage page size");
+  const auto root = usageRowsPrefix(node);
+  ListingProgress discovery(ListingProgress::Scope::INCREMENTAL);
+  std::string token;
+  do {
+    auto page = co_await objects.listPage(root, limit, std::move(token), "/");
+    discovery.advance(page.nextToken);
+    requireStorage(page.objects.empty() && page.commonPrefixes.size() <= limit, "foreign usage key");
+    std::vector<std::string> tenants;
+    tenants.reserve(page.commonPrefixes.size());
+    for (const auto& prefix: page.commonPrefixes) {
+      std::string_view name(prefix);
+      requireStorage(name.starts_with(root) && name.ends_with('/'), "invalid usage tenant prefix");
+      name = name.substr(root.size(), name.size() - root.size() - 1);
+      requireStorage(validTenantId(name), "invalid usage tenant prefix");
+      tenants.emplace_back(name);
+    }
+    for (const auto& tenant: tenants)
+      co_await scanUsageKeys<UsageRowKey>(objects, usageRowsPrefix(node, tenant), limit, visit);
+    token = std::move(page.nextToken);
+  } while (!token.empty());
+}
+
 }  // namespace coworkerd::state

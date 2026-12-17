@@ -1,6 +1,7 @@
 #include "node-usage.h"
 #include "state/fresh-bucket.h"
 
+#include <algorithm>
 #include <map>
 #include <stdexcept>
 
@@ -48,20 +49,45 @@ struct Store {
     excluded = target;
     co_return;
   }
+  // One entry per page in byte order. With `directories`, as the bundled
+  // store lists: up to `limit` entries, one directory at a time (`acme/`
+  // before `acme-staging/`), and the client's order check on each page.
+  bool directories = false;
   kj::Promise<ObjectListingPage> listPage(std::string prefix, uint32_t limit,
       std::string token, std::string delimiter = {}) {
-    check(delimiter.empty() && limit, "unexpected discovery for local seed");
+    check((delimiter.empty() || delimiter == "/") && limit, "unexpected listing");
     listed.push_back(prefix);
     if (stopAt == prefix) active = false;
     if (fail == prefix) failStorage("incomplete listing");
-    ObjectListingPage page;
+    auto order = [&](std::string name) {
+      if (directories) std::replace(name.begin(), name.end(), '/', '\x01');
+      return name;
+    };
+    std::vector<std::string> names;
     for (const auto& [name, body]: data) {
-      if (!name.starts_with(prefix) || name <= token) continue;
-      if (!page.objects.empty()) {
-        page.nextToken = page.objects.back().key;
-        break;
+      if (name.starts_with(prefix)) names.push_back(name);
+    }
+    std::sort(names.begin(), names.end(), [&](const auto& a, const auto& b) { return order(a) < order(b); });
+    std::vector<std::string> entries;
+    for (const auto& name: names) {
+      auto slash = delimiter.empty() ? std::string::npos : name.find('/', prefix.size());
+      auto entry = slash == std::string::npos ? name : name.substr(0, slash + 1);
+      if ((token.empty() || order(token) < order(entry)) && (entries.empty() || entries.back() != entry))
+        entries.push_back(std::move(entry));
+    }
+    ObjectListingPage page;
+    const size_t size = directories ? limit : 1;
+    if (entries.size() > size) {
+      entries.resize(size);
+      page.nextToken = entries.back();
+    }
+    for (auto& entry: entries) {
+      if (!delimiter.empty() && entry.ends_with('/')) {
+        page.commonPrefixes.push_back(std::move(entry));
+      } else {
+        requireStorage(page.objects.empty() || page.objects.back().key < entry, "invalid or unordered object page entry");
+        page.objects.push_back({std::move(entry)});
       }
-      page.objects.push_back({name});
     }
     co_return page;
   }
@@ -187,7 +213,8 @@ void sweep(kj::WaitScope& wait) {
   check(s.data.size() == 3 && s.data.contains(seal) && s.data.contains(kept) && s.data.contains(neighbor),
       "cleanup left an expired revision or removed retained usage");
   for (const auto& prefix: s.listed)
-    check(prefix == usageRetentionPrefix("n") || prefix == usageRowsPrefix("n"), "swept an unrelated prefix");
+    check(prefix == usageRetentionPrefix("n") || prefix == usageRowsPrefix("n") || prefix == usageRowsPrefix("n", "x"),
+        "swept an unrelated prefix");
   s.data[key(first)] = "late";
   s.failDelete = true;
   rejected(wait, node->sweep(now, 1));
@@ -200,6 +227,25 @@ void sweep(kj::WaitScope& wait) {
   node->sweep(now, 1).wait(wait);
   check(!s.data.contains(key(first)) && s.data.size() == 3, "failed to clean a late lower revision");
 }
+
+// Decision 174: tenants `acme` and `acme-staging` on a store that lists
+// directory by directory. One recursive page across both is out of order.
+void tenantPrefixes(kj::WaitScope& wait) {
+  const auto later = now + 2 * 3600000;
+  Store s;
+  s.directories = true;
+  std::vector<UsageRowKey> expired, kept;
+  for (auto tenant: {"acme", "acme-staging"}) {
+    expired.push_back({"n", tenant, hour, 1});
+    kept.push_back({"n", tenant, next, 1});
+  }
+  for (const auto& rows: {expired, kept})
+    for (const auto& row: rows) s.data[key(row)] = "";
+  auto node = Usage::open(s, s, "n", now, 1).wait(wait);
+  node->sweep(later).wait(wait);
+  for (const auto& row: expired) check(!s.data.contains(key(row)), "left an expired row of a tenant");
+  for (const auto& row: kept) check(s.data.contains(key(row)), "removed a retained row of a tenant");
+}
 }  // namespace
 
 int main() {
@@ -208,4 +254,5 @@ int main() {
   firstRow(wait);
   cancelledPut(wait);
   sweep(wait);
+  tenantPrefixes(wait);
 }
