@@ -832,7 +832,7 @@ and the pinned [ARM64 kernel archive](https://github.com/coworkerd/coworkerd/rel
 The progressive-recovery runs and the `5e8ae88` takeover baseline used the same setup with the
 [current pinned archive at that revision](https://github.com/coworkerd/coworkerd/releases/tag/kernel-v1.20261114.1-f3e7281d2642-run-45616161948-1).
 The client ran on the host through Docker's loopback port forwarding. See the per-window VM pressure
-and client load samples in the output. The [installation guide](../../docs/guide/install.md#database-recovery-after-a-node-loss)
+and client load samples in the output. The [0.6.4 installation guide](https://github.com/coworkerd/coworkerd/blob/v0.6.4/docs/guide/install.md#database-recovery-after-a-node-loss)
 lists the recovery results.
 
 ## Measured time and resources

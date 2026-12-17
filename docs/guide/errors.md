@@ -1,6 +1,6 @@
 # Coworkerd error codes
 
-> For release 0.6.4. The control plane's API is `/v1`, and resources have two levels: tenant -> Worker.
+> For release 0.7.0. The control plane's API is `/v1`, and resources have two levels: tenant -> Worker.
 > Error answers are JSON as a rule: a call's answer `{"error","reason","code",...}` (an admission refusal adds `inFlight`, `limit`, `avoidMs` and `status`),
 > the control plane's and the management endpoints' answers `{"code","reason"}`, some with more fields (a `LOAD_FAILED` of the control plane adds `category`, `message`, `nodeId` and the trial's `record`).
 > A few answers are shaped otherwise, for example the plain-text 500 `Coworkerd execution failed` a node answers for an unexpected failure, `/__coworkerd/ready`'s plain-text 503, a static asset's empty 404 or 405, and the trial-load endpoint's 400 and 413 `{"error","reason"}`.
@@ -188,7 +188,7 @@ Every `/v1/` request needs `Authorization: Bearer <credential>`: the **admin cre
 | 404 | `NOT_FOUND` | No such endpoint | -- |
 | 405 | `METHOD_NOT_ALLOWED` | The endpoint exists but the method is wrong; `reason` lists the allowed methods | -- |
 | 404 | `NODE_NOT_FOUND` | `/v1/nodes/{node}`: no such node (no live heartbeat in the object store) | `cowctl node list` |
-| 503 | `STORAGE_UNAVAILABLE` | The control plane cannot reach object storage, or the store answered with an error. A deployment or activation that may have applied uses `DEPLOYMENT_OUTCOME_UNKNOWN` instead. Other desired-state changes may already have a revision whose publication a later poll completes. Reads use the control plane's mirror and nodes keep serving | Check the cluster (`docker compose ps`, `docker compose logs storage`); inspect state before retrying a change |
+| 503 | `STORAGE_UNAVAILABLE` | The control plane cannot reach object storage, or the store answered with an error. A deployment or activation that may have applied uses `DEPLOYMENT_OUTCOME_UNKNOWN` instead. Other desired-state changes may already have a revision whose publication a later poll completes. Reads need the store as well; nodes keep serving the tenants they already hold | Check the cluster (`docker compose ps`, `docker compose logs storage`); inspect state before retrying a change |
 | 503 | `DEPLOYMENT_OUTCOME_UNKNOWN` | The deployment or activation may have been applied, but its write or completion could not be confirmed | Repeat the same package/options with `cowctl deploy --version vN …`, or repeat `cowctl rollback vN`; the same version is safe to resubmit. `cowctl versions` reads a mirror, so an absent entry does not prove failure. Exit status 3 distinguishes this outcome |
 | 503 | `LOGS_UNAVAILABLE` | A node's log reader process did not answer: that node's `/__coworkerd/logs` answers it, and `/v1`'s logs answer (200) marks the node `reachable: false` with its problem, which `cowctl logs` prints as unreachable | Retry a little later |
 | 500 | `INTERNAL` | An error of the control plane itself; `reason` says what | Report it with the `reason` |
