@@ -720,6 +720,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   uint64_t lastWriteMs = io.monotonicMs();
   uint64_t flushed;
   std::weak_ptr<const ConfirmationWatch> observer;
+  std::multimap<uint64_t, kj::Own<kj::PromiseFulfiller<void>>> waiters;
   // A store answer can end past the flushed prefix. A snapshot includes
   // the unlogged tail (§11). Each later flush through this end settles.
   uint64_t covered;
@@ -819,6 +820,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   void updateHistory() {
     if (confirmed == last()) io.writesPending(false);
     if (auto watch = observer.lock()) watch->update(confirmed);
+    auto end = waiters.upper_bound(confirmed);
+    for (auto it = waiters.begin(); it != end; ++it) it->second->fulfill();
+    waiters.erase(waiters.begin(), end);
   }
 
   void advance(uint64_t through) {
@@ -1005,6 +1009,14 @@ std::shared_ptr<const ConfirmationWatch> OwnerLog::observeConfirmed(
   auto watch = std::make_shared<const ConfirmationWatch>(ConfirmationWatch{std::move(observe)});
   state->observer = watch;
   return watch;
+}
+
+kj::Promise<void> OwnerLog::reached(const Database& db, Term term, uint64_t through) {
+  KJ_REQUIRE(state->db == db && state->term == term, "unrelated confirmation position");
+  if (through <= state->confirmed) return kj::READY_NOW;
+  auto paf = kj::newPromiseAndFulfiller<void>();
+  state->waiters.emplace(through, kj::mv(paf.fulfiller));
+  return kj::mv(paf.promise);
 }
 
 Pending OwnerLog::pending() const {
