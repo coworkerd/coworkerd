@@ -1,6 +1,8 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: design.** This is the format that 0.7 freezes. It is implemented in parts under the 0.7 tracking issue; until the cut-over merges, the product writes the 0.6 layout. A 0.7 node does not read 0.6 data: 0.7 starts on a new bucket, and this is the last time the format changes that way. After 0.7, changes follow section 9.
+**Status: 0.7.0.** [Bucket format 1](bucket-format.md#11-the-marker-the-cluster-id-features)
+covers both desired state and Durable Object data. Start with a fresh bucket.
+A 0.7 node refuses 0.6 and provisional buckets. Later changes follow section 9.
 
 It covers the data of Durable Objects (and of everything built on them, D1 included) below `do/<namespace>/`, and the ownership files that data depends on. The desired state (tenants, deployments, code), the bucket's own marker and the feature registry are in [bucket-format.md](bucket-format.md).
 
@@ -580,6 +582,25 @@ required answers and serve once it verifies the open.
 In the return case in section 6.4, A sees 4 released while B is present
 and declines to compete for 5. A delayed report of the open for 4 cannot
 revive 4. Term 5 remains available.
+
+#### Owner hint
+
+The overwritable JSON object at `do/<namespace>/shards/<shard>/owner`
+has no `format` field. It can be absent or out of date.
+
+| Field | Value |
+| --- | --- |
+| `epoch` | Shard term number as a positive unsigned 64-bit decimal string without leading zeros |
+| `nodeId` | Owner's node id as a string |
+| `nodeEpoch` | Owner's membership epoch in the same encoding as `epoch` |
+| `released` | JSON boolean indicating whether the writer saw a release for this term |
+| `writtenAtUnixMs` | Time the hint was written in milliseconds since the Unix epoch, a JSON integer |
+
+A reader can use `epoch` to fetch the term. The term record decides
+who owns it. If the hint is missing, cannot be decoded or leads to
+no matching term, list the terms. Always decide takeover from the
+listing and the records it names. Neither `released` nor the time
+of the hint proves release or liveness.
 
 ### 6.2 Who takes over
 

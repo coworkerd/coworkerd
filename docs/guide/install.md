@@ -637,14 +637,15 @@ There is no bucket lock. Keep nodes, the control plane and all other tools stopp
 Set `COWORKERD_STORAGE_ENDPOINT` and `COWORKERD_STORAGE_BUCKET` to the reserved target.
 Supply the deploy identity through `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`.
 Choose an unused `SETUP_FILE` path in a private, persistent directory outside the bucket.
-Let the tool create the file. The 0.7 command contract is shown here for planning.
+Let the tool create the file. Discard any provisional bucket, its setup file and
+its node directories together. Never reuse them with the final format.
 
 ```bash
 coworkerd-apiserver tool init --storage-endpoint "$COWORKERD_STORAGE_ENDPOINT" \
   --storage-bucket "$COWORKERD_STORAGE_BUCKET" --setup-file "$SETUP_FILE"
 ```
 
-The tool saves the proposed format and random cluster id. It syncs the file and its directory
+The tool saves the proposed bucket format (`1`) and random cluster id. It syncs the file and its directory
 before dispatch. It checks that both `do/` and `cluster/` are empty before creating
 `cluster/bucket`. The lock on the setup file protects only that file.
 This single marker covers tenant state and object data. Within the same reservation, `init` ensures
@@ -673,7 +674,18 @@ together**. Never reuse the file with a different bucket.
 
 Nodes, the control plane and other tool commands require an existing compatible marker.
 Stop and verify the endpoint, bucket and node directory if either 0.6 marker is present, the
-cluster id changes or a required feature is unknown. No command registers features in 0.7.0.
+cluster id changes or a required feature is unknown. A provisional marker, an absent
+marker or a different format also blocks startup. `coworkerd check storage` can probe
+before setup when both `cluster/` and `do/` are empty. On an initialized bucket it
+checks the marker and feature registry before writing probe objects and again before
+reporting success.
+
+No command registers features in 0.7.0. For a future upgrade, first install readers
+on every member, then register the feature. Each writer must observe the registration
+in a complete check, wait **longer than one full check interval** on its monotonic
+clock and recheck the marker and registration before its first incompatible write.
+See the [first-write rule](../bucket-format.md#11-the-marker-the-cluster-id-features).
+
 Move a node's directory with its id only after stopping that node. Never clone or roll back
 the directory or reuse a retired id. See the [marker and node identity rules](../bucket-format.md#11-the-marker-the-cluster-id-features).
 

@@ -15,6 +15,7 @@ import { contractFailures, judgeFormatChecks, readFormatChecks } from '../tests/
 const run = promisify(execFile);
 const [binary, scenario, apiserver] = process.argv.slice(2);
 const objects = new Map();
+let onProbeWrite;
 const probeBytes = 'coworkerd-storage-signature-probe\n';
 const probeKey = 'tenants/default/modules/' + createHash('sha256').update(probeBytes).digest('hex');
 const contentRequests = [];
@@ -94,7 +95,10 @@ async function literalRequest(request, response) {
 const store = createServer(async (request, response) => {
   const { pathname, searchParams } = new URL(request.url, 'http://localhost');
   const key = pathname.slice('/coworkerd'.length).replace(/^\//, '');
-  if (key === probeKey) contentRequests.push(request.method);
+  if (key === probeKey) {
+    contentRequests.push(request.method);
+    if (request.method === 'PUT' && request.headers.authorization) onProbeWrite?.();
+  }
   if (!request.headers.authorization && !searchParams.has('X-Amz-Signature')) {
     request.resume();
     return reply(response, 403, s3Error('AccessDenied'));
@@ -205,7 +209,32 @@ store.listen(0, '127.0.0.1');
 await once(store, 'listening');
 const endpoint = `http://127.0.0.1:${store.address().port}`;
 try {
-  if (['init', 'init-retried'].includes(scenario)) {
+  if (scenario === 'bucket') {
+    const marker = 'cluster/bucket';
+    const format = 1;
+    const current = JSON.stringify({ format, clusterId: 'a'.repeat(32) });
+    const probe = () => run(binary, ['check', 'storage', endpoint, 'coworkerd'], { env });
+    for (const entries of [
+      [['cluster/unrelated', 'existing']],
+      [['do/old', 'existing']],
+      [[marker, current], ['cluster/format/1', '']],
+      [[marker, current], ['cluster/format/do-root-1', '']],
+      [[marker, JSON.stringify({ format: format + 1, clusterId: 'a'.repeat(32) })]],
+      [[marker, current], ['cluster/features/future', JSON.stringify({ format, name: 'future', kind: 'must-understand' })]],
+    ]) {
+      objects.clear();
+      for (const [name, body] of entries) objects.set(name, body);
+      await assert.rejects(probe(), e => e.code === 1 && /storage check bucket/.test(e.stderr));
+      assert.deepEqual([...objects], entries);
+      assert.deepEqual(contentRequests, []);
+    }
+    objects.clear();
+    objects.set(marker, current);
+    const { stdout } = await probe();
+    assert.equal(JSON.parse(stdout.trimEnd().split('\n').at(-1)).contract.clusterFormat.present, true);
+    onProbeWrite = () => objects.set(marker, JSON.stringify({ format, clusterId: 'b'.repeat(32) }));
+    await assert.rejects(probe(), e => e.code === 1 && /incompatible storage check bucket/.test(e.stderr));
+  } else if (['init', 'init-retried'].includes(scenario)) {
     const directory = await mkdtemp(join(tmpdir(), 'coworkerd-storage-check-'));
     try {
       for (const path of ['bin', 'init', 'storage', 'apiserver', 'nodes/node-1']) {
@@ -270,6 +299,8 @@ try {
         assert.match(stdout, /"format":"created"/);
         assert.equal(objects.has('cluster/bucket'), true);
         assert.equal(objects.has('cluster/format/1'), false);
+        assert.equal(objects.has('cluster/format/do-root-1'), false);
+        assert.equal(JSON.parse(objects.get('cluster/bucket')).format, 1);
         assert.equal(httpFailures, 1);
         assert.deepEqual([...busyPuts.values()], [2]);
         const line = stdout.split('\n').find(line => line.startsWith('[init] {"contract":'));

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { checksum, readLtx } from './restart-replay.mjs';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-const format = 0x70000001;
+const format = 1;
 
 export function checkReads(roots) {
   assert.equal(roots.length, 2);
