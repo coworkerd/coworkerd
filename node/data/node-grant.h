@@ -215,6 +215,7 @@ private:
   kj::Promise<DatabaseSize> measureSize(Database, Term, LocalSlot, uint32_t emptyPageSize,
       std::function<bool()> allowed);
   friend class NodeFinishReceiver;
+  friend struct RetainedPublisher;
   friend class NodePartners;
   void bindLocator(TermChecks&, const NodeClaim&, const TermRecord&,
       std::function<void()> displaced = {}) const;

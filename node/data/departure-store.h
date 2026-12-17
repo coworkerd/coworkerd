@@ -56,7 +56,7 @@ struct DepartureInventory {
 // Bound writer/file callbacks use Send at each actual hint or log PUT.
 struct DepartureWork {
   using Inventory = DepartureInventory;
-  using Send = std::function<kj::Promise<void>(std::function<kj::Promise<void>()>)>;
+  using Send = PublicationSend;
   std::function<void()> stopOwners;
   std::function<void(const TermRecord&)> stopConfirming;
   std::function<kj::Promise<Inventory>()> settleAndFreeze;

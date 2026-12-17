@@ -9,6 +9,22 @@
 
 namespace coworkerd::data {
 
+// The old journal is read independently of the process writer. Both
+// protected return and departure verify the frozen index after upload.
+struct RetainedPublisher {
+  NodeGrant& grant;
+  const TermRecord& old;
+  const Handover& frozen;
+  UploadPolicy policy;
+  PublicationSend send;
+  std::function<kj::Promise<void>(FileKey)> afterPut = {};
+
+  kj::Promise<void> publishRoots(const OwnerInventory&);
+
+private:
+  kj::Promise<void> publishRoot(Handover::Stream, const OwnerInventory::Retained&, bool onlyTerm);
+};
+
 // Keep the attempt on CONTROL across uncertain creates. The directory,
 // registration lease, departure controller and retained log stay with the
 // same process for the lifetime of the attempt.
@@ -72,8 +88,6 @@ private:
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
   kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<Takeover> acquire();
-  kj::Promise<void> publishRoots();
-  kj::Promise<void> publishRoot(Handover::Stream, const OwnerInventory::Retained&, bool onlyTerm);
 
   // Only recoverSoleHolder receives this interface.
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }

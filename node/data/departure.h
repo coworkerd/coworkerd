@@ -14,6 +14,9 @@
 
 namespace coworkerd::data {
 
+// Recheck the applicable holder or departure authority at each actual PUT.
+using PublicationSend = std::function<kj::Promise<void>(std::function<kj::Promise<void>()>)>;
+
 // A local index, not a bucket listing. A shard can have more than one
 // term needing settlement. Resume strictly after the last completed term.
 struct OwnedPosition {

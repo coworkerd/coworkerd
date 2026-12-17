@@ -72,7 +72,14 @@ kj::Promise<void> OwnerRestart::uploadAll(TermRecord term) {
   co_await holder->uploadAll(old, [this](TermRecord record) -> kj::Promise<void> {
     KJ_REQUIRE(record == old, "different owner at upload");
     if (work.upload) co_await work.upload(*holder, *frozen, std::move(record));
-    co_await publishRoots();
+    RetainedPublisher publisher{grant, old, *frozen, work.policy, [this](auto send) {
+      return holder->dispatch(old, Holder::Operation::UPLOAD,
+          [this, send = std::move(send)](TermRecord verified) {
+        KJ_REQUIRE(verified == old && leaseValid(), "different holder at publication");
+        return send();
+      });
+    }, work.afterPut};
+    co_await publisher.publishRoots(*grant.retainedOwners());
   });
 }
 
