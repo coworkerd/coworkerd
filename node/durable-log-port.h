@@ -226,6 +226,8 @@ public:
 private:
   friend class data::NodeFinishReceiver;
   friend class data::NodeGrant;
+  friend struct data::NodeControl;
+  kj::Promise<void> settleFencedWriters(data::SessionStart, std::shared_ptr<const data::TermRecord>);
   kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>);

@@ -913,16 +913,23 @@ kj::Promise<uint64_t> WriterHost::drain(Opening expected) {
   co_return through;
 }
 
-// A re-registration cannot drain under the old lease. Reaping joins
+// A replaced term or registration cannot drain as owner. Reaping joins
 // the socket reader, but outstanding request and relay holds may still
 // refer to the slot. Validate every old writer before detaching any.
 // Confirmed, unuploaded records stay charged on the shared node account.
-// OwnerRestart will read the journal again and prove coverage before OPEN.
-kj::Promise<void> WriterHost::settlePrevious(std::shared_ptr<const TermRecord> previous,
+// The independent publisher must prove coverage before OPEN or release.
+kj::Promise<void> WriterHost::settleFenced(SessionStart start, std::shared_ptr<const TermRecord> previous,
     std::function<bool()> current) {
+  KJ_REQUIRE(previous->owner.nodeId == start.local.nodeId &&
+      previous->owner.nodeEpoch <= start.local.nodeEpoch && previous->partners.empty() &&
+      !previous->confirmations, "unrelated sole holder");
   auto unused = [&](const Writer& writer) {
     auto& input = *writer.opening;
-    return current() && input.winner == *previous && !input.start.current() && input.owner.expired() &&
+    bool registration = previous->owner == start.local
+        ? !input.start.epoch.owner_before(start.epoch) && !start.epoch.owner_before(input.start.epoch)
+        : !input.start.current();
+    return current() && input.winner == *previous && input.start.local == previous->owner &&
+        registration && input.owner.expired() &&
         input.admission.expired() && !writer.installing && writer.child.expired() && !writer.requests &&
         writer.relays.use_count() == 1 && !writer.checkpoint->saving;
   };
@@ -997,18 +1004,23 @@ kj::Promise<void> data::NodeGrant::settlePreviousWriters(TermRecord previous) co
   KJ_REQUIRE(*prior == previous, "different previous writer term");
   auto& port = node->port;
   SessionStart start{node->peers.bucket(), local, node->peers.ticket(local)};
-  co_await port.end.ask<void>(port.shared.toLog, [](DurableLogPort::LogSide& side,
-      SessionStart start, std::shared_ptr<const TermRecord> previous) {
+  co_await port.settleFencedWriters(start, prior);
+  KJ_REQUIRE(current() && start.current() && node->priorWriters.at(key) == prior,
+      "obsolete owner settlement");
+}
+
+kj::Promise<void> DurableLogPort::settleFencedWriters(data::SessionStart start,
+    std::shared_ptr<const data::TermRecord> previous) {
+  return end.ask<void>(shared.toLog, [](LogSide& side,
+      data::SessionStart start, std::shared_ptr<const data::TermRecord> previous) {
     auto current = [&side, start] {
       return side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
           !start.epoch.owner_before(side.dataStart.epoch) && !side.dataStart.epoch.owner_before(start.epoch) &&
           side.log.holdsDataEpoch(start.local.nodeEpoch) && side.stopping == kj::none && side.writers;
     };
     KJ_REQUIRE(current(), "expired owner settlement");
-    return side.writers->settlePrevious(std::move(previous), std::move(current));
-  }, start, prior);
-  KJ_REQUIRE(current() && start.current() && node->priorWriters.at(key) == prior,
-      "obsolete owner settlement");
+    return side.writers->settleFenced(start, std::move(previous), std::move(current));
+  }, start, std::move(previous));
 }
 
 template <> inline constexpr bool crossesLoops<data::PeerIdentity> = plainStruct<data::PeerIdentity>;

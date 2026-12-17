@@ -671,10 +671,29 @@ kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const Wr
 
 kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
   auto captured = openings;
+  auto session = departure.lock();
+  KJ_REQUIRE(bool(session), "departure ended before inventory");
   for (auto& [key, held]: captured) {
     KJ_REQUIRE(held->winner.owner == local && held->draining && held->pending.empty() &&
         openings.at(key) == held && peers.ready(local), "unsettled departure opening");
-    co_await held->drainOwners();
+    if (!session->superseded(held->winner)) {
+      co_await held->drainOwners();
+    } else if (!held->writers.empty()) {
+      // The successor invalidated the live writer's grant. Join its I/O
+      // without publishing, then recover from the serialized journal.
+      KJ_REQUIRE(held->owners.empty(), "separate producer still owns the previous term");
+      for (auto& [_, pin]: held->writers) {
+        KJ_REQUIRE(!pin->busy && !pin->admission, "unsettled departure writer");
+        pin->owner.reset();
+      }
+      SessionStart start{peers.bucket(), local, peers.ticket(local)};
+      co_await port.settleFencedWriters(start, std::make_shared<const TermRecord>(held->winner));
+      KJ_REQUIRE(peers.owns(start) && openings.at(key) == held && session == departure.lock(),
+          "expired departure settlement");
+      held->writers.clear();
+    } else {
+      KJ_REQUIRE(held->owners.empty(), "unsettled displaced owner");
+    }
   }
   auto result = co_await port.departureInventory(local);
   KJ_REQUIRE(openings == captured, "ownership changed during departure");

@@ -90,6 +90,7 @@ public:
   kj::Promise<void> authorizePublication(TermRecord);
 
 private:
+  friend class DepartureSession;
   struct Publication {
     TermRecord term;
     Handover handover;
@@ -105,7 +106,7 @@ private:
   std::optional<uint64_t> restartBy;
   std::optional<Retirement> retirementRequest;
   std::optional<DepartureWork::Inventory> inventory;
-  DepartureTerms::Index owned, retained;
+  DepartureTerms::Index owned, retained, superseded;
   std::set<OwnedPosition> published;
   std::set<std::string> reclaimed;
   std::optional<Publication> publication;
@@ -158,6 +159,7 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(DepartureSession);
   kj::Promise<void> run(StopPlan, DepartureAuthority&, DepartureWork);
   kj::Promise<void> authorizePublication(TermRecord);
+  bool superseded(const TermRecord&) const;
 
 private:
   ObjectStore& objects;

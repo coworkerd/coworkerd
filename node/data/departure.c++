@@ -163,7 +163,27 @@ kj::Promise<void> DepartureSession::run(StopPlan plan, DepartureAuthority& curre
     bound = &current;
   }
   KJ_REQUIRE(bound == &current, "departure authority changed during retry");
-  co_await attempt->run(std::move(plan));
+  for (;;) {
+    auto before = attempt->superseded.size();
+    try {
+      co_await attempt->run(plan);
+      co_return;
+    } catch (const kj::Exception&) {
+      // Retry only on evidence of another displaced sole holder. The
+      // existing drain deadline and registration still bound this session.
+      if (plan.reason != StopReason::MAINTENANCE || attempt->superseded.size() == before ||
+          !current.live()) throw;
+      grants.cancel("superseded maintenance writer");
+    }
+  }
+}
+
+bool DepartureSession::superseded(const TermRecord& term) const {
+  KJ_REQUIRE(running && attempt, "no active departure");
+  auto found = attempt->superseded.find(position(term));
+  if (found == attempt->superseded.end()) return false;
+  KJ_REQUIRE(found->second == term, "unrelated displaced writer");
+  return true;
 }
 
 kj::Promise<void> DepartureSession::authorizePublication(TermRecord term) {
@@ -326,7 +346,10 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     }
     if (auto it = owned.find(where); it != owned.end()) {
       KJ_REQUIRE(it->second == term, "departure OPEN identity changed");
-      if (*highest == term) continue;
+      if (*highest == term) {
+        KJ_REQUIRE(!superseded.contains(where), "departure successor disappeared");
+        continue;
+      }
       // Only the independent journal reader can publish from here.
       // authorizePublication() still requires the writer's highest term.
       owned.erase(it);
@@ -365,7 +388,11 @@ kj::Promise<void> NodeDeparture::authorizeUpload(const TermRecord& term, bool re
   auto latest = co_await store->latest(term.shard);
   KJ_REQUIRE(latest.has_value() && co_await exactTerm(*store, position(term), *latest) == term,
       "replaced departure term identity");
-  KJ_REQUIRE(!requireHighest || *latest == term, "departure writer replaced");
+  if (requireHighest && *latest != term) {
+    if (term.partners.empty() && !term.confirmations) insert(superseded, term);
+    KJ_FAIL_REQUIRE("departure writer replaced");
+  }
+  KJ_REQUIRE(!requireHighest || !superseded.contains(position(term)), "departure writer fenced");
   KJ_REQUIRE(authority.live() && !local.state().retirementDispatched, "expired departure publication grant");
 }
 

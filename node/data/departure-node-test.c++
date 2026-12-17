@@ -375,6 +375,36 @@ void maintenance() {
       !f.bucket.files.contains(retirementKey), "ordinary drain retired the member");
 }
 
+void maintenanceReplacement() {
+  Fixture f;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  auto work = f.work(false);
+  auto next = successor();
+  unsigned scans = 0;
+  f.includeRetained = true;
+  auto inventory = work.settleAndFreeze;
+  work.settleAndFreeze = [&]() -> kj::Promise<DepartureInventory> {
+    KJ_REQUIRE(f.ownersStopped);
+    if (++scans == 1) {
+      KJ_REQUIRE(!session.superseded(open));
+      f.bucket.files.emplace(key(EpochKey{shard, next.number, EpochKey::TERM}), encodeTerm(next, FORMAT));
+      // A successor waiting for our release has no START yet.
+      co_await session.authorizePublication(open);
+      KJ_FAIL_REQUIRE("displaced live writer authorized");
+    }
+    KJ_REQUIRE(scans == 2 && session.superseded(open) && !f.bucket.files.contains(logKey) &&
+        !f.bucket.files.contains(releaseKey), "maintenance reused stale writer or inventory");
+    co_return co_await inventory();
+  };
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
+  KJ_REQUIRE(scans == 2 && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey) &&
+      !f.bucket.files.contains(key(EpochKey{shard, next.number, EpochKey::RELEASED})) &&
+      !f.bucket.files.contains(retirementKey), "maintenance lost the old sole holder");
+}
+
 void changePlan() {
   Fixture f;
   auto disk = f.scratch.load();
@@ -466,6 +496,7 @@ int main(int argc, char** argv) try {
   std::string_view selected = argv[1];
   if (selected == "publication") publication();
   else if (selected == "maintenance") maintenance();
+  else if (selected == "maintenance-replacement") maintenanceReplacement();
   else if (selected == "change-plan") changePlan();
   else if (selected == "retained-inventory") retainedInventory();
   else if (selected == "self-retirement") selfRetirement();
