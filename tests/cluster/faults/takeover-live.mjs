@@ -19,7 +19,7 @@ export class Root extends DurableObject {
 }
 export default { fetch(req, env) { return env.DB.getByName(new URL(req.url).searchParams.get('name')).fetch(req); } };`;
 
-async function deploy(cluster, name) {
+export async function deploy(cluster, name) {
   const tenant = await cluster.tenant(name);
   await cluster.deploy(tenant, 'probe', source, { wrangler: {
     durable_objects: { bindings: [{ name: 'DB', class_name: 'Root' }] },
@@ -33,7 +33,7 @@ async function deploy(cluster, name) {
 
 // Pick one name for both tenants so one stop loses both owners and
 // the same two partners must finish both independent histories.
-function place(root, name, nodes) {
+export function place(root, name, nodes) {
   const { namespaceId, shards } = root;
   const id = createHash('sha256').update(Buffer.from(namespaceId, 'hex')).update('name' + name).digest();
   const shard = Number(id.readBigUInt64BE() % BigInt(shards));
