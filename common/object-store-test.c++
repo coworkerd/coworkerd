@@ -1336,6 +1336,59 @@ void listingAnswers() {
   KJ_REQUIRE(page.commonPrefixes.size() == 1 && page.commonPrefixes[0] == "do/test/sub/");
 }
 
+void memberListingOrder() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  ObjectStore store(fake.config(), io.provider->getNetwork(), io.provider->getTimer());
+  const auto first = memberHeartbeatKey("n1", 1), registration = memberRegistrationKey("n1", 1);
+  const auto second = memberHeartbeatKey("n1-b", 1), dotted = memberHeartbeatKey("n1.b", 1);
+  auto page = [](std::vector<std::string> keys, bool more = false) {
+    std::string xml = "<ListBucketResult>";
+    for (const auto& key : keys) {
+      xml += "<Contents><Key>" + key + "</Key><LastModified>2026-03-01T12:34:00Z</LastModified></Contents>";
+    }
+    xml += more ? "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
+                : "<IsTruncated>false</IsTruncated>";
+    return xml + "</ListBucketResult>";
+  };
+  std::string start, rest;
+  fake.decide = [&](const Seen& request) {
+    bool next = request.target.find("continuation-token=next") != std::string::npos;
+    fake.reply = {200, next ? rest : start, next ? "Date: Sun, 01 Mar 2026 12:34:02 GMT\r\n"
+                                                : "Date: Sun, 01 Mar 2026 12:34:01 GMT\r\n"};
+    return FakeStore::Act::SCRIPTED;
+  };
+
+  // The bundled store walks directories. The inversion can also straddle a page.
+  for (bool split : {false, true}) {
+    start = split ? page({first, registration}, true) : page({first, registration, second, dotted});
+    rest = page({second, dotted});
+    auto listing = within(io, store.list(MEMBERS_PREFIX));
+    auto nodes = readMemberListing(listing);
+    KJ_REQUIRE(listing.pages == (split ? 2 : 1) && listing.objects.size() == 4 &&
+        listing.objects[0].key == second && listing.objects[1].key == dotted &&
+        listing.objects[2].key == first && listing.objects[3].key == registration);
+    KJ_REQUIRE(nodes.size() == 3 && nodes.at("n1").epochs.at(1).registered &&
+        nodes.at("n1").epochs.at(1).pageDateUnixMs == listing.dateUnixMs && listing.dateUnixMs > 0 &&
+        nodes.at("n1-b").epochs.at(1).pageDateUnixMs == listing.dateUnixMs + (split ? 1000 : 0) &&
+        liveMembers(nodes, 15, 10000).size() == 3);
+  }
+  start = page({second, dotted, first, registration});
+  KJ_REQUIRE(within(io, store.list(MEMBERS_PREFIX)).objects.size() == 4);
+  for (auto keys : {page({registration, first}), page({first, first}), page({first, second, first}),
+           page({first, "nodes/foreign"})}) {
+    start = keys;
+    KJ_REQUIRE(fails(io, store.list(MEMBERS_PREFIX)));
+  }
+  start = page({first, registration}, true);
+  rest = page({registration});
+  KJ_REQUIRE(fails(io, store.list(MEMBERS_PREFIX)));
+  start = page({first, second});
+  KJ_REQUIRE(fails(io, store.listPage(MEMBERS_PREFIX)));
+  start = page({"nodes/n1/file", "nodes/n1-b/file"});
+  KJ_REQUIRE(fails(io, store.list("nodes/")));
+}
+
 void listingBucket() {
   auto io = kj::setupAsyncIo();
   FakeStore fake(io);
@@ -2922,6 +2975,7 @@ int main(int argc, char** argv) {
       transferPages();
       transferOrders();
       listingAnswers();
+      memberListingOrder();
       listingBucket();
       errorAnswers();
       transferTimeout();
