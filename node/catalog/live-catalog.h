@@ -402,8 +402,8 @@ public:
       auto lookup = co_await catalog.trialBase(id, edit.revision);
       auto selected = std::get_if<Tenant>(&lookup);
       auto base = runtime.current(id);
-      // Rechecking unchanged bytes replaces the catalog view while the
-      // runtime keeps the index for the same revision and computation.
+      // A change of hostname proofs can replace the catalog view while
+      // the runtime keeps the index for the same revision and computation.
       if (!selected || !base || runtime.retain(*selected) != base->revision) co_return stale();
       const auto revision = edit.revision;
       const auto& manifest = (*selected)->manifest;
@@ -505,8 +505,8 @@ public:
   // installed version without searching unrelated live invocations.
   std::optional<RuntimeRequest> actorRequest(const std::string& worker, const std::string& version) {
     if (!running() || !workerFullName(worker)) return {};
-    // A periodic recheck replaces the catalog view even when it can
-    // reuse the same immutable runtime index. Check the fresh slot.
+    // A recheck can change hostname proofs without changing the
+    // immutable runtime index. Check the fresh slot.
     auto id = tenantOf(worker);
     auto view = catalog.resident(id);
     auto ticket = runtime.current(id);
