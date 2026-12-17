@@ -73,9 +73,10 @@ public:
   using Opening = std::shared_ptr<const WriterOpening>;
   using Latest = std::function<kj::Promise<bool>(Opening)>;
   using Measure = std::function<kj::Promise<DatabaseSize>(Opening, Database)>;
+  using Reinstall = std::function<kj::Promise<bool>(Opening)>;
   using OpenFacet = std::function<kj::Promise<void>(Opening, std::shared_ptr<const FacetHandle>)>;
   using StopFacet = std::function<kj::Promise<void>(Opening)>;
-  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet,
+  WriterHost(DurableLog&, kj::Timer&, Latest, Measure, OpenFacet, StopFacet, Reinstall,
       OwnerDelivery::Lookup, OwnerDelivery::Submit, std::function<void(Opening)>);
   ~WriterHost() noexcept;
   KJ_DISALLOW_COPY_AND_MOVE(WriterHost);
@@ -104,7 +105,21 @@ private:
   struct Writer;
   struct Process;
   Writer* socketWriter(const DurableLog::ObjectIdentity&, uint64_t generation);
+  // An idle CLOSE ends a SQLite binding, not the requests already
+  // dispatched to its process. Their releases can race the new install.
+  struct Holds {
+    size_t count = 0;
+    bool dispatched = false;
+  };
+  kj::Promise<bool> reopen(std::shared_ptr<Writer> writer);
+  struct Reopening {
+    std::string namespaceId;
+    kj::ForkedPromise<void> done;
+    bool closing = false;
+  };
+  std::map<std::string, Reopening> reopening;
   struct Request {
+    std::shared_ptr<Holds> holds;
     std::shared_ptr<Process> child;
     std::string key;
   };
@@ -115,6 +130,7 @@ private:
   Measure measure;
   OpenFacet openFacet;
   StopFacet stopFacet;
+  Reinstall reinstall;
   OwnerDelivery::Lookup lookup;
   OwnerDelivery::Submit submit;
   std::function<void(Opening)> reconsider;

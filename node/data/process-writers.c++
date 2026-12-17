@@ -670,19 +670,46 @@ uint64_t ProcessWriters::pendingBytes() const {
 // event reaches it. Never give a new open the old receiver or its proof.
 // A read-only binding has not changed the selected prefix. With a live
 // reservation it can verify those pages again on the same owner stream.
-kj::Promise<std::optional<NodeImage>> ProcessWriters::reopenIdle(Slot& old, uint64_t binding) {
-  if (!running || !ready() || running->draining || running->ended || running->broken ||
-      !old.closed || !old.receiver.get() || old.binding == binding || old.retirement || old.route.facet ||
-      old.openingFacet || old.clear || old.unconfirmed || old.reopening || !old.reports.reopen ||
-      old.image.image->physical || old.history.current().through != old.image.image->history.plan().through)
-    return std::optional<NodeImage>{};
+kj::Promise<std::shared_ptr<bool>> ProcessWriters::reopenIdle(const std::string& key, uint64_t binding) {
+  auto& old = *routes.at(key);
+  auto live = [&] {
+    return running && ready() && !running->draining && !running->ended && !running->broken &&
+        !bindings.contains(binding);
+  };
+  if (!live() || !old.closed || !old.receiver.get() || old.binding == binding || old.retirement ||
+      old.route.facet || old.openingFacet || old.clear || old.unconfirmed || old.reopening ||
+      old.image.image->physical) co_return nullptr;
   auto lane = running->deliveries.find(old.open);
-  if (lane == running->deliveries.end() || !lane->second.closed || !old.receiver->retireReadOnly())
-    return std::optional<NodeImage>{};
+  if (lane == running->deliveries.end() || !lane->second.closed) co_return nullptr;
+  auto token = old.image.writerBound;
   old.reopening = true;  // A failed installation requires the full drain path.
+  auto through = old.history.current().through;
+  if (through != old.image.image->history.plan().through) {
+    // The callback detaches and destroys this slot. Only a fresh writer
+    // installed for this dispatch can answer the outstanding SELECT.
+    auto reinstall = old.reports.reinstall;
+    auto route = old.route;
+    if (!reinstall || !co_await reinstall() || !live()) co_return nullptr;
+    auto found = routes.find(key);
+    if (found == routes.end()) co_return nullptr;
+    auto& next = *found->second;
+    if (next.route != route || next.image.writerBound == token || next.history.current().through != through ||
+        next.image.image->history.plan().through != through) co_return nullptr;
+    co_return next.image.writerBound;
+  }
+  if (!old.reports.reopen || !old.receiver->retireReadOnly()) co_return nullptr;
   auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image});
-  auto task = old.reports.reopen(receipt);
-  return kj::mv(task).attach(std::move(receipt));
+  auto next = co_await old.reports.reopen(receipt);
+  auto found = routes.find(key);
+  if (!next || !live() || found == routes.end() || found->second->image.writerBound != token ||
+      next->image != old.image.image || next->holder != old.image.holder ||
+      next->writerBound == token || !next->writerCurrent()) co_return nullptr;
+  running->deliveries.erase(old.open);
+  old.reports.beginMaintenance = {};  // The stream's clock is already running.
+  found->second = std::make_unique<Slot>(old.route, std::move(*next), old.writes, old.history,
+      old.sizes, old.owner, std::move(old.beforeProposal), kj::Own<kj::PromiseFulfiller<void>>{},
+      std::move(old.reports));
+  co_return found->second->image.writerBound;
 }
 
 kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t deadlineMs) {
@@ -766,32 +793,21 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
         }
       }
       if (found->second->closed) {
-        auto token = found->second->image.writerBound;
-        std::optional<NodeImage> next;
+        std::shared_ptr<bool> token;
         try {
-          next = co_await reopenIdle(*found->second, binding);
+          token = co_await reopenIdle(key, binding);
         } catch (const kj::Exception&) {
           out.bytes.back() = 1;
           co_return std::move(out.bytes);
         }
         found = routes.find(key);
-        if (!next || found == routes.end() || found->second->image.writerBound != token ||
+        if (!token || found == routes.end() || found->second->image.writerBound != token ||
+            found->second->closed || found->second->binding || !found->second->image.writerCurrent() ||
             bindings.contains(binding) || !running || !ready() || running->draining ||
             running->ended || running->broken) {
           out.bytes.back() = 1;
           co_return std::move(out.bytes);
         }
-        auto& old = *found->second;
-        if (next->image != old.image.image || next->holder != old.image.holder ||
-            next->writerBound == token || !next->writerCurrent()) {
-          out.bytes.back() = 1;
-          co_return std::move(out.bytes);
-        }
-        running->deliveries.erase(old.open);
-        old.reports.beginMaintenance = {};  // The stream's clock is already running.
-        found->second = std::make_unique<Slot>(old.route, std::move(*next), old.writes, old.history,
-            old.sizes, old.owner, std::move(old.beforeProposal), kj::Own<kj::PromiseFulfiller<void>>{},
-            std::move(old.reports));
       }
       auto& slot = *found->second;
       KJ_REQUIRE(!slot.binding, "writer selected before its previous binding retired");
