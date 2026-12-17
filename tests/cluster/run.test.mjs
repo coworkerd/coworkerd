@@ -7,6 +7,7 @@ import { beforeEach, test } from 'node:test';
 import { cases, threadedDatabaseRelease, webSocketLocalPlacement } from './cases.mjs';
 import { ingressPlacementDefault } from './ingress-placement.mjs';
 import { heldSocketDrain } from './held-socket-drain.mjs';
+import { idleReopen } from './idle-reopen.mjs';
 import { assertReportedPosition } from './node-state-summary.mjs';
 import { outboundWorker } from './outbound-worker.mjs';
 import { Cluster, deploymentPosition } from './cluster.mjs';
@@ -139,6 +140,26 @@ test('tenant change waits for the exact writer and the full fixture membership',
     await assert.rejects(cluster.waitForChange(path, bad), { code: 'ERR_ASSERTION' });
   }
   assert.equal(calls.length, 5);
+});
+
+test('idle-reopen waits for the tenant creation receipt before the first trial', async () => {
+  const cluster = new Cluster(tmpdir());
+  const path = '/v1/tenants/idle-reopen';
+  const change = { writer: '0123456789abcdef', sequence: '9007199254740993' };
+  cluster.api = async (target, options) => {
+    assert.equal(options.method, 'POST');
+    if (target === '/v1/tenants') return { change };
+    assert.equal(target, path + '/credentials');
+    return { credential: 'test' };
+  };
+  const pending = new Error('creation still pending');
+  cluster.waitForChange = async (target, receipt) => {
+    assert.equal(target, path);
+    assert.deepEqual(receipt, change);
+    throw pending;
+  };
+  cluster.deploy = async () => assert.fail('deployed before creation was confirmed');
+  await assert.rejects(idleReopen(cluster), error => error === pending);
 });
 
 test('outbound and socket setup wait for each edited tenant using the PATCH receipt', async () => {

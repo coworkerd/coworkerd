@@ -495,11 +495,11 @@ export class Cluster {
   }
 
   async tenant(name, quotas) {
-    await this.api('/v1/tenants', { method: 'POST', body: { name, quotas } });
+    const { change: creation } = await this.api('/v1/tenants', { method: 'POST', body: { name, quotas } });
     const path = `/v1/tenants/${name}`;
     const { credential: token } = await this.api(`${path}/credentials`, { method: 'POST', body: {} });
     assert.ok(token, 'tenant credential was issued');
-    const tenant = { name, path, token };
+    const tenant = { name, path, token, creation };
     if (name === this.budgetLifetime?.tenant) await this.grantPrivateNetwork(tenant);
     return tenant;
   }
