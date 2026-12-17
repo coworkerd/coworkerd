@@ -4,6 +4,8 @@ import { assertStatus, json, request } from './cluster.mjs';
 
 export async function idleReopen(cluster) {
   const tenant = await cluster.tenant('idle-reopen');
+  // A late creation notice can replace the catalog view during the first trial.
+  await cluster.waitForChange(tenant.path, tenant.creation);
   await cluster.deploy(tenant, 'child', `
     import { DurableObject } from 'cloudflare:workers';
     export class Ledger extends DurableObject {
