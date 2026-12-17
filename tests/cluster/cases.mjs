@@ -5419,7 +5419,7 @@ async function durableRotationRecovery(cluster) {
         json(await request(cluster.urls[node], path(''), { timeout: 35000 }), 200, name + ' read');
       const owner = async () => (await namespace()).owners.find(entry => entry.shard === shard && !entry.released);
       await eventually(`${name} candidate serves on its owner`, async () => assert.equal((await read()).id, id));
-      if ((await owner())?.nodeId === threaded) return { id, path, read, owner };
+      if ((await owner())?.nodeId === threaded) return { id, namespaceId, path, read, owner };
     }
     assert.fail(`no ${name} candidate acquired on the threaded node`);
   };
@@ -5542,6 +5542,23 @@ async function durableRotationRecovery(cluster) {
   assert.equal(earlyAfterTakeover, false, 'the successor waits for the restarted threaded peer');
   await cluster.compose(['stop', '--timeout', '45', secondPeer], { timeout: 70000 });
   await cluster.compose(['kill', '-s', 'SIGKILL', successor.nodeId]);
+  // With two recorded partners and one required confirmation, both
+  // finish replies are due. A stopped process has no retirement record.
+  const pending = await eventually('the previous OPEN still needs the stopped partner', async () => {
+    const response = await request(cluster.urls[threaded], target.path(''), { timeout: 35000 });
+    assert.equal(json(response, 503, 'an absent partner still owes finish').code, 'DO_SHARD_WAITING');
+    const { durableLog } = await cluster.state(threaded);
+    const entry = durableLog.data.waiting.find(row =>
+      row.namespaceId === target.namespaceId && row.shard === readmitted.shard);
+    assert.ok(entry && BigInt(entry.candidateTerm) > BigInt(readmitted.epoch));
+    assert.equal(entry.lastOpenTerm, String(readmitted.epoch));
+    assert.equal(entry.requiredAnswers, 2);
+    assert.equal(entry.receivedAnswers, 1);
+    assert.deepEqual(entry.missingPartners, [secondPeer]);
+    return entry;
+  }, { timeout: 120000, interval: 1000 });
+  await cluster.compose(['start', secondPeer]);
+  await cluster.refreshUrl(secondPeer);
   await eventually('the restarted threaded owner replays confirmed successor history', async () => {
     const saved = await target.read(threaded);
     assert.equal(saved.value, 'successor-write');
@@ -5549,6 +5566,7 @@ async function durableRotationRecovery(cluster) {
     const owner = await target.owner();
     assert.equal(owner.nodeId, threaded);
     assert.ok(BigInt(owner.epoch) > BigInt(readmitted.epoch));
+    assert.equal(String(owner.epoch), pending.candidateTerm);
   }, { timeout: 140000, interval: 1000 });
 }
 
