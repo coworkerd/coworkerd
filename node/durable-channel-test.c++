@@ -1427,8 +1427,14 @@ struct DurableLogChannelTest {
     // session go, and the peer gives back what the session held.
     writePeerKeys(dir / "b.json", {{"k2", '2'}});
     KJ_REQUIRE(b.auth.checkReload());
-    timer.afterDelay(200 * kj::MILLISECONDS).wait(ws);
-    b.auth.advanceRetirements();
+    KJ_REQUIRE(b.auth.json().find("\"retiringKeys\":1") != std::string::npos, b.auth.json().c_str());
+    // PeerAuth::run advances the retirements once a second; here the test does, until k1's has come. A fixed delay
+    // is no measure of it: the loop's timer reads the clock only when the loop waits, so a delay counted from a stale
+    // reading can end before windowMs has passed on the clock the retirement is due by.
+    waitUntil(io, [&] {
+      b.auth.advanceRetirements();
+      return b.auth.json().find("\"retiringKeys\":0") != std::string::npos;
+    }, "a key that left the key file does not retire");
     waitUntil(io, [&] { return sessions(a).find("\"disconnects\":1") != std::string::npos; },
         "the session of a retired key goes on");
     KJ_REQUIRE(onSide(*a.port, [](LogSide& side) { return side.peers->states.at("b").connection == kj::none; }),
