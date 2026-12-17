@@ -73,6 +73,7 @@ struct DepartureWork {
   std::function<kj::Promise<void>(Member, std::optional<uint64_t>)> notify;
   std::function<std::unique_ptr<TermStore>(const Shard&)> terms;
   std::function<uint64_t()> clock;
+  std::function<void(const TermRecord&)> released = {};
 };
 
 // Kept by CONTROL across a retry. The old-term reader and upload grant

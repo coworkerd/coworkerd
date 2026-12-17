@@ -3,6 +3,7 @@
 #include "node-opening.h"
 #include "node-partners.h"
 #include "owner-restart.h"
+#include "departure-store.h"
 #include "node-finish.h"
 #include "../durable-shards.h"
 #include "../durable-log-port.h"
@@ -79,6 +80,104 @@ struct DurableShards::Registered final: Routes {
     pending.clear();
     returning.clear();
     if (auto control = service.dataControl.lock()) control->releaseOpenings();
+  }
+
+  kj::Promise<void> maintain(double deadline, Released& result) override {
+    auto node = service.dataControl.lock();
+    KJ_REQUIRE(bool(node) && service.draining() && service.store && node->routes &&
+        node->routes->directory && node->routes->departure && node->revocations &&
+        node->departure.expired(), "missing data departure registration");
+    const data::Member self{service.settings.nodeId, service.ownEpoch()};
+    auto ticket = node->peers.ticket(self);
+    const auto instance = service.membership.instance;
+    auto& objects = *service.store;
+    auto format = node->peers.bucket().format;
+    auto leased = [this, node, self, ticket, deadline, instance] {
+      auto& view = service.membership;
+      return !ticket.expired() && node->peers.ready(self) && !view.selfExpired && !view.identityTaken &&
+          service.ownEpoch() == self.nodeEpoch && view.instance == instance && monotonicTimeMs() < deadline;
+    };
+    auto retirement = data::makeRetirementStore(objects, format);
+    data::DepartureAuthority authority(*node->routes->directory, *retirement,
+        {self.nodeId, instance, self.nodeEpoch}, node->retirements, leased,
+        [node, self] { node->ended(self.nodeEpoch); });
+    auto departure = std::make_shared<data::DepartureSession>(
+        objects, format, *node->routes->departure, *retirement);
+    data::StopPlan plan{self, data::StopReason::MAINTENANCE, {}, {}, {}};
+    for (auto& [id, member]: service.membership.members) {
+      if (id != self.nodeId && member.durableProcesses) {
+        if (auto peer = node->port.dataPeer(id)) plan.ownersToNotify.push_back({id, peer->epoch});
+      }
+    }
+    // Fence acquisition and partner switches before the first wait. Keep
+    // the exact installed writers and their LOG epoch until settlement.
+    session.reset();
+    serving.clear();
+    node->stopOwners();
+    node->departure = departure;
+    KJ_DEFER(node->departure.reset());
+    auto active = [&](std::string id) -> kj::Promise<bool> {
+      auto& reader = node->dispatch.checkedReader();
+      auto record = co_await reader.registration(id);
+      KJ_REQUIRE(authority.live() && (!record || record->namespaceId == id),
+          "unverified departure namespace");
+      if (!record || co_await reader.deleted(id)) co_return false;
+      KJ_REQUIRE(authority.live() && !node->revocations->isNamespaceDeleted(id), "lost departure namespace");
+      co_return true;
+    };
+    auto grant = [&](data::Shard shard) {
+      return data::NodeGrant::resolve(node, std::move(shard), self, objects, leased);
+    };
+    std::set<Key> confirmed;
+    data::DepartureWork work{
+      .stopOwners = [&] { node->stopOwners(); },
+      .stopConfirming = [&](const data::TermRecord& term) { node->stopConfirming(term); },
+      .settleAndFreeze = [&] { return node->freezeOwners(self); },
+      .closePartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::CLOSE); },
+      .settlePartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::SETTLE); },
+      .drainPartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::UPLOAD); },
+      .active = active,
+      .reclaim = [&](std::string id) {
+        node->dispatch.noticeDeletion(id);
+        return node->port.reclaimOwners(self, std::move(id));
+      },
+      .handover = [&](data::TermRecord old) -> kj::Promise<data::Handover> {
+        auto held = co_await grant(old.shard);
+        co_return co_await held->handover(std::move(old));
+      },
+      .publish = [&](data::TermRecord old, const data::Handover& index,
+          const data::OwnerInventory& inventory, data::PublicationSend send) -> kj::Promise<void> {
+        auto held = co_await grant(old.shard);
+        data::RetainedPublisher publisher{*held, old, index,
+            data::writerPolicy(held->registration()), std::move(send)};
+        co_await publisher.publishRoots(inventory);
+      },
+      .notify = [&](data::Member owner, std::optional<uint64_t> by) {
+        return node->port.notifyOwner(self, std::move(owner), by);
+      },
+      .terms = [&](const data::Shard& shard) {
+        data::TermChecks checks;
+        checks.live = leased;
+        checks.marker = [&] { return node->peers.check(self); };
+        checks.active = [&, shard]() -> kj::Promise<bool> {
+          if (!co_await active(shard.namespaceId)) co_return false;
+          auto held = co_await grant(shard);
+          co_return held->live();
+        };
+        checks.retirements = node->retirements;
+        return std::make_unique<data::BucketTerms<ObjectStore, data::TermCodecs>>(
+            objects, data::TermCodecs{format}, shard, self, std::move(checks));
+      },
+      .clock = [] { return realClockUnixMs(); },
+      .released = [&](const data::TermRecord& term) {
+        Key key{term.shard.namespaceId, term.shard.number};
+        auto entry = service.held.find(key);
+        if (entry != service.held.end() && entry->second.epoch == term.number &&
+            confirmed.insert(key).second) ++result.written;
+      }
+    };
+    co_await node->peers.check(self);
+    co_await departure->run(std::move(plan), authority, std::move(work));
   }
 
   kj::Promise<ShardRoute> reserve(std::shared_ptr<data::RestoreGrant> grant) override {

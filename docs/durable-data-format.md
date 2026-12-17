@@ -876,6 +876,8 @@ read lowers the default enough.
 
 ### 6.4 Restart and leaving
 
+In this release an ordinary stop follows the long maintenance row, and operators cannot yet select protected restart or permanent departure.
+
 | Case | What happens |
 | --- | --- |
 | Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. On return it follows the handover steps below. Partners and a returning sole holder meet section 6.1 before handover. It reuses matching local images under section 7 |

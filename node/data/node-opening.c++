@@ -10,6 +10,7 @@
 #include "opening-image.h"
 #include "node-partners.h"
 #include "data-state.h"
+#include "departure-store.h"
 #include "shard-routes.h"
 #include "../durable-log-port.h"
 #include "../alarm-schedule.h"
@@ -638,6 +639,47 @@ void NodeControl::fenceOpening(const Shard& shard, uint64_t through) {
   dispatch.release(shard, held.term);  // Revokes the term before releasing the pin.
   openings.erase(it);
   port.refreshDataPeers();
+}
+
+void NodeControl::stopOwners() {
+  for (auto& [_, held]: openings) held->stopOwners();
+}
+
+void NodeControl::stopConfirming(const TermRecord& term) {
+  auto found = openings.find({term.shard.namespaceId, term.shard.number});
+  if (found != openings.end() && found->second->winner == term) found->second->stopOwners();
+}
+
+kj::Promise<void> NodeControl::authorizeDeparture(const std::shared_ptr<const WriterOpening>& opening) {
+  const auto& term = opening->winner;
+  auto session = departure.lock();
+  auto current = [&] {
+    auto found = openings.find({term.shard.namespaceId, term.shard.number});
+    if (!session || session != departure.lock() || found == openings.end()) return false;
+    auto& held = *found->second;
+    auto pin = held.writers.find({opening->db().object.objectId, opening->db().number});
+    return held.draining && held.winner == term && held.registration == opening->space &&
+        pin != held.writers.end() && pin->second->opening == opening && opening->admission.expired() &&
+        opening->owns() && peers.owns(opening->start) && peers.ready(opening->start.local);
+  };
+  KJ_REQUIRE(current(), "unrelated departure writer");
+  KJ_REQUIRE(co_await dispatch.checkedReader().registration(term.shard.namespaceId) == opening->space &&
+      current(), "departure registration changed");
+  co_await session->authorizePublication(term);
+  KJ_REQUIRE(current(), "expired departure writer");
+}
+
+kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
+  auto captured = openings;
+  for (auto& [key, held]: captured) {
+    KJ_REQUIRE(held->winner.owner == local && held->draining && held->pending.empty() &&
+        openings.at(key) == held && peers.ready(local), "unsettled departure opening");
+    co_await held->drainOwners();
+  }
+  auto result = co_await port.departureInventory(local);
+  KJ_REQUIRE(openings == captured, "ownership changed during departure");
+  for (auto& [_, held]: captured) result.owned.push_back(held->winner);
+  co_return std::move(result);
 }
 
 void NodeControl::releaseOpenings() {

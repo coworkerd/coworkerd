@@ -1026,6 +1026,10 @@ data::WriterHost& DurableLogPort::LogSide::writerHost() {
         auto current = [&] { return opening->owns() && control.peers.owns(opening->start); };
         if (!current()) co_return false;
         auto& term = opening->winner;
+        if (!control.departure.expired()) {
+          co_await control.authorizeDeparture(opening);
+          co_return current() && !control.departure.expired();
+        }
         auto grant = co_await control.shards.dataGrant(term.shard);
         if (!current() || grant->registration() != opening->space) co_return false;
         auto store = grant->terms({.live = current});

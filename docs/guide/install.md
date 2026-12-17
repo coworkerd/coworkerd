@@ -1436,10 +1436,14 @@ Coworkerd does not carry forward 0.5 data or configuration, including for cluste
 Workers. The rolling procedure below applies to compatible releases of an existing cluster. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
 Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless placement can try a different node on the same revision. A Durable Object whose shard owner has the other revision is unavailable from that node until the upgrade restores compatible peers.
 
-- **One node exits**: `SIGTERM` (`docker compose stop`, `systemctl stop`) or `coworkerd-apiserver tool drain --server http://<ingress> --wait`
-  (with the token). The node first announces its exit (readiness turns 503, its drain marker appears in the object store, and the other nodes stop placing new calls on it at their next listing), waits for the in-flight calls to complete (at most `drainTimeoutMs`), closes workerd,
-  writes out the current hour's usage, removes its heartbeat and drain marker, then exits. A second SIGTERM exits immediately. compose allows 45 seconds (`stop_grace_period`).
-- **Upgrading nodes**: one at a time: load the new image, `docker compose up -d node-1` (recreates that one), wait until it is ready, then the next. Keep at least two nodes in the membership table and have the clients' front load balancer take a node out when its readiness turns 503. Clients must still handle refusals and connection failures: a request that still reaches the leaving node gets `503 SERVER_DRAINING`, to be sent to another node, and its port refuses connections once it has exited.
+- **One node exits** when it receives `SIGTERM` (including `docker compose stop` and `systemctl stop`), `SIGINT`, or an authenticated drain request such as `coworkerd-apiserver tool drain --server http://<ingress> --wait`.
+  Each starts maintenance. Readiness turns 503 and the node announces its exit. Other nodes stop placing calls on it at their next membership listing.
+  Within `drainTimeoutMs` it waits for calls to finish, closes workerd and publishes outstanding Durable Object writes. A successor can take over each released shard immediately.
+  If the lease or time runs out, successors use the normal recovery procedure for unreleased shards. The node writes usage, removes its heartbeat and drain marker, and exits. Its node ID remains reusable.
+  A second SIGTERM exits immediately. Compose allows 45 seconds (`stop_grace_period`).
+- **Upgrading nodes** uses the same maintenance procedure. Load the new image, run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
+  Shards can move during the upgrade. This release offers no operator command for protected restart or permanent retirement.
+  Keep at least two nodes in membership. Have the front load balancer remove a node when readiness turns 503. Clients should retry `503 SERVER_DRAINING` and connection failures on another node.
 - To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.
   `coworkerd-apiserver tool rotate --server ... --all` rotates by hand as well.
 - **Replacing workerd** (only workerd, not the whole package): first put in an allowlist covering both the old and the new bytes, then replace the binary, finally switch to the allowlist covering only the new bytes -- the order and the reasons are in "System call allowlist" in section 4.

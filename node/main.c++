@@ -14299,6 +14299,14 @@ public:
   ~DrainController() noexcept(false) { server.onDrainRequested({}); }
   kj::Promise<int> done() { return finished.addBranch(); }
   kj::Promise<void> started() { return start.addBranch(); }
+  kj::Promise<void> catalogFinished() {
+    co_await started();
+    // Cancelling the catalog driver also revokes marker checks. Keep it
+    // alive through the final registered handover and no longer.
+    if (shards.registeredOwners()) {
+      KJ_IF_SOME(release, shardRelease) co_await release.addBranch();
+    }
+  }
   // Resolves when the ingress listener is to close (new connections are refused from then on).
   kj::Promise<void> ingressClosed() { return ingress.addBranch(); }
 
@@ -14405,14 +14413,14 @@ private:
       auto closed = co_await runtime.closeDurable(deadline);
       const auto closedMs = monotonicTimeMs() - startedAt;
       alarmSchedule.stop();
-      // The records the peers hold go into a segment before the shards are let go, so the next owner finds the
-      // whole history on the object store, and the files stay usable for this node's next start.
-      // A marker says that nothing is confirmed here any more, so without the log's answer none is written: the shards
-      // then fall to others when this node has left the membership.
+      // Registered publication needs the original LOG epoch and membership
+      // lease. The drain deadline bounds both settlement and release.
+      auto registered = shards.registeredOwners();
+      coworkerd::DurableShards::Released released;
+      if (registered) released = co_await shards.releaseAll(deadline);
       const bool stopped = co_await durableLog.stop(std::max(deadline, monotonicTimeMs()) + 10000);
-      KJ_REQUIRE(stopped, "the Durable Object log has not stopped in time; no shard is released");
-      // The markers are written even when the requests ran to the deadline: each is bounded by the store's timeouts.
-      auto released = co_await shards.releaseAll(std::max(deadline, monotonicTimeMs()) + 10000);
+      KJ_REQUIRE(stopped, "the Durable Object log has not stopped in time");
+      if (!registered) released = co_await shards.releaseAll(std::max(deadline, monotonicTimeMs()) + 10000);
       std::ostringstream record;
       record << std::setprecision(17) << "{\"shards\":" << held << ",\"inFlightAtStart\":" << inFlightAtStart << ",\"inFlightLeft\":"
              << inFlightLeft << ",\"waitedMs\":" << waitedMs << ",\"processesClosedMs\":" << closedMs << ",\"close\":" << closed
@@ -16306,9 +16314,9 @@ int run(Launch launch) {
       .exclusiveJoin(logPort.run())
       .exclusiveJoin(alarmSchedule.run())
       .exclusiveJoin(coworkerd::eventLoopTrace::runTimer(timer))
-      // A draining Server applies no further deployment change: the desired state's poll stops at the announcement.
+      // New calls have already stopped when the final shard checks run.
       .exclusiveJoin(desiredState->watchPackageOwner())
-      .exclusiveJoin(desiredState->run().exclusiveJoin(drain.started())
+      .exclusiveJoin(desiredState->run().exclusiveJoin(drain.catalogFinished())
           .then([]() -> kj::Promise<void> { return kj::NEVER_DONE; }))
       .exclusiveJoin(drain.signals(shutdown.addBranch(), *shutdownSignals, io.unixEventPort))
       .exclusiveJoin(drain.done().then([&exitCode](int code) { exitCode = code; }))

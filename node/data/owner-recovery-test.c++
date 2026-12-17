@@ -791,6 +791,12 @@ void rangeCredits(const kj::Directory& stack, const std::filesystem::path& path)
     auto free = first + (credited ? second : 0);
     expect(available(free) && !available(free + 1), "wrong remaining charge");
   }
+  reject([&] { OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NONE); });
+  expect(records.read(2).has_value(), "unproven namespace removal lost a record");
+  OwnerInventory::reclaimNamespace(path, root.object.namespaceId, DeletionBasis::NAMESPACE);
+  auto closed = journal.read();
+  expect(closed.deletion == DeletionBasis::NAMESPACE && closed.settled == 2 &&
+      !records.read(1) && !records.read(2), "deleted namespace retained owner debt");
 }
 
 void inventory(const kj::Directory& stack, const std::filesystem::path& path) {

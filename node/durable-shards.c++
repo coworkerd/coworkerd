@@ -892,9 +892,21 @@ kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMo
     co_return result;
   }
   if (routes) {
-    // No 0.6 release marker proves a term handover. Only a settled
-    // departure can publish a release for a registered owner.
-    result.shards = result.failed = static_cast<uint32_t>(held.size());
+    result.shards = static_cast<uint32_t>(held.size());
+    auto remaining = deadlineMonotonicMs - monotonicTimeMs();
+    if (remaining > 0) {
+      try {
+        co_await timer.timeoutAfter(int64_t(remaining * 1000) * kj::MICROSECONDS,
+            routes->maintain(deadlineMonotonicMs, result));
+      } catch (const kj::Exception& e) {
+        KJ_LOG(WARNING, "registered shard departure incomplete", e);
+      }
+    }
+    result.failed = result.shards - result.written;
+    releases += result.written;
+    releaseFailures += result.failed;
+    dropAll("maintenance");
+    result.elapsedMs = monotonicMs(timer) - started;
     result.atUnixMs = realClockUnixMs();
     lastRelease = result.json();
     co_return result;

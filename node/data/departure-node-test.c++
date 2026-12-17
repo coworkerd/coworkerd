@@ -152,15 +152,15 @@ struct Fixture {
   std::function<kj::Promise<void>(TermRecord)> writerGrant;
   bool publicationStarted = false;
 
-  DepartureWork work() {
+  DepartureWork work(bool permanent = true) {
     return {
       .stopOwners = [this] { ownersStopped = true; },
       .stopConfirming = [this](const TermRecord& term) {
         KJ_REQUIRE(ownersStopped && term == open);
         confirmedStopped = true;
       },
-      .settleAndFreeze = [this]() -> kj::Promise<DepartureWork::Inventory> {
-        KJ_REQUIRE(ownersStopped && partnerClosed && partnerSettled);
+      .settleAndFreeze = [this, permanent]() -> kj::Promise<DepartureWork::Inventory> {
+        KJ_REQUIRE(ownersStopped && partnerClosed == permanent && partnerSettled == permanent);
         inventoryTaken = true;
         DepartureWork::Inventory state;
         if (includeOwned) state.owned.push_back(open);
@@ -182,8 +182,8 @@ struct Fixture {
       },
       .active = [](std::string) -> kj::Promise<bool> { return true; },
       .reclaim = [](std::string) -> kj::Promise<void> { KJ_UNREACHABLE; },
-      .handover = [this](TermRecord term) -> kj::Promise<Handover> {
-        KJ_REQUIRE(term == open && partnerDrained && confirmedStopped);
+      .handover = [this, permanent](TermRecord term) -> kj::Promise<Handover> {
+        KJ_REQUIRE(term == open && partnerDrained == permanent && confirmedStopped);
         return Handover{1, [](TermRecord term, size_t offset) -> kj::Promise<std::optional<Handover::Page>> {
           KJ_REQUIRE(term == open && offset == 0);
           return std::optional{Handover::Page{1, {{db, {WRITE_GENERATION, open.number}, 1}}}};
@@ -357,6 +357,24 @@ void writerFence(Fence fence) {
   }
 }
 
+void maintenance() {
+  Fixture f;
+  auto disk = f.scratch.load();
+  VoluntaryDepartureController local(self.nodeId, *disk);
+  f.wait(local.recover());
+  DepartureSession session(f.objects, FORMAT, local, *f.retirement);
+  f.writerGrant = [&](TermRecord term) { return session.authorizePublication(std::move(term)); };
+  auto work = f.work(false);
+  bool released = false;
+  work.released = [&](const TermRecord& term) {
+    KJ_REQUIRE(term == open && f.bucket.files.contains(logKey) && f.bucket.files.contains(releaseKey));
+    released = true;
+  };
+  f.wait(session.run({self, StopReason::MAINTENANCE, {}, {}, {}}, f.authority, std::move(work)));
+  KJ_REQUIRE(released && local.mayOpenOrOwnShard() && local.mayAcceptPartnerAppend() &&
+      !f.bucket.files.contains(retirementKey), "ordinary drain retired the member");
+}
+
 void changePlan() {
   Fixture f;
   auto disk = f.scratch.load();
@@ -447,6 +465,7 @@ int main(int argc, char** argv) try {
   KJ_REQUIRE(argc == 2);
   std::string_view selected = argv[1];
   if (selected == "publication") publication();
+  else if (selected == "maintenance") maintenance();
   else if (selected == "change-plan") changePlan();
   else if (selected == "retained-inventory") retainedInventory();
   else if (selected == "self-retirement") selfRetirement();

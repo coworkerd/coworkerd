@@ -742,6 +742,18 @@ kj::Promise<data::DepartureInventory> DurableLog::departureInventory(data::Sessi
   });
 }
 
+kj::Promise<void> DurableLog::reclaimOwners(data::SessionStart start, std::string id, data::DeletionBasis basis) {
+  KJ_REQUIRE(start.current() && start.local.nodeId == settings.nodeId && start.local.nodeEpoch == nodeEpoch &&
+      registeredAt(nodeEpoch) && lease && enabled() && !stopped && logWorker, "inactive departure");
+  return logWorker->submit([start = std::move(start), lease = lease, stack = settings.stackDirectory,
+      id = std::move(id), basis] {
+    KJ_REQUIRE(start.current() && lease->judge(start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
+        "expired namespace reclamation");
+    data::OwnerInventory::reclaimNamespace(stack, id, basis);
+    return true;
+  }).ignoreResult();
+}
+
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLog::stageDatabase(
     std::shared_ptr<const data::ReplayJob> job,
     std::shared_ptr<const data::WriterOpening> publisher) {

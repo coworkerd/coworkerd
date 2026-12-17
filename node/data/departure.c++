@@ -474,6 +474,7 @@ kj::Promise<bool> NodeDeparture::releaseVerified(Release release, bool previous)
   auto response = co_await objects.get(name);
   requireStorage(response.status == 200 && response.bytes == body, "unconfirmed departure release");
   KJ_REQUIRE(authority.live(), "expired departure release reply");
+  if (work.released) work.released(term);
   co_return true;
 }
 

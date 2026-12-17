@@ -542,6 +542,29 @@ kj::Promise<data::DepartureInventory> DurableLogPort::departureInventory(data::M
   co_return std::move(reply);
 }
 
+kj::Promise<void> DurableLogPort::reclaimOwners(data::Member local, std::string id) {
+  auto& control = *dataControl;
+  auto& reader = control.dispatch.checkedReader();
+  data::SessionStart start{control.peers.bucket(), local, control.peers.ticket(local)};
+  auto current = [&] {
+    return control.peers.owns(start) && control.peers.ready(local) && !control.departure.expired() &&
+        !control.retirements.seen(local.nodeId) && control.revocations->isNamespaceDeleted(id);
+  };
+  KJ_REQUIRE(current(), "live namespace at departure");
+  co_await control.peers.check(local);
+  auto record = co_await reader.registration(id);
+  if (record) {
+    KJ_REQUIRE(record->namespaceId == id && co_await reader.deleted(id), "unconfirmed namespace deletion");
+  }
+  KJ_REQUIRE(current(), "expired namespace reader");
+  auto basis = record ? data::DeletionBasis::NAMESPACE : data::DeletionBasis::REGISTRATION_GONE;
+  co_await end.ask<void>(shared.toLog, [](LogSide& side, data::SessionStart start,
+      std::string id, data::DeletionBasis basis) {
+    return side.log.reclaimOwners(std::move(start), std::move(id), basis);
+  }, start, id, basis);
+  KJ_REQUIRE(current(), "expired owner reclamation");
+}
+
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLogPort::stageDatabase(
     std::shared_ptr<const data::ReplayJob> job) {
   KJ_REQUIRE(bool(dataControl) && job && job->current() && dataControl->peers.ready(job->owner));

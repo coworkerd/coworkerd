@@ -138,6 +138,7 @@ public:
     std::string json() const;
   };
   kj::Promise<Released> releaseAll(double deadlineMonotonicMs);
+  bool registeredOwners() const { return bool(routes); }
 
   // What this node knows of a shard's current epoch -- from what it holds, its cache or the hint it last read, never
   // a read of its own; 0 when it knows nothing.
@@ -188,6 +189,7 @@ private:
     virtual uint64_t current(const Key&) const = 0;
     virtual void fence(const Key&, uint64_t through) = 0;
     virtual void drop() = 0;
+    virtual kj::Promise<void> maintain(double deadline, Released&) = 0;
     virtual void membersChanged() = 0;
     virtual void monitor(const Key&, std::unique_ptr<data::NodeGrant>, const data::TermRecord&) = 0;
     virtual void pendingWrite(const data::Shard&, uint64_t term) = 0;

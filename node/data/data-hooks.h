@@ -31,6 +31,8 @@ struct OpenedShard;
 struct DataState;
 struct RouteInputs;
 struct WriterOpening;
+class DepartureSession;
+struct DepartureInventory;
 struct TermRecord;
 struct OwnerInventory;
 class NodeUploadBudget;
@@ -98,6 +100,11 @@ struct NodeControl {
   std::set<std::string> missingPeers(const Member& local, const MemberTable&) const;
   void fenceOpening(const Shard&, uint64_t through);
   std::map<std::pair<std::string, uint32_t>, std::shared_ptr<OpenedShard>> openings = {};
+  std::weak_ptr<DepartureSession> departure = {};
+  void stopOwners();
+  void stopConfirming(const TermRecord&);
+  kj::Promise<DepartureInventory> freezeOwners(Member);
+  kj::Promise<void> authorizeDeparture(const std::shared_ptr<const WriterOpening>&);
 };
 
 void bindDataHooks(DurableShards&, DurableLogPort&, AlarmSchedule&, DataHooks);
