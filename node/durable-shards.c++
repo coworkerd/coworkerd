@@ -361,6 +361,10 @@ kj::Promise<ShardRoute> DurableShards::route(std::string namespaceId, uint32_t s
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     if (membership.selfExpired || membership.identityTaken)
       co_return ShardRoute::refuse(503, "DO_OWNER_EXPIRED", "this node's membership expired: it holds no shard until it registers again");
+    if (!settings.processes) {
+      KJ_REQUIRE(bool(readOnly), "no read-only shard resolver");
+      co_return co_await readOnly(data::Shard{namespaceId, shard});
+    }
     if (auto found = held.find(key); found != held.end()) {
       if (draining()) co_return ShardRoute::refuse(503, "DO_OWNER_DRAINING", "this node, the shard's owner, is draining");
       ShardRoute route;
@@ -422,6 +426,7 @@ kj::Promise<ShardRoute> DurableShards::route(std::string namespaceId, uint32_t s
 
 kj::Promise<ShardRoute> DurableShards::background(std::string namespaceId, uint32_t shard, uint32_t waitedMs) {
   if (routes) co_return co_await registeredRoute({namespaceId, shard}, {});
+  if (!settings.processes) co_return co_await route(std::move(namespaceId), shard);
   try {
     if (auto atomic = co_await waitForAtomic(); atomic.kind == ShardRoute::Kind::REFUSE) co_return atomic;
     if (membership.selfExpired || membership.identityTaken)
@@ -487,6 +492,9 @@ kj::Promise<ShardRoute> DurableShards::accept(std::string namespaceId, uint32_t 
 }
 
 kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespaceId, uint32_t shard, bool viaHint, bool repairHint) {
+  // Bare hosting fixtures exercise the old channel without binding
+  // registered routes. Never let a forwarding-only node enter it.
+  KJ_REQUIRE(settings.processes && !routes, "legacy lookup outside an unbound host");
   Latest latest;
   std::optional<Hint> hint;
   if (viaHint) {
@@ -781,7 +789,7 @@ void DurableShards::refusedBy(const std::string& namespaceId, uint32_t shard, co
 
 void DurableShards::restartForwardAccepted(const std::string& namespaceId, uint32_t shard,
     const std::string& nodeId, uint64_t nodeEpoch) {
-  if (routes) return;
+  if (routes || !settings.processes) return;
   if (!refreshingRestarts.insert({namespaceId, shard}).second) return;
   tasks.add(refreshRestartForward(namespaceId, shard, nodeId, nodeEpoch).catch_([](kj::Exception&&) {}));
 }
