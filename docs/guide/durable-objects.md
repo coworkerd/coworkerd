@@ -382,24 +382,28 @@ that pause. A partial increase can leave the shard below the default.
 ### Inspect a shard without opening its databases
 
 Read the [node management endpoint](install.md) `GET /__coworkerd/state` with the management
-token. To inspect a saved response, run this from the repository root with Node.js.
-Both filters are optional. Use the full namespace ID from `cowctl do list --json` or
-`cowctl d1 list --json`.
+token and look at its `durableLog.data`. With the package, print that part (the node's
+ingress port, 8930 by default; 18080 for compose's `node-1`):
 
 ```bash
-node node/data/inspect-state.mjs < state.json
-node node/data/inspect-state.mjs --namespace "$NAMESPACE_ID" --shard 3 < state.json
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8930/__coworkerd/state \
+  | python3 -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["durableLog"]["data"], indent=1))'
 ```
 
-The tool reads just that node's `durableLog.data`. Check the owner for missing copies and
-the successor for waits. Repeat on other nodes if ownership has changed. No rows means
+Every entry names its `namespaceId` and `shard`. Find yours with the full namespace ID from
+`cowctl do list --json` or `cowctl d1 list --json`. In a source checkout of the repository,
+`node node/data/inspect-state.mjs [--namespace ID] [--shard N] < state.json` prints one line
+per entry for a saved response, with both filters optional. The package does not include it.
+
+This reads just that node's `durableLog.data`. Check the owner for missing copies and
+the successor for waits. Repeat on other nodes if ownership has changed. Empty lists mean
 no matching conditions were reported in this sample. It says nothing about other nodes.
 
 | Field | How to read it |
 | --- | --- |
-| `shortfalls` | Each row covers every database on that namespace and shard, even a cold facet. `partners 0/2 default` means the open term recorded zero partners and current membership calls for two. `local flush alone yes` means the term still allows confirmation without a partner, subject to the ordinary write checks. |
-| `pending` | Counts local databases with commits awaiting confirmation in that exact generation and open term. A reservation alone does not count. Bytes held after shrink are the excess still protected for recovery, separate from log upload debt. An unavailable sample appears as `null`. |
-| `waiting` | Compare the candidate and last open terms, answers received and required, and missing holders. Restore contact with the holders and check their uploads. Once enough answers arrive the candidate can still be waiting for OPEN. |
+| `shortfalls` | Each entry covers every database on that namespace and shard, even a cold facet. `recordedPartners` 0 and `defaultPartners` 2 (`partners 0/2 default` in the source checkout's script) mean the open term recorded zero partners and current membership calls for two. `localFlushAlone` true means the term still allows confirmation without a partner, subject to the ordinary write checks. `blocker` names what holds the change. |
+| `pending` | `databases` counts local databases with commits awaiting confirmation in that exact `generation` and `openTerm`. A reservation alone does not count. `heldBytes`, the bytes held after shrink, are the excess still protected for recovery, separate from log upload debt. An unavailable sample appears as `null`. |
+| `waiting` | Compare the candidate and last open terms (`candidateTerm`, `lastOpenTerm`), answers received and required (`receivedAnswers`, `requiredAnswers`), and missing holders (`missingPartners`). Restore contact with the holders and check their uploads. Once enough answers arrive the candidate can still be waiting for OPEN. |
 
 The blocker describes the partner change. Check peer reachability and the latest complete
 membership read if a selection needs revalidation. A stopped term can need a fresh partner
