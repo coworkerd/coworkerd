@@ -1,7 +1,7 @@
 #include "json.h"
 #include "object-store.h"
 #include "object-state.h"
-#include "state/keys.h"
+#include "state/fresh-bucket.h"
 #include "storage-format-probe.h"
 #include "support.h"
 #include "tenancy.h"
@@ -16,6 +16,31 @@
 #include <unistd.h>
 
 namespace coworkerd {
+namespace {
+// The storage check runs before init and on existing clusters. Only
+// the deploy identity can inspect the entire cluster prefix. A fresh
+// probe never adopts a marker that appeared while it ran.
+void checkProbeBucket(ObjectStore& store, kj::WaitScope& wait, const std::optional<state::Bucket>& expected) {
+  if (expected) {
+    state::integration::SetupStore markers(store);
+    auto error = state::checkBucket(markers, state::integration::FORMAT, expected, state::Access::READ,
+        {"storage-check", expected->clusterId, {}, state::MemberFeatures::TOOL}).wait(wait);
+    KJ_REQUIRE(!error, "missing, changed or incompatible storage check bucket");
+    return;
+  }
+  for (auto prefix: {state::clusterPrefix(), std::string("do/")}) {
+    ListingProgress progress;
+    std::string token;
+    do {
+      auto page = store.listPage(prefix, 1, std::move(token)).wait(wait);
+      progress.advance(page.nextToken);
+      KJ_REQUIRE(page.objects.empty() && page.commonPrefixes.empty(), "unmarked storage check bucket is not fresh");
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+  }
+}
+}  // namespace
+
 // `coworkerd check storage ENDPOINT BUCKET`: the object store's
 // self-check -- the bucket and a signed write with the deploy identity, signed reads with the read identity
 // (COWORKERD_READ_ACCESS_KEY, COWORKERD_READ_SECRET_KEY), and unsigned requests refused. Then what the membership on
@@ -83,6 +108,9 @@ int runStorageCheck(int argc, char** argv) {
     };
     auto bucket = execute(kj::HttpMethod::PUT, "", "", true);
     KJ_REQUIRE(bucket.status == 200 || bucket.status == 409, "bucket creation failed");
+    state::integration::SetupStore markers(store);
+    const auto expected = markers.read().wait(io.waitScope);
+    checkProbeBucket(store, io.waitScope, expected);
     KJ_REQUIRE(execute(kj::HttpMethod::PUT, key, bytes, true).status == 200, "signed PUT failed");
     auto get = execute(kj::HttpMethod::GET, key, "", true);
     KJ_REQUIRE(get.status == 200 && get.bytes == bytes, "signed GET failed");
@@ -188,6 +216,7 @@ int runStorageCheck(int argc, char** argv) {
           prefix + "format/", formatChecks);
       dataFormatOk = dataFormat.ends_with(",\"ok\":true}");
     }
+    checkProbeBucket(store, io.waitScope, expected);
     const bool sequential = first.created && !second.created && kept.bytes == "first\n";
     const bool clockOk = clock.readable && !clock.exceeds;
     const bool listingOk = listing.dateUnixMs > 0 && lastModified;

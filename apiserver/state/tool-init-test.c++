@@ -82,7 +82,7 @@ void interrupted(const Path& path, kj::WaitScope& wait) {
   for (int fault: {0, 1, 2, 3}) {
     o.data = before;
     if (fault == 0) o.data[marker] = encodeBucket(newBucket(integration::FORMAT));
-    if (fault == 1) o.data[marker] = encodeBucket({1, original.clusterId});
+    if (fault == 1) o.data[marker] = encodeBucket({0x70000001, original.clusterId});
     if (fault == 2) o.data[key(Marker::LEGACY_ROOT)] = "obsolete";
     if (fault == 3) o.data[key(FeatureKey{"extra"})] =
         encodeFeature({"extra", Feature::MAY_IGNORE, integration::FORMAT});
@@ -141,7 +141,7 @@ void refuse(const Path& path, kj::WaitScope& wait) {
   }
   auto bytes = encodeBucket(newBucket(integration::FORMAT));
   for (auto bad: {std::string(), bytes, bytes + "\npending", bytes + "\nunknown\n",
-      encodeBucket(newBucket(1)) + "\n"}) {
+      encodeBucket(newBucket(0x70000001)) + "\n", encodeBucket(newBucket(integration::FORMAT + 1)) + "\n"}) {
     std::ofstream(path) << bad;
     check(kj::runCatchingExceptions([&] { SetupProposal invalid(path, recovery); }) != kj::none &&
         contents(path) == bad, "replaced a malformed setup file");

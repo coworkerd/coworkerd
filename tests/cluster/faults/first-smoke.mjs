@@ -92,6 +92,9 @@ function checkScope(events, keyId) {
   const credential = keys.credential(keyId);
   const marker = events.filter(e => e.method === 'PUT' && e.key === keys.marker);
   assert.equal(marker.length, 1, 'expected a single fresh marker');
+  assert.equal(marker[0].sharedMarker, true, 'unexpected bucket format or cluster id');
+  assert.ok(!events.some(e => e.method === 'PUT' && ['cluster/format/1', 'cluster/format/do-root-1'].includes(e.key)),
+    'legacy marker write');
   for (const { client, method, key } of events) {
     if (client !== 'api' && client !== 'node') continue;
     const access = `${client} ${method} ${key}`;

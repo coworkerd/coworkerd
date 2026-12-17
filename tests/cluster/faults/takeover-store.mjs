@@ -17,7 +17,7 @@ async function snapshot() {
   }
   const marker = JSON.parse(await read('cluster/bucket'), (key, value, token) =>
     key === 'format' ? token.source : value);
-  assert.equal(marker.format, '1879048193', 'expected a disposable integration bucket');
+  assert.equal(marker.format, '1', 'expected the shared 0.7 bucket format');
   const { keys, truncated } = parseListing(await read('', { prefix: 'do/', 'list-type': '2' }));
   assert.ok(!truncated, 'two roots exceeded a page');
   const entries = [];

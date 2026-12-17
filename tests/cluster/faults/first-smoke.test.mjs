@@ -48,7 +48,7 @@ test('the relay preserves the signed target and records attempted reads, includi
     { client: 'node', method: 'LIST', key: 'tenants/other/', status: 200, start: 1, end: 2 },
     { client: 'node', method: 'HEAD', key: 'tenant-ids/other.deleted', status: 404, start: 3, end: 4 },
     { client: 'node', method: 'PUT', key: 'cluster/bucket', status: 200, start: 5, end: 6,
-      conditional: false, digest: hash('private body') },
+      conditional: false, sharedMarker: false, digest: hash('private body') },
     { client: 'node', method: 'GET', key: 'tenants/other/../smoke/current', status: 200, start: 7, end: 8,
       digest: hash('private result') },
   ]);
@@ -228,7 +228,7 @@ async function exercise(t, fault) {
     await read(keys.manifest(revision));
     await confirm(read, revision);
   }
-  await create(init, keys.marker, JSON.stringify({ format: 0x70000001, clusterId: 'a'.repeat(32) }));
+  await create(init, keys.marker, JSON.stringify({ format: 1, clusterId: 'a'.repeat(32) }));
   await create(init, keys.system, registration('default'));
   await create(init, keys.manifest('1', 'default'), manifest('1', 'default'));
   const port = await listen(t, createServer(async (req, res) => {
@@ -430,6 +430,10 @@ test('the cold trace requires all reads inside the first ingress request and its
     assert.throws(() => check(extra('nodes/node-1/' + kind + '/other/2026-12-16T03')), /unrelated tenant usage/);
   }
   assert.throws(() => check(extra(keys.marker, 'PUT', 'init')), /single fresh marker/);
+  assert.throws(() => check(events.map(e => e.sharedMarker ? { ...e, sharedMarker: false } : e)), /bucket format/);
+  for (const key of ['cluster/format/1', 'cluster/format/do-root-1']) {
+    assert.throws(() => check(extra(key, 'PUT', 'init')), /legacy marker write/);
+  }
 });
 
 test('registration, authentication, trial and publication must complete in order before the upload reply', async t => {

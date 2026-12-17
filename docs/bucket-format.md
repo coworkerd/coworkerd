@@ -116,8 +116,8 @@ Four kinds of objects are not below a tenant's directory:
 - Tenant-id registrations: they outlive the tenant, which is what keeps the id from being used again.
 
 Product reads and writes build and parse names in one module (`common/state/keys`).
-Until the format number of 0.7.0 is stamped, names may still change there, for example
-if the fill test shows that a flat directory with millions of entries needs a fan-out level.
+The names in this document and the [database layout](durable-data-format.md#2-layout)
+are fixed for bucket format 1. Section 11 governs later additions.
 
 The isolated fill benchmark may build names itself. For each pull request
 that changes code, the [requested CI run](../CONTRIBUTING.md#asking-for-the-hosted-run)
@@ -1201,7 +1201,10 @@ is active. A delayed create after deletion grants no access. Section 6.3 covers 
 - Reserved for later features, both must-understand: a namespace's registration naming another bucket for its
   data, and a jurisdiction.
 
-Both objects are JSON. The marker and every feature use the same format number.
+Both objects are JSON. Coworkerd 0.7.0 uses **format 1** for the shared marker
+and every feature. The old key `cluster/format/1` belongs to a different layout.
+Discard provisional buckets (format `1879048193`) and their setup files and node
+directories before creating a fresh cluster. Never edit the marker in place.
 
 | Object | Field | Value |
 | --- | --- | --- |

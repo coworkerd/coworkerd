@@ -10,9 +10,9 @@
 
 namespace coworkerd::state::integration {
 
-// Only for disposable integration buckets. Discard them before replacing
-// this value in setup and both readers together. Never upgrade one in place.
-inline constexpr uint64_t FORMAT = 0x70000001;
+// The first shared marker covers tenant state and Durable Object data.
+// Never replace a legacy or provisional marker in place.
+inline constexpr uint64_t FORMAT = 1;
 
 // Draw newBucket(FORMAT) once per empty bucket. Keep the id outside the
 // store and pass it in MemberFeatures::clusterId to setup and every check.

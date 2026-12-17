@@ -77,6 +77,13 @@ function digest(stream, event) {
 
 function observeWrite(stream, event) {
   digest(stream, event);
+  if (event.key === keys.marker) {
+    // Check the setup writer's canonical bytes without recording the cluster id.
+    inspect(stream, bytes => {
+      event.sharedMarker = /^\{"format":1,"clusterId":"[0-9a-f]{32}"\}$/.test(bytes.toString());
+    });
+    return;
+  }
   if (event.key !== keys.current && !event.key.startsWith(keys.changes)) return;
   inspect(stream, bytes => {
     const value = decoded(bytes);

@@ -7,7 +7,7 @@ import { checkBucket, checkReads } from './takeover-publish.mjs';
 const order = ['a', 'b', 'c'];
 const owner = { nodeId: 'a', epoch: '7' };
 const successor = { nodeId: 'b', epoch: '9' };
-const format = 1879048193;
+const format = 1;
 const bytes = readFileSync(new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx', import.meta.url));
 const hash = data => createHash('sha256').update(data).digest('hex');
 
@@ -68,7 +68,7 @@ test('both tenant histories require matching records, publication and a later bu
   for (const change of [
     s => { s.after.entries[12].body = s.after.entries[11].body; },
     s => { s.after.entries[11].body = s.after.entries[11].body.replace('"7"', '"8"'); },
-    s => { s.after.entries[11].body = s.after.entries[11].body.replace('1879048193', '1879048193.000001'); },
+    s => { s.after.entries[11].body = s.after.entries[11].body.replace('"format":1', '"format":1.00000000000000001'); },
     s => { s.after.entries[15].body = '{}'; s.after.traffic.events[5].digest = hash('{}'); },
     s => { s.parsed[14].parsed.previousCut = null; },
     s => { s.parsed[16].parsed.commit = '1'; },

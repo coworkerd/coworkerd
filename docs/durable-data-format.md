@@ -1,6 +1,8 @@
 # Durable Object data in the bucket: the 0.7 format
 
-**Status: design.** This is the format that 0.7 freezes. It is implemented in parts under the 0.7 tracking issue; until the cut-over merges, the product writes the 0.6 layout. A 0.7 node does not read 0.6 data: 0.7 starts on a new bucket, and this is the last time the format changes that way. After 0.7, changes follow section 9.
+**Status: 0.7.0.** [Bucket format 1](bucket-format.md#11-the-marker-the-cluster-id-features)
+covers both desired state and Durable Object data. Start with a fresh bucket.
+A 0.7 node refuses 0.6 and provisional buckets. Later changes follow section 9.
 
 It covers the data of Durable Objects (and of everything built on them, D1 included) below `do/<namespace>/`, and the ownership files that data depends on. The desired state (tenants, deployments, code), the bucket's own marker and the feature registry are in [bucket-format.md](bucket-format.md).
 

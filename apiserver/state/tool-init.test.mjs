@@ -207,6 +207,8 @@ test('settle competing proposals before control admission and serve only the sco
   const lose = () => init('--setup-file', competing);
   await assert.rejects(lose(), reserved);
   const proposal = JSON.parse(delayed);
+  assert.equal(proposal.format, 1);
+  assert.match(proposal.clusterId, /^[a-f0-9]{32}$/);
   assert.deepEqual(objects.get(marker), delayed);
   const other = JSON.parse(await readFile(competing, 'utf8'));
   assert.equal(other.format, proposal.format);
@@ -294,6 +296,7 @@ test('settle competing proposals before control admission and serve only the sco
     ['cluster/format/1', Buffer.alloc(0)],
     ['cluster/format/do-root-1', Buffer.alloc(0)],
     ['cluster/features/future', json({ format: proposal.format, name: 'future', kind: 'must-understand' })],
+    [marker, json({ ...proposal, format: 0x70000001 })], // Disposable integration buckets.
     [marker, json({ ...proposal, format: proposal.format + 1 })],
     [marker, undefined],
   ]) {
