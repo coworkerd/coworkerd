@@ -25,6 +25,34 @@ const nodes = ['node-1', 'node-2', 'node-3'];
 
 beforeEach(t => { t.mock.method(console, 'log', () => {}); });
 
+test('forwarding loops ignore only tasks that exited during enumeration', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'task-names-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cluster = new Cluster(dir);
+  cluster.state = async () => ({ server: { pid: 7 } });
+  cluster.compose = async args => {
+    assert.deepEqual(args.slice(0, 3), ['exec', '-T', 'node-1']);
+    assert.equal(args.at(-2), '/proc/7/task');
+    const result = spawnSync(args[3], [...args.slice(4, -2), dir, args.at(-1)], { encoding: 'utf8' });
+    if (result.status !== 0) throw new Error('task scan failed');
+    return result.stdout;
+  };
+  for (const [tid, name] of [[7, 'coworkerd'], [12, 'cow-ingress-0'], [14, 'cow-ingress-1']]) {
+    mkdirSync(join(dir, String(tid)));
+    writeFileSync(join(dir, String(tid), 'comm'), name + '\n');
+  }
+  // A listed name whose target is already gone at open time.
+  symlinkSync('gone', join(dir, '13'));
+  assert.equal(await cluster.forwardingLoopCount('node-1'), 2);
+  rmSync(join(dir, '12', 'comm'));
+  await assert.rejects(cluster.forwardingLoopCount('node-1'), /task scan failed/);
+  rmSync(join(dir, '12'), { recursive: true });
+  writeFileSync(join(dir, '14', 'comm'), 'cow-ingress-worker\n');
+  assert.equal(await cluster.forwardingLoopCount('node-1'), 0);
+  rmSync(join(dir, '7'), { recursive: true });
+  await assert.rejects(cluster.forwardingLoopCount('node-1'), /task scan failed/);
+});
+
 test('direct trial proposes the selected version against one exact tenant revision', async t => {
   const revision = '9007199254740993';
   const definitionHash = 'a'.repeat(64);
