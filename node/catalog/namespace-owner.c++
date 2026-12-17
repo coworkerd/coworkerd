@@ -314,14 +314,14 @@ kj::Promise<bool> NamespaceDispatch::createTerm(data::Shard shard, std::string t
       noticeDeletion(shard.namespaceId);
       co_return false;
     }
-    if (!tenants.isCurrent(owner->tenant)) co_return false;
+    if (!co_await current(*owner) || revocations.isNamespaceDeleted(shard.namespaceId)) co_return false;
     co_return co_await create();
   };
   if (!(co_await state::createNamespaceTerm(reader, shard.namespaceId, tenantId, attempt))) co_return false;
   auto after = co_await select(shard.namespaceId, true);
   auto confirmed = std::get_if<NamespaceOwner>(&after);
   co_return confirmed && confirmed->registration == owner->registration && confirmed->owns(shard) &&
-      !revocations.isNamespaceDeleted(shard.namespaceId) && tenants.isCurrent(confirmed->tenant);
+      co_await current(*confirmed) && !revocations.isNamespaceDeleted(shard.namespaceId);
 }
 
 kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term term,
@@ -332,12 +332,14 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
   auto result = co_await select(shard.namespaceId, true);
   auto owner = std::get_if<NamespaceOwner>(&result);
   if (!owner) co_return result;
+  // A periodic refresh can replace or withdraw the selected view during
+  // the final registration GET, even without another dispatch lookup.
+  if (!co_await current(*owner)) co_return LookupError::STORAGE_UNAVAILABLE;
   if (!entry.available || entry.revision != owner->tenant->manifest.revision ||
       entry.computation != owner->tenant->manifest.computation) co_return LookupError::STORAGE_UNAVAILABLE;
   if (!term.generation || !term.number || !owner->owns(shard) || !eligible || !eligible() ||
       revocations.isRevoked(shard, term)) co_return LookupError::NOT_FOUND;
-  // A periodic refresh can replace or withdraw the selected view during
-  // the final registration GET, even without another dispatch lookup.
+  // No turn has passed since current(). Pin exactly the resident view.
   if (!tenants.isCurrent(owner->tenant)) co_return LookupError::STORAGE_UNAVAILABLE;
   if (entry.terms.empty()) {
     try {
@@ -351,6 +353,27 @@ kj::Promise<OwnerLookup> NamespaceDispatch::adopt(data::Shard shard, data::Term 
   if (slot != slots.end() && slot->second > term) co_return LookupError::NOT_FOUND;
   slots.insert_or_assign(shard.number, term);
   co_return result;
+}
+
+kj::Promise<bool> NamespaceDispatch::current(NamespaceOwner& owner) {
+  if (tenants.isCurrent(owner.tenant)) co_return true;
+  if (!owner.tenant) co_return false;
+  Lookup loaded = LookupError::STORAGE_UNAVAILABLE;
+  try {
+    loaded = co_await tenants.byId(owner.registration.tenantId);
+  } catch (const kj::Exception&) {
+    co_return false;
+  }
+  auto tenant = std::get_if<Tenant>(&loaded);
+  if (!tenant || !tenants.isCurrent(*tenant)) co_return false;
+  auto fresh = binding(owner.registration, *tenant);
+  auto resident = std::get_if<NamespaceOwner>(&fresh);
+  const auto &before = owner.tenant->manifest, &after = (*tenant)->manifest;
+  if (!resident || resident->worker != owner.worker || resident->classOrDatabase != owner.classOrDatabase ||
+      resident->version != owner.version || after.revision != before.revision ||
+      after.computation != before.computation) co_return false;
+  owner.tenant = std::move(resident->tenant);
+  co_return true;
 }
 
 void NamespaceDispatch::release(const data::Shard& shard, data::Term term) {

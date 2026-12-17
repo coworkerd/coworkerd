@@ -46,8 +46,8 @@ public:
     KJ_REQUIRE(bool(node) && node->uploads && node->peers.ready(local) && eligible(), "inactive shard registration");
     auto result = co_await node->dispatch.resolve(shard.namespaceId);
     auto owner = std::get_if<catalog::NamespaceOwner>(&result);
-    KJ_REQUIRE(owner && owner->owns(shard) && node->tenants.isCurrent(owner->tenant) &&
-        !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
+    bool current = owner && owner->owns(shard) && co_await node->dispatch.current(*owner);
+    KJ_REQUIRE(current && !node->retirements.seen(local.nodeId) && node->peers.ready(local) && eligible(),
         "no current tenant for this shard");
     co_return std::unique_ptr<NodeGrant>(new NodeGrant(std::move(node), std::move(shard),
         std::move(local), objects, std::move(eligible), std::move(owner->registration)));
@@ -99,7 +99,7 @@ public:
       auto result = co_await node->dispatch.resolve(shard.namespaceId);
       auto owner = std::get_if<catalog::NamespaceOwner>(&result);
       co_return owner && owner->registration == record && owner->owns(shard) &&
-          node->tenants.isCurrent(owner->tenant) && live();
+          co_await node->dispatch.current(*owner) && live();
     };
     checks.grant = [this](TermChecks::Attempt attempt) {
       if (restore) return restore->create(std::move(attempt));
