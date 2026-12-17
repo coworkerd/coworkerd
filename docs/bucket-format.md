@@ -70,6 +70,7 @@ members/control-plane-<id>                   control plane address and capabilit
 members/tool-<id>                            reserved for a participating tool
 
 members/...   nodes/<node id>/...             written by nodes (section 12)
+nodes/<node id>/durable-usage                 latest local Durable Object bytes by tenant (section 12)
 nodes/<node id>/usage-rows/<tenant id>/<hour>/<revision>   absolute counts for one node, tenant and UTC hour
 nodes/<node id>/usage-retention/<first retained hour>   create-only usage cutoff, ordered by UTC hour (section 12)
 do/<namespace id>/...                         object data and ownership (durable-data-format.md)
@@ -78,7 +79,7 @@ do/<namespace id>/...                         object data and ownership (durable
 A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
 order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
-Node epoch registrations, control plane and tool member records, and state summaries have no
+Node epoch registrations, control plane and tool member records, state summaries and durable usage estimates have no
 `format` field (section 12).
 The objects under `tenants/<tenant id>/modules/` are raw module or asset bytes, without a wrapper.
 Definitions and package directories are JSON. Verify the digest of the bytes as stored, then
@@ -1389,6 +1390,23 @@ restarts. Remove each expired mark by its own key before collecting
 the registration. A mark keeps the member in the shard election and
 gives it no authority to serve requests. See
 [durable data §6.4](durable-data-format.md).
+
+### Durable Object usage estimates
+
+Each node overwrites `nodes/<node id>/durable-usage` with a JSON object
+without a `format` field. Each publication replaces the entire estimate.
+
+| Field | Value |
+| --- | --- |
+| `nodeId` | Publishing node's id as a string, as in the key |
+| `atUnixMs` | Publication time in milliseconds since the Unix epoch, a JSON integer |
+| `tenants` | Object mapping tenant ids to positive unsigned 64-bit byte counts written as unpadded decimal strings. Omit zero counts. An empty estimate uses `{}`. |
+
+A node adds its current local counts to the last estimates read for
+other nodes, identified by the key. A failed read can leave an old
+estimate in use. The timestamp does not expire it. The resulting
+`durableObjectBytes` quota check can lag writes and deletions. Hourly
+usage rows are accounted for separately.
 
 ### Usage
 

@@ -581,6 +581,25 @@ In the return case in section 6.4, A sees 4 released while B is present
 and declines to compete for 5. A delayed report of the open for 4 cannot
 revive 4. Term 5 remains available.
 
+#### Owner hint
+
+The overwritable JSON object at `do/<namespace>/shards/<shard>/owner`
+has no `format` field. It can be absent or out of date.
+
+| Field | Value |
+| --- | --- |
+| `epoch` | Shard term number as a positive unsigned 64-bit decimal string without leading zeros |
+| `nodeId` | Owner's node id as a string |
+| `nodeEpoch` | Owner's membership epoch in the same encoding as `epoch` |
+| `released` | JSON boolean indicating whether the writer saw a release for this term |
+| `writtenAtUnixMs` | Time the hint was written in milliseconds since the Unix epoch, a JSON integer |
+
+A reader can use `epoch` to fetch the term. The term record decides
+who owns it. If the hint is missing, cannot be decoded or leads to
+no matching term, list the terms. Always decide takeover from the
+listing and the records it names. Neither `released` nor the time
+of the hint proves release or liveness.
+
 ### 6.2 Who takes over
 
 Every shard has a fixed order of nodes. The first is its initial owner. When the owner is lost or releases the shard, the first remaining member after it in that order starts takeover without waiting for a request. The walk wraps once and ends at the owner itself: a node that released the shard and is back, with a higher node epoch, as the only member takes its own released term, since a release needs no partner round (6.1). While another member is present, that member takes over. To select partners for a new term, start just after the new owner and wrap once, skipping the owner and ineligible nodes. A released owner still in the membership takes its normal place in that order if eligible. Retries and recovery use the list and confirmation count recorded in the term.
