@@ -828,6 +828,44 @@ void refreshDuringTerm(kj::WaitScope& wait) {
   }
 }
 
+// A periodic recheck installs a new view of the same revision. Taking a
+// first term across that replacement is not a namespace change.
+void unchangedRecheck(kj::WaitScope& wait) {
+  Fixture sample;
+  owner(sample.dispatch.adopt(shard, term, yes).wait(wait));
+  Fixture f;
+  f.reader.records.pauseAt = sample.reader.records.calls;
+  auto grant = f.dispatch.adopt(shard, term, yes);
+  check(!grant.poll(wait), "pause the grant's final registration read");
+  auto selected = f.catalog.current;
+  f.catalog.current = std::make_shared<LoadedTenant>(*selected);
+  f.reader.records.resume();
+  auto granted = owner(grant.wait(wait));
+  check(granted.tenant == f.catalog.current && f.catalog.pins == 1, "an unchanged recheck refused a grant");
+  check(f.dispatch.alarm(granted, shard, term, object, "blue"), "the grant must hold the resident view");
+  f.dispatch.release(shard, term);
+
+  Fixture measured;
+  unsigned beforeCreate = 0;
+  check(measured.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
+    beforeCreate = measured.reader.records.calls;
+    co_return true;
+  }).wait(wait), "measure the reads around a term creation");
+  for (bool before : {true, false}) {
+    Fixture t;
+    t.reader.records.pauseAt = before ? beforeCreate : measured.reader.records.calls;
+    bool created = false;
+    auto acquire = t.dispatch.createTerm(shard, "blue", [&]() -> kj::Promise<bool> {
+      created = true;
+      co_return true;
+    });
+    check(!acquire.poll(wait), "hold a registration reply on either side of create");
+    t.catalog.current = std::make_shared<LoadedTenant>(*t.catalog.current);
+    t.reader.records.resume();
+    check(acquire.wait(wait) && created, "an unchanged recheck refused a term creation");
+  }
+}
+
 void firstGrant(kj::WaitScope& wait) {
   for (bool deleting : {true, false}) {
     Fixture f;
@@ -1055,6 +1093,7 @@ int main() {
     catalogResidency(wait);
     refreshDuringGrant(wait);
     refreshDuringTerm(wait);
+    unchangedRecheck(wait);
     firstGrant(wait);
     finalCatalogNotice(wait);
     residentOutage(wait);
