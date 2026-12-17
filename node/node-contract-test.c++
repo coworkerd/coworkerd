@@ -19,9 +19,10 @@
 #include "ingress-routing.h"
 #include "selected-ingress.h"
 #include "desired-state.h"
+#include "catalog/package-assets.h"
 #include "package-io.h"
 #include "durable-root-guard.h"
-#include "tenant-manifest.h"
+#include "state/keys.h"
 #include "peer-liveness.h"
 #include "request-lease.h"
 #include "caller-lease.h"
@@ -37,7 +38,6 @@
 #include "placement-contract-test.h"
 #include "json.h"
 #include "process-culprit.h"
-#include "manifests.h"
 
 #include <algorithm>
 #include <array>
@@ -2776,10 +2776,9 @@ void ingressRoutingPublication() {
   };
   writeManifest("v1");
   auto io = kj::setupAsyncIo();
-  kj::HttpHeaderTable headers;
   DesiredStateConfig config;
   config.backend = "file";
-  auto deployment = newDesiredState(config, manifestPath, io.provider->getNetwork(), io.provider->getTimer(), headers);
+  auto deployment = newFileDesiredState(config, manifestPath);
   deployment->start().wait(io.waitScope);
   const auto child = workerFullId(DEFAULT_TENANT, "child");
 
@@ -2835,18 +2834,13 @@ void ingressRoutingPublication() {
       "a rejected reload must not change the publication");
 }
 
-void checkIncrementalIngressReader(DesiredState& deployment, TenantView& tenants, auto&& stage,
-    kj::WaitScope& waitScope, const std::string& host) {
+void checkIncrementalIngressReader(IngressRoutingPublication& publication, auto&& stage,
+    const std::string& host) {
   using Kind = DeploymentState::Selection::Kind;
   constexpr uint64_t lastRevision = 33;
   constexpr uint64_t failed = lastRevision + 1;
   const auto routeKey = host + "/app";
-  deployment.onTenants([&](const auto& records, uint64_t revision, bool known) {
-    tenants.update(records, revision, known);
-    return tenants.ingressView();
-  });
   stage(1, "alpha");
-  deployment.start().wait(waitScope);
 
   auto checkView = [&](const IngressRoutingView* view, uint64_t revision) {
     KJ_REQUIRE(view != nullptr, revision);
@@ -2863,9 +2857,9 @@ void checkIncrementalIngressReader(DesiredState& deployment, TenantView& tenants
   std::exception_ptr readerError;
   std::jthread reader([&](std::stop_token stop) {
     try {
-      auto anchor = deployment.ingressRoutingReader();
-      auto left = deployment.ingressRoutingReader();
-      auto right = deployment.ingressRoutingReader();
+      IngressRoutingPublication::Reader anchor(publication);
+      IngressRoutingPublication::Reader left(publication);
+      IngressRoutingPublication::Reader right(publication);
       const auto* initial = anchor.get();
       const auto* previous = left.get();
       KJ_REQUIRE(anchor.revision() == 1 && left.revision() == 1);
@@ -2910,142 +2904,96 @@ void checkIncrementalIngressReader(DesiredState& deployment, TenantView& tenants
   awaitReader(1);
   for (uint64_t revision = 2; revision <= lastRevision; ++revision) {
     stage(revision, revision % 2 == 1 ? "alpha" : "beta");
-    deployment.refresh().wait(waitScope);
-    KJ_REQUIRE(deployment.state().revision() == revision, revision);
-    const auto status = deployment.json(false);
-    capnp::MallocMessageBuilder message;
-    auto root = message.initRoot<json::Json>();
-    capnp::JsonCodec().decodeRaw(kj::StringPtr(status.c_str()), root);
-    const auto apply = json::field(root.asReader(), "apply");
-    const auto full = json::field(apply, "lastFull");
-    KJ_REQUIRE(full.isBoolean() && !full.getBoolean() && json::field(apply, "count").getNumber() == revision &&
-        json::field(apply, "lastRoutes").getNumber() > 0, "expected a real incremental routing apply", revision);
     awaitReader(revision);
   }
 }
 
+// Drive the publication directly from immutable deployment inputs. Each
+// revision changes only the ownership and routes that actually moved.
 void storeIngressRoutingPublication(bool incrementalReader) {
   using Kind = DeploymentState::Selection::Kind;
-  TempDir directory;
-  auto io = kj::setupAsyncIo();
-  auto& timer = io.provider->getTimer();
-  auto& network = io.provider->getNetwork();
-  kj::HttpHeaderTable headers;
-  DesiredStateConfig config;
-  config.backend = "objectStore";
-  config.cache.directory = directory / "cache";
-  config.secretsKeyFile = (directory / "secrets.json").string();
-  write(config.secretsKeyFile, SecretsKey::generateJson());
-  std::filesystem::permissions(config.secretsKeyFile, std::filesystem::perms::owner_read |
-      std::filesystem::perms::owner_write, std::filesystem::perm_options::replace);
-  config.objectStore.backend = "directory";
-  config.objectStore.directory = (directory / "store").string();
-  ObjectStore storage(config.objectStore, network, timer);
-  auto put = [&](const std::string& key, const std::string& bytes) { storage.put(key, bytes).wait(io.waitScope); };
-  put(CLUSTER_FORMAT_KEY, clusterFormatBytes(newWriter(newWriterInstance())));
-  put(DO_ROOT_FORMAT_KEY, DO_ROOT_FORMAT_BYTES);
-
+  IngressRoutingPublication publication;
+  IngressRoutingPublication::Reader observer(publication);
+  DeploymentState deployment;
+  TenantView tenants;
+  TenantView::IngressView published;
   const std::string host = "owned.example";
-  const std::string code = "export default { fetch() { return new Response('fixture'); } };";
-  const auto bundle = deploymentSha256(code);
-  put("bundles/" + bundle, code);
-  std::map<std::string, std::string> definitions;
-  for (const auto* tenant : {"alpha", "beta"}) {
-    VersionDefinition version;
-    version.workerId = workerFullId(tenant, "fixture");
-    version.versionId = "v1";
-    version.compatibilityDate = "2025-01-01";
-    version.mainModule = "index.js";
-    version.contentHash = bundle;
-    version.definitionHash = deploymentSha256(definitionEncoding(version));
-    put("definitions/" + version.definitionHash, definitionJson(version));
-    definitions.emplace(tenant, version.definitionHash);
-  }
+  const auto bundle = deploymentSha256("export default { fetch() { return new Response('fixture'); } };");
   auto stage = [&](uint64_t rev, const std::string& owner) {
-    TenantIndex index;
-    index.revision = rev;
-    for (const auto& [tenant, definition] : definitions) {
-      TenantManifest manifest;
-      manifest.tenant = tenant;
-      manifest.revision = manifest.generation = rev;
-      auto& record = manifest.record.emplace();
+    std::vector<DeploymentState::Change> changes;
+    std::map<std::string, std::optional<TenantRecord>> records;
+    for (std::string tenant: {"alpha", "beta"}) {
+      auto& record = records[tenant].emplace();
       record.name = tenant;
-      if (rev == 3 && tenant == "beta" && !incrementalReader) {
-        index.tenants[tenant] = indexEntryOf(manifest);
-        put(revisionKey(tenantManifestPrefix(tenant), rev), tenantManifestJson(manifest));
-        continue;
+      if (tenant == owner) record.hostnames.push_back(host);
+      const auto id = workerFullId(tenant, "fixture");
+      if (!incrementalReader && rev == 3 && tenant == "beta") {
+        changes.push_back({deploymentActiveKey(id), std::nullopt});
+        changes.push_back({deploymentDefinitionKey(id, "v1"), std::nullopt});
+      } else if (rev == 1 || (!incrementalReader && rev == 4 && tenant == "beta")) {
+        VersionDefinition version;
+        version.workerId = id;
+        version.versionId = "v1";
+        version.compatibilityDate = "2025-01-01";
+        version.mainModule = "index.js";
+        version.contentHash = bundle;
+        version.definitionHash = deploymentSha256(definitionEncoding(version));
+        changes.push_back({deploymentDefinitionKey(id, "v1"), definitionJson(version)});
+        changes.push_back({deploymentActiveKey(id), activePointerJson("v1", version.definitionHash)});
       }
-      auto& worker = manifest.workers["fixture"];
-      worker.active = ManifestPointer{"v1", definition};
-      worker.versions.emplace("v1", ManifestVersion{definition, 1});
-      if (tenant == "alpha") worker.routes.push_back({"*", "/probe"});
-      if (tenant == owner) {
-        record.hostnames.push_back(host);
-        worker.routes.push_back({host, "/app"});
-      }
-      index.tenants[tenant] = indexEntryOf(manifest);
-      put(revisionKey(tenantManifestPrefix(tenant), rev), tenantManifestJson(manifest));
     }
-    put(revisionKey(TENANT_INDEX_PREFIX, rev), tenantIndexJson(index));
-    put(indexHintKey(TENANT_INDEX_PREFIX), hintJson(rev));
+    if (rev == 1) changes.push_back({deploymentRouteKey("*", "/probe"),
+        routeValueJson({"*", "/probe", "alpha/fixture"})});
+    changes.push_back({deploymentRouteKey(host, "/app"),
+        routeValueJson({host, "/app", workerFullId(owner, "fixture")})});
+    changes.push_back({"generation", std::to_string(rev)});
+    auto applied = deployment.apply(changes, rev == 1, rev);
+    KJ_REQUIRE(deployment.revision() == rev && applied.routes > 0);
+    const auto* old = observer.get();
+    KJ_REQUIRE(observer.revision() == rev - 1);
+    tenants.update(records, rev, true);
+    KJ_REQUIRE(observer.get() == old && observer.revision() == rev - 1);
+    // A reader can hold an older ownership view while deletion is visible.
+    if (incrementalReader || rev != 3) published = tenants.ingressView();
+    publication.publish(IngressRoutingView(deployment.routingView(), published));
   };
 
-  TenantView tenants;
-  auto deployment = newDesiredState(config, {}, network, timer, headers);
   if (incrementalReader) {
-    checkIncrementalIngressReader(*deployment, tenants, stage, io.waitScope, host);
+    checkIncrementalIngressReader(publication, stage, host);
     return;
   }
 
-  auto observer = deployment->ingressRoutingReader();
-  size_t sinkCalls = 0;
-  bool intactThroughSink = true;
-  deployment->onTenants([&](const auto& records, uint64_t rev, bool known) {
-    ++sinkCalls;
-    const auto* old = observer.get();
-    const auto before = observer.revision();
-    intactThroughSink &= before == rev - 1;
-    tenants.update(records, rev, known);
-    intactThroughSink &= observer.get() == old && observer.revision() == before;
-    if (rev == 3) KJ_FAIL_REQUIRE("fixture tenant sink failure after its update");
-    return tenants.ingressView();
-  });
-
   stage(1, "alpha");
-  deployment->start().wait(io.waitScope);
-  auto retained = deployment->ingressRoutingReader();
+  IngressRoutingPublication::Reader retained(publication);
   const auto* first = retained.get();
   KJ_REQUIRE(first && retained.revision() == 1);
   KJ_REQUIRE(first->select(host, "/app").workerId == "alpha/fixture");
   KJ_REQUIRE(first->select(host, "/probe").kind == Kind::SELECTED);
 
   stage(2, "beta");
-  deployment->refresh().wait(io.waitScope);
   const auto* second = observer.get();
-  KJ_REQUIRE(second && observer.revision() == 2 && intactThroughSink);
+  KJ_REQUIRE(second && observer.revision() == 2);
   KJ_REQUIRE(second->select(host, "/app").workerId == "beta/fixture");
   KJ_REQUIRE(second->select(host, "/probe").kind == Kind::NOT_FOUND);
   KJ_REQUIRE(first->select(host, "/app").workerId == "alpha/fixture" &&
       first->select(host, "/probe").kind == Kind::SELECTED);
 
   stage(3, "alpha");
-  deployment->refresh().wait(io.waitScope);
-  KJ_REQUIRE(deployment->state().revision() == 3 && tenants.hostOwners()->at(host) == "alpha");
-  KJ_REQUIRE(deployment->state().worker("beta/fixture") == nullptr);
+  KJ_REQUIRE(deployment.revision() == 3 && tenants.hostOwners()->at(host) == "alpha");
+  KJ_REQUIRE(deployment.worker("beta/fixture") == nullptr);
   // Keep the old beta ownership, but no longer route to beta's deleted Worker.
   // Alpha's replacement routes are live on hosts that alpha may still serve.
   const auto* fallback = observer.get();
-  KJ_REQUIRE(fallback && observer.revision() == 3 && sinkCalls == 3);
+  KJ_REQUIRE(fallback && observer.revision() == 3);
   KJ_REQUIRE(fallback->select(host, "/app").kind == Kind::NOT_FOUND &&
       fallback->select(host, "/probe").kind == Kind::NOT_FOUND &&
       fallback->select("unowned.example", "/probe").workerId == "alpha/fixture");
-  deployment->refresh().wait(io.waitScope);
-  KJ_REQUIRE(observer.get() == fallback && sinkCalls == 3, "the same catalog revision is skipped");
+  publication.publish(IngressRoutingView(deployment.routingView(), published));
+  KJ_REQUIRE(observer.get() == fallback, "the same routing view is skipped");
 
   stage(4, "alpha");
-  deployment->refresh().wait(io.waitScope);
   const auto* recovered = observer.get();
-  KJ_REQUIRE(recovered && observer.revision() == 4 && sinkCalls == 4 && intactThroughSink);
+  KJ_REQUIRE(recovered && observer.revision() == 4);
   KJ_REQUIRE(recovered->select(host, "/app").workerId == "alpha/fixture" &&
       recovered->select(host, "/probe").kind == Kind::SELECTED);
 }
@@ -3772,10 +3720,10 @@ void cache() {
   ObjectStore storage(settings, io.provider->getNetwork(), timer);
   BundleCacheConfig config;
   config.directory = path / "cache";
-  BundleCache cache(storage, config, timer, "modules/");
+  BundleCache cache(storage, config, timer, "app");
   const auto first = objectSha256("first"), second = objectSha256("second");
-  storage.put("modules/" + first, "first").wait(io.waitScope);
-  storage.put("modules/" + second, "second").wait(io.waitScope);
+  storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, first}), "first").wait(io.waitScope);
+  storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, second}), "second").wait(io.waitScope);
   auto a = cache.read(first, 1000);
   auto again = cache.read(first, 1000);
   auto b = cache.read(second, 1000);
@@ -3783,10 +3731,13 @@ void cache() {
   KJ_REQUIRE(again.wait(io.waitScope).bytes == "first");
   KJ_REQUIRE(b.wait(io.waitScope).bytes == "second");
   KJ_REQUIRE(number(cache.json(), "fetchStarted") == 2 && number(cache.json(), "singleFlightMerged") == 1);
-  write(config.directory / first, "wrong");
+  BundleCache other(storage, config, timer, "other");
+  KJ_REQUIRE(other.read(first, 1000).wait(io.waitScope).reason == "code unavailable: object not found",
+      "a matching digest in another tenant cannot satisfy a cache miss");
+  write(config.directory / "app" / first, "wrong");
   auto bad = cache.read(first, 1000).wait(io.waitScope);
   KJ_REQUIRE(bad.bytes.empty() && bad.reason == "code unavailable: cached content hash mismatch");
-  KJ_REQUIRE(!std::filesystem::exists(config.directory / first));
+  KJ_REQUIRE(!std::filesystem::exists(config.directory / "app" / first));
   KJ_REQUIRE(cache.read(first, 1000).wait(io.waitScope).bytes == "first");
 }
 class BundleStoreFault final: public kj::HttpService {
@@ -3849,10 +3800,10 @@ void cacheFaults(bool slow) {
   BundleCacheConfig settings;
   settings.directory = path / "cache";
   kj::TimerImpl clock(timer.now());
-  BundleCache cache(storage, settings, slow ? static_cast<kj::Timer&>(clock) : timer, "bundles/");
+  BundleCache cache(storage, settings, slow ? static_cast<kj::Timer&>(clock) : timer, "app");
   const auto key = objectSha256("good");
   const auto expectEmpty = [&] {
-    KJ_REQUIRE(std::filesystem::is_empty(settings.directory), "unverified bytes reached disk cache");
+    KJ_REQUIRE(std::filesystem::is_empty(settings.directory / "app"), "unverified bytes reached disk cache");
     KJ_REQUIRE(number(cache.json(), "entries") == 0);
   };
   using Mode = BundleStoreFault::Mode;
@@ -3977,50 +3928,40 @@ void assetResolveNotFound() {
 }
 
 void assetPackageOwner(bool invalidStartup = false) {
-  TempDir directory;
   auto io = kj::setupAsyncIo();
-  auto& timer = io.provider->getTimer();
-  auto& network = io.provider->getNetwork();
-  DesiredStateConfig config;
-  config.backend = "objectStore";
-  config.cache.directory = directory / "cache";
-  config.secretsKeyFile = (directory / "secrets.json").string();
-  write(config.secretsKeyFile, SecretsKey::generateJson());
-  std::filesystem::permissions(config.secretsKeyFile, std::filesystem::perms::owner_read |
-      std::filesystem::perms::owner_write, std::filesystem::perm_options::replace);
-  config.objectStore.backend = "directory";
-  config.objectStore.directory = (directory / "store").string();
-  ObjectStore storage(config.objectStore, network, timer);
   const std::string bytes = "verified asset";
-  const auto hash = deploymentSha256(bytes);
-  const auto manifest = packageJson(CodePackage{}, CodeAssets{{"/asset.txt", hash, "text/plain", bytes.size()}});
-  const auto package = deploymentSha256(manifest);
-  storage.put("packages/" + package, manifest).wait(io.waitScope);
-  storage.put("modules/" + hash, bytes).wait(io.waitScope);
-
-  kj::HttpHeaderTable headers;
+  auto file = state::module("default", bytes);
+  const auto hash = file.key.hash;
+  PackageContents contents{{}, {{"/asset.txt", hash, "text/plain", bytes.size()}}, bytes.size()};
   if (invalidStartup) {
     constexpr auto setting = "COWORKERD_ASSET_MAX_FILE_BYTES";
     const auto* current = getenv(setting);
     const auto saved = current == nullptr ? std::nullopt : std::optional<std::string>(current);
     KJ_REQUIRE(setenv(setting, "invalid", 1) == 0);
     KJ_DEFER(if (saved) setenv(setting, saved->c_str(), 1); else unsetenv(setting));
-    auto failure = kj::runCatchingExceptions([&] { newDesiredState(config, {}, network, timer, headers); });
+    auto failure = kj::runCatchingExceptions([&] { state::package("default", contents); });
     KJ_IF_SOME(error, failure) {
       KJ_REQUIRE(error.getDescription().contains(setting), error);
       return;
     }
-    KJ_FAIL_REQUIRE("invalid package limits must abort startup");
+    KJ_FAIL_REQUIRE("invalid package limits must refuse new packages");
   }
-  auto desired = newDesiredState(config, {}, network, timer, headers);
-  const auto initial = desired->bundlesJson();
-  KJ_REQUIRE(initial.contains("\"packageClient\":") && initial.contains("\"packageManifests\":"),
-      "package owner status must be available immediately after construction");
+  struct Content {
+    state::CodeObject directory, file;
+    const state::CodeObject* content(const state::CodeKey& key) const {
+      if (key == directory.key) return &directory;
+      return key == file.key ? &file : nullptr;
+    }
+  };
+  auto content = std::make_shared<const Content>(Content{state::package("default", contents), std::move(file)});
+  const auto package = content->directory.key.hash;
   AssetStats stats;
   BindingAssetHandoff handoff;
   VersionDefinition version;
   version.versionId = "v1";
+  version.workerId = "default/assets";
   version.contentHash = package;
+  auto desired = std::make_unique<catalog::PackageAssets>(std::move(content), version);
   const auto deadline = monotonicTimeMs() + 5000;
   using Read = std::pair<AssetIndexRead, AssetRead>;
   std::barrier start(3);
@@ -4061,14 +4002,13 @@ void assetPackageOwner(bool invalidStartup = false) {
   const auto first = results[0].get();
   const auto second = results[1].get();
   KJ_REQUIRE(!handoff.take(), "the asset Binding selection is consumed once");
-  KJ_REQUIRE(desired->bundlesJson().contains("\"packageManifests\":"), "CONTROL can read the package owner's status");
   KJ_REQUIRE(first.first.index != nullptr && first.first.index == second.first.index,
       "the node publishes one immutable asset index to concurrent readers");
   KJ_REQUIRE(first.first.index->find("/asset.txt") && first.second.bytes == bytes && second.second.bytes == bytes);
   auto& counters = stats.counters("default/assets", AssetStats::Source::INGRESS);
   KJ_REQUIRE(counters.requests == 2 && counters.bytes == 2 * bytes.size());
   const auto missing = desired->readAssetIndex(std::string(64, 'f'), monotonicTimeMs() + 5000).wait(io.waitScope);
-  KJ_REQUIRE(!missing.index && missing.reason.starts_with(reasons::ASSETS_UNAVAILABLE));
+  KJ_REQUIRE(!missing.index && missing.reason == "unselected package");
 }
 
 void assetPackageOwnerExit() {
@@ -4280,14 +4220,14 @@ void cacheSingleFlight() {
     ObjectStore storage(config, network, timer);
     BundleCacheConfig settings;
     settings.directory = path / "cache";
-    BundleCache cache(storage, settings, timer);
+    BundleCache cache(storage, settings, timer, "app");
     const auto key = objectSha256("good");
     std::vector<kj::Promise<BundleCache::Read>> reads;
     for (unsigned i = 0; i < 32; ++i) reads.push_back(cache.read(key, 2000).eagerlyEvaluate(nullptr));
     timer.timeoutAfter(2 * kj::SECONDS, kj::mv(service.waiting.promise)).wait(io.waitScope);
     for (auto& read : reads) KJ_REQUIRE(!read.poll(io.waitScope), "all 32 callers must wait for the same GET");
     KJ_REQUIRE(service.requests == 1 && number(cache.json(), "singleFlightMerged") == 31);
-    KJ_REQUIRE(std::filesystem::is_empty(settings.directory));
+    KJ_REQUIRE(std::filesystem::is_empty(settings.directory / "app"));
     service.release.fulfiller->fulfill();
     for (auto& read : reads) {
       auto result = timer.timeoutAfter(2 * kj::SECONDS, kj::mv(read)).wait(io.waitScope);
@@ -4296,7 +4236,7 @@ void cacheSingleFlight() {
     }
     const auto tries = 1 + (failure ? config.max503Retries : 0);
     KJ_REQUIRE(service.requests == tries, "all callers share the same GET retries");
-    if (failure) KJ_REQUIRE(std::filesystem::is_empty(settings.directory));
+    if (failure) KJ_REQUIRE(std::filesystem::is_empty(settings.directory / "app"));
     service.mode = Mode::GOOD;
     KJ_REQUIRE(cache.read(key, 2000).wait(io.waitScope).bytes == "good");
     KJ_REQUIRE(cache.read(key, 2000).wait(io.waitScope).bytes == "good");
@@ -4316,20 +4256,20 @@ void cacheCapacity() {
   BundleCacheConfig settings;
   settings.directory = path / "cache";
   settings.maxBytes = 5;
-  BundleCache cache(storage, settings, timer, "bundles/");
+  BundleCache cache(storage, settings, timer, "app");
   for (auto data : {"aaa", "bbb", "too big"}) {
-    storage.put("bundles/" + objectSha256(data), data).wait(io.waitScope);
+    storage.put(state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256(data)}), data).wait(io.waitScope);
   }
   const auto first = objectSha256("aaa"), second = objectSha256("bbb"), large = objectSha256("too big");
   KJ_REQUIRE(cache.read(first, 1000).wait(io.waitScope).bytes == "aaa");
   KJ_REQUIRE(cache.read(second, 1000).wait(io.waitScope).bytes == "bbb");
-  KJ_REQUIRE(!std::filesystem::exists(settings.directory / first));
+  KJ_REQUIRE(!std::filesystem::exists(settings.directory / "app" / first));
   KJ_REQUIRE(number(cache.json(), "bytes") == 3 && number(cache.json(), "evictions") == 1);
   auto overLimit = cache.read(large, 1000).wait(io.waitScope);
   KJ_REQUIRE(overLimit.bytes.empty() && overLimit.reason == "code unavailable: cache size limit exceeded");
-  KJ_REQUIRE(!std::filesystem::exists(settings.directory / large));
+  KJ_REQUIRE(!std::filesystem::exists(settings.directory / "app" / large));
   KJ_REQUIRE(cache.read(first, 1000).wait(io.waitScope).bytes == "aaa");
-  KJ_REQUIRE(!std::filesystem::exists(settings.directory / second));
+  KJ_REQUIRE(!std::filesystem::exists(settings.directory / "app" / second));
   KJ_REQUIRE(number(cache.json(), "bytes") == 3 && number(cache.json(), "evictions") == 2);
 }
 
@@ -4484,202 +4424,6 @@ void runtimeRootFormat() {
   second.fence();
   const auto settled = service.reads;
   KJ_REQUIRE(secondFences == 1 && fences == 1 && refused(second.check()) && service.reads == settled);
-}
-
-void rejectedManifest() {
-  class EmptyStore final: public kj::HttpService {
-  public:
-    explicit EmptyStore(const kj::HttpHeaderTable& table): table(table) {}
-    kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders&,
-        kj::AsyncInputStream&, Response& response) override {
-      kj::HttpHeaders headers(table);
-      if (method != kj::HttpMethod::GET) ++writes;
-      if (method == kj::HttpMethod::GET && std::string_view(url.cStr()).find("list-type=2") != std::string_view::npos) {
-        static constexpr char bytes[] = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
-        auto body = response.send(200, "OK", headers, uint64_t(sizeof bytes - 1));
-        co_await body->write(kj::arrayPtr(bytes, sizeof bytes - 1).asBytes());
-      } else {
-        response.send(404, "Not Found", headers, uint64_t(0));
-      }
-    }
-    uint32_t writes = 0;
-  private:
-    const kj::HttpHeaderTable& table;
-  };
-  auto io = kj::setupAsyncIo();
-  auto& timer = io.provider->getTimer();
-  auto& network = io.provider->getNetwork();
-  auto address = network.parseAddress("127.0.0.1", 0).wait(io.waitScope);
-  auto listener = address->listen();
-  kj::HttpHeaderTable table;
-  EmptyStore service(table);
-  kj::HttpServer server(timer, table, service);
-  auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-  ObjectStoreConfig config;
-  config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-  config.accessKey = "test-only";
-  config.secretKey = "test-only";
-  ObjectStore storage(config, network, timer);
-  std::ostringstream messages;
-  ManifestStore manifests(storage, timer, std::nullopt, messages);
-  const auto prefix = tenantManifestPrefix("test-tenant");
-  bool rejected = false;
-  try {
-    manifests.writeTenant("test-tenant", [](TenantManifest& draft) -> kj::Promise<void> {
-      draft.workers.try_emplace("invalid-worker");
-      KJ_FAIL_REQUIRE("reject candidate manifest");
-    }, true).wait(io.waitScope);
-  } catch (const kj::Exception& error) {
-    KJ_REQUIRE(std::string_view(error.getDescription().cStr()).find("reject candidate manifest") != std::string_view::npos,
-        error.getDescription());
-    rejected = true;
-  }
-  KJ_REQUIRE(rejected && manifests.tenant("test-tenant") == nullptr);
-  KJ_REQUIRE(service.writes == 0 && storage.get(revisionKey(prefix, 1)).wait(io.waitScope).status == 404,
-      "a validation failure must not leave a revision object behind");
-}
-void manifestWriteOutcomes() {
-  enum class Fault { BEFORE_CREATE, LOST_CREATE, UNREADABLE_CREATE, LOST_HINT, UNREADABLE_INDEX, INDEX_CONTENTION, REVERTED };
-  for (auto fault : {Fault::BEFORE_CREATE, Fault::LOST_CREATE, Fault::UNREADABLE_CREATE,
-      Fault::LOST_HINT, Fault::UNREADABLE_INDEX, Fault::INDEX_CONTENTION, Fault::REVERTED}) {
-    class Store final: public kj::HttpService {
-    public:
-      Store(const kj::HttpHeaderTable& table, Fault fault): table(table), fault(fault) {
-        if (fault == Fault::REVERTED) {
-          TenantManifest other;
-          other.tenant = "other";
-          other.revision = 1;
-          other.record.emplace();
-          other.record->name = "other";
-          other.record->hostnames = {"claimed.test"};
-          objects[revisionKey(tenantManifestPrefix("other"), 1)] = tenantManifestJson(other);
-        }
-      }
-      const std::string revision = revisionKey(tenantManifestPrefix("outcomes"), 1);
-      const std::string indexRevision = revisionKey(TENANT_INDEX_PREFIX, 1);
-      std::map<std::string, std::string> objects;
-      bool injecting = true;
-      kj::Promise<void> request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
-          kj::AsyncInputStream& input, Response& response) override {
-        std::string target = url.cStr(), key = target.substr(0, target.find('?'));
-        if (key == "/coworkerd") key.clear();
-        else {
-          KJ_REQUIRE(key.starts_with("/coworkerd/"));
-          key.erase(0, std::string("/coworkerd/").size());
-        }
-        kj::HttpHeaders answerHeaders(table);
-        uint status = 200;
-        std::string bytes;
-        if (method == kj::HttpMethod::GET && target.find("list-type=2") != std::string::npos) {
-          std::string prefix;
-          if (const auto at = target.find("prefix="); at != std::string::npos) {
-            auto encoded = target.substr(at + 7, target.find('&', at) - (at + 7));
-            prefix = kj::decodeUriComponent(kj::arrayPtr(encoded.data(), encoded.size())).cStr();
-          }
-          bytes = "<ListBucketResult><IsTruncated>false</IsTruncated>";
-          for (const auto& [name, value] : objects) if (name.starts_with(prefix)) {
-            bytes += "<Contents><Key>" + name + "</Key><Size>" + std::to_string(value.size()) + "</Size>"
-                "<LastModified>2026-01-01T00:00:00Z</LastModified></Contents>";
-          }
-          bytes += "</ListBucketResult>";
-        } else if (method == kj::HttpMethod::GET) {
-          if (injecting && ((fault == Fault::UNREADABLE_CREATE && key == revision) ||
-              (fault == Fault::UNREADABLE_INDEX && key == indexRevision)) && objects.contains(key)) status = 503;
-          else if (auto found = objects.find(key); found != objects.end()) bytes = found->second;
-          else status = 404;
-        } else if (method == kj::HttpMethod::DELETE) {
-          objects.erase(key);
-          status = 204;
-        } else if (method == kj::HttpMethod::HEAD) {
-          status = objects.contains(key) ? 200 : 404;
-        } else if (method == kj::HttpMethod::PUT) {
-          auto data = co_await input.readAllText();
-          bool conditional = false;
-          headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
-            if (strcasecmp(name.cStr(), "if-none-match") == 0 && value == "*") conditional = true;
-          });
-          if (injecting && (fault == Fault::INDEX_CONTENTION || fault == Fault::REVERTED) && key.starts_with(TENANT_INDEX_PREFIX) &&
-              key != indexHintKey(TENANT_INDEX_PREFIX)) {
-            auto other = decodeTenantIndex(data.cStr());
-            other.tenants.clear();
-            if (fault == Fault::REVERTED) other.tenants["other"] = {"active", {"claimed.test"}, 1};
-            objects[key] = tenantIndexJson(other);
-            status = 412;
-          } else if (injecting && fault == Fault::BEFORE_CREATE && key == revision) status = 403;
-          else if (conditional && objects.contains(key)) status = 412;
-          else {
-            objects[key] = data.cStr();
-            if (injecting && ((key == revision && (fault == Fault::LOST_CREATE || fault == Fault::UNREADABLE_CREATE)) ||
-                (key == tenantHintKey("outcomes") && fault == Fault::LOST_HINT) ||
-                (key == indexRevision && fault == Fault::UNREADABLE_INDEX))) {
-              co_await kj::Promise<void>(kj::NEVER_DONE);
-            }
-          }
-        } else KJ_FAIL_REQUIRE("unexpected store method");
-        auto output = response.send(status, "test", answerHeaders, uint64_t(bytes.size()));
-        if (!bytes.empty()) co_await output->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
-      }
-    private:
-      const kj::HttpHeaderTable& table;
-      const Fault fault;
-    };
-    auto io = kj::setupAsyncIo();
-    auto& timer = io.provider->getTimer();
-    auto& network = io.provider->getNetwork();
-    auto listener = network.parseAddress("127.0.0.1", 0).wait(io.waitScope)->listen();
-    kj::HttpHeaderTable table;
-    Store service(table, fault);
-    kj::HttpServer server(timer, table, service);
-    auto http = server.listenHttp(*listener).eagerlyEvaluate(nullptr);
-    ObjectStoreConfig config;
-    config.endpoint = "http://127.0.0.1:" + std::to_string(listener->getPort());
-    config.accessKey = config.secretKey = "test-only";
-    config.createTimeoutMs = config.readTimeoutMs = 500;
-    config.max503Retries = 0;
-    ObjectStore storage(config, network, timer);
-    std::ostringstream messages;
-    ManifestStore manifests(storage, timer, std::nullopt, messages);
-    auto change = [fault](TenantManifest& next) -> kj::Promise<void> {
-      if (fault == Fault::REVERTED) {
-        next.record.emplace();
-        next.record->name = "outcomes";
-        next.record->hostnames = {"claimed.test"};
-      }
-      auto& worker = next.workers["app"];
-      worker.versions["v1"] = {std::string(64, 'a'), 1};
-      worker.active = ManifestPointer{"v1", std::string(64, 'a'), {}};
-      co_return;
-    };
-    auto submit = [&] {
-      return timer.timeoutAfter(15 * kj::SECONDS, manifests.writeTenant("outcomes", change, true)).wait(io.waitScope);
-    };
-    bool failed = false;
-    try {
-      auto result = submit();
-      KJ_REQUIRE(result.changed && result.manifest.revision == 1 && result.indexed);
-    } catch (const kj::Exception& error) {
-      failed = true;
-      KJ_REQUIRE((fault == Fault::INDEX_CONTENTION || fault == Fault::REVERTED) ? isWriteConflict(error) : isStorageFailure(error), error.getDescription());
-      KJ_REQUIRE(isWriteOutcomeUnknown(error) == (fault != Fault::BEFORE_CREATE && fault != Fault::REVERTED), error.getDescription());
-    }
-    KJ_REQUIRE(failed == (fault != Fault::LOST_CREATE));
-    if (fault == Fault::REVERTED) {
-      KJ_REQUIRE(manifests.tenant("outcomes") == nullptr && !service.objects.contains(service.revision),
-          "a confirmed revert remains a known conflict, not an unknown deployment");
-      continue;
-    }
-    KJ_REQUIRE(service.objects.contains(service.revision) == (fault != Fault::BEFORE_CREATE));
-    service.injecting = false;
-    auto retried = submit();
-    KJ_REQUIRE(retried.manifest.revision == 1 && retried.indexed);
-    KJ_REQUIRE(retried.changed == (fault == Fault::BEFORE_CREATE));
-    auto again = submit();
-    KJ_REQUIRE(!again.changed && again.manifest.revision == 1);
-    const auto saved = decodeTenantManifest(service.objects.at(service.revision));
-    KJ_REQUIRE(saved.workers.at("app").versions.size() == 1 && saved.workers.at("app").active->versionId == "v1");
-    KJ_REQUIRE(!service.objects.contains(revisionKey(tenantManifestPrefix("outcomes"), 2)),
-        "resubmitting the same version must not create a second manifest revision");
-  }
 }
 
 void requestCounters() {
@@ -4922,8 +4666,6 @@ int main(int argc, char* argv[]) {
   else if (name == "cache-deadline") cacheFaults(true);
   else if (name == "cache-capacity") cacheCapacity();
   else if (name == "cache-single-flight") cacheSingleFlight();
-  else if (name == "rejected-manifest") rejectedManifest();
-  else if (name == "manifest-write-outcomes") manifestWriteOutcomes();
   else if (name == "compact-invocation-json") compactInvocationJson();
   else KJ_FAIL_REQUIRE("unknown contract test", argv[1]);
 }

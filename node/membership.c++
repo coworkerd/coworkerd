@@ -1,6 +1,7 @@
 #include "membership.h"
 #include "json.h"
 #include "object-state.h"
+#include "state/keys.h"
 #include "tenancy.h"
 #include "support.h"
 
@@ -139,6 +140,11 @@ public:
 
   const MembershipView& view() const override { return state; }
 
+  void installEpochAdmission(EpochAdmission binding) override {
+    KJ_REQUIRE(!started && !admission && binding.activate && binding.current, "invalid membership admission");
+    admission.emplace(std::move(binding));
+  }
+
   void onLease(std::function<void(uint64_t epoch, bool lost)> callback) override { leaseCallback = std::move(callback); }
   void dependsOnLoop(std::string name, std::function<double()> silentMs) override {
     neededLoop = {std::move(name), std::move(silentMs)};
@@ -147,7 +153,7 @@ public:
   std::shared_ptr<NodeLease> lease() override { return nodeLease; }
 
   void leaseEnded(uint64_t number) override {
-    if (number != epoch || stopping || state.selfExpired || state.identityTaken || !nodeLease->summary(number).closed)
+    if (number != epoch || state.stopping || state.selfExpired || state.identityTaken || !nodeLease->summary(number).closed)
       return;
     markExpired();
     if (leaseCallback) leaseCallback(epoch, true);
@@ -160,14 +166,25 @@ public:
 
   void onSuspects(SuspectsCallback callback) override { suspectsCallback = std::move(callback); }
   void ownSuspects(std::function<std::string()> callback) override { ownSuspectsCallback = std::move(callback); }
-  void onMembers(std::function<void()> callback) override { membersCallback = std::move(callback); }
+  void onMembers(std::function<void()> callback) override {
+    if (callback && started) callback();
+    membersCallback = std::move(callback);
+  }
+  kj::Promise<void> refreshMembers() override {
+    KJ_REQUIRE(serving && !state.stopping, "membership is not serving");
+    if (!requested) {
+      requested = std::make_unique<Refresh>();
+      if (wakeListing.get()) wakeListing->fulfill();
+    }
+    return requested->done.addBranch();
+  }
   void onEpochChange(std::function<void()> callback) override { epochCallback = std::move(callback); }
 
   void setDurableProcesses(uint32_t count) override { state.durableProcesses = count; }
   void setPeerCapabilities(PeerCapabilities capabilities) override { peerCapabilities = capabilities; }
 
   kj::Promise<void> writeSummary(std::string bytes) override {
-    KJ_REQUIRE(epoch && !stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the summary object for",
+    KJ_REQUIRE(epoch && !state.stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the summary object for",
         serverId.c_str());
     const auto number = epoch;
     ++writing;
@@ -183,7 +200,7 @@ public:
   }
 
   kj::Promise<void> writeSuspects(std::string bytes) override {
-    KJ_REQUIRE(epoch && !stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the suspects object for",
+    KJ_REQUIRE(epoch && !state.stopping && !state.identityTaken && !state.selfExpired, "no live epoch to write the suspects object for",
         serverId.c_str());
     const auto number = epoch;
     const bool removing = bytes.empty();
@@ -206,6 +223,7 @@ public:
   }
 
   kj::Promise<void> start() override {
+    started = true;
     startupDeadline = timer.now() + config.startupTimeoutMs * kj::MILLISECONDS;
     while (true) {
       try {
@@ -219,6 +237,7 @@ public:
         }
         co_await removeOldObjects();
         co_await listMembers(true);
+        requireLiveEpoch();
         state.leaseStatus = "active";
         co_return;
       } catch (const kj::Exception& error) {
@@ -246,12 +265,13 @@ public:
   }
 
   kj::Promise<void> stop() override {
-    if (stopping) co_return;
+    if (state.stopping) co_return;
     // Heartbeats and registration end before the objects go: once removed, they never come back from this process.
-    stopping = true;
+    state.stopping = true;
     state.leaseStatus = "stopping";
     // Closed before the heartbeat goes: nothing is confirmed under this epoch once others can see that it ended.
     nodeLease->close(epoch, "the membership stopped");
+    if (membersCallback) membersCallback();
     for (auto until = timer.now() + boundMs() * kj::MILLISECONDS; writing > 0 && timer.now() < until;)
       co_await timer.afterDelay(10 * kj::MILLISECONDS);
     if (state.identityTaken) {
@@ -299,8 +319,8 @@ public:
       state.drainAnnounce = "skipped: another process holds this node's id";
       co_return;
     }
-    if (stopping || !epoch || state.selfExpired) {
-      state.drainAnnounce = stopping ? "failed: membership stopped" : "failed: no live lease: the epoch expired";
+    if (state.stopping || !epoch || state.selfExpired) {
+      state.drainAnnounce = state.stopping ? "failed: membership stopped" : "failed: no live lease: the epoch expired";
       KJ_FAIL_REQUIRE("no live epoch to announce draining under", serverId.c_str());
     }
     state.drainAnnounce = "pending";
@@ -315,6 +335,7 @@ public:
     state.drainAnnouncedAtUnixMs = nowUnixMs();
     if (auto self = state.members.find(serverId); self != state.members.end()) self->second.state = "draining";
     publishMemberDirectory(state);
+    if (membersCallback) membersCallback();
     std::cout << "[membership] draining announced node=" << serverId << " epoch=" << epoch << std::endl;
   }
 
@@ -337,7 +358,9 @@ private:
   kj::TimePoint lastListOk;
   bool listFailedSinceOk = false;
   kj::TimePoint startupDeadline;
-  bool fatal = false, stopping = false, collisionAllowanceUsed = false;
+  std::optional<EpochAdmission> admission;
+  bool started = false;
+  bool fatal = false, collisionAllowanceUsed = false;
   // Writes of this epoch's objects in flight (the heartbeats, the suspects object): stop() waits for them.
   uint32_t writing = 0;
   // The heartbeats sent and the newest of them that finished: heartbeatConnected follows that one alone.
@@ -346,6 +369,12 @@ private:
   // the epoch expire).
   kj::Maybe<kj::Promise<void>> cadence;
   bool serving = false;
+  struct Refresh {
+    kj::PromiseFulfillerPair<void> signal = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> done = kj::mv(signal.promise).fork();
+  };
+  std::unique_ptr<Refresh> requested;
+  kj::Own<kj::PromiseFulfiller<void>> wakeListing;
   std::function<void(std::string)> identityCallback;
   std::function<void()> membersCallback, epochCallback;
   SuspectsCallback suspectsCallback;
@@ -354,6 +383,9 @@ private:
   std::map<std::pair<std::string, uint64_t>, std::string> suspectsEtags;
   // The registrations this process created (its epochs, once read back).
   std::set<uint64_t> created;
+  // A gated attempt may have created the object before losing its
+  // read-back. Keep its exact record, including the write timestamp.
+  std::optional<MemberRecord> gatedCandidate;
   PeerCapabilities peerCapabilities = 0;
   // (node, epoch) -> its heartbeat's record, read once for its address.
   std::map<std::pair<std::string, uint64_t>, MemberRecord> addresses;
@@ -466,6 +498,7 @@ private:
     std::cout << "[membership] {\"event\":\"identity-taken\",\"nodeId\":" << quote(serverId) << ",\"epoch\":\"" << epoch
               << "\",\"instance\":" << quote(instance) << ",\"reason\":" << quote(reason) << ",\"observedAtUnixMs\":" << nowUnixMs()
               << "}" << std::endl;
+    if (membersCallback) membersCallback();
     if (identityCallback) identityCallback(reason);
     if (leaseCallback && epoch) leaseCallback(epoch, true);
   }
@@ -493,6 +526,17 @@ private:
     co_return record && record->instance == instance;
   }
 
+  // Skip only our inert replay in every identity observation, including
+  // polls waiting for a previous heartbeat. Keep the epoch for max + 1.
+  bool excludeReplay(ListedNode& self) const {
+    auto newest = self.latest();
+    if (!newest || !admission || !admission->replayed || !admission->replayed(newest)) return false;
+    auto& entry = self.epochs.at(newest);
+    if (entry.heartbeat) return false;
+    entry.registered = false;
+    return true;
+  }
+
   // Waits while the id is in use: until the heartbeat or registration that makes it so is TTL old. Written again
   // meanwhile, or still in use past TTL + grace + 2 s, it is another process's: a conflict -- unless what was written
   // is a late heartbeat of this process's own, which only restarts the wait.
@@ -511,9 +555,10 @@ private:
               << " age-ms=" << first.ageMs << std::endl;
     while (true) {
       co_await timer.afterDelay(IDENTITY_POLL_MS * kj::MILLISECONDS);
-      KJ_REQUIRE(!stopping, "membership stopped while waiting for its identity");
+      KJ_REQUIRE(!state.stopping, "membership stopped while waiting for its identity");
       auto [listing, sample] = co_await timedList(memberPrefix(serverId));
       auto nodes = readMemberListing(listing);
+      excludeReplay(nodes[serverId]);
       auto use = identityUse(nodes[serverId], listing.dateUnixMs, config.ttlSeconds);
       state.startupCollisionWaitMs = (timer.now() - began) / kj::MILLISECONDS;
       if (use.freshestUnixMs > first.freshestUnixMs) {
@@ -536,19 +581,43 @@ private:
     }
   }
 
+  kj::Promise<void> activateCandidate(bool starting, uint32_t attempt) {
+    const auto& record = *gatedCandidate;
+    KJ_REQUIRE(record.epoch && !state.stopping, "membership epoch unavailable");
+    KJ_REQUIRE(!starting || timer.now() < startupDeadline, "membership startup timeout");
+    auto activation = admission->activate(store, record, timer, config.createSettleMs);
+    auto active = co_await (starting ? timer.timeoutAt(startupDeadline, kj::mv(activation)) : kj::mv(activation));
+    KJ_REQUIRE(active && !state.stopping && admission->current(record), "node epoch admission lost");
+    adopt(record.epoch, attempt);
+    gatedCandidate.reset();
+  }
+
   // A new epoch: max + 1 of every epoch this id has, once the id is not in use, created only if absent and read back
   // after createSettleMs -- the read-back decides, so that a store whose create-if-absent does not hold under
   // concurrency still gives an epoch to one process at most.
   kj::Promise<void> registerEpoch(bool starting) {
     for (uint32_t attempt = 1;; ++attempt) {
       KJ_REQUIRE(attempt <= MAX_REGISTRATION_ATTEMPTS, "membership registration did not settle", attempt);
-      KJ_REQUIRE(!stopping, "membership stopped during registration");
+      KJ_REQUIRE(!state.stopping, "membership stopped during registration");
       co_await waitForCompatibleMembers(starting);
       ++state.registrationAttempts;
       auto [listing, sample] = co_await timedList(memberPrefix(serverId));
       if (starting || state.clockChecks == 0) noteClock(sample, starting);
       auto nodes = readMemberListing(listing);
-      const auto& self = nodes[serverId];
+      auto& self = nodes[serverId];
+      const bool replayed = excludeReplay(self);
+      // Only the gate can recover a gated candidate. Recognizing this
+      // instance distinguishes a collision but cannot authorize adoption.
+      if (!replayed && gatedCandidate && self.latest() > epoch && self.latest() == gatedCandidate->epoch) {
+        auto name = state::key(state::MemberKey{serverId, self.latest(), state::MemberKey::REGISTRATION});
+        auto back = co_await bounded(store.get(name));
+        requireStorage(back.status == 200, "unconfirmed gated registration");
+        auto read = parseMemberRecord(back.bytes);
+        if (read && read->instance == instance) {
+          co_await activateCandidate(starting, attempt);
+          co_return;
+        }
+      }
       // The newest registration may be this process's own, created by an attempt whose read-back did not answer: read
       // back again, and when it holds this instance it is this process's epoch (never one it held before: an expired
       // epoch is not revived).
@@ -561,7 +630,7 @@ private:
           co_return;
         }
       }
-      if (!starting && epoch && self.latest() > epoch) {
+      if (!replayed && !starting && epoch && self.latest() > epoch) {
         conflict(false, "epoch " + std::to_string(self.latest()) + " of this id was registered by another process");
       }
       auto use = identityUse(self, listing.dateUnixMs, config.ttlSeconds);
@@ -573,6 +642,11 @@ private:
       const auto key = memberRegistrationKey(serverId, next);
       auto record = recordOf("active");
       record.epoch = next;
+      if (admission) {
+        if (!gatedCandidate || gatedCandidate->epoch != next) gatedCandidate = std::move(record);
+        co_await activateCandidate(starting, attempt);
+        co_return;
+      }
       auto result = co_await bounded(store.create(key, memberRecordJson(record)));
       if (!result.created) continue;
       created.insert(next);
@@ -593,7 +667,7 @@ private:
   }
 
   void adopt(uint64_t number, uint32_t attempt) {
-    KJ_REQUIRE(!stopping, "membership stopped during registration");
+    KJ_REQUIRE(!state.stopping, "membership stopped during registration");
     epoch = number;
     state.epoch = std::to_string(number);
     nodeLease->begin(number);
@@ -612,12 +686,31 @@ private:
     if (epochCallback) epochCallback();
   }
 
+  // A replacement can fence the directory while a heartbeat is on the
+  // wire. Its response cannot renew the lease. A late reply for an older
+  // epoch is already handled by the lease and must not fence the new one.
+  void requireAdmission(const MemberRecord& record) {
+    if (!admission || record.epoch != epoch || state.stopping || state.identityTaken) return;
+    if (admission->current(record)) return;
+    nodeLease->close(record.epoch, "node registration no longer held");
+    conflict(!serving, "node registration no longer held");
+  }
+
+  // Listing and the first heartbeat can suspend after activation. Neither a
+  // successful listing nor a late PUT can reopen a fenced registration.
+  void requireLiveEpoch() {
+    KJ_REQUIRE(!state.stopping && !state.identityTaken, "membership no longer active");
+    if (admission) requireAdmission(recordOf("active"));
+    KJ_REQUIRE(nodeLease->judge(epoch).verdict == LeaseTracker::Verdict::HELD, "membership lease not held");
+  }
+
   // `due`: the heartbeat's time on the cadence (start()'s and a re-registration's first heartbeat: when it is sent).
   // On the lease clock the heartbeat goes out now, for its slot: as far before now as the event loop's clock says it
   // is late (the loop's clock was just read when the cadence's timer fired). A closed epoch sends none.
   kj::Promise<void> writeHeartbeat(kj::Maybe<kj::TimePoint> due = kj::none) {
-    KJ_REQUIRE(epoch && !state.identityTaken && !stopping, "no epoch to write a heartbeat for");
+    KJ_REQUIRE(epoch && !state.identityTaken && !state.stopping, "no epoch to write a heartbeat for");
     auto record = recordOf(state.draining ? "draining" : "active");
+    requireAdmission(record);
     const auto sent = timer.now();
     const auto slot = due.orDefault(sent);
     // On the cadence: as far from the renewing heartbeat's slot as the event loop's cadence puts it (an exact multiple
@@ -636,6 +729,7 @@ private:
     const auto putStarted = kj::systemPreciseMonotonicClock().now();
     try {
       co_await bounded(store.put(memberHeartbeatKey(serverId, epoch), memberRecordJson(record), ObjectStoreLane::HEARTBEAT));
+      requireAdmission(record);
     } catch (const kj::Exception&) {
       heartbeatPutTook(putStarted);
       state.storeClient = store.stats().json();
@@ -656,7 +750,7 @@ private:
       // Two may be in flight (heartbeats()): one that finishes after a later one moves nothing back.
       if (sent > lastHeartbeatOk) lastHeartbeatOk = sent;
       if (slot > lastHeartbeatOkDue) lastHeartbeatOkDue = slot;
-    } else if (!stopping) {
+    } else if (!state.stopping) {
       std::cout << "[membership] {\"event\":\"late-heartbeat\",\"nodeId\":" << quote(serverId) << ",\"epoch\":\"" << epoch
                 << "\",\"reason\":\"its success was handled after its end or after the epoch was fenced: the lease is not "
                    "renewed by it\",\"observedAtUnixMs\":" << nowUnixMs() << "}" << std::endl;
@@ -780,7 +874,7 @@ private:
   // failed listings/GETs/parsing still take the normal startup failure path.
   kj::Promise<void> waitForCompatibleMembers(bool starting) {
     for (;;) {
-      KJ_REQUIRE(!stopping, "membership stopped while waiting for a compatible generation");
+      KJ_REQUIRE(!state.stopping, "membership stopped while waiting for a compatible generation");
       const auto began = timer.now();
       auto [listing, sample] = co_await timedList(MEMBERS_PREFIX);
       if (starting && state.clockChecks == 0) noteClock(sample, true);
@@ -948,12 +1042,12 @@ private:
       co_await timer.atTime(next);
       // After stop(), or once the id is another process's, nothing is written; the promise stays pending (it is joined
       // with the Server's other loops).
-      if (stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
+      if (state.stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
       if (neededLoopIsSilent()) {
         const auto since = monotonicTimeMs();
         noteHeartbeat("withheld", "silentMs", neededLoop.silentMs());
         do co_await timer.afterDelay(EXPIRY_CHECK_MS * kj::MILLISECONDS); while (neededLoopIsSilent());
-        if (stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
+        if (state.stopping || state.identityTaken) co_await kj::Promise<void>(kj::NEVER_DONE);
         noteHeartbeat("resumed", "withheldMs", monotonicTimeMs() - since);
       }
       // Woken late (a stalled loop): the heartbeat goes out for the latest slot that has come, not for one whose own
@@ -971,11 +1065,16 @@ private:
           const auto old = epoch;
           co_await registerEpoch(false);
           co_await writeHeartbeat();
+          requireLiveEpoch();
           state.selfExpired = false;
           state.leaseStatus = "active";
           std::cout << "[membership] {\"event\":\"re-registered\",\"nodeId\":" << quote(serverId) << ",\"oldEpoch\":\"" << old
                     << "\",\"epoch\":\"" << epoch << "\",\"observedAtUnixMs\":" << nowUnixMs() << "}" << std::endl;
           state.members[serverId] = selfMember();
+          // adopt() withdrew the expired row. Publish its replacement
+          // now, even if the next full listing is delayed or fails.
+          publishMemberDirectory(state);
+          if (membersCallback) membersCallback();
           next = lastHeartbeatOkDue;
           tasks.add(removeOldObjects());
         } catch (const kj::Exception& error) {
@@ -1009,11 +1108,21 @@ private:
 
   kj::Promise<void> listings() {
     while (true) {
-      co_await timer.afterDelay(config.listIntervalMs * kj::MILLISECONDS);
-      if (stopping) co_await kj::Promise<void>(kj::NEVER_DONE);
+      if (!requested) {
+        auto wake = kj::newPromiseAndFulfiller<void>();
+        wakeListing = kj::mv(wake.fulfiller);
+        co_await timer.afterDelay(config.listIntervalMs * kj::MILLISECONDS).exclusiveJoin(kj::mv(wake.promise));
+        wakeListing = nullptr;
+      }
+      if (state.stopping) co_await kj::Promise<void>(kj::NEVER_DONE);
+      // A request arriving during a LIST needs the next one. There is
+      // still only one producer of membership tables, in listing order.
+      auto batch = std::move(requested);
       try {
         co_await listMembers();
+        if (batch) batch->signal.fulfiller->fulfill();
       } catch (const kj::Exception& error) {
+        if (batch) batch->signal.fulfiller->reject(error.clone());
         // Static stability: the last member table and control-plane addresses stay in use.
         ++state.listFailures;
         listFailedSinceOk = true;
@@ -1037,7 +1146,7 @@ private:
   // the third heartbeat after two failed ones goes out at the deadline itself. Serving without ever having held the
   // epoch (its first success came too late) expires it as well: a new one is registered.
   void expireIfDue() {
-    if (!serving || stopping || state.identityTaken || state.selfExpired || !epoch) return;
+    if (!serving || state.stopping || state.identityTaken || state.selfExpired || !epoch) return;
     const auto judgment = nodeLease->judge(epoch);
     if (judgment.verdict == LeaseTracker::Verdict::HELD || judgment.verdict == LeaseTracker::Verdict::WAIT) return;
     nodeLease->close(epoch, judgment.reason);
@@ -1061,6 +1170,7 @@ private:
     state.selfExpiredAtUnixMs = nowUnixMs();
     state.leaseStatus = "expired";
     state.leaseConnected = false;
+    if (membersCallback) membersCallback();
     // Never renewed (once the store answers, a new epoch is registered); still held: the stateless calls addressed to it
     // are served.
     std::cout << "[membership] lease expired node=" << serverId << " old-epoch=" << epoch << std::endl;
@@ -1073,7 +1183,7 @@ private:
   // reported in the log and the state endpoint; a store where it does not hold is warned of, not refused. A measurement
   // the store failed is tried again every 5 s until one completes (Durable Objects wait for its answer).
   kj::Promise<void> measure() {
-    while (!stopping) {
+    while (!state.stopping) {
       try {
         auto measurement = co_await measureConditionalPut(store, memberProbePrefix(serverId), 4, 5);
         state.conditionalPutAtomic = measurement.atomic() ? "true" : "false";

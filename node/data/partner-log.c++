@@ -290,6 +290,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   std::map<Fence, kj::ForkedPromise<void>> finishing;
   std::map<Fence, kj::ForkedPromise<void>> completing;
   bool stopping = false;
+  bool drainRequested = false;
   std::optional<kj::ForkedPromise<void>> leaving;
   bool pressureActive = false;
   bool pressureAgain = false;
@@ -1079,18 +1080,21 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
   kj::Promise<std::optional<PartnerImage>> readPredecessor(StreamId id, uint64_t n) {
     std::optional<std::vector<std::string>> previous;
     for (;;) {
-      std::vector<std::string> names;
+      std::vector<PartnerListedFile> files;
       std::string cursor;
       std::set<std::string> cursors;
       do {
         auto page = co_await io.listDatabase(id.database, cursor);
         KJ_REQUIRE(page.next.empty() || cursors.insert(page.next).second, "stalled database listing");
-        names.insert(names.end(), std::make_move_iterator(page.names.begin()),
-            std::make_move_iterator(page.names.end()));
+        files.insert(files.end(), std::make_move_iterator(page.files.begin()),
+            std::make_move_iterator(page.files.end()));
         cursor = std::move(page.next);
       } while (!cursor.empty());
-      if (previous == names) co_return co_await io.verifyChain(id.position(n), std::move(names));
-      previous = std::move(names);
+      if (previous && std::ranges::equal(files, *previous, {}, &PartnerListedFile::name))
+        co_return co_await io.verifyChain(id.position(n), std::move(files));
+      auto& names = previous.emplace();
+      names.reserve(files.size());
+      for (auto& file: files) names.push_back(std::move(file.name));
     }
   }
 
@@ -1751,7 +1755,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         else jobs.add(checking.empty() ? scanning->addBranch() : checking.back().addBranch());
       }
     } else {
-      if (!leaving) tasks.add(leavePermanently());
+      if (drainRequested && !leaving) tasks.add(leavePermanently());
       discoverFenced();
     }
     co_await kj::joinPromises(jobs.releaseAsArray());
@@ -1799,7 +1803,7 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
       tasks.add(requestFinish(shard, term));
   }
 
-  kj::Promise<void> leavePermanently() {
+  void stopAppends() {
     stopping = true;
     if (!slots.empty()) {
       for (auto it = streams.begin(); it != streams.end();) {
@@ -1808,6 +1812,11 @@ struct PartnerLog::State final: kj::TaskSet::ErrorHandler {
         release(id, stream);
       }
     }
+  }
+
+  kj::Promise<void> leavePermanently() {
+    stopAppends();
+    drainRequested = true;
     if (leaving) return leaving->addBranch();
     return run(leaving.emplace(nullptr), [this] { return stopAndDrain(); });
   }
@@ -1869,6 +1878,17 @@ kj::Promise<void> PartnerLog::tick(uint64_t nowMs) {
 kj::Promise<PartnerPage> PartnerLog::finish(Shard shard, Term previous, Term successor,
     std::string cursor, uint32_t limit) {
   return state->canceler.wrap(state->finish(std::move(shard), previous, successor, std::move(cursor), limit));
+}
+
+kj::Promise<void> PartnerLog::closeForDeparture() {
+  state->stopAppends();
+  if (!state->io.admissionClosed()) co_await state->io.closeAdmissionAndFlush();
+  KJ_REQUIRE(state->io.admissionClosed(), "unconfirmed partner closure");
+}
+
+kj::Promise<void> PartnerLog::settleForDeparture() {
+  KJ_REQUIRE(state->stopping && state->io.admissionClosed(), "partner admission still open");
+  return state->settle(std::nullopt);
 }
 
 kj::Promise<void> PartnerLog::leavePermanently() {

@@ -106,12 +106,20 @@ deployed acme/hello-world v1 (active)
   package: 3 files, 4608 bytes; built in 2.2 s, deployed in 2.2 s
   trial load: node-1 (its quarantine process), 17 ms
   route */acme/hello-world  ->  http://127.0.0.1:18080/acme/hello-world
-  served by 1 node (tenant index revision 3) in 1.9 s
+  confirmed by 1 node (writer 0123456789abcdef, sequence 3) in 1.9 s
 ```
 
-The nodes read the cluster's desired state from the object store every 5 seconds, so a deployment reaches them within about 5 seconds; until then a node answers with what it had before --
-here `404 ROUTE_NOT_FOUND`, after a new version the previous one. So `cowctl deploy` waits until every node that is not draining reports that it has read the change (the last line), at most 15 seconds:
-past that it names the nodes that have not yet and succeeds all the same, since the change is made. `cowctl rollback` and `cowctl secret put` wait the same way, and `--no-wait` returns at once.
+The last line confirms that each node has processed the change from that writer.
+A node can confirm a change for a cold tenant and load the Worker on the first request.
+Until the node processes the change it may still serve the previous version or return
+`404 ROUTE_NOT_FOUND` for a new route.
+
+After a successful activation, `cowctl deploy` waits up to 15 seconds for
+[confirmation](../control-plane-api.md#deployment-confirmation-in-07).
+If the wait expires, the command reports that confirmation is pending and keeps
+the successful exit status. `cowctl rollback` and `cowctl secret put` wait the same way.
+With `cowctl deploy --no-wait`, the last line says `published` and gives the writer and
+sequence so you can check confirmation separately.
 
 ```text
 $ curl http://127.0.0.1:18080/acme/hello-world
@@ -193,6 +201,12 @@ cowctl usage
 Each node records, per hour and per tenant: requests, CPU milliseconds, egress bytes, log lines, isolate time; it writes them once a minute (so a request you just sent takes a little while to appear).
 `--since 7d` shows earlier ones; the administrator sees all tenants with `cowctl usage --all`.
 
+With the [0.7 usage reply](../control-plane-api.md#9-usage), `cowctl usage` and
+`cowctl tenant get` mark partial counts as `(incomplete)`. `unavailable` means
+the server could verify no count. `no recorded hours` means the range was empty.
+A measured zero prints as a number. If `--all` returns `USAGE_TENANT_REQUIRED`,
+repeat the query with `--tenant <id>` for each tenant.
+
 ## 8. A second tenant
 
 ```bash
@@ -265,7 +279,7 @@ each example's own `README.md` gives these commands for it.
 
 ## 11. Cleaning up
 
-Check the control plane, desired-state revisions and nodes with `cowctl status`. The Compose command then stops the cluster and deletes all its data.
+Check the control plane and nodes with `cowctl status`. The Compose command then stops the cluster and deletes all its data.
 
 ```bash
 cowctl status
@@ -274,12 +288,17 @@ cowctl status
 
 ```text
 $ cowctl status
-control plane http://127.0.0.1:18090: coworkerd-apiserver 0.6.4 (source <package source>), tenants revision 11, credentials revision 3; tenant acme
-node-1  active  coworkerd 0.6.4
+control plane http://127.0.0.1:18090: coworkerd-apiserver 0.7.0 (source <package source>); tenant acme
+node-1  active  coworkerd 0.7.0 (summary 2.0 s old)
 ```
 
-`cowctl status` names the control plane -- its `source` is the commit its binaries were built from, an example above --, the revisions of the tenant index and the credentials index it holds (each change of the desired state is a new revision in the object store), and the nodes;
-with the admin credential it also shows each node's processes and the revision of the deployment state the node serves. To stop without deleting: `down` without `-v`; at the next `up`, the tenants, credentials, deployments and secrets are all still there.
+`source` identifies the commit used to build the control plane. The summary age shows
+how recently the node reported its state. With an admin credential, `cowctl status`
+also shows each node's processes, how many tenants it tracks and, when the summary
+has room, how many Worker entries its loaded manifests contain.
+
+To stop the cluster and keep the data, run `docker compose --profile cluster down` in the same
+directory without `-v`. The next `up` uses the existing tenants, credentials, deployments and secrets.
 
 ## 12. Commands
 
@@ -291,7 +310,7 @@ with the admin credential it also shows each node's processes and the revision o
 | `cowctl rollback <version> [--no-wait]` | Make a version the active one |
 | `cowctl remove [--yes]` | Stop serving this Worker (its versions are kept; `deploy` again restores it) |
 | `cowctl secret put <NAME> [--from-file FILE] [--no-wait]`, `secret list`, `secret delete <NAME>` | Secrets |
-| `cowctl status` | The control plane, the desired state's revisions, the cluster's nodes and their versions (with the admin credential also their processes and the deployment revision they serve) |
+| `cowctl status` | Show the control plane, nodes and versions. Administrators also see processes and local catalog counts. |
 | `cowctl logs [--follow] [--since 10m] [--limit N] [--json]` | This Worker's logs |
 | `cowctl usage [--since 24h] [--until TIME] [--all]` | Hourly usage |
 | `cowctl tenant create\|list\|get\|update\|delete` (administrator) | Tenants: hostnames (`--hostname`), quotas (`--quota name=value`), default limits |

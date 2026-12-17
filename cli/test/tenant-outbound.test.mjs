@@ -22,8 +22,8 @@ async function fixture(t, reply) {
     for await (const part of request) body += part;
     requests.push({ method: request.method, path: request.url, body: body ? JSON.parse(body) : undefined });
     bodies.push(body);
-    const result = reply ? reply(request.url) : state;
-    response.writeHead(200, { 'content-type': 'application/json' }).end(
+    const result = reply ? reply(request.url, response) : state;
+    response.writeHead(response.statusCode, { 'content-type': 'application/json' }).end(
       typeof result === 'string' ? result : JSON.stringify(result));
   });
   server.listen(0, '127.0.0.1');
@@ -255,5 +255,61 @@ test('tenant get and usage preserve large hourly and total counters', async t =>
     const text = '9007199254740993 requests, 12.3 CPU ms, 9007199254740992 egress bytes, ' +
       '18446744073709551615 log lines, 1.7 isolate-seconds';
     assert.equal(human.stdout.split(text).length - 1, occurrences);
+    assert.doesNotMatch(human.stdout, /incomplete|unavailable|no recorded hours/);
+  }
+});
+
+test('usage and tenant get distinguish incomplete, unavailable, empty and zero usage', async t => {
+  const partial = { complete: false, requests: JSON.rawJSON('9007199254740993'), cpuMs: 12.25,
+    egressBytes: JSON.rawJSON('18446744073709551615'), logLines: 8, isolateMs: 1700 };
+  const unavailable = { complete: false, unavailable: true, nodes: 0, nodeRows: 0 };
+  const zero = { complete: true, requests: 0, cpuMs: 0, egressBytes: 0, logLines: 0, isolateMs: 0 };
+  const partialText = '9007199254740993 requests, 12.3 CPU ms, 18446744073709551615 egress bytes, ' +
+    '8 log lines, 1.7 isolate-seconds (incomplete)';
+  const zeroText = '0 requests, 0.0 CPU ms, 0 egress bytes, 0 log lines, 0.0 isolate-seconds';
+  let detail, range;
+  const { run } = await fixture(t, url => url === '/v1/tenants/default' ? detail : range);
+  for (const [total, text, hours] of [
+    [partial, partialText, [[partial, partialText], [unavailable, 'unavailable']]],
+    [unavailable, 'unavailable', [[unavailable, 'unavailable']]],
+    [{ complete: true, nodes: 0, nodeRows: 0 }, 'no recorded hours', []],
+    [zero, zeroText, [[zero, zeroText]]],
+  ]) {
+    detail = { tenant: { id: 'default', status: 'active', createdAtUnixMs: 0 }, usageLast24h: total };
+    const from = Date.UTC(2026, 0, 1);
+    for (const args of [['usage', '--all'], ['usage', '--tenant', 'default'], ['tenant', 'get', 'default']]) {
+      const all = args.includes('--all');
+      const rows = hours.map(([row], i) => ({ hour: '2026-01-01T0' + i,
+        startUnixMs: from + i * 3600000, ...(all && { tenant: 'default' }), ...row }));
+      range = { ...(!all && { tenant: 'default' }), from, to: from + 7200000, by: 'hour', nodes: ['a', 'b'], rows, total };
+      const human = await run(args);
+      assert.equal(human.code, 0, human.stderr);
+      const lines = human.stdout.trimEnd().split('\n');
+      if (args[0] === 'tenant') assert.equal(lines.at(-1), '  last 24 h: ' + text);
+      else assert.deepEqual(lines.slice(1), [
+        ...rows.map((row, i) => '  ' + row.hour + (all ? ' default' : '') + '  ' + hours[i][1]), '  total  ' + text,
+      ]);
+      const json = await run([...args, '--json']);
+      assert.equal(json.code, 0, json.stderr);
+      assert.equal(json.stdout.trim(), JSON.stringify(args[0] === 'tenant' ? detail : range, null, 2));
+    }
+  }
+});
+
+test('usage reports a tenant filter requirement separately from a storage failure', async t => {
+  let status, code, reason;
+  const { run } = await fixture(t, (url, response) => {
+    response.statusCode = status;
+    return { code, reason };
+  });
+  for ([status, code, reason] of [
+    [422, 'USAGE_TENANT_REQUIRED', 'query one tenant at a time'],
+    [503, 'STORAGE_UNAVAILABLE', 'cannot read usage'],
+  ]) {
+    const result = await run(['usage', '--all']);
+    assert.notEqual(result.code, 0);
+    assert.equal(result.stdout, '');
+    assert.ok(result.stderr.includes(code + ': ' + reason), result.stderr);
+    assert.equal(result.stderr.includes('cowctl usage --tenant'), status === 422);
   }
 });

@@ -73,7 +73,8 @@ private:
 
 // One source database per lookup. List the whole prefix without a delimiter.
 // Read and validate the LTX metadata against the file name with ranges pinned
-// to the listed ETag. A changed validator or missing file fails the lookup.
+// to the listed ETag. Check the listed byte length against HEAD on both
+// inspection and replay. HEAD cannot supply missing LIST evidence.
 class RestoreSource {
 public:
   virtual ~RestoreSource() = default;
@@ -82,11 +83,12 @@ public:
     int64_t unixMs;
     uint64_t preChecksum, postChecksum;
   };
-  virtual kj::Promise<End> inspect(FileKey, std::string etag) = 0;
+  virtual kj::Promise<End> inspect(FileKey, std::string etag, uint64_t listedBytes) = 0;
 
   struct Part {
     File file;
     std::string etag;
+    uint64_t listedBytes;
     End end;
   };
   // Replay only these files, in order, with the same strong validators

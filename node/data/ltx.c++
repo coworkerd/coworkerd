@@ -307,6 +307,57 @@ Sidecar buildSidecar(uint32_t size, uint32_t count, const Pages& pages) {
   return result;
 }
 
+std::string compressPage(std::string_view page) {
+  if (page.size() > 65536 || !validSize(page.size())) throw Error::PAGE;
+  std::string out(LZ4_compressBound(page.size()), 0);
+  int n = LZ4_compress_default(page.data(), out.data(), int(page.size()), int(out.size()));
+  if (!n) throw Error::PAGE;
+  // Do not retain the uncompressed capacity for a small block.
+  return out.substr(0, n);
+}
+
+std::string expandPage(std::string_view block, uint32_t size) {
+  if (!validSize(size) || block.size() > size_t(LZ4_compressBound(size))) throw Error::PAGE;
+  std::string page(size, 0);
+  if (LZ4_decompress_safe(block.data(), page.data(), int(block.size()), int(size)) != int(size))
+    throw Error::PAGE;
+  return page;
+}
+
+void LogSize::put(uint32_t page, uint32_t blockBytes) {
+  auto& old = blocks[page];
+  bytes -= old;
+  old = blockBytes;
+  bytes += old;
+}
+
+void LogSize::truncate(uint32_t count) {
+  while (!blocks.empty() && blocks.rbegin()->first > count) {
+    bytes -= blocks.rbegin()->second;
+    blocks.erase(std::prev(blocks.end()));
+  }
+}
+
+bool LogSize::fits(uint64_t limit) const {
+  // Header, block prefixes, zero page header, index terminator, index
+  // length and two checksums. Only the index tuples vary in width.
+  auto fixed = HEADER_SIZE + bytes + blocks.size() * (PAGE_HEADER + LENGTH_SIZE) + PAGE_HEADER + 1 + 24;
+  if (fixed > limit) return false;
+  // At most 5 + 10 + 5 varint bytes per (page, offset, block length).
+  if (blocks.size() <= (limit - fixed) / 20) return true;
+  uint64_t offset = HEADER_SIZE;
+  std::string tuple;
+  for (auto [number, size]: blocks) {
+    auto length = PAGE_HEADER + LENGTH_SIZE + size;
+    tuple.clear();
+    appendEntry(tuple, {number, offset, length});
+    fixed += tuple.size();
+    if (fixed > limit) return false;
+    offset += length;
+  }
+  return true;
+}
+
 Trailer write(const Header& h, uint64_t post, const Pages& pages, const Chunk& chunk) {
   validate(h);
   Crc crc;

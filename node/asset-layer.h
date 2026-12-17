@@ -103,6 +103,31 @@ private:
   std::map<std::string, Sources> workers;
 };
 
+// CONTROL can decide an asset or refusal before the accepting loop offers
+// an HTTP response. Keep the exact headers and move the verified bytes.
+class PreparedHttpReply final: public kj::HttpService {
+public:
+  PreparedHttpReply(uint status, kj::StringPtr text, const kj::HttpHeaders& headers,
+      std::string bytes = {}, std::optional<uint64_t> length = {})
+      : status(status), text(kj::str(text)), headers(headers.clone()),
+        length(length.value_or(bytes.size())), bytes(std::move(bytes)) {}
+
+  kj::Promise<void> send(Response& response) {
+    auto output = response.send(status, text, headers, length);
+    if (!bytes.empty()) co_await output->write(kj::arrayPtr(bytes.data(), bytes.size()).asBytes());
+  }
+  kj::Promise<void> request(kj::HttpMethod, kj::StringPtr, const kj::HttpHeaders&,
+      kj::AsyncInputStream&, Response& response) override {
+    return send(response);
+  }
+private:
+  uint status;
+  kj::String text;
+  kj::HttpHeaders headers;
+  uint64_t length;
+  std::string bytes;
+};
+
 // The asset layer of a version with assets: Cloudflare's router and
 // asset worker as wrangler 4.136.1 implements them. It sends a request to the
 // Worker or answers it from the assets, without workerd, a lease or placement:
@@ -118,17 +143,33 @@ public:
 
   double deadline() const { return monotonicTimeMs() + ttlMs; }
 
+  // Binding selection can supply a per-request package. Keep the timer,
+  // header table and counters on this loop and leave its reader unchanged.
+  AssetLayer withReader(AssetReader* selected) const {
+    return AssetLayer(selected ? *selected : reader, stats, timer, ttlMs, headerTable);
+  }
+
   // False when the request belongs to the Worker.
   kj::Promise<bool> serve(const VersionDefinition& version, Source source, kj::HttpMethod method, const std::string& path,
       const kj::HttpHeaders& headers, kj::HttpService::Response& response, double deadline) {
+    auto reply = co_await prepare(version, source, method, path, headers, deadline);
+    KJ_IF_SOME(http, reply) {
+      co_await http->send(response);
+      co_return true;
+    }
+    co_return false;
+  }
+
+  // An absent reply selects the Worker from this same version.
+  kj::Promise<kj::Maybe<kj::Own<PreparedHttpReply>>> prepare(const VersionDefinition& version, Source source,
+      kj::HttpMethod method, const std::string& path, const kj::HttpHeaders& headers, double deadline) {
     auto& counters = stats.counters(version.workerId, source);
     ++counters.requests;
     auto manifest = co_await readIndex(version.contentHash, deadline);
     const auto& index = manifest.index;
     if (!index) {
       ++counters.unavailable;
-      co_await sendText(response, 503, "Service Unavailable", unavailableJson(manifest.reason, deadline), "application/json");
-      co_return true;
+      co_return unavailable(manifest.reason, deadline);
     }
     if (source != Source::ASSETS_BINDING) {
       using Route = coworkerd::AssetRoute;
@@ -136,7 +177,7 @@ public:
       if (route.target == Route::Target::WORKER) {
         ++counters.toWorker;
         if (route.reason == Route::Reason::MISS) ++counters.misses; else ++counters.runWorkerFirst;
-        co_return false;
+        co_return kj::none;
       }
       if (route.reason == Route::Reason::EXCLUDED) ++counters.excluded;
       if (route.reason == Route::Reason::NAVIGATION) ++counters.navigationFallbacks;
@@ -146,14 +187,12 @@ public:
     if (!intent.asset) {
       ++counters.misses;
       ++counters.notFound;
-      response.send(404, "Not Found", kj::HttpHeaders(headerTable), uint64_t(0));
-      co_return true;
+      co_return kj::heap<PreparedHttpReply>(404, "Not Found", kj::HttpHeaders(headerTable));
     }
     // A path the asset layer answers takes only GET and HEAD, with or without a Worker.
     if (method != kj::HttpMethod::GET && method != kj::HttpMethod::HEAD) {
       ++counters.methodNotAllowed;
-      response.send(405, "Method Not Allowed", kj::HttpHeaders(headerTable), uint64_t(0));
-      co_return true;
+      co_return kj::heap<PreparedHttpReply>(405, "Method Not Allowed", kj::HttpHeaders(headerTable));
     }
     if (intent.fallback) { ++counters.misses; ++counters.fallbacks; } else ++counters.hits;
     const auto& asset = *intent.asset;
@@ -168,27 +207,22 @@ public:
     auto condition = requestHeader(headers, "if-none-match");
     if (condition && etagMatches(*condition, etag)) {
       ++counters.notModified;
-      response.send(304, "Not Modified", out, uint64_t(0));
-      co_return true;
+      co_return kj::heap<PreparedHttpReply>(304, "Not Modified", out);
     }
     if (method == kj::HttpMethod::HEAD) {
       auto length = kj::str(asset.bytes);
       out.setPtr(kj::HttpHeaderId::CONTENT_LENGTH, length);
-      response.send(status, text, out, asset.bytes);
-      co_return true;
+      co_return kj::heap<PreparedHttpReply>(status, text, out, std::string{}, asset.bytes);
     }
     // Bytes from the local module cache, fetched by hash on first use and
     // verified on every read: a failure is an explicit 503, never other bytes.
     auto read = co_await readBytes(asset.sha256, deadline);
     if (!read.reason.empty()) {
       ++counters.unavailable;
-      co_await sendText(response, 503, "Service Unavailable", unavailableJson(read.reason, deadline), "application/json");
-      co_return true;
+      co_return unavailable(read.reason, deadline);
     }
     counters.bytes += read.bytes.size();
-    auto body = response.send(status, text, out, read.bytes.size());
-    co_await body->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(read.bytes.data()), read.bytes.size()));
-    co_return true;
+    co_return kj::heap<PreparedHttpReply>(status, text, out, std::move(read.bytes));
   }
 
   // A request header by case-insensitive name; repeated fields joined as a list.
@@ -214,12 +248,10 @@ public:
   }
 
 private:
-  kj::Promise<void> sendText(kj::HttpService::Response& response, uint status, kj::StringPtr statusText, std::string text,
-      kj::StringPtr contentType) {
+  kj::Own<PreparedHttpReply> unavailable(const std::string& reason, double deadline) {
     kj::HttpHeaders headers(headerTable);
-    headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, contentType);
-    auto body = response.send(status, statusText, headers, text.size());
-    co_await body->write(kj::arrayPtr(reinterpret_cast<const kj::byte*>(text.data()), text.size()));
+    headers.setPtr(kj::HttpHeaderId::CONTENT_TYPE, "application/json");
+    return kj::heap<PreparedHttpReply>(503, "Service Unavailable", headers, unavailableJson(reason, deadline));
   }
 
   static std::string unavailableJson(const std::string& reason, double deadline) {

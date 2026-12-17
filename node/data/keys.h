@@ -104,8 +104,10 @@ struct FileKey {
   bool operator==(const FileKey&) const = default;
 };
 
+inline constexpr std::string_view DATA_PREFIX = "do/";
 std::string namespacePrefix(std::string_view namespaceId);
 std::string shardsPrefix(std::string_view namespaceId);
+std::optional<Shard> parseShardPrefix(std::string_view prefix);
 std::string epochsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard);
 std::string alarmsPrefix(const Shard& shard, std::string_view objectId);

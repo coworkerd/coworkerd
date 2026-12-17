@@ -115,8 +115,12 @@ struct PartnerImage {
   uint64_t checksum;  // post-apply checksum at through
   uint32_t pageSize;
 };
+struct PartnerListedFile {
+  std::string name, etag;  // relative name and the validator returned by LIST
+  uint64_t size = 0;
+};
 struct PartnerListingPage {
-  std::vector<std::string> names;  // relative to the database, in key order
+  std::vector<PartnerListedFile> files;  // in key order, including unknown names
   std::string next;  // empty at end
 };
 
@@ -223,7 +227,8 @@ public:
   // listings show the same names. One page of one listing, following the
   // cursor; propagate failures.
   virtual kj::Promise<PartnerListingPage> listDatabase(Database, std::string cursor) = 0;
-  // Only with names that two successive complete listings agreed on.
+  // Two successive complete listings agreed on the names. Preserve the
+  // second scan's metadata. HEAD must match the selected length and ETag.
   // Verify the eligible chain among exactly these names through this
   // position, including checksums. Return the verified image ending there.
   // If none ends there but a file of the same term on the selected chain
@@ -233,7 +238,7 @@ public:
   // its records. Until a retry succeeds, a failure or an empty result
   // blocks the create and so the first page of a finish answer.
   virtual kj::Promise<std::optional<PartnerImage>> verifyChain(PartnerPosition,
-      std::vector<std::string> names) = 0;
+      std::vector<PartnerListedFile> files) = 0;
   // For both bucket operations recheck namespaceState at actual send
   // if queued. Never issue another write after observing deletion.
   // Before each self-upload of database zero create a due-now hint under
@@ -327,6 +332,10 @@ public:
   // cancel its forced upload. A successor request alone is no
   // evidence of OPEN. Support restart and a new successor.
   kj::Promise<PartnerPage> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
+  // CONTROL first closes admission, then sends notices while LOG settles
+  // admitted writes. Neither result proves the journal has been uploaded.
+  kj::Promise<void> closeForDeparture();
+  kj::Promise<void> settleForDeparture();
   // Permanent departure only. Immediately stop admitting all appends,
   // persist that decision, settle admitted writes and upload every held
   // range. Retry after failure or restart. The caller handles retirement.

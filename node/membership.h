@@ -204,6 +204,7 @@ struct MembershipView: MemberTable {
   uint64_t lastListDateUnixMs = 0;
   // This node's durable processes, as its heartbeat announces them.
   uint32_t durableProcesses = 1;
+  bool stopping = false;  // Set before withdrawing the heartbeat. Never cleared.
   // Past the TTL without a heartbeat written, by this node's monotonic clock: the others drop it, and it places on
   // itself only when no other member takes a call (the calls addressed to an epoch it held are still served), until it
   // registers a new epoch.
@@ -265,6 +266,19 @@ public:
   virtual ~Membership() noexcept(false) { incarnation->clear(); }
   std::shared_ptr<const ExecutionIncarnationPublication> executionIncarnation() const { return incarnation; }
   const MemberDirectoryPublication& memberDirectoryPublication() const { return directory; }
+  // The control loop installs this once, before starting membership.
+  // Use the membership's client for the conditional create and read-back.
+  // activate() includes the directory, retirement and admission checks.
+  // current() checks ownership synchronously after the final suspension.
+  struct EpochAdmission {
+    std::function<kj::Promise<bool>(ObjectStore&, MemberRecord, kj::Timer&, uint32_t settleMs)> activate;
+    std::function<bool(const MemberRecord&)> current;
+    // A settled replay has no heartbeat and is never a service epoch.
+    std::function<bool(uint64_t)> replayed = {};
+  };
+  virtual void installEpochAdmission(EpochAdmission) {
+    KJ_FAIL_REQUIRE("epoch admission requires object store membership");
+  }
   virtual const MembershipView& view() const = 0;
   virtual kj::Promise<void> start() = 0;
   virtual kj::Promise<void> run() = 0;
@@ -285,8 +299,15 @@ public:
   // objectStore: this node's bounded state summary (members/<nodeId>/<epoch>.summary) on ObjectStoreLane::SHARED,
   // under the same epoch/stop/identity guards as writeSuspects().
   virtual kj::Promise<void> writeSummary(std::string bytes) { return kj::READY_NOW; }
-  // objectStore: called when something of the MemberTable changed; before onEpochChange for what a new epoch changes.
+  // objectStore: current view synchronously on installation after start, then
+  // every table change and admission withdrawal. Runs before the lease,
+  // identity or epoch callback that consumes the new view.
   virtual void onMembers(std::function<void()> callback) {}
+  // A shard listing can see a new registration before the periodic
+  // address refresh. Wait for the normal member reader to publish it.
+  virtual kj::Promise<void> refreshMembers() {
+    KJ_FAIL_REQUIRE("member refresh requires object store membership");
+  }
   // objectStore: called when this process adopts a new membership epoch.
   virtual void onEpochChange(std::function<void()> callback) {}
   // objectStore: every live member's suspects object whose ETag changed since this membership last read it, once per

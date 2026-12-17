@@ -228,12 +228,67 @@ void secretRotations() {
   KJ_REQUIRE(bounded && admitted > 59000 && state.find("\"refused\":{\"full\":0,\"share\":0,\"earlier\":0,\"cooled\":0}") != std::string::npos,
       "the dictionary must stay bounded and never refuse", largest, sharedLargest);
 }
+// A catalog selection can outlast the view that supplied it. Exercise
+// two deadlines for one value, a third for its replacement and an
+// independent process hold. All times are on the same synthetic clock.
+void catalogReservations() {
+  SecretDictionary::Limits limits;
+  limits.graceMs = 10;
+  limits.compactEveryMs = 0;
+  auto old = syntheticValue(), next = syntheticValue(), trial = syntheticValue();
+  SecretDictionary::Current current{{"a", {old}}, {"aa", {old}}};
+  SecretDictionary dictionary(limits, sharedSink());
+  dictionary.useCatalog(current);
+  auto refused = [](auto action) {
+    try { action(); } catch (const kj::Exception&) { return; }
+    KJ_FAIL_REQUIRE("replaced the catalog with another view");
+  };
+  refused([&] { dictionary.setCurrent({}); });
+  refused([&] { dictionary.useCatalog(current); });
+  KJ_REQUIRE(!dictionary.admit("a", {old}, 1, 40));
+  KJ_REQUIRE(!dictionary.admit("a", {old}, 2, 20));
+  KJ_REQUIRE(!dictionary.admit("aa", {old}, 2, 70));
+  KJ_REQUIRE(dictionary.earlierValues().empty());
+  current.at("a") = {next};
+  KJ_REQUIRE(dictionary.earlierBytes("a") && !dictionary.earlierBytes("aa") &&
+      dictionary.earlierValues() == std::vector<std::string>{old}, "rotation lost an admitted value");
+  KJ_REQUIRE(!dictionary.admit("a", {next}, 3, 60));
+  KJ_REQUIRE(!dictionary.admit("a", {trial}, 4, 25));
+  KJ_REQUIRE(dictionary.sent("a", {next}, "p0", 1, "plan", true, 5, 20));
+  auto collect = [&](double now) { dictionary.collect(now, {residents("p0", 1, {"plan"})}); };
+  collect(34);
+  KJ_REQUIRE(dictionary.holds(trial) && dictionary.earlierValues().size() == 2);
+  collect(35);
+  KJ_REQUIRE(!dictionary.holds(trial) && dictionary.earlierValues() == std::vector<std::string>{old},
+      "an unrelated deadline extended a private trial");
+  collect(49);
+  KJ_REQUIRE(dictionary.earlierBytes("a") > 0, "released before the selected value's last grace");
+  collect(50);
+  KJ_REQUIRE(!dictionary.earlierBytes("a") && dictionary.holds(old) && dictionary.tenantBytes("aa") > 0,
+      "shared value conflated two tenants");
+  current.erase("a");
+  collect(81);
+  KJ_REQUIRE(!dictionary.holds(old) && dictionary.holds(next) &&
+      dictionary.earlierValues() == std::vector<std::string>{next}, "lost a retired resident's process hold");
+  dictionary.collect(90, {});
+  dictionary.collect(99, {});
+  KJ_REQUIRE(dictionary.holds(next));
+  dictionary.collect(100, {});
+  KJ_REQUIRE(!dictionary.holds(next) && !dictionary.bytes(), "leaked a retired plan");
+
+  SecretDictionary active(limits, sharedSink());
+  active.setCurrent(current);
+  KJ_REQUIRE(!active.admit("aa", {old}, 1, 20));
+  refused([&] { active.useCatalog(current); });
+}
+
 // The two limits, with small values: a tenant past its earlier-value limit is
 // refused (and recovers once its isolates are gone), a call that does not fit
 // in the node's total is refused while the tenants already in keep running,
 // what a process that names no isolates got stays until the generation is
 // gone, and a descriptor the region cannot hold is never sent.
 void secretLimits() {
+  catalogReservations();
   SecretDictionary::Limits limits;
   limits.nodeBytes = 64 * 1024;
   limits.nodePatterns = 1000;

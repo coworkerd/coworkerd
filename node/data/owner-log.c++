@@ -630,6 +630,10 @@ std::unique_ptr<NodeUploadBudget> makeNodeUploadBudget(uint64_t limitBytes) {
   return std::make_unique<UploadBudget>(limitBytes);
 }
 
+struct ConfirmationWatch {
+  std::function<void(uint64_t)> update;
+};
+
 struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   struct Reservation final : PendingReservation {
     std::weak_ptr<Ledger> owner;
@@ -713,7 +717,9 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   // Each prefix is cumulative. The tail includes confirmed entries until
   // the uploader verifies them. A pending flush is never uploadable.
   uint64_t bucket, confirmed, local;
+  uint64_t lastWriteMs = io.monotonicMs();
   uint64_t flushed;
+  std::weak_ptr<const ConfirmationWatch> observer;
   // A store answer can end past the flushed prefix. A snapshot includes
   // the unlogged tail (§11). Each later flush through this end settles.
   uint64_t covered;
@@ -763,7 +769,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   bool leased() const { return io.openAndLeased(record); }
-  bool active() const { return !draining && leased(); }
+  bool active() const { return !draining && leased() && io.mayConfirm(); }
 
   void notify(const std::string& name, Partner& peer, bool repeat = false) {
     if (!bucket || (!repeat && bucket <= peer.notified) || !leased()) return;
@@ -810,6 +816,11 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     }));
   }
 
+  void updateHistory() {
+    if (confirmed == last()) io.writesPending(false);
+    if (auto watch = observer.lock()) watch->update(confirmed);
+  }
+
   void advance(uint64_t through) {
     auto previous = confirmed;
     while (confirmed < through) {
@@ -824,7 +835,10 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
       ledger->release(entry.charge);
       entry.reply = nullptr;
     }
-    if (confirmed > previous) node.confirmed(db, term, confirmed);
+    if (confirmed > previous) {
+      node.confirmed(db, term, confirmed);
+      updateHistory();
+    }
   }
 
   // Settle the bucket's coverage through the contiguous flushed prefix,
@@ -845,12 +859,14 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
     // The store answered in the live epoch. Expiry between individual
     // client replies cannot undo that coverage or confirm another request.
     advance(through);
+    auto prior = confirmed;
     while (confirmed < through) {
       auto& entry = at(++confirmed);
       entry.protect();
       if (entry.reply) entry.reply->fulfill(Confirmation::NOT_CONFIRMED);
       ledger->release(entry.charge);
     }
+    if (confirmed > prior) updateHistory();
     for (auto& [name, peer] : partners) {
       peer.retire(through);
       peer.refused.reset();
@@ -977,8 +993,36 @@ OwnerLog::OwnerLog(Database database, TermRecord term, RecoveredDatabase recover
 
 OwnerLog::~OwnerLog() = default;
 
+uint64_t OwnerLog::confirmedThrough(const Database& db, Term term) const {
+  KJ_REQUIRE(state->db == db && state->term == term, "unrelated confirmation position");
+  return state->confirmed;
+}
+
+std::shared_ptr<const ConfirmationWatch> OwnerLog::observeConfirmed(
+    const Database& db, Term term, std::function<void(uint64_t)> observe) {
+  KJ_REQUIRE(state->db == db && state->term == term && state->observer.expired() && observe,
+      "unrelated or duplicate confirmation observer");
+  auto watch = std::make_shared<const ConfirmationWatch>(ConfirmationWatch{std::move(observe)});
+  state->observer = watch;
+  return watch;
+}
+
 Pending OwnerLog::pending() const {
   return state->ledger->pending(state->io.monotonicMs());
+}
+
+Pending OwnerLog::unconfirmed() const {
+  const auto& s = *state;
+  Pending result{};
+  const auto now = s.io.monotonicMs();
+  // Confirmed records may still be awaiting upload. Their ledger
+  // charges have already been released, so stop at the confirmed prefix.
+  for (auto it = s.tail.rbegin(); it != s.tail.rend() && it->commit->number > s.confirmed; ++it) {
+    ++result.count;
+    result.bytes += it->charge->bytes;
+    result.oldestAgeMs = std::max(result.oldestAgeMs, now - it->charge->since);
+  }
+  return result;
 }
 
 void OwnerLog::stopConfirming() {
@@ -1025,6 +1069,7 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
     throw std::invalid_argument("only the root database can set an alarm");
   }
   auto delta = changes(frames, s.cache, s.sums);
+  auto written = s.io.monotonicMs();
   auto checksum = postChecksum(s.cache, s.checksum, delta, s.sums);
   auto n = s.last() + 1;
   auto commit = std::make_shared<const Commit>(Commit{
@@ -1042,6 +1087,8 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   cache.resize(delta.count);
   for (auto [page, value] : delta.pages) cache[page - 1] = value;
   s.checksum = checksum;
+  s.lastWriteMs = written;
+  if (n == s.confirmed + 1) s.io.writesPending(true);
 
   // From here on, a timeout means possibly written. A client retry must
   // be idempotent. Neither the local operation nor replication belongs to
@@ -1098,6 +1145,11 @@ void OwnerLog::resume(std::string name, rpc::Position::Reader pos, ResumeReason 
   if (through < s.bucket) s.notify(name, peer, true);
   peer.sent = cursor;
   s.send(name, peer, peer.retries);
+}
+
+OwnerLog::Publication OwnerLog::publication() const {
+  auto& s = *state;
+  return {s.local, s.confirmed, s.lastWriteMs, uint64_t{s.cache.pageSize} * s.cache.checksums.size()};
 }
 
 std::vector<Commit> OwnerLog::unuploaded(uint64_t after, uint32_t limit) const {

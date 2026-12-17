@@ -4,6 +4,7 @@
 #include "object-store.h"
 #include "object-store-test-support.h"
 #include "state/keys.h"
+#include "state/deployment-status.h"
 
 #include <kj/debug.h>
 
@@ -481,10 +482,10 @@ void retryRules() {
   KJ_REQUIRE(fake.seen[fake.seen.size() - 3].connection == warm, "the first create went on the kept connection");
 }
 
-// Exercise each public operation against the same sequence, with the last 503 using a different S3 error code.
+// Exercise the operations with retries. The last 503 uses a different S3 error code.
 void backoff() {
   using Act = FakeStore::Act;
-  for (const auto& method : {"get", "list", "put", "create"}) {
+  for (const auto& method : {"get", "list", "create"}) {
     for (uint32_t failures : {1, 3, 4}) {
       auto io = kj::setupAsyncIo();
       FakeStore fake(io);
@@ -494,7 +495,7 @@ void backoff() {
       ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
       const std::string_view operation(method);
       const std::string bytes = "test writer";
-      const std::string key = operation == "put" ? "modules/" + objectSha256(bytes) : "do/retry";
+      const std::string key = "do/retry";
       uint32_t attempts = 0;
       fake.decide = [&](const Seen& request) {
         if (operation == "create" && request.method == "GET") return Act::NOT_FOUND;
@@ -512,8 +513,6 @@ void backoff() {
           }
         } else if (operation == "list") {
           KJ_REQUIRE(within(io, store.list("do/")).pages == 1);
-        } else if (operation == "put") {
-          KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200);
         } else {
           const auto result = within(io, store.create(key, bytes));
           KJ_REQUIRE(result.created && result.readBack && result.retries == failures);
@@ -553,13 +552,13 @@ void backoffSafety() {
   auto config = fake.config();
   config.retryInitialBackoffMs = config.retryMaxBackoffMs = 4;
   ObjectStore store(config, io.provider->getNetwork(), io.provider->getTimer());
-  for (const auto& key : {"members/a/heartbeat", "cluster/tenants/current", "alarm-wake/by-owner/a/marker"}) {
+  for (const auto& key : {"members/a/heartbeat", "tenants/app/current", "alarm-wake/by-owner/a/marker"}) {
     fake.decide = [](const Seen&) { return Act::UNAVAILABLE; };
     const auto before = fake.seen.size();
     KJ_REQUIRE(fails(io, store.put(key, "mutable")));
     KJ_REQUIRE(fake.seen.size() == before + 1, key);
   }
-  const auto wrongHash = "modules/" + objectSha256("different bytes");
+  const auto wrongHash = state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256("different bytes")});
   const auto writes = fake.count("PUT");
   KJ_REQUIRE(fails(io, store.put(wrongHash, "mutable")));
   KJ_REQUIRE(fake.count("PUT") == writes + 1);
@@ -568,8 +567,8 @@ void backoffSafety() {
   KJ_REQUIRE(store.stats().retries == 0);
 
   const std::string content = "code bytes";
-  const auto contentKey = "modules/" + objectSha256(content);
-  for (auto act : {Act::BARE_503, Act::OTHER_503, Act::BAD_GATEWAY}) {
+  const auto contentKey = state::key(state::CodeKey{"app", state::CodeKey::MODULE, objectSha256(content)});
+  for (auto act : {Act::SLOW_DOWN, Act::UNAVAILABLE, Act::BARE_503, Act::OTHER_503, Act::BAD_GATEWAY}) {
     fake.decide = [act](const Seen&) { return act; };
     const auto before = fake.seen.size();
     KJ_REQUIRE(fails(io, store.put(contentKey, content)));
@@ -1254,25 +1253,17 @@ void errorAnswers() {
   const std::string bytes = "test writer", digest = objectSha256(bytes);
   const auto module = state::key(state::CodeKey{"app", state::CodeKey::MODULE, digest});
   KJ_REQUIRE(module == "tenants/app/modules/" + digest);
-  // The existing replay policy applies only to the legacy top-level
-  // digest path. A tenant PUT returns the decoded failure to its caller.
-  for (const auto& key : {"modules/" + digest, module}) {
-    for (auto [encoded, decoded] : {std::pair{"SlowDo&#119;n", "SlowDown"},
-             std::pair{"ServiceUnavaila&#x62;le", "ServiceUnavailable"}, std::pair{"SlowDown&#0;", ""}}) {
-      fake.reply = {503, "<Error><Code>" + std::string(encoded) + "</Code></Error>"};
-      auto before = fake.seen.size();
-      fake.decide = [&](const Seen&) { return fake.seen.size() == before + 1 ? Act::SCRIPTED : Act::ANSWER; };
-      if (key == module || !*decoded) {
-        auto error = kj::runCatchingExceptions([&] { within(io, store.put(key, bytes)); });
-        auto failure = describeObjectCreateFailure(KJ_REQUIRE_NONNULL(error));
-        KJ_REQUIRE(failure.status == 503 && failure.code == decoded && fake.seen.size() == before + 1);
-      } else {
-        KJ_REQUIRE(within(io, store.put(key, bytes)).status == 200 && fake.seen.size() == before + 2);
-      }
-      for (auto i = before; i < fake.seen.size(); ++i) {
-        KJ_REQUIRE(fake.seen[i].method == "PUT" && fake.seen[i].target == "/coworkerd/" + key);
-      }
-    }
+  for (auto prefix : {"bundles/", "modules/", "definitions/", "packages/"}) {
+    KJ_REQUIRE(!ObjectStore::safeKey(prefix + digest), "shared code key accepted", prefix);
+  }
+  for (auto [encoded, decoded] : {std::pair{"SlowDo&#119;n", "SlowDown"},
+           std::pair{"ServiceUnavaila&#x62;le", "ServiceUnavailable"}, std::pair{"SlowDown&#0;", ""}}) {
+    fake.reply = {503, "<Error><Code>" + std::string(encoded) + "</Code></Error>"};
+    auto before = fake.seen.size();
+    auto error = kj::runCatchingExceptions([&] { within(io, store.put(module, bytes)); });
+    auto failure = describeObjectCreateFailure(KJ_REQUIRE_NONNULL(error));
+    KJ_REQUIRE(failure.status == 503 && failure.code == decoded && fake.seen.size() == before + 1);
+    KJ_REQUIRE(fake.seen.back().method == "PUT" && fake.seen.back().target == "/coworkerd/" + module);
   }
 }
 
@@ -2117,8 +2108,169 @@ void controlPlaneAddresses() {
   }
 }
 
+void deploymentEvidence(kj::WaitScope& wait) {
+  const std::string a(16, 'a'), b(16, 'b');
+  const state::ChangeKey at{a, 9007199254740993ull};
+  auto make = [&](const std::string& id) {
+    catalog::ProgressSummary progress{{{a, at.sequence}, {b, 100}}, {"waiting"}, false, false, 2,
+        catalog::LoadedStats{3, std::string(64, 'c')}};
+    return "{\"nodeId\":\"" + id + "\",\"instance\":\"boot\",\"epoch\":\"7\",\"version\":{},"
+        "\"storage\":{\"appliedTenantsRevision\":null},\"server\":{},\"drain\":{\"draining\":false},"
+        "\"processes\":[],\"deployment\":{\"watchConnected\":true,\"progress\":" + progress.json() + "}}";
+  };
+  const auto original = make("east");
+  auto change = [&](const std::string& from, const std::string& to) {
+    auto result = original;
+    const auto offset = result.find(from);
+    KJ_REQUIRE(offset != result.npos);
+    return result.replace(offset, from.size(), to);
+  };
+  const auto heartbeat = memberRecordJson(MemberRecord{"east", "east:80", "active", "boot", 7});
+  KJ_REQUIRE(!parseMemberRecord(heartbeat.substr(0, heartbeat.size() - 1) + R"(,"instance":"boot"})"));
+  auto damaged = heartbeat;
+  damaged.replace(damaged.find("boot"), 4, R"(boot\u0000x)");
+  KJ_REQUIRE(!parseMemberRecord(damaged));
+  KJ_REQUIRE(validateNodeSummaryJson(original, "east", 7));
+  auto reject = [&](std::string from, std::string to) {
+    KJ_REQUIRE(!validateNodeSummaryJson(change(from, to), "east", 7), from.c_str(), to.c_str());
+  };
+  reject("\"boot\"", "\"boot\",\"instance\":\"other\"");
+  reject("boot", "boot\\u0000x");
+  reject("\"draining\":false", "\"draining\":false,\"draining\":true");
+  reject("\"draining\":false", "\"draining\":0");
+  reject("\"loaded\"", "\"global\"");
+  reject("null", "\"400\"");
+  reject("pendingCut", "missing");
+  reject("writersCut", "missing");
+  reject("\"pendingCut\":false", "\"pendingCut\":\"false\"");
+  reject("\"pendingCut\":false", "\"pendingCut\":false,\"pendingCut\":true");
+  reject("\"waiting\"", "\"waiting\",\"waiting\"");
+  reject("waiting", "bad-id-");
+  reject("waiting", "waiting\\u0000x");
+  reject("\"tenants\":2", "\"tenants\":0");
+  reject("\"workers\":3", "\"workers\":-1");
+  reject("digest", "other");
+  reject(std::string(64, 'c'), "xyz");
+  reject(a, "123");
+  reject(a, b);
+  reject("\"9007199254740993\"", "9007199254740993");
+  reject("9007199254740993", "09007199254740993");
+  reject("9007199254740993", "18446744073709551616");
+  reject("through", "missing");
+  reject("pending\"", "missing\"");
+
+  MemberStateDirectory directory(1, 500);
+  ObjectListing listing;
+  listing.objects = {{memberHeartbeatKey("east", 7), 9900, "h", 100, 10000},
+                     {memberSummaryKey("east", 7), 9900, "s", 400, 10400}};
+  auto summary = change("\"coverage\":", "\"private\":\"hidden\",\"coverage\":");
+  bool unavailable = false;
+  uint64_t reads = 0;
+  auto fetch = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+    if (key == memberHeartbeatKey("east", 7)) return ObjectFetchResult{true, false,
+        memberRecordJson(MemberRecord{"east", "east:80", "active", "boot", 7}), {}};
+    if (key == memberSummaryKey("east", 7)) {
+      ++reads;
+      if (unavailable) return ObjectFetchResult{false, false, {}, "unavailable"};
+      return ObjectFetchResult{true, false, summary, {}};
+    }
+    return ObjectFetchResult{false, true, {}, "gone"};
+  };
+  auto result = [&](std::string id, double now, bool admin = false) {
+    return directory.deploymentStatus(at, id, now, admin);
+  };
+  const std::string empty = R"({"confirmed":0,"unconfirmed":0,"complete":false})";
+  const std::string yes = R"({"confirmed":1,"unconfirmed":0,"complete":true})";
+  const std::string no = R"({"confirmed":0,"unconfirmed":1,"complete":false})";
+  KJ_REQUIRE(result("cold", 20) == empty);
+  directory.apply({}, 30, 10000, fetch).wait(wait);
+  KJ_REQUIRE(result("cold", 30) == empty);
+  auto first = directory.apply(listing, 100, 10000, fetch).wait(wait);
+  KJ_REQUIRE(first.size() == 1 && first.front().reachable && reads == 1);
+  auto tenant = renderNodeSummaryJson(first.front(), false, true);
+  auto admin = renderNodeSummaryJson(first.front(), true, false);
+  KJ_REQUIRE(!tenant.contains("waiting") && !tenant.contains("progress") && !tenant.contains(a));
+  KJ_REQUIRE(admin.contains("\"pending\":[\"waiting\"]") && admin.contains("\"9007199254740993\"") &&
+      admin.contains("\"appliedTenantsRevision\":null") && !admin.contains("hidden"));
+  KJ_REQUIRE(result("cold", 1100) == yes && result("waiting", 100) == no &&
+      result("cold", 1101) == no && result("cold", 99) == no);
+  KJ_REQUIRE(directory.deploymentStatus({a, at.sequence + 1}, "cold", 100, false) == no &&
+      directory.deploymentStatus({b, 100}, "cold", 100, false) == yes &&
+      directory.deploymentStatus({std::string(16, 'c'), 1}, "cold", 100, false) == no);
+  auto apply = [&] { return directory.apply(listing, 1200, 11000, fetch).wait(wait); };
+  listing.objects[1].pageDateUnixMs = 11401;
+  apply();
+  KJ_REQUIRE(reads == 1 && result("cold", 1200) == no);
+  listing.objects[1].pageDateUnixMs = 0;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects[1].pageDateUnixMs = 10400;
+  listing.objects[0].pageDateUnixMs = 0;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects[0].pageDateUnixMs = 11400;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes && result("cold", 1201) == no);
+  listing.objects[0].pageDateUnixMs = 10000;
+  for (auto& object: listing.objects) {
+    object.lastModifiedUnixMs = 10999;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == yes);
+    object.lastModifiedUnixMs = 11000;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == no);
+    object.lastModifiedUnixMs = 9900;
+  }
+  listing.objects.push_back({memberDrainKey("east", 7), 9900, "d", 100, 10000});
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.pop_back();
+  for (auto invalid: {change("boot", "other"), change("\"draining\":false", "\"draining\":true"),
+                      change("\"pendingCut\":false", "\"pendingCut\":true")}) {
+    listing.objects[1].etag += "x";
+    summary = invalid;
+    apply();
+    KJ_REQUIRE(result("cold", 1200) == no);
+  }
+  summary = change("\"writersCut\":false", "\"writersCut\":true");
+  listing.objects[1].etag += "x";
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+  unavailable = true;
+  listing.objects[1].etag += "x";
+  auto cached = apply();
+  KJ_REQUIRE(cached.front().summaryJson.has_value() && result("cold", 1200) == no);
+  unavailable = false;
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+  // An older GET can finish after a newer membership scan failed.
+  listing.objects[1].etag += "x";
+  auto gate = kj::newPromiseAndFulfiller<void>();
+  auto delay = [&](std::string key) -> kj::Promise<ObjectFetchResult> {
+    co_await gate.promise;
+    co_return co_await fetch(std::move(key));
+  };
+  auto previous = directory.apply(listing, 1200, 11000, delay);
+  KJ_REQUIRE(!previous.poll(wait));
+  directory.noteListingFailure(1200, 11000, "outage");
+  gate.fulfiller->fulfill();
+  previous.wait(wait);
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.push_back({memberHeartbeatKey("west", 7), 9900, "h", 100, 10000});
+  auto visible = apply();
+  KJ_REQUIRE(visible.size() == 1);
+  KJ_REQUIRE(result("cold", 1200) == R"({"confirmed":1,"unconfirmed":1,"complete":false})");
+  KJ_REQUIRE(result("cold", 1200, true) == R"({"confirmed":1,"unconfirmed":1,"complete":false,"confirmedNodes":["east"],"unconfirmedNodes":["west"]})");
+  directory.apply(listing, 1200, 11000, fetch, [](auto id) { return id == "east"; }).wait(wait);
+  KJ_REQUIRE(result("cold", 1200) == no);
+  listing.objects.pop_back();
+  apply();
+  KJ_REQUIRE(result("cold", 1200) == yes);
+}
+
 void nodeSummary() {
   auto io = kj::setupAsyncIo();
+  deploymentEvidence(io.waitScope);
 
   // Key parsing and listing separation: .summary is parsed on its epoch and never bumps ignoredKeys.
   {

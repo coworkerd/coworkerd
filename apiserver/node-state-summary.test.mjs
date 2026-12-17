@@ -104,7 +104,7 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
   const objects = new Map();
   const getCounts = new Map();
   const putCounts = new Map();
-  let failListings = false;
+  let failListings = false, failMembers = false;
   let decoyStateHits = 0;
   let apiserver, apiserverExit, nodeProc, nodeExit;
   let apiserverLog = '', nodeLog = '';
@@ -135,10 +135,11 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     const body = Buffer.concat(parts);
     const key = url.pathname.replace(/^\/coworkerd\/?/, '');
     if (url.searchParams.has('list-type')) {
-      if (failListings) return reply(response, 503, '<Error><Code>ServiceUnavailable</Code></Error>');
       const prefix = url.searchParams.get('prefix') ?? '';
+      if (failListings || (failMembers && prefix === 'members/')) return reply(response, 503, '<Error><Code>ServiceUnavailable</Code></Error>');
+      const after = url.searchParams.get('start-after') ?? '';
       const entries = [...objects.entries()]
-        .filter(([k]) => k.startsWith(prefix))
+        .filter(([k]) => k.startsWith(prefix) && k > after)
         .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
         .map(([k, entry]) =>
           `<Contents><Key>${xmlEscape(k)}</Key><Size>${entry.bytes.length}</Size>` +
@@ -170,7 +171,15 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     }
     getCounts.set(key, (getCounts.get(key) ?? 0) + 1);
     const entry = objects.get(key);
-    if (!entry) return reply(response, 404);
+    if (!entry) return reply(response, 404, '<Error><Code>NoSuchKey</Code></Error>');
+    if (request.headers.range) {
+      if (request.headers['if-match'] !== entry.etag) return reply(response, 412);
+      const match = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range);
+      if (!match || Number(match[2]) >= entry.bytes.length) return reply(response, 416);
+      return reply(response, 206, entry.bytes.subarray(Number(match[1]), Number(match[2]) + 1), {
+        etag: entry.etag, 'content-range': 'bytes ' + match[1] + '-' + match[2] + '/' + entry.bytes.length,
+      });
+    }
     return reply(response, 200, entry.bytes, {
       etag: entry.etag,
       'last-modified': new Date(entry.lastModifiedMs).toUTCString(),
@@ -193,7 +202,8 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
   const env = { ...process.env, AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fixture-only' };
 
   await runCommand(apiserverBin,
-    ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd'], { env });
+    ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
+      '--setup-file', join(directory, 'proposal')], { env });
 
   const now = Date.now();
   const epoch1 = '00000000000000000001';
@@ -277,11 +287,23 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
 
   if (!nodeBin) {
     // Create a tenant + credential to test tenant /v1/status view as well.
-    await api('/v1/tenants', { method: 'POST', body: { name: 'alpha' } });
+    await api('/v1/tenants', { method: 'POST', body: { id: 'alpha' } });
     const cred = await api('/v1/tenants/alpha/credentials', { method: 'POST', body: {} });
     const tenantToken = cred.credential;
+    const writer = 'a'.repeat(16);
+    const sequence = '9007199254740993';
+    const path = '/v1/tenants/alpha/deployment?writer=' + writer + '&sequence=' + sequence;
+    const read = () => api(path, { token: tenantToken });
+    // The first membership listing can fail before the directory has a cached view.
+    failMembers = true;
+    assert.deepEqual(await read(), { confirmed: 0, unconfirmed: 0, complete: false });
+    failMembers = false;
+    putObject(hbKey1, objects.get(hbKey1).bytes, Date.now());
+    putObject(hbKey2, objects.get(hbKey2).bytes, Date.now());
 
     const status = await api('/v1/status');
+    assert.equal(status.storage.tenantsRevision, null);
+    assert.equal(status.storage.credentialsRevision, null);
     assert.equal(decoyStateHits, 0, 'apiserver must never call GET /__coworkerd/state for /v1/status');
     const n1 = status.nodes.find(n => n.nodeId === 'node-1');
     const n2 = status.nodes.find(n => n.nodeId === 'node-2');
@@ -370,6 +392,74 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
     const recNode1 = recovered.nodes.find(n => n.nodeId === 'node-1');
     assert.equal(recNode1.reachable, true, JSON.stringify(recNode1));
     assert.equal(recNode1.problem, undefined);
+
+    // A change can be processed without loading alpha. A newer position
+    // for a different writer and a high legacy revision cannot confirm it.
+    const pending = { confirmed: 0, unconfirmed: 1, complete: false };
+    const confirmed = { confirmed: 1, unconfirmed: 0, complete: true };
+    const legacy = JSON.parse(objects.get(summaryKey1).bytes);
+    const renew = () => putObject(hbKey1, objects.get(hbKey1).bytes, Math.floor(Date.now() / 1000) * 1000);
+    renew();
+    objects.delete(hbKey2);
+    legacy.storage.appliedTenantsRevision = '18446744073709551615';
+    putObject(summaryKey1, JSON.stringify(legacy), Date.now() - 1000);
+    assert.deepEqual(await read(), pending);
+    const progress = { coverage: 'loaded', tenants: 2, through: {
+      [writer]: '9007199254740992', ['b'.repeat(16)]: '18446744073709551615',
+    }, writersCut: false, pending: ['unrelated'], pendingCut: false };
+    const publish = () => {
+      renew();
+      putObject(summaryKey1, JSON.stringify({ ...legacy, storage: { appliedTenantsRevision: null },
+        deployment: { watchConnected: true, progress } }), Date.now() - 1000);
+    };
+    publish();
+    assert.deepEqual(await read(), pending);
+    progress.through[writer] = sequence;
+    publish();
+    assert.deepEqual(await read(), confirmed);
+    assert.deepEqual(await api(path), { ...confirmed, confirmedNodes: ['node-1'], unconfirmedNodes: [] });
+    assert.deepEqual((await api('/v1/nodes/node-1')).deployment.progress, progress);
+    assert.ok(!JSON.stringify(await api('/v1/status', { token: tenantToken })).includes('unrelated'));
+    progress.pending.push('alpha');
+    publish();
+    assert.deepEqual(await read(), pending);
+    progress.pending.length = 0;
+    progress.pendingCut = true;
+    publish();
+    assert.deepEqual(await read(), pending);
+    progress.pendingCut = false;
+    publish();
+    assert.deepEqual(await read(), confirmed);
+    failMembers = true;
+    assert.deepEqual(await read(), pending);
+    failMembers = false;
+    // A wider outage can prevent authentication itself. The admin can
+    // still see the stale member, but cannot confirm the change.
+    failListings = true;
+    const unavailable = await fetch('http://127.0.0.1:' + apiPort + path, {
+      headers: { authorization: 'Bearer ' + tenantToken }, signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).code, 'STORAGE_UNAVAILABLE');
+    assert.deepEqual(await api(path), { ...pending, confirmedNodes: [], unconfirmedNodes: ['node-1'] });
+    failListings = false;
+    renew();
+    putObject(hbKey2, JSON.stringify({ nodeId: 'node-2', epoch: '1', address: decoyAddr,
+      state: 'active', instance: 'inst-2' }), Date.now() - 1000);
+    const joined = { confirmed: 1, unconfirmed: 1, complete: false };
+    assert.deepEqual(await read(), joined);
+    assert.deepEqual(await api(path), { ...joined, confirmedNodes: ['node-1'], unconfirmedNodes: ['node-2'] });
+    objects.delete(hbKey1);
+    objects.delete(hbKey2);
+    assert.deepEqual(await read(), { confirmed: 0, unconfirmed: 0, complete: false });
+    for (const [url, method, status] of [[path.replace('/alpha/', '/other/'), 'GET', 403],
+        [path + '&writer=' + writer, 'GET', 400], [path.split('?')[0], 'GET', 400], [path, 'POST', 405]]) {
+      const reply = await fetch('http://127.0.0.1:' + apiPort + url, {
+        method, headers: { authorization: 'Bearer ' + tenantToken }, signal: AbortSignal.timeout(5000),
+      });
+      assert.equal(reply.status, status);
+      await reply.text();
+    }
     assert.equal(decoyStateHits, 0);
     return;
   }
@@ -434,20 +524,23 @@ test('control plane answers /v1/status and /v1/nodes from object store summaries
   assert.equal(summaryPutsAfterIdle, summaryPutsBeforeIdle,
     `idle node must not rewrite .summary on heartbeat cadence: ${summaryPutsBeforeIdle} -> ${summaryPutsAfterIdle}`);
 
-  // Applying a new tenant index revision writes .summary immediately (not waiting 30 s).
-  const created = await api('/v1/tenants', { method: 'POST', body: { name: 'fast-rev' } });
-  const targetRev = Number(created.tenantIndexRevision ?? 2);
-  assert.ok(targetRev >= 2, JSON.stringify(created));
+  // A new notice must advance this writer's summary promptly, even for a cold tenant.
+  const created = await api('/v1/tenants', { method: 'POST', body: { id: 'fast-rev' } });
+  const { writer, sequence } = created.change;
+  assert.match(writer, /^[0-9a-f]{16}$/);
+  assert.match(sequence, /^[1-9][0-9]*$/);
   const deployStarted = Date.now();
-  await eventually('appliedTenantsRevision updates promptly in /v1/status', async () => {
-    const status = await api('/v1/status');
-    const n1 = status.nodes.find(n => n.nodeId === 'node-1');
-    assert.ok(n1 && n1.reachable);
-    assert.ok(Number(n1.storage.appliedTenantsRevision) >= targetRev,
-      `applied=${n1.storage.appliedTenantsRevision} target=${targetRev}`);
+  await eventually('writer progress reaches the tenant deployment query promptly', async () => {
+    const status = await api('/v1/tenants/fast-rev/deployment?writer=' + writer + '&sequence=' + sequence);
+    assert.deepEqual(status, { confirmed: 1, unconfirmed: 0, complete: true,
+      confirmedNodes: ['node-1'], unconfirmedNodes: [] });
+    const detail = await api('/v1/nodes/node-1');
+    assert.equal(detail.reachable, true);
+    assert.equal(detail.storage.appliedTenantsRevision, null);
+    assert.ok(BigInt(detail.deployment.progress.through[writer]) >= BigInt(sequence));
   }, 4000, 100);
   const elapsedMs = Date.now() - deployStarted;
-  assert.ok(elapsedMs < 4000, `revision confirmation took too long: ${elapsedMs} ms`);
+  assert.ok(elapsedMs < 4000, `change confirmation took too long: ${elapsedMs} ms`);
   assert.ok((putCounts.get(summaryKey1) ?? 0) > summaryPutsAfterIdle);
 
   // Clean stop removes members/node-1/<epoch>.summary.

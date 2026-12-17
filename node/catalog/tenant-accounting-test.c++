@@ -525,7 +525,7 @@ void prune(kj::WaitScope& wait) {
   check(expired.legacy == std::vector<state::HourlyUsageKey>{{"own", earlier}}, "legacy retention");
   check(expired.rows == std::vector<UsageId>{{"own", earlier, "routes"}}, "row retention");
   check(!ledger.beginSweep(now).wait(wait).value().expiredUsage({}), "partial listing");
-  for (auto hours : {0, 744, 1000}) {
+  for (uint32_t hours : {0u, 744u, 745u, 1000u, UINT32_MAX}) {
     Store other;
     TenantAccounting bounded(other, "own", 1, hours);
     check(bounded.retentionHours() == 744, "effective retention");
@@ -535,6 +535,8 @@ void prune(kj::WaitScope& wait) {
     auto old = bounded.beginSweep(afterRetention).wait(wait).value().expiredUsage(list).value();
     check(old.rows.size() == 2 && old.legacy.size() == 2, "retention cap");
   }
+  TenantAccounting justBelow(store, "own", start, 743);
+  check(justBelow.retentionHours() == 743, "rounded a shorter retention window");
   Store clock;
   TenantAccounting lateStart(clock, "own", afterRetention, 744);
   lateStart.charge("routes", hour, {1});

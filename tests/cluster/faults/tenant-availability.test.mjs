@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import test from 'node:test';
+import { hash } from '../storage/s3-request.mjs';
+import { checkLoads, publication } from './tenant-availability.case.mjs';
 import { withBarriers } from './barriers.mjs';
 import { checkTenantOutage } from './tenant-availability.mjs';
 
 // Use real HTTP for the client and a controlled status reader and storage
 // process. Neither paused request gets a response until both arrive.
-async function exercise(fault) {
+async function exercise(fault, priorFailures = 0) {
   let phase = 'ready', loaded = false;
   let warmAfterRecovery = false;
   // A pending sample describes the previous poll. Residency is current.
@@ -112,6 +114,7 @@ async function exercise(fault) {
       if (down && fault === 'missing-error') delete deployment.watchLastError;
       if (stale && fault === 'recovery-watch') deployment.watchLastError = '';
       if (stale && fault === 'uncleared') deployment.watchConnected = true;
+      deployment.pollFailures += priorFailures;
       return { server, deployment };
     },
   };
@@ -217,7 +220,41 @@ test('wait for the failure count, error and recovery independently', async () =>
   }
 });
 
+test('a disconnected watch with five past failures must wait for the sixth', async () => {
+  // The first paused sample already reports the error, but the count is still five.
+  const calls = await exercise('count', 5);
+  assert.deepEqual(calls.filter(([at]) => at === 'before-poll'), []);
+});
+
 test('a successful poll returned after the fixture deadline is too late', async () => {
   await assert.rejects(exercise('delayed-paused'), /no failed storage poll/);
   await assert.rejects(exercise('delayed-restored'), /storage poll did not recover/);
+});
+
+test('confirmed tenant objects keep their keys and bytes through cold readback', () => {
+  const change = { writer: '0123456789abcdef', sequence: '7' };
+  const put = (key, body, start) => ({
+    client: 'api', method: 'PUT', key, start, end: start + 1, status: 200, conditional: true, digest: hash(body),
+  });
+  const cold = put('tenants/cold/modules/' + hash('cold'), 'cold', 1);
+  const manifest = put('tenants/cold/manifest/00000000000000000003', 'cold manifest', 3);
+  const current = put('tenants/cold/current', '{"format":1,"revision":"3"}', 5);
+  const position = put('cluster/changes/0123456789abcdef/00000000000000000007',
+    '{"format":1,"revisions":{"cold":"3"},"deletedNamespaces":[],"claimedHostnames":[]}', 7);
+  const confirm = object => publication([object, manifest, current, position],
+    { tenant: 'cold', revision: '3', change, code: { modules: hash('cold') } });
+  const result = confirm(cold);
+  assert.throws(() => confirm({ ...cold, digest: hash('warm') }), /wrong bytes/);
+  assert.throws(() => confirm({ ...cold, key: 'tenants/warm/modules/' + cold.digest }), /expected one write/);
+
+  const warm = put('tenants/warm/modules/' + hash('warm'), 'warm', 9);
+  const read = (object, start) => ({ ...object, client: 'node', method: 'GET', start, end: start + 1 });
+  function verify(...last) {
+    checkLoads([read(warm, 11), read(manifest, 14), ...last], [warm], [result.manifest, ...result.objects], 13);
+  }
+  verify(read(cold, 16));
+  assert.throws(() => verify(read(cold, 16), read(cold, 12)), /unexpected code read/);
+  assert.throws(() => verify(read(cold, 16), read(warm, 18)), /unexpected code read/);
+  assert.throws(() => verify(read(cold, 11)), /missing exact readback/);
+  assert.throws(() => verify(read({ ...cold, digest: warm.digest }, 16)), /missing exact readback/);
 });

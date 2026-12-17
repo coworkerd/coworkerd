@@ -160,18 +160,53 @@ private:
   std::vector<WithdrawalObserver*> observers;
 };
 
+// Synchronous callbacks on the catalog loop. One serial per shared ID
+// attempt, including retries. Never reenter the catalog from a callback.
+// A host probe can disprove a serving claim before its tenant load ends.
+class CatalogEvents {
+public:
+  virtual ~CatalogEvents() noexcept(false) = default;
+  // Called once before starting a new nonresident ID load. A waiter
+  // joining an admitted load needs no second reservation.
+  virtual bool admitsLoad() const = 0;
+  virtual uint64_t loading(const std::string& id) = 0;
+  virtual bool checking(uint64_t serial, const state::Manifest&) = 0;
+  virtual void observed(const state::Claim&) = 0;
+  virtual void observed(const state::Manifest&) = 0;
+  virtual void forgotten(const std::string& host) = 0;
+  virtual void withdrawn(const std::string& id) = 0;
+  virtual void retired(const std::string& id, bool deleted) = 0;
+  // Check the ticket and return the authorized snapshot before installing.
+  // A null pointer vetoes the publication. No wait before installed().
+  virtual Tenant accept(uint64_t serial, Tenant, uint64_t checkedAt) = 0;
+  virtual void installed(uint64_t serial, const Tenant&) = 0;
+  virtual void failedRead(uint64_t serial, const std::string& id) = 0;
+};
+
 class TenantCatalog: public TenantAccess {
 public:
-  TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&);
+  TenantCatalog(CatalogSource&, CatalogLimits, std::string defaultHost, const state::ContentGraph&,
+      CatalogEvents* events = nullptr);
   ~TenantCatalog() override;
   kj::Promise<void> start(state::Cursor heads);
   // Share concurrent loads. Never publish a stale result over a newer
   // revision or a deletion. Request references survive refresh and eviction.
   kj::Promise<Lookup> byId(std::string tenantId) override;
+  // An activation can follow its upload before the next poll. Require
+  // the committed base without admitting the proposed edit to the cache.
+  kj::Promise<Lookup> trialBase(std::string tenantId, uint64_t minimum);
   // Lowercase the hostname and strip port and trailing dot before lookup.
   // An invalid name has no owner. Never construct a claim key for it.
   // Exclude the query before choosing tenants and matching routes.
   kj::Promise<Lookup> route(std::string hostname, std::string path);
+  // Only the FIFO owns a cached miss. A reader can observe its lifetime,
+  // never extend it across a claim, eviction or the original expiry.
+  struct PathProof {
+    std::weak_ptr<const void> miss;
+    uint64_t at = 0, ttl = 0;
+    bool valid(uint64_t now) const { return !ttl || (now - at < ttl && !miss.expired()); }
+  };
+  std::optional<PathProof> pathProof(const std::string& canonicalHost) const;
   // Record the cursor before first load. Treat an in-flight load as loaded
   // and reread its latest revision if named during loading. Invalidate both
   // positive and negative hostname results even at the same manifest revision.
@@ -182,6 +217,8 @@ public:
   state::Cursor applied() const;
   // For MISS_LIMIT. Zero if the node can already admit another miss.
   uint64_t missRetryAfterMs() const;
+  // Synchronous admission without a load or a change to the eviction order.
+  Tenant resident(const std::string& id) const;
   bool isCurrent(const Tenant&) const override;
   // Pin per owned shard until the last release. If all slots are pinned,
   // report CACHE_FULL rather than evicting a pinned tenant.

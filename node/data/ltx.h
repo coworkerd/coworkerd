@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -53,6 +54,21 @@ Metadata read(uint64_t size, const ReadRange&, const Page&);
 void readPage(const Header&, const Entry&, const ReadRange&, const Page&);
 Trailer write(const Header&, uint64_t postChecksum, const Pages&, const Chunk&);
 std::optional<Error> checkContiguous(std::span<const Metadata> files);
+
+// Preflight a retained small log without holding the image. Keep only
+// block lengths during selection, then buffer the winning blocks of one
+// request. The normal writer still computes and checks both checksums.
+std::string compressPage(std::string_view page);
+std::string expandPage(std::string_view block, uint32_t pageSize);
+class LogSize {
+public:
+  void put(uint32_t page, uint32_t blockBytes);
+  void truncate(uint32_t pageCount);
+  bool fits(uint64_t limit) const;
+private:
+  std::map<uint32_t, uint32_t> blocks;
+  uint64_t bytes = 0;
+};
 
 uint64_t pageChecksum(uint32_t number, std::string_view page);
 uint64_t databaseChecksum(uint32_t pageSize, std::span<const uint64_t> byPage);

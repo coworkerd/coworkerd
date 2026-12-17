@@ -32,11 +32,13 @@ class NativeExecutionOwner;
 class AssetLayer;
 class AssetReader;
 class AssetStats;
+namespace catalog { class ResidentAssets; }
 
 struct ForwardingAssetConfig {
   AssetReader& reader;
   AssetStats& stats;
   double ttlMs;
+  const catalog::ResidentAssets* resident = nullptr;
 };
 
 struct BindingFrameRoute {

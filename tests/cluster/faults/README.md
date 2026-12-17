@@ -90,3 +90,25 @@ them. No production code calls the fixture.
   up to 50 ms between them. An unobserved stop remains unresolved
   and fails cleanup. A killed node or API service gets a refreshed address
   before further requests, including those made during cancellation.
+
+## Peer partition with a remaining partner
+
+Build the local bucket key reader from the same source as the daemons.
+Run this case by name in its own three-node project.
+
+```sh
+cmake --build build --target coworkerd-data-ox-keys
+COWORKERD_CLUSTER_BIN_DIR="$PWD/build" node tests/cluster/run.mjs "$kernel" partition-quorum
+```
+
+Two tenants use the same Worker, class, root name and keys on opposite
+owners. The relay cuts only the link between those owners. The third
+node remains available. Each owner keeps reading and writing the bucket.
+Before, during and after the cut, one tenant writes a new key. The other
+must see it absent and write an independent value without changing the
+first. After recovery each owner reads back all of its confirmed values.
+
+A separate bucket probe lists the complete Durable Object prefix and
+reads the term and start bodies. Both shards keep the original term,
+ordered partners, one required confirmation, OPEN and a single cut.
+The case does not distinguish a partner confirmation from a bucket upload.

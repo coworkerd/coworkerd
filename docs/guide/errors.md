@@ -15,6 +15,8 @@
 
 Ordinary admission can return `503 OVERLOADED` with a reason naming node memory, node descriptors, or the corresponding child resource. A proven refusal includes `dispatched: false` and `retryable: true`. A missing receipt after the native preface starts returns `RESULT_UNCERTAIN`.
 
+For the tenant-scoped admission checks in 0.7, see [tenant catalog admission](#1a-tenant-catalog-admission-in-07).
+
 | HTTP | `code` | Meaning | Executed? | What to do |
 | --- | --- | --- | --- | --- |
 | 404 | `ROUTE_NOT_FOUND` | No route matches this host and path (`cowctl deploy` routes `/<tenant>/<Worker>` under the default host unless `--route`, or `route` in `cowctl.json`, names another: `/<prefix>` under `/<tenant>/` on the default host, or `<host>/<prefix>` on a hostname of the tenant); right after a deployment that did not wait for the nodes (`--no-wait`, or `/v1` directly), the node may not have read it yet (within 5 seconds) | Not executed | See the routes with `cowctl versions`; after such a deployment, retry a few seconds later |
@@ -72,31 +74,19 @@ and parent deadline.
 | 503 | `DO_OWNER_DRAINING` | The node that owns the object's shard is draining: it finishes the object's requests in flight and then releases the shard, which another node takes at once | Not executed | Retry |
 | 503 | `DO_SHARD_WAITING` | The shard's successor holds an unopened candidate term and is waiting for enough partners from the last open term (or the sole holder's release) before opening the shard. Writes stay closed and no work runs. Inspect the node's state endpoint to see the missing partner node ids | Not executed | Retry once the missing partners return and finish their uploads, or declare a permanently lost node retired if it will never come back |
 | 503 | `DO_UNSUPPORTED_STORE` | Durable Objects are not supported on this cluster's object store: its create-if-absent did not hold under concurrency (`conditionalPutAtomic: false`), so a shard's single owner cannot be guaranteed | Not executed | Use a store where it holds (the verified, pinned SeaweedFS 4.48) |
-| 503 | `STORAGE_UNAVAILABLE` | Either the object's shard has no owner this node knows and the node could not read or write the shard's epochs on the object store within its timeouts (nothing was executed), or a write of the object could not be made durable: no peer node confirmed its frames within `durableObjects.confirmTimeoutMs` (5 s) -- the peers cannot be reached, or what they hold for this node is full because the object store has been out of reach -- or the local log flush failed with no selected peers. **The result of such a write is uncertain**: it was committed on the owner, and the node then isolates the frames nobody confirmed and rebuilds the object from its replicated history, and persists exclusions at the next seal even without new confirmed records. Until that manifest succeeds, a peer that was out of reach may still hand the tail to a later rebuild. Reads and other objects are not affected | Uncertain | Retry with an idempotency key (below); check the cluster's object store |
-| 503 | `DO_RECOVERING` | The object is being rebuilt from its replicated history -- its shard was taken over, this machine's files were lost, or a write of it was not confirmed -- and the request waited `durableObjects.recoverTimeoutMs` (30 s) without it finishing. A large object takes longer than a small one | Not executed | Retry |
-| 413 | `DO_OBJECT_TOO_LARGE` | A write would take the object past `durableObjects.objectBytes` (10 GiB), as its databases last reported their size. Growing transactions are refused; the object is marked for repair immediately, and the next request waits for recovery before reads or non-growing transactions resume | Not durable: no peer holds the refused transaction, no segment and no manifest name it, so it is gone from the object's history. The node immediately marks the object for repair; the next request rebuilds from confirmed history before serving, so it cannot read the refused transaction | Delete rows, or ask the administrator to raise `durableObjects.objectBytes`; transactions that do not grow the database remain permitted |
+| 503 | `STORAGE_UNAVAILABLE` | Storage could not serve the request or confirm a write. The code alone does not identify the stage | Uncertain unless explicitly refused before execution or commit | Use an idempotency key for writes and check the shard and storage |
+| 503 | `DO_RECOVERING` | The selected process cannot open the object yet. Another writer can still hold the opening. After a shard takeover or loss of local files, the owner may need to rebuild the database from verified history | Not executed | Retry |
+| 413 | `DO_OBJECT_TOO_LARGE` | Growth would exceed the object limit across the root and live facets, including reserved growth | Transaction refused before commit | Reduce growth or raise `durableObjects.objectBytes`. Reads and non-growing transactions remain possible |
 | 422 | `SQL_MEMORY_LIMIT_EXCEEDED` | A statement reached its threaded database's 32 MiB SQLite heap budget | The current transaction rolled back. The same open database can serve the next request | Reduce the amount of data each statement sorts or processes |
 | 503 | `OVERLOADED` | A threaded SQL transaction ran out of shared durable-process memory for SQLite | The current transaction rolled back. The same open database can serve the next request | Retry an atomic request when capacity is available |
 | 422 | `SQL_TRANSACTION_TOO_LARGE` | An HTTP SQL transaction on a threaded database needs more than one recoverable WAL record | Rolled back before commit. The same database connection can serve the next request | Split the work into smaller transactions |
 | 507 | `SQL_SPILL_LIMIT_EXCEEDED` | A threaded database exceeded its own or its durable process's budget for uncommitted WAL and live SQLite temporary files | Rolled back. The same database connection can serve the next request | Reduce the work in one transaction or query |
-| 422 | `QUOTA_EXCEEDED` | A write while the tenant's Durable Objects already hold more than its `durableObjectBytes` quota (10 GiB by default). What the tenant holds is what the nodes publish of their own objects every `durableObjects.usagePublishMs` (an hour), so enforcement lags; failed publication or reads can delay it beyond an hour. Only growing transactions are refused | Not durable; immediate repair and recovery before the next request, as above | Delete data, or ask the administrator to raise the quota (`cowctl tenant update T --quota durableObjectBytes=N`); transactions that do not grow their database are permitted |
+| 422 | `QUOTA_EXCEEDED` | Growth would exceed the tenant's `durableObjectBytes` quota. Remote usage estimates can lag | Transaction refused before commit | Delete data or ask for a quota increase. Non-growing transactions remain possible |
 
-**Oversized WAL records (0.5.5).** A record larger than `durableLog.settings.recordLimitBytes` is refused with
-`STORAGE_UNAVAILABLE` before it enters the node log or any peer. The default limit is 67,104,768 encoded bytes;
-WAL page headers and record metadata are included, so this is not the SQL value size. The node logs
-`record-limit-refused` and increments `durableLog.recovery.recordLimitRefusals`. It marks the object for repair;
-the next event waits for confirmed history, discarding the refused local commit. Split the transaction into
-smaller application operations instead of retrying the same oversized transaction. CPU and memory limits may
-reject it earlier. The error code retains its existing meaning: the write did not receive durable confirmation.
-
-**A write's result can be uncertain.** A Durable Object's write waits for peer confirmation, or requires a successful local flush when the selected peer list is empty. A failed flush answers `STORAGE_UNAVAILABLE` and is not acknowledged. Uploaded history and a surviving confirmed tail can be recovered; simultaneous loss of the owner and all confirming peers can lose the unuploaded tail. The other way round
-does not hold: when the owner dies between the moment its peers hold a write and the moment its answer reaches the
-caller, the caller sees a failure (`RESULT_UNCERTAIN`, or a broken connection) for a write that did happen -- about
-45% of the writes in flight when a node is killed, as the experiments behind this design measured. `STORAGE_UNAVAILABLE`
-on a write is the same kind of answer. So a client that retries must either be able to repeat the write (`INSERT OR
-REPLACE` on a key it chose) or send an **idempotency key**: a value the client makes once per intent, which the object
-stores with the result and answers with the stored result when it sees the key again. Codes marked "Not executed"
-above never need one.
+A single commit must fit both the peer record limit and one encoded log upload. A refusal
+at either check precedes commit. Split large writes. A full pending-confirmation or upload
+budget can also refuse new writes until earlier work settles. See [section 8](#8-durable-confirmation-is-not-a-rollback-guarantee)
+before repeating a request that may already have run.
 
 For a Worker without a static placement, ingress requests with placement enabled and stateless
 Binding calls try up to `initialPlacementHops` distinct nodes (three by default). Placement can
@@ -124,6 +114,20 @@ confirmation with HTTP 503. Subsequent calls reopen the last confirmed storage. 
 confined to the failing statement or to an isolated explicit transaction can leave the same
 connection available.
 
+## 1a. Tenant catalog admission in 0.7
+
+Before dispatch, the node selects a route and verifies any required outbound policy. Each refusal below includes `dispatched: false`. A request already admitted keeps its selected versions. A failed ownership check cannot send a request to another route.
+
+| HTTP | `code` | `retryable` | What to do |
+| --- | --- | --- | --- |
+| 503 | `STORAGE_UNAVAILABLE` | true | The node could not verify a tenant, hostname or policy. Retry when the store is reachable. |
+| 404 | `ROUTE_NOT_FOUND` | false | Check the hostname and path. A verified owner with no matching route also returns 404. |
+| 503 | `MISS_LIMIT` | true | Cold lookups exhausted this node’s allowance. Wait at least the number of seconds in `Retry-After` before trying again. |
+| 503 | `CACHE_FULL` | true | The node cannot admit another tenant or hostname lookup. Try another node or wait for a slot to become available. |
+| 503 | `WORKER_INVALID` | false | The Worker, a binding or its required outbound policy is unavailable or invalid. Check the entry named in `reason`. |
+
+By default one node admits 256 cold lookups per one-second window. After a restart, traffic for 256 distinct tenants can spend the allowance. A cache hit or a caller joining a load spends none. The 256 tenant slots include the system tenant. A node holding shards for 255 other tenants can have every slot pinned. The node also bounds pending hostname decisions at 256 and caches up to 512 misses for one second. `Retry-After` uses the remaining window at reply time, rounded up to at least one second. It reserves no capacity.
+
 ## 2. The control plane (`/v1` and `cowctl`)
 
 When `cowctl` fails it prints the reason and exits with 1 (2 for a usage mistake, 3 for `DEPLOYMENT_OUTCOME_UNKNOWN`, 130 when interrupted); for a refused credential it prints the code and where to check: `COWCTL_TOKEN`, or the token file `cowctl.json` names.
@@ -149,6 +153,7 @@ Every `/v1/` request needs `Authorization: Bearer <credential>`: the **admin cre
 | HTTP | `code` | Meaning | What to do |
 | --- | --- | --- | --- |
 | 404 | `TENANT_NOT_FOUND` | No such tenant | `cowctl tenant create`, or check the id |
+| 422 | `USAGE_TENANT_REQUIRED` | One node served more tenants in an hour than an all-tenant usage query can hold | Run `cowctl usage --tenant <id>` for each tenant over the same range |
 | 404 | `CREDENTIAL_NOT_FOUND` | This tenant has no such credential (wrong `keyId`, or it belongs to another tenant) | `cowctl credential list --tenant T` |
 | 409 | `CONFLICT` | The tenant already exists; the hostname to register already belongs to another tenant (also when another tenant took it at the same moment: the change is undone); the hostname to remove is still routed by this tenant's Workers; the tenant is being deleted (no more writes accepted), or was deleted while a credential for it was being created; or another control plane kept writing the same tenant, so the change met another writer's revision 8 times in a row, with jittered pauses (nothing was written) | Change it as the reason says; retry on a concurrency conflict |
 | 503 | `DELETION_INCOMPLETE` | Deleting the tenant stopped halfway (for example object storage was temporarily unavailable, or did not remove an object); `reason` says at which step; the tenant stays `deleting` and is not served | Once recovered, `DELETE` again; it continues from where it stopped (every step can run again) |
@@ -157,7 +162,7 @@ Every `/v1/` request needs `Authorization: Bearer <credential>`: the **admin cre
 
 | HTTP | `code` | Meaning | What to do |
 | --- | --- | --- | --- |
-| 422 | `QUOTA_EXCEEDED` | Over the tenant's quota; `reason` starts with the quota's name: `workers`, `versionsPerWorker`, `packageBytes`, `assetFiles`, `assetBytes`, `secrets`, `secretBytes`, `hostnames`, `maxWorkerCpuMs`, `maxWorkerMemoryMiB` (a Worker-level limit above what the tenant allows), `defaultLimits` (the tenant's default limits above its own maximum), `durableObjectNamespaces` (a new Durable Object class or database beyond the tenant's namespaces), or `durableObjectBytes` (what its Durable Objects may hold; enforced by the nodes, see section 1). Admission failures do not publish the requested change; a durable write refusal marks the object for immediate repair, and the next request waits for confirmed history to be restored | Delete old versions or old Workers, or ask the administrator to adjust the quota (`cowctl tenant update T --quota name=value`) |
+| 422 | `QUOTA_EXCEEDED` | Over the tenant's quota; `reason` starts with the quota's name: `workers`, `versionsPerWorker`, `packageBytes`, `assetFiles`, `assetBytes`, `secrets`, `secretBytes`, `hostnames`, `maxWorkerCpuMs`, `maxWorkerMemoryMiB` (a Worker-level limit above what the tenant allows), `defaultLimits` (the tenant's default limits above its own maximum), `durableObjectNamespaces` (a new Durable Object class or database beyond the tenant's namespaces), or `durableObjectBytes` (what its Durable Objects may hold; enforced by the nodes, see section 1). Admission failures do not publish the requested change; a storage quota refusal stops the growing transaction before commit | Delete old versions or old Workers, or ask the administrator to adjust the quota (`cowctl tenant update T --quota name=value`) |
 | 413 | `MANIFEST_TOO_LARGE` | The proposed tenant revision or its deletion successor exceeds the encoded limit (8 MiB by default) | Compare attempted bytes and limit in the reason. Remove unused versions, routes or secrets and retry |
 | 403 | `HOSTNAME_NOT_OWNED` | The route's hostname is not registered to this tenant; or the route is under the cluster's default host `*` with a path that is neither `/<tenant>` nor under `/<tenant>/` (written as `/<tenant>/`; when the administrator turned path routing under the default host off, every route under `*` that a deployment or a route change lists is refused, one already written included, while the nodes keep serving those written before) | Ask the administrator to register the hostname to the tenant (`cowctl tenant update T --hostname H` with every hostname the tenant keeps: the list given replaces the tenant's), or change the route |
 
@@ -236,7 +241,7 @@ A `d1_databases` Binding speaks D1's protocol, so its errors are D1's: statement
 | `D1_ERROR: SQL_SPILL_LIMIT_EXCEEDED: …` | The database or durable process disk spill budget was exceeded and the transaction rolled back. A failing `exec()` line carries this code inside its `D1_EXEC_ERROR` and earlier confirmed lines stay committed | Reduce the work in one transaction or query |
 | `D1_ERROR: DO_OBJECT_TOO_LARGE: ...` | The write would take the database past 10 GiB (section 1); the statement is not durable, and reads go on | Delete rows, or ask the administrator to raise the object limit; transactions that do not grow the database remain permitted |
 | `D1_ERROR: QUOTA_EXCEEDED: ...` | The tenant's Durable Objects already hold more than `durableObjectBytes` (section 1) | Delete data, or ask for a larger quota; transactions that do not grow the database remain permitted |
-| `D1_ERROR: STORAGE_UNAVAILABLE: ...` | The write could not be made durable: no peer confirmed it in time, or the object store is out of reach. The statement may have changed local state; confirmation failure isolates it and triggers recovery | Check state or use an application operation ID before retrying |
+| `D1_ERROR: STORAGE_UNAVAILABLE: ...` | The write could not be made durable: no peer confirmed it in time, or the object store is out of reach. A commit can survive a confirmation failure | Check state or use an application operation ID before retrying |
 | `D1_EXEC_ERROR: Error in line N: <line>: ...` | One line of `exec()` failed; earlier successful lines remain applied and later lines were not run (`exec` is not a transaction) | Fix that line |
 | `D1_TYPE_ERROR: Type 'x' not supported for value 'y'` | `bind()` was given a value that is not a number, a string, a boolean, `null`, an `ArrayBuffer` or a byte array | Convert it first |
 | `D1_COLUMN_NOTFOUND: Column not found (c)` | `first("c")` on a row without that column | Check the statement's columns |
@@ -308,7 +313,7 @@ An attempted fetch that reaches the node's egress service and gets `EGRESS_DENIE
 | `EGRESS_DENIED: scheme`, `url` | A destination the policy point cannot take: not `http`/`https`, or an invalid URL, such as one without a host. A scheme other than `http`/`https` usually never reaches the node -- `fetch` throws `TypeError: Fetch API cannot load` itself --, and a user name and password in the URL are dropped by `fetch`, so the request goes out without them | -- |
 | `EGRESS_FAILED: dns` | The node cannot resolve this name | Check the name |
 | `EGRESS_FAILED: connect`, `tls`, `timeout`, `protocol` | Cannot connect, the TLS handshake or the certificate check failed, a timeout (30 seconds by default), the other side's answer is not valid HTTP | Check the destination; certificates are verified by the node against the system's root certificates |
-| `EGRESS_FAILED: outbound-unavailable` | The configured outbound Worker cannot be selected or admitted | Restore its active version, bindings, secrets and tenant availability; it never falls back to direct egress |
+| `EGRESS_FAILED: outbound-unavailable` | A running Worker's `fetch()` finds an inactive or deleted policy target or a missing entrypoint. If the node cannot prepare the required outbound entry before the caller starts, the request returns HTTP 503 `WORKER_INVALID` with `dispatched: false`. Neither Worker runs in that case. | Check the [outbound policy](../egress-and-auth.md#failures-and-policy-changes), its active version, entrypoint, bindings and secrets. Neither failure allows direct egress. |
 | `EGRESS_FAILED: outbound-limit` | The policy or its local admission reached a resource limit | Check policy CPU/memory/budget and the admitting node's capacity |
 | `EGRESS_FAILED: outbound-error` | The policy handler failed | Check the policy Worker's logs; an ordinary HTTP 403 returned by the policy remains a response |
 | `SUBREQUEST_BUDGET_EXHAUSTED: ...` | The caller has no subrequests left | Make fewer subrequests in this invocation |
@@ -320,6 +325,16 @@ not counted against the tenant's log quota; refusals for concurrency and rate ar
 
 ## 8. Durable confirmation is not a rollback guarantee
 
-`STORAGE_UNAVAILABLE`, `DO_OBJECT_TOO_LARGE` and `QUOTA_EXCEEDED` at a durable write's output gate mean the caller did not receive successful durable confirmation. The SQLite transaction may already have changed the local file. A size- or quota-refused transaction reaches no peer or uploaded history: the node immediately marks the object for repair, and the next request waits for recovery from confirmed history before serving, so it cannot read the refused transaction. These errors do not mean the SQL statement never executed locally. After confirmation timeout the node isolates its local records and asks peers to drop them before rebuilding. Peer-drop delivery is best effort and repeated on reconnect; exclusion metadata is published at the next seal even without new confirmed records. If publication fails, an unreachable peer can retain a tail that recovery may still see. A successful response also remains subject to the accepted loss of the unuploaded tail when the owner and all confirming peers fail together, as described in [Durable Objects](durable-objects.md), section 7. A failed flush on the no-peer path is logged and returns `STORAGE_UNAVAILABLE` without confirmation. Use application operation IDs and inspect state when retrying non-idempotent writes.
+A pre-commit refusal rolls back that transaction. A SQL statement may have run.
+Earlier transactions, writes in another facet and external effects can already have succeeded.
 
-Alarms can run again after failures, and an absent discovery hint can delay them until the object is reopened. WebSocket clients reconnect after a process / node exit. Neither a timeout nor a broken RPC capability proves that a method did not run; after dispatch it is uncertain. RPC platform codes survive in both the exception's message and `.code`, including getters and returned capabilities.
+If the owner cannot confirm a committed write in time, it can still appear in recovered
+history. A lost reply can even hide a confirmed write. Neither a timeout nor a broken RPC
+capability proves that a method did not run. Treat `RESULT_UNCERTAIN` and ambiguous
+`STORAGE_UNAVAILABLE` responses as uncertain. Generate one idempotency key per operation.
+Store it and the result atomically with the change, and reuse the key for retries.
+
+Alarm handlers can run again after takeover. WebSocket clients reconnect after process or
+node exit. RPC platform codes survive in the exception's message and `.code`, including
+getters and returned capabilities. See [ownership changes](durable-objects.md#7-when-ownership-changes)
+for takeover waits and the risk of losing the only disk before upload.

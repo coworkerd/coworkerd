@@ -180,7 +180,7 @@ struct Target {
   uint32_t next = 1;
   bool complete = false;
   int64_t timestampMs = 0;  // the first file's header time
-  int64_t finishedAt = 0;  // the clock when the finish was sent
+  int64_t finishedAt = 0;  // the clock at the first write
   std::optional<Bookmark> firstFile;  // the point the first file holds
   Image image() const {
     return {declared ? declared->pageSize : PAGE, declared ? declared->pageCount : 0, pages};
@@ -548,11 +548,11 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
     co_return true;
   }
 
-  kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image, int64_t timestampMs) override {
+  kj::Promise<bool> finish(const Database& db, Grant grant, const RestoreImage& image,
+      std::function<int64_t()> wallClockMs) override {
     addressed(db);
     auto id = db.object.namespaceId;
     auto declared = image;
-    auto sentAt = w.clock;
     co_await step("finish");
     if (!w.writable(id, grant)) co_return false;
     auto& t = w.targets[id];
@@ -567,8 +567,8 @@ struct Node final: RestoreIO, RestoreCopy, RestoreActivation, state::NamespaceRe
         "incomplete upload");
     KJ_REQUIRE(aggregate(t.image()) == declared.checksum, "upload checksum mismatch");
     t.complete = true;
-    t.timestampMs = timestampMs;
-    t.finishedAt = sentAt;
+    t.timestampMs = wallClockMs();
+    t.finishedAt = w.clock;
     t.firstFile = pointOf(declared.through, t.image(), db);
     ++w.finishes;
     w.log.push_back(who + " finished");
@@ -643,6 +643,30 @@ bool sawReceipt(const Node& node, const RestoreCall& c, const Database& target, 
   auto it = node.lastLive->databases.find(c.name);
   return it != node.lastLive->databases.end() && root(it->second.id) == target &&
       it->second.status == "active" && !it->second.restore && it->second.restoreReceipt == intentOf(c, point);
+}
+
+void destinationOwner(kj::WaitScope& wait) {
+  World w;
+  Node writer(w, "tenant"), owner(w, "owner");
+  auto c = call("copy", "Restore-00000001");
+  auto reservation = writer.reserve(c).wait(wait);
+  owner.binding = reservation;
+  auto verify = [&](RestoreCall request) {
+    return verifyReservedRestore(owner, owner,
+        [&](std::string tenant) { return owner.live(std::move(tenant)); },
+        std::move(request), reservation, [&] { return w.clock; });
+  };
+  auto other = c;
+  other.operationId.back() = '2';
+  refuses(verify(other), wait, "copied another operation");
+  check(!w.grants, "foreign operation took a copy grant");
+  auto time = verify(c).wait(wait);
+  const auto& id = reservation.target.object.namespaceId;
+  check(time == w.targets.at(id).timestampMs && time > 0 && w.grants == 2 && !w.activateCalls &&
+      w.live().databases.at(c.name).status == "restoring", "owner did not leave the verified copy pending");
+  writer.activate(c.tenantId, c.name, id, intentOf(c, reservation.resolved), time).wait(wait);
+  refuses(verify(c), wait, "owner returned a new activation time for an active receipt");
+  check(w.published(id) && w.grants == 2 && w.finishes == 1, "rewrote the active copy");
 }
 
 void copiesAndActivates(kj::WaitScope& wait) {
@@ -1497,6 +1521,7 @@ void schedules(kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  destinationOwner(wait);
   copiesAndActivates(wait);
   lostActivation(wait);
   deletionReleasesIdentity(wait);

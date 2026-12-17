@@ -9,6 +9,7 @@
 #include <kj/async.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -299,9 +300,15 @@ public:
   // Remain true while the same owner drains its open term under a live
   // lease. stopConfirming() separately fences client replies and sends.
   virtual bool openAndLeased(const TermRecord&) const = 0;
+  // The CONTROL fence can precede the drain command reaching LOG.
+  // It stops replies without invalidating the lease used for uploads.
+  virtual bool mayConfirm() const { return true; }
+  virtual void writesPending(bool) {}
   // Retain the preimage at through until checksum processing is complete.
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
 };
+
+struct ConfirmationWatch;
 
 class OwnerLog final: public PendingAdmission {
 public:
@@ -316,6 +323,17 @@ public:
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
   Pending pending() const;
+  // Numbered commits beyond the confirmed prefix, without unused admission
+  // tickets. A client timeout does not release the underlying charge.
+  Pending unconfirmed() const;
+  // Cumulative recovery guarantee, including answers after the caller's
+  // deadline. Read on LOG with the corresponding size history.
+  uint64_t confirmedThrough(const Database&, Term) const;
+  // Observe each advance on LOG, independently of the client's deadline.
+  // Keep the returned subscription on the issuing ledger through channel
+  // loss. The observer must be synchronous and must not reenter the log.
+  [[nodiscard]] std::shared_ptr<const ConfirmationWatch> observeConfirmed(
+      const Database&, Term, std::function<void(uint64_t)>);
   // Before changing partners (§6.1), fence replies and admission, then
   // finish registration and upload the tail while still leased. An empty
   // upload page alone is insufficient while a local flush is in flight.
@@ -359,6 +377,14 @@ public:
   // At most limit consecutive records strictly after the cursor, skipping
   // already uploaded history. Never expose an unregistered facet.
   std::vector<Commit> unuploaded(uint64_t after, uint32_t limit) const;
+
+  // A timer needs a prefix, not copies of all its WAL frames. The newest
+  // admission sets the idle clock, but only contiguous released commits
+  // can be packed. A pinned read has the stricter confirmation boundary.
+  struct Publication {
+    uint64_t released, confirmed, lastWriteMs, databaseBytes;
+  };
+  Publication publication() const;
 
 private:
   struct State;

@@ -700,8 +700,10 @@ namespace identity and deletion rejects an old-generation open.
 **Cluster gate.** Test idle WebSocket wake with ping and auto-response on either side of an actor being
 dropped. Test the node losing ownership with a parked connection. Move the shard with a due alarm and
 verify a stale hint cannot fire after the schedule changed. Exercise class rename, version pin, and drain
-with both sockets and due alarms. Verify unconfirmed alarm clears never remove the next owner's authority
-to fire, and that a confirmed clear survives takeover.
+with both sockets and due alarms. Hold both partners’ positive replies after they flush an alarm clear.
+The old owner must never return success after losing the shard. The successor recovers the clear when
+the partners finish the term, as well as a previously confirmed clear. Verify that an untouched
+confirmed alarm on the same shard fires exactly once after takeover.
 
 ### 4. Execute D1-style databases on native SQLite homes
 

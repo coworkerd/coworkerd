@@ -203,6 +203,15 @@ std::optional<File> parseFileName(View name) {
   return std::nullopt;
 }
 
+std::optional<Shard> parseShardPrefix(View prefix) {
+  if (!consume(prefix, DATA_PREFIX)) return std::nullopt;
+  auto ns = take(prefix);
+  uint32_t number;
+  if (!lowerHex(ns, 64) || !consume(prefix, "shards/") ||
+      !readDecimal(take(prefix), number) || !prefix.empty()) return std::nullopt;
+  return Shard{std::string(ns), number};
+}
+
 std::optional<Key> parseKey(View name) {
   if (consume(name, alarmWakePrefix())) {
     AlarmLocator locator{};
@@ -216,7 +225,7 @@ std::optional<Key> parseKey(View name) {
     locator.presence = name;
     return locator;
   }
-  if (!consume(name, "do/")) return std::nullopt;
+  if (!consume(name, DATA_PREFIX)) return std::nullopt;
   auto ns = take(name);
   if (!lowerHex(ns, 64)) return std::nullopt;
   if (consume(name, "shards/")) {

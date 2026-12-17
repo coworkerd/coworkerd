@@ -17,6 +17,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-tenant-outbound-'));
   const objects = new Map();
   const reads = [];
+  const writes = [];
   let trials = 0;
   let child, closed, logs = '';
   const reply = (response, status, body = '') => response.writeHead(status, {
@@ -30,28 +31,43 @@ test('outbound tenant records persist, validate and expose only authorized confi
     const body = Buffer.concat(parts);
     if (url.pathname === '/__coworkerd/trial-load') {
       ++trials;
-      return reply(response, 200, JSON.stringify({ok: true, nodeId: 'fixture'}));
+      const [header, proposed] = body.toString().split('\n').map(JSON.parse);
+      const { versionId, definitionHash } = proposed.workers.policy.active;
+      return reply(response, 200, JSON.stringify({ ok: true, nodeId: 'fixture', workerId: header.workerId,
+        versionId, definitionHash, requestedRevision: String(header.revision), viewRevision: String(header.revision) }));
     }
     if (url.searchParams.has('list-type')) {
       const prefix = url.searchParams.get('prefix');
-      const entries = [...objects].filter(([key]) => key.startsWith(prefix))
+      const after = url.searchParams.get('start-after') ?? '';
+      const entries = [...objects].filter(([key]) => key.startsWith(prefix) && key > after)
         .sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
         .map(([key, value]) =>
           `<Contents><Key>${key}</Key><Size>${value.length}</Size><LastModified>${new Date().toISOString()}</LastModified></Contents>`).join('');
       return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${entries}</ListBucketResult>`);
     }
+    if (request.method === 'PUT' || request.method === 'DELETE') writes.push(key);
     if (request.method === 'PUT') {
       if (request.headers['if-none-match'] === '*' && objects.has(key)) return reply(response, 412);
       objects.set(key, body);
       return reply(response, 200);
     }
-    if (request.method === 'HEAD') {
-      response.writeHead(objects.has(key) ? 200 : 404, { 'content-length': objects.get(key)?.length ?? 0 });
-      return response.end();
-    }
     if (request.method === 'DELETE') { objects.delete(key); return reply(response, 204); }
-    reads.push(key);
-    return objects.has(key) ? reply(response, 200, objects.get(key)) : reply(response, 404);
+    if (request.method === 'GET') reads.push(key);
+    if (!objects.has(key)) return reply(response, 404, '<Error><Code>NoSuchKey</Code></Error>');
+    const stored = objects.get(key);
+    const tag = '"' + createHash('sha256').update(stored).digest('hex') + '"';
+    response.setHeader('etag', tag);
+    // Node's cached Date can otherwise precede Last-Modified by a second.
+    const modified = new Date().toUTCString();
+    response.setHeader('last-modified', modified);
+    response.setHeader('date', modified);
+    if (request.headers.range) {
+      if (request.headers['if-match'] !== tag) return reply(response, 412);
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range);
+      response.setHeader('content-range', `bytes ${start}-${end}/${stored.length}`);
+      return reply(response, 206, stored.subarray(Number(start), Number(end) + 1));
+    }
+    return reply(response, 200, stored);
   });
   t.after(async () => {
     try {
@@ -71,42 +87,6 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const env = { ...process.env, AWS_ACCESS_KEY_ID: 'fixture', AWS_SECRET_ACCESS_KEY: 'fixture-only' };
   await execute(binary, ['tool', 'init', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd'],
     { env, timeout: 5000, killSignal: 'SIGKILL' });
-  // Publish an active target through the operations tool; no runtime or external
-  // destination is involved. The real API must consult this stored definition.
-  const source = 'export default { fetch() { return new Response("policy"); } };';
-  const contentHash = createHash('sha256').update(source).digest('hex');
-  const workers = [];
-  for (const workerId of ['policy', 'helper']) {
-    const versions = [];
-    for (const versionId of workerId === 'policy' ? ['v1', 'v2'] : ['v1']) {
-      const root = join(directory, workerId, versionId);
-      await mkdir(root, { recursive: true });
-      await writeFile(join(root, 'index.js'), source);
-      versions.push({versionId, mainModule: 'index.js', contentHash,
-        bindings: workerId === 'policy' ? [{
-          name: versionId === 'v1' ? 'TARGET_BINDING' : 'privateConfiguration', workerId: 'helper',
-        }] : [],
-      });
-    }
-    workers.push({workerId, activeVersion: 'v1', versions});
-  }
-  const manifest = join(directory, 'manifest.json');
-  await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers,
-    routes: [{ host: '*', pathPrefix: '/policy-fixture', workerId: 'policy' }],
-  }));
-  await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
-    '--tenant', 'platform', '--manifest', manifest, '--no-trial'],
-    { env, timeout: 5000, killSignal: 'SIGKILL' });
-  // The operations tool also serves tenants without an administrator record.
-  // Seed that record before starting the API so its activation route can run.
-  const platformKey = [...objects.keys()].filter(key => /^tenants\/platform\/manifest\/\d+$/.test(key)).sort().at(-1);
-  const platformManifest = JSON.parse(objects.get(platformKey));
-  platformManifest.record = {name: 'platform', status: 'active'};
-  objects.set(platformKey, Buffer.from(JSON.stringify(platformManifest)));
-  objects.set(`members/fixture/${'1'.padStart(20, '0')}`, Buffer.from(JSON.stringify({
-    nodeId: 'fixture', epoch: '1', instance: 'fixture-instance', state: 'active',
-    address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(),
-  })));
   const keyFile = join(directory, 'key.json');
   await writeFile(keyFile, JSON.stringify({ key: 'ab'.repeat(32) }), { mode: 0o600 });
   const config = join(directory, 'server.json');
@@ -140,9 +120,85 @@ test('outbound tenant records persist, validate and expose only authorized confi
     return { status: response.status, body: await response.json() };
   };
   const ok = answer => { assert.equal(answer.status, 200, JSON.stringify(answer)); return answer.body; };
+  ok(await request('tenants', 'POST', { id: 'platform' }));
+  // Publish an active target through the operations tool; no runtime or external
+  // destination is involved. The real API must consult this stored definition.
+  const source = 'export default { fetch() { return new Response("policy"); } };';
+  const contentHash = createHash('sha256').update(source).digest('hex');
+  const workers = [];
+  for (const workerId of ['policy', 'helper']) {
+    const versions = [];
+    for (const versionId of workerId === 'policy' ? ['v1', 'v2'] : ['v1']) {
+      const root = join(directory, workerId, versionId);
+      await mkdir(root, { recursive: true });
+      await writeFile(join(root, 'index.js'), source);
+      versions.push({versionId, mainModule: 'index.js', contentHash,
+        bindings: workerId === 'policy' ? [{
+          name: versionId === 'v1' ? 'TARGET_BINDING' : 'privateConfiguration', workerId: 'helper',
+        }] : [],
+      });
+    }
+    workers.push({workerId, activeVersion: 'v1', versions});
+  }
+  const manifest = join(directory, 'manifest.json');
+  await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers,
+    routes: [{ host: '*', pathPrefix: '/platform/policy-fixture', workerId: 'policy' }],
+  }));
+  await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
+    '--tenant', 'platform', '--manifest', manifest, '--no-trial'],
+    { env: { ...env, COWORKERD_CONFIG: config }, timeout: 5000, killSignal: 'SIGKILL' });
+  // The tool owns the system tenant. Its real revision must be readable
+  // through the API without a second write to install a tenant record.
+  await writeFile(manifest, JSON.stringify({ compatibilityDate: '2026-10-01', workers: [workers[1]],
+    routes: [{ host: '*', pathPrefix: '/system-fixture', workerId: 'helper' }],
+  }));
+  await execute(binary, ['tool', 'apply', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
+    '--tenant', 'default', '--manifest', manifest, '--no-trial'],
+    { env: { ...env, COWORKERD_CONFIG: config }, timeout: 5000, killSignal: 'SIGKILL' });
+  objects.set(`members/fixture/${'1'.padStart(20, '0')}`, Buffer.from(JSON.stringify({
+    nodeId: 'fixture', epoch: '1', instance: 'fixture-instance', state: 'active',
+    address: `127.0.0.1:${store.address().port}`, startedAtUnixMs: Date.now(), writtenAtUnixMs: Date.now(),
+    durableProcesses: 0, peerCapabilities: '0', interNodeGeneration: 0,
+  })));
+  const system = ok(await request('tenants')).tenants.find(t => t.name === 'default');
+  assert.equal(system?.status, 'active');
+  const before = ok(await request('tenants/default'));
+  assert.equal(before.tenant.name, system.name);
+  assert.equal(before.counts.workers, 1);
+  assert.equal(ok(await request('tenants/default/workers/helper')).activeVersion, 'v1');
+  const usage = ok(await request('tenants/default/usage?by=hour'));
+  assert.equal(usage.tenant, system.name);
+  assert.equal(usage.by, 'hour');
+  writes.length = 0;
+  for (const fields of [{ name: 'default' }, { id: 'default' }, { id: 'default', name: 'other' },
+    { id: 'other', name: 'default' }, { id: 'east', name: 'west' }]) {
+    const refused = await request('tenants', 'POST', fields);
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.code, 'INVALID_REQUEST');
+  }
+  for (const [path, method, body] of [
+    ['', 'PATCH', { quotas: { workers: 10 } }], ['', 'DELETE'], ['/credentials', 'POST', {}],
+    ['/workers/helper', 'DELETE'], ['/workers/helper/versions/v2', 'PUT', {}],
+    ['/databases/blocked', 'POST'], ['/databases/blocked/time-travel/restore', 'POST', {}],
+  ]) {
+    const refused = await request('tenants/default' + path, method, body);
+    assert.equal(refused.status, 403, method + ' ' + path);
+    assert.equal(refused.body.code, 'FORBIDDEN');
+  }
+  assert.deepEqual(writes, []);
+  const query = await request('tenants/default/databases/blocked/query', 'POST', { sql: 'SELECT 1' });
+  assert.equal(query.status, 404, 'a database query does not edit the manifest');
+  const progress = 'tenants/default/database-restores/';
+  assert.deepEqual(ok(await request(progress + 'Restore-00000001')), { known: false });
+  assert.equal((await request(progress + 'bad')).status, 400);
+  assert.equal((await request(progress + 'Restore-00000001', 'POST', {})).status, 405);
+  assert.deepEqual(ok(await request('tenants/default')).tenant, before.tenant);
+  const alias = ok(await request('tenants', 'POST', { id: 'east', name: 'east' })).tenant;
+  assert.equal(alias.name, 'east');
+  assert.equal((await request('tenants/east', 'PATCH', { id: 'west' })).status, 400);
   const policy = { worker: 'platform/policy', entrypoint: 'Policy', params: { privateConfiguration: ['api.example'] } };
   const targetEntry = [...objects].find(([key, bytes]) =>
-    key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
+    key.startsWith('tenants/platform/definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
     JSON.parse(bytes).versionId === 'v1');
   assert.ok(targetEntry, 'the tool stored the active policy definition');
   const [targetKey, targetBytes] = targetEntry;
@@ -175,6 +231,11 @@ test('outbound tenant records persist, validate and expose only authorized confi
   assert.equal(createConflict.body.code, 'CONFLICT');
   assert.equal((await request('tenants/collision')).status, 404);
   const token = ok(await request('tenants/customer/credentials', 'POST', {})).credential;
+  for (const path of ['tenants/default', 'tenants/default/usage?by=hour']) {
+    const refused = await request(path, 'GET', undefined, token);
+    assert.equal(refused.status, 403);
+    assert.equal(refused.body.code, 'FORBIDDEN');
+  }
   const own = ok(await request('tenants/customer', 'GET', undefined, token)).tenant;
   assert.deepEqual(own.outbound, { attached: true });
   assert.deepEqual(own.egress, { privateNetwork: true });
@@ -194,7 +255,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
   // calls through the policy, but must not prevent unrelated tenant changes.
   ok(await request('tenants/platform/workers/policy/versions/v2:activate', 'POST'));
   assert.equal(trials, 1, 'the real activation endpoint ran its trial');
-  const policyReads = () => reads.filter(key => key.startsWith('definitions/')).length;
+  const policyReads = () => reads.filter(key => key.startsWith('tenants/platform/definitions/')).length;
   const beforeQuota = policyReads();
   const changedQuota = ok(await request('tenants/customer', 'PATCH', {quotas: {workers: 20}})).tenant;
   assert.equal(changedQuota.quotas.workers, 20);
@@ -205,16 +266,22 @@ test('outbound tenant records persist, validate and expose only authorized confi
   assert.equal(activeConflict.body.code, 'CONFLICT');
   assert.match(JSON.stringify(activeConflict.body), /privateConfiguration/);
   const [activeKey, activeBytes] = [...objects].find(([key, bytes]) =>
-    key.startsWith('definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
+    key.startsWith('tenants/platform/definitions/') && JSON.parse(bytes).workerId === 'platform/policy' &&
     JSON.parse(bytes).versionId === 'v2');
   objects.delete(activeKey);
-  // Activation has already cached the immutable definition. Start a fresh API
-  // process to exercise unavailable storage, rather than expecting deletion to
-  // invalidate a valid cached definition.
+  // A fresh API must still validate the stored active definition.
   child.kill('SIGTERM');
   const kill = setTimeout(() => child.kill('SIGKILL'), 1000);
   try { await closed; } finally { clearTimeout(kill); }
+  const removal = await execute(binary, ['tool', 'remove', '--storage-endpoint', endpoint, '--storage-bucket', 'coworkerd',
+    '--tenant', 'default', '--worker', 'helper'], { env, timeout: 5000, killSignal: 'SIGKILL' });
   port = await start();
+  assert.equal(ok(await request('tenants/default/workers/helper')).activeVersion, null);
+  const revision = JSON.parse(removal.stdout).revision.padStart(20, '0');
+  const removed = JSON.parse(objects.get('tenants/default/manifest/' + revision));
+  assert.ok(Number(removed.updatedAtUnixMs) >= before.tenant.updatedAtUnixMs);
+  assert.deepEqual(ok(await request('tenants/default')).tenant,
+    { ...before.tenant, updatedAtUnixMs: Number(removed.updatedAtUnixMs) });
   const beforeMissing = policyReads();
   const changedWithoutPolicy = ok(await request('tenants/customer', 'PATCH', {quotas: {workers: 21}})).tenant;
   assert.equal(changedWithoutPolicy.quotas.workers, 21);
@@ -248,7 +315,7 @@ test('outbound tenant records persist, validate and expose only authorized confi
   const publicCleared = ok(await request('tenants/customer', 'GET', undefined, token)).tenant;
   assert.deepEqual(publicCleared.outbound, { attached: false });
   const keys = [...objects.keys()].filter(k => k.startsWith('tenants/customer/manifest/')).sort();
-  const persisted = JSON.parse(objects.get(keys.at(-1))).record;
+  const persisted = JSON.parse(objects.get(keys.at(-1)));
   assert.equal(persisted.outbound, null);
-  assert.equal(persisted.egress.privateNetwork, false);
+  assert.equal(persisted.privateNetwork, false);
 });

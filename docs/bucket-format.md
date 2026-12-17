@@ -78,7 +78,8 @@ do/<namespace id>/...                         object data and ownership (durable
 A `<revision>` and a `<sequence>` are decimal numbers 20 digits wide, starting at 1, so that key order is numeric
 order (object data uses hexadecimal widths of its own). A `<hash>` is the SHA-256 of the object's bytes in
 lowercase hexadecimal. Every object is JSON with a `format` number unless stated otherwise.
-Node epoch registrations and state summaries have no `format` field (section 12).
+Node epoch registrations, control plane and tool member records, and state summaries have no
+`format` field (section 12).
 The objects under `tenants/<tenant id>/modules/` are raw module or asset bytes, without a wrapper.
 Definitions and package directories are JSON. Verify the digest of the bytes as stored, then
 validate their fields. Equivalent JSON escapes can give different hashes. A reader need not
@@ -708,6 +709,10 @@ Do not install the missing Worker in the manifest. Refuse an incomplete
 lock table, a conflicting label or an unavailable required secret before
 dispatch.
 
+For a locked Worker the node needs the definition, the package directory
+and the modules before dispatch. Asset bytes are fetched at their first
+request, as for any other Worker ([cluster state §6](cluster-state.md#6-code-distribution)).
+
 For a locked Worker missing from the receiving manifest, use the receiving
 tenant's CPU and memory limits, falling back to the node for each unset
 limit. Use the locked definition's subrequest limit if present, otherwise
@@ -1218,6 +1223,18 @@ reaches this bound when a future extension nests 127 containers inside one of th
 Every setup draws exactly 16 bytes. The format number changes only by a format decision, so traffic cannot
 exhaust it.
 
+The node's data directory has a local file with one field.
+
+| File | Field | Value |
+| --- | --- | --- |
+| `cluster-id` | Cluster id | The 32 lowercase hexadecimal bytes of `clusterId`, without quotes or a newline |
+
+On first join, verify the marker and features before creating the file exclusively.
+At every start, check any existing file against the verified cluster id and flush
+the file and its directory before reading change heads or serving requests.
+A truncated file, extra bytes or another id stops startup. Never overwrite the
+binding. The separate membership registration check still applies.
+
 Setup needs a fresh bucket reserved for setup writers. Before checking for an empty prefix, exclude other
 writers (including old programs) and drain any writes already sent. Keep them excluded until outstanding
 setup requests are settled, even if the caller disconnects. Competing initializers may race for the single
@@ -1239,7 +1256,141 @@ a reader that lacks it. Readers keep reading earlier files (durable-data-format.
 in a hash-addressed object requires a must-understand registration even if the writer knows an optional
 feature by that name. An unrelated optional registration does not prevent reading an unchanged object.
 
+### Node registration
+
+For peer admission read the create-only registration at
+`members/<node id>/epochs/<epoch>` (section 12). The key uses the existing
+20-digit epoch. The following fields belong to the same JSON object as the
+[ordinary membership fields](cluster-state.md#3-membership).
+
+| Field | Value |
+| --- | --- |
+| `nodeId` | Node id from the key |
+| `epoch` | The same positive unsigned 64-bit epoch as a decimal string without leading zeros |
+| `instance` | The nonempty process instance string for this epoch |
+| `role` | The string `node` |
+| `clusterId` | The 32 lowercase hexadecimal digits from the admitted bucket |
+| `knownFeatures` | Array of distinct feature names in the form of section 4, possibly empty |
+
+Each field above occurs once. Ignore unknown fields. Older records stay
+readable under section 12, but a missing field supplies no peer identity.
+Match the node id, epoch and instance to the live member before comparing
+cluster ids. A confirmed mismatch stops the node. Never infer these fields
+from a heartbeat, a recovery address or a message from a peer. Removing
+a member invalidates outstanding checks even if it returns with the same
+identity. A new registration is required to change capabilities.
+
+The node holds the local `cluster-id` file under an exclusive lock while
+running. Its sibling `node-registration` contains the following lines in
+order. Every line ends in LF. Replace the file atomically, flushing the
+replacement before renaming it and the directory afterwards, before
+sending a registration. A local lock alone cannot exclude other writers
+to the bucket or settle an earlier process's outstanding request.
+
+| Line | Value |
+| --- | --- |
+| Cluster | The 32 lowercase hexadecimal digits from `cluster-id` |
+| Node | The node id for this directory |
+| Previous registration, if present | Most recent verified epoch, one space and its process instance |
+| Proposed registration | Proposed epoch, one space and its process instance |
+
+Epochs are positive unsigned 64-bit decimal numbers without leading
+zeros, in increasing order. The node generates its local instances as
+32 lowercase hexadecimal digits. Ordinary re-registration needs both
+rows so that a crash before the new publication leaves proof of the
+previous winner. Before replacing this file, keep a hard link to the
+snapshot containing the verified winner as `node-registration.<epoch>`,
+using its unpadded decimal epoch. Flush the directory before replacement.
+Never overwrite a link or use it as authority to serve. This keeps one
+small snapshot per confirmed epoch, independent of tenant count. A sole
+holder can restart repeatedly before returning to an old term and still
+prove the original identity by exact lookup. One restart per day adds
+at most 365 such entries in an ordinary year without other epoch changes.
+
+Two more local files protect one outstanding conditional create. They
+add no bucket keys.
+
+| File | Contents |
+| --- | --- |
+| `node-registration.request` | Exact bytes of the proposed registration object, including the fields of the process that prepared it |
+| `node-registration.pending` | Exclusive hard link to the flushed `node-registration` snapshot whose last row names the request |
+
+Before sending, flush the request file and its directory, create the link
+without replacing an existing entry and flush the directory again. The
+link commits the reservation. Never replace its snapshot or request while
+the link exists. A request without a link is ignored. A pending link to
+another file, an unreadable or malformed request, or a request that does
+not match the snapshot's cluster, node, instance and epoch stops startup.
+The request must fit the object client's 64 MiB read limit. Only one is
+kept per node. An ordinary record with an address and a few feature names
+uses hundreds of bytes.
+
+A successful create settles the request. After a lost reply, only a
+successful read of the exact key or a successful create settles it.
+If the gate finds the winner while checking directory continuity, settle
+immediately without sending another create. A different winner does
+not prove this directory's identity. Remove the link and flush the
+directory before removing the request file. A crash, cancellation,
+timeout or negative read cannot settle the request.
+
+A winner blocks a late conditional create only while the key is occupied.
+Pruning keeps the newest two registrations, so epoch 2 can be removed
+only after epoch 4 has registered. A late create can then restore the key
+for 2 without reopening the local request or granting service under 2.
+
+At the ordinary registration retry interval, run the complete gate again
+under this process's ownership and exclusion. Check directory continuity,
+replacement, departure, retirement and current bucket admission. The only
+permitted write while pending is the same conditional create at the same
+key with the stored bytes. Never regenerate them from the new address,
+clock, capabilities or feature set. After a conditional refusal read the
+key to establish its winner. A replay sends no heartbeat and grants no
+service under that epoch. List again and propose a fresh epoch with the
+live process's instance, retaining the verified winner as the previous
+registration.
+
+When a create already succeeded and only the read-back failed, the same
+process may verify the original candidate again through the complete gate.
+Require byte equality and current authority before activation. Do not
+resend that confirmed create or adopt it just because its instance matches.
+
+The newest registration check reads all pages under this node's
+`epochs/` prefix, keeping one page and the continuation history.
+With full 1,000-key pages the incremental listing guard would need
+over 131 million unpruned registrations to run out of continuations.
+An incomplete listing blocks registration.
+
 ## 12. What nodes write about themselves
+
+### Planned restarts
+
+Before withdrawing its heartbeat for a planned restart, a node
+conditionally creates an empty marker. The full key is
+`members/<node id>/<epoch>.restarting-<backByUnixMs>`. For example,
+`members/node.2/00000000000000000003.restarting-00000001800000000000`
+protects epoch 3 of node.2 until Unix millisecond 1800000000000.
+
+| Key component | Value |
+| --- | --- |
+| `node id` | The member's node id |
+| `epoch` | Its nonzero membership epoch |
+| `backByUnixMs` | The first Unix millisecond without restart protection |
+
+Both numbers are unsigned 64-bit integers written as 20 decimal digits
+with leading zeros. Fix the deadline before sending and retry the same
+key. After an uncertain create the writer must confirm that key exists.
+
+Use the same complete membership listing for selection and cleanup.
+The names supply all three fields even after the heartbeat disappears.
+Read no bodies. A malformed restart name or missing listing clock
+blocks the decision. Keep the registration for every epoch with any
+mark whose deadline exceeds the first page's date, even across later
+restarts. Remove each expired mark by its own key before collecting
+the registration. A mark keeps the member in the shard election and
+gives it no authority to serve requests. See
+[durable data §6.4](durable-data-format.md).
+
+### Usage
 
 The node samples each tenant's count of accepted Worker console lines
 since the log drainer started. Charge each increase once to the UTC hour
@@ -1483,6 +1634,43 @@ otherwise flat record. Membership cleanup lists `members/<node id>/` requesting 
 (more pages if the store returns shorter pages), ordinary traffic reaches a second page when a long-lived node
 accumulates more than 200 membership epochs before retirement, and reaches the 100,000-page scan limit only
 after tens of millions of uncleaned epochs.
+
+### Control plane and tool membership
+
+The control plane advertises its address and capabilities together at
+`members/control-plane-<id>`. The name `members/tool-<id>` is reserved
+for a participating internal tool. No 0.7.0 command registers a feature,
+so tools do not publish this record in 0.7.0. Neither name has a slash
+after `members/`. An epoch under `members/tool-a/` belongs to the node
+`tool-a`. A tool record never supplies a control-plane address or a node
+for placement.
+
+| Field | Value |
+| --- | --- |
+| `clusterId` | The admitted bucket's 32 lowercase hexadecimal digits |
+| `role` | `control-plane` or `tool`, matching the prefix |
+| `memberId` | The exact `<id>` in the key |
+| `knownFeatures` | Array of distinct feature names in the form of section 4, possibly empty |
+| `instance` | Control plane only. The existing process instance string |
+| `addresses` | Control plane only. The existing array of host addresses |
+
+Each applicable field occurs once in the JSON object. An older address
+record alone supplies no evidence of feature support. Identify a member
+by cluster id, role and member id together. A node, a tool and a control
+plane may all use the same id.
+
+Both flat names use the existing control-plane id limit of 128 bytes.
+An id consists of one or more ASCII letters, digits, dots, hyphens or
+underscores, excluding `.` and `..`. A generated control-plane id uses
+32 lowercase hexadecimal digits. Ordinary starts stay below the limit.
+A descriptive id made from a long host and process name can reach it.
+
+The control plane keeps the address reader's limits of 16 KiB for the
+complete record, 128 bytes for the instance and 64 addresses of up to
+255 bytes each. A host with many network interfaces can fill the address
+list. A long host name followed by the process id can fill the instance
+field. Numeric IP addresses and an empty feature list normally leave
+most of the record budget free.
 
 ## 13. What is policy
 

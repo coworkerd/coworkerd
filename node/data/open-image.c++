@@ -1,0 +1,145 @@
+#include "open-image.h"
+#include "partner-log.h"
+
+#include <kj/async-io.h>
+#include <fcntl.h>
+#include <map>
+
+namespace coworkerd::data {
+
+static VerifiedHistory stage(const OpenBoundary::Directory& directory, const Database& db,
+    ObjectStore& objects, const kj::File* staging, kj::WaitScope& wait,
+    const std::function<void()>& live, OpenBoundary* observed,
+    const std::function<void(const File&, const AppliedFile&)>& applied = {}) {
+  live();
+  requireStorage(!staging || staging->stat().size == 0, "recovery image is not empty");
+  uint32_t pageSize = 0;
+  std::vector<uint64_t> slots;
+  const auto& sums = ltx::checksums();
+  auto apply = [&](const FileKey& file, const ListedObject& item) {
+    auto read = [&](uint64_t offset, uint64_t length) {
+      live();
+      auto bytes = (observed ? observed->range(objects, item, offset, length)
+          : OpenBoundary::readPinned(db, objects, item, offset, length)).wait(wait);
+      live();
+      return bytes;
+    };
+    uint32_t size = 0;
+    std::map<uint32_t, uint64_t> changed;
+    auto result = ltx::codec().read(item.size, read, [&](uint32_t page, std::string_view data) {
+      if (!size) size = data.size();
+      requireStorage(page && data.size() == size, "invalid recovery page");
+      // An opening needs the actual bytes read back from its staged
+      // image. A returning holder needs only their verified checksums.
+      auto checksum = staging ? 0 : sums.pageChecksum(page, data);
+      requireStorage(changed.emplace(page, checksum).second, "duplicate recovery page");
+      if (staging) staging->write(uint64_t(page - 1) * size, kj::arrayPtr(
+          reinterpret_cast<const kj::byte*>(data.data()), data.size()));
+    });
+    auto& h = result.header;
+    requireStorage(h.first == file.file.start && h.last == file.file.end &&
+        (!size || size == h.pageSize), "mismatched recovery file");
+    if (pageSize != h.pageSize) slots.clear();
+    pageSize = h.pageSize;
+    auto lock = 0x40000000u / pageSize + 1;
+    requireStorage(h.pageCount <= slots.size() + changed.size() + 1, "missing recovery pages");
+    auto previous = slots.size();
+    slots.resize(h.pageCount);
+    for (uint64_t i = previous + 1; i <= h.pageCount; ++i)
+      requireStorage(i == lock || changed.contains(i), "missing new page");
+    if (staging) staging->truncate(uint64_t(pageSize) * h.pageCount);
+    std::string bytes(pageSize, 0);
+    auto buffer = kj::arrayPtr(reinterpret_cast<kj::byte*>(bytes.data()), bytes.size());
+    for (auto [page, checksum]: changed) {
+      requireStorage(page <= h.pageCount && page != lock, "invalid staged page");
+      if (staging) {
+        requireStorage(staging->read(uint64_t(page - 1) * pageSize, buffer) == pageSize, "short staged page");
+        checksum = sums.pageChecksum(page, bytes);
+      }
+      slots[page - 1] = checksum;
+    }
+    if (lock <= slots.size()) {
+      slots[lock - 1] = 0;
+      if (staging) staging->zero(uint64_t(lock - 1) * pageSize, pageSize);
+    }
+    AppliedFile resultFile{{true, h.preChecksum, result.trailer.postChecksum,
+        sums.databaseChecksum(pageSize, slots)}, pageSize, h.pageCount, changed.size()};
+    if (applied) applied(file.file, resultFile);
+    return resultFile;
+  };
+  auto result = VerifiedHistory::resolve(db, directory.objects, apply, [&](const std::string& key) {
+    live();
+    auto head = objects.headObject(key).wait(wait);
+    live();
+    return head;
+  });
+  auto image = std::get_if<VerifiedHistory>(&result);
+  requireStorage(image && image->plan().through == directory.plan.through &&
+      image->plan().cutChain == directory.plan.cutChain && image->plan().snapshot == directory.plan.snapshot &&
+      image->plan().logs == directory.plan.logs, "opening history changed during replay");
+  if (staging) staging->sync();
+  live();
+  return std::move(*image);
+}
+
+VerifiedHistory stageOpening(const OpenBoundary::Directory& directory, const Database& db,
+    OpenBoundary& open, ObjectStore& objects, const kj::File& staging, kj::WaitScope& wait) {
+  return stage(directory, db, objects, &staging, wait, [&] { open.live(); }, &open);
+}
+
+VerifiedHistory verifyPriorHistory(const OpenBoundary::Directory& directory, const Database& db,
+    ObjectStore& objects, kj::WaitScope& wait, const std::function<void()>& live) {
+  return stage(directory, db, objects, nullptr, wait, live, nullptr);
+}
+
+std::optional<PartnerBoundary> stagePartnerPrefix(const Database& db, Term term, uint64_t previous,
+    std::span<const PartnerListedFile> files, ObjectStore& objects, const kj::File& staging,
+    kj::WaitScope& wait, const std::function<void()>& live) {
+  live();
+  const auto prefix = databasePrefix(db);
+  OpenBoundary::Directory capture;
+  for (const auto& file: files) {
+    requireStorage(capture.objects.empty() || capture.objects.back().key < prefix + file.name,
+        "partner listing out of order");
+    capture.objects.push_back({prefix + file.name, 0, file.etag, file.size});
+  }
+  // No re-list between selection and replay. Pin each selected file
+  // with HEAD and use that strong validator on every range.
+  auto planner = bucketReadRules().newPlanner();
+  do {
+    for (auto& file: files) {
+      std::string_view relative = file.name;
+      planner->add({&relative, 1});
+    }
+  } while (planner->repeat());
+  auto result = planner->finish();
+  requireStorage(std::holds_alternative<ReadPlan>(result), "invalid partner history");
+  capture.plan = std::get<ReadPlan>(std::move(result));
+  std::optional<PartnerBoundary> point;
+  auto observe = [&](const File& file, const AppliedFile& image) {
+    if (file.end == previous || (!point && file.term == term && file.end > previous &&
+        file.start - 1 <= previous)) {
+      point = PartnerBoundary{{db, file.term, file.end, image.pageSize, image.pageCount},
+          image.checks.actualAfterApply};
+    }
+  };
+  // A staged endpoint cannot escape until the entire selected plan,
+  // including every file's adjacent checksums, has verified.
+  (void)stage(capture, db, objects, &staging, wait, live, nullptr, observe);
+  return point;
+}
+
+std::optional<PartnerBoundary> readPartnerPrefix(ObjectStoreConfig config, const std::filesystem::path& scratch,
+    const Database& db, Term term, uint64_t previous, std::span<const PartnerListedFile> files,
+    const std::function<void()>& live) {
+  live();
+  auto io = kj::setupAsyncIo();
+  ObjectStore objects(std::move(config), io.provider->getNetwork(), io.provider->getTimer());
+  auto directory = kj::newDiskDirectory(KJ_SYSCALL_FD(open(scratch.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)));
+  auto staging = directory->createTemporary();
+  auto result = stagePartnerPrefix(db, term, previous, files, objects, *staging, io.waitScope, live);
+  live();
+  return result;
+}
+
+}  // namespace coworkerd::data

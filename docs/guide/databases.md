@@ -6,10 +6,11 @@
 
 ## 1. What a database is
 
-One database is **one Durable Object namespace with one shard and one object**, and its class is the platform's own SQL
-Worker. It therefore behaves like any other object of this cluster: the node that owns its shard runs it, every
-transaction uses the object confirmation path before its answer goes out and is later uploaded as segments, and a node that
-takes the shard over rebuilds it from that history. One database holds at most 10 GiB by default (10,737,418,240 bytes), and counts as
+One database is **one Durable Object namespace with a single root object called `database`**, and its class is the platform's own SQL
+Worker. The node that owns its shard runs it. A write goes through object confirmation
+before the caller receives success. The owner uploads the changes in per-database logs
+that a new owner can replay. A read such as `SELECT 1` on an initialized database
+creates no log. One database holds at most 10 GiB by default (10,737,418,240 bytes), and counts as
 one of the tenant's 16 namespaces (`durableObjectNamespaces`); what all of a tenant's objects hold together is bounded
 by `durableObjectBytes` (10 GiB by default).
 
@@ -82,8 +83,8 @@ export default {
 
 The runtime provides this client over the platform SQL Worker. What is there: `prepare()`, `bind()`, `run()`, `all()`, `first()` and `first("column")`, `raw({columnNames})`, `batch()`
 and `exec()`, with D1's `meta` (`changes`, `last_row_id`, `rows_read`, `rows_written`, `changed_db`, `size_after`) and
-D1's errors ([error codes](errors.md), section 4). What is not: restore to a point
-in time, read replicas, and the Sessions API -- `withSession()`, `dump()` and `query()` are refused.
+D1's errors ([error codes](errors.md), section 4). Use the [CLI for historical restore](#11-restore-to-a-published-point).
+The binding has no read replicas or Sessions API. Calls to `withSession()`, `dump()` and `query()` are refused.
 
 `batch()` executes its statements in order within one transaction. Any statement failure rolls back the whole batch and rejects the promise with `D1_ERROR:`. `exec()` splits its argument by lines and runs each as a statement, stops at the first failure, and keeps earlier successful lines; `D1_EXEC_ERROR` names the failing line. It does not roll back earlier lines.
 
@@ -355,12 +356,12 @@ can run beyond the deadline.
 
 ### Storage and transaction limits
 
-Each SQL HTTP request is one event of the database object; statements in a batch share that event's limits. The same durability and estimated tenant storage quota apply as to other objects. A failed `exec()` keeps earlier successful lines; `batch()` rolls back on a statement failure. SQL errors use D1 error prefixes. HTTP SQL preserves the node's status and body, including `success:false` with status 200 and platform errors such as `STORAGE_UNAVAILABLE`, `DO_OBJECT_TOO_LARGE` and `QUOTA_EXCEEDED`. It tries another member only when connection establishment failed or the node returned a refusal known to precede execution ([errors](errors.md), section 4). Losing the reply after connecting returns `503 RESULT_UNCERTAIN` without replaying the request. A confirmation failure can leave changes readable locally until the object is reopened and repaired: do not blindly repeat a non-idempotent statement. Simultaneous loss of the owner and all confirming peers may lose the unuploaded tail. Deletions and other transactions that do not grow the database remain permitted over a byte limit. No read replicas or Sessions API provide another consistency mode.
+Each SQL HTTP request is one event of the database object; statements in a batch share that event's limits. The same durability and estimated tenant storage quota apply as to other objects. A failed `exec()` keeps earlier successful lines; `batch()` rolls back on a statement failure. SQL errors use D1 error prefixes. HTTP SQL preserves the node's status and body, including `success:false` with status 200 and platform errors such as `STORAGE_UNAVAILABLE`, `DO_OBJECT_TOO_LARGE` and `QUOTA_EXCEEDED`. It tries another member only when connection establishment failed or the node returned a refusal known to precede execution ([errors](errors.md), section 4). Losing the reply after connecting returns `503 RESULT_UNCERTAIN` without replaying the request. A pre-commit refusal rolls that transaction back. A confirmation failure can leave a committed change in the recovered database. Check the operation ID before repeating a non-idempotent statement. Permanent loss of all copies before upload can lose confirmed data. Deletions and other transactions that do not grow the database remain permitted over a byte limit. No read replicas or Sessions API provide another consistency mode.
 
 One database transaction must fit in one
 recoverable WAL record. With default node settings, the encoded record can hold 67,104,768 bytes.
-The frame budget reserves the record's identity fields, length fields, checksum and WAL generation
-header. Each SQLite frame counts its page and its 24-byte frame header. Lowering
+The [owner journal](../durable-data-format.md) reserves 241 bytes for the record header and digest.
+Each frame uses one page and its 24-byte frame header. The WAL file header stays local. Lowering
 `durableObjects.peerBufferBytes` can lower the cap. For changes that exceed this limit, write smaller
 transactions. An index build must fit in one transaction. Replicating a larger transaction across
 multiple records is tracked in [#71](https://github.com/coworkerd/coworkerd/issues/71).
@@ -412,67 +413,49 @@ cowctl d1 time-travel restore books --timestamp 2026-11-16T04:00:00Z --to books-
 cowctl d1 time-travel restore books --bookmark BOOKMARK --to books-restored --yes
 ```
 
-Without a timestamp, `info` returns the latest published revision. Its bookmark captures the database state
-in that revision's snapshot and sealed log segments. A successful SQL write or import can return before its
-records are published, so `info` can still show an earlier point. The default segment interval is about 30 seconds.
-A bookmark identifies one immutable revision and can only be used with its source database.
+The latest point in `info` can lag a successful SQL write or import. Restore uses the ends
+of eligible logs and snapshots already in the bucket. While small logs are retained, points
+are typically about 30 seconds apart. There is no interpolation within a file. A copy can
+include a write whose caller never received confirmation, even one a later takeover excludes
+from the source.
 
-The restore command displays the resolved revision and its publication time **before** asking for confirmation or
-starting (`--yes` skips the question). `--timestamp` accepts ISO time with timezone or Unix milliseconds. It selects the
-highest published revision whose generation time is no later than T. A write made before T can be absent if its
-records were still unpublished at T. A time before all matching history fails. A time after the latest publication selects that
-latest revision. If clocks differ at an owner takeover, revision order wins. The lookup searches revision numbers
-with exact GETs, splitting owner epochs before searching their times.
-A lookup is limited to 128 history reads (up to 256 HTTP attempts if each read retries once). Exceeding this returns
-422 `HISTORY_READ_LIMIT`; retry the same request to continue from the cached owner intervals. A bookmark needs at
-most one history read. The control plane retains up to 64 library caches, each with 256 revision records, 128 owner
-boundaries and 16 unfinished timestamp searches. Deleting or recreating a library invalidates its cache; restarting
-the control plane or cache eviction starts the search afresh.
+- A timestamp (ISO with a time zone or Unix milliseconds) includes that instant. Selection
+  uses the highest eligible commit number whose file ends at or before that **commit time**.
+  Upload time does not decide. If clocks differ across owners and the time filter leaves a
+  gap in replay to the selected point, lookup fails. Choose another time or an exact bookmark.
+- A bookmark identifies the source namespace, root object, database number 0, commit,
+  checksum and digest of the ordered page images. It cannot be transferred to another
+  database. A bookmark does not pin the history.
+- D1 retains history for seven days by default. Ordinary objects default to no extra retention.
+  The clock for a position starts at the earliest `LastModified` of its eligible
+  replacements in the bucket. For a multipart upload that can be the start of the upload.
+  A merge completed eight days after it started can therefore expire an interior D1
+  point immediately under the default policy.
+  An aged merge or snapshot can expire points inside its range even while older files
+  remain listed. Its own end can still be eligible. A late file cannot revive an expired point.
 
 The CLI saves its random operation id and **resolved bookmark**, without a credential, under
 `~/.cowctl/restore-operations/`. If interrupted, rerun the same command to resume; `--operation-id ID` can specify a
 stable id explicitly (16–128 letters/digits/hyphens). Keep the saved state when moving a retry to another machine.
 After showing a completed result, the CLI removes that command's local operation record. Running the same command
 again without an explicit id creates a new operation and is refused because the destination name already exists.
-The control plane and nodes keep progress only in memory; after a restart they may answer unknown. Resubmission
-recognizes the already published first snapshot, and registration returns the same database if it already happened,
-provided the source database still exists and is active. Resubmitting after deleting the source is refused because
-the source is resolved first; this does not affect the already restored database.
-A different new operation can use a new `--operation-id`. Reusing an operation with changed parameters is refused while
-its request is cached. If the destination name is taken at the final registration, the restore fails; its unreferenced
-history remains and no database is registered. Deleted database records still count against namespace quota.
 
-History currently never expires. Future reclamation will retain at least the latest **7 days**. This feature is for
-D1 databases only; KV and R2 time travel are unsupported. A target is registered only after its complete first snapshot
-has been verified. Do not bind a database intended as a stable export source:
+The control plane reserves the new name and namespace with the original request, operation ID
+and resolved source point. A restoring database cannot serve requests. Source pruning
+continues. Activation requires verification of the complete destination image against the
+reserved point. Its history starts when the first destination file was written. Earlier
+timestamps are refused, even after that file is pruned.
+
+Retry with the same operation ID and request after interruption. If activation succeeded
+but the reply was lost, the active destination's receipt identifies the completed copy even
+after source expiry. A retry leaves subsequent writes to that destination intact. Reusing the
+ID for a different request fails while the reservation or receipt exists.
+
+For a consistent export, restore to an unbound database and leave it unwritten during export.
 
 ```bash
 cowctl d1 time-travel restore books --bookmark BOOKMARK --to books-export --yes
 cowctl d1 export books-export --output books-at-bookmark.sql
 ```
 
-Leave that new database unbound and do not write to it during export. This uses the existing exporter; there is no
-`export --bookmark` mode.
-
-Each node runs one restore at a time. Retained records for the selected object are limited to **128 MiB of payload**
-and **100,000 records**; other objects in a shared segment do not count. A shared segment's transient decode is
-separately bounded at **384 MiB**, with a total incremental memory budget of **512 MiB**. Snapshot hashing streams data.
-The total estimate includes retained payload, the peak transient decode, a 16 MiB reserve and
-`2 × sizeof(TransactionRecord) + 192` bytes per retained record. This charges the in-memory
-multipart identity slot even for legacy records. On Linux arm64 and macOS arm64 this adds 48 bytes
-per retained record (4,800,000 bytes at the record limit) compared with the legacy reader.
-A restore near the 512 MiB limit can therefore return `SEED_RESOURCE_LIMIT` on the same history.
-The segment cache charges one record slot per decoded entry, 24 additional bytes on these builds,
-so it can retain fewer segments within its byte limit.
-
-Disk admission refuses a reservation larger than the node limit before evicting cache files; otherwise it first
-evicts eligible cold cache files, then reserves two images under the node's existing disk limit.
-A resource refusal reports the resource, required amount and limit as `SEED_RESOURCE_LIMIT`; it never truncates
-history or silently chooses a newer point. Name and tenant quotas are checked before work and again at registration.
-`RESTORE_UNAVAILABLE` can be retried with the saved operation and bookmark; a used target returns `SEED_TARGET_IN_USE`
-at the node. A lost SQL reply is still `RESULT_UNCERTAIN` and must not be blindly replayed.
-
-The control plane caches at most 16 pending restore requests per tenant and 1024 requests overall. Idle unfinished
-requests expire after 60 seconds; completed/failed receipts expire after 10 minutes and can be evicted sooner.
-Requests accepted by no node are removed immediately. Polling refreshes the idle timeout. An expired request can
-be resubmitted with the saved bookmark and operation id; the immutable snapshot remains its receipt.
+There is no `export --bookmark` mode.

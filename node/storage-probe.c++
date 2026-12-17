@@ -1,9 +1,10 @@
 #include "json.h"
 #include "object-store.h"
 #include "object-state.h"
+#include "state/keys.h"
 #include "storage-format-probe.h"
 #include "support.h"
-#include "tenant-manifest.h"
+#include "tenancy.h"
 
 #include <kj/debug.h>
 
@@ -25,11 +26,11 @@ namespace coworkerd {
 // create-if-absent holds under concurrency as `conditionalPutAtomic` (SeaweedFS before 4.29 answers false).
 // Other informational checks: a listing of members/ with the read identity (the 0.4 nodes' identity lists and writes
 // members/; a 0.3 read-only one does not) and whether the bucket holds the
-// cluster's marker cluster/format/1 (`clusterFormat`: init writes it after this check). Reported as well, and not
+// cluster's marker cluster/bucket (`clusterFormat`: init writes it after this check). Reported as well, and not
 // part of the contract either: when COWORKERD_READ_NODE_ID names the node the read identity belongs to, that identity's
 // prefix policy (`policy`) -- its writes below another node's prefixes (members/<id>x/, nodes/<id>x/: a policy without
-// the trailing slash would let them through) and below cluster/, and its read of cluster/credentials/current, must be
-// refused with AccessDenied, while its own prefixes take a write and a removal and cluster/format/1 and a listing of
+// the trailing slash would let them through) and below cluster/, and its reads of credentials and revocations, must be
+// refused with AccessDenied, while its own prefixes take a write and a removal and cluster/bucket and a listing of
 // members/ stay readable. One JSON line per request, then the contract's line.
 // SeaweedFS 4.48, compared with 3.97: an object PUT into a bucket that does not exist still answers 200 (so the
 // bucket comes first, here and in init), but its gateway no longer keeps answering NoSuchBucket once the bucket exists,
@@ -68,7 +69,7 @@ int runStorageCheck(int argc, char** argv) {
     coworkerd::ObjectStore reader(readerConfig, io.provider->getNetwork(), io.provider->getTimer());
     const std::string bytes = "coworkerd-storage-signature-probe\n";
     const auto digest = coworkerd::objectSha256(bytes);
-    const std::string key = "bundles/" + digest;
+    const auto key = state::key(state::CodeKey{DEFAULT_TENANT, state::CodeKey::MODULE, digest});
     auto execute = [&](kj::HttpMethod method, std::string target, std::string payload, bool signedRequest) {
       const auto started = std::chrono::steady_clock::now();
       auto& client = method == kj::HttpMethod::GET || method == kj::HttpMethod::HEAD ? reader : store;
@@ -118,6 +119,7 @@ int runStorageCheck(int argc, char** argv) {
       membersListed = "\"ok\":false,\"reason\":" + json::quote(reason);
     }
     // The read identity's prefix policy, when it names its node (reported, not required).
+    const auto markerKey = state::key(state::Marker::BUCKET);
     std::string policy = "{\"checked\":false,\"reason\":\"COWORKERD_READ_NODE_ID names no node: the read identity's prefix policy "
         "was not checked\"}";
     if (const char* named = std::getenv("COWORKERD_READ_NODE_ID"); named != nullptr && *named) {
@@ -142,7 +144,10 @@ int runStorageCheck(int argc, char** argv) {
       item("write another node's members/", kj::HttpMethod::PUT, "members/" + node + "x/" + stamp, false);
       item("write another node's nodes/", kj::HttpMethod::PUT, "nodes/" + node + "x/" + stamp, false);
       item("write cluster/", kj::HttpMethod::PUT, "cluster/" + stamp, false);
-      item("read cluster/credentials/current", kj::HttpMethod::GET, "cluster/credentials/current", false);
+      for (bool revoked: {false, true}) {
+        auto key = state::key(state::CredentialKey{DEFAULT_TENANT, "0000000000000000", revoked});
+        item(revoked ? "read revocation" : "read credential", kj::HttpMethod::GET, key, false);
+      }
       item("write its own members/", kj::HttpMethod::PUT, "members/" + node + "/probe/" + stamp, true);
       item("remove its own members/", kj::HttpMethod::DELETE, "members/" + node + "/probe/" + stamp, true);
       item("write its own nodes/", kj::HttpMethod::PUT, "nodes/" + node + "/" + stamp, true);
@@ -162,7 +167,9 @@ int runStorageCheck(int argc, char** argv) {
       items += ",{\"item\":\"list its own alarm markers\",\"method\":\"GET\",\"prefix\":\"" + alarmPrefix +
           "\",\"status\":" + std::to_string(markerListStatus) + ",\"code\":\"" + markerListCode +
           "\",\"expectedAllowed\":true,\"ok\":" + (markerListed ? "true" : "false") + "}";
-      item("read cluster/format/1", kj::HttpMethod::GET, coworkerd::CLUSTER_FORMAT_KEY, true);
+      item("read cluster/bucket", kj::HttpMethod::GET, markerKey, true);
+      item("check legacy cluster marker", kj::HttpMethod::GET, state::key(state::Marker::LEGACY_CLUSTER), true);
+      item("check legacy root marker", kj::HttpMethod::GET, state::key(state::Marker::LEGACY_ROOT), true);
       bool listed = true;
       try { reader.list(coworkerd::MEMBERS_PREFIX).wait(io.waitScope); } catch (const kj::Exception&) { listed = false; }
       all = all && listed;
@@ -170,8 +177,8 @@ int runStorageCheck(int argc, char** argv) {
           ",\"ok\":" + (all ? "true" : "false") + "}";
     }
     // Reported, not required (init runs this check before it writes the marker): whether the bucket already holds the
-    // cluster's marker, cluster/format/1, without which nodes and the control plane refuse to start.
-    const auto marker = reader.get(coworkerd::CLUSTER_FORMAT_KEY).wait(io.waitScope);
+    // cluster's marker, cluster/bucket, without which nodes and the control plane refuse to start.
+    const auto marker = reader.get(markerKey).wait(io.waitScope);
     // Put the concurrent round last so an outage during the round still leaves a contract report.
     const auto measurement = coworkerd::measureConditionalPut(store, prefix + "concurrent-", 8, 20).wait(io.waitScope);
     std::string dataFormat = "null";
@@ -205,7 +212,7 @@ int runStorageCheck(int argc, char** argv) {
         << ",\"lastModified\":" << (lastModified ? "true" : "false") << "},\"clock\":{\"skewMs\":" << clock.skewMs
         << ",\"minSkewMs\":" << clock.minSkewMs << ",\"maxSkewMs\":" << clock.maxSkewMs << ",\"toleranceMs\":" << tolerance
         << ",\"ok\":" << (clockOk ? "true" : "false") << "},\"readIdentityLists\":{\"prefix\":\"members/\"," << membersListed
-        << "},\"clusterFormat\":{\"key\":\"" << coworkerd::CLUSTER_FORMAT_KEY << "\",\"present\":"
+        << "},\"clusterFormat\":{\"key\":\"" << markerKey << "\",\"present\":"
         << (marker.status == 200 ? "true" : "false") << ",\"status\":" << marker.status
         << "},\"policy\":" << policy << ",\"conditionalPutAtomic\":" << (measurement.atomic() ? "true" : "false")
         << ",\"concurrency\":" << measurement.json() << ",\"dataFormat\":" << dataFormat << ",\"failedStages\":[" << failedStages

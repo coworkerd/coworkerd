@@ -43,6 +43,9 @@ struct TenantWriteAttempt {
   std::optional<uint64_t> revision;
 };
 std::optional<TenantWriteAttempt> tenantWriteAttempt(const kj::Exception&);
+// Preserve the original storage or conflict detail. The revision identifies
+// the proposal for a fresh read, never proof that it was published.
+void markTenantRevisionUnknown(kj::Exception&, ManifestKey attempted);
 
 struct DeletedTenantPage {
   std::vector<std::string> tenantIds;
@@ -103,6 +106,13 @@ public:
   // Empty unmarked orphans still follow §6.1.
   virtual kj::Promise<TenantNamespacePage> listNamespaces(std::string continuation, uint32_t limit) = 0;
   virtual kj::Promise<void> revisitNamespace(NamespaceRegistration) = 0;
+
+private:
+  friend kj::Promise<CreatedTenant> createTenant(TenantRegistry&, std::optional<std::string>, uint64_t);
+  // Only after a confirmed reservation. A store that supports initial
+  // hostname claims uses its ordinary conditional writer with an empty
+  // base requirement. It must never update the winner on contention.
+  virtual kj::Promise<Creation> createActive(std::string tenantId);
 };
 
 // For a successful conditional create or a matching read-back. A mark

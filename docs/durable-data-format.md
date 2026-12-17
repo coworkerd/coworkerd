@@ -28,6 +28,24 @@ Four things keep the format stable:
 
 ## 2. Layout
 
+**Facet registry fields**
+
+The registry key identifies the object and the nonzero database number. The key of a deletion
+request also identifies its term. Each record is an immutable JSON object with the following required fields.
+
+| Object | Field | JSON type | Meaning |
+| --- | --- | --- | --- |
+| Entry, deletion request and permanent mark | `format` | unsigned integer | The format number of the checked bucket. |
+| Entry | `parent` | unsigned 32-bit integer | The parent database number in this object, smaller than the child's number. Zero names the root. |
+| Entry | `name` | string | The exact facet name within that parent. No case folding or normalization. |
+
+The request and the permanent mark each contain only `format`. A request alone cannot free the name.
+Section 2.1 governs pending requests. A reader skips permanently marked entries but includes their
+numbers when allocating the next database. Recreating a parent gives it a new number, so its previous
+children's names cannot select databases under the new parent.
+
+**Object keys**
+
 ```
 do/<namespace>/
   shards/<shard>/epochs/<term>             ownership: whoever creates the next term owns the shard.
@@ -858,6 +876,8 @@ read lowers the default enough.
 
 ### 6.4 Restart and leaving
 
+In this release an ordinary stop follows the long maintenance row, and operators cannot yet select protected restart or permanent departure.
+
 | Case | What happens |
 | --- | --- |
 | Restart, upgrade | The node does not let go. It leaves a mark "restarting, back by ..." (default 5 minutes) in its membership record. For the ownership of shards a node with that mark counts as a member until the time has passed, so the first case of 6.3 does not arise and until then nobody takes its shards. On return it follows the handover steps below. Partners and a returning sole holder meet section 6.1 before handover. It reuses matching local images under section 7 |
@@ -978,6 +998,274 @@ A cut marker names its start, its term and its predecessor’s term. The predece
 A cut on the chain stays until a covering snapshot reaches the retention age. A cut proved outside the chain needs no retention period (section 5). A missing link by itself gives no such proof.
 
 ## 7. Local files
+
+**Permanent departure**
+
+The node keeps `node-departure` beside its private `cluster-id`. Membership
+and the departure controller share one store for this directory. Only a
+missing file on first use means no local decision. A failed read, a bad
+digest or an identity mismatch blocks admission. The node holds the directory
+lock, syncs each replacement, checks the process fence, renames the file
+and syncs the directory before acknowledging the change. The first reader
+after a restart syncs the directory again in case the last sync was interrupted.
+
+| Order | Field | Encoding |
+| --- | --- | --- |
+| 1 | Version | `COWDEP01` and LF |
+| 2 | Cluster | 32 lowercase hexadecimal characters and LF, equal to `cluster-id` |
+| 3 | Node | Local node id and LF |
+| 4 | Closed operations | Sum of 1 for departure intent, 2 for partner admission closed, 4 for owner admission closed and 8 for retirement dispatched |
+| 5 | Admitted appends awaiting settlement | Count and identifiers |
+| 6 | Live records awaiting upload | Count and identifiers |
+| 7 | Deleted databases awaiting local reclamation | Count and identifiers |
+| 8 | Shards awaiting release | Count, then the 64 hexadecimal namespace characters and shard number for each entry |
+| 9 | Checksum | SHA-256 of all preceding bytes, 64 lowercase hexadecimal characters without LF |
+
+Every number is unsigned decimal followed by LF, with no leading zeros
+except for zero itself. Each identifier has a positive byte count followed
+by those exact bytes, with no trailing separator. Each set uses strict
+ascending byte order. Shards sort by namespace and then numeric shard.
+Bits in field 4 never clear. Dispatch requires all three earlier bits and
+four empty sets. Persist it before sending the retirement request. A lost
+reply cannot authorize a new registration.
+
+**Local owner recovery journal**
+
+The owner keeps this evidence with the durable log, outside the evictable database cache.
+One atomic replacement records the following lines in order. Each ends in a newline.
+Numbers are unsigned decimal with no leading zeros except for zero itself.
+
+| Line | Field | Meaning |
+| --- | --- | --- |
+| 1 | Stream | Database prefix with slashes replaced by hyphens, followed by `<generation>-<term>.recovery`. Must match the file name. |
+| 2 | Registered | One if the owner verified registration of this exact namespace, otherwise zero. |
+| 3 | Possible exposure | Highest position that may have been confirmed, sent or uploaded. Zero gives no independent proof of non-exposure. |
+| 4 | Published | Last position of the independently verified contiguous bucket prefix, initially zero. A partner upload can advance this value. |
+| 5 | Settled | Last position of the permanently closed stream, or zero while unsettled. |
+| 6 | Deletion evidence | Zero while unsettled, one for the exact facet mark, two for the namespace mark, three for a previously verified registration now absent on an exact read. |
+
+The owner syncs the file and the containing directory before returning charged bytes.
+A retry verifies the same stream and boundary. Settlement preserves confirmation history
+and possible exposure without advancing publication. These lines are private to the node.
+
+**Local owner coverage index**
+
+An independently verified bucket file can cover a later commit before the
+reply for an earlier one arrives. The owner can return those exact charges
+without trimming the local suffix. In `owner-records`, replace the stream
+journal's `.recovery` suffix with `.ranges` for this index.
+
+| Field in order | Representation |
+| --- | --- |
+| Stream | The exact index file name, then LF |
+| Accepted files | One or more relative data file names from section 2 in strictly increasing byte order, each followed by LF, under this term and ending at or below possible exposure |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes, without LF |
+
+Sync the replacement, install it atomically and sync the directory before
+returning credit. The index uses the existing limit of 65,536 file records
+per coverage query. Ordinary traffic reaches this bound when a missing
+first reply outlasts 65,536 distinct later files, about 23 days at one per
+30 seconds. A further distinct file stays charged. Keep every existing
+entry.
+
+Only independent contiguous proof advances Published. Sync that journal
+advance first, then drop entries ending at or below Published. Repeat this
+cleanup at restart, import the full retained suffix and apply only the
+remaining credits. An unreadable index grants no credit and does not block
+recovery. Remove the file and sync the directory when no entries remain,
+on settlement or when retiring a superseded term. The index grants no
+confirmation, upload notice or takeover vote. These lines are private to the node.
+
+**Local sole-holder term receipt**
+
+Before sending an OPEN for a term with no partners, the owner syncs a file in
+`owner-records`. Its name is the term key with slashes replaced by hyphens,
+followed by `.holder`. It has no trailing newline.
+
+| Bytes | Field | Meaning |
+| --- | --- | --- |
+| 0 | State | ASCII `0` before any database admission. ASCII `1` consumes this proof. |
+| 1 to end | Winner | The encoded term record, including the original owner, instance and nonce. |
+
+After syncing the first database journal and before admitting a write, the
+owner atomically replaces state `0` with `1` and syncs the directory. An OPEN
+retry cannot reset this state. Recovery scans the journals in either state.
+When none remain for this term, only an exact receipt in state `0` can prove
+an empty roster. This file is private to the holder.
+
+**Local owner commit records**
+
+One file in the node's private `owner-records` directory holds one SQLite
+commit. Replace the stream name's `.recovery` suffix with
+`-<commit>.commit` using the decimal commit number. The stream journal
+lives in the same directory. Neither file is a bucket object.
+
+Offsets count bytes from zero. Integers are unsigned little endian unless
+specified otherwise. The header occupies 209 bytes.
+
+| Offset | Bytes | Field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `COWOWN01` |
+| 8 | 64 | Namespace id in canonical text |
+| 72 | 64 | Object id in canonical text |
+| 136 | 4 | Database number |
+| 140 | 4 | Registered shard number |
+| 144 | 4 | Generation |
+| 148 | 8 | Term number |
+| 156 | 8 | Commit number |
+| 164 | 8 | Database checksum before the commit, zero before commit 1 |
+| 172 | 8 | Database checksum after the commit |
+| 180 | 8 | Signed Unix time in milliseconds, two's complement |
+| 188 | 4 | SQLite page size |
+| 192 | 1 | One for an alarm on database zero, otherwise zero |
+| 193 | 8 | Alarm due time in Unix milliseconds, zero if absent or due now |
+| 201 | 8 | Byte length N of the WAL frames |
+| 209 | N | Original WAL frames including their 24-byte headers, without the WAL file header |
+| 209 + N | 32 | Raw SHA-256 digest of the header and frames |
+
+The reservation includes all 241 bytes of framing and digest. For example,
+one 4,096-byte page costs 4,361 bytes with its WAL header. The single-log
+request bound in section 8 applies separately to the encoded LTX file.
+
+Prepare the journal from the verified bucket position under the answered
+cut. A continuous owner can carry the cut into a later term. A remaining
+local tail beyond the verified position blocks a fresh start. Recover that
+tail first. Sync the new file, install it without replacement and sync its
+directory. Persist the possible exposure position before returning a
+flush receipt. A retry at the same position must match every byte.
+Reject a missing exposed record or a mismatch in the identity, length or
+digest. For each accepted publication, save its contiguous coverage before
+removing the newly covered records and syncing the directory. Retrying a
+partial removal uses the same previous endpoint and accepted file.
+
+On startup, reconstruct the shared upload account before serving data.
+Read the local owner records on the file worker. Check each outstanding
+stream for a contiguous tail after its published position, a consistent
+shard and matching adjacent checksums. The serialized writer can install
+one more file than its last durable watermark records. Include that file
+in the account. Files left behind by an interrupted trim incur no second
+charge. Restore the durable closure of a deleted stream even if its files
+have already been removed.
+
+A surviving file establishes its size. Its presence alone proves neither
+confirmation nor non-exposure. If a live process loses a flush reply,
+destroy the old stream and queue inspection on the same worker using the
+original interrupted flush ticket. A late answer for an earlier ticket
+cannot settle a replacement charge. An unexplained hole below the exposure
+watermark blocks recovery. A local miss above it still requires the
+separate suffix proof in section 4.1 before any refund.
+
+**Local partner records**
+
+The node stores its partner journal in the private `partner-records`
+directory. A stream name is
+`<namespace>-<shard>-<generation>-<term>-<object>-<database>`.
+The namespace and object use their canonical 64-character IDs. Numbers
+are unsigned decimal without leading zeros. The registered shard count
+determines placement. A name alone cannot establish that registration.
+
+| File | Contents |
+| --- | --- |
+| `<stream>.<commit>.record` | One commit with the same layout and digest as the owner record, with the three changes below |
+| `<stream>.head` | The durable and covered positions of this stream |
+| `<namespace>-<shard>-<generation>-<term>.fence` | Permanent refusal of appends for this shard and term |
+| `closed` | Permanent refusal of all partner appends on the node |
+
+| Record offset | Bytes | Partner field |
+| --- | --- | --- |
+| 0 | 8 | ASCII `COWPRT01` |
+| 192 | 1 | One when this send proves coverage through the preceding commit, otherwise zero |
+| 193 | 8 | Zero |
+
+Each head, fence and closure file starts with the ASCII line `COWPAR01`
+and a line containing its exact file name. Only a head has the following
+six unsigned decimal lines, plus three more for a closed facet.
+Every line ends in LF. Append the 32 raw
+bytes of SHA-256 over all the preceding bytes, including the last LF.
+
+| Line | Field | Meaning |
+| --- | --- | --- |
+| 3 | Durable through | Greatest contiguous position proved by retained commits and coverage |
+| 4 | Uploaded through | Prefix proved by a send, a verified upload or an owner notice |
+| 5 | Notified through | Prefix covered by actual owner notices |
+| 6 | Uploaded checksum | Post-checksum at line 4, zero if unknown |
+| 7 | Uploaded page size | Size at line 4 from the exact boundary record, zero if unknown |
+| 8 | Namespace discarded | One after confirmed namespace deletion, otherwise zero. A discarded stream retains its refusal with lines 3–7 zeroed. |
+| 9 | Closure bound | Highest upper bound recorded when the partner closed this facet stream |
+| 10 | Settlement recorded | One if settlement has reached disk, otherwise zero |
+| 11 | Settlement position | Greatest position settled, zero when line 10 is zero |
+
+For a closed facet, even a zero bound is present. Refuse further appends
+and notices. Retain all outstanding frames through closure. Only after
+the worker has settled the writes and synced the settlement may it remove
+those frames. Line 11 then covers at least line 3. A larger closure bound
+blocks finish until line 11 also reaches it. Keep the row in the finish
+roster even after removing the frames. Neither decision advances line 4
+or 5. A confirmed namespace discard resets the head to lines 3–8.
+
+A partner installs the initial head before the first record. Sync the
+record, install it without replacement and sync the directory before
+advancing the head. Sync each new head or refusal, atomically install it
+and sync its directory before returning success or removing any covered
+files. Sync the directory again after removal.
+
+At restart, check the full identity, length and digest of each retained
+commit, the complete unsettled suffix above line 4 and the checksum links. The
+serialized worker can leave one additional record awaiting a head update.
+Require that record's own prefix proof for a jump. A closed gate, facet closure
+or term fence rules out such unfinished writes. Finish interrupted removals under
+the durable head. Process clock readings expire at restart, so outstanding
+records are immediately eligible for upload.
+
+Keep a self-uploaded database in the finish roster until an owner notice
+covers it. A prefix proof can supply the predecessor checksum without
+supplying its page size. The partner still has to verify that size before
+publishing under section 6.3.
+
+**Local database cache**
+
+A node may save the following private receipt beside its cache after verifying
+and syncing a selected image. For its local filename, replace each slash in
+the database prefix with a hyphen and append `position`. Write a temporary file,
+sync it, replace the old receipt atomically and sync the directory.
+
+| Fields in order | Representation |
+| --- | --- |
+| Magic and boot session | `COWPOS01`, then the current boot UUID |
+| Bucket and owner | Format, cluster id, node id and registration epoch |
+| Serving database | Full database prefix, serving generation and term number |
+| Verified endpoint | Relative file name from section 2, exact LIST validator, file length, database checksum, page size and page count |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
+
+Each field before the digest is a separate LF-terminated line. Integers are
+unsigned decimal. The digest has no trailing LF. A receipt is usually a few
+hundred bytes. Above 64 KiB, or without a stable boot id, skip the optimization.
+A mismatch discards the hint. The returning owner must still match the endpoint
+to the new selected chain and verify the exclusive kernel reopen against the
+separately recorded WAL position. Only a recovered image already at the final
+endpoint can continue with that WAL cursor.
+
+For the physical cursor the node uses the same local prefix with the suffix
+`wal-cursor`. This second private receipt uses the same sync and replacement
+sequence. The kernel waits for the node's receipt before allowing a checkpoint.
+
+| Fields in order | Representation |
+| --- | --- |
+| Scope | The first nine LF-terminated lines above, with magic `COWWAL01` |
+| Storage id | 64 lowercase hexadecimal digits from the registered open |
+| Writer open id, last confirmed commit, database checksum | Three unsigned 64-bit big-endian words |
+| Page size and last frame number | Two unsigned 32-bit big-endian words |
+| End of WAL prefix | 16 bytes from the last frame header, both salts followed by both rolling checksums, or 16 zero bytes after full backfill |
+| Digest | 64 lowercase hexadecimal digits of SHA-256 over all preceding bytes |
+
+After the scope come exactly 112 bytes, then the digest, without delimiters.
+The same 64 KiB ceiling applies. A normal cursor takes less than 1 KiB.
+The node checks the writer's position against the confirmed frames and
+database checksum. Only the same recorded commit may replace its frame
+number with zero after full backfill, before truncation. On restart the
+two receipts must agree on the original scope, commit, checksum and page
+size. A missing or mismatched pair forces replay. After exclusive reopen,
+verify the trimmed WAL again before accepting the writer's next frame.
 
 Local database files are a cache, evicted by idle time and size once all their changes are in the bucket. After a process restart the node reuses them: it keeps a position record per database (term, commit number, database checksum), cuts off what the database file holds beyond the recorded position, and continues with the logs after it; a database that does not match is rebuilt from the bucket. After a machine restart or a power loss everything is restored from the bucket. Nothing local is part of the format.
 

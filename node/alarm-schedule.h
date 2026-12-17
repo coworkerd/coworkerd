@@ -49,7 +49,7 @@ struct AlarmResult {
   std::string reason;
   std::string capacityKey;
   double capacityObservedMs = 0;
-  kj::Maybe<kj::Promise<void>> resume = nullptr;
+  kj::Maybe<kj::Promise<void>> resume = kj::none;
 };
 struct AlarmNamespace {
   enum class Status { ACTIVE, UNKNOWN, PAUSED, DELETED };
@@ -94,6 +94,12 @@ public:
   // This node has taken the shard: the alarm hints of its objects are read, so the alarms the node before it had
   // scheduled go on being fired here. Each one is checked against the object's own database when it fires.
   void shardTaken(const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch, const std::string& tenant);
+  using Discover = std::function<kj::Promise<void>(uint32_t concurrency)>;
+  using Scan = std::function<kj::Promise<void>(std::string, uint32_t, uint64_t)>;
+  void useRegisteredAlarms(Discover discover, Scan scan);
+  void requestDiscovery() { discoveryRequested = true; }
+  void adoptHint(const std::string& ns, const std::string& object, uint32_t shard, uint64_t epoch,
+      const std::string& tenant, uint64_t at);
   // An object's durable process has reported the alarm its database holds (0: none). The word may come when the shard
   // has left this node already; its alarms are then the next owner's.
   void alarmReported(const ObjectIdentity& object, uint32_t facetId, uint64_t atUnixMs);
@@ -149,6 +155,7 @@ private:
   kj::Promise<void> fireAlarm(std::string key, uint64_t token);
   void unindexAlarm(const std::string&, AlarmState&);
   void indexAlarm(const std::string&, AlarmState&);
+  void discardEarlierAlarm(const std::string& key, uint64_t epoch);
   bool eraseAlarm(const std::string&);
   using AlarmBucketKey = std::pair<std::string, std::string>; // tenant, durable process
   void refreshAlarmBucket(const AlarmBucketKey&);
@@ -225,6 +232,10 @@ private:
   double alarmLoopMaxLagMs = 0;
   uint64_t alarmsSet = 0, alarmsCleared = 0, alarmsFired = 0, alarmFailures = 0, alarmRetries = 0;
   uint64_t alarmsNotDue = 0, alarmsAdopted = 0, alarmHintWrites = 0, alarmHintFailures = 0, alarmsDropped = 0;
+  Discover discover;
+  bool discoveryRequested = false;
+  Scan scan;
+  kj::Promise<void> discoverAlarms();
   std::unique_ptr<AlarmPublication> alarmPublication;
   AlarmPublication::ReadBudget alarmReads;
   std::unique_ptr<AlarmDiscovery> alarmDiscovery;

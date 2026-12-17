@@ -36,10 +36,12 @@ function rankOwners(namespace) {
 
 async function databases(tenant, total) {
   const selected = [];
+  let change;
   const perSuccessor = new Map(survivors.map(node => [node, 0]));
   for (let index = 0; selected.length < total; ++index) {
     const name = 'db-' + index;
     const created = await cluster.api(`${tenant.path}/databases/${name}`, { method: 'POST', token: tenant.token });
+    change = created.change;
     assert.equal(created.database.shards, 1);
     const namespace = created.database.namespaceId;
     const [owner, successor] = rankOwners(namespace);
@@ -49,19 +51,14 @@ async function databases(tenant, total) {
     }
     selected.push({ name, namespace, successor });
   }
-  const { revision } = await cluster.api('/v1/tenants');
-  await eventually('the database catalog revision is applied', async () => {
-    for (const node of cluster.nodes) {
-      const { deployment } = await cluster.state(node);
-      assert.ok(Number(deployment.revision) >= Number(revision), `${node} sees revision ${revision}`);
-    }
-  }, { timeout: 60000 });
+  // These databases were created serially under one tenant.
+  await cluster.waitForChange(tenant.path, change, { timeout: 60000 });
   assert.equal(new Set(selected.map(database => database.namespace)).size, total);
   return selected;
 }
 
 async function query(node, database, sql, retries = 0) {
-  const path = `/__coworkerd/databases/${tenantName}/${database.name}/query`;
+  const path = `/__coworkerd/databases/${tenantName}/${database.name}/${database.namespace}/query`;
   const options = { method: 'POST', token: cluster.management, timeout: 35000, body: { sql } };
   let response = await request(peerUrls[node], path, options);
   for (let remaining = retries; remaining > 0 && response.status === 503; --remaining) {
@@ -91,10 +88,12 @@ async function hostSample(node) {
 
 async function scheduler(node) {
   const { membership, durableLog, durableShards, peerConnectBudget, processes } = await cluster.state(node);
-  const { entries, ...metrics } = durableLog.recovery.scheduler;
+  const { activeFileJobs, queuedFileJobs, rootInstalls } = durableLog.objects;
+  const { entries, ...metrics } = measureBaseline && durableLog.recovery.scheduler ||
+    { activeFileJobs, queuedFileJobs, rootInstalls };
   const durable = processes.entries.find(entry => entry.processClass === 'durable');
   return { ...metrics, leaseFences: membership.leaseFences, leaseLosses: durableLog.confirm.leaseLosses,
-    peakPeerConnect: peerConnectBudget?.peak, activeRebuilds: durableLog.objects.activeRebuilds,
+    peakPeerConnect: peerConnectBudget?.peak,
     durableGeneration: durable?.generation, durableExitCount: durable?.exitCount,
     durableLastExit: durable?.lastExitCategory, durableProbeFailures: durable?.probeFailures,
     durablePeakProbeMs: Math.max(0, ...(durable?.probeDelayMs ?? [])),
@@ -133,12 +132,11 @@ async function measureLogs(node, since, selected) {
   let additionalRebuilds = 0;
   const { entries, watchdog } = await logs(node, since);
   for (const entry of entries) {
-    if (entry.event === 'rebuild-started') {
-      const [namespace] = entry.object.split('/');
+    const namespace = entry.namespace ?? (measureBaseline ? entry.object?.split('/')[0] : undefined);
+    if (entry.event === 'root-install-started' || (measureBaseline && entry.event === 'rebuild-started')) {
       if (byNamespace.has(namespace)) starts.set(namespace, (starts.get(namespace) ?? 0) + 1);
     }
-    if (entry.event === 'rebuilt') {
-      const [namespace] = entry.object.split('/');
+    if (entry.event === 'root-installed' || (measureBaseline && entry.event === 'rebuilt')) {
       if (!byNamespace.has(namespace)) continue;
       rebuiltAt.push(entry.loggedAtMs);
       if (samples.has(namespace)) {
@@ -158,8 +156,14 @@ async function measureLogs(node, since, selected) {
   assert.equal(samples.size, selected.length, `${node} rebuilt all its assigned databases`);
   assert.equal(starts.size, selected.length, `${node} started all its assigned rebuilds`);
   for (const database of selected) {
-    database.tailWaitMs = samples.get(database.namespace).laps.tailWaitMs;
-    database.rebuildLoopDelayMs = samples.get(database.namespace).loopDelayMs;
+    const sample = samples.get(database.namespace);
+    if (sample.event === 'root-installed') {
+      assert.ok(Number.isFinite(sample.ms) && sample.ms >= 0);
+      database.installMs = sample.ms;
+    } else {
+      database.tailWaitMs = sample.laps.tailWaitMs;
+      database.rebuildLoopDelayMs = sample.loopDelayMs;
+    }
     database.rebuiltAtMs = samples.get(database.namespace).loggedAtMs;
     database.epochGateWaitMs = waits.get(database.namespace);
   }
@@ -190,7 +194,10 @@ async function runCold(databases, schedule) {
   await measureLogs(original, since, databases);
   for (const database of databases) write('cold-read', { schedule, ...database });
   write('cold-summary', { schedule, count, wallMs, latency: summarize(databases.map(db => db.elapsedMs)),
-    tailWait: summarize(databases.map(db => db.tailWaitMs)), before, after, hostBefore, hostAfter });
+    ...(databases[0].installMs !== undefined
+      ? { install: summarize(databases.map(db => db.installMs)) }
+      : { tailWait: summarize(databases.map(db => db.tailWaitMs)) }),
+    before, after, hostBefore, hostAfter });
 }
 
 async function runLoss(databases) {

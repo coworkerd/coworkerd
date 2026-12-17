@@ -1,8 +1,9 @@
 #include "object-state.h"
+#include "state/deployment-status.h"
+#include "state/keys.h"
 #include "json.h"
 #include "log-cleaning.h"
 #include "tenancy.h"
-#include "tenant-manifest.h"
 #include "support.h"
 
 #include <capnp/compat/json.h>
@@ -59,80 +60,6 @@ uint64_t latestRevision(const ObjectListing& listing, const std::string& prefix)
   return latest;
 }
 
-kj::Promise<AppendResult> appendRevision(ObjectStore& store, kj::Timer& timer, std::string prefix, std::string bytes,
-    uint32_t maxAttempts) {
-  KJ_REQUIRE(maxAttempts > 0, "a revision sequence needs at least one attempt");
-  for (uint32_t attempt = 1;; ++attempt) {
-    auto listing = co_await store.list(prefix + '/');
-    const auto next = latestRevision(listing, prefix) + 1;
-    auto result = co_await store.create(revisionKey(prefix, next), bytes);
-    if (result.created) co_return AppendResult{next, attempt, result.dateUnixMs};
-    if (attempt >= maxAttempts)
-      failConflict("revision sequence " + prefix + ": every attempt met a revision another writer created first (" +
-          std::to_string(attempt) + " attempts)");
-    uint32_t random = 0;
-    KJ_REQUIRE(RAND_bytes(reinterpret_cast<unsigned char*>(&random), sizeof(random)) == 1, "cannot draw a retry pause");
-    const uint32_t ceiling = std::min<uint32_t>(160, 5u << std::min<uint32_t>(attempt, 5));
-    co_await timer.afterDelay((5 + random % (ceiling - 4)) * kj::MILLISECONDS);
-  }
-}
-
-kj::Promise<std::optional<uint64_t>> readHintRevision(ObjectStore& store, std::string hintKey) {
-  auto response = co_await store.get(hintKey);
-  if (response.status == 404) co_return std::nullopt;
-  requireStorage(response.status == 200, "object store read failed: HTTP " + std::to_string(response.status) + " (" + hintKey + ")");
-  co_return parseHint(response.bytes);
-}
-
-kj::Promise<LatestRevision> readLatestRevision(ObjectStore& store, std::string prefix, std::string hintKey, uint64_t floor,
-    bool probe) {
-  LatestRevision result;
-  auto hint = co_await readHintRevision(store, hintKey);
-  auto listLatest = [&]() -> kj::Promise<uint64_t> {
-    result.listed = true;
-    co_return latestRevision(co_await store.list(prefix + '/'), prefix);
-  };
-  uint64_t candidate = hint && *hint >= floor ? *hint : co_await listLatest();
-  if (candidate) {
-    auto object = co_await store.get(revisionKey(prefix, candidate));
-    // A hint can name a revision that is gone (pruned after a late hint): the listing has the latest.
-    if (object.status == 404 && !result.listed) {
-      candidate = co_await listLatest();
-      if (candidate) object = co_await store.get(revisionKey(prefix, candidate));
-    }
-    if (candidate) {
-      requireStorage(object.status == 200, "object store read failed: HTTP " + std::to_string(object.status) + " (" +
-          revisionKey(prefix, candidate) + ")");
-      result.bytes = std::move(object.bytes);
-    }
-  }
-  if (probe) {
-    while (true) {
-      auto next = co_await store.get(revisionKey(prefix, candidate + 1));
-      if (next.status == 404) break;
-      requireStorage(next.status == 200, "object store read failed: HTTP " + std::to_string(next.status) + " (" +
-          revisionKey(prefix, candidate + 1) + ")");
-      ++candidate;
-      result.bytes = std::move(next.bytes);
-    }
-  }
-  result.revision = candidate;
-  co_return result;
-}
-
-kj::Promise<uint64_t> publishHint(ObjectStore& store, std::string prefix, std::string hintKey, uint64_t revision) {
-  co_await store.put(hintKey, hintJson(revision));
-  uint64_t latest = revision;
-  while (co_await store.exists(revisionKey(prefix, latest + 1))) ++latest;
-  if (latest != revision) co_await store.put(hintKey, hintJson(latest));
-  co_return latest;
-}
-
-kj::Promise<void> pruneRevision(ObjectStore& store, std::string prefix, uint64_t revision, uint64_t keep) {
-  if (keep == 0 || revision <= keep) co_return;
-  co_await store.remove(revisionKey(prefix, revision - keep));
-}
-
 uint64_t realClockUnixMs() {
   timespec now{};
   KJ_REQUIRE(clock_gettime(CLOCK_REALTIME, &now) == 0, "cannot read the real-time clock");
@@ -178,10 +105,12 @@ std::optional<std::string> parseControlPlaneKey(std::string_view key) {
 std::map<std::string, ListedNode> readMemberListing(const ObjectListing& listing, uint64_t* ignored) {
   std::map<std::string, ListedNode> nodes;
   const std::string_view root(MEMBERS_PREFIX);
+  const auto tools = state::toolPrefix();
   for (const auto& object : listing.objects) {
     const std::string_view key(object.key);
     if (parseControlPlaneKey(key).has_value()) continue;
     const auto slash = key.find('/', root.size());
+    if (slash == key.npos && key.starts_with(tools) && state::parseKey(key)) continue;
     const bool rooted = key.starts_with(root) && slash != std::string_view::npos;
     const std::string id(rooted ? key.substr(root.size(), slash - root.size()) : std::string_view());
     const auto rest = rooted ? key.substr(slash + 1) : std::string_view();
@@ -279,7 +208,15 @@ std::optional<MemberRecord> parseMemberRecord(const std::string& bytes, std::str
     auto reader = json.asReader();
     MemberRecord record;
     bool generationSeen = false;
+    std::set<std::string_view> identity;
     for (auto entry : reader.getObject()) {
+      auto name = std::string_view(entry.getName().begin(), entry.getName().size());
+      if (name == "instance" || name == "nodeId" || name == "epoch" || name == "state") {
+        auto value = entry.getValue();
+        KJ_REQUIRE(identity.insert(name).second && value.isString() &&
+            std::string_view(value.getString().begin(), value.getString().size()).find('\0') == std::string_view::npos,
+            "invalid member identity");
+      }
       if (entry.getName() != "interNodeGeneration") continue;
       auto value = entry.getValue();
       KJ_REQUIRE(!generationSeen && value.isNumber(), "invalid member interNodeGeneration");
@@ -418,6 +355,7 @@ bool validateNodeSummaryJson(const std::string& bytes, const std::string& expect
     KJ_REQUIRE(json::field(reader, "server").isObject(), "node summary missing server");
     KJ_REQUIRE(json::field(reader, "drain").isObject(), "node summary missing drain");
     KJ_REQUIRE(json::field(reader, "deployment").isObject(), "node summary missing deployment");
+    catalog::readDeploymentProgress(reader);
     auto processes = json::field(reader, "processes");
     KJ_REQUIRE(processes.isArray() && processes.getArray().size() <= NODE_SUMMARY_MAX_PROCESSES,
         "node summary missing or oversized processes array");
@@ -507,12 +445,21 @@ std::string renderNodeSummaryJson(const EvaluatedMember& evaluated, bool detail,
     out += ",\"version\":" + (tenantView
         ? pickJsonFields(version, {"server"})
         : pickJsonFields(version, {"server", "source", "workerdCommit", "workerdUpstream", "patchSeriesSha256"}, true));
-    out += ",\"storage\":" + pickJsonFields(json::field(reader, "storage"), {"appliedTenantsRevision"});
+    auto progress = catalog::readDeploymentProgress(reader);
+    out += ",\"storage\":" + pickJsonFields(json::field(reader, "storage"), {"appliedTenantsRevision"}, progress.has_value());
     if (tenantView) return out + "}";
     out += ",\"server\":" + pickJsonFields(json::field(reader, "server"), {"binarySha256", "pid", "startedAtUnixMs"});
     out += ",\"drain\":" + pickJsonFields(json::field(reader, "drain"), {"draining", "phase"});
-    out += ",\"deployment\":" + pickJsonFields(json::field(reader, "deployment"), {"revision", "generation", "workerCount",
+    auto deployment = pickJsonFields(json::field(reader, "deployment"), {"revision", "generation", "workerCount",
         "validWorkerCount", "invalidWorkerCount", "routeCount", "effectiveRouteCount", "watchConnected"});
+    if (progress) {
+      // Only the administrator gets the bounded, checked fields. Never
+      // forward unknown fields or the pending ids to a tenant caller.
+      deployment.pop_back();
+      if (deployment.size() > 1) deployment += ',';
+      deployment += "\"progress\":" + progress->progress.json() + "}";
+    }
+    out += ",\"deployment\":" + deployment;
     out += ",\"processes\":[";
     auto processes = json::field(reader, "processes");
     if (processes.isArray()) {
@@ -685,7 +632,14 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
   std::set<std::pair<std::string, uint64_t>> seen;
   std::vector<TrackedMember> next;
   for (auto& fetched : results) {
-    if (fetched.recordNotFound) continue;
+    if (fetched.recordNotFound) {
+      // Status skips a vanished heartbeat. A deployment still has to
+      // account for the node that was present in this listing.
+      auto& gone = next.emplace_back();
+      gone.member.id = fetched.live.id;
+      gone.heartbeatGone = true;
+      continue;
+    }
     const std::pair<std::string, uint64_t> key{fetched.live.id, fetched.live.epoch};
     seen.insert(key);
     TrackedMember tracked;
@@ -705,6 +659,15 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
         fetched.live.heartbeatUnixMs, fetched.live.ageMs};
 
     const auto& listed = fetched.listedEpoch;
+    // HTTP Date has whole seconds. LIST can give LastModified to the
+    // millisecond, including a heartbeat later in that same second.
+    auto dated = [](uint64_t page, uint64_t modified) {
+      return page && modified && page / 1000 >= modified / 1000;
+    };
+    if (fetched.record->state == "active" && dated(listed.pageDateUnixMs, listed.heartbeatUnixMs) &&
+        dated(listed.summaryPageDateUnixMs, listed.summaryUnixMs)) {
+      tracked.deploymentInstance = fetched.record->instance;
+    }
     if (!listed.summary) {
       summaryCache.erase(key);
       tracked.summaryCurrent = false;
@@ -807,6 +770,7 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::apply(const Obje
   std::erase_if(memberRecords, [&](const auto& entry) { return !seen.contains(entry.first); });
   std::erase_if(summaryCache, [&](const auto& entry) { return !seen.contains(entry.first); });
   std::erase_if(suspectsCache, [&](const auto& entry) { return !seen.contains(entry.first); });
+  entireMembership = next.size() == live.size();
   lastMembers = std::move(next);
   co_return evaluate(nowMonotonicMs, nowUnixMs);
 }
@@ -833,10 +797,14 @@ kj::Promise<std::vector<EvaluatedMember>> MemberStateDirectory::refresh(ObjectSt
 
 std::optional<std::vector<EvaluatedMember>> MemberStateDirectory::noteListingFailure(double nowMonotonicMs,
     uint64_t nowUnixMs, std::string error, uint64_t refreshSeq) {
-  if (refreshSeq != 0 && refreshSeq < appliedRefreshSeq) {
+  const uint64_t seq = refreshSeq ? refreshSeq : ++nextRefreshSeq;
+  if (seq < appliedRefreshSeq) {
     if (!lastMembers) return std::nullopt;
     return evaluate(nowMonotonicMs, nowUnixMs);
   }
+  // Fence slower reads of an older listing as well. Until a newer
+  // scan succeeds the cache can serve status, never confirmation.
+  appliedRefreshSeq = seq;
   if (!storeUnavailableSinceUnixMs) storeUnavailableSinceUnixMs = nowUnixMs;
   lastStoreError = std::move(error);
   if (!lastMembers) return std::nullopt;
@@ -849,6 +817,7 @@ std::vector<EvaluatedMember> MemberStateDirectory::evaluate(double nowMonotonicM
   const uint64_t limitMs = static_cast<uint64_t>(ttlSeconds) * 1000 + graceMs;
   out.reserve(lastMembers->size());
   for (const auto& tracked : *lastMembers) {
+    if (tracked.heartbeatGone) continue;
     EvaluatedMember eval;
     eval.member = tracked.member;
     const uint64_t elapsedSinceListMs = nowMonotonicMs > tracked.listedAtMonotonicMs

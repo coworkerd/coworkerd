@@ -120,10 +120,14 @@ private:
   std::shared_ptr<ManagedSocketWriteSlot> output;
 };
 
+class AssetReader;
+
 struct BindingAssetSelection {
   std::shared_ptr<const VersionDefinition> version;
   double deadline;
   bool assetsOnly;
+  // Optional immutable package reader. No loop-local state.
+  std::shared_ptr<AssetReader> reader;
 };
 
 class BindingAssetHandoff {
@@ -184,8 +188,11 @@ inline std::shared_ptr<const SelectedIngressRequest> selectIngressRequest(
       host, path, view->select(host, path), std::move(credit)});
 }
 
-inline std::shared_ptr<SelectedIngressRequest> selectIngressRequest(
-    IngressRoutingPublication::Reader& reader, std::shared_ptr<NativeExecutionByteBudget> budget,
+// A file deployment selects from the loop's published view. For on-demand
+// tenants CONTROL owns selection, including assets. In that case capture
+// only the charged request and leave the selection empty until admission.
+inline std::shared_ptr<SelectedIngressRequest> captureIngressRequest(
+    IngressRoutingPublication::Reader* reader, std::shared_ptr<NativeExecutionByteBudget> budget,
     kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,
     std::optional<ExecutionGrantHandoff::Sender> grantReturn = {}, IngressWait wait = {}) {
   std::string host = "localhost";
@@ -207,16 +214,20 @@ inline std::shared_ptr<SelectedIngressRequest> selectIngressRequest(
   });
   auto credit = std::make_unique<NativeExecutionByteCredit>(budget, NativeExecutionBytes::INGRESS, bytes);
   if (!credit->isAcquired()) return {};
-  const auto* view = reader.get();
-  KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
-  auto selection = view->select(host, path);
+  DeploymentState::Selection selection;
+  bool mayServeAssets = false;
+  if (reader) {
+    const auto* view = reader->get();
+    KJ_REQUIRE(view != nullptr, "ingress routing requires a published view");
+    selection = view->select(host, path);
+    mayServeAssets = selection.version && selection.version->assets && view->mayServeAssets(selection.workerId);
+  }
   IngressHttpMetadata metadata{method, std::string(url.cStr(), url.size()), {}, std::move(wait)};
   metadata.headers.reserve(headerCount);
   headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
     metadata.headers.emplace_back(std::string(name.cStr(), name.size()),
         std::string(value.cStr(), value.size()));
   });
-  const bool mayServeAssets = selection.version && selection.version->assets && view->mayServeAssets(selection.workerId);
   auto request = std::make_shared<SelectedIngressRequest>(SelectedIngressRequest{
       std::move(host), std::move(path), std::move(selection), std::move(credit), std::move(metadata),
       std::move(grantReturn)});
@@ -360,6 +371,9 @@ public:
   // Fixed before listener threads start. Compatibility-only owners keep their
   // existing pipelined path and do not reserve unused grant-return records.
   virtual bool usesNativeIngressPreparation() const { return false; }
+  // Never use file routing for catalog ingress. Only a still-valid asset
+  // publication from the catalog itself can answer before CONTROL.
+  virtual bool selectsIngressOnControl() const { return false; }
   // CONTROL only. nullopt means no admission/preparation side effects: the
   // caller may use the returned compatibility HTTP service exactly once.
   // A prepared result owns either a grant and its CONTROL policy or the

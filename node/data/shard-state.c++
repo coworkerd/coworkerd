@@ -1497,6 +1497,13 @@ ShardWaitTracker::ShardWaitTracker(std::string localNodeId, VoluntaryDepartureSt
   requireArg(localEpoch > 0, "missing local membership epoch");
 }
 
+ShardWaitTracker::ShardWaitTracker(const VoluntaryDepartureController& controller, uint64_t epoch)
+    : ShardWaitTracker(controller.st->id, controller.st->localStore, epoch) {
+  requireArg(controller.recovered(), "departure admission has not been recovered");
+  recovered = true;
+  if (!controller.mayOpenOrOwnShard()) observeDepartureIntent();
+}
+
 void ShardWaitTracker::expireLocalEpoch(uint64_t epoch) {
   if (epoch != localEpoch) return;
   expired = true;

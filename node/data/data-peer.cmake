@@ -1,0 +1,14 @@
+target_sources(coworkerd-node PRIVATE node/data/data-peer.c++ node/data/node-sessions.c++
+  node/data/data-hooks.c++ node/data/node-inbound.c++)
+
+# The port runs on its own loop in this test too. The bucket variant
+# belongs to the isolated cluster harness and is not a default test.
+target_sources(coworkerd-durable-channel-test PRIVATE node/data/node-sessions.c++
+  node/data/data-peer.c++ node/data/data-hooks.c++ node/data/node-inbound.c++
+  node/data/node-port-test.c++ node/data/terms.c++
+  node/data/settlement-restore-test.c++ node/data/restore-source.c++ node/data/node-restore.c++
+  node/data/restore-copy.c++ node/data/restore.c++ node/data/restore-destination.c++
+  node/data/shard-state.c++ node/data/leaving.c++ node/data/alarm-hints.c++ node/data/keys.c++
+  node/catalog/namespace-owner.c++ node/catalog/tenant-catalog.c++
+  "${GENERATED_DIR}/peer-messages.capnp.c++" "${GENERATED_DIR}/peer-messages.capnp.h")
+add_test(NAME data-node-port COMMAND coworkerd-durable-channel-test data-port)

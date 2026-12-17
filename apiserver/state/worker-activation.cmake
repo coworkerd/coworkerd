@@ -1,0 +1,6 @@
+add_executable(coworkerd-worker-activation-test EXCLUDE_FROM_ALL apiserver/state/worker-activation-test.c++)
+target_link_libraries(coworkerd-worker-activation-test PRIVATE coworkerd-control)
+add_test(NAME state-worker-activation COMMAND coworkerd-worker-activation-test)
+add_test(NAME node-rejected-manifest COMMAND coworkerd-worker-activation-test rejected-manifest)
+add_test(NAME node-manifest-write-outcomes COMMAND coworkerd-worker-activation-test manifest-write-outcomes)
+add_dependencies(check coworkerd-worker-activation-test)

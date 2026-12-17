@@ -46,12 +46,11 @@ public:
   // another point. Throw on an uncertain read and when the sink throws.
   virtual kj::Promise<bool> readSource(const Bookmark&, RestorePages&) = 0;
 
-  // Grants order the copy writers of one destination across nodes and
-  // restarts. A new grant refuses new writes under every earlier grant. It
-  // resolves only once their admitted writes have settled or been fenced so
-  // they can no longer affect the destination, including those of a stopped
-  // process. Cancelling a write does not release it. Serving the active
-  // database never depends on these grants.
+  // Grants order copy writers on the destination owner. A new local grant
+  // blocks further writes under earlier grants and waits for admitted writes
+  // to settle or be fenced, even if the caller cancelled or the process
+  // stopped. The grant and staged pages are lost with that owner. Only the
+  // owner holding the restore term and a live lease may publish.
   using Grant = uint64_t;
   virtual kj::Promise<Grant> fence(const Database&) = 0;
 
@@ -79,9 +78,10 @@ public:
   // is staged, under the same rules as stage. The database then holds
   // exactly that image at that commit. An image without pages stages
   // nothing, so finish declares it. The grant stays open after finish. The
-  // first file's header carries timestampMs, the wall time at which the
-  // restore writes it, never the source commit's time (decision 131, §10).
-  virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&, int64_t timestampMs) = 0;
+  // owner samples wallClockMs after acquisition, just before it writes the
+  // first file. Recovery keeps the time in that header (decision 131, §10).
+  virtual kj::Promise<bool> finish(const Database&, Grant, const RestoreImage&,
+      std::function<int64_t()> wallClockMs) = 0;
 };
 
 // The activation adapter: the tenant writer and its reads.
@@ -108,6 +108,14 @@ public:
   virtual kj::Promise<void> activate(std::string tenantId, std::string name, std::string targetId,
       state::RestoreIntent, int64_t firstFileMs) = 0;
 };
+
+// The destination owner receives an existing reservation. It can read
+// the live tenant and verify the copy, but cannot reserve or activate.
+// Return the first file's verified timestamp only for this pending copy.
+// An already active entry must be resolved by the tenant writer.
+using ReadRestoreManifest = std::function<kj::Promise<state::Manifest>(std::string tenantId)>;
+kj::Promise<int64_t> verifyReservedRestore(RestoreCopy&, state::NamespaceReader&, ReadRestoreManifest,
+    RestoreCall, RestoreIO::Reservation, std::function<int64_t()> wallClockMs);
 
 // Reserve, then answer only from the live entry. A receipt matching the call,
 // destination and resolved position exactly completes a retry without copying

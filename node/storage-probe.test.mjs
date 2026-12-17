@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -14,6 +15,9 @@ import { contractFailures, judgeFormatChecks, readFormatChecks } from '../tests/
 const run = promisify(execFile);
 const [binary, scenario, apiserver] = process.argv.slice(2);
 const objects = new Map();
+const probeBytes = 'coworkerd-storage-signature-probe\n';
+const probeKey = 'tenants/default/modules/' + createHash('sha256').update(probeBytes).digest('hex');
+const contentRequests = [];
 const relayRecords = [];
 const dropped = new Map();
 const busyPuts = new Map();
@@ -90,13 +94,14 @@ async function literalRequest(request, response) {
 const store = createServer(async (request, response) => {
   const { pathname, searchParams } = new URL(request.url, 'http://localhost');
   const key = pathname.slice('/coworkerd'.length).replace(/^\//, '');
+  if (key === probeKey) contentRequests.push(request.method);
   if (!request.headers.authorization && !searchParams.has('X-Amz-Signature')) {
     request.resume();
     return reply(response, 403, s3Error('AccessDenied'));
   }
   const reader = request.headers.authorization?.startsWith(`AWS4-HMAC-SHA256 Credential=${readerCredentials.accessKey}/`) ||
     searchParams.get('X-Amz-Credential')?.startsWith(`${readerCredentials.accessKey}/`);
-  if (reader && (key === 'cluster/credentials/current' || (request.method === 'PUT' &&
+  if (reader && (key.startsWith('credentials/') || (request.method === 'PUT' &&
       ['members/node-1x/', 'nodes/node-1x/', 'cluster/'].some(prefix => key.startsWith(prefix))))) {
     request.resume();
     return reply(response, 403, s3Error('AccessDenied'));
@@ -153,9 +158,11 @@ const store = createServer(async (request, response) => {
     return reply(response, 204);
   }
   if (searchParams.has('list-type')) {
-    const prefix = searchParams.get('prefix');
-    const contents = [...objects.keys()].filter(key => key.startsWith(prefix)).map(key =>
-      `<Contents><Key>${key}</Key><LastModified>${new Date().toISOString()}</LastModified></Contents>`).join('');
+    const prefix = searchParams.get('prefix') ?? '';
+    const after = searchParams.get('start-after') ?? '';
+    const contents = [...objects.keys()].filter(key => key.startsWith(prefix) && byteOrder(key, after) > 0)
+      .sort(byteOrder).map(key => `<Contents><Key>${xml(key)}</Key><LastModified>${new Date().toISOString()}</LastModified>` +
+        `<Size>${Buffer.byteLength(objects.get(key))}</Size></Contents>`).join('');
     return reply(response, 200, `<ListBucketResult><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`);
   }
   // Fault case forces a missing read-back to exercise exhaustion even when a different writer succeeds.
@@ -170,7 +177,18 @@ const store = createServer(async (request, response) => {
     if (scenario === 'committed-503-read-back' && confirmationReads === 1)
       return reply(response, 503, s3Error('SlowDown'));
   }
-  return objects.has(key) ? reply(response, 200, objects.get(key)) : reply(response, 404);
+  if (!objects.has(key)) return reply(response, 404, s3Error('NoSuchKey'));
+  const bytes = Buffer.from(objects.get(key));
+  const tag = '"' + createHash('sha256').update(bytes).digest('hex') + '"';
+  response.setHeader('etag', tag);
+  response.setHeader('last-modified', new Date().toUTCString());
+  if (request.headers.range) {
+    assert.equal(request.headers['if-match'], tag);
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.range);
+    response.setHeader('content-range', `bytes ${start}-${end}/${bytes.length}`);
+    return reply(response, 206, bytes.subarray(Number(start), Number(end) + 1));
+  }
+  return reply(response, 200, bytes);
 });
 
 const env = {
@@ -203,6 +221,19 @@ try {
       const bashEnv = join(directory, 'accelerate-deadline.sh');
       await writeFile(bashEnv, 'sleep() { SECONDS=$((SECONDS + 121)); }\n');
       const entrypoint = fileURLToPath(new URL('../docker/entrypoint.sh', import.meta.url));
+      if (scenario === 'init-retried') {
+        // Check the generated hotload file. SeaweedFS 4.48 does not
+        // match a Read:bucket/path action without the trailing star.
+        await run('bash', [entrypoint, 'secrets'], {
+          env: { ...env, COWORKERD_SECRETS_DIR: directory, COWORKERD_STORAGE_BUCKET: 'coworkerd',
+            COWORKERD_NODE_IDS: 'node-1' },
+        });
+        const input = await readFile(join(directory, 'storage/hotload/node-1.weed'), 'utf8');
+        const actions = new Set(input.match(/ -actions=([^ ]+)/)?.[1].split(','));
+        for (const key of ['cluster/bucket', 'cluster/format/1', 'cluster/format/do-root-1'])
+          assert.ok(actions.has('Read:coworkerd/' + key + '*'), 'missing marker read for ' + key);
+        assert.ok(!actions.has('Read:coworkerd/cluster/*') && !actions.has('Read:coworkerd/credentials/*'));
+      }
       const init = run('bash', [entrypoint, 'init'], {
         env: {
           ...env,
@@ -230,14 +261,15 @@ try {
         });
         assert.equal(httpFailures, 10);
         assert.deepEqual([...busyPuts.values()], [4, 4]);
-        assert.equal(objects.has('cluster/format/1'), false);
+        assert.equal(objects.has('cluster/bucket'), false);
       } else {
         const { stdout } = await init;
         const probe = readNativeProbeOutput(stdout);
         checkNativeProbe({ ...probe, mode: 'direct', endpointMatches: true, diagnosis: summarizeDirectProbe(probe.concurrency) });
         assert.equal(probe.init.attempts, 1);
         assert.match(stdout, /"format":"created"/);
-        assert.equal(objects.has('cluster/format/1'), true);
+        assert.equal(objects.has('cluster/bucket'), true);
+        assert.equal(objects.has('cluster/format/1'), false);
         assert.equal(httpFailures, 1);
         assert.deepEqual([...busyPuts.values()], [2]);
         const line = stdout.split('\n').find(line => line.startsWith('[init] {"contract":'));
@@ -291,6 +323,11 @@ try {
     const { concurrency } = contract;
     assert.equal(contract.ok, expectedErrors.length === 0);
     assert.equal(contract.policy.ok, true);
+    assert.equal(contract.clusterFormat.key, 'cluster/bucket');
+    assert.deepEqual(contract.policy.items.filter(x => x.key?.startsWith('credentials/')).map(x => [x.key, x.status]), [
+      ['credentials/default/0000000000000000', 403],
+      ['credentials/default/0000000000000000.revoked', 403],
+    ]);
     assert.deepEqual(contract.failedStages, expectedErrors.length ? ['concurrency'] : []);
     assert.equal(contract.conditionalPutAtomic, scenario !== 'non-atomic');
     assert.deepEqual(concurrency.errors, expectedErrors);
@@ -340,6 +377,8 @@ try {
     assert.doesNotMatch(result.stdout + result.stderr, new RegExp(privateText));
     assert.ok([...objects.keys()].every(key => !key.startsWith('check/')), 'all round keys were cleaned up');
   }
+  assert.equal(objects.get(probeKey), probeBytes);
+  assert.deepEqual(contentRequests.slice(0, 6), ['PUT', 'GET', 'HEAD', 'PUT', 'GET', 'HEAD']);
 } finally {
   store.close();
   store.closeAllConnections();
