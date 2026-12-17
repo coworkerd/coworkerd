@@ -25,6 +25,8 @@ class NamespaceRevocations;
 class LocalPartner;
 struct LocalFinish;
 struct PartnerAuthority;
+struct PartnerRegistration;
+enum class PartnerDeparture { CLOSE, SETTLE, UPLOAD };
 struct OpenedShard;
 struct DataState;
 struct RouteInputs;

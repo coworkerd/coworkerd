@@ -332,6 +332,10 @@ public:
   // cancel its forced upload. A successor request alone is no
   // evidence of OPEN. Support restart and a new successor.
   kj::Promise<PartnerPage> finish(Shard, Term previous, Term successor, std::string cursor, uint32_t limit);
+  // CONTROL first closes admission, then sends notices while LOG settles
+  // admitted writes. Neither result proves the journal has been uploaded.
+  kj::Promise<void> closeForDeparture();
+  kj::Promise<void> settleForDeparture();
   // Permanent departure only. Immediately stop admitting all appends,
   // persist that decision, settle admitted writes and upload every held
   // range. Retry after failure or restart. The caller handles retirement.

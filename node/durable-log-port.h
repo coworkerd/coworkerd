@@ -148,6 +148,7 @@ public:
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
   kj::Promise<data::DepartureInventory> departureInventory(data::Member);
+  kj::Promise<void> departPartner(data::Member, data::PartnerDeparture);
   kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
   kj::Promise<data::FinishReply> finishPage(std::shared_ptr<const data::FinishTransfer>);
   kj::Promise<data::PartnerPage> finishLocal(data::LocalFinish);
@@ -357,6 +358,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   ObjectReservation reserveWriter(const DurableLog::ObjectIdentity&, const std::string&, uint64_t, std::string);
   data::LocalPartner& partner();
   kj::Promise<void> checkPartner(data::PartnerAuthority);
+  kj::Promise<data::PartnerRegistration> partnerRegistration(data::SessionStart, std::string);
   kj::Promise<void> partnerClock();
   uint64_t requestedEpoch = 0;
   bool dataBound = false;

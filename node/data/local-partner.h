@@ -64,6 +64,7 @@ public:
   using Lookup = std::function<kj::Promise<PartnerRegistration>(SessionStart, std::string)>;
   uint32_t intervalMs() const;
   void pulse(SessionStart, Lookup);
+  kj::Promise<void> drainForDeparture(SessionStart, Lookup);
   PartnerLog& journal() { return partner; }
   kj::Own<void> hold(const PartnerAuthority&);
 
@@ -90,6 +91,7 @@ private:
   std::shared_ptr<NamespaceRevocations> revocations;
   static constexpr size_t INVENTORY_PAGE = 32;
   bool scanning = false;
+  bool draining = false;
   std::set<std::string> checking;
   size_t pulses = 0;
   PartnerLog partner;

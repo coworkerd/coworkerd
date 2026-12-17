@@ -25,6 +25,7 @@
 #include "state/fresh-bucket.h"
 
 #include <cstdlib>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/ioctl.h>
@@ -2187,6 +2188,48 @@ void withDataListener(kj::AsyncIoContext&,
 namespace {
 // A registration read in the first page deliberately outlives the
 // discard of records in a later page. A failed read is never a miss.
+void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, const ObjectStoreConfig& config,
+    const state::Bucket& bucket, const coworkerd::MembershipView& membership, std::shared_ptr<NodeLease> lease,
+    AlarmSchedule& alarms, NodeRecovery recovery) {
+  auto& wait = io.waitScope;
+  auto fs = kj::newDiskFilesystem();
+  auto dir = fs->getRoot().openSubdir(fs->getCurrentPath().evalNative(root.c_str()), kj::WriteMode::CREATE);
+  dir->openFile(kj::Path({"cluster-id"}), kj::WriteMode::CREATE)->writeAll(kj::str(bucket.clusterId.c_str()));
+  auto files = dir->openSubdir(kj::Path({"partner-records"}), kj::WriteMode::CREATE);
+  Database db{{scope.namespaceId, "0000000000000003" + std::string(48, 'a')}, 0};
+  PartnerPosition position{db, scope.number, {WRITE_GENERATION, 1}, 1};
+  PartnerFiles(*files).append({db, scope.number, position.term, 1, 0, uint64_t{1} << 63,
+      {12, 4096, std::string(4120, 'x')}}, true, 0);
+  auto disk = makeDepartureStore(KJ_SYSCALL_FD(::open(root.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC)),
+      bucket, self.nodeId, [] { return true; });
+  auto intent = std::make_shared<VoluntaryDepartureController>(self.nodeId, *disk);
+  intent->recover().wait(wait);
+  auto registry = std::make_shared<NamespaceRevocations>();
+  Reader names;
+  names.marked = true;
+  Catalog catalog;
+  catalog::NamespaceDispatch dispatch(names, catalog, *registry);
+  auto& timer = io.provider->getTimer();
+  DurableShards shards({"owner"}, config, io.provider->getNetwork(), timer, membership, [] { return true; });
+  DurableLogPort port({"owner", "one", root, {}}, config, timer, membership, lease);
+  auto routes = std::make_shared<RouteInputs>(RouteInputs{2 * kj::SECONDS});
+  routes->departure = intent;
+  unsigned markers = 0;
+  bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
+      dispatch, catalog, recovery, {}, registry, routes});
+  port.start(1).wait(wait);
+  refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
+  intent->beginDeparture().wait(wait);
+  refused(port.departPartner(self, PartnerDeparture::SETTLE), wait);
+  port.departPartner(self, PartnerDeparture::CLOSE).wait(wait);
+  port.departPartner(self, PartnerDeparture::SETTLE).wait(wait);
+  port.departPartner(self, PartnerDeparture::UPLOAD).wait(wait);
+  KJ_REQUIRE(port.stop(0).wait(wait));
+  PartnerFiles reopened(*files);
+  KJ_REQUIRE(markers > 1 && registry->isNamespaceDeleted(scope.namespaceId) &&
+      reopened.admissionClosed() && !reopened.lookup(position), "unsettled departing partner");
+}
+
 void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, const ObjectStoreConfig& config,
     const state::Bucket& bucket, const coworkerd::MembershipView& membership, std::shared_ptr<NodeLease> lease,
     AlarmSchedule& alarms, NodeRecovery recovery) {
@@ -2989,6 +3032,7 @@ void nodePortTest(std::string_view mode) {
   std::optional<Handover> proof;
   std::filesystem::path covered;
   if (!bucket && !boundary) {
+    leavingPartner(io, std::filesystem::path(root) / "leaving", config, expected, membership, lease, alarms, recovery);
     idleDiscard(io, std::filesystem::path(root) / "unattended", config, expected, membership, lease, alarms, recovery);
     // A crash after a durable partner trim can leave the old record.
     // The port must reconcile it on its worker before the first grant.
