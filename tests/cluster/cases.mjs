@@ -8,7 +8,7 @@ import { createRequire } from 'node:module';
 import { createConnection } from 'node:net';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { assertStatus, eventually, json, request } from './cluster.mjs';
+import { assertStatus, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { forwardingFixedDescriptors } from './descriptor-budget.mjs';
 import { directTrial } from './direct-trial.mjs';
 import { trialLoadLimits, versionUploadLimits, versionActivationConcurrency } from './version-upload-limits.mjs';
@@ -16,6 +16,8 @@ import { nodeModuleVerdicts } from './node-module-verdicts.mjs';
 import { nodeModuleGuide } from './node-module-guide.mjs';
 import { uploadArchive } from './upload-archive.mjs';
 import { pinnedIngress } from './pinned-ingress.mjs';
+
+export { waitForDurableMembership };
 
 function respondWith(value) {
   return `export default { fetch() { return new Response(${JSON.stringify(value)}); } };`;
@@ -638,19 +640,6 @@ async function databaseDispatches(cluster, db, owner) {
   const logs = await cluster.compose(['logs', '--no-color', owner]);
   return logs.split('\n').filter(line => line.includes('[do] ')).map(line => JSON.parse(line.split('[do] ')[1]))
     .filter(row => row.nodeId === owner && row.namespaceId === db.namespaceId.slice(0, 12) && row.status === 200);
-}
-
-export async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
-  // An early call can claim a shard or confirm a write using an incomplete
-  // membership view.
-  const expected = candidates.toSorted();
-  await eventually('all nodes see every durable candidate', async () => {
-    await Promise.all(cluster.nodes.map(async node => {
-      const { membership } = await cluster.state(node);
-      const active = membership.members.filter(member => member.durableProcesses > 0 && member.state === 'active');
-      assert.deepEqual(active.map(member => member.nodeId).sort(), expected, node);
-    }));
-  });
 }
 
 async function waitForWalPeers(cluster, owner) {

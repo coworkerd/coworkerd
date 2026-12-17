@@ -25,6 +25,33 @@ const nodes = ['node-1', 'node-2', 'node-3'];
 
 beforeEach(t => { t.mock.method(console, 'log', () => {}); });
 
+test('cluster startup waits for a partner to list the owner before the first case', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'cluster-membership-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const [owner, partner, ingress] = nodes;
+  const cluster = new Cluster(directory, '', undefined, {
+    configureNode: node => node === ingress ? { durableObjects: { processes: 0 } } : {},
+  });
+  cluster.prepareImage = cluster.command = cluster.compose = cluster.refreshUrl = async () => {};
+  cluster.api = async () => ({ nodes: nodes.map(nodeId => ({ nodeId })) });
+  const members = nodes.map(nodeId => ({
+    nodeId, state: 'active', durableProcesses: nodeId === ingress ? 0 : 1,
+  }));
+  let ownerListed = false;
+  let partnerReads = 0;
+  cluster.state = async node => {
+    if (node === partner) {
+      if (++partnerReads === 1) {
+        return { membership: { members: members.filter(member => member.nodeId !== owner) } };
+      }
+      ownerListed = true;
+    }
+    return { membership: { members } };
+  };
+  await cluster.start();
+  assert.ok(ownerListed, 'API registration and the owner’s own listing are insufficient');
+});
+
 test('forwarding loops ignore only tasks that exited during enumeration', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'task-names-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
