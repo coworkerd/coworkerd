@@ -119,6 +119,22 @@ async function capture(cluster, root, term) {
   return result;
 }
 
+// These are observations after a refusal. An empty waiting list can follow
+// a completed handoff. A failed diagnostic must not hide the original 503.
+export async function afterRefusal(cluster, { node, namespaceId, shard, scope }, trace) {
+  const terms = 'do/' + namespaceId + '/shards/' + shard + '/epochs/';
+  const [owner, bucket] = await Promise.all([
+    cluster.state(node).then(({ membership, durableLog }) => ({
+      instance: membership.instance, epoch: membership.epoch,
+      waiting: durableLog.data.waiting.filter(w => w.namespaceId === namespaceId && w.shard === shard),
+    })).catch(() => null),
+    trace().then(events => events
+      .filter(e => e.key.startsWith(terms) || e.key.startsWith(scope))
+      .map(({ bytes, ...entry }) => entry)).catch(() => null),
+  ]);
+  return { owner, bucket };
+}
+
 async function run(cluster, barriers) {
   const root = await deploy(cluster);
   const { node, object, scope } = root;
@@ -139,6 +155,10 @@ async function run(cluster, barriers) {
     const response = await request(cluster.urls[node], '/restart/probe',
       { timeout: 20000, ...(write && { method: 'POST', body: value }) });
     barriers.clientResult(step('client', stage), response);
+    if (stage === 'node-restart' && response.status === 503) {
+      barriers.observe(step('after-refusal', stage),
+        await afterRefusal(cluster, root, async () => (await trace()).slice(offset)));
+    }
     const result = json(response, 200, stage);
     assert.equal(result.value, value);
     assert.equal(result.id, object);

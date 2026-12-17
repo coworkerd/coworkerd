@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { checkMembership } from './restart-root.case.mjs';
+import { afterRefusal, checkMembership } from './restart-root.case.mjs';
 import { applyWal, cursorState, digest, history, position, servingTerm } from './restart-root-files.mjs';
 
 test('a returning owner cannot stand in for either partner’s membership view', () => {
@@ -40,6 +40,29 @@ const bytes = readFileSync(new URL('../../../node/data/ltx-v0.5.2/snapshot.ltx',
 const scope = 'do/test/objects/one/00000000/';
 const key = scope + 'log0-0000000000000001-0000000000000001-00000001-0000000000000001.ltx';
 const put = { key, method: 'PUT', status: 200, etag: '"tag"', bytes: bytes.toString('base64') };
+
+test('a refused restart records only its shard and root without the captured bytes', async () => {
+  const root = { node: 'a', namespaceId: 'test', shard: 7, scope };
+  const row = { namespaceId: 'test', shard: 7, lastOpenTerm: '1', candidateTerm: '2',
+    requiredAnswers: 2, receivedAnswers: 1, missingPartners: ['c'] };
+  const waiting = [row, { ...row, shard: 70 }, { ...row, namespaceId: 'other' }];
+  const membership = { instance: 'new', epoch: '2' };
+  const cluster = { state: async node => {
+    assert.equal(node, 'a');
+    return { membership, durableLog: { data: { waiting } } };
+  } };
+  const term = { key: 'do/test/shards/7/epochs/0000000000000002', method: 'PUT', status: 200 };
+  const partner = { key, node: 'c', method: 'PUT', status: 412 };
+  const trace = async () => [term, { ...partner, bytes: put.bytes }, { ...put, key: 'do/other' }];
+  const owner = { ...membership, waiting: [row] };
+  assert.deepEqual(await afterRefusal(cluster, root, trace), { owner, bucket: [term, partner] });
+  waiting.shift();
+  assert.deepEqual(await afterRefusal(cluster, root, async () => []), { owner: { ...membership, waiting: [] }, bucket: [] });
+  waiting.unshift(row);
+  const unavailable = async () => { throw new Error('unavailable'); };
+  assert.deepEqual(await afterRefusal(cluster, root, unavailable), { owner, bucket: null });
+  assert.deepEqual(await afterRefusal({ state: unavailable }, root, trace), { owner: null, bucket: [term, partner] });
+});
 
 test('replay uses only confirmed files and checks actual conditional bytes', () => {
   const get = { key, method: 'GET', status: 206, etag: put.etag, match: put.etag,
