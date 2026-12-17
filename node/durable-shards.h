@@ -93,6 +93,10 @@ public:
       const MembershipView& membership, std::function<bool()> draining);
   ~DurableShards() noexcept(false);
 
+  // A node without durable children can only ask a hosting node to
+  // serve the current OPEN or to complete an acquisition.
+  void useReadOnlyRoutes(uint64_t format);
+
   // Resolve on CONTROL before opening a term store. The grant and its
   // pending operations belong to this shard service and end before it.
   kj::Promise<std::unique_ptr<data::NodeGrant>> dataGrant(data::Shard shard);
@@ -196,6 +200,7 @@ private:
   };
   struct Registered;
   std::unique_ptr<Routes> routes;
+  std::function<kj::Promise<ShardRoute>(data::Shard)> readOnly;
   std::set<std::string> restoring;
   static std::string termNonce();
   void useDataRoutes();

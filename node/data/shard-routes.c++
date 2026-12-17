@@ -15,6 +15,73 @@
 
 namespace coworkerd {
 
+namespace {
+ShardRoute forward(const MembershipView& view, const data::Member& selected, uint64_t term) {
+  auto& table = view.members;
+  auto entry = table.find(selected.nodeId);
+  if (entry == table.end() || entry->second.epoch != std::to_string(selected.nodeEpoch) ||
+      entry->second.address.empty() || !entry->second.durableProcesses ||
+      entry->second.state != "active")
+    return ShardRoute::refuse(503, "DO_UNAVAILABLE", "the selected owner is unavailable");
+  ShardRoute route;
+  route.kind = ShardRoute::Kind::FORWARD;
+  route.nodeId = selected.nodeId;
+  route.address = entry->second.address;
+  route.nodeEpoch = selected.nodeEpoch;
+  route.epoch = route.dataEpoch = term;
+  route.source = term ? "listing" : "designated";
+  return route;
+}
+}  // namespace
+
+void DurableShards::useReadOnlyRoutes(uint64_t format) {
+  KJ_REQUIRE(!settings.processes && store && !routes && !readOnly);
+  readOnly = [this, format](data::Shard shard) -> kj::Promise<ShardRoute> {
+    const data::Member self{settings.nodeId, ownEpoch()};
+    data::TermChecks checks;
+    checks.live = [this, epoch = self.nodeEpoch] {
+      return epoch && ownEpoch() == epoch && !membership.selfExpired && !membership.identityTaken;
+    };
+    // Always read the winning record, including on a refused forward.
+    // Never repair a hint or grant a term on the caller's behalf.
+    data::BucketTerms<ObjectStore, data::TermCodecs> terms(*store, {format}, shard, self, std::move(checks));
+    auto latest = co_await terms.latest(shard);
+    bool released = false;
+    std::optional<data::Start> start;
+    if (latest) {
+      released = (co_await terms.release(shard, latest->number)).has_value();
+      start = co_await terms.start(shard, latest->number);
+    }
+
+    // The receiving host checks the authoritative membership and term.
+    // A newer registration or an undecided start must get a designation
+    // (epoch zero), never an assertion that it already holds the OPEN.
+    auto order = candidates(shard.namespaceId, shard.number, {});
+    if (order.empty())
+      co_return ShardRoute::refuse(503, "DO_UNAVAILABLE", "no member that runs durable processes can own the shard");
+    std::vector<data::Member> members;
+    for (auto& id: order) {
+      const auto& text = membership.members.at(id).epoch;
+      auto epoch = std::strtoull(text.c_str(), nullptr, 10);
+      KJ_REQUIRE(epoch && std::to_string(epoch) == text, "invalid member epoch");
+      members.push_back({id, epoch});
+    }
+    if (!latest) co_return forward(membership, members.front(), 0);
+    auto& previous = latest->owner;
+    auto active = data::memberEpoch(members, previous.nodeId);
+    if (active && !released) {
+      KJ_REQUIRE(*active >= previous.nodeEpoch, "obsolete owner registration");
+      auto term = *active == previous.nodeEpoch && start == data::Start::OPEN ? latest->number : 0;
+      co_return forward(membership, {previous.nodeId, *active}, term);
+    }
+    if (!active) {
+      order.push_back(previous.nodeId);
+      order = rendezvousOrder(shard.namespaceId + "/" + std::to_string(shard.number), order);
+    }
+    co_return forward(membership, data::successor(order, previous.nodeId, members).value(), 0);
+  };
+}
+
 // These objects never leave CONTROL. The holder of a successful OPEN
 // lives in NodeControl, not in a route cache or in a waiting request.
 struct DurableShards::Registered final: Routes {
@@ -439,23 +506,6 @@ private:
     });
   }
 
-  ShardRoute forward(const data::Member& selected, uint64_t term) const {
-    auto& table = service.membership.members;
-    auto entry = table.find(selected.nodeId);
-    if (entry == table.end() || entry->second.epoch != std::to_string(selected.nodeEpoch) ||
-        entry->second.address.empty() || !entry->second.durableProcesses ||
-        entry->second.state != "active")
-      return ShardRoute::refuse(503, "DO_UNAVAILABLE", "the selected owner is unavailable");
-    ShardRoute route;
-    route.kind = ShardRoute::Kind::FORWARD;
-    route.nodeId = selected.nodeId;
-    route.address = entry->second.address;
-    route.nodeEpoch = selected.nodeEpoch;
-    route.epoch = route.dataEpoch = term;
-    route.source = term ? "listing" : "designated";
-    return route;
-  }
-
   ShardRoute opened(const Key& key, const data::TermRecord& proposal, data::Takeover::Status status) {
     if (status == data::Takeover::WAITING)
       return ShardRoute::refuse(503, "DO_SHARD_WAITING", "waiting for the previous term to finish");
@@ -634,7 +684,7 @@ private:
         if (active && !released) {
           if (previous.nodeId != self.nodeId) {
             auto destination = *active == previous.nodeEpoch && start == data::Start::OPEN ? latest->number : 0;
-            co_return forward({previous.nodeId, *active}, destination);
+            co_return forward(view, {previous.nodeId, *active}, destination);
           }
           if (*active != self.nodeEpoch || previous.nodeEpoch >= self.nodeEpoch ||
               start != data::Start::OPEN || !inputs.directory || !inputs.departure ||
@@ -653,7 +703,7 @@ private:
           selected = data::successor(order, previous.nodeId, ordered).value();
         }
       }
-      if (selected != self) co_return forward(selected, 0);
+      if (selected != self) co_return forward(view, selected, 0);
       auto previous = latest ? latest->number : 0;
       KJ_REQUIRE(previous < UINT64_MAX);
       auto policy = data::quorum(ordered.size(), inputs.policy.partners, inputs.policy.confirmations);

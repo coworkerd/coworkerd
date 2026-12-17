@@ -78,6 +78,19 @@ export function deploymentPosition(report) {
   if (position) return { writer: position[1], sequence: position[2] };
 }
 
+export async function waitForDurableMembership(cluster, candidates = cluster.nodes) {
+  // An early call can claim a shard or confirm a write using an incomplete
+  // membership view.
+  const expected = candidates.toSorted();
+  await eventually('all nodes see every durable candidate', async () => {
+    await Promise.all(cluster.nodes.map(async node => {
+      const { membership } = await cluster.state(node);
+      const active = membership.members.filter(member => member.durableProcesses > 0 && member.state === 'active');
+      assert.deepEqual(active.map(member => member.nodeId).sort(), expected, node);
+    }));
+  });
+}
+
 export class Cluster {
   constructor(directory, kernel, signal, {
     holdPeerAcks = false, objectDrainGate = false, durableFixtureNodes = [], membership, confirmTimeoutMs, versionDrainTimeoutMs,
@@ -297,7 +310,14 @@ export class Cluster {
         volumes: [{ type: 'bind', source: apiConfig, target: apiTarget, read_only: true }],
       };
     }
+    const candidates = [];
+    let usesPeers = false;
     for (const node of this.nodes) {
+      const settings = this.useComposeNodeConfig ? undefined : this.configureNode?.(node);
+      if (settings?.durableObjects?.processes !== 0) {
+        candidates.push(node);
+        if (settings?.durableObjects?.peers !== 0) usesPeers = true;
+      }
       const peer = `${node}-peer:8934`;
       const secrets = '/var/lib/coworkerd-secrets';
       const config = join(this.directory, `${node}.json`);
@@ -328,7 +348,7 @@ export class Cluster {
         ...(this.recoveryRelayGate ? {
           durableObjects: { peerBufferBytes: 1048576, confirmTimeoutMs: 1000, recoverParallelism: 1 },
         } : {}),
-        ...this.configureNode?.(node),
+        ...settings,
       }));
       const extraService = overrides[node];
       const nodeEnvironment = this.nodeEnvironment?.(node) ?? {};
@@ -434,6 +454,9 @@ export class Cluster {
       const status = await this.api('/v1/status');
       assert.deepEqual(status.nodes.map(node => node.nodeId).sort(), this.nodes);
     });
+    // Registration can reach the API server before a partner has listed the
+    // owner. Wait before the first open can select partners for a write.
+    if (usesPeers && candidates.length > 1) await waitForDurableMembership(this, candidates);
   }
 
   async refreshUrl(service, { cleanup = false } = {}) {
