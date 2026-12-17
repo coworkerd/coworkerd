@@ -454,7 +454,20 @@ export class Cluster {
   async forwardingLoopCount(node) {
     const { server: { pid } } = await this.state(node);
     assert.ok(Number.isSafeInteger(pid) && pid > 0);
-    const names = await this.compose(['exec', '-T', node, 'sh', '-c', 'cat /proc/"$1"/task/*/comm', 'sh', String(pid)]);
+    // A short-lived task can exit between expanding the glob and reading comm.
+    // Keep failures for surviving tasks and require the server's leader throughout.
+    const names = await this.compose(['exec', '-T', node, 'sh', '-ec', `
+      cd "$1"
+      test -r .
+      for task in [0-9]*; do
+        if IFS= read -r name < "$task/comm"; then
+          printf '%s\n' "$name"
+        elif [ -e "$task" ]; then
+          exit 1
+        fi
+      done
+      test -d "$2"
+    `, 'read-task-names', `/proc/${pid}/task`, String(pid)]);
     return names.split('\n').filter(name => /^cow-ingress-\d+$/.test(name)).length;
   }
 
