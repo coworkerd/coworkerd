@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { eventually, json, request } from '../cluster.mjs';
-import { applyWal, digest, history, position, servingTerm } from './restart-root-files.mjs';
+import { applyWal, cursorState, digest, history, position, servingTerm } from './restart-root-files.mjs';
 
 const worker = [
   "import { DurableObject } from 'cloudflare:workers';",
@@ -73,12 +73,26 @@ async function rotate(cluster, node, before) {
   }, { timeout: 45000 });
 }
 
+// The node uses the winning term as dataEpoch. After an unannounced
+// restart the previous term's image can still be beside the active file.
+function rootPath({ namespaceId, object }, term) {
+  const unique = 'coworkerd-do-root-v1-' + namespaceId;
+  const key = createHash('sha256').update(unique).digest();
+  const mac = message => createHmac('sha256', key).update(message).digest().subarray(0, 16);
+  const base = mac([namespaceId, object, term].join('/'));
+  const storageId = Buffer.concat([base, mac(base)]).toString('hex');
+  return { storageId, path: 'do/' + unique + '/' + storageId + '.sqlite' };
+}
+
 // The project contains one synthetic root. Never pass file names from
 // bucket responses into a shell or expose raw page bytes in diagnostics.
-async function capture(cluster, node) {
+async function capture(cluster, root, term) {
+  const { node } = root;
+  const file = rootPath(root, term);
+  const prefix = root.scope.replaceAll('/', '-');
   const script = [
     'cd /var/lib/coworkerd', 'cat /proc/sys/kernel/random/boot_id', 'stat -c "%d/%i" .',
-    'for f in do-*-position do/*/*.sqlite do/*/*.sqlite-wal; do',
+    'for f in do-*-position do-*-wal-cursor do/*/*.sqlite do/*/*.sqlite-wal; do',
     '  [ -f "$f" ] || continue',
     '  test "$(stat -c %s "$f")" -le 262144',
     '  stat -c "%n %d/%i" "$f"', '  base64 -w0 "$f"', '  echo', 'done',
@@ -87,10 +101,17 @@ async function capture(cluster, node) {
   const [boot, directory, ...lines] = raw.split('\n');
   assert.match(boot, /^[a-f0-9-]{36}$/);
   assert.match(directory, /^\d+\/\d+$/);
-  const result = { boot, directory };
+  const result = { boot, directory, storageId: file.storageId };
+  const paths = new Map([[file.path, 'main'], [file.path + '-wal', 'wal'],
+    [prefix + 'position', 'receipt'], [prefix + 'wal-cursor', 'cursor']]);
   for (let i = 0; i < lines.length; i += 2) {
     const [path, inode] = lines[i].split(' ');
-    const kind = path.endsWith('.sqlite') ? 'main' : path.endsWith('-position') ? 'receipt' : 'wal';
+    const kind = paths.get(path);
+    if (!kind) {
+      const prior = rootPath(root, '1').path;
+      assert.ok(term === '2' && (path === prior || path === prior + '-wal'), 'unexpected root file');
+      continue;
+    }
     assert.ok(!result[kind], 'multiple files for ' + kind);
     result[kind] = Buffer.from(lines[i + 1] ?? '', 'base64');
     if (kind === 'main') result.inode = inode;
@@ -127,42 +148,80 @@ async function run(cluster, barriers) {
   }
 
   await agree('initial');
-  const initial = await capture(cluster, node);
+  let activeTerm = '1';
+  const initial = await capture(cluster, root, activeTerm);
   assert.equal(initial.main, undefined);
   let identity, offset = 0;
-  async function reopen(stage, current, value, through, prepared) {
-    const before = await capture(cluster, node);
-    assert.equal(before.boot, initial.boot);
-    assert.equal(before.directory, initial.directory);
-    await call(stage, value);
-    assert.deepEqual(await ready(cluster, node), current, 'another process served the request');
-    const after = await capture(cluster, node);
+  async function trace() {
     const { events, overflow } = JSON.parse(await cluster.compose(
       ['exec', '-T', 'restart-observer', 'node', '/observer.mjs', 'read']));
     assert.equal(overflow, false);
+    return events;
+  }
+  async function reopen(stage, current, value, through, prepared) {
+    const before = await capture(cluster, root, activeTerm);
+    assert.equal(before.boot, initial.boot);
+    assert.equal(before.directory, initial.directory);
+    const atRequest = prepared ? (await trace()).length : offset;
+    await call(stage, value);
+    assert.deepEqual(await ready(cluster, node), current, 'another process served the request');
+    const events = await trace();
+    const term = servingTerm(events, root, current, rotated);
+    const after = await capture(cluster, root, term);
+    assert.ok(after.main, 'active term has no local main');
+    activeTerm = term;
     const { main, endpoint } = history(events, scope, through);
-    const prior = prepared ?? applyWal(before.main, before.wal);
+    if (!prepared) assert.ok(before.main && before.wal, 'missing main or WAL before rotation');
+    const prior = prepared?.main ?? applyWal(before.main, before.wal);
     assert.ok(prior.equals(main), 'local pages before reopen differ from replay');
     assert.ok(after.main.equals(main), 'reopened pages differ from replay');
     assert.equal(after.wal?.length ?? 0, 0, 'unexpected unverified tail');
-    const term = servingTerm(events, root, current, rotated);
     const receipt = position(after.receipt, { boot: before.boot, node, epoch: current.epoch,
       term, scope, endpoint });
     identity ??= receipt;
     assert.deepEqual(receipt, identity, 'changed cluster or bucket format');
-    const reads = events.slice(offset).filter(e => e.method === 'GET').map(({ bytes, ...entry }) => entry);
+    const start = offset;
+    const reads = events.slice(start).filter(e => e.method === 'GET').map(({ bytes, ...entry }) => entry);
     offset = events.length;
     const evidence = { stage, node, current, term, through, digest: digest(main), before: before.inode, after: after.inode, reads };
+    if (prepared) {
+      // Compare the ready node with the verified files captured before
+      // shutdown. A correct read after replacing those files is recovery.
+      const compare = (actual, expected) => !actual ? 'missing' : actual.equals(expected) ? 'match' : 'changed';
+      const downloaded = batch => batch
+        .filter(e => e.method === 'GET' && e.key === endpoint.key && [200, 206].includes(e.status))
+        .reduce((sum, e) => sum + Buffer.byteLength(e.bytes, 'base64'), 0);
+      evidence.restart = {
+        main: compare(before.main, prepared.main),
+        position: compare(before.receipt, prepared.receipt),
+        priorCursor: cursorState(prepared.cursor, prepared.receipt, endpoint, prepared.storageId),
+        readyCursor: cursorState(before.cursor, prepared.receipt, endpoint, prepared.storageId),
+        walBytes: before.wal?.length ?? 0,
+        logBytes: endpoint.bytes.length,
+        beforeRequestBytes: downloaded(events.slice(start, atRequest)),
+        requestBytes: downloaded(events.slice(atRequest)),
+      };
+    }
     barriers.observe(step('reopened', stage), evidence);
     console.log(JSON.stringify(evidence));
-    return after.main;
+    return after;
   }
 
   const first = randomUUID();
   await call('first-write', first, true);
   const rotated = await rotate(cluster, node, await ready(cluster, node));
   const matching = await reopen('first-rotation', rotated, first, 1);
-  await cluster.compose(['restart', node], { timeout: 90000 });
+  // SIGTERM requests maintenance and releases the shard to a successor.
+  // Stop the verified owner's process without notice, then restore the same
+  // container. This does not exercise a planned restart mark or a host reboot.
+  const boundary = step('verified', 'before-exit');
+  const gate = barriers.hold(boundary);
+  const reached = barriers.reach(boundary, { digest: digest(matching.main) });
+  await gate.reached;
+  await gate.stop('kill');
+  gate.release();
+  await reached;
+  await gate.restore();
   const returned = await eventually('new daemon on the original node', async () => {
     await cluster.refreshUrl(node);
     const current = await ready(cluster, node);

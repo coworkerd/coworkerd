@@ -110,3 +110,19 @@ export function servingTerm(events, { namespaceId, shard, node }, current, origi
   }
   return previous.epoch;
 }
+
+// This fixture drains to a complete main with an empty WAL. Compare the
+// physical cursor with the earlier independently verified COWPOS01 receipt.
+// Matching receipts alone do not prove that the kernel reopened the file.
+export function cursorState(cursor, receipt, endpoint, storageId) {
+  if (!cursor) return 'missing';
+  const scope = receipt.toString().split('\n').slice(1, 9);
+  const prefix = Buffer.from(['COWWAL01', ...scope, ''].join('\n'));
+  const payload = cursor.subarray(prefix.length, -64);
+  if (payload.length !== 112 || !cursor.subarray(0, prefix.length).equals(prefix) ||
+      digest(cursor.subarray(0, -64)) !== cursor.subarray(-64).toString()) return 'invalid';
+  if (payload.subarray(0, 64).toString() !== storageId || !payload.readBigUInt64BE(64) ||
+      payload.readBigUInt64BE(72) !== endpoint.last || payload.readBigUInt64BE(80) !== endpoint.after ||
+      payload.readUInt32BE(88) !== endpoint.size) return 'different';
+  return payload.subarray(92).equals(Buffer.alloc(20)) ? 'backfilled' : 'frames';
+}

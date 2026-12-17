@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { checkMembership } from './restart-root.case.mjs';
-import { applyWal, digest, history, position, servingTerm } from './restart-root-files.mjs';
+import { applyWal, cursorState, digest, history, position, servingTerm } from './restart-root-files.mjs';
 
 test('a returning owner cannot stand in for either partner’s membership view', () => {
   const epochs = { a: '1', b: '2', c: '1' };
@@ -90,4 +90,29 @@ test('a node returning at member epoch 9 can open shard term 2', () => {
   assert.throws(() => servingTerm(events, root, { ...current, epoch: '10' }, old));
   events[3].bytes = encode({ start: 'void' });
   assert.throws(() => servingTerm(events, root, current, old));
+});
+
+test('a cursor for the old matching main must agree with its verified receipt', () => {
+  const { endpoint } = history([put], scope, 1);
+  const id = 'e'.repeat(64);
+  const fields = ['boot', '1', 'a'.repeat(32), 'node-2', '9', scope, '1', '2'];
+  const receipt = Buffer.from(['COWPOS01', ...fields, ''].join('\n'));
+  const payload = Buffer.alloc(112);
+  payload.write(id);
+  payload.writeBigUInt64BE(7n, 64);
+  payload.writeBigUInt64BE(endpoint.last, 72);
+  payload.writeBigUInt64BE(endpoint.after, 80);
+  payload.writeUInt32BE(endpoint.size, 88);
+  function cursor() {
+    const body = Buffer.concat([Buffer.from(['COWWAL01', ...fields, ''].join('\n')), payload]);
+    return Buffer.concat([body, Buffer.from(digest(body))]);
+  }
+  const check = bytes => cursorState(bytes, receipt, endpoint, id);
+  assert.equal(check(undefined), 'missing');
+  assert.equal(check(cursor()), 'backfilled');
+  assert.equal(check(cursor().subarray(1)), 'invalid');
+  payload.writeUInt32BE(2, 92);
+  assert.equal(check(cursor()), 'frames');
+  payload.writeBigUInt64BE(endpoint.last + 1n, 72);
+  assert.equal(check(cursor()), 'different');
 });
