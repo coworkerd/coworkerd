@@ -120,7 +120,7 @@ async function capture(cluster, root, term) {
 }
 
 // These are observations after a refusal. An empty waiting list can follow
-// a completed handoff. A failed diagnostic must not hide the original 503.
+// a completed handoff. Keep the original 503 even if a diagnostic fails.
 export async function afterRefusal(cluster, { node, namespaceId, shard, scope }, trace) {
   const terms = 'do/' + namespaceId + '/shards/' + shard + '/epochs/';
   const [owner, bucket] = await Promise.all([
@@ -133,6 +133,33 @@ export async function afterRefusal(cluster, { node, namespaceId, shard, scope },
       .map(({ bytes, ...entry }) => entry)).catch(() => null),
   ]);
   return { owner, bucket };
+}
+
+// A 503 alone is ambiguous. Only DO_SHARD_WAITING before execution
+// (node/data/shard-state.h) can precede the first served read here.
+export function checkUnopened(response, { owner, bucket }, root, current) {
+  const body = json(response, 503, 'waiting for finish');
+  assert.equal(body.code, 'DO_SHARD_WAITING');
+  assert.equal(body.error, 'execution rejected before start');
+  assert.equal(body.reason, 'waiting for the previous term to finish');
+  assert.ok(owner && bucket, 'missing refusal evidence');
+  assert.equal(owner.instance, current.instance);
+  assert.equal(owner.epoch, current.epoch);
+  assert.equal(owner.waiting.length, 1);
+  const [wait] = owner.waiting;
+  assert.equal(wait.namespaceId, root.namespaceId);
+  assert.equal(wait.shard, root.shard);
+  assert.equal(wait.lastOpenTerm, '1');
+  assert.equal(wait.candidateTerm, '2');
+  assert.equal(wait.requiredAnswers, 2);
+  assert.ok([0, 1].includes(wait.receivedAnswers));
+  assert.equal(wait.missingPartners.length, 2 - wait.receivedAnswers);
+  assert.equal(new Set(wait.missingPartners).size, wait.missingPartners.length);
+  assert.ok(!wait.missingPartners.includes(root.node));
+  const prefix = 'do/' + root.namespaceId + '/shards/' + root.shard + '/epochs/';
+  const created = bucket.filter(e => e.key.startsWith(prefix) && e.method === 'PUT' && e.status === 200);
+  assert.deepEqual(created.map(e => [e.node, e.key]), [[root.node, prefix + '0000000000000002']]);
+  assert.ok(!bucket.some(e => e.method === 'GET' && e.key.startsWith(root.scope)), 'read before OPEN');
 }
 
 async function run(cluster, barriers) {
@@ -151,13 +178,20 @@ async function run(cluster, barriers) {
     barriers.observe(step('membership', stage), epochs);
   }
   let instance;
-  async function call(stage, value, write = false) {
-    const response = await request(cluster.urls[node], '/restart/probe',
-      { timeout: 20000, ...(write && { method: 'POST', body: value }) });
-    barriers.clientResult(step('client', stage), response);
-    if (stage === 'node-restart' && response.status === 503) {
-      barriers.observe(step('after-refusal', stage),
-        await afterRefusal(cluster, root, async () => (await trace()).slice(offset)));
+  async function call(stage, value, { write, returned }) {
+    async function send(attempt) {
+      const response = await request(cluster.urls[node], '/restart/probe',
+        { timeout: 20000, ...(write && { method: 'POST', body: value }) });
+      barriers.clientResult(barriers.step(node, 'client', stage, attempt), response);
+      return response;
+    }
+    let response = await send(1);
+    if (!write && stage === 'node-restart' && response.status === 503) {
+      const observed = await afterRefusal(cluster, root, async () => (await trace()).slice(offset));
+      barriers.observe(step('after-refusal', stage), observed);
+      console.log('Restart refusal', JSON.stringify({ response, observed }));
+      checkUnopened(response, observed, root, returned);
+      response = await send(2);
     }
     const result = json(response, 200, stage);
     assert.equal(result.value, value);
@@ -183,7 +217,7 @@ async function run(cluster, barriers) {
     assert.equal(before.boot, initial.boot);
     assert.equal(before.directory, initial.directory);
     const atRequest = prepared ? (await trace()).length : offset;
-    await call(stage, value);
+    await call(stage, value, { returned: current });
     assert.deepEqual(await ready(cluster, node), current, 'another process served the request');
     const events = await trace();
     const term = servingTerm(events, root, current, rotated);
@@ -228,7 +262,7 @@ async function run(cluster, barriers) {
   }
 
   const first = randomUUID();
-  await call('first-write', first, true);
+  await call('first-write', first, { write: true });
   const rotated = await rotate(cluster, node, await ready(cluster, node));
   const matching = await reopen('first-rotation', rotated, first, 1);
   // SIGTERM requests maintenance and releases the shard to a successor.
@@ -255,7 +289,7 @@ async function run(cluster, barriers) {
   // A match may still be rebuilt. Keep the trace for the later reuse check.
   await reopen('node-restart', returned, first, 1, matching);
   const second = randomUUID();
-  await call('second-write', second, true);
+  await call('second-write', second, { write: true });
   await reopen('second-rotation', await rotate(cluster, node, returned), second, 2);
 }
 

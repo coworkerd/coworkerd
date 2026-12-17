@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { afterRefusal, checkMembership } from './restart-root.case.mjs';
+import { afterRefusal, checkMembership, checkUnopened } from './restart-root.case.mjs';
 import { applyWal, cursorState, digest, history, position, servingTerm } from './restart-root-files.mjs';
 
 test('a returning owner cannot stand in for either partner’s membership view', () => {
@@ -62,6 +62,28 @@ test('a refused restart records only its shard and root without the captured byt
   const unavailable = async () => { throw new Error('unavailable'); };
   assert.deepEqual(await afterRefusal(cluster, root, unavailable), { owner, bucket: null });
   assert.deepEqual(await afterRefusal({ state: unavailable }, root, trace), { owner: null, bucket: [term, partner] });
+});
+
+test('only a proven wait before the new OPEN permits one more read', () => {
+  const root = { node: 'a', namespaceId: 'test', shard: 7, scope };
+  const current = { instance: 'new', epoch: '2' };
+  const body = { code: 'DO_SHARD_WAITING', error: 'execution rejected before start',
+    reason: 'waiting for the previous term to finish' };
+  const waiting = { namespaceId: 'test', shard: 7, lastOpenTerm: '1', candidateTerm: '2',
+    requiredAnswers: 2, receivedAnswers: 1, missingPartners: ['c'] };
+  const term = { node: 'a', key: 'do/test/shards/7/epochs/0000000000000002', method: 'PUT', status: 200 };
+  const check = ({ reply, owner, wait, bucket = [term] } = {}) => checkUnopened(
+    { status: 503, text: JSON.stringify({ ...body, ...reply }) },
+    { owner: { ...current, waiting: [{ ...waiting, ...wait }], ...owner }, bucket }, root, current);
+  check();
+  for (const bad of [
+    { reply: { code: 'RESULT_UNCERTAIN' } }, { reply: { error: 'execution result uncertain' } },
+    { reply: { reason: 'owner recovery is pending' } }, { owner: { instance: 'old' } },
+    { owner: { waiting: [] } }, { wait: { shard: 8 } }, { wait: { candidateTerm: '3' } },
+    { wait: { receivedAnswers: 2 } }, { bucket: null }, { bucket: [] },
+    { bucket: [term, { ...term, key: term.key + '.start' }] },
+    { bucket: [term, { key, method: 'GET' }] },
+  ]) assert.throws(() => check(bad));
 });
 
 test('replay uses only confirmed files and checks actual conditional bytes', () => {
