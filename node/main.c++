@@ -15896,6 +15896,8 @@ int run(Launch launch) {
         revocations, {finishTimeout, {}, {}, admission->directory, departure,
             [&membership] { return membership->refreshMembers(); }});
   }
+  if (!runtime.durableProcesses() && membership->view().backend == "objectStore")
+    shards.useReadOnlyRoutes(binding->checked().format);
   shards.onEpochLearned([&logPort](const std::string& namespaceId, uint32_t shard, uint64_t shardEpoch,
       std::shared_ptr<const coworkerd::ObjectResponse> predecessor) {
     logPort.shardEpochLearned(namespaceId, shard, shardEpoch, std::move(predecessor));
