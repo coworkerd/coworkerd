@@ -3309,6 +3309,9 @@ async function interruptSqlWriter(cluster, {owner, tenant, db, write, read, sql,
 }
 
 async function threadedSharedSqlCancel(cluster) {
+  // SELECT can succeed before the owner's partners see it. The first
+  // write needs a confirmation from one of those partners.
+  await waitForDurableMembership(cluster);
   const [owner] = cluster.nodes;
   const namespaceLimit = 36;
   const tenant = await cluster.tenant('shared-sql', { durableObjectNamespaces: namespaceLimit });
