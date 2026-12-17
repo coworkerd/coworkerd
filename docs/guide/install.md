@@ -251,6 +251,13 @@ Bare-metal Linux requires **glibc ≥ 2.38**: Debian 13 or Ubuntu 24.04 and late
 
 For running the nodes and the control plane directly on Linux hosts, with your own object storage.
 
+**Which object store.** The SeaweedFS store of the compose file serves only the containers of that compose project:
+its port 8333 is on the compose file's `backend` network, which is internal (no route to or from the host), and
+each node's storage identity exists only in the `secrets` volume, with no command that hands it out. The supported
+combinations are therefore: the compose install with its bundled store, every node on the one machine (sections 2
+and 3); or nodes on several machines, installed as this section describes, with your own S3-compatible store and an
+identity you create for each node. Do not point nodes on other machines at the bundled store.
+
 **Preparation**
 
 - S3-compatible object storage and a bucket. The compose files pin **SeaweedFS 4.48**, whose concurrent create-if-absent behavior was verified. In the tested 3.97 version, concurrent creates of one key can all succeed, which more than one writer of the desired state at a time cannot work with (the nodes' membership reads its registrations back and does not rely on it: a node only warns), and
@@ -274,8 +281,9 @@ For running the nodes and the control plane directly on Linux hosts, with your o
   The separate `conditionalPutAtomic` flag records whether exactly one writer won per key. The node identity's `policy` and the presence of the
   cluster's marker are also reported.
 - The cluster's **secrets key**, one file for the control plane and every node: `printf '{"key":"%s"}\n' "$(openssl rand -hex 32)" > secrets-key.json`, then copy it to each of them as `/etc/coworkerd/secrets-key.json`, owned by coworkerd, mode 0600.
+- The **cluster key** (section 12), one file for every node: `printf '{"keys":[{"id":"k1","secret":"%s"}]}\n' "$(openssl rand -hex 32)" > cluster-key.json`, then copy it to each node as `/etc/coworkerd/cluster-key.json`, owned by coworkerd, mode 0600.
 - An ordinary user, for example `useradd --system --home-dir /var/lib/coworkerd coworkerd`; the programs go into `/opt/coworkerd` (the unpacked `bin/`).
-- **The sandbox's prerequisites** (see "Sandbox" below): Linux allows unprivileged user namespaces; `kernel.yama.ptrace_scope` is 1 (Ubuntu's default) or stricter.
+- **The sandbox's prerequisites** (see "Sandbox" below): Linux allows unprivileged user namespaces; `kernel.yama.ptrace_scope` is 1 (Ubuntu's default) or stricter. On Ubuntu 24.04 this means loading the AppArmor profile of "AppArmor restrictions" below before the first start.
 - Clocks within 2 seconds of the store's (NTP): a node refuses to start beyond that.
 
 **Sandbox**: the node starts each workerd process through `bin/coworkerd-launcher`; the process runs in a read-only root directory holding only the few files it needs (a new mount namespace), without a usable network
@@ -292,8 +300,8 @@ cat /proc/sys/kernel/yama/ptrace_scope                  # 1 or greater; when 0: 
 sudo -u coworkerd /opt/coworkerd/bin/coworkerd-launcher --user --net --ipc --uts --root /tmp --drop-caps --no-new-privs --check && echo ok
 ```
 
-**AppArmor restrictions:** the tested Ubuntu 24.04 machine had `kernel.apparmor_restrict_unprivileged_userns=1` (the AppArmor profile below has not been run; lifting the restriction for the whole machine let the launcher's check pass on an Ubuntu 24.04 machine, with compose's `docker-compose.sandbox.yml`): a user namespace created by a process without an AppArmor permission has no capabilities in it,
-and the check above fails (the `[coworkerd-launcher]` line it prints says where it stopped). Pick one:
+**AppArmor restrictions:** the tested Ubuntu 24.04 machines had `kernel.apparmor_restrict_unprivileged_userns=1` (in a bare-metal install on Ubuntu 24.04, loading the profile below let the launcher start; lifting the restriction for the whole machine let the launcher's check pass on an Ubuntu 24.04 machine, with compose's `docker-compose.sandbox.yml`): a user namespace created by a process without an AppArmor permission has no capabilities in it,
+and the check above fails at the step `id-maps`: the `[coworkerd-launcher]` line it prints has `"step":"id-maps"` and `"error":"cannot open /proc/self/setgroups"`, and a node in `auto` mode logs a `[sandbox]` warning whose reason starts with the same step and error. The message does not name AppArmor. Pick one:
 
 - Permit only the launcher (recommended): `/etc/apparmor.d/coworkerd-launcher`
 
@@ -572,7 +580,7 @@ or deletes a bucket and never reads or changes the configured bucket's rules; wi
 unknown.
 After the check passes, initialize the bucket with the operations tool as described below.
 
-**The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store and the secrets key; the rest in section 5):
+**The configuration file** `/etc/coworkerd/config.json` (at minimum the nodeId, the object store, the secrets key and the cluster key; the rest in section 5):
 
 ```json
 {
@@ -582,11 +590,13 @@ After the check passes, initialize the bucket with the operations tool as descri
     "endpoint": "http://10.0.0.6:8333",
     "credentialsFile": "/etc/coworkerd/storage.json"
   },
-  "secrets": {"keyFile": "/etc/coworkerd/secrets-key.json"}
+  "secrets": {"keyFile": "/etc/coworkerd/secrets-key.json"},
+  "peerAuth": {"keyFile": "/etc/coworkerd/cluster-key.json"}
 }
 ```
 
-`/etc/coworkerd/storage.json` (owned by coworkerd, mode 0600): `{"accessKey": "...", "secretKey": "..."}` (this node's own identity). The secrets key file must be readable by its owner only, otherwise the node refuses to start.
+`/etc/coworkerd/storage.json` (owned by coworkerd, mode 0600): `{"accessKey": "...", "secretKey": "..."}` (this node's own identity). The secrets key file and the cluster key file must be readable by their owner only, otherwise the node refuses to start.
+Without `peerAuth.keyFile` a node starts, but its peer connections are not authenticated: it prints `[server] {"event":"peer-auth","enabled":false,...}`, and a node that has the cluster key refuses its connections (`[peer-auth]` reason `missing`, section 10). Give every node the same file.
 A node needs a management token and refuses to start without one: it goes into the environment file `/etc/coworkerd/env` (mode 0600): `COWORKERD_MANAGEMENT_TOKEN=...` (16 to 4096 visible characters, no spaces; the same for every node and the control plane); do not put it on the command line. Only a development node may start without one, with `"management": {"allowWithoutToken": true}` in its configuration: its management endpoints are then open to whoever reaches it (section 8).
 `nodeId` is this node's name in the cluster and the name of its prefixes `members/<nodeId>/` and `nodes/<nodeId>/`: do not change it once set (a changed one is a new node, which needs its identity first).
 `advertisedAddress` is what the other nodes dial; without it, the host's name and the peer port.
@@ -617,13 +627,9 @@ unreferenced content and resumes interrupted deletion. The rotation revisits per
 marks to remove late tenant objects and credentials. Reporting never deletes code.
 The timer never lists a prefix shared by all tenants.
 
-**A new cluster's bucket in 0.6.4** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed. Write it once with the operations tool:
-
-```bash
-COWORKERD_STORAGE_ENDPOINT=http://10.0.0.6:8333 AWS_ACCESS_KEY_ID=<deploy> AWS_SECRET_ACCESS_KEY=<deploy> /opt/coworkerd/bin/coworkerd-apiserver tool init
-```
-
-It writes `cluster/format/1` and empty tenant and credentials indexes, prints `{"operation":"init",...,"format":"created",...}` (`"present"` when the marker was there) and can run again (this is the step compose's `init` performs).
+**A new cluster's bucket** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed.
+For 0.7, set the bucket up as [Fresh setup for 0.7](#fresh-setup-for-07), right below, describes: `coworkerd-apiserver tool init` writes the marker `cluster/bucket`.
+In 0.6.4 the same command wrote the 0.6 marker `cluster/format/1` and empty tenant and credentials indexes instead. That step does not apply to 0.7: a 0.7 node or control plane refuses a bucket holding a 0.6 marker, so use a new bucket.
 From then on, tenants, credentials and deployments go through the control plane (`cowctl`).
 
 ### Fresh setup for 0.7
@@ -1518,6 +1524,7 @@ including other tenants' affected calls. An empty list is `[]`; `dispatched` dis
 | Startup reports `another Server runs in this stack` | Another node already runs in the same stack directory |
 | The log has `[sandbox] {"event":"warning",...}` | `sandbox.mode` is `auto` and the launcher's startup check failed, so workerd runs without the sandbox; `reason` says which step, as `<step>: <error>: <errno text>` (for example `unshare: unshare(0x5c020000): Operation not permitted`). The same prefix with `sandbox.syscalls.mode is ...` (or `sandbox.syscalls.steady.mode is ...`) means only that system call table could not be installed, every other layer in effect, and `cannot resolve the workerd executable's libraries` that a start kept the previous list; see "Sandbox" in section 4 |
 | Startup reports `sandbox.mode is launcher, and the launcher cannot set up ...` | As above, refused in `launcher` mode |
+| The launcher's line has `"step":"id-maps"` and `"error":"cannot open /proc/self/setgroups"`, or the `[sandbox]` reason starts with `id-maps: cannot open /proc/self/setgroups` | The user namespace was created without capabilities in it. On Ubuntu 24.04 (`sysctl kernel.apparmor_restrict_unprivileged_userns` is 1) load the launcher's AppArmor profile or lift the restriction, see "AppArmor restrictions" in section 4, then run the launcher's check there again |
 | A process's `lastExitCategory` in the state endpoint is `launch-failed` | The launcher failed before handing over to workerd (`lastLaunchFailure.reason`, with the matching `[coworkerd-launcher]` line in `workerd.log`); retried with the usual backoff |
 | The log has `[syscall-observed] {...}` | In observe mode a call is outside the allowlist; see "What to do about an observation" in section 4; the process's behaviour is not affected |
 | A process's `lastExitCategory` in the state endpoint is `syscall-denied` | In enforce mode the process made a call outside the allowlist and the filter killed it (`processes.sandbox.syscalls.recentDenials` has the record, and the kernel log a seccomp audit record with `sig=31`); the slot restarts with the usual backoff. With the published tables, restore startup `observe` and steady-state `off`. For locally generated tables, see the observation and allowlist checks in section 4 |

@@ -4,6 +4,7 @@
 #include "native-start-reports.h"
 #include "durable-log-port.h"
 #include "data/node-sessions.h"
+#include "data/terms.h"
 #include "data/partner-disk.h"
 #include "event-loop-trace.h"
 #include "alarm-schedule.h"
@@ -710,6 +711,7 @@ struct DurableLogChannelTest {
     KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
     KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
     auto io = kj::setupAsyncIo();
+    readOnlyRoutes(io);
     auto& timer = io.provider->getTimer();
     kj::HttpHeaderTable::Builder builder;
     auto ifNoneMatch = builder.add("If-None-Match");
@@ -1427,8 +1429,14 @@ struct DurableLogChannelTest {
     // session go, and the peer gives back what the session held.
     writePeerKeys(dir / "b.json", {{"k2", '2'}});
     KJ_REQUIRE(b.auth.checkReload());
-    timer.afterDelay(200 * kj::MILLISECONDS).wait(ws);
-    b.auth.advanceRetirements();
+    KJ_REQUIRE(b.auth.json().find("\"retiringKeys\":1") != std::string::npos, b.auth.json().c_str());
+    // PeerAuth::run advances the retirements once a second; here the test does, until k1's has come. A fixed delay
+    // is no measure of it: the loop's timer reads the clock only when the loop waits, so a delay counted from a stale
+    // reading can end before windowMs has passed on the clock the retirement is due by.
+    waitUntil(io, [&] {
+      b.auth.advanceRetirements();
+      return b.auth.json().find("\"retiringKeys\":0") != std::string::npos;
+    }, "a key that left the key file does not retire");
     waitUntil(io, [&] { return sessions(a).find("\"disconnects\":1") != std::string::npos; },
         "the session of a retired key goes on");
     KJ_REQUIRE(onSide(*a.port, [](LogSide& side) { return side.peers->states.at("b").connection == kj::none; }),
@@ -2053,6 +2061,57 @@ struct DurableLogChannelTest {
       bucket = data::setupListenerBucket(io, config);
     }
   };
+
+  // A caller-only node can designate a host, but never acquire the shard.
+  // Use term ten to distinguish the new hex key even from decimal padded to 16.
+  static void readOnlyRoutes(kj::AsyncIoContext& io) {
+    PeerStore fixture(io);
+    auto format = fixture.bucket.format;
+    auto& store = fixture.store;
+    auto writes = store.written;
+    const data::Shard scope{std::string(64, 'a'), 3};
+    const data::Member self{"owner", 1};
+    using data::EpochKey;
+    auto& wait = io.waitScope;
+    auto& network = io.provider->getNetwork();
+    auto& timer = io.provider->getTimer();
+    MembershipView view;
+    view.epoch = "1";
+    view.conditionalPutAtomic = "true";
+    DurableShards reader({"reader", 0}, fixture.config, network, timer, view, [] { return false; });
+    reader.useReadOnlyRoutes(format);
+    using Kind = ShardRoute::Kind;
+    auto lookup = [&] { return reader.route(scope.namespaceId, scope.number).wait(wait); };
+    KJ_REQUIRE(lookup().kind == Kind::REFUSE);
+    view.members["owner"] = {"owner", "127.0.0.1:1234", "1", 1};
+    auto first = lookup();
+    KJ_REQUIRE(first.kind == Kind::FORWARD && first.nodeId == "owner" && !first.epoch);
+    KJ_REQUIRE(store.written == writes);
+
+    auto put = [&](EpochKey keyName, std::string bytes) {
+      store.objects.emplace(key(keyName), std::move(bytes));
+    };
+    data::TermRecord record{scope, 10, self, "one", std::string(32, 'a'), "released", 1,
+        data::Member{"other", 1}, 9, {}, 0};
+    put({scope, 10, EpochKey::TERM}, encodeTerm(record, format));
+    auto pending = lookup();
+    KJ_REQUIRE(pending.kind == Kind::FORWARD && pending.nodeId == "owner" && !pending.epoch);
+    put({scope, 10, EpochKey::START}, encodeStart(data::Start::OPEN, format));
+    auto open = reader.route(scope.namespaceId, scope.number, true, "other", true).wait(wait);
+    KJ_REQUIRE(open.kind == Kind::FORWARD && open.nodeId == "owner" && open.nodeEpoch == 1 &&
+        open.epoch == 10 && open.dataEpoch == 10);
+    KJ_REQUIRE(reader.accept(scope.namespaceId, scope.number, 0, "other").wait(wait).kind == Kind::REFUSE);
+    view.members.at("owner").epoch = "2";
+    auto restart = reader.background(scope.namespaceId, scope.number).wait(wait);
+    KJ_REQUIRE(restart.kind == Kind::FORWARD && restart.nodeEpoch == 2 && !restart.epoch);
+    put({scope, 10, EpochKey::RELEASED}, data::encodeRelease({scope, 10, self}, format));
+    view.members["other"] = {"other", "127.0.0.1:1235", "1", 1};
+    auto next = lookup();
+    KJ_REQUIRE(next.kind == Kind::FORWARD && next.nodeId == "other" && !next.epoch);
+    put({scope, 11, EpochKey::TERM}, "invalid");
+    KJ_REQUIRE(lookup().kind == Kind::REFUSE);
+    KJ_REQUIRE(store.written == writes);
+  }
 
   static std::vector<ShippedCommitBatch> recoveryWal(const std::string& name,
       const std::vector<std::pair<std::string_view, bool>>& pages, uint32_t checkpoint = 0) {

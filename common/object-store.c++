@@ -1365,21 +1365,46 @@ kj::Promise<bool> ObjectStore::hasAny(std::string prefix) {
 }
 
 kj::Promise<ObjectListing> ObjectStore::list(std::string prefix, uint32_t maxKeys) {
+  // SeaweedFS walks members/n1/ before members/n1-b/. In byte order '-' precedes '/'.
+  // Accept either strict order for the whole scan, including page boundaries. A directory
+  // is ordered by its first component below members/, then by key within that component.
+  const bool members = prefix == state::membersPrefix();
+  auto directoryKey = [&](std::string_view key) {
+    return std::pair(key.substr(0, key.find('/', prefix.size())), key);
+  };
+  bool byKey = true, byDirectory = true;
   ObjectListing listing;
   ListingProgress progress;
   std::string token;
   do {
-    auto page = co_await listPage(prefix, maxKeys, token);
+    auto page = co_await readListPage(prefix, maxKeys, std::move(token), {}, {},
+        members ? PageOrder::CHECK_IN_MEMBER_SCAN : PageOrder::KEY);
     progress.advance(page.nextToken);
     if (++listing.pages == 1) listing.dateUnixMs = page.dateUnixMs;
-    for (auto& object : page.objects) listing.objects.push_back(std::move(object));
+    for (auto& object : page.objects) {
+      if (members && !listing.objects.empty()) {
+        const auto& previous = listing.objects.back().key;
+        byKey = byKey && previous < object.key;
+        byDirectory = byDirectory && directoryKey(previous) < directoryKey(object.key);
+        requireStorage(byKey || byDirectory, "invalid or unordered object page entry");
+      }
+      listing.objects.push_back(std::move(object));
+    }
     token = std::move(page.nextToken);
   } while (!token.empty());
+  // Keep each heartbeat's own page date with it when restoring ObjectListing's key order.
+  if (!byKey) std::ranges::sort(listing.objects, {}, &ListedObject::key);
   co_return listing;
 }
 
 kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_t maxKeys,
     std::string token, std::string delimiter, std::string startAfter) {
+  return readListPage(std::move(prefix), maxKeys, std::move(token), std::move(delimiter),
+      std::move(startAfter), PageOrder::KEY);
+}
+
+kj::Promise<ObjectListingPage> ObjectStore::readListPage(std::string prefix, uint32_t maxKeys,
+    std::string token, std::string delimiter, std::string startAfter, PageOrder order) {
   KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
   KJ_REQUIRE(!prefix.empty() && stateKey(prefix, true), "a page needs an explicit valid prefix");
   KJ_REQUIRE(maxKeys >= 1 && maxKeys <= 1000, "a listing page holds 1 to 1000 keys");
@@ -1433,7 +1458,8 @@ kj::Promise<ObjectListingPage> ObjectStore::listPage(std::string prefix, uint32_
         if (item.etag.size() >= 2 && item.etag.front() == '"' && item.etag.back() == '"')
           item.etag = item.etag.substr(1, item.etag.size() - 2);
         requireStorage(trimXml(text).empty() && item.key.starts_with(prefix) && item.key > startAfter &&
-            item.lastModifiedUnixMs && (page.objects.empty() || page.objects.back().key < item.key),
+            item.lastModifiedUnixMs && (order == PageOrder::CHECK_IN_MEMBER_SCAN ||
+                page.objects.empty() || page.objects.back().key < item.key),
             "invalid or unordered object page entry");
         page.objects.push_back(std::move(item));
         item = {};
