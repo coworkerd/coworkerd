@@ -1,9 +1,10 @@
 # Installing and running Coworkerd
 
-> For release 0.6.4. The sections marked **0.7** describe the unreleased tenant storage contract.
+> For release 0.6.4. The sections marked **0.7** describe the unreleased tenant and Durable Object storage contracts.
 > Its entry points are still being connected. Keep the two versions' buckets and node directories separate.
 > Before a move, review [permissions](#tenant-storage-permissions-in-07), [fresh setup](#fresh-setup-for-07),
-> [usage export](#usage-retention-and-export-in-07) and [deployment checks](#checking-a-tenant-deployment-in-07).
+> [durable storage](#durable-object-storage-in-07), [usage export](#usage-retention-and-export-in-07)
+> and [deployment checks](#checking-a-tenant-deployment-in-07).
 > For platform operators meeting Coworkerd for the first time: follow this page to start a cluster on your own machine, create a tenant, deploy a Worker and send the first request.
 > Tenants, credentials, deployments, logs, new versions, rollbacks, secrets and usage are done with the command line `cowctl`, see the [quickstart](quickstart.md); this page covers installation, startup, configuration and operations.
 
@@ -221,8 +222,11 @@ for port in 18080 18081 18082; do curl -s http://127.0.0.1:$port/acme/hello-worl
 docker compose --profile cluster down -v      # stops all three nodes and deletes the data
 ```
 
-The three nodes find each other in the object store: each registers an epoch below `members/<nodeId>/` (`nodeId` being `node-1..3`), writes its heartbeat there every 5 seconds and lists `members/` every 10 seconds,
-and they connect to each other by their alias on the internal network (`node-N-peer:8934`). One deployment takes effect on all three nodes within about 5 seconds: each node reads the desired state that often, and `cowctl deploy` waits up to 15 seconds for non-draining nodes to report the new revision, then warns and returns successfully if some remain behind; `--no-wait` skips that wait.
+Each node registers an epoch below `members/<nodeId>/`, writes its heartbeat every 5 seconds and lists
+`members/` every 10 seconds. Nodes connect by their aliases on the internal network (`node-N-peer:8934`).
+By default each node checks for changes every 5 seconds. After activation, `cowctl deploy` waits up to
+15 seconds for confirmation of the tenant's writer and sequence. A warning means publication succeeded
+but confirmation is incomplete. `--no-wait` prints the published position and skips the confirmation check.
 A node that stops is dropped by the others at their next listing, one that crashed about half a minute after its last heartbeat; a fourth node joins as "Adding a node" in section 2 describes.
 
 **The sandbox under compose**: the nodes' `sandbox.mode` defaults to `auto` -- each workerd starts through `coworkerd-launcher` in a least-privilege environment (see "Sandbox" in section 4),
@@ -596,6 +600,22 @@ A node id must run in one place at a time. Before moving it to another machine, 
 `control.cleanupGraceMs` (default 3600000, at most 604800000: how old by the store's clock an object must be before a deletion's cleanup removes it, an upload having perhaps just found it; a younger one is listed below `cluster/cleanup/`, and the control plane's sweep, every `cleanupGraceMs` but at least every minute and at most every second, removes it once it is old enough and nothing references it)
 and `control.temporaryDirectory` (default `$TMPDIR`, else `/tmp`: where an upload is unpacked; it must exist). It also needs `COWORKERD_MANAGEMENT_TOKEN` (to call the nodes' trial load and read their state and logs). It refuses to start without the admin credential or the secrets key. The admin credential is the platform's own;
 tenant credentials are created with it through `/v1` (`cowctl credential create --tenant T`), and the store keeps only their hashes. More than one writer of the desired state -- several control planes, or the operations tool beside one -- may use the same bucket only when the store's create-if-absent holds under concurrency (`conditionalPutAtomic: true`).
+
+**Tenant maintenance in 0.7** runs alongside the control plane's bucket checks.
+Both timers use `control.pollIntervalMs` (default 5000). A maintenance step gets
+`control.serverTimeoutMs` (default 2000). The store clock determines when unreferenced
+content is older than `control.cleanupGraceMs` (default 3600000) and can be reported.
+
+Each control plane keeps up to 256 tenant ids from authorized requests to
+`/v1/tenants/{id}` and its subpaths. A deployment service managing more than 256 distinct
+tenants can fill the rotation. A new id replaces the earliest entry. The next request for
+an evicted id can add it again. Restart clears the rotation. No startup scan fills it.
+
+Each interval allows one step for one id. A visit can take several intervals. It repairs
+the current hint, prunes old revisions while keeping at least the latest two, reports
+unreferenced content and resumes interrupted deletion. The rotation revisits permanent
+marks to remove late tenant objects and credentials. Reporting never deletes code.
+The timer never lists a prefix shared by all tenants.
 
 **A new cluster's bucket in 0.6.4** needs the cluster's marker before the first node or control plane starts; they refuse to start on a bucket without it, so that one connected to the wrong bucket does not serve as if nothing were deployed. Write it once with the operations tool:
 
@@ -1045,7 +1065,48 @@ Before upgrading, remove `ingress.webSocketsPerTenant` from any configuration fi
 
 ## 6. Tenants and deployments
 
+### Durable Object storage in 0.7
+
+Use a fresh bucket and a separate writable stack directory per node. Follow the
+[0.7 permissions](#tenant-storage-permissions-in-07). Nodes also need access to
+shared shard records, alarms, facet registrations and database files under `do/`.
+Support conditional creation, complete listings with validators, conditional range
+reads, multipart upload including listing and abort, and cleanup. Keep list and write
+access to `alarm-wake/by-owner/` across owners. See the
+[store requirements](https://github.com/coworkerd/coworkerd/blob/main/docs/durable-data-format.md#12-what-the-store-must-do).
+
+**Size the disks for unuploaded writes.** Keep the original directory with its node ID.
+Leave space for SQLite databases, WAL files, owner and partner logs, and temporary files
+for recovery and publication. A cache eviction target cannot cap the space needed by
+active databases or an upload backlog. Disk exhaustion can prevent a first open or
+a write. Deleting a log can destroy the only confirmed copy.
+
+**Check the term before diagnosing a delay.** Inspect `durableLog.data` on the
+owner and successor with the [shard inspection tool](durable-objects.md#inspect-a-shard-without-opening-its-databases).
+With three nodes and the default two partners, one partner answer suffices for a write.
+After loss of the owner, both partners must finish the old term unless a release or
+permanent retirement changes the obligation. Each persists its refusal of further
+appends and completes the required uploads before answering. The successor must do
+this too if it was a partner. A timeout cannot substitute for a missing holder.
+A `503 DO_SHARD_WAITING` refusal means the request did not execute. A lost reply
+after a write can leave the outcome unknown. Use [an operation ID for safe retries](durable-objects.md#what-can-be-retried).
+
+**Plan bulk writes and recovery.** A commit must fit a single owner record
+(67,104,768 bytes by default) and an encoded small log (68 MiB including LTX overhead).
+Split a bulk import into smaller transactions when one transaction changes too many pages.
+CPU, memory, object and tenant limits also apply. The default owner upload interval is
+30 seconds. A partner missing coverage notices can upload after three intervals.
+Checkpoints and LTX snapshots run independently. See
+[storage operations and policy](https://github.com/coworkerd/coworkerd/blob/main/docs/cluster-state.md#storage-operations-and-policy).
+
+A restarted process may reuse an image only at a verified position after discarding
+later changes. A machine restart requires rebuilding the image. Preserve the logs in
+either case. The segment settings, in-memory peer counts, recovery deadlines and
+timing measurements in the following 0.6.4 section do not describe 0.7 takeover.
+
 ### Durable Objects and local storage
+
+The rest of this section covers **0.6.4**. For 0.7 use [the term and LTX rules above](#durable-object-storage-in-07).
 
 `durableObjects.processes` defaults to `1` (`d0`), accepts `0`–`64`, and is independent of `processPool.count`. At `0` a node still receives and forwards object / database calls but acquires no shards. Its membership advertises that count. Durable slots run the threaded server on Linux with object-store membership. The same server runs Worker object calls and [HTTP SQL and D1](databases.md#threaded-database-capacity) on the shard owner. The durable settings below belong in the JSON configuration (`COWORKERD_CONFIG` uses that file directly).
 
@@ -1173,7 +1234,18 @@ writes the object store directly with the deploy identity, which it takes from t
 manifest (`docker/examples/hello/manifest.json`) and the code directory `<workerId>/<versionId>/<main module>`; `contentHash` is the main module's SHA-256.
 Without `--tenant` it acts on the **`default` tenant** (the Worker names in the manifest are names within the tenant, and the full name is `default/<name>`); the platform's tenants go through `cowctl`.
 It writes each tenant's manifest with the same protocol as the control plane and likewise asks a node
-for a trial load before deploying. Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
+for a trial load before deploying. A batch publishes one tenant revision after all required
+trials succeed. `upsert` replaces the routes of the Workers it activates. `apply` also takes
+unlisted Workers offline and retains their versions, secrets and namespace registrations.
+
+For an ordinary tenant's `*` routes, set `COWORKERD_CONFIG` to the API server configuration
+when running the tool directly. The endpoint and bucket must match the tool's target.
+The image uses the same configuration defaults for both commands. If you supply a custom
+configuration, mount it and set `COWORKERD_CONFIG` for both services. Without a configuration
+file the binary cannot authorize an ordinary tenant's `*` routes. Held hostnames and the
+system tenant do not need this path permission.
+
+Only `tool init` creates the marker. See [fresh setup for 0.7](#fresh-setup-for-07).
 
 ### Tenant state and routes in 0.7
 
@@ -1293,6 +1365,10 @@ unconfirmed. The epoch registration and `members/<nodeId>/<epoch>.summary` carry
 field. Check the required identity fields. In the summary, `storage.appliedTenantsRevision`
 is null. Read `deployment.progress` in the [member summary](../cluster-state.md#3-membership).
 
+On a bucket-backed node, `GET /__coworkerd/drain` reports null for both `deployment.revisionAtStart`
+and `deployment.revisionNow`. The two generation fields track local changes to the installed catalog.
+Use the tenant's writer and sequence to check publication across nodes.
+
 - `coverage: "loaded"` limits the counts to this node. Neither `digest` nor the tenant revision
   establishes progress. `through` must include the writer at or beyond the requested sequence.
   `writersCut` still permits using a position that is present.
@@ -1360,10 +1436,14 @@ Coworkerd does not carry forward 0.5 data or configuration, including for cluste
 Workers. The rolling procedure below applies to compatible releases of an existing cluster. Use the node and execution kernel from the same release. The node records a private protocol mismatch as `protocol-mismatch` and retires the incompatible process.
 Peer protocol revisions 1 and 2 refuse each other before dispatch. Stateless placement can try a different node on the same revision. A Durable Object whose shard owner has the other revision is unavailable from that node until the upgrade restores compatible peers.
 
-- **One node exits**: `SIGTERM` (`docker compose stop`, `systemctl stop`) or `coworkerd-apiserver tool drain --server http://<ingress> --wait`
-  (with the token). The node first announces its exit (readiness turns 503, its drain marker appears in the object store, and the other nodes stop placing new calls on it at their next listing), waits for the in-flight calls to complete (at most `drainTimeoutMs`), closes workerd,
-  writes out the current hour's usage, removes its heartbeat and drain marker, then exits. A second SIGTERM exits immediately. compose allows 45 seconds (`stop_grace_period`).
-- **Upgrading nodes**: one at a time: load the new image, `docker compose up -d node-1` (recreates that one), wait until it is ready, then the next. Keep at least two nodes in the membership table and have the clients' front load balancer take a node out when its readiness turns 503. Clients must still handle refusals and connection failures: a request that still reaches the leaving node gets `503 SERVER_DRAINING`, to be sent to another node, and its port refuses connections once it has exited.
+- **One node exits** when it receives `SIGTERM` (including `docker compose stop` and `systemctl stop`), `SIGINT`, or an authenticated drain request such as `coworkerd-apiserver tool drain --server http://<ingress> --wait`.
+  Each starts maintenance. Readiness turns 503 and the node announces its exit. Other nodes stop placing calls on it at their next membership listing.
+  Within `drainTimeoutMs` it waits for calls to finish, closes workerd and publishes outstanding Durable Object writes. A successor can take over each released shard immediately.
+  If the lease or time runs out, successors use the normal recovery procedure for unreleased shards. The node writes usage, removes its heartbeat and drain marker, and exits. Its node ID remains reusable.
+  A second SIGTERM exits immediately. Compose allows 45 seconds (`stop_grace_period`).
+- **Upgrading nodes** uses the same maintenance procedure. Load the new image, run `docker compose up -d node-1` to recreate one node, and wait for readiness before continuing to the next.
+  Shards can move during the upgrade. This release offers no operator command for protected restart or permanent retirement.
+  Keep at least two nodes in membership. Have the front load balancer remove a node when readiness turns 503. Clients should retry `503 SERVER_DRAINING` and connection failures on another node.
 - To replace the execution kernel, replace the file selected by `processPool.threadedExecutable`. The node notices within a second and rotates process by process, allowing in-flight requests to complete in the old generation.
   `coworkerd-apiserver tool rotate --server ... --all` rotates by hand as well.
 - **Replacing workerd** (only workerd, not the whole package): first put in an allowlist covering both the old and the new bytes, then replace the binary, finally switch to the allowlist covering only the new bytes -- the order and the reasons are in "System call allowlist" in section 4.

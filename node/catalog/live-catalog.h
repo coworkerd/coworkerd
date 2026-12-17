@@ -6,6 +6,7 @@
 #include "deployment-handoff.h"
 #include "json.h"
 #include "node-binding.h"
+#include "resident-assets.h"
 #include "resident-secrets.h"
 #include "runtime-consumers.h"
 #include "worker-source.h"
@@ -159,6 +160,25 @@ public:
   }
 
   TenantAccess& tenants() { return catalog; }
+  const ResidentAssets& residentAssets() const { return assets; }
+
+  void publishAsset(std::string host, const Tenant& tenant, ResidentAssets::Selection asset) {
+    if (!running() || tenant->manifest.outbound || tenant->manifest.tenantId == DEFAULT_TENANT ||
+        !catalog.isCurrent(tenant)) return;
+    const auto now = source.monotonicMs();
+    if (progress.hostname(host, now)) return;
+    auto proof = catalog.pathProof(host);
+    auto fallback = catalog.resident(DEFAULT_TENANT);
+    if (fallback && proof && proof->valid(now))
+      assets.publish(tenant, std::move(fallback), std::move(host), *proof, std::move(asset));
+  }
+  // Restore must recheck the live reservation even when the tenant is resident.
+  CatalogSource& restoreSource() { return source; }
+  // The reservation may have been published since the source preview.
+  // The owner must still match its exact operation before taking a grant.
+  kj::Promise<Lookup> restoreBase(std::string id, uint64_t minimum) {
+    return catalog.trialBase(std::move(id), minimum);
+  }
   NamespaceDispatch& dispatch() { return binding.dispatch; }
   RuntimeConsumers& consumers() { return runtime; }
   const ResidentSecrets& currentSecrets() const { return secrets; }
@@ -314,7 +334,7 @@ public:
     driving = true;
     auto stop = kj::newPromiseAndFulfiller<void>();
     driverStop = kj::mv(stop.fulfiller);
-    KJ_DEFER(ready = false; driverStop = nullptr);
+    KJ_DEFER(assets.forget(DEFAULT_TENANT); ready = false; driverStop = nullptr);
     co_await drive(timer, intervalMs, maxEntries).exclusiveJoin(kj::mv(stop.promise));
   }
 
@@ -481,6 +501,28 @@ public:
     co_return available() ? missing() : unavailable();
   }
 
+  // The native actor mark can outlive its event. Resolve the exact
+  // installed version without searching unrelated live invocations.
+  std::optional<RuntimeRequest> actorRequest(const std::string& worker, const std::string& version) {
+    if (!running() || !workerFullName(worker)) return {};
+    // A periodic recheck replaces the catalog view even when it can
+    // reuse the same immutable runtime index. Check the fresh slot.
+    auto id = tenantOf(worker);
+    auto view = catalog.resident(id);
+    auto ticket = runtime.current(id);
+    if (!view || !ticket || runtime.retain(view) != ticket->revision) return {};
+    auto name = workerNameOf(worker);
+    auto it = view->manifest.workers.find(name);
+    if (it == view->manifest.workers.end() || !it->second.active ||
+        it->second.active->versionId != version) return {};
+    auto definition = ticket->revision->version(name, version);
+    if (!definition || std::none_of(it->second.namespaces.begin(), it->second.namespaces.end(),
+        [&](const auto& ns) { return ns.second.status == "active" && definition->declares(ns.first); })) return {};
+    auto pair = dependencies.resident(view);
+    if (!pair) return {};
+    return RuntimeRequest(runtime, {view, name}, std::move(*pair));
+  }
+
   kj::Promise<void> drain() {
     if (!tasks.isEmpty()) co_await tasks.onEmpty();
   }
@@ -510,6 +552,7 @@ private:
   ConsoleQuotas quotas;
   DeploymentProgress progress;
   TenantCatalog catalog;
+  ResidentAssets assets{bucket, defaultHost};
   typename BucketSource<Objects>::NamespaceBinding binding;
   Dependencies dependencies;
   Availability availability;
@@ -603,12 +646,14 @@ private:
   void forgotten(const std::string& host) override { progress.forgotten(host); }
 
   void withdrawn(const std::string& id) override {
+    assets.forget(id);
     progress.withdraw(id);
     secrets.forget(id);
     runtime.evict(id);
   }
 
   void retired(const std::string& id, bool deleted) override {
+    assets.forget(id);
     assigned.erase(id);
     auto ticket = progress.lastResidentRead(id);
     progress.evict(id);
@@ -639,6 +684,7 @@ private:
 
   void installed(uint64_t serial, const Tenant& view) override {
     const auto& id = view->manifest.tenantId;
+    assets.forget(id);
     auto callers = dependencies.dependents(id);
     auto previous = runtime.current(id);
     auto work = runtime.publish(view, callers);

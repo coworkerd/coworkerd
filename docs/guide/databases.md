@@ -360,8 +360,8 @@ Each SQL HTTP request is one event of the database object; statements in a batch
 
 One database transaction must fit in one
 recoverable WAL record. With default node settings, the encoded record can hold 67,104,768 bytes.
-The frame budget reserves the record's identity fields, length fields, checksum and WAL generation
-header. Each SQLite frame counts its page and its 24-byte frame header. Lowering
+The [owner journal](../durable-data-format.md) reserves 241 bytes for the record header and digest.
+Each frame uses one page and its 24-byte frame header. The WAL file header stays local. Lowering
 `durableObjects.peerBufferBytes` can lower the cap. For changes that exceed this limit, write smaller
 transactions. An index build must fit in one transaction. Replicating a larger transaction across
 multiple records is tracked in [#71](https://github.com/coworkerd/coworkerd/issues/71).

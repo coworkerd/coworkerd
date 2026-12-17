@@ -216,7 +216,15 @@ public:
     requireScope(scope);
     if (before <= 1) co_return std::nullopt;
     // A gap is an error. Do not walk around it to a lower term.
-    co_return co_await readTerm(before - 1);
+    preceding = co_await readTerm(before - 1);
+    co_return preceding;
+  }
+
+  // lastOpened walks backwards through VOID terms. Only its last read
+  // can describe the partner set that the returned outcome counted.
+  const TermRecord& lastOpen(uint64_t number) const {
+    KJ_REQUIRE(number && preceding && preceding->number == number, "missing takeover predecessor");
+    return *preceding;
   }
 
   bool fenced(const TermRecord& proposal) const override {
@@ -375,7 +383,7 @@ private:
   Shard shard;
   Member member;
   TermChecks checks;
-  std::optional<TermRecord> matched;
+  std::optional<TermRecord> matched, preceding;
   std::optional<Change> change;
 
   kj::Promise<uint64_t> highestNumber() {

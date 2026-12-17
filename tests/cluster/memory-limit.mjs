@@ -96,8 +96,11 @@ export async function memoryLimitObject(cluster) {
   const tenant = await cluster.tenant('memory-object');
   await cluster.deploy(tenant, 'retain', `import { DurableObject } from 'cloudflare:workers';
     export class Retainer extends DurableObject {
-      fetch(request) {
-        if (new URL(request.url).pathname.endsWith('/loop')) {${retaining}}
+      async fetch(request) {
+        const path = new URL(request.url).pathname;
+        if (path.endsWith('/loop')) {${retaining}}
+        if (path.endsWith('/recover')) return new Response(await this.ctx.storage.get('marker'));
+        await this.ctx.storage.put('marker', 'ready');
         return new Response('ready');
       }
     }
@@ -114,7 +117,8 @@ export async function memoryLimitObject(cluster) {
   assert.match(`${body.code} ${body.reason}`, /MEMORY_LIMIT_EXCEEDED/);
   const [node] = cluster.nodes;
   const recoveryStarted = performance.now();
-  assert.deepEqual(await request(cluster.urls[node], path), { status: 200, text: 'ready' });
+  // The first request after reset must reopen the confirmed row, without reseeding it.
+  assert.deepEqual(await request(cluster.urls[node], path + '/recover'), { status: 200, text: 'ready' });
   console.log(`Durable memory recovery: 0 refused opens, ${(performance.now() - recoveryStarted).toFixed(1)} ms`);
   const recovered = await processOf(cluster, node, 'durable');
   assert.equal(recovered.pid, original.pid, 'the memory reset kept the durable process');

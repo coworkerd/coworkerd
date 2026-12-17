@@ -1,11 +1,9 @@
 #pragma once
 
-#include "database-seed.h"
 #include "data/data-hooks.h"
 #include "data/owner-transfer.h"
 #include "durable-log.h"
 #include "durable-log-peers.h"
-#include "durable-tail-rpc.h"
 #include "loop-lines.h"
 #include "loop-mailbox.h"
 
@@ -25,18 +23,9 @@ template <> inline constexpr bool crossesLoops<MemberTable> = plainStruct<Member
 template <> inline constexpr bool crossesLoops<data::SessionStart> = plainStruct<data::SessionStart>;
 template <> inline constexpr bool crossesLoops<data::SessionEvent> = plainStruct<data::SessionEvent>;
 template <> inline constexpr bool crossesLoops<data::PeerTable> = plainStruct<data::PeerTable>;
-template <> inline constexpr bool crossesLoops<ShardRoute> = plainStruct<ShardRoute>;
-template <> inline constexpr bool crossesLoops<DatabaseSeedInput> = plainStruct<DatabaseSeedInput>;
-template <> inline constexpr bool crossesLoops<DurableTailAsk> = plainStruct<DurableTailAsk>;
-template <> inline constexpr bool crossesLoops<DurableTailAnswer> = plainStruct<DurableTailAnswer>;
-template <> inline constexpr bool crossesLoops<DurableTailTarget> = plainStruct<DurableTailTarget>;
-template <> inline constexpr bool crossesLoops<DurableTailRound> = plainStruct<DurableTailRound>;
-template <> inline constexpr bool crossesLoops<DurableTailRecords> = plainStruct<DurableTailRecords>;
 template <> inline constexpr bool crossesLoops<DurableLog::Catalog> = plainStruct<DurableLog::Catalog>;
 template <> inline constexpr bool crossesLoops<DurableLog::ObjectIdentity> = plainStruct<DurableLog::ObjectIdentity>;
 template <> inline constexpr bool crossesLoops<DurableLog::ObjectReady> = plainStruct<DurableLog::ObjectReady>;
-template <> inline constexpr bool crossesLoops<DurableLog::AppendResult> = plainStruct<DurableLog::AppendResult>;
-template <> inline constexpr bool crossesLoops<DurableLog::PeerSink::Accepted> = plainStruct<DurableLog::PeerSink::Accepted>;
 // Of the log it has the pointer alone: only the control loop reads and writes what it points to, and any thread may
 // drop it.
 template <> inline constexpr bool crossesLoops<DurableLog::SocketOpenAuthority> = plainStruct<DurableLog::SocketOpenAuthority>;
@@ -84,10 +73,9 @@ public:
   };
 
   using PeerSessions = DurableLogPeerSessions;
-  // Starts the thread. Of the hooks, which are called on the control loop, it takes the one that reaches the durable
-  // processes (closeObjects); the others belong to a log that a test builds alone.
+  // Starts the log thread with the initial member table and peer credentials.
   DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Timer& timer,
-      const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooks, PeerSessions peers = {});
+      const MemberTable& members, std::shared_ptr<NodeLease> lease, PeerSessions peers = {});
   // From here on nothing is delivered in either direction. What is still sent is dropped with what it holds. Waits for
   // the thread, which ends without waiting for anything that only this one could do.
   ~DurableLogPort() noexcept(false);
@@ -108,12 +96,10 @@ public:
   kj::Promise<void> start(uint64_t nodeEpoch, std::shared_ptr<PeerPurposeRouter> router = {});
   // Ends only when the log cannot go on, with the reason, and the node must then end too.
   kj::Promise<void> run() { return kj::mv(lost.promise); }
-  // Ends the confirming: once the log runs this, it takes and confirms nothing. Then it puts what it holds into
-  // segments until `sealUntilMs`, on the clock of monotonicTimeMs(), and flushes its files. False: it has not answered
-  // FLUSH_LIMIT_MS after that, so nobody may rely on its having stopped. It goes on with it all the same. The ends of
-  // processes that were told before come first: this is the one answer that the end of a node waits for.
-  kj::Promise<bool> stop(double sealUntilMs);
-  // A flush has no limit of its own. It is given as long as the drain gives the sealing and the release markers.
+  // Process ends queued before stop must complete first. Allow the remaining
+  // drain time plus FLUSH_LIMIT_MS for the reply. A timeout leaves the stop
+  // running and cannot authorize release of a shard.
+  kj::Promise<bool> stop(double drainUntilMs);
   static constexpr double FLUSH_LIMIT_MS = 10000;
   // The node has registered a newer epoch. The log learns of it in the order of what it is told: after the shards that
   // went with the epoch before, and before anything is asked under this one.
@@ -123,6 +109,7 @@ public:
   void setMembers(const MemberTable& members) {
     table.set({members, registrations.update(members)});
     if (dataControl) dataControl->peers.membersChanged();
+    refreshDataPeers();
   }
 
   // The node has applied another state of the catalog. What is asked after this is judged by it.
@@ -142,19 +129,27 @@ public:
   // (DurableLogPeers). The control loop signs and judges their handshakes.
 
   std::optional<data::PeerIdentity> dataPeer(const std::string& node) const;
+  void refreshDataPeers();
+
+  // Resolve a local slot once at socket admission. The socket retains
+  // the resulting deletion identity across parking and writer turnover.
+  uint32_t socketFacetDatabase(const DurableLog::ObjectIdentity&, uint64_t nodeEpoch,
+      const std::string& process, uint64_t generation, uint32_t slot) const;
 
   // ---- The objects ----
   // The answers come in the order of the questions, and what they say can change on their way. Whoever uses one compares
   // in that turn what only the node knows; everything else is judged by the log once more when the process opens the
   // files and at each record. A question that was asked before the node registered a newer epoch is refused.
 
-  // Brings the object's files up to date (DurableLog::openObject). It promises nothing: reserveObject() does.
-  kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
-      bool background = false, bool waitForRebuild = true);
+  // Check the registered root and its current grant. Only reserveObject() can install a writer.
+  kj::Promise<DurableLog::ObjectReady> openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch);
   kj::Promise<std::shared_ptr<const data::ReplayReply>> stageDatabase(
       std::shared_ptr<const data::ReplayJob>);
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
+  kj::Promise<data::DepartureInventory> departureInventory(data::Member);
+  kj::Promise<void> reclaimOwners(data::Member, std::string);
+  kj::Promise<void> departPartner(data::Member, data::PartnerDeparture);
   kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
   kj::Promise<data::FinishReply> finishPage(std::shared_ptr<const data::FinishTransfer>);
   kj::Promise<data::PartnerPage> finishLocal(data::LocalFinish);
@@ -186,16 +181,13 @@ public:
     ObjectHold hold;
     bool needsRoot = false;
   };
-  // The check and the registration of one request for this generation of a process (DurableLog::reserveObject).
+  // Reserve one request against the registered writer for this generation.
   kj::Promise<ObjectReservation> reserveObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
       std::string processId, uint64_t generation, std::string definition);
   // Keeps the object with the process that serves one of its WebSockets, until it is dropped.
   kj::Own<void> holdConnection(DurableLog::ObjectIdentity object, std::string processId, uint64_t generation);
-  // What a WAL frame may take (DurableLog::sqlWalFrameLimitBytes). It follows from the settings alone, so it is no
-  // question.
-  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const {
-    return DurableLog::sqlWalFrameLimitBytes(config, storage);
-  }
+  // SQLite must reject a transaction too large for its journal before commit.
+  uint64_t sqlWalFrameLimitBytes(const RootStorageRef& storage) const;
   // A request to the object failed (DurableLog::objectFailed).
   void objectFailed(std::string namespaceId, std::string objectId, uint64_t shardEpoch, std::string kind, std::string reason);
   kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> authorizeSocketOpen(DurableLog::ObjectIdentity object,
@@ -204,14 +196,7 @@ public:
   // While the catalog that was set before the question does not name them as active, nothing more is written there.
   kj::Promise<std::vector<std::string>> closeNamespaces(std::vector<std::string> namespaces);
 
-  // ---- The seed of a database (DatabaseSeed) ----
-  // Either answer says how far it is, as JSON.
-  kj::Promise<std::string> startSeed(DatabaseSeedInput input, ShardRoute owner);
-  kj::Promise<std::string> seedProgress(std::string namespaceId);
-
-  // ---- The durable processes (DurableLog) ----
-  // Told in the turn in which the process is started, before anything is asked about it.
-  void channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd);
+  // ---- The durable processes ----
   // The end of the process may be made known when this is answered, and not before.
   kj::Promise<void> processEnded(const std::string& processId);
   kj::Promise<void> drainChannel(const std::string& processId);
@@ -241,6 +226,8 @@ public:
 private:
   friend class data::NodeFinishReceiver;
   friend class data::NodeGrant;
+  friend struct data::NodeControl;
+  kj::Promise<void> settleFencedWriters(data::SessionStart, std::shared_ptr<const data::TermRecord>);
   kj::Promise<void> installWriter(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<void> writerAttached(std::shared_ptr<const data::WriterOpening>);
   kj::Promise<uint64_t> drainWriter(std::shared_ptr<const data::WriterOpening>);
@@ -268,7 +255,6 @@ private:
     ObjectStoreConfig store;
     data::PeerTable table;
     std::shared_ptr<NodeLease> lease;
-    bool closesObjects;  // the hook that the node has
     PeerSessions peers;
   };
   // The thread of the log, from its first to its last turn.
@@ -301,12 +287,9 @@ private:
   const bool logEnabled;
   const std::shared_ptr<NodeLease> dataLease;
   std::shared_ptr<data::NodeControl> dataControl;
-  kj::Promise<ObjectReservation> reserveRegistered(DurableLog::ObjectIdentity, uint64_t epoch,
-      std::string processId, uint64_t generation, std::string definition);
   bool writerChannels = false;
   bool started = false;
   kj::Timer& timer;
-  DurableLog::Hooks hooks;
   Events events;
   Shared shared;
   const PeerSessions peerSessions;
@@ -335,6 +318,8 @@ private:
   LoopEnd<DurableLogPort> end;
   kj::Promise<void> watching;
   std::thread thread;
+  kj::Promise<void> contactDataPeer(data::Member local, std::string id);
+  std::map<std::string, kj::Promise<void>> contacting;
 };
 
 // The log's side: the log, what it needs of its own loop, and what the control loop holds of it.
@@ -351,15 +336,14 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Promise<void> rotate(uint64_t epoch, bool checked);
   kj::Promise<void> restoreOwners(data::SessionStart start);
   void bindSessions(data::SessionStart start);
-  kj::Promise<void> stop(double sealUntilMs);
-  kj::Promise<void> processEnded(const std::string& processId, bool registered);
+  kj::Promise<void> stop();
+  kj::Promise<void> processEnded(const std::string& processId);
 
   const std::string nodeId;
   Shared& shared;
   kj::Timer& timer;
   // What the control loop holds, by the number that it has there. The log goes before them, and then they end without it.
   uint64_t lastObjectHold = 0;
-  std::map<uint64_t, DurableLog::ObjectHold> objectHolds;
   std::map<uint64_t, kj::Own<void>> connectionHolds;   // numbered by the control loop
   // The sessions with the peers, with the control loop's part of their handshakes. The log uses them, and they use
   // the log: they are made before it with a reference that they use only later, and they end after it.
@@ -367,7 +351,6 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   kj::Own<PeerControl> peerControl;
   kj::Own<DurableLogPeers> peers;  // none: the node has no PeerSessions
   DurableLog log;
-  DatabaseSeed seeds;
   data::SessionStart dataStart{};
   std::unique_ptr<data::NodeSessions> dataSessions;
   v1::rpc::PeerServer::Client inbound(std::shared_ptr<const data::PeerRegistrations::View>,
@@ -378,6 +361,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   ObjectReservation reserveWriter(const DurableLog::ObjectIdentity&, const std::string&, uint64_t, std::string);
   data::LocalPartner& partner();
   kj::Promise<void> checkPartner(data::PartnerAuthority);
+  kj::Promise<data::PartnerRegistration> partnerRegistration(data::SessionStart, std::string);
   kj::Promise<void> partnerClock();
   uint64_t requestedEpoch = 0;
   bool dataBound = false;
@@ -393,7 +377,7 @@ struct DurableLogPort::LogSide final: private kj::TaskSet::ErrorHandler {
   LoopEnd<LogSide> end;
 
 private:
-  DurableLog::Hooks asking(const Start& start);
+  DurableLog::Hooks asking();
   // Changes what the node will hear of the object next.
   template <typename Change>
   void tell(const DurableLog::ObjectIdentity& object, Change change);

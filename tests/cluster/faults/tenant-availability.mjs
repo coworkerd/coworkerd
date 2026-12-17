@@ -1,22 +1,6 @@
 import assert from 'node:assert/strict';
-import { get } from 'node:http';
-import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
-import { json } from '../cluster.mjs';
-
-// Connect to the published IPv4 port but use a single-label authority.
-// Otherwise a cached miss for the numeric host can expire during the
-// outage and make even the warm path require a fresh claim lookup.
-function call(base, tenant, signal) {
-  const url = new URL(`/${tenant}/caller`, base);
-  return new Promise((resolve, reject) => {
-    get(url, { headers: { host: 'localhost' }, signal }, response => {
-      text(response).then(body => resolve({
-        status: response.statusCode, text: body, retryAfter: response.headers['retry-after'],
-      }), reject);
-    }).on('error', reject);
-  });
-}
+import { getDefaultHost, json } from '../cluster.mjs';
 
 function checkPolicy(reply, tenant) {
   assert.deepEqual(json(reply, 200, tenant), {
@@ -27,9 +11,9 @@ function checkPolicy(reply, tenant) {
 
 // Both callers use warm/guard. Only the warm path has served a request.
 // The status reader must report actual residency, not deployment records.
-export async function checkTenantOutage(cluster, barriers, now = () => performance.now()) {
+export async function checkTenantOutage(cluster, barriers, now = () => performance.now(), onRecovery) {
   const [node] = cluster.nodes;
-  const send = tenant => call(cluster.urls[node], tenant,
+  const send = tenant => getDefaultHost(cluster.urls[node], `/${tenant}/caller`,
     AbortSignal.any([barriers.signal, AbortSignal.timeout(30_000)]));
   checkPolicy(await send('warm'), 'warm');
   const before = await cluster.state(node);
@@ -100,6 +84,7 @@ export async function checkTenantOutage(cluster, barriers, now = () => performan
   }
 
   await waitForPoll(true);
+  await onRecovery?.();
   // Retrying the first cold request could hide a cached failure.
   checkPolicy(await send('cold'), 'cold');
   checkState(await cluster.state(node), true);

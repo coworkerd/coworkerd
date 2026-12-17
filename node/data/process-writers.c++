@@ -5,14 +5,18 @@
 
 namespace coworkerd::data {
 namespace {
-constexpr uint32_t REVISION = 4;
+constexpr uint32_t REVISION = 5;
 // ThreadedWalLog distinguishes this from a precommit refusal. A timed
 // out request can still be published by the original owner.
 constexpr uint8_t ACK_TIMEOUT = 255;
 enum class Action: uint8_t {
   SELECT = 1, PAGES, VERIFIED, ATTACH, PROPOSE, COMMITTED, ROLLED_BACK,
-  RECOVERY_REQUIRED, RECORD
+  RECOVERY_REQUIRED, RECORD, DELETE_FACET, BEGIN_CLEAR, PROPOSE_CLEAR, CANCEL_CLEAR
 };
+
+bool proposalAction(Action op) {
+  return op == Action::PROPOSE || op == Action::PROPOSE_CLEAR;
+}
 
 struct Input {
   std::string_view rest;
@@ -69,6 +73,19 @@ struct ProcessWriters::Slot {
   uint64_t binding = 0, open = 0, last = 0;
   uint32_t next = 1, frames = 0;
   bool verified = false, closed = false, unconfirmed = false;
+  bool openingFacet = false, reopening = false;
+  struct Retirement {
+    kj::PromiseFulfillerPair<void> done = kj::newPromiseAndFulfiller<void>();
+    kj::ForkedPromise<void> closed = kj::mv(done.promise).fork();
+  };
+  std::optional<Retirement> retirement;
+  struct Clear {
+    uint64_t ticket;
+    FinishClear finish;
+    std::optional<WriteAttempt> attempt;
+    uint64_t through = 0;
+  };
+  std::optional<Clear> clear;
   kj::Own<WriterFrames> receiver;
 
   Slot(WriterRoute route, NodeImage image, OwnerWrites& writes, SizeHistory& history,
@@ -134,32 +151,53 @@ struct ProcessWriters::Slot {
     }
     in.end();
     receiver = WriterFrames::bind(image, std::move(input), writes, history, sizes, owner);
+    if (reports.beginMaintenance) reports.beginMaintenance();
+  }
+
+  void checkDeliveryBytes(uint64_t queued, uint64_t bytes) const {
+    auto pending = receiver->pendingBytes();
+    if (queued <= pending && bytes <= pending - queued) return;
+    if (reports.recordLimitRefused) reports.recordLimitRefused();
+    KJ_FAIL_REQUIRE("unreserved writer frames");
   }
 
   uint8_t admit(Action action, Input& in) {
     using Result = admission::Action;
     KJ_REQUIRE(receiver.get() && !closed);
     WriteAttempt attempt{in.id(), in.id()};
-    if (action == Action::PROPOSE) {
+    if (proposalAction(action)) {
       KernelWrite offer{database(), attempt, in.word(), in.word(), in.word(), in.word(), in.word()};
       auto alarm = in.byte();
       KJ_REQUIRE(alarm <= 1, "invalid proposal alarm flag");
       if (alarm) offer.alarmDueUnixMs = in.id();
+      if (action == Action::PROPOSE_CLEAR) {
+        KJ_REQUIRE(clear.has_value() && !clear->attempt && in.id() == clear->ticket, "foreign clear proposal");
+      } else {
+        KJ_REQUIRE(!clear || clear->attempt, "clear proposal missing its ticket");
+      }
       in.end();
       if (unconfirmed) return status(admission::Answer::REFUSED);
       if (beforeProposal) beforeProposal();
       auto result = gate.propose(std::move(offer), image.writerCurrent());
+      if (result == admission::Answer::QUOTA && reports.quotaRefused) reports.quotaRefused();
       if (result != admission::Answer::ACCEPT) return status(result);
       // SQLite is at the final publication check. Reserve and check in
       // the same log-loop turn, before emitting the only grant.
       result = gate.answer(Result::LIVE, attempt, image.writerCurrent());
       if (result != admission::Answer::ACCEPT) gate.answer(Result::ROLLED_BACK, attempt, false);
+      else if (action == Action::PROPOSE_CLEAR) clear->attempt = attempt;
       return status(result);
     }
     in.end();
     queuedGrant.reset();  // An explicit settlement never proves a skipped reply.
     switch (action) {
-      case Action::COMMITTED: return status(gate.answer(Result::COMMITTED, attempt, false));
+      case Action::COMMITTED: {
+        auto result = gate.answer(Result::COMMITTED, attempt, false);
+        // Settlement advances the size history in this turn. Keep the
+        // exact position even if later proposals share the frames batch.
+        if (clear && clear->attempt == attempt) clear->through = history.current().through;
+        return status(result);
+      }
       case Action::ROLLED_BACK: return status(gate.answer(Result::ROLLED_BACK, attempt, false));
       case Action::RECOVERY_REQUIRED: return status(gate.answer(Result::RECOVERY_REQUIRED, attempt, false));
       default: KJ_FAIL_REQUIRE("unknown WAL action");
@@ -174,7 +212,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
   struct Lane {
     kj::ForkedPromise<void> tail = kj::Promise<void>(kj::READY_NOW).fork();
     uint64_t queued = 0;
-    bool closing = false, recording = false;
+    bool closing = false, recording = false, closed = false;
   };
   ProcessWriters& process;
   kj::AsyncIoStream& socket;
@@ -244,10 +282,11 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     for (auto& [id, slot]: process.opens) askClose(*slot);
   }
 
-  void askClose(Slot& slot) {
-    if (slot.route.facet || !slot.receiver.get() || !asked.insert(slot.open).second) return;
+  void askClose(Slot& slot, bool codeUpdated = false) {
+    if (slot.route.facet || !slot.receiver.get()) return;
+    if (!asked.insert(slot.open).second && !codeUpdated) return;
     Output request;
-    request.byte(6);  // MSG_CLOSE_ASKED
+    request.byte(codeUpdated ? 8 : 6);  // MSG_CLOSE_FOR_CODE_UPDATE or MSG_CLOSE_ASKED
     request.id(slot.open);
     tasks.add(send(nullptr, std::move(request.bytes)));
   }
@@ -273,7 +312,7 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     }
     // The grant is no longer provably unsent from this line on. Even
     // synchronous failure of write() cannot put it back in the queue.
-    if (authority && reply[0] == 9 && reply[17] == char(Action::PROPOSE))
+    if (authority && reply[0] == 9 && proposalAction(static_cast<Action>(reply[17])))
       authority->queuedGrant.reset();
     try {
       co_await io.wrap(socket.write(kj::arrayPtr(frame.bytes.data(), frame.bytes.size()).asBytes()));
@@ -297,8 +336,25 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
     lane.queued -= bytes;
     auto reply = co_await process.receive(std::move(body), until);
     if (!bytes) lane.recording = false;
-    if (lane.closing && slot.closed) checkDrained();
+    if (lane.closing && slot.closed) {
+      // MSG_CLOSED has no reply. All earlier deliveries, including
+      // their socket writes, completed before this command.
+      KJ_REQUIRE(reply.empty());
+      lane.closed = true;
+      asked.erase(slot.open);
+      if (slot.retirement) slot.retirement->done.fulfiller->fulfill();
+      checkDrained();
+      co_return;
+    }
     co_await send(&slot, std::move(reply));
+  }
+
+  // A first facet selection may have to replay a database. Keep reading
+  // the channel so unrelated WAL settlements are never queued behind it.
+  kj::Promise<void> select(uint64_t binding, std::string body) {
+    auto reply = co_await process.receive(std::move(body), deadline());
+    auto slot = reply.at(18) == 0 ? process.bindings.at(binding) : nullptr;
+    co_await send(slot, std::move(reply));
   }
 
   kj::Promise<void> read() {
@@ -331,9 +387,10 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
         auto keySize = route.objectName.size() + 1 + std::to_string(route.facet).size();
         offset = 1 + 6 * 8 + 8 * 4 + 4 * 2 + keySize +
             route.objectName.size() + route.storageId.size() + route.name.size();
-        auto pending = authority->receiver->pendingBytes();
-        KJ_REQUIRE(!lane.closing && !lane.recording && length > offset && lane.queued <= pending &&
-            length - offset - 1 <= 32 + pending - lane.queued, "unreserved writer frames");
+        KJ_REQUIRE(!lane.closing && !lane.recording && length > offset);
+        // Allow for an optional WAL header until the flag is available.
+        size_t payload = length - offset - 1;
+        authority->checkDeliveryBytes(lane.queued, payload > 32 ? payload - 32 : 0);
       } else {
         // A page batch carries up to 256 KiB. SELECT and OPEN carry
         // at most four u16 strings plus fixed metadata.
@@ -355,8 +412,8 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           auto overhead = offset + 1 + (body[offset] ? 32 : 0);
           KJ_REQUIRE(length > overhead);
           bytes = length - overhead;
-          auto available = slot.receiver->pendingBytes();
-          KJ_REQUIRE(bytes >= 512 + 24 && lane.queued <= available && bytes <= available - lane.queued);
+          KJ_REQUIRE(bytes >= 512 + 24);
+          slot.checkDeliveryBytes(lane.queued, bytes);
           lane.queued += bytes;
         } else {
           lane.closing = true;
@@ -370,17 +427,20 @@ struct ProcessWriters::Channel final: kj::TaskSet::ErrorHandler {
           Input action{std::string_view(body).substr(9)};
           binding = action.id();
           auto op = static_cast<Action>(action.byte());
-          if (op == Action::PROPOSE) proposal = WriteAttempt{action.id(), action.id()};
+          if (proposalAction(op)) proposal = WriteAttempt{action.id(), action.id()};
           if (op == Action::SELECT) {
             if (ended || broken) continue;
             KJ_REQUIRE(!draining, "writer channel is closing");
-          }
-          if (op != Action::SELECT) {
+            tasks.add(select(binding, std::move(body)));
+            continue;
+          } else {
             auto& slot = *process.bindings.at(binding);
             if (slot.open) {
               auto& lane = deliveries[slot.open];
               KJ_REQUIRE(!lane.closing && !lane.recording, "outstanding writer barrier");
-              if (op == Action::RECORD) {
+              // A descendant may be finishing its own CLOSE on this
+              // connection. Only serialize the requesting parent's lane.
+              if (op == Action::RECORD || op == Action::DELETE_FACET || op == Action::BEGIN_CLEAR) {
                 lane.recording = true;
                 lane.tail = deliver(lane.tail.addBranch(), lane, slot, 0, std::move(body), deadline()).fork();
                 tasks.add(lane.tail.addBranch());
@@ -427,6 +487,65 @@ bool ProcessWriters::available(const WriterRoute& route) const {
   return it != routes.end() && it->second->route == route && !it->second->closed;
 }
 
+kj::Maybe<kj::Promise<void>> ProcessWriters::pendingClose(const WriterRoute& route, uint64_t parkedOpen) {
+  if (!ready() || !running || running->ended || running->draining) return kj::none;
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end()) return kj::none;
+  auto& slot = *it->second;
+  if (slot.route != route || !slot.open || slot.unconfirmed) return kj::none;
+  auto lane = running->deliveries.find(slot.open);
+  if (lane != running->deliveries.end() && lane->second.closing) {
+    if (!lane->second.closed) return lane->second.tail.addBranch();
+  } else if (!slot.closed && (slot.retirement || slot.open == parkedOpen)) {
+    if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
+    return slot.retirement->closed.addBranch();
+  }
+  return kj::none;
+}
+
+bool ProcessWriters::detachClosed(const WriterRoute& route) {
+  if (!ready() || failed() || !running || running->ended || running->draining) return false;
+  auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
+  if (it == routes.end()) return false;
+  auto& slot = *it->second;
+  if (slot.route != route || !slot.closed || (slot.unconfirmed && slot.image.writerCurrent()) ||
+      slot.openingFacet || slot.clear || !slot.receiver.get() ||
+      !slot.writes.drainable() || running->asked.contains(slot.open)) return false;
+  auto lane = running->deliveries.find(slot.open);
+  if (lane == running->deliveries.end() || !lane->second.closed) return false;
+  running->deliveries.erase(lane);
+  routes.erase(it);
+  return true;
+}
+
+kj::Promise<void> ProcessWriters::retire(WriterRoute route) {
+  KJ_REQUIRE(ready() && !failed() && running && !running->ended && !running->draining);
+  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  KJ_REQUIRE(slot.route == route && !slot.image.writerCurrent(), "writer still accepting");
+  if (!slot.binding) {
+    discardUnused(route);
+    co_return;
+  }
+  if (!slot.closed) {
+    KJ_REQUIRE(!route.facet && slot.receiver.get() && !slot.openingFacet && !slot.clear,
+        "incomplete writer attachment or facet operation");
+    if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
+    running->askClose(slot);
+    co_await slot.retirement->closed.addBranch();
+  }
+  KJ_REQUIRE(detachClosed(route), "writer still bound after close");
+}
+
+kj::Promise<void> ProcessWriters::detachFacet(WriterRoute route) {
+  KJ_REQUIRE(route.facet && running && ready());
+  auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
+  KJ_REQUIRE(slot.route == route && !slot.clear && slot.open);
+  auto& lane = running->deliveries.at(slot.open);
+  KJ_REQUIRE(lane.closing, "facet is still in use");
+  co_await lane.tail.addBranch();
+  KJ_REQUIRE(detachClosed(route), "facet has outstanding work");
+}
+
 bool ProcessWriters::unconfirmed(const WriterRoute& route) const {
   auto it = routes.find(route.objectName + "/" + std::to_string(route.facet));
   return it != routes.end() && it->second->route == route && it->second->unconfirmed;
@@ -442,13 +561,22 @@ bool ProcessWriters::attached(const WriterRoute& route, uint64_t openId) const {
       slot.image.writerCurrent();
 }
 
-bool ProcessWriters::close(const WriterRoute& route) {
+bool ProcessWriters::close(const WriterRoute& route, bool codeUpdated) {
   if (!ready() || failed() || !running || running->ended) return false;
   auto& slot = *routes.at(route.objectName + "/" + std::to_string(route.facet));
   KJ_REQUIRE(slot.route == route);
   if (slot.closed || !slot.binding) return true;
-  running->askClose(slot);
+  running->askClose(slot, codeUpdated);
   return false;
+}
+
+std::optional<uint32_t> ProcessWriters::cutForTest() {
+  if (!running || !ready() || running->ended || running->broken) return std::nullopt;
+  // Give the live child EOF on the reply channel. Keep reading already
+  // sent commands and let the normal process exit settle their grants.
+  running->socket.shutdownWrite();
+  running->broken = true;
+  return pid;
 }
 
 bool ProcessWriters::failed() const {
@@ -538,6 +666,25 @@ uint64_t ProcessWriters::pendingBytes() const {
   return total;
 }
 
+// The process can evict an idle home after reserve() but before the
+// event reaches it. Never give a new open the old receiver or its proof.
+// A read-only binding has not changed the selected prefix. With a live
+// reservation it can verify those pages again on the same owner stream.
+kj::Promise<std::optional<NodeImage>> ProcessWriters::reopenIdle(Slot& old, uint64_t binding) {
+  if (!running || !ready() || running->draining || running->ended || running->broken ||
+      !old.closed || !old.receiver.get() || old.binding == binding || old.retirement || old.route.facet ||
+      old.openingFacet || old.clear || old.unconfirmed || old.reopening || !old.reports.reopen ||
+      old.image.image->physical || old.history.current().through != old.image.image->history.plan().through)
+    return std::optional<NodeImage>{};
+  auto lane = running->deliveries.find(old.open);
+  if (lane == running->deliveries.end() || !lane->second.closed || !old.receiver->retireReadOnly())
+    return std::optional<NodeImage>{};
+  old.reopening = true;  // A failed installation requires the full drain path.
+  auto receipt = std::make_shared<const IdleClose>(IdleClose{old.image.image});
+  auto task = old.reports.reopen(receipt);
+  return kj::mv(task).attach(std::move(receipt));
+}
+
 kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t deadlineMs) {
   KJ_ON_SCOPE_FAILURE(disconnect());
   Input in{body};
@@ -569,10 +716,85 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     if (action == Action::SELECT) {
       WriterRoute route{in.text(), in.text(), in.text(), in.word(), in.word(), in.text()};
       in.end();
-      auto found = routes.find(route.objectName + "/" + std::to_string(route.facet));
+      auto key = route.objectName + "/" + std::to_string(route.facet);
+      auto found = routes.find(key);
+      if (found == routes.end() && route.facet) {
+        auto it = routes.find(route.objectName + "/" + std::to_string(route.parent));
+        KJ_REQUIRE(it != routes.end() && route.parent != route.facet && !bindings.contains(binding),
+            "unregistered facet parent");
+        auto& parent = *it->second;
+        KJ_REQUIRE(parent.route.uniqueKey == route.uniqueKey && parent.route.storageId == route.storageId &&
+            parent.receiver.get() && parent.reports.openFacet, "foreign facet selection");
+        auto live = [&] {
+          return ready() && !parent.closed && !parent.unconfirmed && parent.image.writerCurrent() &&
+              (!running || (!running->ended && !running->draining && !running->broken &&
+                  !running->asked.contains(parent.open) && !running->deliveries[parent.open].closing));
+        };
+        if (parent.openingFacet || !live()) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        parent.openingFacet = true;
+        KJ_DEFER(parent.openingFacet = false);
+        try {
+          co_await parent.reports.openFacet(route.facet, route.name);
+        } catch (const kj::Exception&) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        if (!live()) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        found = routes.find(key);
+      }
       KJ_REQUIRE(found != routes.end() && !bindings.contains(binding), "unregistered WAL selection");
+      KJ_REQUIRE(route == found->second->route, "wrong dispatched database");
+      if (running && found->second->open) {
+        auto lane = running->deliveries.find(found->second->open);
+        if (lane != running->deliveries.end() && lane->second.closing && !lane->second.closed) {
+          // Only this open's deliveries precede its CLOSE. Other roots
+          // keep serving while SELECT waits for that precise receipt.
+          auto token = found->second->image.writerBound;
+          co_await lane->second.tail.addBranch();
+          found = routes.find(key);
+          if (found == routes.end() || found->second->image.writerBound != token ||
+              bindings.contains(binding)) {
+            out.bytes.back() = 1;
+            co_return std::move(out.bytes);
+          }
+        }
+      }
+      if (found->second->closed) {
+        auto token = found->second->image.writerBound;
+        std::optional<NodeImage> next;
+        try {
+          next = co_await reopenIdle(*found->second, binding);
+        } catch (const kj::Exception&) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        found = routes.find(key);
+        if (!next || found == routes.end() || found->second->image.writerBound != token ||
+            bindings.contains(binding) || !running || !ready() || running->draining ||
+            running->ended || running->broken) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        auto& old = *found->second;
+        if (next->image != old.image.image || next->holder != old.image.holder ||
+            next->writerBound == token || !next->writerCurrent()) {
+          out.bytes.back() = 1;
+          co_return std::move(out.bytes);
+        }
+        running->deliveries.erase(old.open);
+        old.reports.beginMaintenance = {};  // The stream's clock is already running.
+        found->second = std::make_unique<Slot>(old.route, std::move(*next), old.writes, old.history,
+            old.sizes, old.owner, std::move(old.beforeProposal), kj::Own<kj::PromiseFulfiller<void>>{},
+            std::move(old.reports));
+      }
       auto& slot = *found->second;
-      KJ_REQUIRE(!slot.binding && route == slot.route, "wrong dispatched database");
+      KJ_REQUIRE(!slot.binding, "writer selected before its previous binding retired");
       slot.select(out);
       slot.binding = binding;
       slot.last = id;
@@ -580,6 +802,7 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     } else {
       auto& slot = *bindings.at(binding);
       KJ_REQUIRE(!slot.closed && id > slot.last, "replayed WAL binding action");
+      auto previous = slot.last;
       slot.last = id;
       switch (action) {
         case Action::PAGES: slot.verifyPages(in); break;
@@ -605,7 +828,56 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
           KJ_REQUIRE(ready() && slot.image.writerCurrent());
           break;
         }
-        case Action::PROPOSE: out.bytes.back() = char(slot.admit(action, in)); break;
+        case Action::DELETE_FACET:
+        case Action::BEGIN_CLEAR: {
+          KJ_REQUIRE(slot.receiver.get() && !slot.gate.pending(), "unattached facet operation");
+          std::string name;
+          uint64_t ticket = 0;
+          if (action == Action::DELETE_FACET) name = in.text();
+          else {
+            ticket = in.id();
+            KJ_REQUIRE(ticket > previous && ticket < id, "invalid clear ticket");
+          }
+          in.end();
+          if (slot.openingFacet || slot.clear || slot.unconfirmed || !slot.image.writerCurrent()) {
+            out.bytes.back() = 1;
+            break;
+          }
+          slot.openingFacet = true;
+          KJ_DEFER(slot.openingFacet = false);
+          try {
+            if (ticket) {
+              KJ_REQUIRE(bool(slot.reports.beginClear));
+              auto finish = co_await slot.reports.beginClear();
+              KJ_REQUIRE(bool(finish));
+              slot.clear.emplace(Slot::Clear{ticket, std::move(finish), {}});
+            } else {
+              KJ_REQUIRE(bool(slot.reports.deleteFacet));
+              co_await slot.reports.deleteFacet(std::move(name));
+            }
+            KJ_REQUIRE(ready() && !slot.closed && !slot.unconfirmed && slot.image.writerCurrent());
+          } catch (const kj::Exception&) {
+            out.bytes.back() = 1;
+          }
+          break;
+        }
+        case Action::CANCEL_CLEAR:
+          KJ_REQUIRE(slot.clear.has_value() && !slot.clear->attempt && in.id() == slot.clear->ticket);
+          in.end();
+          co_await slot.clear->finish(false);
+          slot.clear.reset();
+          out.bytes.clear();
+          break;
+        case Action::PROPOSE:
+        case Action::PROPOSE_CLEAR: out.bytes.back() = char(slot.admit(action, in)); break;
+        case Action::ROLLED_BACK:
+          slot.admit(action, in);
+          if (slot.clear && slot.clear->attempt && !slot.clear->through) {
+            co_await slot.clear->finish(false);
+            slot.clear.reset();
+          }
+          out.bytes.clear();
+          break;
         default:
           // Settlement is ordered before any following FRAMES and
           // carries no reply. A lost connection keeps the original hold.
@@ -628,21 +900,42 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       for (size_t i = 0; i < salts.size(); ++i)
         KJ_REQUIRE(uint8_t(salts[i]) == end[i ^ 3], "different WAL generation");
     }
-    in.take(32);  // File sizes and timings are not evidence of the selected position.
+    in.take(24);  // WAL size, database size and the child's monotonic clock.
+    const auto openNs = in.id();
     in.end();
     slot.open = id;
     opens.emplace(id, &slot);
+    if (slot.reports.opened) slot.reports.opened(openNs);
     out.byte(7);
     out.id(id);
     out.byte(0);
   } else if (type == 2) {
     auto& slot = *opens.at(id);
     KJ_REQUIRE(slot.receiver.get() && !slot.closed);
+    auto before = slot.receiver->position();
+    auto started = kj::systemPreciseMonotonicClock().now();
     auto [request, result] = co_await slot.receiver->deliver(std::move(body), deadlineMs);
     if (result != Confirmation::CONFIRMED || !slot.image.writerCurrent()) slot.unconfirmed = true;
+    if (!slot.unconfirmed && slot.clear && slot.clear->through > before &&
+        slot.clear->through <= slot.receiver->position()) {
+      // A clear is an ordinary confirmed commit. Only this delivery may
+      // finish its saved subtree, before this or a later ACK can escape.
+      try {
+        co_await slot.clear->finish(true);
+        slot.clear.reset();
+      } catch (const kj::Exception&) {
+        slot.unconfirmed = true;
+      }
+    }
     out.byte(1);
     out.id(request);
     out.byte(slot.unconfirmed ? ACK_TIMEOUT : 0);
+    if (slot.unconfirmed) {
+      if (slot.reports.confirmationFailed) slot.reports.confirmationFailed();
+    } else if (slot.reports.confirmed) {
+      const auto elapsed = kj::systemPreciseMonotonicClock().now() - started;
+      slot.reports.confirmed(slot.receiver->position() - before, (elapsed / kj::MICROSECONDS) / 1000.0);
+    }
     co_return std::move(out.bytes);
   } else if (type == 8) {
     // MSG_GAVE_UP is a lost client reply, never a rollback. The owner
@@ -662,9 +955,12 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
     auto& slot = *opens.at(id);
     KJ_REQUIRE(slot.receiver.get() && !slot.closed &&
         in.text() == slot.route.objectName + "/" + std::to_string(slot.route.facet));
-    in.take(48);
-    in.text();
-    in.id();
+    in.take(40);  // Generation, salts, frame counts, database size and start time.
+    const auto checkpointNs = in.id();
+    in.text();  // Checkpoint reason.
+    const auto walBytes = in.id();
+    in.end();
+    if (slot.reports.checkpointed) slot.reports.checkpointed(checkpointNs, walBytes);
   } else if (type == 9 || type == 11) {
     // Notifications are not evidence for a commit. A late callback
     // from a closed open cannot update its successor's alarm or relay.
@@ -688,7 +984,10 @@ kj::Promise<std::string> ProcessWriters::receive(std::string body, uint64_t dead
       auto object = in.text();
       auto code = in.text();
       in.end();
-      if (object == name && slot.reports.reset) slot.reports.reset(code);
+      if (object == name) {
+        if (!slot.retirement) slot.retirement.emplace(Slot::Retirement{});
+        if (slot.reports.reset) slot.reports.reset(code);
+      }
     }
   } else if (type == 13) {
     auto& slot = *bindings.at(id);

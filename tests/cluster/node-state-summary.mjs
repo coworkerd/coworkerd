@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { eventually, json, request } from './cluster.mjs';
+import { eventually, getDefaultHost, json, request } from './cluster.mjs';
 
 const tenantName = 'summary-check';
 
@@ -13,6 +13,17 @@ export function configureNodeStateSummary() {
     },
     durableObjects: { processes: 0, peers: 0 },
   };
+}
+
+// An unreachable node retains its last summary. It cannot confirm a new
+// deployment while the membership listing is unavailable.
+export function assertReportedPosition(node, writer, sequence) {
+  assert.equal(node.storage.appliedTenantsRevision, null);
+  const {progress} = node.deployment;
+  assert.equal(progress.coverage, 'loaded');
+  const reported = progress.through[writer];
+  assert.match(reported, /^[1-9][0-9]*$/, `${node.nodeId} missing position for ${writer}`);
+  assert.ok(BigInt(reported) >= BigInt(sequence), `${node.nodeId} behind ${writer} at ${sequence}`);
 }
 
 export async function nodeStateSummary(cluster) {
@@ -44,7 +55,7 @@ export async function nodeStateSummary(cluster) {
     }
   }, { timeout: 20000, interval: 300 });
 
-  // 2. Deploy a Worker with trial load enabled: deployment confirms its tenant-index revision promptly via stored
+  // 2. Deploy a Worker with trial load enabled: deployment confirms the exact writer position promptly via stored
   //    summaries, and tenant code still cannot reach the control plane (EGRESS_DENIED: cluster).
   const tenant = await cluster.tenant(tenantName);
   await cluster.grantPrivateNetwork(tenant);
@@ -67,7 +78,9 @@ export async function nodeStateSummary(cluster) {
     })),
   ]);
   const deployOut = await cluster.runCowctl(['deploy', '--version', 'v1'], { cwd: workerDir, token: tenant.token });
-  assert.match(deployOut, /served by 3 nodes \(tenant index revision \d+\)/, `deploy did not confirm all nodes:\n${deployOut}`);
+  const confirmation = /^  confirmed by 3 nodes \(writer ([0-9a-f]{16}), sequence ([1-9][0-9]*)\)/m.exec(deployOut);
+  assert.ok(confirmation, `deploy did not confirm all nodes:\n${deployOut}`);
+  const [, writer, sequence] = confirmation;
 
   const statsAfterDeploy = await proxyStats();
   assert.ok(statsAfterDeploy.trialRequests >= 1, `expected trial load via proxy: ${JSON.stringify(statsAfterDeploy)}`);
@@ -85,7 +98,7 @@ export async function nodeStateSummary(cluster) {
 
   const probeAll = async label => {
     for (const node of cluster.nodes) {
-      const answer = json(await request(cluster.urls[node], `/${tenant.name}/probe`, { timeout: 10000 }), 200,
+      const answer = json(await getDefaultHost(cluster.urls[node], `/${tenant.name}/probe`, AbortSignal.timeout(10000)), 200,
         `${node} ${label}`);
       assert.deepEqual(answer, { nodeId: node, error: 'EGRESS_DENIED: cluster' }, `${node} ${label}`);
     }
@@ -104,6 +117,7 @@ export async function nodeStateSummary(cluster) {
   await writeFile(join(adminCliDir, 'cowctl.json'), JSON.stringify({ controlPlane: cluster.urls.apiserver }));
 
   const beforeOutageStatus = await cluster.api('/v1/status');
+  for (const node of beforeOutageStatus.nodes) assertReportedPosition(node, writer, sequence);
   const beforeAgeByNode = Object.fromEntries(beforeOutageStatus.nodes.map(n => [n.nodeId, n.summaryAgeMs]));
   let storageStopped = false;
   try {
@@ -135,7 +149,7 @@ export async function nodeStateSummary(cluster) {
           assert.ok(node.summaryAgeMs > beforeAgeByNode[node.nodeId] + 5000, `${node.nodeId} summaryAgeMs=${node.summaryAgeMs}`);
           assert.ok(node.lastHeartbeatAgeMs > 6500, `${node.nodeId} lastHeartbeatAgeMs=${node.lastHeartbeatAgeMs}`);
           assert.ok(node.version?.server, `${node.nodeId} missing last known version`);
-          assert.ok(node.storage?.appliedTenantsRevision, `${node.nodeId} missing last known appliedTenantsRevision`);
+          assertReportedPosition(node, writer, sequence);
           assert.ok(Array.isArray(node.processes) && node.processes.length > 0, `${node.nodeId} missing last known processes`);
         }
       }

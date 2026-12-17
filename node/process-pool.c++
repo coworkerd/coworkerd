@@ -3943,25 +3943,11 @@ uint32_t ProcessPool::resetDurable(const std::string& reason) {
   }
   return killed;
 }
-kj::Promise<uint32_t> ProcessPool::resetDurableAndWait(const std::string& reason, kj::Duration timeout) {
-  impl->refresh();
-  kj::Vector<kj::Promise<void>> exits;
-  for (auto& slot : impl->slots) {
-    if (!slot.durable) continue;
-    Impl::eachGeneration(slot, [&](const auto& generation) {
-      if (generation->pid != 0) exits.add(KJ_ASSERT_NONNULL(generation->exitSignal).addBranch());
-    });
-  }
-  for (const auto& generation : impl->ending) exits.add(KJ_ASSERT_NONNULL(generation->exitSignal).addBranch());
-  const auto killed = resetDurable(reason);
-  co_await impl->provider.getTimer().timeoutAfter(timeout, kj::joinPromises(exits.releaseAsArray()));
-  co_return killed;
-}
 
 void ProcessPool::setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings) {
   KJ_IF_SOME(endpoint, channel) {
-    KJ_REQUIRE(bool(endpoint.opened) != bool(endpoint.spawned) && endpoint.ended && endpoint.drain,
-        "a durable process needs one channel receiver");
+    KJ_REQUIRE(bool(endpoint.spawned) && endpoint.ended && endpoint.drain,
+        "a durable process needs a registered writer receiver");
   }
   impl->durableChannel = kj::mv(channel);
   impl->durableLog = settings;

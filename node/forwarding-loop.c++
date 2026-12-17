@@ -1,4 +1,5 @@
 #include "asset-layer.h"
+#include "catalog/resident-assets.h"
 #include "forwarding-loop.h"
 #include "log-cleaning.h"
 #include <iostream>
@@ -3081,14 +3082,15 @@ public:
       bool preparesNative, NativeExecutionOwner& native, kj::Timer& timer, kj::TaskSet& background,
       const kj::HttpHeaderTable& errorHeaders, PeerSessionPool* peerSessions,
       std::atomic<uint64_t>* peerSent, std::atomic<uint64_t>* peerReceived,
-      AcceptingWebSocketReports& socketReports, AssetLayer* assets, kj::ForkedPromise<void> assetCutoff)
+      AcceptingWebSocketReports& socketReports, AssetLayer* assets, kj::ForkedPromise<void> assetCutoff,
+      const catalog::ResidentAssets* residentAssets)
       : gateway(kj::mv(gateway)), factory(factory), mailbox(std::move(mailbox)),
         sockets(std::move(sockets)), memory(std::move(memory)),
         owner(factory.capnpToKj(this->gateway.controlRequest().send().getHttp())),
         draining(draining), refusals(refusals), loopHeader(loopHeader), loopId(kj::str(loop)),
         preparesNative(preparesNative), native(native), timer(timer), background(background),
         errorHeaders(errorHeaders), peerSessions(peerSessions), peerSent(peerSent), peerReceived(peerReceived),
-        socketReports(socketReports), assets(assets), assetCutoff(kj::mv(assetCutoff)) {
+        socketReports(socketReports), assets(assets), assetCutoff(kj::mv(assetCutoff)), residentAssets(residentAssets) {
     if (routing) reader.emplace(*routing);
   }
 
@@ -3139,10 +3141,24 @@ public:
       co_return co_await refuse(descriptors);
     }
     auto& controlWait = selected->http->wait;
-    if (assets != nullptr && selected->mayServeAssets && controlWait.startAsset()) {
+    std::optional<catalog::ResidentAssets::Selection> resident;
+    std::string path;
+    if (residentAssets && !draining.load(std::memory_order_acquire)) {
+      std::string authority = "localhost";
+      KJ_IF_SOME(value, headers.get(kj::HttpHeaderId::HOST)) { authority = value.cStr(); }
+      path = requestPath(url);
+      resident = residentAssets->select(catalog::runtimeHostname(std::move(authority)), path,
+          (timer.now() - kj::origin<kj::TimePoint>()) / kj::MILLISECONDS);
+      // A Worker route needs full CONTROL preparation. Leave its counters
+      // and its selection untouched until then.
+      if (resident && !resident->reader->answers(*resident->version, path,
+          AssetLayer::requestHeader(headers, "sec-fetch-mode") == "navigate")) resident.reset();
+    }
+    if (assets != nullptr && (selected->mayServeAssets || resident) && controlWait.startAsset()) {
       const auto deadline = assets->deadline();
-      auto result = co_await assets->serve(*selected->selection.version, AssetLayer::Source::INGRESS, method,
-          selected->path, headers, traced, deadline)
+      auto layer = assets->withReader(resident ? resident->reader.get() : nullptr);
+      auto result = co_await layer.serve(resident ? *resident->version : *selected->selection.version,
+          AssetLayer::Source::INGRESS, method, resident ? path : selected->path, headers, traced, deadline)
           .then([](bool served) { return std::optional(served); })
           .exclusiveJoin(assetCutoff.addBranch().then([] { return std::optional<bool>(); }));
       if (!result) {
@@ -3159,6 +3175,7 @@ public:
         co_return;
       }
       if (*result) co_return;
+      KJ_REQUIRE(!resident, "resident asset route changed after selection");
       controlWait.handoffAsset();
       if (controlWait.overBudget()) co_return co_await refuse(true);
       selected->assetRouteDeadline = deadline;
@@ -3352,6 +3369,7 @@ private:
   AcceptingWebSocketReports& socketReports;
   AssetLayer* assets;
   kj::ForkedPromise<void> assetCutoff;
+  const catalog::ResidentAssets* residentAssets;
 };
 
 struct LoopPeerRuntime {
@@ -3739,7 +3757,8 @@ public:
         ForwardingService service(kj::mv(selectedGateway), factory,
             routing, mailbox, sockets, memory, draining, refusals, loopHeader, id,
             preparesNative, native, timer, background, *headers,
-            peerSessions.get(), &peerSent, &peerReceived, socketReports, assetLayer, assetCutoff.promise.fork());
+            peerSessions.get(), &peerSent, &peerReceived, socketReports, assetLayer, assetCutoff.promise.fork(),
+            assetConfig ? assetConfig->resident : nullptr);
         kj::HttpServer server(timer, *headers, service,
             {.errorHandler = service, .callbacks = service, .cancelHttpOnClientDisconnect = true});
 

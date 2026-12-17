@@ -66,6 +66,20 @@ public:
 
   const VersionPin& loaderPin() const { return loader; }
 
+  // ASSETS echoes the calling invocation's loader descriptor. Its lease
+  // must pin the stored package belonging to that same admitted source.
+  std::optional<VersionPin> assetPin(const VersionPin& caller, const VersionPins& pins) const {
+    auto stored = pins.find(loader.workerId);
+    if (caller != loader || stored == pins.end() || stored->second != bound().pin) return {};
+    return stored->second;
+  }
+
+  // A self export uses this Worker's loader identity. A stored service pin
+  // still needs a declared edge, even if it names this Worker.
+  bool matchesLoopbackPin(const VersionPin& requested) const {
+    return requested == loader && requested != bound().pin;
+  }
+
   const VersionDefinition& version() const { return closure->definition(loader.workerId); }
 
   // Keep the policy closure separate. It cannot supply a service pin

@@ -13,19 +13,18 @@ namespace {
 // the only write boundary this old-term adapter exposes.
 class RetainedPut final: public UploadStore {
 public:
-  RetainedPut(UploadStore& store, OwnerRestart::Holder& holder, const TermRecord& old,
-      const Handover::Stream& target, std::function<bool()> live, const OwnerRestart::Work& work)
-      : store(store), holder(holder), old(old), target(target), live(std::move(live)), work(work) {}
+  RetainedPut(UploadStore& store, const RetainedPublisher& publisher,
+      const Handover::Stream& target, std::function<bool()> live)
+      : store(store), publisher(publisher), target(target), live(std::move(live)) {}
 
   kj::Promise<CreateResult> createSmallLog(FileKey file, std::string bytes) override {
     check(file);
     CreateResult result;
-    co_await holder.dispatch(old, OwnerRestart::Holder::Operation::UPLOAD,
-        [&](TermRecord verified) -> kj::Promise<void> {
-      KJ_REQUIRE(verified == old && live());
+    co_await publisher.send([&]() -> kj::Promise<void> {
+      KJ_REQUIRE(live());
       result = co_await store.createSmallLog(file, std::move(bytes));
     });
-    if (result.created && work.afterPut) co_await work.afterPut(file);
+    if (result.created && publisher.afterPut) co_await publisher.afterPut(file);
     co_return result;
   }
   kj::Promise<std::optional<ListedObject>> probe(FileKey file) override {
@@ -57,24 +56,23 @@ private:
         file.file.end <= target.through, "outside retained root");
   }
   UploadStore& store;
-  OwnerRestart::Holder& holder;
-  const TermRecord& old;
+  const RetainedPublisher& publisher;
   const Handover::Stream& target;
   std::function<bool()> live;
-  const OwnerRestart::Work& work;
 };
 
 }  // namespace
 
-kj::Promise<void> OwnerRestart::publishRoot(Handover::Stream stream,
+kj::Promise<void> RetainedPublisher::publishRoot(Handover::Stream stream,
     const OwnerInventory::Retained& retained, bool onlyTerm) {
   auto& db = stream.database;
   auto term = stream.term;
   KJ_REQUIRE(!db.number && db.object.namespaceId == old.shard.namespaceId &&
       shardOf(db.object.objectId, grant.record.shards) == old.shard.number &&
       term == (Term{WRITE_GENERATION, old.number}) && stream.through, "wrong root at handover");
+  auto epoch = grant.node->peers.ticket(grant.local);
   auto live = [&] {
-    return leaseValid() && !claim.revocations->isNamespaceDeleted(old.shard.namespaceId);
+    return !epoch.expired() && grant.live() && !grant.node->revocations->isNamespaceDeleted(old.shard.namespaceId);
   };
   auto local = [&](OwnerAction action) {
     KJ_REQUIRE(live());
@@ -91,27 +89,28 @@ kj::Promise<void> OwnerRestart::publishRoot(Handover::Stream stream,
     co_return reply->prior;
   };
   auto formatBody = state::formatOnlyBody(grant.node->peers.bucket().format);
-  auto hints = makeHintStore(grant.objects, formatBody, live, grant.record.shards, claim.revocations);
+  auto hints = makeHintStore(grant.objects, formatBody, live, grant.record.shards, grant.node->revocations);
   auto uploads = makeUploadStore(grant.objects, formatBody);
   auto hint = [&](AlarmHint value) -> kj::Promise<void> {
-    co_await holder->dispatch(old, Holder::Operation::UPLOAD, [&](TermRecord verified) {
-      KJ_REQUIRE(verified == old && live());
+    co_await send([&] {
+      KJ_REQUIRE(live());
       return hints->createOnce(value);
     });
   };
-  RetainedPut put(*uploads, *holder, old, stream, live, work);
-  RetainedOwner recovery{*budget, put, work.policy, local, capture, hint, live};
-  co_await recovery.recover(stream, retained, *frozen);
+  RetainedPut put(*uploads, *this, stream, live);
+  RetainedOwner recovery{*budget, put, policy, local, capture, hint, live};
+  co_await recovery.recover(stream, retained, frozen);
   if (onlyTerm) grant.node->pendingSizes.erase(databasePrefix(db));
 }
 
-kj::Promise<void> OwnerRestart::publishRoots() {
-  // Startup debt identifies work, never evidence of completion. The
-  // holder independently verifies every row after this pass.
+kj::Promise<void> RetainedPublisher::publishRoots(const OwnerInventory& inventory) {
+  KJ_REQUIRE(bool(send) && grant.live() && grant.node->revocations && old.shard == grant.shard &&
+      old.owner.nodeId == grant.local.nodeId && old.owner.nodeEpoch && old.owner.nodeEpoch <= grant.local.nodeEpoch &&
+      frozen.shardCount == grant.record.shards, "unrelated retained publisher");
+  // The debt identifies work. Completion requires independent proof.
   struct Debt { const OwnerInventory::Retained* retained = nullptr; bool elsewhere = false; };
   std::map<std::string, Debt> roots;
-  auto inventory = grant.retainedOwners();
-  for (auto& record: inventory->streams) {
+  for (auto& record: inventory.streams) {
     auto& db = record.evidence.database;
     if (db.number || record.bytes.empty() || db.object.namespaceId != old.shard.namespaceId ||
         shardOf(db.object.objectId, grant.record.shards) != old.shard.number) continue;
@@ -125,7 +124,7 @@ kj::Promise<void> OwnerRestart::publishRoots() {
   }
   if (roots.empty()) co_return;
   for (size_t offset = 0;;) {
-    auto page = co_await frozen->page(old, offset);
+    auto page = co_await frozen.page(old, offset);
     KJ_REQUIRE(page.has_value() && offset <= page->total && page->streams.size() <= page->total - offset &&
         (!page->streams.empty() || !page->total), "unavailable owner roster");
     for (auto& stream: page->streams) {

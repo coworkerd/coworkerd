@@ -4,7 +4,9 @@ import { once } from 'node:events';
 import { closeSync, openSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { chmod, copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { get } from 'node:http';
 import { dirname, join } from 'node:path';
+import { text } from 'node:stream/consumers';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -24,6 +26,18 @@ export async function request(base, path, { method = 'GET', token, body, timeout
   });
   const text = await response.text();
   return { status: response.status, text };
+}
+
+// Reach the published IPv4 port using a single-label authority. A numeric
+// Host can need a fresh hostname-claim lookup during a storage outage.
+export function getDefaultHost(base, path, signal) {
+  return new Promise((resolve, reject) => {
+    get(new URL(path, base), { headers: { host: 'localhost' }, signal }, response => {
+      text(response).then(body => resolve({
+        status: response.statusCode, text: body, retryAfter: response.headers['retry-after'],
+      }), reject);
+    }).on('error', reject);
+  });
 }
 
 export function assertStatus(response, status, description) {
@@ -55,6 +69,13 @@ export async function eventually(description, probe, { timeout = 30000, interval
     await delay(interval);
   } while (performance.now() < deadline);
   throw new Error(`${description} within ${timeout} ms: ${lastError.message}`, { cause: lastError });
+}
+
+// A published position identifies the write even with --no-wait.
+// Use waitForChange for confirmation by this fixture's exact members.
+export function deploymentPosition(report) {
+  const position = /^  (?:confirmed by \d+ nodes?|published) \(writer ([0-9a-f]{16}), sequence ([1-9][0-9]*)\)/m.exec(report);
+  if (position) return { writer: position[1], sequence: position[2] };
 }
 
 export class Cluster {
@@ -144,7 +165,7 @@ export class Cluster {
       ...(this.nodes.length > 1 ? ['--profile', 'cluster'] : []),
       '-f', join(this.productRoot, 'docker/docker-compose.yml'),
       ...(this.launcherSandbox ? ['-f', join(this.productRoot, 'docker/docker-compose.sandbox.yml')] : []),
-      ...(this.composeOverlay ? ['-f', this.composeOverlay] : []),
+      ...[this.composeOverlay].flat().filter(Boolean).flatMap(file => ['-f', file]),
       '-f', this.override, ...args,
     ];
   }
@@ -240,11 +261,9 @@ export class Cluster {
       await mkdir(this.recoveryRelayGate, { mode: 0o755 });
       overrides['recovery-relay'] = {
         image: 'node:22-trixie', command: ['node', '/relay.mjs'], networks: ['backend'],
-        depends_on: { secrets: { condition: 'service_completed_successfully' } },
         volumes: [
           { type: 'bind', source: join(root, 'tests/cluster/recovery-relay.mjs'), target: '/relay.mjs', read_only: true },
           { type: 'bind', source: this.recoveryRelayGate, target: '/gates', read_only: true },
-          { type: 'volume', source: 'secrets', target: '/store-secrets', read_only: true, volume: { subpath: 'apiserver' } },
         ],
       };
     }
@@ -439,13 +458,6 @@ export class Cluster {
     return names.split('\n').filter(name => /^cow-ingress-\d+$/.test(name)).length;
   }
 
-  async releaseShardForRecoveryTest(namespaceId, { nodeId, nodeEpoch, shard, epoch }) {
-    assert.ok(this.recoveryRelayGate);
-    assert.match(namespaceId, /^[a-f0-9]{64}$/);
-    await this.compose(['exec', '-T', 'recovery-relay', 'node', '/relay.mjs', '--release',
-      namespaceId, nodeId, String(nodeEpoch), String(shard), String(epoch)]);
-  }
-
   async tenant(name, quotas) {
     await this.api('/v1/tenants', { method: 'POST', body: { name, quotas } });
     const path = `/v1/tenants/${name}`;
@@ -456,14 +468,26 @@ export class Cluster {
     return tenant;
   }
 
+  // Ask about the acknowledged writer position, including for a cold
+  // tenant. A partial membership listing cannot confirm every fixture node.
+  async waitForChange(tenantPath, change, options) {
+    const { writer, sequence } = change ?? {};
+    assert.match(writer, /^[0-9a-f]{16}$/, 'expected the publication writer');
+    assert.match(sequence, /^[1-9][0-9]{0,19}$/, 'expected the publication sequence');
+    assert.ok(BigInt(sequence) <= 18446744073709551615n, 'publication sequence out of range');
+    const path = `${tenantPath}/deployment?writer=${writer}&sequence=${sequence}`;
+    await eventually(`every fixture node confirmed ${path}`, async () => {
+      const result = await this.api(path);
+      assert.equal(result.complete, true);
+      assert.equal(result.unconfirmed, 0);
+      assert.equal(result.confirmed, this.nodes.length);
+      assert.deepEqual(result.confirmedNodes.toSorted(), this.nodes.toSorted());
+    }, options);
+  }
+
   async grantPrivateNetwork(tenant) {
-    await this.api(tenant.path, { method: 'PATCH', body: { egress: { privateNetwork: true } } });
-    const revision = BigInt((await this.api('/v1/status')).storage.tenantsRevision);
-    await eventually('every node observed the fixture private-network grant', async () => {
-      for (const node of this.nodes) {
-        assert.ok(BigInt((await this.state(node)).storage.appliedTenantsRevision) >= revision);
-      }
-    });
+    const { change } = await this.api(tenant.path, { method: 'PATCH', body: { egress: { privateNetwork: true } } });
+    await this.waitForChange(tenant.path, change);
   }
 
   async deploy(tenant, name, source, { version = 'v1', wrangler = {}, activate = true, files = {} } = {}) {
@@ -485,7 +509,9 @@ export class Cluster {
     ]);
     const args = ['deploy', '--version', version];
     if (!activate) args.push('--no-activate');
-    console.log(await this.runCowctl(args, { cwd, token: tenant.token }));
+    const report = await this.runCowctl(args, { cwd, token: tenant.token });
+    console.log(report);
+    return deploymentPosition(report);
   }
 
   runCowctl(args, options = {}) {

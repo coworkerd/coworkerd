@@ -175,6 +175,9 @@ int main(int argc, char** argv) {
   const Database root{{ns, object}, 0}, facet{{ns, object}, 26};
   const auto prefix = "do/" + ns + "/";
   const auto base = prefix + "shards/17/";
+  check(parseShardPrefix(base) == shard && !parseShardPrefix(base + "owner") &&
+      !parseShardPrefix(prefix + "shards/017/") && !parseShardPrefix(prefix + "shards/17") &&
+      !parseShardPrefix(prefix + "objects/17/"), "shard listing group");
   const auto epoch = base + "epochs/00000000000000af";
   roundTrip(EpochKey{shard, 175, EpochKey::TERM}, epoch);
   roundTrip(EpochKey{shard, 175, EpochKey::START}, epoch + ".start");

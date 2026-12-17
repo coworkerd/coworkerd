@@ -16,6 +16,12 @@ struct WriterRoute {
   bool operator==(const WriterRoute&) const = default;
 };
 
+// Only an ordered CLOSE of a root with no proposals permits a new
+// installation on a served stream. The selecting task owns this proof.
+struct IdleClose {
+  std::shared_ptr<const ReplayResult> image;
+};
+
 // After process exit, the one skipped reply can settle its original
 // ticket without opening the files. Other uncertain writes stay charged.
 kj::Promise<void> settleWriterExit(OwnerWrites&, WriteCheck skipped, std::function<bool()> exclusive);
@@ -27,12 +33,33 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(ProcessWriters);
   // The child reports state for an attached root. The registered
   // opening supplies the tenant and both epochs to the control loop.
+  // A single operation captured by the verified parent. False returns
+  // a definitely unused hold. True waits for every permanent mark.
+  using FinishClear = std::function<kj::Promise<void>(bool)>;
   struct Reports {
     std::function<void(uint64_t)> alarm;
     std::function<void(std::string_view)> reset;
     // Only after actual exit and the last captured command. A started
     // socket write has an unknown outcome even on a transport error.
     std::function<void(WriteCheck)> skippedGrant;
+    // The selected parent, never the child, supplies the durable identity.
+    std::function<kj::Promise<void>(uint32_t local, std::string name)> openFacet;
+    std::function<void()> beginMaintenance;
+    std::function<kj::Promise<void>(std::string)> deleteFacet;
+    std::function<kj::Promise<FinishClear>()> beginClear;
+    // Child I/O measurements only. Neither report establishes a recoverable position.
+    std::function<void(uint64_t elapsedNs)> opened;
+    std::function<void(uint64_t elapsedNs, uint64_t walBytes)> checkpointed;
+    // Count confirmed commits when LOG prepares success. Socket delivery can still fail.
+    std::function<void(uint64_t commits, double elapsedMs)> confirmed;
+    std::function<void()> confirmationFailed;
+    // A shipped batch exceeded the bytes reserved for this open.
+    std::function<void()> recordLimitRefused;
+    // The local gate decides this before any grant leaves LOG.
+    std::function<void()> quotaRefused;
+    // An idle CLOSE can race an already reserved root dispatch. Only
+    // its owner can authorize another verification of the same image.
+    std::function<kj::Promise<std::optional<NodeImage>>(std::weak_ptr<const IdleClose>)> reopen;
   };
   void registerWriter(WriterRoute route, NodeImage image, OwnerWrites& writes,
       SizeHistory& history, ObjectSize& sizes, OwnerLog& owner,
@@ -46,11 +73,24 @@ public:
   kj::Promise<std::string> receive(std::string body, uint64_t deadlineMs);
   kj::Promise<void> run(kj::AsyncIoStream& socket, std::function<uint64_t()> deadline);
   bool failed() const;
+  std::optional<uint32_t> cutForTest();
   bool available(const WriterRoute&) const;
+  // An actor reset or an accepted socket park starts retirement. Only the
+  // ordered CLOSE can end it.
+  kj::Maybe<kj::Promise<void>> pendingClose(const WriterRoute&, uint64_t parkedOpen);
+  // Release only the exact binding whose ordered MSG_CLOSED reached
+  // the end of its delivery lane. Other opens stay on the channel.
+  bool detachClosed(const WriterRoute&);
+  // Only a fenced owner can retire a timed-out binding. The caller
+  // still has to settle its ledger and publish the unconfirmed tail.
+  kj::Promise<void> retire(WriterRoute);
+  kj::Promise<void> detachFacet(WriterRoute);
   bool unconfirmed(const WriterRoute&) const;
   bool attached(const WriterRoute&, uint64_t openId) const;
   // Ask just this root to close. A broken channel needs process exit.
-  bool close(const WriterRoute&);
+  // The code update notice can follow an ordinary close request on
+  // the same open when its version drain deadline expires.
+  bool close(const WriterRoute&, bool codeUpdated = false);
   bool ready() const { return negotiated && !stopped; }
   void disconnect() noexcept;
   // Rotation refuses new selections and asks attached roots to close.
@@ -66,6 +106,7 @@ public:
 private:
   struct Slot;
   struct Channel;
+  kj::Promise<std::optional<NodeImage>> reopenIdle(Slot& slot, uint64_t binding);
   Channel* running = nullptr;
   uint32_t pid;
   uint64_t generation;

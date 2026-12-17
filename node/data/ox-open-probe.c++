@@ -176,7 +176,9 @@ void run() {
     if (paired) {
       link.emplace(io, partner->takeSocket(), expected, *record);
       outbound = std::make_shared<OwnerDelivery>(db, *record, expected, OwnerDelivery::Hooks{
-        [&](const std::string& name) { return link->resolve(name); },
+        [&](const std::string& name) -> kj::Promise<std::optional<PeerIdentity>> {
+          co_return link->resolve(name);
+        },
         [&](bool) { return delivery.openAndLeased(*record); },
         [&](std::shared_ptr<const OwnerTransfer> job) -> kj::Promise<TransferReply> {
           auto reply = co_await link->transfer(job, [&] { return delivery.openAndLeased(*record); })

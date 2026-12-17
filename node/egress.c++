@@ -354,13 +354,12 @@ struct EgressService::Impl {
   Impl(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
       const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
       std::function<std::optional<EgressSource>(const std::string&)> source,
-      std::function<EgressCharge(const EgressInvocation&)> charge,
+      std::function<EgressRoute(const EgressInvocation&)> route,
       std::function<void(const std::string&, uint64_t)> metered,
-      std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets,
-      std::function<EgressRoute(const EgressInvocation&)> route)
+      std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
       : config(config), serverId(std::move(serverId)), network(network), timer(timer), headerTable(headerTable),
-        clusterEndpoints(std::move(clusterEndpoints)), source(std::move(source)), charge(std::move(charge)),
-        metered(std::move(metered)), memory(std::move(memory)), sockets(std::move(sockets)), route(std::move(route)) {
+        clusterEndpoints(std::move(clusterEndpoints)), source(std::move(source)), route(std::move(route)),
+        metered(std::move(metered)), memory(std::move(memory)), sockets(std::move(sockets)) {
     for (const auto& text : config.clusterAddresses) {
       // An address or CIDR here is denied as written; a name is resolved at every refresh.
       if (auto value = parseRange(text)) staticCluster.ranges.push_back(*value);
@@ -806,7 +805,7 @@ struct EgressService::Impl {
       ++totalRequests;
       co_return co_await refuse(response, ex, nullptr, "EGRESS_DENIED", "mode-off", 403);
     }
-    auto plan = route ? route(invocation) : EgressRoute{};
+    auto plan = route(invocation);
     if (plan.operation) ex.tenant = plan.operation->source.tenant;
     auto& ledger = tenantCounts[ex.tenant];
     if (!ledger) ledger = std::make_shared<Counts>();
@@ -842,7 +841,8 @@ struct EgressService::Impl {
       if (!memoryCredit->isAcquired())
         co_return co_await refuse(response, ex, &counts, "EGRESS_FAILED", "node egress memory", 502);
     }
-    const auto charged = charge(invocation);
+    const auto charged = plan.charge(invocation);
+    plan.charge = {};
     switch (charged.result) {
       case EgressDebit::charged: break;
       case EgressDebit::unknownSource:
@@ -1131,11 +1131,10 @@ struct EgressService::Impl {
   const kj::HttpHeaderTable& headerTable;
   std::function<std::vector<std::string>()> clusterEndpoints;
   std::function<std::optional<EgressSource>(const std::string&)> source;
-  std::function<EgressCharge(const EgressInvocation&)> charge;
+  std::function<EgressRoute(const EgressInvocation&)> route;
   std::function<void(const std::string&, uint64_t)> metered;
   std::shared_ptr<NativeExecutionByteBudget> memory;
   std::shared_ptr<InvocationSocketBudget> sockets;
-  std::function<EgressRoute(const EgressInvocation&)> route;
   std::vector<kj::TlsCertificate> certificates;
   kj::Own<kj::TlsContext> tls;
   RandomBytes entropy;
@@ -1160,12 +1159,11 @@ struct EgressService::Impl {
 EgressService::EgressService(const EgressConfig& config, std::string serverId, kj::Network& network, kj::Timer& timer,
     const kj::HttpHeaderTable& headerTable, std::function<std::vector<std::string>()> clusterEndpoints,
     std::function<std::optional<EgressSource>(const std::string&)> source,
-    std::function<EgressCharge(const EgressInvocation&)> charge,
+    std::function<EgressRoute(const EgressInvocation&)> route,
     std::function<void(const std::string& tenant, uint64_t bytes)> metered,
-    std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets,
-      std::function<EgressRoute(const EgressInvocation&)> route)
+    std::shared_ptr<NativeExecutionByteBudget> memory, std::shared_ptr<InvocationSocketBudget> sockets)
     : impl(kj::heap<Impl>(config, std::move(serverId), network, timer, headerTable, std::move(clusterEndpoints), std::move(source),
-          std::move(charge), std::move(metered), std::move(memory), std::move(sockets), std::move(route))) {}
+          std::move(route), std::move(metered), std::move(memory), std::move(sockets))) {}
 EgressService::~EgressService() noexcept(false) {}
 
 kj::Promise<void> EgressService::request(kj::HttpMethod method, kj::StringPtr url, const kj::HttpHeaders& headers,

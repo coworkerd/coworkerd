@@ -180,7 +180,6 @@ public:
   // is killed -- what it runs ends with it, the facets of every object among it -- and a new one starts at once, empty.
   // Not a failure of the process: no backoff, no culprit. Returns how many generations were killed.
   uint32_t resetDurable(const std::string& reason);
-  kj::Promise<uint32_t> resetDurableAndWait(const std::string& reason, kj::Duration timeout);
   // The drain's close of the durable processes alone (as closeAll() closes every process), before the node lets its
   // shards go: no durable generation starts from then on. Resolves with the record once they exited. The log may still
   // read what they wrote last: its stop comes after that and has a limit, so nothing here waits for the log.
@@ -188,8 +187,6 @@ public:
   // The Durable Object log channel (node/durable-log.h): a durable process inherits one end of a socket under
   // descriptor 9 and ships its objects' WAL frames over it. The settings the processes read come from the same block.
   struct DurableChannel {
-    // A generation was started, and this is the node's end of its socket.
-    std::function<void(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd)> opened = {};
     // The generation has exited. Resolves when the log has handled everything that it wrote; only then is the exit
     // told to anybody who waits for it.
     std::function<kj::Promise<void>(const std::string& processId)> ended;
@@ -213,15 +210,11 @@ public:
       }
     };
 
-    // The selected receiver fixes this generation's readiness header.
-    // A child never chooses its own receiver by advertising a version.
+    // The readiness header is fixed when the registered receiver gets
+    // the descriptor and pid. The child cannot select another receiver.
     kj::StringPtr launch(const std::string& id, uint64_t generation, uint32_t pid, kj::OwnFd socket) const {
-      if (spawned) {
-        spawned(id, generation, pid, kj::mv(socket));
-        return "3";
-      }
-      opened(id, generation, kj::mv(socket));
-      return "1";
+      spawned(id, generation, pid, kj::mv(socket));
+      return "3";
     }
   };
   void setDurableChannel(kj::Maybe<DurableChannel> channel, const DurableLogConfig& settings);

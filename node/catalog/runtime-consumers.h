@@ -20,7 +20,13 @@ namespace coworkerd::catalog {
 // The accepting loop, direct ingress and assets share the prepared request.
 // The hostname check precedes even cached selection. Only nullopt delegates
 // to the catalog, which expects the original authority and path.
-std::string runtimeHostname(std::string authority);
+inline std::string runtimeHostname(std::string authority) {
+  const auto colon = authority.find(':');
+  if (colon != std::string::npos && colon + 1 < authority.size() &&
+      authority.find_first_not_of("0123456789", colon + 1) == std::string::npos)
+    authority.resize(colon);
+  return requestHost(authority);
+}
 struct RuntimeRoute {
   Tenant source;
   std::string worker;
@@ -138,6 +144,17 @@ public:
   std::vector<RuntimeTicket> deleted(const std::string& id, std::span<const std::string> callers);
   void evict(const std::string& id);
   RuntimeTicket current(const std::string& id) const;
+  // Synchronous node status on CONTROL. RuntimeRevision has verified each
+  // active definition. No cold reads or retired request snapshots here.
+  template <typename Visit>
+  void visitActiveWorkers(Visit visit) const {
+    for (const auto& [id, ticket]: loaded) {
+      for (const auto& [name, worker]: ticket->revision->view()->manifest.workers) {
+        if (worker.active) visit(workerFullId(id, name), worker.active->limits);
+      }
+    }
+  }
+
   Revision retain(const Tenant&) const;
   RuntimeExecution bind(const RuntimeRequest&, WorkerLimits node, const OpenSecret&,
       const state::ReadContent& read = {}) const;

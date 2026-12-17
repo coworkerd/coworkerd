@@ -303,6 +303,7 @@ private:
   std::shared_ptr<State> st;
 
   friend class VoluntaryDepartureStore;
+  friend class ShardWaitTracker;
   friend kj::Promise<Retirement> retireVoluntaryNode(
       RetirementStore&, VoluntaryDepartureStore&, Retirement);
 };
@@ -386,6 +387,8 @@ struct ShardRequestDecision {
 class ShardWaitTracker {
 public:
   ShardWaitTracker(std::string localNodeId, VoluntaryDepartureStore&, uint64_t localEpoch);
+  // Share the admission decision already recovered for this node at startup.
+  ShardWaitTracker(const VoluntaryDepartureController&, uint64_t localEpoch);
   // Fence synchronously at local lease expiry. A higher registration
   // starts with no authority, preserving verified bucket observations.
   void expireLocalEpoch(uint64_t epoch);

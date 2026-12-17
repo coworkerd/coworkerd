@@ -62,9 +62,9 @@ struct Hint {
   std::string nodeId;
   bool released = false;
 };
-std::string hintJson(const ShardEpoch& record, bool released) {
-  return "{\"epoch\":" + quote(std::to_string(record.epoch)) + ",\"nodeId\":" + quote(record.nodeId) + ",\"nodeEpoch\":" +
-      quote(std::to_string(record.nodeEpoch)) + ",\"released\":" + (released ? "true" : "false") + ",\"writtenAtUnixMs\":" +
+std::string hintJson(uint64_t epoch, const data::Member& owner, bool released) {
+  return "{\"epoch\":" + quote(std::to_string(epoch)) + ",\"nodeId\":" + quote(owner.nodeId) + ",\"nodeEpoch\":" +
+      quote(std::to_string(owner.nodeEpoch)) + ",\"released\":" + (released ? "true" : "false") + ",\"writtenAtUnixMs\":" +
       std::to_string(realClockUnixMs()) + "}";
 }
 std::optional<Hint> parseShardHint(const std::string& bytes) {
@@ -113,7 +113,7 @@ std::string shardReleasedKey(const std::string& namespaceId, uint32_t shard, uin
   return shardEpochKey(namespaceId, shard, epoch) + ".released";
 }
 std::string shardOwnerKey(const std::string& namespaceId, uint32_t shard) {
-  return "do/" + namespaceId + "/shards/" + std::to_string(shard) + "/owner";
+  return data::key(data::OwnerHint{{namespaceId, shard}});
 }
 
 std::string shardEpochJson(const ShardEpoch& record) {
@@ -508,7 +508,7 @@ kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespa
         // A hint that names another owner than the epoch does: the epoch is the truth, and the hint is written again.
         if (hint->nodeId != record->nodeId || hint->nodeEpoch != record->nodeEpoch) {
           ++hintsRepaired;
-          writeHint(namespaceId, shard, *record, hint->released);
+          writeHint({namespaceId, shard}, record->epoch, {record->nodeId, record->nodeEpoch}, hint->released);
         }
         latest.record = std::move(record);
         latest.released = hint->released;
@@ -544,7 +544,7 @@ kj::Promise<DurableShards::Latest> DurableShards::readLatest(std::string namespa
   // The hint follows what the listing found when it was missing, unreadable or named another epoch.
   if (repairHint && (!hint || hint->epoch != newest || hint->nodeId != record->nodeId || hint->released != latest.released)) {
     if (viaHint) ++hintsRepaired;
-    writeHint(namespaceId, shard, *record, latest.released);
+    writeHint({namespaceId, shard}, record->epoch, {record->nodeId, record->nodeEpoch}, latest.released);
   }
   latest.record = std::move(record);
   // The recovery reader uses the original GET's store timestamp and applies
@@ -731,7 +731,7 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
              << ",\"attempts\":" << attempt << ",\"answerReadBack\":" << (created.readBack ? "true" : "false")
              << ",\"elapsedMs\":" << elapsed;
       log("acquired", namespaceId, shard, fields.str());
-      writeHint(namespaceId, shard, record, false);
+      writeHint({namespaceId, shard}, record.epoch, {record.nodeId, record.nodeEpoch}, false);
       if (shardTaken) shardTaken(namespaceId, shard, record.epoch, reason);
       ShardRoute route;
       route.kind = ShardRoute::Kind::LOCAL;
@@ -757,7 +757,7 @@ kj::Promise<ShardRoute> DurableShards::acquireNow(std::string namespaceId, uint3
       std::to_string(MAX_ACQUIRE_ATTEMPTS) + ")");
 }
 
-void DurableShards::writeHint(const std::string& namespaceId, uint32_t shard, const ShardEpoch& record, bool released) {
+void DurableShards::writeHint(const data::Shard& shard, uint64_t epoch, const data::Member& owner, bool released) {
   if (!store) return;
   tasks.add([](DurableShards& self, std::string key, std::string bytes) -> kj::Promise<void> {
     try {
@@ -767,7 +767,7 @@ void DurableShards::writeHint(const std::string& namespaceId, uint32_t shard, co
       ++self.hintFailures;
       std::cerr << "[do-shard] hint write failed node=" << self.settings.nodeId << " error=" << error.getDescription().cStr() << std::endl;
     }
-  }(*this, shardOwnerKey(namespaceId, shard), hintJson(record, released)));
+  }(*this, data::key(data::OwnerHint{shard}), hintJson(epoch, owner, released)));
 }
 
 void DurableShards::confirmed(const std::string& namespaceId, uint32_t shard, uint64_t epoch) {
@@ -892,9 +892,21 @@ kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMo
     co_return result;
   }
   if (routes) {
-    // No 0.6 release marker proves a term handover. Only a settled
-    // departure can publish a release for a registered owner.
-    result.shards = result.failed = static_cast<uint32_t>(held.size());
+    result.shards = static_cast<uint32_t>(held.size());
+    auto remaining = deadlineMonotonicMs - monotonicTimeMs();
+    if (remaining > 0) {
+      try {
+        co_await timer.timeoutAfter(int64_t(remaining * 1000) * kj::MICROSECONDS,
+            routes->maintain(deadlineMonotonicMs, result));
+      } catch (const kj::Exception& e) {
+        KJ_LOG(WARNING, "registered shard departure incomplete", e);
+      }
+    }
+    result.failed = result.shards - result.written;
+    releases += result.written;
+    releaseFailures += result.failed;
+    dropAll("maintenance");
+    result.elapsedMs = monotonicMs(timer) - started;
     result.atUnixMs = realClockUnixMs();
     lastRelease = result.json();
     co_return result;
@@ -911,9 +923,8 @@ kj::Promise<DurableShards::Released> DurableShards::releaseAll(double deadlineMo
           ",\"shard\":" + std::to_string(key.second) + ",\"epoch\":" + quote(std::to_string(entry.epoch)) + ",\"nodeId\":" +
           quote(self.settings.nodeId) + ",\"nodeEpoch\":" + quote(std::to_string(entry.nodeEpoch)) + ",\"releasedAtUnixMs\":" +
           std::to_string(at) + ",\"reason\":\"drain\"}");
-      ShardEpoch record;
-      record.epoch = entry.epoch; record.nodeId = self.settings.nodeId; record.nodeEpoch = entry.nodeEpoch;
-      co_await self.store->put(shardOwnerKey(key.first, key.second), hintJson(record, true));
+      co_await self.store->put(shardOwnerKey(key.first, key.second),
+          hintJson(entry.epoch, {self.settings.nodeId, entry.nodeEpoch}, true));
       ++self.hintsWritten;
     } catch (const kj::Exception& exception) {
       ok = false;

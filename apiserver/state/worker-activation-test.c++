@@ -87,7 +87,7 @@ void conflict(kj::WaitScope& wait) {
 
 void failures(kj::WaitScope& wait) {
   for (std::string fault: {"disabled", "foreign", "corrupt", "missing", "refused", "fence",
-      "changed", "withdrawn", "unconfirmed", "contended", "before-trial"}) {
+      "changed", "withdrawn", "contended", "before-trial"}) {
     Session s(wait);
     auto& o = s.o;
     if (fault == "before-trial") o.afterPut = [&](auto name) {
@@ -105,7 +105,6 @@ void failures(kj::WaitScope& wait) {
       if (fault == "fence") o.writerAllowed = false;
       if (fault == "changed") o.data[key(Marker::BUCKET)] = encodeBucket(newBucket(integration::FORMAT));
       if (fault == "withdrawn") o.data.erase(key(s.script.key));
-      if (fault == "unconfirmed") o.failHint = 2;
       if (fault == "contended") {
         check(s.trials <= 9, "exceeded deployment retry limit");
         auto newer = base;
@@ -118,10 +117,6 @@ void failures(kj::WaitScope& wait) {
     auto error = failed(wait, kj::mv(result));
     if (fault == "contended") {
       check(isWriteConflict(error) && s.trials == 9 && o.revision(10).workers.empty(), "ignored repeated winners");
-    } else if (fault == "unconfirmed") {
-      auto attempt = tenantWriteAttempt(error);
-      check(attempt && attempt->revision == 2 && s.trials == 1 && !o.data.contains(key(ManifestKey{"a", 3})),
-          "retried ambiguous publication");
     } else {
       check(!o.data.contains(key(ManifestKey{"a", 2})), "refused activation flipped a pointer");
       if (fault == "disabled" || fault == "foreign" || fault == "corrupt" || fault == "missing")
@@ -131,13 +126,67 @@ void failures(kj::WaitScope& wait) {
     }
   }
 }
+
+void rejectedManifest(kj::WaitScope& wait) {
+  Session s(wait);
+  auto before = s.o.data;
+  s.o.events.clear();
+  auto error = failed(wait, s.api.publish("a", [&](const Manifest& base) -> std::optional<Revision> {
+    auto draft = s.plan(base);
+    KJ_FAIL_REQUIRE("reject candidate manifest", draft.manifest.tenantId.c_str());
+  }));
+  check(std::string_view(error.getDescription().cStr()).find("reject candidate manifest") != std::string_view::npos,
+      "expected rejection by the edit");
+  check(s.o.data == before && !s.o.count("write " + key(ManifestKey{"a", 2})),
+      "rejected candidate reached storage");
+}
+
+void manifestWriteOutcomes(kj::WaitScope& wait) {
+  Session s(wait);
+  auto& o = s.o;
+  const auto proposal = s.plan(o.revision(1));
+  auto submit = [&] {
+    return s.api.activate("a", "site", true, [&](const Manifest& base) {
+      Revision edit{base};
+      edit.manifest.workers = proposal.manifest.workers;
+      edit.content = proposal.content;
+      return edit;
+    }, [&](const Manifest& base, const Manifest& edit) {
+      ++s.trials;
+      check(base == o.revision(base.revision) && edit.workers == proposal.manifest.workers,
+          "trial did not see the requested version");
+      return kj::READY_NOW;
+    });
+  };
+  o.failHint = 2;
+  auto error = failed(wait, submit());
+  auto attempt = tenantWriteAttempt(error);
+  check(attempt && attempt->revision == 2 && s.trials == 1 && !o.data.contains(key(ManifestKey{"a", 3})),
+      "retried ambiguous publication");
+  o.failHint = 0;
+  auto saved = o.revision(2);
+  auto retried = submit().wait(wait);
+  check(retried.change && retried.manifest == saved && saved.workers == proposal.manifest.workers &&
+      o.count("write " + key(ManifestKey{"a", 2})) == 1 && !o.data.contains(key(ManifestKey{"a", 3})),
+      "resubmission must announce the saved version without creating another revision");
+  auto entry = decodeChange(o.data.at(key(*retried.change)));
+  check(entry && entry->revisions == Cursor{{"a", 2}}, "receipt did not identify the saved revision");
+}
 }  // namespace
 
-int main() try {
+int main(int argc, char** argv) try {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
-  conflict(wait);
-  failures(wait);
+  if (argc == 1) {
+    conflict(wait);
+    failures(wait);
+  } else if (argc == 2 && std::string_view(argv[1]) == "rejected-manifest") {
+    rejectedManifest(wait);
+  } else if (argc == 2 && std::string_view(argv[1]) == "manifest-write-outcomes") {
+    manifestWriteOutcomes(wait);
+  } else {
+    return 2;
+  }
   return 0;
 } catch (const kj::Exception& e) {
   std::cerr << e.getDescription().cStr() << '\n';

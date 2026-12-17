@@ -4,7 +4,7 @@ namespace coworkerd::data {
 
 OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim claim, NodeFinish transport,
     state::NodeDirectory& directory, state::NodeRegistration current,
-    const VoluntaryDepartureController& admission, TermRecord old, TermRecord proposal, Work work,
+    const VoluntaryDepartureController& admission, TermRecord old, std::optional<TermRecord> proposal, Work work,
     PartnerPolicy policy)
     : grant(grant), members(members), claim(std::move(claim)), transport(std::move(transport)),
       directory(directory), current(std::move(current)), admission(admission), old(std::move(old)),
@@ -16,10 +16,13 @@ OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim c
   KJ_REQUIRE(prior.shard == grant.shard && prior.owner.nodeId == grant.local.nodeId &&
       prior.owner.nodeEpoch && prior.owner.nodeEpoch < grant.local.nodeEpoch &&
       prior.number && prior.number < UINT64_MAX && prior.partners.empty() && !prior.confirmations &&
-      next.shard == grant.shard && next.owner == grant.local && next.number == prior.number + 1 &&
-      next.previousTerm == prior.number && next.previousOwner == prior.owner &&
-      this->current.nodeId == next.owner.nodeId && this->current.epoch == next.owner.nodeEpoch &&
-      this->current.instance == next.instance, "unrelated owner return");
+      this->current.nodeId == grant.local.nodeId && this->current.epoch == grant.local.nodeEpoch,
+      "unrelated owner return");
+  if (next) {
+    KJ_REQUIRE(next->shard == grant.shard && next->owner == grant.local && next->number == prior.number + 1 &&
+        next->previousTerm == prior.number && next->previousOwner == prior.owner &&
+        this->current.instance == next->instance, "unrelated restart proposal");
+  }
   KJ_REQUIRE(bool(this->work.stop) && this->work.settle &&
       bool(this->work.hints) == bool(this->work.upload) &&
       this->claim.fenced && this->claim.revocations == grant.node->revocations, "incomplete owner return");
@@ -69,7 +72,14 @@ kj::Promise<void> OwnerRestart::uploadAll(TermRecord term) {
   co_await holder->uploadAll(old, [this](TermRecord record) -> kj::Promise<void> {
     KJ_REQUIRE(record == old, "different owner at upload");
     if (work.upload) co_await work.upload(*holder, *frozen, std::move(record));
-    co_await publishRoots();
+    RetainedPublisher publisher{grant, old, *frozen, work.policy, [this](auto send) {
+      return holder->dispatch(old, Holder::Operation::UPLOAD,
+          [this, send = std::move(send)](TermRecord verified) {
+        KJ_REQUIRE(verified == old && leaseValid(), "different holder at publication");
+        return send();
+      });
+    }, work.afterPut};
+    co_await publisher.publishRoots(*grant.retainedOwners());
   });
 }
 
@@ -103,13 +113,13 @@ kj::Promise<void> OwnerRestart::releasePrevious(Release release) {
 }
 
 kj::Promise<Takeover> OwnerRestart::acquire() {
-  KJ_REQUIRE(proven && leaseValid() && admission.mayOpenOrOwnShard(),
+  KJ_REQUIRE(proven && proposal.has_value() && leaseValid() && admission.mayOpenOrOwnShard(),
       "no authenticated sole-holder return");
   auto guarded = claim;
   guarded.fenced = [this](const TermRecord& next) {
     return next != proposal || !leaseValid() || !admission.mayOpenOrOwnShard() || claim.fenced(next);
   };
-  co_return co_await grant.attempt(members, std::move(guarded), transport, proposal, old.number, policy);
+  co_return co_await grant.attempt(members, std::move(guarded), transport, *proposal, old.number, policy);
 }
 
 kj::Promise<std::optional<Takeover>> OwnerRestart::run() {
@@ -131,10 +141,10 @@ kj::Promise<std::optional<Takeover>> OwnerRestart::run() {
   }
   auto action = co_await recoverSoleHolder(*this, old);
   if (action == ReturnAction::RELEASED) co_return std::nullopt;
-  KJ_REQUIRE(action == ReturnAction::REOPEN && !releasing, "unresolved previous release");
+  KJ_REQUIRE(action == ReturnAction::REOPEN && proposal.has_value() && !releasing, "unresolved previous release");
   ProtectedReturn<Store> gate{directory, current, store, [this] { return leaseValid(); }, admission};
   std::optional<Takeover> result;
-  co_await gate.propose(proposal, [&](TermRecord next) -> kj::Promise<void> {
+  co_await gate.propose(*proposal, [&](TermRecord next) -> kj::Promise<void> {
     KJ_REQUIRE(next == proposal);
     proven = true;
     result = co_await acquire();

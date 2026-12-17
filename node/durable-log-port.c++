@@ -2,8 +2,10 @@
 
 #include "event-loop.h"
 #include "data/node-sessions.h"
+#include "data/journal-entry.h"
 #include "data/local-partner.h"
 #include "data/writer-host.h"
+#include "data/data-state.h"
 #include "event-loop-trace.h"
 #include "memory-observation.h"
 #include "support.h"
@@ -14,6 +16,9 @@
 namespace coworkerd {
 
 using LogSide = DurableLogPort::LogSide;
+
+// The two row sets own their shard names, term numbers and missing ids.
+template <> inline constexpr bool crossesLoops<data::DataState> = plainStruct<data::DataState>;
 
 // ---- The log's side ----
 
@@ -26,7 +31,7 @@ public:
   kj::Maybe<v1::rpc::PeerServer::Client> dataService(
       std::shared_ptr<const data::PeerRegistrations::View> view, std::weak_ptr<const uint8_t> socket,
       std::function<void()> ping) override {
-    if (!side.dataBound) return kj::none;
+    if (!side.dataBound || !side.dataSessions || !side.dataStart.current()) return kj::none;
     return side.inbound(std::move(view), std::move(socket), std::move(ping));
   }
 
@@ -73,8 +78,8 @@ LogSide::LogSide(Start start, Shared& shared, kj::AsyncIoContext& io)
           start.settings.instance, start.settings.peerTimeoutMs, start.peers.capabilities, start.peers.sockets}, log,
           *peerControl, io) : kj::Own<DurableLogPeers>()),
       log(std::move(start.settings), start.store, io.provider->getNetwork(), timer, *io.lowLevelProvider,
-          std::move(start.table.members), asking(start)),
-      seeds(log, timer), commands(*this), end(*this, shared.toLog, timer, *this) {
+          std::move(start.table.members), asking()),
+      commands(*this), end(*this, shared.toLog, timer, *this) {
   if (peers) peers->membersChanging(std::move(start.table.registrations));
   auto& toControl = *shared.toControl;
   log.setLease(std::move(start.lease), [&toControl](uint64_t epoch) {
@@ -122,23 +127,11 @@ kj::Promise<void> LogSide::countTurns() {
   }
 }
 
-DurableLog::Hooks LogSide::asking(const Start& start) {
+DurableLog::Hooks LogSide::asking() {
   DurableLog::Hooks hooks;
-  if (start.peers.auth) {
-    hooks.openStream = [this](std::string node, uint64_t ownerEpoch, uint64_t firstSeq) {
-      return peers->openStream(std::move(node), ownerEpoch, firstSeq);
-    };
-    hooks.connectTail = [this](DurableTailTarget target, DurableTailRound round) {
-      return peers->connectTail(std::move(target), round);
-    };
-  }
-  if (start.closesObjects) {
-    hooks.closeObjects = [this](std::string reason) {
-      return end.ask<void>(shared.toControl, [](DurableLogPort& port, std::string reason) {
-        return port.hooks.closeObjects(std::move(reason));
-      }, std::move(reason));
-    };
-  }
+  hooks.cutWriterForTest = [this](const std::string& channel) {
+    return writers ? writers->cutForTest(channel) : std::nullopt;
+  };
   hooks.line = [&shared = shared](std::string line) {
     shared.lines.line(std::move(line));
     shared.linesAdded.raise();
@@ -176,6 +169,7 @@ void LogSide::bindSessions(data::SessionStart start) {
     dataSessions = peers->dataSessions(start, [this](data::SessionEvent update) {
       shared.toControl->send([](DurableLogPort& port, data::SessionEvent update) {
         port.dataControl->peers.receive(std::move(update));
+        port.refreshDataPeers();
       }, std::move(update));
     });
   }
@@ -215,26 +209,25 @@ kj::Promise<void> LogSide::start(uint64_t nodeEpoch, std::optional<data::Session
   if (peers) peers->serve(*shared.peerInbox);
 }
 
-kj::Promise<void> LogSide::stop(double sealUntilMs) {
+kj::Promise<void> LogSide::stop() {
   // A second stop waits for the first one.
   KJ_IF_SOME(running, stopping) return running.addBranch();
-  auto& stop = stopping.emplace([](LogSide& side, double sealUntilMs) -> kj::Promise<void> {
+  auto& stop = stopping.emplace([](LogSide& side) -> kj::Promise<void> {
     if (side.ending != 0) {
       auto ended = kj::newPromiseAndFulfiller<void>();
       side.allEnded = kj::mv(ended.fulfiller);
       co_await ended.promise;
     }
-    co_await side.log.stop(sealUntilMs);
-  }(*this, sealUntilMs).fork());
+    co_await side.log.stop();
+  }(*this).fork());
   return stop.addBranch();
 }
 
-kj::Promise<void> LogSide::processEnded(const std::string& processId, bool registered) {
+kj::Promise<void> LogSide::processEnded(const std::string& processId) {
   ++ending;
-  auto work = (registered ? writerHost().reaped(processId) : log.processEnded(processId)).attach(kj::defer([this]() {
+  auto work = writerHost().reaped(processId).attach(kj::defer([this]() {
     if (--ending == 0) KJ_IF_SOME(waiting, allEnded) waiting->fulfill();
   }));
-  if (!registered) return work;
   // The caller may go away before the final records finish.
   auto running = work.fork();
   commands.add(running.addBranch());
@@ -292,10 +285,10 @@ void DurableLogPort::runLog(Shared& shared, Start start) {
 // ---- The control loop's side ----
 
 DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreConfig& store, kj::Timer& timer,
-    const MemberTable& members, std::shared_ptr<NodeLease> lease, DurableLog::Hooks hooksParam, PeerSessions peers)
+    const MemberTable& members, std::shared_ptr<NodeLease> lease, PeerSessions peers)
     : nodeId(settings.nodeId), config(settings.config), logEnabled(DurableLog::enabled(settings, store)),
-      dataLease(lease), timer(timer),
-      hooks(std::move(hooksParam)), peerSessions(std::move(peers)), heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
+      dataLease(lease), timer(timer), peerSessions(std::move(peers)),
+      heartbeatSettled(shared.toLog, [](LogSide& side) { side.log.leaseSettled(); }),
       table(shared.toLog, [](LogSide& side, data::PeerTable&& next) {
         if (side.peers) side.peers->membersChanging(std::move(next.registrations));
         side.log.setMembers(std::move(next.members));
@@ -303,8 +296,7 @@ DurableLogPort::DurableLogPort(DurableLog::Settings settings, const ObjectStoreC
       catalog(shared.toLog, [](LogSide& side, DurableLog::Catalog&& applied) { side.log.setCatalog(std::move(applied)); }),
       end(*this, shared.toControl, timer, *this), watching(watchTurns().eagerlyEvaluate(nullptr)),
       thread([&shared = shared, start = Start{std::move(settings), store,
-          {members, registrations.update(members)}, std::move(lease),
-          bool(hooks.closeObjects), peerSessions}]() mutable {
+          {members, registrations.update(members)}, std::move(lease), peerSessions}]() mutable {
         runLog(shared, std::move(start));
       }) {
   if (peerSessions.auth) peerSigning.emplace(*peerSessions.auth, peerHeaders);
@@ -422,9 +414,9 @@ kj::Promise<void> DurableLogPort::start(uint64_t nodeEpoch, std::shared_ptr<Peer
   }
 }
 
-kj::Promise<bool> DurableLogPort::stop(double sealUntilMs) {
-  const auto limit = std::max(0.0, sealUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
-  return end.ask<void>(shared.toLog, [](LogSide& side, double sealUntilMs) { return side.stop(sealUntilMs); }, sealUntilMs)
+kj::Promise<bool> DurableLogPort::stop(double drainUntilMs) {
+  const auto limit = std::max(0.0, drainUntilMs - monotonicTimeMs()) + FLUSH_LIMIT_MS;
+  return end.ask<void>(shared.toLog, [](LogSide& side) { return side.stop(); })
       .then([this]() {
         if (dataControl) dataControl->rotate(0);
         return true;
@@ -478,51 +470,37 @@ kj::Promise<Answer> DurableLogPort::askAboutObject(Func func, Args... args) {
   return end.ask<Answer>(shared.toLog, func, std::move(args)...).exclusiveJoin(standsStill.addBranch().then(kj::cp(refused)));
 }
 
-kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
-    bool background, bool waitForRebuild) {
-  if (writerChannels) return data::checkRoot(dataControl, object, nodeEpoch, false);
-  return askAboutObject<DurableLog::ObjectReady>([](LogSide& side, DurableLog::ObjectIdentity object,
-      uint64_t nodeEpoch, bool background, bool waitForRebuild) -> kj::Promise<DurableLog::ObjectReady> {
-    if (!side.log.registeredAt(nodeEpoch)) return askedTooLate();
-    return side.log.openObject(std::move(object), false, background, waitForRebuild);
-  }, std::move(object), nodeEpoch, background, waitForRebuild);
+kj::Promise<DurableLog::ObjectReady> DurableLogPort::openObject(DurableLog::ObjectIdentity object, uint64_t nodeEpoch) {
+  if (!writerChannels || !dataControl)
+    return DurableLog::ObjectReady{false, 503, "STORAGE_UNAVAILABLE", "the data service is unavailable"};
+  return data::checkRoot(dataControl, std::move(object), nodeEpoch, false);
 }
 
 kj::Promise<void> DurableLogPort::waitForAlarmRebuild(DurableLog::ObjectIdentity object) {
-  if (writerChannels) return data::waitForRoot(*dataControl, object);
-  return end.ask<void>(shared.toLog, [](LogSide& side, DurableLog::ObjectIdentity object) {
-    return side.log.waitForAlarmRebuild(object);
-  }, std::move(object));
+  KJ_REQUIRE(writerChannels && bool(dataControl), "the data service is unavailable");
+  return data::waitForRoot(*dataControl, object);
 }
 
-kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(DurableLog::ObjectIdentity object,
-    uint64_t nodeEpoch, std::string processId, uint64_t generation, std::string definition) {
-  if (writerChannels)
-    return reserveRegistered(std::move(object), nodeEpoch, std::move(processId), generation, std::move(definition));
-  return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t nodeEpoch,
-      std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
-    if (!side.log.registeredAt(nodeEpoch)) return {askedTooLate(), {}};
-    auto reserved = side.log.reserveObject(object, processId, generation, definition);
-    ObjectReservation answer{std::move(static_cast<DurableLog::ObjectReady&>(reserved)), {}};
-    if (!answer.ready) return answer;
-    answer.hold = ObjectHold(LoopHandle<LogSide, bool>(side.shared.toLog, [](LogSide& side, uint64_t number, bool left) {
-      auto hold = side.objectHolds.extract(number);
-      if (!hold.empty() && left) hold.mapped().sent();
-    }, ++side.lastObjectHold, false));
-    side.objectHolds.emplace(side.lastObjectHold, kj::mv(reserved.hold));
-    return answer;
-  }, std::move(object), nodeEpoch, std::move(processId), generation, std::move(definition));
-}
-
-kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveRegistered(
+kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveObject(
     DurableLog::ObjectIdentity object, uint64_t epoch, std::string processId,
     uint64_t generation, std::string definition) {
   auto ask = [&] {
     return askAboutObject<ObjectReservation>([](LogSide& side, DurableLog::ObjectIdentity object, uint64_t epoch,
-        std::string processId, uint64_t generation, std::string definition) -> ObjectReservation {
-      if (!side.log.holdsDataEpoch(epoch)) return {askedTooLate(), {}};
-      return side.reserveWriter(object, processId, generation, std::move(definition));
-    }, object, epoch, processId, generation, definition);
+        std::string processId, uint64_t generation, std::string definition, bool bound) -> kj::Promise<ObjectReservation> {
+      if (!bound) co_return ObjectReservation{{false, 503, "STORAGE_UNAVAILABLE", "the data service is unavailable"}, {}};
+      if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
+      // A reset can reach LOG before SQLite releases the old binding. Do
+      // not dispatch another SELECT into that slot or retire a shared child.
+      KJ_IF_SOME(closing, side.writerHost().pendingClose(object, processId, generation)) {
+        try {
+          co_await kj::mv(closing);
+        } catch (const kj::Exception&) {
+          co_return ObjectReservation{{false, 503, "DO_UNAVAILABLE", "the previous writer has not closed"}, {}};
+        }
+        if (!side.log.holdsDataEpoch(epoch)) co_return ObjectReservation{askedTooLate(), {}};
+      }
+      co_return side.reserveWriter(object, processId, generation, std::move(definition));
+    }, object, epoch, processId, generation, definition, writerChannels);
   };
   auto answer = co_await ask();
   if (answer.needsRoot) {
@@ -531,7 +509,7 @@ kj::Promise<DurableLogPort::ObjectReservation> DurableLogPort::reserveRegistered
     answer = co_await ask();
   }
   if (answer.ready) {
-    auto current = data::checkRoot(dataControl, object, epoch, true);
+    auto current = co_await data::checkRoot(dataControl, object, epoch, true);
     if (!current.ready) co_return ObjectReservation{std::move(current), {}};
   }
   co_return kj::mv(answer);
@@ -541,11 +519,10 @@ kj::Own<void> DurableLogPort::holdConnection(DurableLog::ObjectIdentity object, 
   auto held = kj::heap<LoopHandle<LogSide>>(shared.toLog,
       [](LogSide& side, uint64_t number) { side.connectionHolds.erase(number); }, ++lastConnectionHold);
   shared.toLog->send([](LogSide& side, uint64_t number, DurableLog::ObjectIdentity object, std::string processId,
-      uint64_t generation, bool registered) {
-    auto hold = registered ? side.writerHost().holdConnection(object, processId, generation)
-                           : side.log.holdConnection(object, processId, generation);
+      uint64_t generation) {
+    auto hold = side.writerHost().holdConnection(object, processId, generation);
     if (hold.get()) side.connectionHolds.emplace(number, kj::mv(hold));
-  }, held->number(), std::move(object), std::move(processId), generation, writerChannels);
+  }, held->number(), std::move(object), std::move(processId), generation);
   return held;
 }
 
@@ -561,48 +538,27 @@ void DurableLogPort::objectFailed(std::string namespaceId, std::string objectId,
 kj::Promise<std::optional<DurableLog::SocketOpenAuthority>> DurableLogPort::authorizeSocketOpen(
     DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId) {
   return end.ask<std::optional<DurableLog::SocketOpenAuthority>>(shared.toLog,
-      [](LogSide& side, DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId, bool registered) {
-    if (registered) return side.writerHost().authorizeSocketOpen(object, generation, openId);
-    return side.log.authorizeSocketOpen(object, generation, openId);
-  }, std::move(object), generation, openId, writerChannels);
+      [](LogSide& side, DurableLog::ObjectIdentity object, uint64_t generation, uint64_t openId) {
+    return side.writerHost().authorizeSocketOpen(object, generation, openId);
+  }, std::move(object), generation, openId);
 }
 
 kj::Promise<std::vector<std::string>> DurableLogPort::closeNamespaces(std::vector<std::string> namespaces) {
-  return end.ask<std::vector<std::string>>(shared.toLog, [](LogSide& side, std::vector<std::string> namespaces, bool registered) {
-    if (registered) return side.writerHost().closeNamespaces(namespaces);
-    return side.log.drainThreadedNamespaces(namespaces);
-  }, std::move(namespaces), writerChannels);
-}
-
-kj::Promise<std::string> DurableLogPort::startSeed(DatabaseSeedInput input, ShardRoute owner) {
-  return end.ask<std::string>(shared.toLog, [](LogSide& side, DatabaseSeedInput input, ShardRoute owner) {
-    return side.seeds.start(std::move(input), owner);
-  }, std::move(input), std::move(owner));
-}
-
-kj::Promise<std::string> DurableLogPort::seedProgress(std::string namespaceId) {
-  return end.ask<std::string>(shared.toLog, [](LogSide& side, std::string namespaceId) {
-    return side.seeds.progress(std::move(namespaceId));
-  }, std::move(namespaceId));
-}
-
-void DurableLogPort::channelOpened(const std::string& processId, uint64_t generation, kj::OwnFd nodeEnd) {
-  KJ_REQUIRE(!writerChannels, "writer receiver requires a registered pid");
-  shared.toLog->send([](LogSide& side, std::string processId, uint64_t generation, kj::OwnFd nodeEnd) {
-    side.log.openChannel(processId, generation, kj::mv(nodeEnd));
-  }, processId, generation, kj::mv(nodeEnd));
+  return end.ask<std::vector<std::string>>(shared.toLog, [](LogSide& side, std::vector<std::string> namespaces) {
+    return side.writerHost().closeNamespaces(namespaces);
+  }, std::move(namespaces));
 }
 
 kj::Promise<void> DurableLogPort::processEnded(const std::string& processId) {
-  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId, bool registered) {
-    return side.processEnded(processId, registered);
-  }, processId, writerChannels);
+  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
+    return side.processEnded(processId);
+  }, processId);
 }
 
 kj::Promise<void> DurableLogPort::drainChannel(const std::string& processId) {
-  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId, bool registered) {
-    return registered ? side.writerHost().rotate(processId) : side.log.drainChannel(processId);
-  }, processId, writerChannels);
+  return end.ask<void>(shared.toLog, [](LogSide& side, std::string processId) {
+    return side.writerHost().rotate(processId);
+  }, processId);
 }
 
 template <typename Func, typename... Args>
@@ -615,17 +571,34 @@ kj::Promise<std::string> DurableLogPort::askForState(Func func, Args... args) {
       .exclusiveJoin(timer.afterDelay(STATE_LIMIT_MS * kj::MILLISECONDS).then(kj::cp(noAnswer)));
 }
 
+uint64_t DurableLogPort::sqlWalFrameLimitBytes(const RootStorageRef&) const {
+  // The owner journal stores complete frames and its own header and digest.
+  // The WAL file header never enters that record.
+  const auto limit = DurableLog::recordLimitBytes(config);
+  const auto overhead = data::ownerRecordBytes(0);
+  KJ_REQUIRE(limit > overhead, "the owner record cannot fit a SQL WAL frame");
+  return limit - overhead;
+}
+
 kj::Promise<std::string> DurableLogPort::stateJson(std::string alarms) {
-  return askForState([](LogSide& side, std::string alarms) {
+  std::optional<data::DataState> state;
+  if (dataControl) state = dataControl->dataState();
+  return askForState([](LogSide& side, std::string alarms, std::optional<data::DataState> state) {
     eventLoopTrace::Span trace(eventLoopTrace::STATE_JSON);
-    auto section = side.log.json(alarms);
+    std::optional<data::DataAccounting> accounting;
+    auto pending = side.writers ? side.writers->unconfirmed(accounting.emplace()) : data::Pending{};
+    auto section = side.log.json(alarms, pending.count, pending.bytes);
     if (side.peers) {
       section.back() = ',';
       section += "\"peerSessions\":" + side.peers->json() + "}";
     }
+    if (state) {
+      section.back() = ',';
+      section += "\"data\":" + data::dataStateJson(state->open, state->waiting, accounting) + "}";
+    }
     trace.finish(section.size());
     return section;
-  }, std::move(alarms));
+  }, std::move(alarms), std::move(state));
 }
 
 kj::Promise<std::string> DurableLogPort::memoryJson(size_t reportedAlarms, size_t scheduledAlarms) {

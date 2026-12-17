@@ -76,12 +76,25 @@ try {
     // The profiled calls traverse hundreds of traced subrequests.
     'invocation-budgets': cluster => cases['invocation-budgets'](cluster, { timeout: 30000 }),
   }) };
+  // One run names every workload that fails. The profile and the archive still require all of them.
+  const failed = [];
   for (const [name, test] of Object.entries(workloads)) {
     controller.signal.throwIfAborted();
     const startUnixMs = Date.now();
-    await test(cluster);
+    try {
+      await test(cluster);
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      failed.push(name);
+      console.log(`FAIL profile workload ${name}`);
+      console.log(error?.stack ?? String(error));
+      continue;
+    }
     windows.push({ name, startUnixMs, endUnixMs: Date.now() });
     console.log(`PASS profile workload ${name}`);
+  }
+  if (failed.length) {
+    throw new Error(`${failed.length} of ${Object.keys(workloads).length} profile workloads failed: ${failed.join(', ')}`);
   }
   for (const node of cluster.nodes) {
     const logs = await cluster.compose(['logs', '--no-color', '--no-log-prefix', node], { cleanup: true });

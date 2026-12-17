@@ -300,6 +300,10 @@ public:
   // Remain true while the same owner drains its open term under a live
   // lease. stopConfirming() separately fences client replies and sends.
   virtual bool openAndLeased(const TermRecord&) const = 0;
+  // The CONTROL fence can precede the drain command reaching LOG.
+  // It stops replies without invalidating the lease used for uploads.
+  virtual bool mayConfirm() const { return true; }
+  virtual void writesPending(bool) {}
   // Retain the preimage at through until checksum processing is complete.
   virtual std::string oldPage(uint64_t through, uint32_t page) = 0;
 };
@@ -319,6 +323,9 @@ public:
       const ltx::Checksums&, NodeUploadBudget&);
   ~OwnerLog();
   Pending pending() const;
+  // Numbered commits beyond the confirmed prefix, without unused admission
+  // tickets. A client timeout does not release the underlying charge.
+  Pending unconfirmed() const;
   // Cumulative recovery guarantee, including answers after the caller's
   // deadline. Read on LOG with the corresponding size history.
   uint64_t confirmedThrough(const Database&, Term) const;

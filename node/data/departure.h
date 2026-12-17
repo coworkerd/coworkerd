@@ -8,16 +8,25 @@
 #include <kj/debug.h>
 
 #include <functional>
+#include <map>
 #include <tuple>
 #include <utility>
 
 namespace coworkerd::data {
+
+// Recheck the applicable holder or departure authority at each actual PUT.
+using PublicationSend = std::function<kj::Promise<void>(std::function<kj::Promise<void>()>)>;
 
 // A local index, not a bucket listing. A shard can have more than one
 // term needing settlement. Resume strictly after the last completed term.
 struct OwnedPosition {
   Shard shard;
   uint64_t number;
+  auto operator<=>(const OwnedPosition& other) const {
+    return std::tie(shard.namespaceId, shard.number, number) <=>
+        std::tie(other.shard.namespaceId, other.shard.number, other.number);
+  }
+  bool operator==(const OwnedPosition& other) const { return (*this <=> other) == 0; }
 };
 struct OwnedPage {
   std::vector<TermRecord> terms;
@@ -25,6 +34,16 @@ struct OwnedPage {
 };
 
 struct DepartureTerms {
+  using Index = std::map<OwnedPosition, TermRecord>;
+  static OwnedPage read(const Index& terms, std::optional<OwnedPosition> after, size_t limit) {
+    KJ_REQUIRE(limit, "empty departure page limit");
+    OwnedPage page{{}, false};
+    auto next = after ? terms.upper_bound(*after) : terms.begin();
+    for (; next != terms.end() && page.terms.size() < limit; ++next) page.terms.push_back(next->second);
+    page.more = next != terms.end();
+    return page;
+  }
+
   // Stop confirmations and acquisitions synchronously. Settle or fence
   // outstanding acquisitions, OPENs and partner changes before paging.
   std::function<void()> stop;

@@ -8,8 +8,16 @@
 #include <span>
 #include <string>
 #include <tuple>
+#include <vector>
 
 namespace coworkerd::data {
+
+// CONTROL passes only values across the mailbox. LOG joins its own
+// sample against the exact shard and OPEN in these rows.
+struct DataState {
+  std::vector<OpenDataState> open;
+  std::vector<WaitingShard> waiting;
+};
 
 // LOG builds one value per sample. Supply each current or retained history
 // once, with the shard count from its namespace registration. No references

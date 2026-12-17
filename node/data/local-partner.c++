@@ -79,12 +79,26 @@ kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Looku
   if (failure) std::rethrow_exception(failure);
 }
 
+kj::Promise<void> LocalPartner::drainForDeparture(SessionStart start, Lookup lookup) {
+  KJ_REQUIRE(admissionClosed() && !draining && !scanning && checking.empty(), "partner inventory still in use");
+  draining = true;
+  KJ_DEFER(draining = false);
+  // A timer pass can skip a namespace whose reader is busy. Departure
+  // must hold the verified namespaces through the entire forced upload.
+  std::vector<kj::Own<void>> scopes;
+  co_await inventory(start, lookup, scopes);
+  KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch), "expired partner drain");
+  co_await partner.leavePermanently();
+  KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch) && admissionClosed(),
+      "lost partner departure proof");
+}
+
 kj::Promise<void> LocalPartner::tick(SessionStart start, Lookup lookup) {
   // A later timer can run the journal with the proofs already obtained
   // even if a different registration is still outstanding on CONTROL.
   std::vector<kj::Own<void>> scopes;
   std::exception_ptr failure;
-  if (!scanning && checking.size() < INVENTORY_PAGE) {
+  if (!draining && !scanning && checking.size() < INVENTORY_PAGE) {
     try {
       co_await inventory(start, lookup, scopes);
     } catch (...) {

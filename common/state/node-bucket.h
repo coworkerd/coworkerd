@@ -2,6 +2,7 @@
 
 #include "fresh-bucket.h"
 
+#include <atomic>
 #include <filesystem>
 
 namespace coworkerd::state::integration {
@@ -30,7 +31,9 @@ private:
   const Bucket proposed;
   const MemberFeatures local;
   const std::filesystem::path directory;
-  bool bound = false, fenced = false;
+  bool bound = false;
+  // Accepting loops check the same stop before admitting a resident asset.
+  std::atomic<bool> fenced = false;
 };
 
 }  // namespace coworkerd::state::integration

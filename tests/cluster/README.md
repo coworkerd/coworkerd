@@ -795,16 +795,16 @@ node tests/cluster/database-first-access.mjs "$kernel" loss 2000 | tee loss-2000
 
 The cold probe sends one `SELECT 1` to each of 200 untouched D1 databases serially, then sends
 200 queries at once to a second untouched set. It uses one node and sends SQL to the peer endpoint
-used by the control plane. The node reports the rebuild's tail-wait lap for each database and the
-probe records the change in waiting-recovery metadata requests during each window.
+used by the control plane. The node times root writer installation from preparation to process
+registration. The probe records the distribution and samples active and queued file jobs.
 
 The loss probe seeds one confirmed row in each database on one owner. Every database has its own
 namespace and shard. The probe selects namespaces that default placement assigns to the original node
 and then evenly to the two survivors. It sends `SIGKILL`, waits for both survivors to detect the
 lost owner, and issues all reads. The 1,000- and 2,000-database workloads start 100 clients every
 20 ms. The probe retries at 250 ms after unsuccessful responses. It checks every saved value and
-rebuild on its expected successor. The probe records additional rebuilds and the durable process
-generation and exit count at each end of the run, along with watchdog details, rebuild loop delay,
+root installation on its expected successor. The probe records additional installs and the durable process
+generation and exit count at each end of the run, along with watchdog details, installation times,
 and the durable log, shard, and membership clients' object-store counters. Read times start at the kill
 request. Percentiles use nearest rank. The loss probe requires zero extra rebuilds and zero durable process
 exits. At 2,000 databases it requires the first read within 40 seconds and the last within 100 seconds of
@@ -867,6 +867,17 @@ The file records when a log source was inaccessible. Compare its timestamps with
 On the hosted kernel archive job, download `cluster-failure-<arch>-<attempt>` from the workflow run to
 get those files and the cluster runner's combined output in `cluster.log`.
 
+When that job fails after the kernel itself was built, `kernel-unverified-<arch>-<attempt>` holds the
+two kernel binaries for local development. They passed the kernel's own tests and no product check, are
+kept for three days and are never published. Restore the executable bit after the download.
+
+The same binaries can run every cluster shard of a product commit before an archive exists. Dispatch
+`cluster-count.yml` from the default branch with `source_commit`, the `kernel_run` id of that failed kernel
+build and, when it was re-run, `kernel_attempt`. Each shard job ends with a `COUNT` line: how many of its
+cases passed, failed, ended the runner or did not run. When one case ends the runner before its totals, the
+cases it did not reach run one at a time. It is a count and gates nothing. The launcher cases fail there by
+design, because the syscall tables come only with a published archive.
+
 ## Cases
 
 | Case | Product behavior whose regression fails the case |
@@ -890,14 +901,14 @@ get those files and the cluster runner's combined output in `cluster.log`.
 | `tenant-log-delivery` | A stateless Worker's last `waitUntil()` log survives a delayed POST. An unanswered POST closes within the response drain limit, and a CPU abort releases another in-flight POST on the same process generation. |
 | `durable-peer-ack` | An HTTP reply and a JS RPC result wait while both replication peers hold positive append acknowledgements. After the acknowledgements are released, each write completes and reads back its value. A separate object serves reads during the hold. |
 | `durable-takeover` | After the owner is killed during concurrent writes, another live node must take ownership in a later epoch and recover every write for which the client received a complete success response. Writes without such a response may survive or be lost. The case detects premature acknowledgements that lead to lost writes in the run. It measures neither a recovery deadline nor survival after multiple node losses. |
-| `durable-slow-holder` | A TCP relay delays the previous holder's peer replies past the recovery deadline while the holder keeps its lease. The successor reports the waiting object and holder, then reads the confirmed value after the relay releases the replies. |
+| `durable-slow-holder` | After owner loss a TCP relay holds a live partner's finish replies. The successor reports one of two answers and the missing partner, refuses reads across a full membership loss window, then opens the same candidate and reads the confirmed value when replies resume. |
 | `durable-threaded-rotation-recovery` | HTTP and RPC replies on a threaded owner wait for peer acknowledgements while another home serves a read. Rotation waits for a gated write, and clean rotation, a cut WAL socket, and rotation of a stopped child must reopen confirmed data. A due alarm survives its owner's drain and fires on a successor. The restarted threaded node then confirms a write as a peer and recovers it in a later ownership epoch. |
 | `durable-threaded-database-alarm` | Two shard owners each clear a real alarm on `SqlDatabase`. After the owner's durable process rotates, the database still reads its saved SQL row, holds no alarm and receives no further dispatches for it. The test executable supplies the setup and observation requests. |
 | `durable-threaded-database-accounting` | Public SQL on two shard owners is attributed to the same database Worker in admitted executions, dispatch logs and native metering. A non-database platform object on the threaded owner uses the same tenant's platform Worker. |
 | `durable-threaded-takeover` | The owner-loss workload runs on three threaded nodes, with positive peer acknowledgements held at the moment of owner loss. Every fully acknowledged write must survive takeover. |
 | `durable-platform-definition` | A separate node executable installs fixture definitions for two tenants. Ordinary bindings reach the shard owner's build across two builds. Copy tokens show warm reuse within a tenant and isolation across tenants. A platform object runs an alarm, reopens after idle release, and recovers every acknowledged SQL write after owner loss. |
-| `durable-threaded-fence` | A paused old owner has positive acknowledgements withheld until a live node acquires a higher shard epoch. Releasing the acknowledgements before the confirmation deadline must never return success to that old owner's write. The next owner still reads the earlier confirmed value. |
-| `durable-threaded-alarm-fence` | A nonretrying abort clears its schedule, and a constructor exception consumes retries with backoff. When both peers hold confirmations through shard takeover, the old owner's alarm clear cannot succeed or suppress the recovered alarm. The successor stops dispatching a previously confirmed clear, and replacing an inherited schedule prevents it from firing at the old time. |
+| `durable-threaded-fence` | A paused old owner has positive acknowledgements withheld until a live node acquires a higher shard epoch. Releasing the acknowledgements before the confirmation deadline must never return success to that old owner's write. The old owner drops the fenced term. The successor reads the earlier confirmed value and the second write flushed by both partners. |
+| `durable-threaded-alarm-fence` | A nonretrying abort clears its schedule, and a constructor exception consumes retries with backoff. When both partners flush an alarm clear and hold their replies through takeover, the old owner cannot return success. The successor recovers both that clear and a previously confirmed clear. An untouched schedule on the same shard fires exactly once, and a rescheduled alarm does not fire at its old time. |
 | `durable-threaded-object-sqlite-heap` | A 1 MiB fixture rolls back synchronous and asynchronous SQL transactions, including a caught refusal followed by a KV write. A single refused write preserves the object for a later write. A rollback of earlier writes or pending alarm changes fails the response and preserves confirmed storage. The fixture checks two idle trims on an open ordinary WebSocket, then opens objects one at a time to measure 256 simultaneously open connections. It checks idle and close credits and confirmation for an object with a retained cursor. |
 | `durable-threaded-object-sqlite-process-memory` | A live ArrayBuffer consumes shared process headroom. A larger SQL allocation rolls back with a retryable `OVERLOADED` exception and the original connection still serves a read. |
 | `durable-threaded-migration` | An open stream stays on its original version until the drain expires. A request still waiting for headers receives `DO_CODE_UPDATED` with an uncertain result and its confirmed write occurs once. The old RPC capability and WebSockets close, including a parked facet socket whose startup options are discarded across the definition change. The renamed class keeps its namespace, ID and confirmed storage and handles an alarm due during the drain. Class deletion removes the namespace from admission. |

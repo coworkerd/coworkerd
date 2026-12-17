@@ -11,8 +11,12 @@ namespace coworkerd::data {
 // only after the term module returned OPEN and the namespace was pinned.
 class NodePartners {
 public:
-  static std::shared_ptr<NodePartners> bind(NodeGrant&, BucketMembers&, NodeClaim,
-      PartnerLinks&, LeavingIO&, std::function<void(const PartnerLinks::Refresh::Visit&)> streams);
+  static std::shared_ptr<NodePartners> bind(NodeGrant&, BucketMembers&, NodeClaim, PartnerLinks&);
+  static std::shared_ptr<NodePartners> bind(NodeGrant& grant, BucketMembers& members, NodeClaim claim,
+      PartnerLinks& links, LeavingIO& worker, std::function<void(const PartnerLinks::Refresh::Visit&)> streams) {
+    return bind(grant, members, std::move(claim), links, &worker, std::move(streams));
+  }
+  const TermRecord& winner() const;
   KJ_DISALLOW_COPY_AND_MOVE(NodePartners);
 
   // The same tracker reports every membership and connection decision
@@ -28,8 +32,10 @@ public:
   bool active() const;
 
 private:
+  static std::shared_ptr<NodePartners> bind(NodeGrant&, BucketMembers&, NodeClaim,
+      PartnerLinks&, LeavingIO*, std::function<void(const PartnerLinks::Refresh::Visit&)>);
   NodePartners(NodeGrant&, std::shared_ptr<OpenedShard>, BucketMembers&, NodeClaim,
-      PartnerLinks&, LeavingIO&, PartnerLinks::Refresh);
+      PartnerLinks&, LeavingIO*, PartnerLinks::Refresh);
   BucketTerms<ObjectStore, TermCodecs> store();
   void stepBack();
 
@@ -89,7 +95,7 @@ public:
       : shard(std::move(shard)), local(std::move(local)), hooks(std::move(hooks)) {
     const auto& h = this->hooks;
     KJ_REQUIRE(this->local.nodeEpoch && nodeIdName(this->local.nodeId) &&
-        h.current && h.fenced && h.lookup && h.take && h.report && h.wait && h.nonce && h.now && h.failed);
+        h.current && h.fenced && bool(h.lookup) == bool(h.take) && h.report && h.wait && h.nonce && h.now && h.failed);
   }
   KJ_DISALLOW_COPY_AND_MOVE(PartnerSchedule);
 
@@ -165,6 +171,9 @@ public:
           auto owner = *held;
           retry = co_await drive(owner, read).exclusiveJoin(deadlines());
         } else {
+          // A serving-only schedule leaves idle acquisition to the
+          // registered locator and foreground route service.
+          if (!hooks.lookup) break;
           retry = co_await idle().exclusiveJoin(deadlines());
         }
       } catch (const kj::Exception& error) {

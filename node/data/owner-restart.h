@@ -9,6 +9,22 @@
 
 namespace coworkerd::data {
 
+// The old journal is read independently of the process writer. Both
+// protected return and departure verify the frozen index after upload.
+struct RetainedPublisher {
+  NodeGrant& grant;
+  const TermRecord& old;
+  const Handover& frozen;
+  UploadPolicy policy;
+  PublicationSend send;
+  std::function<kj::Promise<void>(FileKey)> afterPut = {};
+
+  kj::Promise<void> publishRoots(const OwnerInventory&);
+
+private:
+  kj::Promise<void> publishRoot(Handover::Stream, const OwnerInventory::Retained&, bool onlyTerm);
+};
+
 // Keep the attempt on CONTROL across uncertain creates. The directory,
 // registration lease, departure controller and retained log stay with the
 // same process for the lifetime of the attempt.
@@ -37,7 +53,7 @@ public:
 
   OwnerRestart(NodeGrant&, BucketMembers&, NodeClaim, NodeFinish, state::NodeDirectory&,
       state::NodeRegistration, const VoluntaryDepartureController&, TermRecord old,
-      TermRecord proposal, Work, PartnerPolicy = {});
+      std::optional<TermRecord> proposal, Work, PartnerPolicy = {});
   KJ_DISALLOW_COPY_AND_MOVE(OwnerRestart);
 
   // A successful release to a successor yields no local acquisition.
@@ -51,7 +67,9 @@ private:
   state::NodeDirectory& directory;
   state::NodeRegistration current;
   const VoluntaryDepartureController& admission;
-  TermRecord old, proposal;
+  TermRecord old;
+  // No local proposal when the successor was already in the bucket.
+  std::optional<TermRecord> proposal;
   Work work;
   PartnerPolicy policy;
   std::weak_ptr<const Member> epoch;
@@ -70,8 +88,6 @@ private:
   kj::Promise<std::optional<TermRecord>> latest(Shard) override;
   kj::Promise<void> releasePrevious(Release) override;
   kj::Promise<Takeover> acquire();
-  kj::Promise<void> publishRoots();
-  kj::Promise<void> publishRoot(Handover::Stream, const OwnerInventory::Retained&, bool onlyTerm);
 
   // Only recoverSoleHolder receives this interface.
   kj::Promise<void> notify(Member, rpc::Stopping::Reader) override { KJ_UNREACHABLE; }

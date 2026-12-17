@@ -89,14 +89,14 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
 // Startup imports just the debt and terminal fences. A frozen handover
 // also needs journals for fully published streams, including evicted
 // databases. Walk the same files and validate the same suffix in both.
-enum class Scan { STARTUP, HANDOVER };
+enum class Scan { STARTUP, HANDOVER, DEPARTURE, RECLAIM };
 
 template <typename Select, typename Visit>
 void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit visit) {
   auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
   auto path = kj::Path({"owner-records"});
   if (!root->exists(path)) {
-    KJ_REQUIRE(mode == Scan::STARTUP, "missing owner index");
+    KJ_REQUIRE(mode == Scan::STARTUP || mode == Scan::RECLAIM, "missing owner index");
     return;
   }
   auto directory = root->openSubdir(path, kj::WriteMode::MODIFY);
@@ -144,7 +144,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
         auto entry = OwnerFiles(*directory, saved.database, saved.term, *shard).read(n);
         KJ_REQUIRE(entry.has_value(), "missing terminal admission");
         through = entry->number;
-        if (mode == Scan::STARTUP) {
+        if (mode == Scan::STARTUP || mode == Scan::RECLAIM) {
           RecoveryJournal journal(*directory, saved.database, saved.term);
           journal.preserveAdmission(through);
           saved = journal.read();
@@ -169,17 +169,18 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       KJ_REQUIRE(entry.has_value() && (!prior || *prior == entry->preChecksum),
           "broken local owner chain");
       retained.bytes.push_back(ownerRecordBytes(entry->payload.frames.size()));
-      if (mode == Scan::STARTUP) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
+      if (mode != Scan::HANDOVER) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
       prior = entry->postChecksum;
       through = n;
     }
     KJ_REQUIRE(through >= saved.exposed, "missing exposed owner tail");
     visit(*directory, std::move(retained), through);
+    if (mode == Scan::RECLAIM) group.trimThrough = through;
   }
 
-  // Only startup has exclusive access to all streams. Remove just
-  // the covered names still present and keep the journal for handover.
-  if (mode == Scan::STARTUP) {
+  // Startup trims covered records. Departure can also trim the selected
+  // namespace after persisting its terminal settlements.
+  if (mode == Scan::STARTUP || mode == Scan::RECLAIM) {
     bool removed = false;
     for (auto& [stem, group]: groups) {
       for (auto n: group.numbers) {
@@ -233,6 +234,30 @@ OwnerInventory OwnerInventory::load(const std::filesystem::path& stack, const Lo
   };
   scan(stack, Scan::STARTUP, [](const OwnerEvidence&) { return true; }, import);
   return result;
+}
+
+OwnerInventory OwnerInventory::departing(const std::filesystem::path& stack) {
+  OwnerInventory result;
+  scan(stack, Scan::DEPARTURE, [](const OwnerEvidence&) { return true; },
+      [&](const kj::Directory&, Retained stream, uint64_t) {
+    if (!stream.bytes.empty()) result.streams.push_back(std::move(stream));
+  });
+  return result;
+}
+
+void OwnerInventory::reclaimNamespace(const std::filesystem::path& stack, const std::string& id,
+    DeletionBasis basis) {
+  KJ_REQUIRE(basis == DeletionBasis::NAMESPACE || basis == DeletionBasis::REGISTRATION_GONE);
+  scan(stack, Scan::RECLAIM, [&](const OwnerEvidence& saved) {
+    return saved.database.object.namespaceId == id;
+  }, [&](const kj::Directory& directory, const Retained& stream, uint64_t through) {
+    auto& saved = stream.evidence;
+    if (!through || saved.settled) return;
+    KJ_REQUIRE(saved.registered, "missing original namespace registration");
+    RecoveryJournal journal(directory, saved.database, saved.term);
+    journal.settle(through, basis);
+    if (through > std::max(saved.exposed, saved.published)) journal.preserveAdmission(through);
+  });
 }
 
 FrozenOwnerIndex::FrozenOwnerIndex(const std::filesystem::path& stack, const OwnerIndexJob& job)

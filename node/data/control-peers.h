@@ -39,6 +39,8 @@ public:
   }
   KJ_DISALLOW_COPY_AND_MOVE(ControlPeers);
 
+  uint64_t epoch() const { return local ? local->nodeEpoch : 0; }
+
   bool ended(uint64_t epoch) {
     return local && epoch == local->nodeEpoch && rotate(0);
   }
@@ -129,6 +131,23 @@ public:
       if (slot.event.connected && slot.registration.current()) result.push_back(slot.event);
     }
     return result;
+  }
+
+  // Share the observations across serving shards. A vacancy needs a
+  // connection to candidates before a proposal can select any of them.
+  // Neither a connection nor this table supplies a vote or a term.
+  std::set<std::string> missing(const Member& owner, const MemberTable& view,
+      const std::set<std::string>& partners, size_t fewest) const {
+    KJ_REQUIRE(ready(owner));
+    std::set<std::string> available;
+    for (auto& [id, member]: view.members) {
+      if (id == member.id && id != owner.nodeId && member.durableProcesses && member.state == "active" &&
+          member.interNodeGeneration == INTER_NODE_GENERATION) available.insert(id);
+    }
+    if (fewest >= quorum(available.size() + 1).partners)
+      std::erase_if(available, [&](const auto& id) { return !partners.contains(id); });
+    for (auto& event: active(owner)) available.erase(event.remote.nodeId);
+    return available;
   }
 
   // On a table change revoke the old socket on CONTROL too. In

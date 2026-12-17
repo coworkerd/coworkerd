@@ -14,7 +14,8 @@ const categories = [
   ['store-transport', /object store request failed/i],
 ];
 const scopes = [
-  ['tenant-index', /cluster\/tenants(?:\/|\b)|tenant index/i],
+  ['tenant-id', /tenant-ids\//i],
+  ['publication', /cluster\/changes\//i],
   ['tenant-manifest', /tenants\/[^/ ]+\/manifest(?:\/|\b)|tenant manifest/i],
   ['worker-definition', /definitions\/|worker definition/i],
   ['code', /packages\/|modules\/|bundles\//i],

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -219,6 +220,10 @@ public:
   uint64_t databaseBytes(const Database&) const;
   uint64_t objectBytes(const Object&) const;
   uint64_t reservedObjectBytes(const Object&) const;
+  // One sample for the node's periodic usage report. Never republish
+  // other nodes' estimates or reservations that can still roll back.
+  struct TenantUsage { uint64_t localBytes, quotaBytes; };
+  std::map<std::string, TenantUsage> tenantUsage() const;
   uint64_t localTenantBytes(const std::string& tenant) const;
   uint64_t absorbedColdTenantBytes(const std::string& tenant) const;
   uint64_t absorbedColdNamespaceBytes(const std::string& namespaceId) const;

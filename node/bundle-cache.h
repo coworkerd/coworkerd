@@ -13,7 +13,7 @@ namespace coworkerd {
 class BundleCache final: private kj::TaskSet::ErrorHandler {
 public:
   BundleCache(ObjectStore& storage, BundleCacheConfig config, kj::Timer& timer,
-      std::string prefix = "bundles/");
+      const std::string& tenantId);
   kj::Promise<std::string> ensure(std::string hash, double remainingMs);
   kj::Promise<std::string> source(std::string hash);
   // The verified bytes of one object, fetched on first use. A cached copy that
@@ -26,7 +26,7 @@ public:
 private:
   struct Entry { uint64_t bytes; uint64_t used; };
   ObjectStore& storage;
-  std::string prefix;
+  const std::string prefix;
   BundleCacheConfig settings;
   kj::Timer& timer;
   std::map<std::string, Entry> index;

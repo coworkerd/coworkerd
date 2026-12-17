@@ -480,6 +480,10 @@ void continuous(kj::WaitScope& wait) {
 }
 
 struct Discovery {
+  kj::Promise<std::optional<Start>> start(Shard shard, uint64_t term) {
+    check(shard == old.shard && term == old.number, "unrelated locator start");
+    return std::optional{Start::OPEN};
+  }
   kj::Promise<bool> active(Shard) { return true; }
   kj::Promise<std::optional<TermRecord>> latest(Shard) { return std::optional{old}; }
   kj::Promise<std::optional<Release>> release(Shard, uint64_t) { return std::optional<Release>{}; }

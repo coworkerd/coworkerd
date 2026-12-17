@@ -769,7 +769,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   bool leased() const { return io.openAndLeased(record); }
-  bool active() const { return !draining && leased(); }
+  bool active() const { return !draining && leased() && io.mayConfirm(); }
 
   void notify(const std::string& name, Partner& peer, bool repeat = false) {
     if (!bucket || (!repeat && bucket <= peer.notified) || !leased()) return;
@@ -817,6 +817,7 @@ struct OwnerLog::State final : kj::TaskSet::ErrorHandler {
   }
 
   void updateHistory() {
+    if (confirmed == last()) io.writesPending(false);
     if (auto watch = observer.lock()) watch->update(confirmed);
   }
 
@@ -1010,6 +1011,20 @@ Pending OwnerLog::pending() const {
   return state->ledger->pending(state->io.monotonicMs());
 }
 
+Pending OwnerLog::unconfirmed() const {
+  const auto& s = *state;
+  Pending result{};
+  const auto now = s.io.monotonicMs();
+  // Confirmed records may still be awaiting upload. Their ledger
+  // charges have already been released, so stop at the confirmed prefix.
+  for (auto it = s.tail.rbegin(); it != s.tail.rend() && it->commit->number > s.confirmed; ++it) {
+    ++result.count;
+    result.bytes += it->charge->bytes;
+    result.oldestAgeMs = std::max(result.oldestAgeMs, now - it->charge->since);
+  }
+  return result;
+}
+
 void OwnerLog::stopConfirming() {
   auto& s = *state;
   if (s.draining) return;
@@ -1073,6 +1088,7 @@ kj::Promise<Confirmation> OwnerLog::append(Ticket ticket, CommitFrames frames, u
   for (auto [page, value] : delta.pages) cache[page - 1] = value;
   s.checksum = checksum;
   s.lastWriteMs = written;
+  if (n == s.confirmed + 1) s.io.writesPending(true);
 
   // From here on, a timeout means possibly written. A client retry must
   // be idempotent. Neither the local operation nor replication belongs to

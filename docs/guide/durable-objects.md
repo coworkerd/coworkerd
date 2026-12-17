@@ -271,9 +271,15 @@ An ordinary class exception leaves the instance available; fetch returns `500 EX
 
 The first growing write may wait for the sizes of all live databases of that object.
 A shrink frees space for another facet only once takeover can no longer recover the larger
-size. Growth over the object or tenant cap is refused before commit with
-`413 DO_OBJECT_TOO_LARGE` or `422 QUOTA_EXCEEDED`. The remote part of the tenant total is
-an estimate. The cap alone allows reads and writes that leave size unchanged or shrink it.
+size. A growing transaction over the object or tenant cap is refused before commit
+with `DO_OBJECT_TOO_LARGE` or `QUOTA_EXCEEDED`. A change to the tenant limit applies to
+the next proposal after the owner loads that revision, including on an open connection.
+The node counts local reservations and uses the last reported totals from other nodes.
+The cap alone allows reads and writes that leave size unchanged or shrink it.
+
+A refused transaction leaves earlier commits intact. If the exception escapes the Worker,
+the outer HTTP request can still return `503 RESULT_UNCERTAIN`. Check the result of any
+earlier work before retrying the request.
 See [write outcomes](errors.md#8-durable-confirmation-is-not-a-rollback-guarantee).
 
 ### Threaded object admission
@@ -320,7 +326,8 @@ every 100 ms. Rotation can wait behind another rotation on the node.
 `rotation.termGraceMs` (5,000 ms by default) gives the child time to exit after `SIGTERM` before `SIGKILL`.
 Reaping, successor startup, and any storage rebuild add to the time before the object answers.
 `durableObjects.confirmTimeoutMs` sets the deadline for pending write confirmations during drain.
-`durableObjects.recoverTimeoutMs` limits how long a request waits for a storage rebuild.
+If another writer still holds the opening, the selected process can return `503 DO_RECOVERING`
+before execution. Retry once the owner has verified the database and installed the new writer.
 The management endpoint `/__coworkerd/rotation` records the `unconfirmed-close` reason and the queue,
 drain, exit, and readiness timing.
 
@@ -404,10 +411,13 @@ While opening the next term, wait for its verified OPEN before assuming it prote
 ### What can be retried
 
 A refusal before commit leaves that transaction unwritten. A confirmation timeout or lost
-reply after commit leaves the caller uncertain. The write may survive takeover. For the
-counter above, retrying `POST` blindly can increment twice. Give each increment an operation
-ID and store the ID, increment and resulting value in the same transaction. On a retry,
-return that stored result.
+reply after commit leaves the caller uncertain. The owner retains the commit and keeps
+trying to replicate it. A timeout alone does not trigger a rebuild. The write may survive
+takeover.
+
+For the counter above, retrying `POST` blindly can increment twice. Give each increment an
+operation ID and store the ID, increment and resulting value in the same transaction.
+On a retry, return that stored result.
 
 Each database confirms independently. A root can commit an order and a facet can fail to
 record the corresponding stock change. Check each outcome before retrying. Put changes

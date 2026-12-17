@@ -47,6 +47,9 @@ public:
   // its resident revision before publishing the edge. The selected
   // caller never changes. TenantAccess shares cold provider loads.
   kj::Promise<ResolvedTenants> resolve(Tenant source);
+  // A detached actor has no request to borrow. Only reuse a validated
+  // resident pair while both catalog publications are still current.
+  std::optional<RequestTenants> resident(const Tenant& source) const;
   std::vector<std::string> dependents(const std::string& providerId) const;
   // The catalog synchronously invalidates pending reads and cached
   // validations on withdrawal. After a change or periodic recheck, call

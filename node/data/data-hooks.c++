@@ -1,10 +1,13 @@
 #include "data-hooks.h"
+#include "writer-quota.h"
 #include "node-grant.h"
 #include "node-sessions.h"
 #include "node-inbound.h"
 #include "local-partner.h"
 #include "replay-job.h"
 #include "owner-files.h"
+#include "departure-store.h"
+#include "shard-routes.h"
 #include "owner-handover.h"
 #include "facet-marker.h"
 #include "../durable-log-port.h"
@@ -87,6 +90,8 @@ void NodeFinishReceiver::stopping(DurableLogPort& port, IncomingStop input) {
 bool NodeFinishReceiver::admitted(DurableLogPort& port, const IncomingWrite& input) {
   auto& node = port.dataControl;
   return node && node->revocations && node->peers.owns(input.start) && node->peers.ready(input.start.local) &&
+      !node->retirements.seen(input.start.local.nodeId) &&
+      (input.notice || !node->routes || !node->routes->departure || node->routes->departure->mayAcceptPartnerAppend()) &&
       input.registrations.current() && !input.socket.expired() &&
       port.dataPeer(input.sender.registration.memberId) == input.sender &&
       !node->revocations->isNamespaceDeleted(input.position.database.object.namespaceId);
@@ -174,6 +179,7 @@ void bindDataHooks(DurableShards& shards, DurableLogPort& port, AlarmSchedule& a
     hooks.dispatch, hooks.tenants, alarms, port, hooks.recovery, std::move(hooks.lookup),
     shards, std::move(hooks.revocations), std::move(hooks.routes)
   });
+  port.dataControl->quotas = std::make_shared<WriterQuotas>(hooks.tenants);
   shards.dataControl = port.dataControl;
 }
 
@@ -192,6 +198,7 @@ template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStru
 template <> inline constexpr bool crossesLoops<data::OwnerIndexJob> = plainStruct<data::OwnerIndexJob>;
 template <> inline constexpr bool crossesLoops<data::OwnerIndexReply> = plainStruct<data::OwnerIndexReply>;
 template <> inline constexpr bool crossesLoops<data::OwnerInventory> = plainStruct<data::OwnerInventory>;
+template <> inline constexpr bool crossesLoops<data::DepartureInventory> = plainStruct<data::DepartureInventory>;
 
 template <> inline constexpr bool crossesLoops<data::OwnerTransfer> = plainStruct<data::OwnerTransfer>;
 template <> inline constexpr bool crossesLoops<data::FinishTransfer> = plainStruct<data::FinishTransfer>;
@@ -216,7 +223,29 @@ std::optional<data::PeerIdentity> DurableLogPort::dataPeer(const std::string& id
   return peer;
 }
 
+void DurableLogPort::refreshDataPeers() {
+  if (!writerChannels || !dataControl) return;
+  auto& shards = dataControl->shards;
+  data::Member local{nodeId, shards.ownEpoch()};
+  if (!shards.eligible() || !dataControl->peers.ready(local)) {
+    contacting.clear();
+    return;
+  }
+  if (shards.routes) shards.routes->membersChanged();
+  auto needed = dataControl->missingPeers(local, shards.membership);
+  std::erase_if(contacting, [&](const auto& entry) { return !needed.contains(entry.first); });
+  for (auto& id: needed) {
+    if (!contacting.contains(id))
+      contacting.emplace(id, contactDataPeer(local, id).eagerlyEvaluate(nullptr));
+  }
+}
+
 namespace {
+struct Contact {
+  data::Member local;
+  data::PeerIdentity peer;
+  data::TransferGate gate;
+};
 struct StopTarget {
   data::Member local, owner;
   data::PeerIdentity peer;
@@ -225,6 +254,31 @@ struct StopTarget {
 };
 }  // namespace
 template <> inline constexpr bool crossesLoops<StopTarget> = plainStruct<StopTarget>;
+template <> inline constexpr bool crossesLoops<Contact> = plainStruct<Contact>;
+
+// CONTROL owns one attempt per missing peer, shared across serving shards.
+// Only the session pool's ordered up/down events change reachability.
+kj::Promise<void> DurableLogPort::contactDataPeer(data::Member local, std::string id) {
+  auto ticket = dataControl->peers.ticket(local);
+  while (!ticket.expired() && dataControl->peers.ready(local)) {
+    try {
+      if (auto peer = dataPeer(id)) {
+        auto attempt = std::make_shared<const uint8_t>(0);
+        data::TransferGate gate{ticket, registrations.pair(local.nodeId, id), attempt};
+        co_await end.ask<void>(shared.toLog, [](LogSide& side, Contact target) -> kj::Promise<void> {
+          KJ_REQUIRE(target.gate.current() && side.dataSessions && side.dataStart.local == target.local &&
+              side.log.holdsDataEpoch(target.local.nodeEpoch), "expired peer dial");
+          auto session = co_await side.dataSessions->connect(std::move(target.peer));
+          KJ_REQUIRE(target.gate.current() && session.current());
+        }, Contact{local, std::move(*peer), gate});
+      }
+    } catch (const kj::Exception&) {
+      // A dial failure grants no authority. A later attempt must look
+      // up the current registration again, even for the same node id.
+    }
+    co_await timer.afterDelay(kj::SECONDS);
+  }
+}
 
 kj::Promise<void> DurableLogPort::notifyOwner(
     data::Member local, data::Member owner, std::optional<uint64_t> restartBy) {
@@ -260,7 +314,12 @@ kj::Promise<data::TransferReply> DurableLogPort::transfer(std::shared_ptr<const 
     auto held = [&side, epoch = input->owner.owner.nodeEpoch] {
       return side.requestedEpoch == epoch && side.log.holdsDataEpoch(epoch);
     };
-    return side.dataSessions->transfer(std::move(input), std::move(gate), std::move(held));
+    kj::Own<void> charge;
+    if (auto append = std::get_if<data::OwnerTransfer::Append>(&input->message)) {
+      KJ_REQUIRE(bool(append->record), "missing outgoing commit");
+      charge = side.peers->holdDataSend(append->record->payload.frames.size());
+    }
+    return side.dataSessions->transfer(std::move(input), std::move(gate), std::move(held)).attach(kj::mv(charge));
   }, request, gate);
   KJ_REQUIRE(gate.current() && dataControl->peers.ready(local) && dataPeer(id) == request->target &&
       reply.current(), "expired delivery");
@@ -300,6 +359,7 @@ kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority a
     auto& id = registration.namespaceId;
     auto current = [&] {
       return control.peers.owns(auth.start) && control.peers.ready(auth.start.local) &&
+          !control.retirements.seen(auth.start.local.nodeId) &&
           !auth.revocations->isNamespaceDeleted(id);
     };
     KJ_REQUIRE(current(), "expired partner registration");
@@ -319,6 +379,63 @@ kj::Promise<void> DurableLogPort::LogSide::checkPartner(data::PartnerAuthority a
 
 template <> inline constexpr bool crossesLoops<data::PartnerRegistration> = plainStruct<data::PartnerRegistration>;
 
+kj::Promise<data::PartnerRegistration> DurableLogPort::LogSide::partnerRegistration(
+    data::SessionStart start, std::string id) {
+  return end.ask<data::PartnerRegistration>(shared.toControl, [](DurableLogPort& port,
+      data::SessionStart start, std::string id) -> kj::Promise<data::PartnerRegistration> {
+    auto& control = *port.dataControl;
+    auto current = [&] {
+      return control.peers.owns(start) && control.peers.ready(start.local) &&
+          !control.retirements.seen(start.local.nodeId);
+    };
+    KJ_REQUIRE(current() && control.revocations, "inactive partner inventory");
+    co_await control.peers.check(start.local);
+    KJ_REQUIRE(current());
+    auto& reader = control.dispatch.checkedReader();
+    auto found = co_await reader.registration(id);
+    KJ_REQUIRE(current());
+    if (found) {
+      KJ_REQUIRE(found->namespaceId == id, "different partner namespace");
+      (void)state::encodeRegistration(*found);
+      if (co_await reader.deleted(id)) found.reset();
+    }
+    KJ_REQUIRE(current());
+    // Only a previously admitted append or coverage notice can
+    // leave this durable row. An inconclusive exact GET throws.
+    if (!found) control.dispatch.noticeDeletion(id);
+    co_return data::PartnerRegistration{control.revocations, std::move(found)};
+  }, std::move(start), std::move(id));
+}
+
+kj::Promise<void> DurableLogPort::departPartner(data::Member local, data::PartnerDeparture phase) {
+  KJ_REQUIRE(bool(dataControl) && dataControl->routes && dataControl->routes->departure,
+      "missing durable departure state");
+  auto& control = *dataControl;
+  auto& intent = *control.routes->departure;
+  data::SessionStart start{control.peers.bucket(), local, control.peers.ticket(local)};
+  auto current = [&] {
+    return control.peers.owns(start) && control.peers.ready(local) && !control.retirements.seen(local.nodeId) &&
+        intent.recovered() && intent.state().departureIntentPersisted && intent.state().partnerAppendsClosed &&
+        !intent.state().retirementDispatched;
+  };
+  KJ_REQUIRE(current(), "partner departure without permanent intent");
+  co_await end.ask<void>(shared.toLog, [](LogSide& side, data::SessionStart start, data::PartnerDeparture phase) {
+    KJ_REQUIRE(side.dataBound && start.current() && side.requestedEpoch == start.local.nodeEpoch &&
+        side.log.holdsDataEpoch(start.local.nodeEpoch), "expired partner departure");
+    auto& partner = side.partner();
+    switch (phase) {
+      case data::PartnerDeparture::CLOSE: return partner.journal().closeForDeparture();
+      case data::PartnerDeparture::SETTLE: return partner.journal().settleForDeparture();
+      case data::PartnerDeparture::UPLOAD:
+        return partner.drainForDeparture(std::move(start), [&side](data::SessionStart input, std::string id) {
+          return side.partnerRegistration(std::move(input), std::move(id));
+        });
+    }
+    KJ_UNREACHABLE;
+  }, start, phase);
+  KJ_REQUIRE(current(), "expired partner departure reply");
+}
+
 kj::Promise<void> DurableLogPort::LogSide::partnerClock() {
   auto& local = partner();
   for (;;) {
@@ -327,27 +444,7 @@ kj::Promise<void> DurableLogPort::LogSide::partnerClock() {
     if (!dataStart.current() || dataStart.local.nodeEpoch != requestedEpoch || !log.holdsDataEpoch(requestedEpoch))
       continue;
     local.pulse(dataStart, [this](data::SessionStart start, std::string id) {
-      return end.ask<data::PartnerRegistration>(shared.toControl, [](DurableLogPort& port,
-          data::SessionStart start, std::string id) -> kj::Promise<data::PartnerRegistration> {
-        auto& control = *port.dataControl;
-        auto current = [&] { return control.peers.owns(start) && control.peers.ready(start.local); };
-        KJ_REQUIRE(current() && control.revocations, "inactive partner inventory");
-        co_await control.peers.check(start.local);
-        KJ_REQUIRE(current());
-        auto& reader = control.dispatch.checkedReader();
-        auto found = co_await reader.registration(id);
-        KJ_REQUIRE(current());
-        if (found) {
-          KJ_REQUIRE(found->namespaceId == id, "different partner namespace");
-          (void)state::encodeRegistration(*found);
-          if (co_await reader.deleted(id)) found.reset();
-        }
-        KJ_REQUIRE(current());
-        // Only a previously admitted append or coverage notice can
-        // leave this durable row. An inconclusive exact GET throws.
-        if (!found) control.dispatch.noticeDeletion(id);
-        co_return data::PartnerRegistration{control.revocations, std::move(found)};
-      }, std::move(start), std::move(id));
+      return partnerRegistration(std::move(start), std::move(id));
     });
   }
 }
@@ -387,9 +484,10 @@ kj::Promise<void> DurableLogPort::LogSide::restoreOwners(data::SessionStart star
         "obsolete owner recovery");
     auto budget = data::makeNodeUploadBudget();
     inventory->restore(*budget);
-    std::set<std::string> pending;
-    for (auto& stream: inventory->streams) {
-      if (!stream.bytes.empty()) pending.insert(data::databasePrefix(stream.evidence.database));
+    decltype(control->pendingSizes) pending;
+    for (size_t i = 0; i < inventory->streams.size(); ++i) {
+      auto& stream = inventory->streams[i];
+      if (!stream.bytes.empty()) pending[data::databasePrefix(stream.evidence.database)].push_back(i);
     }
     control->pendingSizes = std::move(pending);
     control->retained = std::move(inventory);
@@ -430,6 +528,41 @@ kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLogPort::ownerI
     answer->evidence->requireStream(job->read->database, job->read->term);
   }
   co_return answer;
+}
+
+kj::Promise<data::DepartureInventory> DurableLogPort::departureInventory(data::Member owner) {
+  KJ_REQUIRE(bool(dataControl), "departure before registration");
+  auto& peers = dataControl->peers;
+  data::SessionStart start{peers.bucket(), owner, peers.ticket(owner)};
+  auto reply = co_await end.ask<data::DepartureInventory>(shared.toLog,
+      [](LogSide& side, data::SessionStart start) {
+    return side.log.departureInventory(std::move(start));
+  }, start);
+  KJ_REQUIRE(peers.owns(start) && peers.ready(owner), "expired departure inventory reply");
+  co_return std::move(reply);
+}
+
+kj::Promise<void> DurableLogPort::reclaimOwners(data::Member local, std::string id) {
+  auto& control = *dataControl;
+  auto& reader = control.dispatch.checkedReader();
+  data::SessionStart start{control.peers.bucket(), local, control.peers.ticket(local)};
+  auto current = [&] {
+    return control.peers.owns(start) && control.peers.ready(local) && !control.departure.expired() &&
+        !control.retirements.seen(local.nodeId) && control.revocations->isNamespaceDeleted(id);
+  };
+  KJ_REQUIRE(current(), "live namespace at departure");
+  co_await control.peers.check(local);
+  auto record = co_await reader.registration(id);
+  if (record) {
+    KJ_REQUIRE(record->namespaceId == id && co_await reader.deleted(id), "unconfirmed namespace deletion");
+  }
+  KJ_REQUIRE(current(), "expired namespace reader");
+  auto basis = record ? data::DeletionBasis::NAMESPACE : data::DeletionBasis::REGISTRATION_GONE;
+  co_await end.ask<void>(shared.toLog, [](LogSide& side, data::SessionStart start,
+      std::string id, data::DeletionBasis basis) {
+    return side.log.reclaimOwners(std::move(start), std::move(id), basis);
+  }, start, id, basis);
+  KJ_REQUIRE(current(), "expired owner reclamation");
 }
 
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLogPort::stageDatabase(
