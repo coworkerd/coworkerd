@@ -5,6 +5,7 @@
 #include "local-partner.h"
 #include "node-opening.h"
 #include "owner-handover.h"
+#include "departure-store.h"
 #include "partner-files.h"
 #include "writer-admission.h"
 #include "writer-frames.h"
@@ -2982,6 +2983,7 @@ void nodePortTest(std::string_view mode) {
     checkIdleLogs(root);
   }
   TermRecord previous{scope, 7, self, "one", std::string(32, 'e'), "restart", 1, {}, 0, {}, 0};
+  TermRecord emptyTerm{scope, 1, self, "one", std::string(32, 'a'), "initial", 1, {}, 0, {}, 0};
   Database published{{scope.namespaceId, "0000000000000003" + std::string(48, 'b')}, 0};
   Database removedFacet{published.object, 9};
   std::optional<Handover> proof;
@@ -3017,6 +3019,8 @@ void nodePortTest(std::string_view mode) {
     deleted.registered(namespaces.record);
     deleted.expose(2);
     deleted.settle(2, DeletionBasis::FACET);
+    auto ticket = std::make_shared<const Member>(self);
+    OwnerIndexReply::run(root, {self, ticket, namespaces.record, emptyTerm, {}, expected.format, true});
   }
   if (remote) {
     KJ_REQUIRE(std::filesystem::create_directory(holderRoot));
@@ -3069,6 +3073,9 @@ void nodePortTest(std::string_view mode) {
   Term term{WRITE_GENERATION, 1};
   KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
   if (!bucket) {
+    auto inventory = port.departureInventory(self).wait(wait);
+    KJ_REQUIRE(inventory.rosters == std::vector<TermRecord>{emptyTerm} && inventory.retained.streams.empty(),
+        "departure lost an idle sole holder or charged a settled stream");
     proof.emplace(grant->handover(previous).wait(wait));
     auto page = proof->page(previous, 0).wait(wait);
     KJ_REQUIRE(page.has_value() && page->total == 2 && page->streams.at(1).database == published &&
@@ -3358,6 +3365,7 @@ void nodePortTest(std::string_view mode) {
   KJ_REQUIRE(bool(fresh->uploadBudget()) && fresh->uploadBudget() == grant->uploadBudget() &&
       fresh->retainedOwners() == grant->retainedOwners(), "registration reset the node owner account");
   if (proof) {
+    refused(port.departureInventory(self), wait);
     refused(proof->verify(previous), wait);
     fresh->handover(previous).wait(wait).verify(previous).wait(wait);
   }

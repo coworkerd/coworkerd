@@ -6,6 +6,7 @@
 #include "local-partner.h"
 #include "replay-job.h"
 #include "owner-files.h"
+#include "departure-store.h"
 #include "owner-handover.h"
 #include "facet-marker.h"
 #include "../durable-log-port.h"
@@ -194,6 +195,7 @@ template <> inline constexpr bool crossesLoops<data::OwnerFileReply> = plainStru
 template <> inline constexpr bool crossesLoops<data::OwnerIndexJob> = plainStruct<data::OwnerIndexJob>;
 template <> inline constexpr bool crossesLoops<data::OwnerIndexReply> = plainStruct<data::OwnerIndexReply>;
 template <> inline constexpr bool crossesLoops<data::OwnerInventory> = plainStruct<data::OwnerInventory>;
+template <> inline constexpr bool crossesLoops<data::DepartureInventory> = plainStruct<data::DepartureInventory>;
 
 template <> inline constexpr bool crossesLoops<data::OwnerTransfer> = plainStruct<data::OwnerTransfer>;
 template <> inline constexpr bool crossesLoops<data::FinishTransfer> = plainStruct<data::FinishTransfer>;
@@ -485,6 +487,18 @@ kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLogPort::ownerI
     answer->evidence->requireStream(job->read->database, job->read->term);
   }
   co_return answer;
+}
+
+kj::Promise<data::DepartureInventory> DurableLogPort::departureInventory(data::Member owner) {
+  KJ_REQUIRE(bool(dataControl), "departure before registration");
+  auto& peers = dataControl->peers;
+  data::SessionStart start{peers.bucket(), owner, peers.ticket(owner)};
+  auto reply = co_await end.ask<data::DepartureInventory>(shared.toLog,
+      [](LogSide& side, data::SessionStart start) {
+    return side.log.departureInventory(std::move(start));
+  }, start);
+  KJ_REQUIRE(peers.owns(start) && peers.ready(owner), "expired departure inventory reply");
+  co_return std::move(reply);
 }
 
 kj::Promise<std::shared_ptr<const data::ReplayReply>> DurableLogPort::stageDatabase(

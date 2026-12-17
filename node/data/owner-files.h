@@ -69,6 +69,8 @@ struct OwnerInventory {
   // suffix is still required and only contiguous coverage permits trim.
   using LoadRanges = std::function<std::vector<FileKey>(const kj::Directory&, const OwnerEvidence&)>;
   static OwnerInventory load(const std::filesystem::path& stack, const LoadRanges& ranges = {});
+  // Read the current suffix without restoring charges or trimming files.
+  static OwnerInventory departing(const std::filesystem::path& stack);
   void restore(NodeUploadBudget&) const;
 };
 

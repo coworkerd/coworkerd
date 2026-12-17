@@ -147,6 +147,7 @@ public:
       std::shared_ptr<const data::ReplayJob>);
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
+  kj::Promise<data::DepartureInventory> departureInventory(data::Member);
   kj::Promise<data::TransferReply> transfer(std::shared_ptr<const data::OwnerTransfer>);
   kj::Promise<data::FinishReply> finishPage(std::shared_ptr<const data::FinishTransfer>);
   kj::Promise<data::PartnerPage> finishLocal(data::LocalFinish);

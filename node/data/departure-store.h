@@ -45,15 +45,17 @@ private:
   mutable bool stopped = false;
 };
 
+struct DepartureInventory {
+  std::vector<TermRecord> owned;
+  OwnerInventory retained;
+  std::vector<TermRecord> rosters;
+};
+
 // The node supplies the loop-bound operations. Inventory comes from the
 // settled CONTROL ownership table and the serialized owner file worker.
 // Bound writer/file callbacks use Send at each actual hint or log PUT.
 struct DepartureWork {
-  struct Inventory {
-    std::vector<TermRecord> owned;
-    OwnerInventory retained;
-    std::vector<TermRecord> rosters;
-  };
+  using Inventory = DepartureInventory;
   using Send = std::function<kj::Promise<void>(std::function<kj::Promise<void>()>)>;
   std::function<void()> stopOwners;
   std::function<void(const TermRecord&)> stopConfirming;

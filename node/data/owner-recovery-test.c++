@@ -740,7 +740,13 @@ void retainedSizes(const kj::Directory& stack, const std::filesystem::path& path
   using Image = OwnerInventory::Retained::Image;
   expect(inventory.streams.at(0).images == std::vector<Image>{{4096, 258, 3}, {4096, 2, 4}},
       "lost intermediate retained size before shrink");
+  records.published({root, {File::SMALL_LOG, 3, 3, term}}, 2);
+  auto late = OwnerInventory::departing(path);
+  expect(late.streams.size() == 1 && late.streams[0].evidence.published == 3 &&
+      late.streams[0].images == std::vector<Image>{{4096, 2, 4}} && records.read(4).has_value(),
+      "departure reused the startup suffix or changed an unpublished record");
   append(5, 4096, 0);
+  reject([&] { OwnerInventory::departing(path); });
   reject([&] { OwnerInventory::load(path); });
 }
 

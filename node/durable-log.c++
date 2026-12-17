@@ -2,6 +2,7 @@
 #include "data/replay-job.h"
 #include "data/writer-host.h"
 #include "data/owner-files.h"
+#include "data/departure-store.h"
 #include "data/owner-handover.h"
 #include "data/partner-disk.h"
 #include "data/local-partner.h"
@@ -718,6 +719,26 @@ kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> DurableLog::ownerIndex
     KJ_REQUIRE(lease->judge(job->owner.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
         "lost owner before inventory dispatch");
     return std::make_shared<const data::OwnerIndexReply>(data::OwnerIndexReply::run(root, *job));
+  });
+}
+
+kj::Promise<data::DepartureInventory> DurableLog::departureInventory(data::SessionStart start) {
+  KJ_REQUIRE(start.current() && start.local.nodeId == settings.nodeId && start.local.nodeEpoch == nodeEpoch &&
+      registeredAt(nodeEpoch) && lease && enabled() && !stopped && logWorker, "unregistered departure");
+  // Queue behind every admitted owner job, including jobs whose original
+  // caller was cancelled. Revisit the files on every attempt.
+  return logWorker->submit([start = std::move(start), lease = lease, stack = settings.stackDirectory] {
+    KJ_REQUIRE(start.current() && lease->judge(start.local.nodeEpoch).verdict == LeaseTracker::Verdict::HELD,
+        "expired departure inventory");
+    auto root = kj::newDiskDirectory(KJ_SYSCALL_FD(open(stack.c_str(), O_DIRECTORY | O_CLOEXEC | O_RDONLY)));
+    data::DepartureInventory result;
+    auto path = kj::Path({"owner-records"});
+    if (root->exists(path)) {
+      auto dir = root->openSubdir(path, kj::WriteMode::MODIFY);
+      result.rosters = data::readDepartureRosters(*dir, start.expected.format);
+      result.retained = data::OwnerInventory::departing(stack);
+    }
+    return result;
   });
 }
 

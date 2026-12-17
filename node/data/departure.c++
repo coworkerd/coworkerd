@@ -278,7 +278,7 @@ kj::Promise<void> NodeDeparture::freeze(bool durable) {
     KJ_REQUIRE(authority.recorded(term), "foreign departure roster");
     insert(rosters, term);
   }
-  // The startup inventory has the exact shard on every surviving suffix.
+  // The file worker verifies the exact shard on every surviving suffix.
   // Fully settled rows with no bytes are evidence, not pending uploads.
   std::set<OwnedPosition> debt;
   for (const auto& stream: captured.retained.streams) {

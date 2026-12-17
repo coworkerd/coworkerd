@@ -89,7 +89,7 @@ bool roster(const std::filesystem::path& stack, const OwnerIndexJob& job) {
 // Startup imports just the debt and terminal fences. A frozen handover
 // also needs journals for fully published streams, including evicted
 // databases. Walk the same files and validate the same suffix in both.
-enum class Scan { STARTUP, HANDOVER };
+enum class Scan { STARTUP, HANDOVER, DEPARTURE };
 
 template <typename Select, typename Visit>
 void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit visit) {
@@ -169,7 +169,7 @@ void scan(const std::filesystem::path& stack, Scan mode, Select select, Visit vi
       KJ_REQUIRE(entry.has_value() && (!prior || *prior == entry->preChecksum),
           "broken local owner chain");
       retained.bytes.push_back(ownerRecordBytes(entry->payload.frames.size()));
-      if (mode == Scan::STARTUP) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
+      if (mode != Scan::HANDOVER) retained.images.push_back(OwnerInventory::Retained::Image::from(*entry));
       prior = entry->postChecksum;
       through = n;
     }
@@ -232,6 +232,15 @@ OwnerInventory OwnerInventory::load(const std::filesystem::path& stack, const Lo
     if (stream.evidence.settled || !stream.bytes.empty()) result.streams.push_back(std::move(stream));
   };
   scan(stack, Scan::STARTUP, [](const OwnerEvidence&) { return true; }, import);
+  return result;
+}
+
+OwnerInventory OwnerInventory::departing(const std::filesystem::path& stack) {
+  OwnerInventory result;
+  scan(stack, Scan::DEPARTURE, [](const OwnerEvidence&) { return true; },
+      [&](const kj::Directory&, Retained stream, uint64_t) {
+    if (!stream.bytes.empty()) result.streams.push_back(std::move(stream));
+  });
   return result;
 }
 

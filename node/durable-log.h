@@ -42,6 +42,8 @@ struct OwnerFileReply;
 struct OwnerInventory;
 struct OwnerIndexJob;
 struct OwnerIndexReply;
+struct SessionStart;
+struct DepartureInventory;
 }
 class DurableRootGuard;
 
@@ -130,6 +132,7 @@ public:
   data::PartnerQueue partnerQueue();
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
   kj::Promise<std::shared_ptr<const data::OwnerIndexReply>> ownerIndex(std::shared_ptr<const data::OwnerIndexJob>);
+  kj::Promise<data::DepartureInventory> departureInventory(data::SessionStart);
   // Establish local disk and log state before admission.
   kj::Promise<void> start();
   // Start background work on the log loop.
