@@ -34,6 +34,18 @@ export function checkLog(bytes) {
   assert.equal(checksum([...log.changes.values()]), log.after, 'wrong database checksum');
 }
 
+// The owner pointer may lag or be rewritten. Validate the registration
+// it names, but derive both OPENs from the immutable term records below.
+function checkOwnerHint(entry, owner, successor) {
+  const hint = JSON.parse(entry.body);
+  const member = hint.epoch === '1' ? owner : hint.epoch === '2' ? successor : undefined;
+  assert.ok(member, 'owner hint outside the observed history');
+  assert.equal(hint.nodeId, member.nodeId);
+  assert.equal(hint.nodeEpoch, member.epoch);
+  assert.equal(hint.released, false);
+  assert.ok(Number.isSafeInteger(hint.writtenAtUnixMs) && hint.writtenAtUnixMs >= 0);
+}
+
 // Consume the entire two-root listing. Each lookup requires a unique key
 // decoded by the native parser and a separate GET of the stored bytes.
 export function checkBucket({ roots, owner, successor, before, after, parsed }) {
@@ -41,7 +53,19 @@ export function checkBucket({ roots, owner, successor, before, after, parsed }) 
   assert.deepEqual(parsed.map(row => row.key), after.entries.map(row => row.key));
   const remaining = new Map(after.entries.map(row => [row.key, row]));
   assert.equal(remaining.size, parsed.length);
-  for (const entry of before.entries) assert.deepEqual(remaining.get(entry.key), entry, 'changed prior record');
+  const hints = new Map(roots.map(({ namespaceId, shard }) => [
+    'do/' + namespaceId + '/shards/' + shard + '/owner', { kind: 'owner-hint', namespaceId, shard },
+  ]));
+  for (const entry of before.entries) {
+    if (hints.has(entry.key)) checkOwnerHint(entry, owner);
+    else assert.deepEqual(remaining.get(entry.key), entry, 'changed prior record');
+  }
+  for (const { key, parsed: fields } of parsed) {
+    if (!hints.has(key)) continue;
+    assert.deepEqual(fields, hints.get(key));
+    checkOwnerHint(remaining.get(key), owner, successor);
+    remaining.delete(key);
+  }
   const events = after.traffic.events.filter(e => e.end > e.start && e.end <= after.traffic.seq);
   for (const root of roots) {
     const { namespaceId, object, shard, order } = root;
