@@ -1010,19 +1010,40 @@ kj::Promise<ObjectResponse> ObjectStore::exchange(const Call& call, kj::Maybe<kj
   co_return result;
 }
 
-kj::Promise<bool> ObjectStore::exists(std::string key) {
-  auto response = co_await request(kj::HttpMethod::HEAD, std::move(key));
+kj::Promise<ObjectResponse> ObjectStore::checkedHead(
+    const std::string& key, std::optional<uint64_t>* length) {
+  Call call{kj::HttpMethod::HEAD, key, ""};
+  call.headLength = length;
+  auto response = co_await send(std::move(call));
   if (response.status != 200 && response.status != 404) failHttp("object HEAD failed: ", response);
+  if (response.status == 404 && settings.backend == "s3") {
+    // HEAD has no error body. A missing bucket gives the same status.
+    // In byte order the exact key precedes any longer name with this prefix.
+    requireStorage(!key.empty(), "bucket HEAD failed");
+    ListingProgress progress;
+    std::string token;
+    do {
+      auto page = co_await listPage(key, 1, std::move(token));
+      progress.advance(page.nextToken);
+      if (!page.objects.empty()) {
+        requireStorage(page.objects.front().key != key, "object appeared during metadata lookup");
+        break;
+      }
+      token = std::move(page.nextToken);
+    } while (!token.empty());
+  }
+  co_return response;
+}
+
+kj::Promise<bool> ObjectStore::exists(std::string key) {
+  auto response = co_await checkedHead(key);
   co_return response.status == 200;
 }
 kj::Promise<std::optional<uint64_t>> ObjectStore::headSize(std::string key) {
   KJ_REQUIRE(settings.backend == "s3", "object length HEAD requires the S3 backend");
   KJ_REQUIRE(!key.empty(), "object length HEAD needs a key");
   std::optional<uint64_t> length;
-  Call call{kj::HttpMethod::HEAD, std::move(key), "", true};
-  call.headLength = &length;
-  auto response = co_await send(std::move(call));
-  if (response.status != 200 && response.status != 404) failHttp("object HEAD failed: ", response);
+  auto response = co_await checkedHead(key, &length);
   if (response.status == 404) co_return std::nullopt;
   requireStorage(length.has_value(), "object HEAD did not provide a valid Content-Length");
   co_return length;
@@ -1030,18 +1051,8 @@ kj::Promise<std::optional<uint64_t>> ObjectStore::headSize(std::string key) {
 kj::Promise<std::optional<ListedObject>> ObjectStore::headObject(std::string key) {
   KJ_REQUIRE(settings.backend == "s3" && !key.empty(), "object metadata requires an S3 key");
   std::optional<uint64_t> length;
-  Call call{kj::HttpMethod::HEAD, key, ""};
-  call.headLength = &length;
-  auto response = co_await send(std::move(call));
-  if (response.status == 404) {
-    // HEAD has no error body. A missing bucket gives the same status.
-    // Only a successful exact-prefix listing can establish absence.
-    auto page = co_await listPage(key, 1);
-    requireStorage(page.objects.empty() ? page.nextToken.empty() : page.objects.front().key != key,
-        "object appeared during metadata lookup");
-    co_return std::nullopt;
-  }
-  if (response.status != 200) failHttp("object HEAD failed: ", response);
+  auto response = co_await checkedHead(key, &length);
+  if (response.status == 404) co_return std::nullopt;
   requireStorage(length.has_value() && strongETag(response.etag), "missing object size or strong ETag");
   co_return ListedObject{std::move(key), response.lastModifiedUnixMs, std::move(response.etag),
       *length, response.dateUnixMs};
@@ -1487,8 +1498,10 @@ kj::Promise<ObjectResponse> ObjectStore::remove(std::string key) {
   KJ_REQUIRE(settings.backend == "s3", "the object directory backend keeps no cluster state");
   KJ_REQUIRE(!key.empty(), "remove needs a key");
   auto response = co_await request(kj::HttpMethod::DELETE, std::move(key));
-  if (response.status != 204 && response.status != 200 && response.status != 404)
+  if (response.status != 204 && response.status != 200 &&
+      !(response.status == 404 && errorCode(response.bytes) == "NoSuchKey")) {
     failHttp("object DELETE failed: ", response);
+  }
   co_return response;
 }
 

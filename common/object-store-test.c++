@@ -1389,6 +1389,70 @@ void memberListingOrder() {
   KJ_REQUIRE(fails(io, store.list("nodes/")));
 }
 
+// A HEAD answer has no error body. Distinguish the two 404s on the wire using LIST.
+void missingBucket() {
+  auto io = kj::setupAsyncIo();
+  FakeStore fake(io);
+  ObjectStore store(fake.config(), io.provider->getNetwork(), io.provider->getTimer());
+  using Act = FakeStore::Act;
+  const std::string key = "do/test/file";
+  const std::string noBucket = "<Error><Code>NoSuchBucket</Code></Error>";
+  fake.decide = [](const Seen&) { return Act::SCRIPTED; };
+  for (const auto& body : {noBucket, std::string()}) {
+    fake.reply = {404, body};
+    KJ_REQUIRE(fails(io, store.remove(key)));
+    KJ_REQUIRE(fails(io, store.exists(key)));
+    KJ_REQUIRE(fails(io, store.headSize(key)));
+    KJ_REQUIRE(fails(io, store.headObject(key)));
+  }
+  fake.reply = {404, "<Error><Code>NoSuchKey</Code></Error>"};
+  KJ_REQUIRE(within(io, store.remove(key)).status == 404);
+  KJ_REQUIRE(fake.count("DELETE") == 3);
+  fake.reply = {200, "body"};
+  auto requests = fake.seen.size();
+  KJ_REQUIRE(within(io, store.headSize(key)) == 4);
+  KJ_REQUIRE(fake.seen.size() == requests + 1 && fake.seen.back().method == "HEAD");
+
+  const std::string more = "<ListBucketResult><IsTruncated>true</IsTruncated>"
+      "<NextContinuationToken>next</NextContinuationToken></ListBucketResult>";
+  const std::string last = "<ListBucketResult><IsTruncated>false</IsTruncated>";
+  auto entry = [&](const std::string& name) {
+    return last + "<Contents><Key>" + name + "</Key><Size>1</Size>"
+        "<ETag>&quot;v&quot;</ETag><LastModified>2026-03-01T12:34:00Z</LastModified></Contents>"
+        "</ListBucketResult>";
+  };
+  std::string end;
+  fake.decide = [&](const Seen& request) {
+    if (request.method == "HEAD") return Act::NOT_FOUND;
+    const bool next = request.target.contains("continuation-token=next");
+    fake.reply = {200, next ? end : more};
+    return Act::SCRIPTED;
+  };
+  end = last + "</ListBucketResult>";
+  auto start = fake.seen.size();
+  KJ_REQUIRE(!within(io, store.exists(key)));
+  KJ_REQUIRE(!within(io, store.headSize(key)));
+  KJ_REQUIRE(!within(io, store.headObject(key)));
+  KJ_REQUIRE(fake.seen.size() == start + 9);
+  for (auto i = start; i < fake.seen.size(); i += 3) {
+    KJ_REQUIRE(fake.seen[i].method == "HEAD" && fake.seen[i].key() == key);
+    for (auto j : {i + 1, i + 2}) {
+      KJ_REQUIRE(fake.seen[j].method == "GET" &&
+          fake.seen[j].target.contains("max-keys=1&prefix=do%2Ftest%2Ffile"));
+    }
+  }
+  end = entry(key + ".next");
+  KJ_REQUIRE(!within(io, store.exists(key)));
+  end = entry(key);
+  KJ_REQUIRE(fails(io, store.exists(key)));
+  KJ_REQUIRE(fails(io, store.headSize(key)));
+  KJ_REQUIRE(fails(io, store.headObject(key)));
+  end = more;
+  start = fake.seen.size();
+  KJ_REQUIRE(fails(io, store.headObject(key)));
+  KJ_REQUIRE(fake.seen.size() == start + 3);
+}
+
 void listingBucket() {
   auto io = kj::setupAsyncIo();
   FakeStore fake(io);
@@ -2977,6 +3041,7 @@ int main(int argc, char** argv) {
       listingAnswers();
       memberListingOrder();
       listingBucket();
+      missingBucket();
       errorAnswers();
       transferTimeout();
       transferDouble();

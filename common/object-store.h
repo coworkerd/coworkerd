@@ -215,11 +215,15 @@ public:
   // connections, header table and statistics.
   KJ_DISALLOW_COPY_AND_MOVE(ObjectStore);
   ~ObjectStore() noexcept(false);
+  // On S3, exists(), headSize() and headObject() require permission to list
+  // the key's prefix. They confirm a HEAD 404 by listing that exact prefix
+  // through the first name or the end. A failed or conflicting listing is a store error.
+  // If the identity can read the key but cannot list its prefix, use get()
+  // and treat only HTTP 404 with NoSuchKey as absence.
   kj::Promise<bool> exists(std::string key);
-  // S3 object length from one HEAD; nullopt for 404. No body or listing is read.
+  // S3 object length, or nullopt for a confirmed missing key.
   kj::Promise<std::optional<uint64_t>> headSize(std::string key);
-  // HEAD returns the quoted ETag for getRange(). A 404 needs an exact-prefix
-  // listing to confirm absence. Every range checks the
+  // Returns the quoted ETag for getRange(). Each range checks the
   // requested interval, response length and validator, including on retry.
   kj::Promise<std::optional<ListedObject>> headObject(std::string key);
   kj::Promise<ObjectResponse> getRange(std::string key, uint64_t offset, uint64_t size, std::string etag);
@@ -262,6 +266,7 @@ public:
   // One LIST page with max-keys=1; does not follow continuation tokens.
   kj::Promise<bool> hasAny(std::string prefix);
   // DELETE. A key that does not exist is removed as well (S3 answers 204 either way).
+  // A 404 counts as success only with NoSuchKey. All other 404s are store errors.
   // A DELETE is sent once because the key may be recreated after an ambiguous response.
   kj::Promise<ObjectResponse> remove(std::string key);
   // A directory sweep may encounter future file names outside the normal
@@ -296,7 +301,7 @@ private:
     // Parameters besides the signature's (a listing's), signed with it.
     std::vector<std::pair<std::string, std::string>> query;
     bool ifNoneMatch = false;
-    // Only headSize supplies this; existing operations do not parse length.
+    // Only headSize and headObject need the length.
     std::optional<uint64_t>* headLength = nullptr;
     // SHA-256 of the exact bytes when the producer already computed it off the event loop.
     std::string payloadSha256;
@@ -340,6 +345,8 @@ private:
   kj::TimePoint recoveryDeadline(bool create = false) const;
   // Returns false when the limit or the operation deadline leaves no time for another attempt.
   kj::Promise<bool> waitToRetryTransient(uint32_t retries, kj::TimePoint deadline);
+  kj::Promise<ObjectResponse> checkedHead(
+      const std::string& key, std::optional<uint64_t>* length = nullptr);
   // A read-back inherits the create's HTTP retry budget when one is running. Otherwise a retryable reply starts its own.
   kj::Promise<ObjectResponse> send(Call call, kj::Maybe<kj::TimePoint> deadline = kj::none);
   // One attempt, every phase bounded (connect, write, answer, each read): on a kept connection of the call's lane
