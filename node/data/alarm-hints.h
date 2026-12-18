@@ -15,9 +15,9 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <type_traits>
-#include <unordered_set>
 #include <vector>
 
 // docs/durable-data-format.md §§2, 4.1, 6.3 steps 5–6, 11. The database decides
@@ -26,6 +26,8 @@
 // Maintain an alarm-wake/by-owner/ locator for each shard with hints.
 // Its successor can discover work without a request. A locator never
 // grants ownership. Check the term before publishing or dispatching.
+namespace coworkerd::catalog { class NamespaceDispatch; }
+
 namespace coworkerd::data {
 
 class NamespaceRevocations;
@@ -71,29 +73,48 @@ protected:
 // Shared namespace-deletion and lost-term authority revocation state shared
 // across all adapters and shards on a node (both HintStore and every shard's
 // AlarmSource / dispatch path, §§6.5, 10, 11).
-class NamespaceRevocations {
+class NamespaceRevocations: public std::enable_shared_from_this<NamespaceRevocations> {
 public:
+  NamespaceRevocations();
+  KJ_DISALLOW_COPY_AND_MOVE(NamespaceRevocations);
+
+  // The node creates its adapters here. The store outlives the adapter.
+  // Supply state::formatOnlyBody and a lease check for every mutation.
+  std::unique_ptr<HintStore> makeHintStore(ObjectStore&, const std::string& namespaceId, std::string formatBody,
+      std::function<bool()> leaseValid, uint32_t shardCount);
+
+  // Acquire before the first wait. Copies share one registration through
+  // grant, use and release. A proof from another node or term never matches.
+  class Ticket;
+  using Proof = std::shared_ptr<const Ticket>;
+  // A watch keeps deletion visible across I/O or a loop handoff.
+  // begin() registers a candidate. hold() retains the exact revocation
+  // for an already admitted owner until its last consumer stops.
+  Proof watch(const std::string& namespaceId);
+  Proof begin(const Shard&, Term);
+  Proof hold(const Shard&, Term);
+  bool valid(const Proof&, const Shard&, Term) const;
+  size_t tracked() const;
+
   void revokeNamespaceDeleted(const std::string& namespaceId);
   void revokeTerm(const Shard& shard, Term term);
+
+  // Both lookups return false after the entry retires, even if it was
+  // revoked. Rely on a negative answer only while keeping a watch on
+  // that namespace or a hold on that exact term. A pending grant must
+  // check valid() on its original proof, which can outlive the entry.
   bool isNamespaceDeleted(const std::string& namespaceId) const;
   bool isRevoked(const Shard& shard, Term term) const;
 
 private:
-  mutable std::mutex mutex;
-  std::unordered_set<std::string> deletedNamespaces;
-  std::set<std::tuple<std::string, uint32_t, uint32_t, uint64_t>> revokedTerms;
+  friend class catalog::NamespaceDispatch;
+  // CONTROL alone observes deletions and owns the catalog. LOG only
+  // reads the synchronized state and publishes hints.
+  const std::thread::id control = std::this_thread::get_id();
+  std::function<void(const std::string&)> deleted;
+  struct Records;
+  std::shared_ptr<Records> records;
 };
-
-// The store outlives the adapter. Supply state::formatOnlyBody for the
-// supported format, as for facet deletion. No alarm data lives in the body.
-// Uses single-attempt ObjectStore::createOnce (never replaying PUT internally),
-// enforces object shard placement (`shardCount > 0`, §2), requires a non-empty
-// `leaseValid` callback checked before every write or delete attempt (§6.5),
-// and REQUIRES a non-null shared `revocations` registry so every adapter and
-// AlarmSource on the node observes `.deleted` and superseded terms (§10).
-std::unique_ptr<HintStore> makeHintStore(ObjectStore&, std::string formatBody,
-    std::function<bool()> leaseValid, uint32_t shardCount,
-    std::shared_ptr<NamespaceRevocations> revocations);
 
 struct AlarmState {
   uint64_t commit;  // last commit both read and in the bucket at this position

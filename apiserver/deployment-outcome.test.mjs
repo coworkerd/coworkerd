@@ -509,6 +509,36 @@ test('the HTTP deployment API distinguishes a confirmed write, an uncertain writ
     base.workers.app.namespaces.Counter = cls;
     base.databases.records = { ...db, restore: null, restoreReceipt: null, restoredAtUnixMs: null };
     objects.set(objectKey(2), Buffer.from(JSON.stringify(base)));
+    await t.test('namespace inspection reports the acquisition time of the displayed term', async () => {
+      const route = root + '/workers/app/namespaces/Counter';
+      const inspect = async expected => {
+        const answer = await request(route, 'GET', undefined, issued.body.credential);
+        assert.equal(answer.status, 200, JSON.stringify(answer));
+        assert.deepEqual(answer.body.owners, [expected]);
+      };
+      const shard = 7;
+      const shardKey = `do/${cls.id}/shards/${shard}/`;
+      const put = (key, value) => objects.set(shardKey + key, Buffer.from(JSON.stringify(value)));
+      const term = (epoch, nodeId, nodeEpoch, acquiredAtUnixMs, previous) => ({
+        format: 1, namespaceId: cls.id, shard, epoch, nodeId, nodeEpoch, acquiredAtUnixMs, previous,
+        reason: 'takeover', instance: 'fixture', nonce: 'a'.repeat(32), partners: [], confirmations: 0,
+      });
+      const initial = { shard, nodeId: 'first', epoch: '42', released: true };
+      const successor = { shard, nodeId: 'second', epoch: '43', released: false };
+      put('epochs/000000000000002a', term('42', 'first', '3', 1730000000123,
+        { epoch: '41', nodeId: 'first', nodeEpoch: '2' }));
+      put('owner', { ...initial, nodeEpoch: '3', writtenAtUnixMs: 1730000009999 });
+      await inspect({ ...initial, epochUpdatedAtUnixMs: 1730000000123 });
+
+      put('owner', { ...successor, nodeEpoch: '4', writtenAtUnixMs: 1730000019999 });
+      await inspect({ ...successor, epochUpdatedAtUnixMs: null });
+      put('epochs/000000000000002b', term('43', 'second', '3', 1730000010123,
+        { epoch: '42', nodeId: 'first', nodeEpoch: '3' }));
+      await inspect({ ...successor, epochUpdatedAtUnixMs: null });
+      put('epochs/000000000000002b', term('43', 'second', '4', 1730000010123,
+        { epoch: '42', nodeId: 'first', nodeEpoch: '3' }));
+      await inspect({ ...successor, epochUpdatedAtUnixMs: 1730000010123 });
+    });
     for (const [route, entry, field, name, revision] of [
       ['/workers/app/namespaces/Counter', cls, 'namespace', 'Counter', 4],
       ['/databases/records', db, 'database', 'records', 6],

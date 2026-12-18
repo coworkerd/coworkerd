@@ -184,6 +184,7 @@ struct DurableShards::Registered final: Routes {
     node->departure = departure;
     KJ_DEFER(node->departure.reset());
     auto active = [&](std::string id) -> kj::Promise<bool> {
+      auto watch = node->revocations->watch(id);
       auto& reader = node->dispatch.checkedReader();
       auto record = co_await reader.registration(id);
       KJ_REQUIRE(authority.live() && (!record || record->namespaceId == id),
@@ -204,9 +205,10 @@ struct DurableShards::Registered final: Routes {
       .settlePartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::SETTLE); },
       .drainPartner = [&] { return node->port.departPartner(self, data::PartnerDeparture::UPLOAD); },
       .active = active,
-      .reclaim = [&](std::string id) {
+      .reclaim = [&](std::string id) -> kj::Promise<void> {
+        auto watch = node->revocations->watch(id);
         node->dispatch.noticeDeletion(id);
-        return node->port.reclaimOwners(self, std::move(id));
+        co_await node->port.reclaimOwners(self, std::move(id));
       },
       .handover = [&](data::TermRecord old) -> kj::Promise<data::Handover> {
         auto held = co_await grant(old.shard);
@@ -285,6 +287,7 @@ private:
     std::unique_ptr<data::BucketMembers> members;
     std::function<bool()> live;
     data::NodeClaim claim;
+    data::NamespaceRevocations::Proof servingProof;
     data::PartnerSchedule<> schedule;
     data::PartnerLinks links;
     std::shared_ptr<data::NodePartners> binding;
@@ -332,9 +335,13 @@ private:
     bool fenced(uint64_t number) const {
       auto it = routes.service.ownerFenceThrough.find(key);
       return (it != routes.service.ownerFenceThrough.end() && number <= it->second) ||
-          claim.revocations->isRevoked({key.first, key.second}, {data::WRITE_GENERATION, number});
+          (!claim.revocations->valid(servingProof, {key.first, key.second}, {data::WRITE_GENERATION, number}) &&
+           !claim.revocations->valid(claim.candidate, {key.first, key.second}, {data::WRITE_GENERATION, number}));
     }
     void adopt(const data::TermRecord& open) {
+      servingProof = claim.revocations->begin(open.shard, {data::WRITE_GENERATION, open.number});
+      claim.candidate = open.number == UINT64_MAX ? nullptr :
+          claim.revocations->begin(open.shard, {data::WRITE_GENERATION, open.number + 1});
       binding = data::NodePartners::bind(*grant, *members, claim, links);
       schedule.adopt(open, links, binding);
     }
@@ -358,6 +365,7 @@ private:
     // Only a partnered return uses ordinary acquisition on the original
     // directory. Keep its receipt identity across a lost PUT or OPEN reply.
     std::optional<state::NodeRegistration> original;
+    data::NamespaceRevocations::Proof proof;
   };
   std::map<Key, Dispatched> unresolved;
 
@@ -625,10 +633,9 @@ private:
       // During a live epoch change the old budget and writers survive.
       // Settle the original LOG slots before freezing the file inventory.
       data::OwnerRestart::Work work;
-      work.stop = [control, live, key](const data::TermRecord& prior) {
+      work.stop = [control, live, key](const data::TermRecord&) {
         KJ_REQUIRE(live() && !control->openings.contains(key),
             "previous writer is still active");
-        control->revocations->revokeTerm(prior.shard, {data::WRITE_GENERATION, prior.number});
       };
       work.settle = [owner = grant.get()](data::TermRecord prior) {
         return owner->settlePreviousWriters(std::move(prior));
@@ -674,6 +681,7 @@ private:
       KJ_REQUIRE(found != unresolved.end() && found->second.proposal == *latest &&
           latest->instance == instance && start != data::Start::VOID, "unrelated or closed local term");
       originalOwner = found->second.original;
+      claim.candidate = found->second.proof;
       KJ_REQUIRE(latest->reason != "restart" || originalOwner, "missing returning holder");
       proposal = *latest;
     } else {
@@ -712,6 +720,7 @@ private:
           latest ? std::optional(latest->owner) : std::nullopt, previous,
           data::choosePartners(ordered, self.nodeId, {}, policy.partners), policy.confirmations};
     }
+    claim.begin(proposal);
     if (originalOwner) {
       // Recheck both receipts even when OPEN already exists. takeOver
       // checks the latest term, release and partner answers. No local
@@ -726,9 +735,10 @@ private:
           directory->recorded(current) && live() && grant->live(), "unverified partnered return");
     }
     claim.selection = std::move(ordered);
-    claim.sending = [this, key, originalOwner](const data::TermRecord& proposal, bool sending) {
+    claim.sending = [this, key, originalOwner, proof = claim.candidate](
+        const data::TermRecord& proposal, bool sending) {
       if (sending) {
-        auto [it, fresh] = unresolved.emplace(key, Dispatched{proposal, originalOwner});
+        auto [it, fresh] = unresolved.emplace(key, Dispatched{proposal, originalOwner, proof});
         KJ_REQUIRE(fresh || (returning.contains(key) && it->second.proposal == proposal),
             "concurrent term create");
       } else if (auto it = unresolved.find(key); it != unresolved.end() && it->second.proposal == proposal) {
@@ -758,6 +768,7 @@ kj::Promise<std::optional<int64_t>> DurableShards::restoreDatabase(catalog::Cata
   KJ_REQUIRE(bool(control) && routes && eligible() && restoring.insert(destination).second,
       "restore unavailable or in progress");
   KJ_DEFER(restoring.erase(destination));
+  auto watch = control->revocations->watch(destination);
   auto grant = co_await data::RestoreGrant::bind(control->dispatch.checkedReader(), control->tenants,
       source, std::move(tenant), std::move(database), destination, std::move(operation));
   auto shard = grant->shard();

@@ -14,6 +14,9 @@
 namespace coworkerd::data {
 
 bool WriterOpening::owns() const {
+  // During a partner change drainOwners() resets the pin's owner.
+  // Its expiry keeps this writer fenced after the prior term leaves
+  // the registry and isRevoked() starts returning false again.
   return start.current() && !owner.expired() && !revocations->isRevoked(winner.shard, term());
 }
 
@@ -420,8 +423,8 @@ struct WriterHost::Writer final: OwnerIO {
   }
 
   kj::Promise<void> ensureHint(AlarmHint hint) {
-    auto store = makeHintStore(objects(), state::formatOnlyBody(opening->start.expected.format),
-        [this] { return leased(); }, opening->space.shards, opening->revocations);
+    auto store = opening->revocations->makeHintStore(objects(), opening->space.namespaceId,
+        state::formatOnlyBody(opening->start.expected.format), [this] { return leased(); }, opening->space.shards);
     co_await store->createOnce(std::move(hint));
   }
   // Eviction carries the current byte charge into the next opening.
