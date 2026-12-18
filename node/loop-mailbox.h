@@ -79,17 +79,13 @@ public:
   KJ_DISALLOW_COPY_AND_MOVE(LoopMailbox);
 
   void post(kj::Own<Entry> entry) {
-    kj::Own<kj::CrossThreadPromiseFulfiller<void>> awake;
-    {
-      std::lock_guard lock(mutex);
-      if (closed) return;
-      auto& sent = *entry;
-      if (last == nullptr) first = kj::mv(entry);
-      else last->next = kj::mv(entry);
-      last = &sent;
-      awake = kj::mv(sleeping);
-    }
-    if (awake.get() != nullptr) awake->fulfill();
+    std::lock_guard lock(mutex);
+    if (closed) return;
+    auto& sent = *entry;
+    if (last == nullptr) first = kj::mv(entry);
+    else last->next = kj::mv(entry);
+    last = &sent;
+    wakeLocked();
   }
   // Calls `func`, which captures nothing, with the side and these arguments.
   template <typename Func, typename... Args>
@@ -97,21 +93,26 @@ public:
 
   void close() {
     kj::Own<Entry> waiting;
-    kj::Own<kj::CrossThreadPromiseFulfiller<void>> awake;
     {
       std::lock_guard lock(mutex);
       if (closed) return;
       closed = true;
       waiting = kj::mv(first);
       last = nullptr;
-      awake = kj::mv(sleeping);
+      wakeLocked();
     }
-    if (awake.get() != nullptr) awake->fulfill();
     while (waiting.get() != nullptr) waiting = kj::mv(waiting->next);
   }
 
 private:
   friend class LoopEnd<Side>;
+
+  // LoopEnd drops the sleeping promise as soon as close() returns. Finish the wake under the same lock,
+  // even when another thread closes first. KJ queues the wake without running the receiver here.
+  void wakeLocked() {
+    auto awake = kj::mv(sleeping);
+    if (awake.get() != nullptr) awake->fulfill();
+  }
 
   kj::Own<Entry> take() {
     std::lock_guard lock(mutex);
