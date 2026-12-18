@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+## 0.7.1 (2026-12-19)
+
+0.7.1 fixes data correctness and what blocked outside users, on top of 0.7.0. Upgrade from 0.7.0 one node at a
+time with the same bucket and node directories. A node directory in which 0.7.1 has removed a returning owner's
+records past the selected history cannot be started by 0.7.0 again. See the
+[0.7.1 release notes](docs/releases/0.7.1.md).
+
+- A node that was killed and restarted in place with the same directory serves its objects again. It checks its
+  retained records against the history its successor selected, keeps the matching part and removes the rest
+  (settlement reason 4 in the local owner recovery journal, which 0.7.0 refuses at startup).
+  [#893](https://github.com/coworkerd/coworkerd/issues/893), [#896](https://github.com/coworkerd/coworkerd/pull/896)
+- A node logs the cause once when it cannot install a selected database, and after one immediate repair attempt
+  allows one new install per second, so requests no longer each start a full download. The caller still gets
+  `503 STORAGE_UNAVAILABLE`. [#895](https://github.com/coworkerd/coworkerd/pull/895)
+- `deleteAll()` confirms the deletion of every stored descendant facet, children before parents, before it
+  writes the parent's clear. A failed call can leave descendants deleted; repeat it to finish.
+  [#819](https://github.com/coworkerd/coworkerd/issues/819)
+- An S3 `HEAD` or `DELETE` answering 404 for a missing bucket is a storage error, no longer a missing object.
+  [#718](https://github.com/coworkerd/coworkerd/issues/718)
+- Every alarm store on a node is created by the one registry that records namespace deletion.
+  [#632](https://github.com/coworkerd/coworkerd/issues/632)
+- Closing a loop mailbox finishes a concurrent wake under the mailbox lock, which removes a data race.
+  [#659](https://github.com/coworkerd/coworkerd/issues/659)
+- `ctx.id.name` is set for objects loaded by name, across nodes, after WebSocket hibernation and in an alarm that
+  wakes a cold object. Requires the kernel `kernel-8be6751dd4f8-run-50294136373-1`.
+  [#855](https://github.com/coworkerd/coworkerd/issues/855)
+- A Worker with a static `cloudflare:email` import and no email binding loads.
+  [#856](https://github.com/coworkerd/coworkerd/issues/856)
+- A node keeps a tenant's resident view across a catalog recheck that finds nothing changed, so the next call is
+  no longer refused with `409 DO_NAMESPACE_UNAVAILABLE`. [#882](https://github.com/coworkerd/coworkerd/pull/882)
+- Namespace inspection reports `epochUpdatedAtUnixMs` for each owner. [#888](https://github.com/coworkerd/coworkerd/pull/888)
+- Each published release also publishes a multi-architecture image to `ghcr.io/coworkerd/coworkerd`, tagged with
+  the version without the `v`. [#898](https://github.com/coworkerd/coworkerd/issues/898)
+- New cluster case `namespace-purge` checks that deleting a class, a database and a tenant removes their stored
+  data ([#573](https://github.com/coworkerd/coworkerd/issues/573)), and a measurement workflow records request
+  interruptions across shard ownership changes ([#698](https://github.com/coworkerd/coworkerd/pull/698)).
+
 ## 0.7.0 (2026-12-18)
 
 0.7.0 has one purpose: the data model. The layout of the bucket is fixed with this release. Durable Object data

@@ -23,7 +23,7 @@ series; Coworkerd adds what a shared, multi-tenant cluster needs around it:
 
 Accounts, billing and user interfaces are left to the platform on top. [Components and boundaries](docs/components.md) describes how the pieces fit together.
 
-## Status: 0.7.0
+## Status: 0.7.1
 
 Stateless Workers, Durable Objects and databases all use one backend, the threaded server. The package ships
 `coworkerd-threaded`, the node daemon, the control plane, the launcher and `cowctl`. Each architecture also has
@@ -39,6 +39,9 @@ loop for each CPU it may use. See the [0.6.4 release notes](docs/releases/0.6.4.
 LTX files per database with shard ownership in terms, and tenant state becomes one directory per tenant that a
 node loads on demand. It starts on a fresh bucket and does not read a 0.6 bucket. See the
 [0.7.0 release notes](docs/releases/0.7.0.md).
+0.7.1 fixes data correctness and what blocked outside users on top of 0.7.0: a node restarted in place serves its
+objects again, `deleteAll()` deletes facets before the parent, Durable Objects have `ctx.id.name`, and each release
+publishes an image to GitHub Container Registry. See the [0.7.1 release notes](docs/releases/0.7.1.md).
 
 The `/v1` API changes only by adding fields and endpoints until 1.0.
 
@@ -68,12 +71,12 @@ Boundaries to know about:
 ## Trying it
 
 With Docker Engine 28 or newer, Docker Compose v2 and Node.js 22.5 or newer, a cluster, a tenant and a first deployed
-Worker from the current 0.7.0 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
+Worker from the current 0.7.1 release take about ten minutes; [docs/guide/quickstart.md](docs/guide/quickstart.md) walks through it:
 
 ```bash
-tar -xzf coworkerd-0.7.0-linux-arm64.tar.gz
-docker load -i coworkerd-0.7.0-linux-arm64-image.tar.gz
-cd coworkerd-0.7.0-linux-arm64 && export PATH="$PWD/bin:$PATH"
+tar -xzf coworkerd-0.7.1-linux-arm64.tar.gz
+docker load -i coworkerd-0.7.1-linux-arm64-image.tar.gz
+cd coworkerd-0.7.1-linux-arm64 && export PATH="$PWD/bin:$PATH"
 (cd docker && docker compose --profile cluster up -d --wait)
 ```
 
