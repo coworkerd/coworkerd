@@ -60,7 +60,12 @@ kj::Promise<void> LocalPartner::inventory(const SessionStart& start, const Looku
         KJ_REQUIRE(start.current() && log.holdsDataEpoch(start.local.nodeEpoch) && registered.revocations &&
             (!revocations || revocations == registered.revocations), "expired partner recovery");
         revocations = std::move(registered.revocations);
-        if (revocations->isNamespaceDeleted(id)) continue;
+        if (revocations->isNamespaceDeleted(id)) {
+          // Keep the deletion visible through the journal pass, including
+          // the interval after CONTROL returned a missing registration.
+          scopes.push_back(kj::heap(std::move(registered.watch)));
+          continue;
+        }
         KJ_REQUIRE(registered.record.has_value() && registered.record->namespaceId == id,
             "missing partner registration");
         scopes.push_back(hold({start, std::move(*registered.record), revocations}));
@@ -229,8 +234,9 @@ kj::Own<void> LocalPartner::hold(const PartnerAuthority& auth) {
   ++scope.users;
   if (inserted) {
     scope.authority = auth;
-    scope.hints = makeHintStore(marks.objects, state::formatOnlyBody(auth.start.expected.format),
-        [this, auth] { return current(auth); }, auth.registration.shards, auth.revocations);
+    scope.hints = auth.revocations->makeHintStore(marks.objects, auth.registration.namespaceId,
+        state::formatOnlyBody(auth.start.expected.format), [this, auth] { return current(auth); },
+        auth.registration.shards);
   }
   KJ_REQUIRE(scope.authority.registration == auth.registration, "changed partner namespace");
   return kj::heap(kj::mv(release));

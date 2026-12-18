@@ -291,7 +291,6 @@ struct ColdSource final: AlarmSource {
   ColdStore& store;
   Shard expected;
   Object target;
-  coworkerd::catalog::NamespaceDispatch* dispatch = nullptr;
   AlarmState sql{12, 20, false};
   bool owner = true, cut = true, lost = false, deletion = false;
   unsigned reads = 0, revision = 1, observed = 0;
@@ -307,7 +306,6 @@ struct ColdSource final: AlarmSource {
   void noteAuthorityLost(const Shard& scope, Term term, bool erased) override {
     expect(scope == expected && term == acquired, "revoked a different shard");
     expect(store.revoked->isRevoked(scope, term), "notified before shared revocation");
-    if (erased && dispatch) dispatch->noticeDeletion(scope.namespaceId);
     lost = true;
     deletion = erased;
     owner = false;
@@ -550,17 +548,26 @@ struct CacheSource final: catalog::CatalogSource, state::NamespaceReader {
   }
 };
 
-void cancelledDeletion(kj::WaitScope& wait) {
+struct NoPublication final: LocatorStore {
+  kj::Promise<void> createLocator(AlarmLocator) override { KJ_UNREACHABLE; }
+  kj::Promise<ObjectListingPage> listLocators(std::string, std::string, std::string) override { KJ_UNREACHABLE; }
+  kj::Promise<bool> locatorPresent(AlarmLocator) override { KJ_UNREACHABLE; }
+  kj::Promise<void> removeLocator(AlarmLocator) override { KJ_UNREACHABLE; }
+};
+
+enum class Check { WAKE, RECONCILE, LOCATOR };
+
+void cancelledDeletion(kj::WaitScope& wait, Check check) {
   ColdCase f;
   CacheSource storage;
   state::ManifestContentGraph graph;
   catalog::TenantCatalog tenants(storage, {1, 8, 100, 10, 100, 1}, "base.test", graph);
   catalog::NamespaceDispatch dispatch(storage, tenants, *f.store.revoked);
-  f.source.dispatch = &dispatch;
   Shard adjacent{shard.namespaceId, 4};
   Object object{shard.namespaceId, "0000000000000004" + std::string(48, 'b')};
   for (auto scope: {shard, adjacent}) {
-    auto adopted = dispatch.adopt(scope, acquired, [] { return true; }).wait(wait);
+    auto adopted = dispatch.adopt(scope, acquired,
+        dispatch.beginGrant(scope, acquired), [] { return true; }).wait(wait);
     expect(std::holds_alternative<catalog::NamespaceOwner>(adopted), "blue failed to adopt shard");
   }
   auto full = tenants.byId("red").wait(wait);
@@ -582,11 +589,25 @@ void cancelledDeletion(kj::WaitScope& wait) {
 
   f.store.onLatest = [&] { f.store.deleted = true; return kj::READY_NOW; };
   f.store.afterLoss = []() -> kj::Promise<void> { return kj::NEVER_DONE; };
+  NoPublication locators;
+  auto operation = [&]() -> kj::Promise<void> {
+    switch (check) {
+      case Check::WAKE: return f.attempt().ignoreResult();
+      case Check::RECONCILE:
+        f.store.names.insert(key(AlarmHint{shard, root.object.objectId, acquired, 1, 10}));
+        return reconcileHints(f.store, f.source, shard, root.object, acquired, {2, std::nullopt}, 1024);
+      case Check::LOCATOR:
+        return publishLocator(locators, f.store, f.source, termLocator(second),
+            [](Shard, Term) -> kj::Promise<std::optional<TermOwner>> { KJ_UNREACHABLE; }).ignoreResult();
+    }
+    KJ_UNREACHABLE;
+  };
   {
-    auto pending = f.attempt();
+    auto pending = operation();
     expect(!pending.poll(wait) && f.store.revoked->isNamespaceDeleted(shard.namespaceId),
         "lost discovery barrier");
-    expect(f.source.deletion, "notification waited for negative reply");
+    expect(f.source.deletion == (check == Check::WAKE), "unexpected source notification before reply");
+    expect(!dispatch.loadedTenant(shard.namespaceId), "namespace still served after deletion");
   }
   expect(std::holds_alternative<catalog::Tenant>(tenants.byId("red").wait(wait)),
       "deletion retained blue pin after cancellation");
@@ -749,7 +770,7 @@ int main() try {
   coldBinding(wait);
   coldSql(wait);
   coldRaces(wait);
-  cancelledDeletion(wait);
+  for (auto check: {Check::RECONCILE, Check::LOCATOR, Check::WAKE}) cancelledDeletion(wait, check);
   minimumFirst(wait);
   sparseCancellation(wait);
   midPassFailure(wait);

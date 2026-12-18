@@ -195,7 +195,8 @@ void databaseReadmission(kj::WaitScope& wait) {
   Object root{scope.namespaceId, state::databaseRootId(scope.namespaceId)};
   Shard shard{root.namespaceId, shardOf(root.objectId, 1024)};
   Term term{WRITE_GENERATION, 1};
-  auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term, [] { return true; }).wait(wait));
+  auto owner = std::get<catalog::NamespaceOwner>(dispatch.adopt(shard, term,
+      dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
   auto target = owner.deployment();
   auto allowed = [&] { return dispatch.forwarded(owner, shard, term, root, target, nullptr); };
   auto retry = [&] { return refreshedOpening(tenants, dispatch, owner, shard, term, root).wait(wait); };
@@ -2205,6 +2206,7 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   auto intent = std::make_shared<VoluntaryDepartureController>(self.nodeId, *disk);
   intent->recover().wait(wait);
   auto registry = std::make_shared<NamespaceRevocations>();
+  auto observation = registry->watch(scope.namespaceId);
   Reader names;
   names.marked = true;
   Catalog catalog;
@@ -2216,7 +2218,7 @@ void leavingPartner(kj::AsyncIoContext& io, const std::filesystem::path& root, c
   routes->departure = intent;
   unsigned markers = 0;
   bindDataHooks(shards, port, alarms, {bucket, [&] { ++markers; return kj::READY_NOW; },
-      dispatch, catalog, recovery, {}, registry, routes});
+      dispatch, catalog, recovery, {}, routes});
   port.start(1).wait(wait);
   refused(port.departPartner(self, PartnerDeparture::CLOSE), wait);
   intent->beginDeparture().wait(wait);
@@ -2301,7 +2303,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
     bindDataHooks(shards, port, alarms, {bucket, [&]() -> kj::Promise<void> {
       KJ_REQUIRE(++markers == 1 || allow, "unknown bucket marker");
       co_return;
-    }, dispatch, catalog, recovery, {}, registry});
+    }, dispatch, catalog, recovery, {}});
     port.start(1).wait(io.waitScope);
     auto exercise = [&]() -> kj::Promise<void> {
       auto step = [&] { return timer.afterDelay(10 * kj::MILLISECONDS); };
@@ -2334,7 +2336,7 @@ void idleDiscard(kj::AsyncIoContext& io, const std::filesystem::path& root, cons
   KJ_REQUIRE(names.marks.contains('b') && names.marks.contains('c') && names.marks.size() == 2 && !catalog.pins);
   for (char id: {'a', 'b', 'c', 'd', 'e'}) {
     bool keep = id == 'b' || id == 'e';
-    KJ_REQUIRE(registry->isNamespaceDeleted(std::string(64, id)) == !keep);
+    KJ_REQUIRE(!registry->isNamespaceDeleted(std::string(64, id)), "partner observation outlived LOG");
     auto row = disk.lookup(position(id, 1));
     KJ_REQUIRE(row.has_value() == keep && (!row || (row->firstRetained == 1 && !row->uploadedThrough)));
   }
@@ -2638,7 +2640,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
       unsigned admissions = 0;
       DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, sessions);
       bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
-          [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }, registry});
+          [&](const state::NodeRegistration& key) { ++admissions; return lookup(key); }});
       port.start(holder.nodeEpoch, std::move(router)).wait(wait);
       port.setMembers(peers);
       selectFixtureGeneration(port);
@@ -2662,8 +2664,7 @@ void runHolder(kj::AsyncIoContext& io, ObjectStore& objects, ObjectStoreConfig c
   PeerAuth auth({"peer.json", 30000}, holder.nodeId, timer);
   DurableLogPort port({holder.nodeId, "two", root, {}}, config, timer, membership, lease, {&auth});
   bindDataHooks(shards, port, alarms, {bucket, marker, dispatch, catalog, {*io.lowLevelProvider, scratch},
-      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; },
-      registry});
+      [&](const state::NodeRegistration& key) { return active && active->admitted ? lookup(key) : std::nullopt; }});
   port.start(holder.nodeEpoch).wait(wait);
   port.setMembers(peers);
   Holder service(auth, port, shards, objects, bucket, registry, phase, peers);
@@ -2817,7 +2818,7 @@ kj::Own<void> bindListenerPort(kj::AsyncIoContext& io, DurableLogPort& port, con
   auto remote = id == "a" ? state::NodeRegistration{"b", "instance-b", 9} :
       state::NodeRegistration{"a", "instance-a", 7};
   bindDataHooks(fixture->shards, port, fixture->alarms, {bucket, marker, fixture->dispatch, fixture->tenants,
-      {*io.lowLevelProvider, fixture->scratch}, admittedPeer(bucket, remote), fixture->registry});
+      {*io.lowLevelProvider, fixture->scratch}, admittedPeer(bucket, remote)});
   return kj::mv(fixture);
 }
 
@@ -2892,6 +2893,7 @@ void nodePortTest(std::string_view mode) {
   Reader namespaces;
   Catalog catalog;
   auto registry = std::make_shared<NamespaceRevocations>();
+  auto observation = registry->watch(scope.namespaceId);
   catalog::NamespaceDispatch dispatch(namespaces, catalog, *registry);
   if (mode == "data-port-holder") {
     std::getline(std::cin, expected.clusterId);
@@ -2952,7 +2954,6 @@ void nodePortTest(std::string_view mode) {
   DataHooks hooks{expected, marker, dispatch, catalog, recovery};
   RouteProbe routeProbe;
   if (mode == "data-port-log") {
-    hooks.revocations = registry;
     membership.instance = "one";
     membership.grantedTtlSeconds = 60;
     membership.livenessGraceMs = 1000;
@@ -2996,7 +2997,8 @@ void nodePortTest(std::string_view mode) {
         co_return result;
       }
     } retry(namespaces, delayed.promise);
-    catalog::NamespaceDispatch observed(retry, catalog, *registry);
+    auto idleRegistry = std::make_shared<NamespaceRevocations>();
+    catalog::NamespaceDispatch observed(retry, catalog, *idleRegistry);
     {
       auto fs = kj::newDiskFilesystem();
       auto path = fs->getCurrentPath().evalNative(root.c_str()).eval("partner-records");
@@ -3011,7 +3013,7 @@ void nodePortTest(std::string_view mode) {
       DurableLogPort idle(settings, config, timer, membership, lease);
       bindDataHooks(unattended, idle, alarms, {expected, [&]() -> kj::Promise<void> {
         KJ_REQUIRE(!(co_await xs::check(reader, state::Access::READ, member)));
-      }, observed, catalog, recovery, {}, registry});
+      }, observed, catalog, recovery, {}});
       idle.start(1).wait(wait);
       timer.timeoutAfter(10 * kj::SECONDS, awaitIdleLogs(objects, timer, expected.format)).wait(wait);
       KJ_REQUIRE(retry.live >= 2 && retry.checked && retry.waiting == 1 && delayed.fulfiller->isWaiting(),
@@ -3086,7 +3088,7 @@ void nodePortTest(std::string_view mode) {
   auto& port = *instance;
   std::optional<ProcessPool::DurableChannel> channel;
   if (mode == "data-port-log") {
-    channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, registry, *hooks.routes);
+    channel = bindWriterChannels(shards, port, alarms, expected, live, recovery, *hooks.routes);
   } else {
     bindDataHooks(shards, port, alarms, hooks);
   }
@@ -3115,8 +3117,17 @@ void nodePortTest(std::string_view mode) {
   auto withdrawn = grant->terms(std::move(denied));
   refused(withdrawn.checkMarker(), wait);
   Term term{WRITE_GENERATION, 1};
-  KJ_REQUIRE(!grant->adopt(term, [] { return false; }).wait(wait) && !catalog.pins);
+  KJ_REQUIRE(!grant->adopt(term, registry->begin(scope, term), [] { return false; }).wait(wait) && !catalog.pins);
   if (!bucket) {
+    NodeClaim claim{registry, [](const TermRecord&) { return false; }};
+    KJ_REQUIRE(claim.checks().fenced(emptyTerm), "unproven candidate");
+    claim.begin(emptyTerm);
+    auto checks = claim.checks();
+    KJ_REQUIRE(!checks.fenced(emptyTerm));
+    grant->release(term);
+    KJ_REQUIRE(checks.fenced(emptyTerm) && !registry->isRevoked(scope, term) &&
+        !grant->adopt(term, claim.candidate, [] { return true; }).wait(wait) && !catalog.pins,
+        "late candidate reacquired after retirement");
     auto inventory = port.departureInventory(self).wait(wait);
     KJ_REQUIRE(inventory.rosters == std::vector<TermRecord>{emptyTerm} && inventory.retained.streams.empty(),
         "departure lost an idle sole holder or charged a settled stream");
@@ -3195,8 +3206,9 @@ void nodePortTest(std::string_view mode) {
       routeWriter(wait, objects, shards, *grant, routeProbe, membership, expected.format);
       KJ_REQUIRE(catalog.pins == 1);
       logWriter(wait, timer, port, *grant, *channel, namespaces, catalog, shards, expected, root);
+      auto delayed = registry->begin(scope, term);
       shards.fenceOwner(scope.namespaceId, scope.number, 1);
-      KJ_REQUIRE(!catalog.pins && registry->isRevoked(scope, term) && !shards.heldCount() &&
+      KJ_REQUIRE(!catalog.pins && !registry->valid(delayed, scope, term) && !shards.heldCount() &&
           !shards.heldShardEpoch(scope.namespaceId, scope.number) &&
           shards.accept(scope.namespaceId, scope.number, 1, "caller").wait(wait).status == 409 &&
           shards.route(scope.namespaceId, scope.number).wait(wait).kind == ShardRoute::Kind::REFUSE);
@@ -3235,7 +3247,7 @@ void nodePortTest(std::string_view mode) {
         catalog::NamespaceDispatch freshDispatch(namespaces, catalog, *freshRegistry);
         DurableShards replacement({"owner"}, config, network, timer, membership, [] { return false; });
         DurableLogPort nextPort({"owner", "two", root, {}}, config, timer, membership, lease, {&auth});
-        DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}, freshRegistry};
+        DataHooks nextHooks{expected, marker, freshDispatch, catalog, recovery, {}};
         std::function<bool(NodeGrant&)> route;
         if (mode == "data-port-resume") {
           membership.instance = "two";
@@ -3383,7 +3395,7 @@ void nodePortTest(std::string_view mode) {
       return;
     }
   }
-  KJ_REQUIRE(grant->adopt(term, [] { return true; }).wait(wait) && catalog.pins == 1);
+  KJ_REQUIRE(grant->adopt(term, registry->begin(scope, term), [] { return true; }).wait(wait) && catalog.pins == 1);
   grant->release(term);
   KJ_REQUIRE(!catalog.pins);
   if (!bucket) {

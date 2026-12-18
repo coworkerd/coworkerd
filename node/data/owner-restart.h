@@ -68,6 +68,7 @@ private:
   state::NodeRegistration current;
   const VoluntaryDepartureController& admission;
   TermRecord old;
+  NamespaceRevocations::Proof previousWriter;
   // No local proposal when the successor was already in the bucket.
   std::optional<TermRecord> proposal;
   Work work;

@@ -109,6 +109,20 @@ std::string alarmWakePrefix(const std::string& nodeId) {
   require(nodeIdName(nodeId));
   return alarmWakePrefix() + nodeId + '/';
 }
+std::optional<std::string> parseAlarmOwnerPrefix(View name) {
+  if (!consume(name, alarmWakePrefix())) return std::nullopt;
+  std::string owner(take(name));
+  if (!name.empty() || !nodeIdName(owner)) return std::nullopt;
+  return owner;
+}
+
+std::optional<uint64_t> parseAlarmEpochPrefix(View name, const std::string& nodeId) {
+  uint64_t epoch;
+  if (!consume(name, alarmWakePrefix()) || take(name) != nodeId ||
+      !readDecimal(take(name), epoch, 20) || !epoch || !name.empty()) return std::nullopt;
+  return epoch;
+}
+
 std::string alarmWakePrefix(const std::string& nodeId, uint64_t memberEpoch, const Shard& shard,
     uint64_t shardEpoch) {
   require(memberEpoch && shardEpoch);

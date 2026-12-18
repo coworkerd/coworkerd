@@ -414,7 +414,7 @@ void ownerRestartTest(kj::WaitScope& wait, kj::Timer& timer, ObjectStore& object
   OwnerRestart::Work work{
     [&](const TermRecord& term) { KJ_REQUIRE(term == old && ++stops == 1); },
     [&](TermRecord term) -> kj::Promise<void> {
-      KJ_REQUIRE(term == old && stops == 1 && ++settles == 1);
+      KJ_REQUIRE(term == old && stops == 1 && ++settles == 1 && registry->isRevoked(scope, prior));
       entered.fulfiller->fulfill();
       co_await kj::mv(resume.promise);
     },
