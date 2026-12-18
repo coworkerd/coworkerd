@@ -180,10 +180,15 @@ public:
       AlarmSource* observer = nullptr) {
     validateShard(shard);
     validateReadTerm(term);
-    if (co_await store.exists(state::key(state::NamespaceKey{shard.namespaceId, true}))) {
+    // Nodes can read namespace marks but cannot list namespaces. GET gives
+    // the missing-key evidence that a bare HEAD 404 cannot provide here.
+    auto mark = co_await store.get(state::key(state::NamespaceKey{shard.namespaceId, true}));
+    if (mark.status == 200) {
       loseAuthority(shard, term, true, observer);
       co_return false;
     }
+    requireStorage(mark.status == 404 && objectErrorCode(mark.bytes) == "NoSuchKey",
+        "could not verify namespace deletion mark");
     const auto ownKey = key(EpochKey{shard, term.number, EpochKey::TERM});
     if (!co_await store.exists(ownKey)) {
       // Section 10: for an acquired term (`latest()`), a missing term file is

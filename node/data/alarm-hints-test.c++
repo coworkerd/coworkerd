@@ -2672,6 +2672,7 @@ class RawLoopbackS3Server final: private kj::TaskSet::ErrorHandler {
 public:
   std::map<std::string, std::string> objects;
   bool bucketMissing = false;
+  bool bareNamespace404 = false;
   bool denyReadsUnderAlarmWake = true;
   uint64_t deniedReadCalls = 0;
   uint64_t totalRequests = 0;
@@ -2694,6 +2695,7 @@ public:
   uint64_t latestCycleCalls = 0;
   std::function<void(const std::string&)> onBeforePut;
   std::function<void(const std::string&)> onBeforeHead;
+  std::function<void(const std::string&)> onBeforeGet;
 
   RawLoopbackS3Server(kj::Own<kj::ConnectionReceiver> listener)
       : listener(kj::mv(listener)), tasks(*this) {
@@ -2826,6 +2828,11 @@ private:
         queryParam(query, "list-type") == "2") {
       ++listCalls;
       const auto prefix = queryParam(query, "prefix");
+      // The node can read a namespace mark, but cannot list namespaces.
+      if (prefix.starts_with("namespaces/")) {
+        co_await sendHttp(*stream, 403, "Forbidden", "<Error><Code>AccessDenied</Code></Error>");
+        co_return;
+      }
       const auto delimiter = queryParam(query, "delimiter");
       const auto startAfter = queryParam(query, "start-after");
       const auto token = queryParam(query, "continuation-token");
@@ -2952,9 +2959,15 @@ private:
     }
 
     if (method == "GET") {
+      if (onBeforeGet) onBeforeGet(objKey);
       const auto it = objects.find(objKey);
-      if (it == objects.end()) co_await sendHttp(*stream, 404, "Not Found", "");
-      else co_await sendHttp(*stream, 200, "OK", it->second);
+      if (it != objects.end()) {
+        co_await sendHttp(*stream, 200, "OK", it->second);
+      } else if (objKey.starts_with("namespaces/") && !bareNamespace404) {
+        co_await sendHttp(*stream, 404, "Not Found", "<Error><Code>NoSuchKey</Code></Error>");
+      } else {
+        co_await sendHttp(*stream, 404, "Not Found", "");
+      }
       co_return;
     }
 
@@ -3391,6 +3404,10 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     KJ_REQUIRE(throwsStorageFailure([&] { (void)hintStore->latest(SHARD_A, t2).wait(wait); }));
     KJ_REQUIRE(!mainRevocations->isRevoked(SHARD_A, t2));
     s3.bucketMissing = false;
+    s3.bareNamespace404 = true;
+    KJ_REQUIRE(throwsStorageFailure([&] { (void)hintStore->latest(SHARD_A, t2).wait(wait); }));
+    KJ_REQUIRE(!mainRevocations->isRevoked(SHARD_A, t2));
+    s3.bareNamespace404 = false;
 
     // Items 15 & 27: Direct createOnce(), remove(), and listObject() on real ObjectHintStore
     // MUST reject a shard-0 object placed under shard 1 BEFORE issuing ANY HTTP request
@@ -3512,19 +3529,30 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     KJ_REQUIRE(!mainRevocations->isRevoked(SHARD_A, t2),
         "absent-term candidate probe must not permanently revoke term 2");
     s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::TERM})] = FORMAT_BODY;
-    s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::START})] = FORMAT_BODY;
-    KJ_REQUIRE(hintStore->latest(SHARD_A, t2).wait(wait));
     {
       FakeAlarmSource probeSource;
       probeSource.shard = SHARD_A;
       probeSource.ownedTerm = t2;
       probeSource.revocations = mainRevocations;
+
+      // A node must be able to publish the locator before OPEN with read-only
+      // access to namespaces and no read access to the locator itself.
+      auto locators = makeLocatorStore(objectStore, alwaysValidLease());
+      const AlarmLocator locator{"node-a", 1, SHARD_A, 2, std::string(32, '2')};
+      KJ_REQUIRE(publishLocator(*locators, *hintStore, probeSource, locator,
+          [](Shard, Term) -> kj::Promise<std::optional<TermOwner>> {
+            co_return TermOwner{"node-a", 1};
+          }).wait(wait));
+      KJ_REQUIRE(s3.objects.contains(key(locator)));
+      s3.objects[key(EpochKey{SHARD_A, 2, EpochKey::START})] = FORMAT_BODY;
+      KJ_REQUIRE(hintStore->latest(SHARD_A, t2).wait(wait));
       probeSource.nowUnixMs = 1500;
       probeSource.dbs[OBJ_1] = AuthoritativeDb::synced(1, 1000, true, /*autoUploadOnFire=*/true);
       probeSource.dbs[OBJ_2] = AuthoritativeDb::synced(1, 3000, true, true);
       wakeDue(*hintStore, probeSource, SHARD_A, t2, 1500, SHARD_COUNT).wait(wait);
       KJ_REQUIRE(probeSource.dbs[OBJ_1].opens == 1 && probeSource.dbs[OBJ_1].firedCount == 1,
           "source sharing mainRevocations must wake and dispatch term 2 after delayed create lands");
+      s3.objects.erase(key(locator));
     }
 
     for (const uint64_t cycleLen : {uint64_t{2}, uint64_t{1200}}) {
@@ -3554,7 +3582,7 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     KJ_REQUIRE(hintStore->latest(SHARD_A, Term{WRITE_GENERATION, 3}).wait(wait));
 
     // Item 26 (b): Direct `latest()` on an acquired term whose `.deleted` mark is created
-    // and term removed RIGHT BETWEEN the `.deleted` HEAD (sees no mark) and the own-term
+    // and term removed RIGHT BETWEEN the `.deleted` GET (sees no mark) and the own-term
     // HEAD (sees no term) MUST revoke the term on the shared registry (§10), stopping a
     // paused dispatch for that acquired term!
     {
@@ -3595,14 +3623,15 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       entered.promise.wait(wait);
       KJ_REQUIRE(src26.heldReads.size() == 1 && src26.dbs[OBJ_1].firedCount == 0);
 
-      // Direct latest(): first HEAD sees NO `.deleted`; right before the second HEAD
+      // Direct latest(): GET sees NO `.deleted`; right before the HEAD
       // (own term), control plane plants `.deleted` AND removes term 4!
-      bool sawDeletedHead = false;
+      bool sawDeletedGet = false;
       bool deletedAndRemovedTerm = false;
+      s3.onBeforeGet = [&](const std::string& name) {
+        if (name == nsDelKey) sawDeletedGet = true;
+      };
       s3.onBeforeHead = [&](const std::string& headKey) {
-        if (headKey == nsDelKey) {
-          sawDeletedHead = true;
-        } else if (sawDeletedHead && !deletedAndRemovedTerm && headKey == t4TermKey) {
+        if (sawDeletedGet && !deletedAndRemovedTerm && headKey == t4TermKey) {
           deletedAndRemovedTerm = true;
           s3.objects[nsDelKey] = FORMAT_BODY;
           s3.objects.erase(t4TermKey);
@@ -3610,7 +3639,8 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
       };
       KJ_REQUIRE(!store26->latest(SHARD_A, t4).wait(wait));
       s3.onBeforeHead = nullptr;
-      KJ_REQUIRE(sawDeletedHead && deletedAndRemovedTerm);
+      s3.onBeforeGet = nullptr;
+      KJ_REQUIRE(sawDeletedGet && deletedAndRemovedTerm);
       KJ_REQUIRE(rev26->isRevoked(SHARD_A, t4),
           "direct latest() finding acquired term absent must revoke term on shared registry (§10)");
 
