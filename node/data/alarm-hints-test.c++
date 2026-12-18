@@ -2671,6 +2671,7 @@ void testColdTenantResolutionLocatorLifecycleIsolationAndOwnerBinding(kj::WaitSc
 class RawLoopbackS3Server final: private kj::TaskSet::ErrorHandler {
 public:
   std::map<std::string, std::string> objects;
+  bool bucketMissing = false;
   bool denyReadsUnderAlarmWake = true;
   uint64_t deniedReadCalls = 0;
   uint64_t totalRequests = 0;
@@ -2813,6 +2814,12 @@ private:
     const std::string objKey = path.starts_with(bucketPrefix)
         ? decodeUrl(path.substr(bucketPrefix.size()))
         : std::string{};
+
+    if (bucketMissing) {
+      co_await sendHttp(*stream, 404, "Not Found", "<Error><Code>NoSuchBucket</Code></Error>",
+          method == "HEAD");
+      co_return;
+    }
 
     // ListObjectsV2 (GET /coworkerd?list-type=2... or /coworkerd/?list-type=2...)
     if (method == "GET" && (path == "/coworkerd" || path == "/coworkerd/") &&
@@ -3377,6 +3384,13 @@ void testRealObjectStoreHintAndLocatorAdapters(kj::AsyncIoContext& io) {
     const AlarmHint h3{SHARD_A, OBJ_2, t2, 1, 3000};
     const AlarmHint hDropOk{SHARD_A, OBJ_1, t2, 3, 4000};
     const AlarmHint hDropMiss{SHARD_A, OBJ_1, t2, 4, 5000};
+
+    // A missing bucket proves neither cleanup nor loss of this term.
+    s3.bucketMissing = true;
+    KJ_REQUIRE(throwsStorageFailure([&] { hintStore->remove(h1).wait(wait); }));
+    KJ_REQUIRE(throwsStorageFailure([&] { (void)hintStore->latest(SHARD_A, t2).wait(wait); }));
+    KJ_REQUIRE(!mainRevocations->isRevoked(SHARD_A, t2));
+    s3.bucketMissing = false;
 
     // Items 15 & 27: Direct createOnce(), remove(), and listObject() on real ObjectHintStore
     // MUST reject a shard-0 object placed under shard 1 BEFORE issuing ANY HTTP request
