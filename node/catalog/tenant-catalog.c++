@@ -236,6 +236,14 @@ struct TenantCatalog::State {
     bool replacing = it != residents.end();
     bool full = !replacing && residents.size() >= limits.maxTenants;
     if (full && lru.empty()) return LookupError::CACHE_FULL;
+    // complete() verified the content addressed by the manifest. Hostname
+    // proofs can change independently. Reuse a live view only when both
+    // match, before accept() records it or filters out superseded proofs.
+    if (replacing && !it->second.unavailable) {
+      auto& resident = it->second.tenant;
+      if (resident->manifest == tenant->manifest &&
+          std::ranges::equal(resident->verified, tenant->verified, sameClaim)) tenant = resident;
+    }
     auto checkedAt = source.monotonicMs();
     if (events) {
       tenant = events->accept(serial, std::move(tenant), checkedAt);

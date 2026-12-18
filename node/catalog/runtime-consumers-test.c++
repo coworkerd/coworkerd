@@ -1194,6 +1194,9 @@ void ownedReloads(kj::WaitScope& wait) {
         []() -> kj::Promise<bool> { return true; }, [](const auto&) { return true; }).wait(wait);
     check(grant != nullptr, "shard grant refused");
     grants.push_back(std::move(grant));
+    // Retire the content with a new revision. An unchanged recheck keeps it resident.
+    ++a->manifest.revision;
+    ++a->manifest.computation[0];
     store.now += 1000;
     catalog.recheckDue().wait(wait);
     check(!previous.expired(), "lost in-flight request");

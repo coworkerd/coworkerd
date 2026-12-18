@@ -3578,6 +3578,21 @@ void trialSources(kj::WaitScope& wait) {
   drain.wait(wait);
   check(std::holds_alternative<ReceivedWorker>(tryLocal().wait(wait)), "verified refresh still blocked trial");
 
+  // The creation notice can arrive while the first trial reads its definition.
+  auto definitionRead = kj::newPromiseAndFulfiller<void>();
+  refreshing.store.delay = key(site.key);
+  refreshing.store.gate = &definitionRead.promise;
+  auto reading = tryLocal();
+  check(!reading.poll(wait) && !refreshing.store.gate, "trial did not wait for its definition");
+  auto checks = refreshing.store.reads.at(refreshing.hint);
+  refreshing.feed.records[key(ChangeKey{refreshing.feed.b, 2})].revisions = {{"a", 1}};
+  refreshing.live.poll(8, false, false).wait(wait);
+  refreshing.live.drain().wait(wait);
+  check(refreshing.store.reads.at(refreshing.hint) > checks && refreshing.report().took({refreshing.feed.b, 2}, "a"),
+      "creation notice did not refresh the trial base");
+  definitionRead.fulfiller->fulfill();
+  check(std::holds_alternative<ReceivedWorker>(reading.wait(wait)), "unchanged refresh refused a reading trial");
+
   auto stall = kj::newPromiseAndFulfiller<void>();
   refreshing.store.delay = key(dir.key);
   refreshing.store.gate = &stall.promise;
@@ -3622,10 +3637,34 @@ void detachedActorSource(kj::WaitScope& wait) {
     auto source = [&] { return gateway.ingress.actorSource("a/actor", "live"); };
     check(!source(), "cold actor borrowed an unrelated tenant");
     auto initial = std::get<RuntimeRequest>(n.route(wait)).views().source;
+    auto& dispatch = n.live.dispatch();
+    data::Object object{ns, std::string(64, 'e')};
+    data::Shard shard{ns, data::shardOf(object.objectId, 1024)};
+    data::Term term{1, 3};
+    auto owner = std::get<NamespaceOwner>(dispatch.adopt(shard, term,
+        dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
+    auto alarm = [&] { return dispatch.alarm(owner, shard, term, object, "a"); };
+    auto forwarded = [&] {
+      return dispatch.forwarded(owner, shard, term, object, owner.deployment(), &*owner.version);
+    };
+    check(owner.version && alarm() && forwarded(), "missing initial dispatch authority");
+    auto checks = n.store.reads.at(n.hint);
     n.source.now = 10;
     n.live.recheckDue().wait(wait);
     n.live.drain().wait(wait);
-    check(!n.live.tenants().isCurrent(initial), "missed resident recheck");
+    check(n.store.reads.at(n.hint) > checks, "missed resident recheck");
+    check(alarm() && forwarded() && n.live.tenants().isCurrent(initial),
+        "unchanged recheck refused an alarm or forwarded call");
+
+    // Losing a hostname proof changes the view even at the same revision.
+    n.store.data[key(HostnameKey{n.host, 8})] = encodeClaim({n.host, "b", "02", 8});
+    n.source.now = 20;
+    n.live.recheckDue().wait(wait);
+    n.live.drain().wait(wait);
+    auto changed = std::get<Tenant>(n.live.tenants().byId("a").wait(wait));
+    check(!alarm() && !forwarded() && !n.live.tenants().isCurrent(initial) && changed->verified.empty(),
+        "lost hostname proof kept the old view current");
+    dispatch.release(shard, term);
     auto reads = n.store.reads;
     auto selected = source();
     check(selected && selected->tenant()->manifest.privateNetwork && !selected->needsPolicy() &&
@@ -4355,7 +4394,8 @@ void residentContent(kj::WaitScope& wait) {
   f.store.put(f.asset);
   f.source.now = 400;
   catalog.recheckDue().wait(wait);
-  check(std::holds_alternative<Tenant>(catalog.byId("a").wait(wait)), "failed to restore the verified tenant");
+  check(std::holds_alternative<Tenant>(catalog.byId("a").wait(wait)) && !catalog.isCurrent(held),
+      "recovery failed or revived a withdrawn view");
 }
 }  // namespace
 

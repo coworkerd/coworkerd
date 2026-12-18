@@ -272,8 +272,8 @@ void RuntimeConsumers::refresh(std::vector<RuntimeTicket>& work, const std::stri
 std::vector<RuntimeTicket> RuntimeConsumers::publish(Tenant view, std::span<const std::string> callers) {
   const auto& m = view->manifest;
   auto old = current(m.tenantId);
-  // Catalog rechecks allocate fresh views. The immutable manifest revision
-  // determines the runtime inputs. Host proofs stay with route selection.
+  // The immutable manifest revision determines the runtime inputs.
+  // A new view with different host proofs only affects route selection.
   if (old && (sameRevision(old->revision->view(), view) ||
       old->revision->view()->manifest.revision > m.revision)) return {};
   auto next = std::make_shared<RuntimeUpdate>(RuntimeUpdate{retain(view), {}});
