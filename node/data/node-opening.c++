@@ -85,13 +85,12 @@ struct JoinedOpen {
 struct HintAuthority final: AlarmSource {
   const TermRecord& proposal;
   std::shared_ptr<NamespaceRevocations> registry;
-  catalog::NamespaceDispatch& dispatch;
   std::function<bool()> current;
   std::function<void()> displaced;
 
   HintAuthority(const TermRecord& proposal, std::shared_ptr<NamespaceRevocations> registry,
-      catalog::NamespaceDispatch& dispatch, std::function<bool()> current, std::function<void()> displaced)
-      : proposal(proposal), registry(std::move(registry)), dispatch(dispatch),
+      std::function<bool()> current, std::function<void()> displaced)
+      : proposal(proposal), registry(std::move(registry)),
         current(std::move(current)), displaced(std::move(displaced)) {}
 
   kj::Promise<AlarmState> readAlarm(Object, Term) override { KJ_FAIL_REQUIRE("hint access cannot read SQL"); }
@@ -101,20 +100,21 @@ struct HintAuthority final: AlarmSource {
         !registry->isRevoked(shard, term) && current();
   }
   void noteAuthorityLost(const Shard& shard, Term term, bool deleted) override {
-    if (deleted) dispatch.noticeDeletion(shard.namespaceId);
-    else registry->revokeTerm(shard, term);
+    if (!deleted) registry->revokeTerm(shard, term);
     if (displaced) displaced();
   }
   std::shared_ptr<NamespaceRevocations> sharedRevocations() const override { return registry; }
 };
 }  // namespace
 
-TermChecks NodeClaim::checks() const {
+TermChecks NodeClaim::checks(NamespaceRevocations::Proof held) const {
   KJ_REQUIRE(bool(revocations) && fenced, "missing node authority");
   TermChecks result;
-  result.fenced = [registry = revocations, stopped = fenced](const TermRecord& proposal) {
-    return stopped(proposal) ||
-        registry->isRevoked(proposal.shard, {WRITE_GENERATION, proposal.number});
+  result.fenced = [registry = revocations, stopped = fenced, candidate = candidate,
+      held = std::move(held)](const TermRecord& proposal) {
+    Term term{WRITE_GENERATION, proposal.number};
+    return stopped(proposal) || (!registry->valid(candidate, proposal.shard, term) &&
+        !registry->valid(held, proposal.shard, term));
   };
   result.waitToDispatch = waitToDispatch;
   result.afterCreate = afterCreate;
@@ -129,6 +129,8 @@ kj::Promise<Takeover> NodeGrant::acquire(BucketMembers& members, NodeClaim claim
 
 kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim, NodeFinish transport,
     TermRecord proposal, std::optional<uint64_t> uploadedSoleTerm, PartnerPolicy policy) {
+  KJ_REQUIRE(claim.revocations == node->revocations, "foreign alarm registry");
+  claim.begin(proposal);
   auto current = [this, &proposal, fenced = claim.checks().fenced] {
     return live() && canAcquire(proposal) && !stopped(proposal) && !fenced(proposal);
   };
@@ -138,7 +140,7 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
   }
   auto hooks = transport.bind(proposal, bucket, [&](const TermRecord& candidate) {
     return proposal == candidate && current();
-  }, [&, registry = claim.revocations](Shard scope, Term from, Term to, std::string cursor)
+  }, [&, registry = node->revocations](Shard scope, Term from, Term to, std::string cursor)
       -> kj::Promise<PartnerPage> {
     KJ_REQUIRE(scope == shard && current(), "obsolete local finish");
     PartnerAuthority auth{{bucket, local, node->peers.ticket(local)}, record, registry};
@@ -152,8 +154,8 @@ kj::Promise<Takeover> NodeGrant::attempt(BucketMembers& members, NodeClaim claim
     return node->port.finishPage(std::move(request));
   });
   PartnerRound round(proposal, bucket, record.shards, transport.timer, transport.timeout, std::move(hooks));
-  auto hints = makeHintStore(objects, state::formatOnlyBody(bucket.format), current,
-      record.shards, claim.revocations);
+  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
+      state::formatOnlyBody(bucket.format), current, record.shards);
   auto due = [&](Shard scope, Term successor, std::vector<Database> page) -> kj::Promise<void> {
     KJ_REQUIRE(scope == shard && (successor == Term{WRITE_GENERATION, proposal.number}) && current(),
         "obsolete partner hint page");
@@ -168,16 +170,18 @@ void NodeGrant::bindLocator(TermChecks& checks, const NodeClaim& claim, const Te
   auto current = [this, &proposal, operation = checks.live, fenced = checks.fenced] {
     return live() && (!operation || operation()) && !stopped(proposal) && !fenced(proposal);
   };
-  checks.confirmLocator = [this, &proposal, current, registry = claim.revocations,
+  KJ_REQUIRE(claim.revocations == node->revocations, "foreign alarm registry");
+  checks.confirmLocator = [this, &proposal, current, registry = node->revocations,
       observe = claim.beforeLocator, displaced = std::move(displaced)](AlarmLocator clue)
       -> kj::Promise<AlarmLocator> {
     KJ_REQUIRE(current() && clue == termLocator(proposal), "unrelated or expired locator");
     if (observe) co_await observe(clue);
     KJ_REQUIRE(current(), "candidate lost before locator publication");
     auto format = node->peers.bucket().format;
-    HintAuthority source(proposal, registry, node->dispatch, current, displaced);
+    HintAuthority source(proposal, registry, current, displaced);
     auto locators = makeLocatorStore(objects, current);
-    auto hints = makeHintStore(objects, state::formatOnlyBody(format), current, record.shards, registry);
+    auto hints = registry->makeHintStore(objects, shard.namespaceId,
+        state::formatOnlyBody(format), current, record.shards);
     auto winner = [&](Shard scope, Term term) -> kj::Promise<std::optional<TermOwner>> {
       KJ_REQUIRE(source.stillOwner(scope, term), "expired locator owner");
       auto value = co_await objects.get(key(EpochKey{scope, term.number, EpochKey::TERM}));
@@ -233,6 +237,7 @@ struct OpenedShard {
   state::NamespaceRegistration registration;
   std::map<OpeningKey, std::weak_ptr<RootRoute>> routing;
   Term term;
+  NamespaceRevocations::Proof proof;
   ShardOpenings cuts;
   std::weak_ptr<NodePartners> partners;
   std::shared_ptr<RestoreGrant> restore;
@@ -494,7 +499,7 @@ static kj::Promise<DurableLog::ObjectReady> checkRootSelection(std::shared_ptr<N
     // the active namespace and the same OPEN, even before the first write.
     auto registered = co_await node->shards.dataGrant(shard);
     if (!live() || registered->registration() != pending->registration) co_return stale;
-    auto serving = co_await node->dispatch.adopt(shard, pending->term, live);
+    auto serving = co_await node->dispatch.adopt(shard, pending->term, pending->proof, live);
     auto owner = std::get_if<catalog::NamespaceOwner>(&serving);
     if (!owner || !grant->activated(*owner) || !live()) co_return stale;
     node->shards.monitorRestored(std::move(registered), pending->winner);
@@ -781,7 +786,8 @@ std::shared_ptr<NodePartners> NodePartners::bind(NodeGrant& grant, BucketMembers
     NodeClaim claim, PartnerLinks& links, LeavingIO* worker,
     std::function<void(const PartnerLinks::Refresh::Visit&)> streams) {
   auto it = grant.node->openings.find({grant.shard.namespaceId, grant.shard.number});
-  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations && claim.fenced && (!worker || streams),
+  KJ_REQUIRE(grant.live() && it != grant.node->openings.end() && claim.revocations == grant.node->revocations &&
+      claim.fenced && (!worker || streams),
       "incomplete partner binding");
   auto held = it->second;
   auto refresh = links.bind(grant.record.shards,
@@ -848,7 +854,7 @@ bool NodePartners::active() const {
 }
 
 BucketTerms<ObjectStore, TermCodecs> NodePartners::store() {
-  auto bound = members.bind(original.shard, transition.bind(claim.checks()));
+  auto bound = members.bind(original.shard, transition.bind(claim.checks(held->proof)));
   bound.live = [this, check = std::move(bound.live)] {
     return active() && (!check || check());
   };
@@ -874,6 +880,7 @@ std::optional<TermRecord> NodePartners::propose(std::string nonce, uint64_t now)
   KJ_REQUIRE(active(), "obsolete partner proposal");
   if (!pending) pending = transition.propose(std::move(nonce), now);
   if (!pending) return {};
+  claim.begin(pending->next);
   return pending->next;
 }
 
@@ -929,13 +936,14 @@ kj::Promise<Takeover> NodePartners::change() {
     held->returningFrom.reset();
     held->winner = std::move(next);
     held->term = term;
+    held->proof = grant->node->revocations->hold(original.shard, term);
     held->draining = false;
     held->partners.reset();
     grant->node->dispatch.release(original.shard, prior);
     links.adopted(held->winner);
     grant->node->port.refreshDataPeers();
   };
-  if (!authorized() || !co_await grant->adopt(term, authorized, install))
+  if (!authorized() || !co_await grant->adopt(term, claim.candidate, authorized, install))
     result.status = Takeover::SUPERSEDED;
   if (grant->node->waits) grant->node->waits->observeTakeover(original, result);
   co_return result;
@@ -948,6 +956,7 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
     return;
   }
   held = std::make_shared<OpenedShard>(proposal, record);
+  held->proof = node->revocations->hold(shard, held->term);
   held->restore = restore;
   held->returningFrom = returningFrom;
   node->priorWriters.erase({shard.namespaceId, shard.number});
@@ -962,9 +971,9 @@ kj::Promise<void> NodeGrant::scanAlarmHints(Term term) {
         node->heldTerm(shard) == term.number;
   };
   if (!current()) co_return;
-  HintAuthority authority(held->winner, node->revocations, node->dispatch, current, {});
-  auto hints = makeHintStore(objects, state::formatOnlyBody(node->peers.bucket().format),
-      current, record.shards, node->revocations);
+  HintAuthority authority(held->winner, node->revocations, current, {});
+  auto hints = node->revocations->makeHintStore(objects, shard.namespaceId,
+      state::formatOnlyBody(node->peers.bucket().format), current, record.shards);
   if (!co_await hints->latestForWake(shard, term, authority)) co_return;
   ColdAlarms scan(*hints, record, shard, term);
   auto schedule = [&](const std::string& ns, const std::string& id, uint32_t number,

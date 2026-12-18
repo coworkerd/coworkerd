@@ -26,6 +26,7 @@ OwnerRestart::OwnerRestart(NodeGrant& grant, BucketMembers& members, NodeClaim c
   KJ_REQUIRE(bool(this->work.stop) && this->work.settle &&
       bool(this->work.hints) == bool(this->work.upload) &&
       this->claim.fenced && this->claim.revocations == grant.node->revocations, "incomplete owner return");
+  if (next) this->claim.begin(*next);
 }
 
 std::optional<Member> OwnerRestart::selfMember() const { return grant.local; }
@@ -45,7 +46,12 @@ kj::Promise<bool> OwnerRestart::namespaceActive(std::string id) {
 void OwnerRestart::stopConfirming(const TermRecord& term) {
   KJ_REQUIRE(term == old && leaseValid(), "lost returning owner");
   if (!stopped) {
+    // Settlement on LOG requires positive evidence of the previous
+    // writer's fence even on a new process with no surviving opening.
+    Term prior{WRITE_GENERATION, old.number};
+    previousWriter = claim.revocations->hold(old.shard, prior);
     work.stop(old);
+    claim.revocations->revokeTerm(old.shard, prior);
     stopped = true;
   }
 }

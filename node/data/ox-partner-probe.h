@@ -127,8 +127,8 @@ inline void drainPartner(const Database& db, const Shard& shard, Term epoch, con
     return c;
   }();
   auto live = [] { return true; };
-  auto hints = makeHintStore(objects, state::formatOnlyBody(expected.format), live, 1,
-      std::make_shared<NamespaceRevocations>());
+  auto hints = std::make_shared<NamespaceRevocations>()->makeHintStore(objects, shard.namespaceId,
+      state::formatOnlyBody(expected.format), live, 1);
   constexpr uint64_t limit = 68u << 20;
   PartnerFacetReads marks(objects);
   PartnerPublication<ObjectStore> writer(marks, *hints, db, shard, epoch, limit,

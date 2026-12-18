@@ -370,6 +370,7 @@ void namespaceReads(kj::WaitScope& wait) {
   TenantCatalog catalog(source, {4, 8, 100, 100, 1000, 200}, "entry.test", source.contentGraph());
   data::NamespaceRevocations revoked;
   const std::string id(64, 'a'), other(64, 'b');
+  auto watching = revoked.watch(id), watchingOther = revoked.watch(other);
   const auto reg = key(NamespaceKey{id, false}), mark = key(NamespaceKey{id, true});
   NamespaceRegistration record{id, "a", NamespaceRegistration::DATABASE, 1024, 1};
   auto read = [&] { return source.registration(id).wait(wait); };
@@ -443,12 +444,14 @@ void namespacePins(kj::WaitScope& wait) {
   check(catalog.loadedIds() == std::vector<std::string>{"default"}, "eager namespace load");
   auto resolved = dispatch.resolveRegistration(id).wait(wait);
   check(resolved && resolved->tenantId == "a", "cold alarm attribution");
+  auto watching = revoked.watch(id);
   data::Shard first{id, 2}, second{id, 3};
   data::Term term{1, 3};
   for (auto shard: {first, second}) {
     check(dispatch.createTerm(shard, "a", [] { return kj::Promise<bool>(true); }).wait(wait),
         "paused namespace cannot recover");
-    auto owner = std::get<NamespaceOwner>(dispatch.adopt(shard, term, [] { return true; }).wait(wait));
+    auto owner = std::get<NamespaceOwner>(dispatch.adopt(shard, term,
+        dispatch.beginGrant(shard, term), [] { return true; }).wait(wait));
     check(owner.worker == "a/site" && !owner.active(), "paused namespace admitted");
   }
   dispatch.release(first, term);
@@ -1222,9 +1225,11 @@ void deletingTenant(kj::WaitScope& wait) {
     auto kind = id == cls ? NamespaceRegistration::CLASS : NamespaceRegistration::DATABASE;
     n.store.data[key(NamespaceKey{id, false})] = encodeRegistration({id, "b", kind, 1024, 1});
   }
+  auto watching = n.revoked.watch(cls);
   data::Shard held{cls, 2}, pending{cls, 3};
   data::Term term{1, 3};
-  auto owner = std::get<NamespaceOwner>(dispatch.adopt(held, term, [] { return true; }).wait(wait));
+  auto owner = std::get<NamespaceOwner>(dispatch.adopt(held, term,
+      dispatch.beginGrant(held, term), [] { return true; }).wait(wait));
   check(dispatch.loadedTenant(cls) == "b" && std::get<NamespaceOwner>(dispatch.resolve(db).wait(wait)).active(),
       "missing initial class pin or database");
   auto reply = kj::newPromiseAndFulfiller<bool>();

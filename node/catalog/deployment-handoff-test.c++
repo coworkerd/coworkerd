@@ -214,6 +214,7 @@ void delivery(kj::WaitScope& wait, bool claim) {
   };
   Registrations registrations;
   Cache cache;
+  auto a = registrations.revoked.watch(ns), b = registrations.revoked.watch(second);
   auto first = claim ? hit : ns, last = claim ? miss : second;
   cache.answers = {{first, true}, {last, false}, {"other", true}};
   cache.filling = last;

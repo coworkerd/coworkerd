@@ -61,8 +61,6 @@ struct DataHooks {
   catalog::TenantAccess& tenants;
   NodeRecovery recovery;
   PeerLookup lookup = {};
-  // Same deletion notices as dispatch. Required for remote work and journal recovery.
-  std::shared_ptr<NamespaceRevocations> revocations = {};
   std::shared_ptr<const RouteInputs> routes = {};
 };
 
