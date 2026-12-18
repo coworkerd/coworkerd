@@ -836,7 +836,8 @@ credit.
 A shard without enough answers does not write. Its existing data is unaffected.
 The node's state shows which shard waits for whom, and requests get an error
 of their own. An operator can declare a node lost for good under section 6.4.
-This can lose confirmed commits held only on retired nodes. The record is
+This can lose confirmed commits held only on retired nodes, or past the
+selected cut on a returning owner. The record is
 `cluster/retired-nodes/<node id>` (bucket-format.md, section 12). A retired
 node that still runs stops for good when it reads its own record.
 
@@ -1072,7 +1073,13 @@ before the first excluded record (6.3). Reject a cut that contradicts a credited
 publication. Neither local watermark proves exclusion. Keep the old stream closed.
 Never serve, send, upload or count the excluded records as published.
 
-Persist the terminal position and reason before removing the excluded suffix.
+If an operator declared partners lost (6.4), the successor can open with
+fewer answers. The excluded suffix on a returning owner can then contain
+commits already confirmed to clients. Reason four removes them because
+they conflict with the selected history. The declaration accepts that loss.
+
+Persist the terminal position and reason before removing the excluded suffix
+and the stream's coverage index.
 On startup finish any remaining removals through that same position, even
 when the last installed record had not yet advanced possible exposure.
 Sync the directory after removal. A 0.7.0 reader rejects reason four.

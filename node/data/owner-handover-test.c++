@@ -1,5 +1,6 @@
 #include "owner-handover.h"
 #include "replay-job.h"
+#include "support.h"
 
 #include <kj/compat/http.h>
 #include <kj/thread.h>
@@ -668,7 +669,31 @@ void partnerPrefix(kj::WaitScope& wait) {
       saved.deletion == DeletionBasis::SUPERSEDED && !records.read(55) && budget->reserve(db, serving, total));
 }
 
-void selectedSuffix(kj::WaitScope& wait, bool partial) {
+void firstHigherLine() {
+  // The answered head stays at 4. Its predecessor at 2 is the first
+  // higher-term line for the term-7 owner, even after term 8 wrote 2–3.
+  Term current{WRITE_GENERATION, 9};
+  File head{File::CUT, 4, 4, current, serving};
+  File line{File::CUT, 2, 2, serving, term};
+  std::vector<ReplayedFile> replay;
+  auto history = selected({cut.file, first.file, line, {File::SMALL_LOG, 2, 3, serving}, head}, replay);
+  auto& chain = history.plan().cutChain;
+  KJ_REQUIRE(chain.size() == 3 && chain[0] == head && chain[1] == line && history.plan().through == 3);
+  auto verify = [&](uint64_t published) {
+    return SelectedOwnerCut::verify(history, current, head, {db, term, true, 3, published}, 3);
+  };
+  KJ_REQUIRE(verify(1).receipt().settled == 3);
+  for (uint64_t published: {0, 2}) {
+    auto error = kj::runCatchingExceptions([&] { verify(published); });
+    KJ_REQUIRE(error != kj::none &&
+        KJ_ASSERT_NONNULL(error).getDescription().contains("unproved owner exclusion"));
+  }
+}
+
+enum class Cleanup { NORMAL, PARTIAL, INDEX_ONLY };
+
+void selectedSuffix(kj::WaitScope& wait, Cleanup cleanup) {
+  bool partial = cleanup != Cleanup::NORMAL;
   auto temp = (std::filesystem::temp_directory_path() / "owner-selected-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
@@ -682,7 +707,15 @@ void selectedSuffix(kj::WaitScope& wait, bool partial) {
   journal.registered(space);
   auto stem = databasePrefix(db);
   std::replace(stem.begin(), stem.end(), '/', '-');
-  auto last = kj::Path::parse(kj::str(stem.c_str(), term.generation, "-", term.number, "-3.commit"));
+  stem += std::to_string(term.generation) + "-" + std::to_string(term.number);
+  auto last = kj::Path::parse(kj::str(stem.c_str(), "-3.commit"));
+  auto ranges = kj::Path::parse(kj::str(stem.c_str(), ".ranges"));
+  auto body = stem + ".ranges\n" + fileName(first.file) + "\n";
+  body += sha256Hex(body);
+  auto index = dir->openFile(ranges, kj::WriteMode::CREATE);
+  index->writeAll(kj::arrayPtr(body.data(), body.size()).asBytes());
+  index->sync();
+  dir->sync();
   uint64_t pre = 0;
   for (uint64_t n = 1; n <= 3; ++n) {
     std::string page(512, char('a' + n));
@@ -717,8 +750,10 @@ void selectedSuffix(kj::WaitScope& wait, bool partial) {
     auto wrong = SelectedOwnerCut::verify(history, serving, opening, shorter, 2);
     KJ_REQUIRE(kj::runCatchingExceptions([&] { journal.settle(wrong); }) != kj::none);
     dir->remove(last);
+    if (cleanup == Cleanup::INDEX_ONLY) dir->remove(kj::Path::parse(kj::str(stem.c_str(), "-2.commit")));
     dir->sync();
-    KJ_REQUIRE(records.read(2).has_value() && !records.read(3) && journal.read() == expected);
+    KJ_REQUIRE(records.read(2).has_value() == (cleanup == Cleanup::PARTIAL) &&
+        !records.read(3) && journal.read() == expected && dir->exists(ranges));
   } else {
     unsigned calls = 0;
     auto settle = [&](const VerifiedHistory& selected, const File& answered) {
@@ -728,6 +763,7 @@ void selectedSuffix(kj::WaitScope& wait, bool partial) {
         OwnerFileJob job{*epoch, epoch, space, db, term, 0, action};
         if (std::holds_alternative<SelectedOwnerCut>(action)) {
           KJ_REQUIRE(journal.read().published == 1 && !records.read(1));
+          KJ_REQUIRE(dir->exists(ranges) == !journal.read().settled);
           if (!journal.read().settled) {
             KJ_REQUIRE(records.read(2).has_value() && records.read(3) && !budget->reserve(db, serving, charge + 1));
           }
@@ -737,7 +773,8 @@ void selectedSuffix(kj::WaitScope& wait, bool partial) {
         auto reply = job.run(temp);
         job.verify(reply);
         if (calls == 2) {
-          KJ_REQUIRE(reply.evidence == expected && !budget->reserve(db, serving, charge + 1));
+          KJ_REQUIRE(reply.evidence == expected && !dir->exists(ranges) &&
+              !budget->reserve(db, serving, charge + 1));
         }
         return std::make_shared<const OwnerFileReply>(std::move(reply));
       }, [] { return true; }).wait(wait);
@@ -769,7 +806,7 @@ void selectedSuffix(kj::WaitScope& wait, bool partial) {
   for (unsigned pass = 0; pass < 2; ++pass) {
     auto restored = OwnerInventory::load(temp);
     KJ_REQUIRE(restored.streams.size() == 1 && restored.streams[0].evidence == expected &&
-        restored.streams[0].bytes.empty() && !records.read(2) && !records.read(3));
+        restored.streams[0].bytes.empty() && !records.read(2) && !records.read(3) && !dir->exists(ranges));
     auto fresh = makeNodeUploadBudget(3 * charge);
     restored.restore(*fresh);
     KJ_REQUIRE(!fresh->reserve(db, term, 1) && fresh->reserve(db, serving, 3 * charge));
@@ -811,8 +848,10 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::string_view(argv[1]) == "selected-replay") {
     selectedReplay(io.waitScope);
     partnerPrefix(io.waitScope);
-    selectedSuffix(io.waitScope, false);
-    selectedSuffix(io.waitScope, true);
+    firstHigherLine();
+    selectedSuffix(io.waitScope, Cleanup::NORMAL);
+    selectedSuffix(io.waitScope, Cleanup::PARTIAL);
+    selectedSuffix(io.waitScope, Cleanup::INDEX_ONLY);
     return 0;
   }
   KJ_REQUIRE(argc == 1);

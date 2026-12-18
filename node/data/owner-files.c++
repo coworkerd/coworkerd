@@ -11,13 +11,15 @@ OwnerFiles::OwnerFiles(const kj::Directory& parent, Database db, Term epoch, uin
   KJ_REQUIRE(epoch.generation == WRITE_GENERATION && epoch.number);
 }
 
-kj::Path OwnerFiles::path(uint64_t number) const {
-  KJ_REQUIRE(number, "missing owner position");
+static std::string ownerStem(const Database& db, Term epoch) {
   auto name = databasePrefix(db);
   std::replace(name.begin(), name.end(), '/', '-');
-  name += std::to_string(epoch.generation) + "-" + std::to_string(epoch.number) +
-      "-" + std::to_string(number) + ".commit";
-  return kj::Path::parse(name.c_str());
+  return name + std::to_string(epoch.generation) + "-" + std::to_string(epoch.number);
+}
+
+kj::Path OwnerFiles::path(uint64_t number) const {
+  KJ_REQUIRE(number, "missing owner position");
+  return kj::Path::parse(kj::str(ownerStem(db, epoch).c_str(), "-", number, ".commit"));
 }
 
 kj::Path OwnerFiles::roster(const Shard& scope, uint64_t number) {
@@ -94,6 +96,7 @@ void OwnerFiles::reclaim(const SelectedOwnerCut& proof) {
   }
   journal.settle(proof);
   for (auto n = last; n > expected.published; --n) directory.tryRemove(path(n));
+  directory.tryRemove(kj::Path::parse(kj::str(ownerStem(db, epoch).c_str(), ".ranges")));
   directory.sync();
 }
 
