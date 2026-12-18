@@ -86,8 +86,10 @@ ctest --test-dir "$build" --no-tests=error --output-on-failure -R '^node-(ingres
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-partner-files$'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-partner-log$'
 ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^data-append-transfer$'
+# Close either end while the other loop is waking it to deliver a message.
+ctest --test-dir "$build" --no-tests=error --output-on-failure --repeat until-fail:20 -R '^node-loop-mailbox-in-flight$'
 # The durable log on its thread, with the control loop's end of it.
-ctest --test-dir "$build" --no-tests=error --output-on-failure -R \
+ctest --test-dir "$build" --no-tests=error --output-on-failure -E '^node-loop-mailbox-in-flight$' -R \
   '^(node-loop-mailbox-.*|durable-(shard-leaves|epoch-command|bounded-stop|process-end|object-(news|boundary)|peer-(sessions(-end)?|inbox)|log-(ends-in-flight|cannot-go-on|stands-still|loop-trace)))$'
 
 # Registered data sessions share the listener and log loop lifetimes above.
