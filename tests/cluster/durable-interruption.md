@@ -124,6 +124,15 @@ the full measurement. The ingress previously owned the target shard in
 each cluster. Keep the product, observer and kernel revisions with each
 group when comparing a change to an earlier run.
 
+To collect all eight return groups without repeating maintenance and
+takeover, use the following command. It includes the hot two-node 4 KiB
+group above and runs three repetitions for each size, history and node
+count combination.
+
+```sh
+gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-returns
+```
+
 The full measurement covers both sizes, histories and node counts.
 Each return uses SIGKILL and immediately starts the same container again.
 This stop has no protected restart mark. The
