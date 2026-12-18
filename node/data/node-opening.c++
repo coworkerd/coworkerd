@@ -719,14 +719,8 @@ kj::Promise<DepartureInventory> NodeControl::freezeOwners(Member local) {
 }
 
 void NodeControl::releaseOpenings() {
-  for (auto& [key, held]: openings) {
+  for (auto& [_, held]: openings) {
     held->release();
-    // A separate CONTROL producer or an unfinished installation needs
-    // its own settlement proof. LOG alone cannot speak for either.
-    if (!held->writers.empty() && held->owners.empty() && held->pending.empty() &&
-        held->winner.partners.empty()) {
-      priorWriters[key] = std::make_shared<const TermRecord>(held->winner);
-    }
     dispatch.release(held->winner.shard, held->term);
   }
   openings.clear();
@@ -972,7 +966,6 @@ void NodeGrant::rememberOpen(const TermRecord& proposal, std::optional<uint64_t>
   held->proof = node->revocations->hold(shard, held->term);
   held->restore = restore;
   held->returningFrom = returningFrom;
-  node->priorWriters.erase({shard.namespaceId, shard.number});
   node->port.refreshDataPeers();
 }
 

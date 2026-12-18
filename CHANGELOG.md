@@ -13,6 +13,13 @@ records past the selected history cannot be started by 0.7.0 again. See the
   retained records against the history its successor selected, keeps the matching part and removes the rest
   (settlement reason 4 in the local owner recovery journal, which 0.7.0 refuses at startup).
   [#893](https://github.com/coworkerd/coworkerd/issues/893), [#896](https://github.com/coworkerd/coworkerd/pull/896)
+- A node that loses its membership lease and registers a new epoch in the same process now
+  serves its Durable Object shards again without a restart. Before, after an object store
+  outage longer than the lease, every shard of a multi-node cluster answered
+  `503 DO_SHARD_WAITING` ("owner recovery is pending") until its owner's process was
+  restarted. The new epoch now first ends the earlier epoch's writers and rebuilds the owner
+  inventory from the local journals, as a process start does.
+  [#904](https://github.com/coworkerd/coworkerd/issues/904), [#905](https://github.com/coworkerd/coworkerd/pull/905)
 - A node logs the cause once when it cannot install a selected database, and after one immediate repair attempt
   allows one new install per second, so requests no longer each start a full download. The caller still gets
   `503 STORAGE_UNAVAILABLE`. [#895](https://github.com/coworkerd/coworkerd/pull/895)

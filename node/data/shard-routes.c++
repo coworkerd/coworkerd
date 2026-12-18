@@ -630,8 +630,9 @@ private:
     data::NodeFinish finish{service.timer, inputs.finishTimeout,
       [control](const std::string& id) { return control->port.dataPeer(id); }};
     auto returnWork = [&] {
-      // During a live epoch change the old budget and writers survive.
-      // Settle the original LOG slots before freezing the file inventory.
+      // The writers of an earlier registration ended and the inventory was
+      // rebuilt before this one was installed (LogSide::restoreOwners).
+      // Settlement only checks that the inventory is this registration's.
       data::OwnerRestart::Work work;
       work.stop = [control, live, key](const data::TermRecord&) {
         KJ_REQUIRE(live() && !control->openings.contains(key),
@@ -696,8 +697,7 @@ private:
           }
           if (*active != self.nodeEpoch || previous.nodeEpoch >= self.nodeEpoch ||
               start != data::Start::OPEN || !inputs.directory || !inputs.departure ||
-              (control->restoredAt.expired() && (!control->priorWriters.contains(key) ||
-                  *control->priorWriters.at(key) != *latest)))
+              control->restoredAt.expired())
             co_return ShardRoute::refuse(503, "DO_SHARD_WAITING", "owner recovery is pending");
           restart = true;
           if (!latest->partners.empty())

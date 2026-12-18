@@ -1179,7 +1179,11 @@ removing the newly covered records and syncing the directory. Retrying a
 partial removal uses the same previous endpoint and accepted file.
 
 On startup, reconstruct the shared upload account before serving data.
-Read the local owner records on the file worker. Check each outstanding
+A node that registers a new membership epoch in the same process does the
+same before the new epoch is installed. It first ends every owner writer of
+the earlier epoch and waits for that writer's queued file and upload work.
+It then discards the earlier account and builds a new one from the files,
+so no file is charged twice. Read the local owner records on the file worker. Check each outstanding
 stream for a contiguous tail after its published position, a consistent
 shard and matching adjacent checksums. The serialized writer can install
 one more file than its last durable watermark records. Include that file

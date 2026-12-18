@@ -129,6 +129,9 @@ public:
       std::shared_ptr<const data::ReplayJob> job,
       std::shared_ptr<const data::WriterOpening> publisher = {});
   kj::Promise<std::shared_ptr<const data::OwnerInventory>> restoreJournals();
+  // The same owner scan for a later registration of this daemon, queued
+  // behind every file job the earlier registration admitted.
+  kj::Promise<std::shared_ptr<const data::OwnerInventory>> rescanOwners();
   bool holdsDataEpoch(uint64_t epoch) const;
   data::PartnerQueue partnerQueue();
   kj::Promise<std::shared_ptr<const data::OwnerFileReply>> ownerFiles(std::shared_ptr<const data::OwnerFileJob>);
