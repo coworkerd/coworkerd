@@ -1,0 +1,271 @@
+name: Publish container image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to publish (v<major>.<minor>.<patch>)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: publish-image-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'coworkerd/coworkerd' && (
+        (github.event_name == 'workflow_dispatch' &&
+         github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) ||
+        (github.event_name == 'release' &&
+         !github.event.release.draft &&
+         !github.event.release.prerelease &&
+         startsWith(github.event.release.tag_name, 'v'))
+      )
+    name: Publish multi-arch image to GHCR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+      IMAGE: ghcr.io/coworkerd/coworkerd
+      IMAGE_SOURCE: https://github.com/coworkerd/coworkerd
+    steps:
+      - name: Validate release and resolve tags
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must match v<major>.<minor>.<patch>: $RELEASE_TAG" >&2
+            exit 1
+          fi
+          release_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+          if ! jq -e '.draft == false and .prerelease == false' <<< "$release_json" > /dev/null; then
+            echo "Release $RELEASE_TAG must be a published non-prerelease release." >&2
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          is_latest=false
+          if [[ "$latest_tag" == "$RELEASE_TAG" ]]; then
+            is_latest=true
+          fi
+          printf 'version=%s\nis_latest=%s\n' "$version" "$is_latest" >> "$GITHUB_OUTPUT"
+          printf 'Release %s -> %s:%s (latest=%s; repository latest is %s)\n' \
+            "$RELEASE_TAG" "$IMAGE" "$version" "$is_latest" "$latest_tag"
+
+      - name: Download and verify release image archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/release"
+          mkdir -p "$out"
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$out" \
+            --pattern SHA256SUMS \
+            --pattern "coworkerd-$VERSION-linux-amd64-image.tar.gz" \
+            --pattern "coworkerd-$VERSION-linux-arm64-image.tar.gz"
+          cd "$out"
+          test -s SHA256SUMS
+          : > IMAGE_SHA256SUMS
+          for arch in amd64 arm64; do
+            file="coworkerd-$VERSION-linux-$arch-image.tar.gz"
+            test -s "$file"
+            match=$(awk -v f="$file" 'NF == 2 && $2 == f { print }' SHA256SUMS)
+            if [[ -z "$match" || $(wc -l <<< "$match") -ne 1 ]]; then
+              echo "Expected exactly one SHA256SUMS entry for $file" >&2
+              exit 1
+            fi
+            printf '%s\n' "$match" >> IMAGE_SHA256SUMS
+          done
+          sha256sum --check --strict IMAGE_SHA256SUMS
+
+      - name: Verify loaded image platforms
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="coworkerd:$VERSION"
+          for arch in amd64 arm64; do
+            tarball="$RUNNER_TEMP/release/coworkerd-$VERSION-linux-$arch-image.tar.gz"
+            docker image rm -f "$image" >/dev/null 2>&1 || true
+            docker load -i "$tarball"
+            platform=$(docker image inspect "$image" --format '{{.Os}}/{{.Architecture}}')
+            if [[ "$platform" != "linux/$arch" ]]; then
+              echo "Expected $tarball to contain linux/$arch, got $platform" >&2
+              exit 1
+            fi
+            docker image rm -f "$image" >/dev/null
+          done
+
+      - name: Assemble multi-arch OCI image index
+        id: oci
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/work"
+          oci_dir="$RUNNER_TEMP/oci"
+          policy="$RUNNER_TEMP/skopeo-policy.json"
+          registries="$RUNNER_TEMP/registries.conf"
+          mkdir -p "$work" "$oci_dir"
+          : > "$registries"
+          cat > "$policy" <<'JSON'
+          {
+            "default": [{"type": "reject"}],
+            "transports": {
+              "docker-archive": {"": [{"type": "insecureAcceptAnything"}]},
+              "oci": {"": [{"type": "insecureAcceptAnything"}]}
+            }
+          }
+          JSON
+          for arch in amd64 arm64; do
+            tarball="$RUNNER_TEMP/release/coworkerd-$VERSION-linux-$arch-image.tar.gz"
+            gzip -dc "$tarball" > "$work/$arch.tar"
+            CONTAINERS_REGISTRIES_CONF="$registries" \
+              skopeo --policy "$policy" copy --format oci \
+                "docker-archive:$work/$arch.tar" "oci:$oci_dir:$arch"
+            rm -f "$work/$arch.tar"
+          done
+          index_digest=$(python3 - "$oci_dir" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          oci_dir = Path(sys.argv[1])
+          source = os.environ["IMAGE_SOURCE"]
+          index_path = oci_dir / "index.json"
+          raw_index = json.loads(index_path.read_text(encoding="utf-8"))
+          entries = raw_index.get("manifests", [])
+          if len(entries) != 2:
+              raise SystemExit(f"Expected 2 manifests in {index_path}, found {len(entries)}")
+
+          by_ref = {
+              entry.get("annotations", {}).get("org.opencontainers.image.ref.name"): entry
+              for entry in entries
+          }
+          manifests = []
+          for arch in ("amd64", "arm64"):
+              entry = by_ref.get(arch)
+              if not entry:
+                  raise SystemExit(f"Missing {arch} manifest in {index_path}")
+              if entry.get("mediaType") != "application/vnd.oci.image.manifest.v1+json":
+                  raise SystemExit(f"Unexpected mediaType for {arch}: {entry.get('mediaType')}")
+              digest = entry["digest"]
+              if not digest.startswith("sha256:"):
+                  raise SystemExit(f"Unexpected manifest digest for {arch}: {digest}")
+              manifest_hex = digest.removeprefix("sha256:")
+              manifest_bytes = (oci_dir / "blobs" / "sha256" / manifest_hex).read_bytes()
+              if hashlib.sha256(manifest_bytes).hexdigest() != manifest_hex:
+                  raise SystemExit(f"Manifest blob digest mismatch for {arch}")
+              manifest = json.loads(manifest_bytes)
+              config_digest = manifest["config"]["digest"]
+              if not config_digest.startswith("sha256:"):
+                  raise SystemExit(f"Unexpected config digest for {arch}: {config_digest}")
+              config_hex = config_digest.removeprefix("sha256:")
+              config_bytes = (oci_dir / "blobs" / "sha256" / config_hex).read_bytes()
+              if hashlib.sha256(config_bytes).hexdigest() != config_hex:
+                  raise SystemExit(f"Config blob digest mismatch for {arch}")
+              config = json.loads(config_bytes)
+              if (config.get("os"), config.get("architecture")) != ("linux", arch):
+                  raise SystemExit(
+                      f"Config platform mismatch for {arch}: {config.get('os')}/{config.get('architecture')}"
+                  )
+              platform = {"architecture": arch, "os": "linux"}
+              if config.get("variant"):
+                  platform["variant"] = config["variant"]
+              manifests.append({
+                  "mediaType": entry["mediaType"],
+                  "digest": digest,
+                  "size": len(manifest_bytes),
+                  "platform": platform,
+              })
+
+          image_index = {
+              "schemaVersion": 2,
+              "mediaType": "application/vnd.oci.image.index.v1+json",
+              "manifests": manifests,
+              "annotations": {
+                  "org.opencontainers.image.source": source,
+              },
+          }
+          index_bytes = json.dumps(image_index, separators=(",", ":")).encode("utf-8")
+          index_hex = hashlib.sha256(index_bytes).hexdigest()
+          index_digest = f"sha256:{index_hex}"
+          (oci_dir / "blobs" / "sha256" / index_hex).write_bytes(index_bytes)
+          top_index = {
+              "schemaVersion": 2,
+              "manifests": [{
+                  "mediaType": "application/vnd.oci.image.index.v1+json",
+                  "digest": index_digest,
+                  "size": len(index_bytes),
+              }],
+          }
+          index_path.write_text(json.dumps(top_index, indent=2) + "\n", encoding="utf-8")
+          print(index_digest)
+          PY
+          )
+          printf 'digest=%s\n' "$index_digest" >> "$GITHUB_OUTPUT"
+          printf 'Assembled OCI image index %s\n' "$index_digest"
+
+      - name: Push multi-arch image to GHCR and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.release.outputs.version }}
+          IS_LATEST: ${{ steps.release.outputs.is_latest }}
+          INDEX_DIGEST: ${{ steps.oci.outputs.digest }}
+        run: |
+          set -euo pipefail
+          oci_dir="$RUNNER_TEMP/oci"
+          policy="$RUNNER_TEMP/skopeo-policy.json"
+          registries="$RUNNER_TEMP/registries.conf"
+          authfile="$RUNNER_TEMP/auth.json"
+          work="$RUNNER_TEMP/work"
+          trap 'rm -f "$authfile"' EXIT
+
+          export CONTAINERS_REGISTRIES_CONF="$registries"
+          skopeo login --authfile "$authfile" \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io <<< "$GH_TOKEN"
+
+          tags=("$VERSION")
+          if [[ "$IS_LATEST" == "true" ]]; then
+            tags+=(latest)
+          fi
+
+          for tag in "${tags[@]}"; do
+            ref="$IMAGE:$tag"
+            skopeo --policy "$policy" copy --all --preserve-digests \
+              --authfile "$authfile" \
+              "oci:$oci_dir" "docker://$ref"
+            skopeo inspect --raw --authfile "$authfile" "docker://$ref" > "$work/pushed-$tag.json"
+            pushed_digest="sha256:$(sha256sum "$work/pushed-$tag.json" | cut -d' ' -f1)"
+            if [[ "$pushed_digest" != "$INDEX_DIGEST" ]]; then
+              echo "Pushed digest mismatch for $ref: expected $INDEX_DIGEST, got $pushed_digest" >&2
+              exit 1
+            fi
+            jq -e --arg source "$IMAGE_SOURCE" '
+              .mediaType == "application/vnd.oci.image.index.v1+json"
+              and .annotations["org.opencontainers.image.source"] == $source
+              and ([.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | sort) == ["linux/amd64", "linux/arm64"]
+            ' "$work/pushed-$tag.json" > /dev/null
+            printf 'Published `%s` (`%s`).\n' "$ref" "$pushed_digest" >> "$GITHUB_STEP_SUMMARY"
+          done
