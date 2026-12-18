@@ -348,6 +348,28 @@ test('real HTTP probes audit every confirmed key, including when cleanup brings 
   assert.deepEqual(audited, new Set(writes.map(p => '/' + p.lane + '/' + p.id)));
   assert.ok(writes.some(p => p.lane === 'target'));
   assert.ok(writes.some(p => p.lane === 'control'));
+
+  audit = false;
+  audited.clear();
+  fixture.evidence = async () => ({ marker: 'before audit' });
+  fixture.checkSeed = async lane => {
+    if (lane === 'target') throw new Error('seed HTTP 503');
+  };
+  await assert.rejects(observeInterruption(fixture, {
+    mode: 'takeover', cadenceMs: 30, warmupMs: 200, durationMs: 100, timeoutMs: 5000,
+  }), error => {
+    assert.deepEqual(error.errors, { target: 'seed HTTP 503' });
+    const { probes, readback, evidence } = error.partialRun;
+    const confirmed = probes.filter(p => p.kind === 'write' && p.confirmed);
+    assert.ok(confirmed.some(p => p.lane === 'target'));
+    assert.deepEqual(readback.target, {});
+    const checked = confirmed.filter(p => p.lane === 'control');
+    assert.ok(checked.length > 0);
+    assert.deepEqual(readback.control, Object.fromEntries(checked.map(p => [p.id, p.expected])));
+    assert.deepEqual(audited, new Set(checked.map(p => '/control/' + p.id)));
+    assert.deepEqual(evidence, { marker: 'before audit' });
+    return true;
+  });
 });
 
 test('report replay recomputes gaps from raw samples and rejects missing repetitions', async () => {
@@ -361,6 +383,8 @@ test('report replay recomputes gaps from raw samples and rejects missing repetit
   const next = JSON.stringify({ scenario, repetition: 2, run: { ...run, probes: [] } });
   const [group] = await replay([first, JSON.stringify({ scenario, summary: { gapMs: 0 } }), next]);
   assert.deepEqual(group.summary.target.read, { observed: 1, missing: 1, medianMs: 37, worstMs: 37 });
+  await assert.rejects(replay([first, JSON.stringify({ scenario, repetition: 2, partialRun: run })]),
+    /incomplete write audit/);
   await assert.rejects(replay([next]), /missing or duplicate/);
   await assert.rejects(replay([first, first]), /missing or duplicate/);
   await assert.rejects(replay([]), /no recorded samples/);
@@ -476,17 +500,10 @@ test('the hot successor has actually held the shard, including the four-node wra
 
 test('manual scopes cover the live operations and never select protected restart', async () => {
   const { liveCases } = await import('../durable-interruption-live.mjs');
-  const selected = scope => {
-    const { modes, select, repetitions } = liveCases(scope);
-    const samples = [];
-    for (const nodes of [2, 4]) for (const payloadBytes of [4096, 8388608]) {
-      for (const temperature of ['hot', 'cold']) for (const mode of modes) {
-        if (select({ nodes, payloadBytes, temperature, mode })) {
-          samples.push([nodes, payloadBytes, temperature, mode, repetitions]);
-        }
-      }
-    }
-    return samples;
+  const { scenarios } = await import('../durable-interruption-measure.mjs');
+  const selected = (scope, skipGroups) => {
+    const plan = liveCases(scope, skipGroups);
+    return scenarios(plan).map(s => [s.nodes, s.payloadBytes, s.temperature, s.mode, plan.repetitions]);
   };
   const all = selected('interruption');
   assert.equal(new Set(all.map(row => JSON.stringify(row))).size, 24);
@@ -498,5 +515,10 @@ test('manual scopes cover the live operations and never select protected restart
   assert.deepEqual(selected('interruption-check'), [
     [2, 4096, 'hot', 'takeover', 1], [4, 8388608, 'cold', 'departure', 1],
   ]);
+  const remaining = selected('interruption', 2);
+  assert.deepEqual(remaining, all.slice(2));
+  assert.deepEqual(remaining[0], [2, 4096, 'hot', 'return', 3]);
+  for (const n of [-1, 0.1, 24, NaN]) assert.throws(() => selected('interruption', n));
+  assert.throws(() => liveCases('interruption-smoke', 1));
   assert.throws(() => liveCases('all'));
 });

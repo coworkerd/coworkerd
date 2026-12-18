@@ -291,11 +291,9 @@ ${nodes === 2 ? `  node-3:
       },
       async prepareAudit(events) {
         if (!returning && !events.some(e => e.type === 'open')) await cluster.compose(['start', owner]);
-        for (const [endpoint, value] of [[urls.target, seed.value], [urls.control, controlSeed.value]]) {
-          await readSeed(endpoint, value);
-        }
         return urls;
       },
+      checkSeed: lane => readSeed(urls[lane], lane === 'target' ? seed.value : controlSeed.value),
       close,
     };
   } catch (error) {
@@ -307,10 +305,11 @@ ${nodes === 2 ? `  node-3:
 
 // A return below is an unannounced stop with an immediate start. Keep
 // it distinct from the protected restart trace in the analyser.
-export function liveCases(scope) {
+export function liveCases(scope, skipGroups = 0) {
+  assert.ok(scope === 'interruption' || skipGroups === 0, 'only full measurements can skip groups');
   const modes = ['departure', 'takeover', 'return'];
   if (scope === 'interruption' || scope === 'interruption-four') {
-    return { modes, repetitions: 3, select: s => scope === 'interruption' || s.nodes === 4 };
+    return { modes, repetitions: 3, skipGroups, select: s => scope === 'interruption' || s.nodes === 4 };
   }
   if (scope === 'interruption-check') {
     return { modes, repetitions: 1, select: s =>
@@ -331,7 +330,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const controller = new AbortController();
   for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort());
   await measure({
-    kernel, report, productCommit, signal: controller.signal, ...liveCases(scope),
+    kernel, report, productCommit, signal: controller.signal, ...liveCases(scope, Number(process.env.SKIP_GROUPS ?? 0)),
     cadenceMs: 100, warmupMs: 5000, durationMs: 90000, timeoutMs: 5000,
     createFixture: (scenario, signal) => createFixture(kernel, scenario, signal, report),
   });

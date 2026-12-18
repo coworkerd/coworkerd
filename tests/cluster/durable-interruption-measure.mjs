@@ -201,55 +201,99 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
   // owner back to audit writes. No recovery during cleanup counts.
   const urls = await fixture.prepareAudit(run.events);
   run.readback = { target: {}, control: {} };
-  for (const p of run.probes) {
-    if (p.kind !== 'write' || !p.confirmed) continue;
-    const actual = await send(urls[p.lane], { key: p.id, id: randomUUID() }, false, timeoutMs, signal);
-    run.readback[p.lane][p.id] = actual.value ?? null;
+  const errors = {};
+  for (const lane of lanes) {
+    try {
+      await fixture.checkSeed?.(lane);
+      for (const p of run.probes) {
+        if (p.lane !== lane || p.kind !== 'write' || !p.confirmed) continue;
+        const actual = await send(urls[lane], { key: p.id, id: randomUUID() }, false, timeoutMs, signal);
+        if (actual.error) throw new Error(p.id + ': ' + actual.error);
+        run.readback[lane][p.id] = actual.value ?? null;
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      errors[lane] = error.message;
+    }
   }
+  if (Object.keys(errors).length) throw new AuditFailure(run, errors);
   return run;
+}
+
+// Keep the failed trace separate from replayable samples. A failed
+// seed on one lane still leaves the other lane available for inspection.
+class AuditFailure extends Error {
+  constructor(partialRun, errors) {
+    super('incomplete write audit: ' + JSON.stringify(errors));
+    this.partialRun = partialRun;
+    this.errors = errors;
+  }
+}
+
+export function scenarios({ modes, select, skipGroups = 0 }) {
+  const groups = [];
+  for (const nodes of [2, 4]) for (const payloadBytes of [4096, 8 * 1024 * 1024]) {
+    for (const temperature of ['hot', 'cold']) for (const mode of modes) {
+      const scenario = { nodes, payloadBytes, temperature, mode };
+      if (select(scenario)) groups.push(scenario);
+    }
+  }
+  assert.ok(Number.isSafeInteger(skipGroups) && skipGroups >= 0 && skipGroups < groups.length,
+    'invalid number of groups to skip');
+  return groups.slice(skipGroups);
 }
 
 // The integrated fixture owns the cluster and its OX hooks. Allocate and
 // close it on every repetition, including when the case or audit fails.
 export async function measure({ kernel, report, repetitions, createFixture, signal, productCommit,
-  modes = ['restart', 'departure', 'takeover'], select = () => true, ...timing }) {
+  modes = ['restart', 'departure', 'takeover'], select = () => true, skipGroups = 0, ...timing }) {
   assert.ok(Number.isSafeInteger(repetitions) && repetitions > 0);
   const source = await provenance(kernel);
   const record = row => appendFile(report, JSON.stringify(row) + '\n');
   await writeFile(report, '', { flag: 'wx' });
-  await record({ source, productCommit, repetitions, timing });
-  for (const nodes of [2, 4]) for (const payloadBytes of [4096, 8 * 1024 * 1024]) {
-    for (const temperature of ['hot', 'cold']) for (const mode of modes) {
-      const scenario = { nodes, payloadBytes, temperature, mode };
-      if (!select(scenario)) continue;
-      const results = [];
-      for (let repetition = 1; repetition <= repetitions; ++repetition) {
-        signal?.throwIfAborted();
-        console.log(JSON.stringify({ scenario, repetition }));
-        const fixture = await createFixture(scenario, signal);
+  await record({ source, productCommit, repetitions, timing, skipGroups });
+  let failed = 0;
+  for (const scenario of scenarios({ modes, select, skipGroups })) {
+    const { nodes, payloadBytes, mode } = scenario;
+    const results = [];
+    for (let repetition = 1; repetition <= repetitions; ++repetition) {
+      signal?.throwIfAborted();
+      console.log(JSON.stringify({ scenario, repetition }));
+      const fixture = await createFixture(scenario, signal);
+      try {
+        const { storeVersion, timers, databaseBytes, kernelHash } = fixture;
+        assert.equal(fixture.nodes.length, nodes, 'unexpected cluster size');
+        assert.ok(storeVersion && Object.keys(timers).length && databaseBytes >= payloadBytes);
+        assert.equal(kernelHash, source.kernelHashes['coworkerd-threaded']);
+        const sample = { scenario, repetition, storeVersion, timers, databaseBytes, nodes: fixture.nodes };
+        let run;
         try {
-          const { storeVersion, timers, databaseBytes, kernelHash } = fixture;
-          assert.equal(fixture.nodes.length, nodes, 'unexpected cluster size');
-          assert.ok(storeVersion && Object.keys(timers).length && databaseBytes >= payloadBytes);
-          assert.equal(kernelHash, source.kernelHashes['coworkerd-threaded']);
-          const run = await observeInterruption(fixture, { ...timing, signal, mode });
-          await record({ scenario, repetition, storeVersion, timers, databaseBytes, nodes: fixture.nodes, run });
-          results.push(analyse(run));
-          await record({ scenario, repetition, result: results.at(-1) });
-        } finally {
-          await fixture.close();
+          run = await observeInterruption(fixture, { ...timing, signal, mode });
+        } catch (error) {
+          if (!(error instanceof AuditFailure)) throw error;
+          await record({ ...sample, partialRun: error.partialRun, auditErrors: error.errors });
+          console.error(error.message);
+          ++failed;
+          continue;
         }
+        await record({ ...sample, run });
+        results.push(analyse(run));
+        await record({ scenario, repetition, result: results.at(-1) });
+      } finally {
+        await fixture.close();
       }
-      await record({ scenario, summary: summarize(results) });
     }
+    if (results.length === repetitions) await record({ scenario, summary: summarize(results) });
   }
+  assert.equal(failed, 0, 'incomplete write audits, see partialRun records');
 }
 
 // Replay only raw samples. Do not use the saved results to calculate gaps.
 export async function replay(lines) {
   const groups = new Map();
   for await (const line of lines) {
-    const { scenario, repetition, run } = JSON.parse(line);
+    const { scenario, repetition, run, partialRun } = JSON.parse(line);
+    assert.ok(!partialRun, 'incomplete write audit');
     if (!run) continue;
     assert.equal(scenario.mode, run.mode);
     const key = JSON.stringify(scenario);

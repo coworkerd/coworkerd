@@ -81,6 +81,20 @@ binaries and of the daemons, and host details for every row in that file.
 Keep the store image digest, timers, payload and actual database sizes with
 the samples. Repeat affected cases when the product paths change.
 
+For an interrupted full run, count only consecutive complete groups from
+the beginning. With the same product and kernel, add `-f skip_groups=N`
+to the full command to resume at the next group. Each group starts with a
+fresh cluster for repetition one. The order is node count (2, 4), payload
+(4 KiB, 8 MiB), history (hot, cold), then operation (maintenance, loss,
+return). Keep both artifacts and identify the observer for each.
+
+If a seed or HTTP readback fails after observation, the report retains
+`partialRun` with the probes, store evidence, and available readbacks.
+`auditErrors` names the affected lane. The other lane is checked
+independently. Later fixtures can still run, but the group gets no summary,
+and both measurement and replay fail. Report these attempts separately.
+A missing readback leaves that confirmation unverified.
+
 SIGTERM requests maintenance. Abrupt loss leaves the owner down after SIGKILL. Neither
 operation selects [protected restart](../../docs/durable-data-format.md#64-restart-and-leaving)
 in 0.7.0. For a hot setup the surviving ingress owns the shard first.

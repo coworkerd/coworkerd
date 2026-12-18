@@ -9,6 +9,10 @@ on:
         required: true
         default: all
         options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke, interruption-check, interruption, interruption-four, interruption-return]
+      skip_groups:
+        description: Completed groups to skip at the start of the full interruption measurement
+        type: number
+        default: 0
 
 permissions:
   contents: read
@@ -53,6 +57,7 @@ jobs:
         shell: bash
         env:
           SCOPE: ${{ inputs.scope }}
+          SKIP_GROUPS: ${{ inputs.skip_groups }}
         run: |
           test -z "$(docker ps -q)"
           product=$(git merge-base origin/main HEAD)
@@ -74,7 +79,7 @@ jobs:
           node -e "const runs = require('./$out/replayed.json')
             const scope = process.env.SCOPE
             const full = scope === 'interruption' || scope === 'interruption-four'
-            const groups = scope === 'interruption-four' ? 12 : full ? 24 : scope === 'interruption-check' ? 2 : 1
+            const groups = scope === 'interruption-four' ? 12 : full ? 24 - Number(process.env.SKIP_GROUPS) : scope === 'interruption-check' ? 2 : 1
             if (runs.length !== groups || runs.some(r => r.results.length !== (full ? 3 : 1))) process.exit(1)"
       - name: Measure threaded wake and hibernation
         if: inputs.scope == 'all' || inputs.scope == 'wake'
