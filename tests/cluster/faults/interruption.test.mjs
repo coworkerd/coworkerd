@@ -512,6 +512,7 @@ test('manual scopes cover the live operations and never select protected restart
   assert.deepEqual(selected('interruption-four'), all.filter(row => row[0] === 4));
   assert.deepEqual(selected('interruption-smoke'), [[2, 4096, 'cold', 'departure', 1]]);
   assert.deepEqual(selected('interruption-return'), [[2, 4096, 'cold', 'return', 1]]);
+  assert.deepEqual(selected('interruption-hot-return'), [[2, 4096, 'hot', 'return', 3]]);
   assert.deepEqual(selected('interruption-check'), [
     [2, 4096, 'hot', 'takeover', 1], [4, 8388608, 'cold', 'departure', 1],
   ]);

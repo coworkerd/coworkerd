@@ -311,6 +311,10 @@ export function liveCases(scope, skipGroups = 0) {
   if (scope === 'interruption' || scope === 'interruption-four') {
     return { modes, repetitions: 3, skipGroups, select: s => scope === 'interruption' || s.nodes === 4 };
   }
+  if (scope === 'interruption-hot-return') {
+    return { modes: ['return'], repetitions: 3,
+      select: s => s.nodes === 2 && s.temperature === 'hot' && s.payloadBytes === 4096 };
+  }
   if (scope === 'interruption-check') {
     return { modes, repetitions: 1, select: s =>
       s.nodes === 2 && s.temperature === 'hot' && s.payloadBytes === 4096 && s.mode === 'takeover' ||

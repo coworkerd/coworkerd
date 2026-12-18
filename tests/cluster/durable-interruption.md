@@ -112,9 +112,20 @@ Cold means the surviving ingress has never owned this shard in the fresh project
 gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-return
 ```
 
-This command selects a single two-node, 4 KiB check. The full measurement
-also runs this operation for both sizes, histories and node counts.
-It uses SIGKILL and immediately starts the same container again.
+This command checks a single cold two-node 4 KiB return. To repeat just
+the hot two-node 4 KiB group, run
+
+```sh
+gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-hot-return
+```
+
+This runs three fresh clusters with the same timing and write audits as
+the full measurement. The ingress previously owned the target shard in
+each cluster. Keep the product, observer and kernel revisions with each
+group when comparing a change to an earlier run.
+
+The full measurement covers both sizes, histories and node counts.
+Each return uses SIGKILL and immediately starts the same container again.
 This stop has no protected restart mark. The
 `return` row checks the same boot and directory device/inode, a different
 daemon instance, the next membership epoch and a matching OPEN with
