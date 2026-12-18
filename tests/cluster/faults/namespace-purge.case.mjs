@@ -189,7 +189,7 @@ async function run(cluster) {
   await populateUpload(first.id, false);
   await remove(classPath, 'namespace', original.id);
   const refused = await call('primary/read');
-  assert.ok([404, 409, 500, 503].includes(refused.status), 'deleted class still served work');
+  assert.equal(refused.status, 503, 'expected the deleted class to refuse the request');
   console.log('deleted class response', refused.status);
   assert.deepEqual(await first.read(), [{ value: 11 }]);
   assert.deepEqual((await store('do/' + first.id + '/')).uploads, ['do/' + first.id + '/unfinished']);
