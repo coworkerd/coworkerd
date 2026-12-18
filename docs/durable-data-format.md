@@ -1490,21 +1490,20 @@ Local files; the protocol and the tail log between owner and partners, which onl
 - Before `deleteAll()` clears a database, stop running descendants at once
   and prevent any descendant from starting or being created during the
   call. If either step is impossible, refuse the call before clearing.
-  The clear is an ordinary write under the snapshot rules in section 4.2.
-  On definite refusal of the write, reopen the subtree unchanged.
-  After the clear is confirmed, the owner creates deletion requests for
-  every stored descendant facet at every depth before completing any of
-  those deletions under section 2.1. Ancestors and siblings are untouched.
-  The call succeeds only after every `.deleted` is confirmed.
-  If a locally committed clear returns `NOT_CONFIRMED` (section 4.3),
-  the owner keeps the subtree closed while it holds that term and finishes
-  these steps when its confirmed position reaches that exact commit,
-  without a caller retry, a second clear or a change to the failed reply.
-  An uncertain deletion fails the call and leaves that number closed.
-  The owner can resume the deletions, and a retry completes them even on
-  an already empty database. If the owner loses the term or the process
-  stops after the clear but before a descendant's request is confirmed,
-  that facet can still open with its old data until the call is repeated.
+  Before proposing the clear, the owner confirms the deletion requests
+  for every stored descendant at every depth, then completes the deletions
+  under section 2.1, children before parents. Ancestors and siblings are
+  untouched. An uncertain deletion fails the call before the parent write
+  and leaves that number closed. A successor resolves outstanding requests
+  under section 2.1 before serving the affected numbers.
+  The clear itself is an ordinary write under section 4.2. A definite
+  refusal leaves the selected database intact. It cannot undo descendant
+  deletions. Success requires both the permanent marks and the confirmed
+  parent write. If a locally committed clear returns `NOT_CONFIRMED`
+  (section 4.3), the owner keeps the subtree closed while it holds that
+  term until its confirmed position reaches that exact commit. This does
+  not change the failed reply. A repeated call completes outstanding
+  deletions even on an already empty database.
 - Deleting a whole namespace (an application, a D1 database, a class): the control plane marks it deleted in the desired state; nodes stop serving it and let go; the control plane deletes `do/<namespace>/` by prefix. Ids are not reused, so a late file is rubbish, never new data. The control plane does not wait for the nodes: a node that finds the mark writes nothing more below the namespace, a term check that does not find the node's own term fails like one that finds a newer term, and what still arrives late is removed again before the registration goes (bucket-format.md, section 9).
 - A partner stops accepting and acknowledging appends for a deleted namespace. Deletion is proven by
   the namespace mark or, for an id known to have been registered, a fresh read of the
