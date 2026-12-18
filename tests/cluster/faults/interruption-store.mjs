@@ -12,12 +12,13 @@ createServer((_, response) => {
 for (let i = 1; i <= 4; ++i) {
   createServer((client, response) => {
     const { method, url, headers } = client;
-    const key = decodeURIComponent(url.split('?')[0].replace(/^\/coworkerd\//, ''));
+    const prefix = new URL(url, 'http://storage').searchParams.get('prefix');
+    const key = prefix ?? decodeURIComponent(url.split('?')[0].replace(/^\/coworkerd\//, ''));
     const metadata = method === 'PUT' && key.includes('/epochs/');
     const trace = observer && key.startsWith('do/') && (metadata || key.includes('/objects/'));
     const id = ++serial;
     const emit = fields => trace && observer.write(JSON.stringify({ id, ...fields }) + '\n');
-    emit({ node: 'node-' + i, key, method, range: headers.range });
+    emit({ node: 'node-' + i, key, method, list: prefix != null, range: headers.range });
     let body = '';
     if (metadata) client.on('data', chunk => { body += chunk.toString(); });
     const upstream = request({ host: 'storage', port: 8333, method, path: url, headers }, reply => {

@@ -52,15 +52,19 @@ export async function provenance(kernel, binaries = process.env.COWORKERD_CLUSTE
 export const worker = `
   import { DurableObject } from 'cloudflare:workers';
   export class Record extends DurableObject {
+    incarnation = crypto.randomUUID();
+    first = true;
     async fetch(request) {
       const { id, key, value } = await request.json();
       const storage = this.ctx.storage;
+      const use = { incarnation: this.incarnation, first: this.first };
+      this.first = false;
       if (request.method === 'PUT') {
         await storage.put(key, value);
-        return Response.json({ id, confirmed: true, value,
+        return Response.json({ id, ...use, confirmed: true, value,
           ...(key === 'seed' && { databaseBytes: storage.sql.databaseSize, objectId: this.ctx.id.toString() }) });
       }
-      return Response.json({ id, value: await storage.get(key) ?? null });
+      return Response.json({ id, ...use, value: await storage.get(key) ?? null });
     }
   }
   export default { fetch(request, env) {
@@ -78,7 +82,11 @@ async function send(url, body, write, timeoutMs, signal) {
     redirect: 'error',
   });
   const text = await response.text();
-  if (response.status !== 200) return { error: 'HTTP ' + response.status };
+  if (response.status !== 200) {
+    let code;
+    try { code = JSON.parse(text).code; } catch {}
+    return { error: 'HTTP ' + response.status + (/^[A-Z_]+$/.test(code) ? ' ' + code : '') };
+  }
   const answer = JSON.parse(text);
   assert.equal(answer.id, body.id, 'wrong request id');
   return answer;
@@ -114,6 +122,10 @@ async function probe(lane, kind, state, run, options) {
     if (result.error) row.error = result.error;
     else {
       row.returned = result.value;
+      if (result.incarnation) {
+        row.incarnation = result.incarnation;
+        row.first = result.first;
+      }
       if (write) {
         row.confirmed = result.confirmed === true;
         if (row.confirmed) state.latest = { key, value };
@@ -184,7 +196,7 @@ export async function observeInterruption(fixture, { mode, cadenceMs, warmupMs, 
   if (failure) throw failure;
   run.until = performance.now();
   run.controlAfter = await fixture.controlOwner();
-  if (fixture.evidence) run.evidence = await fixture.evidence(run.events, run.stop);
+  if (fixture.evidence) run.evidence = await fixture.evidence(run.events, run.stop, run.until);
   // Once observation ends, even a waiting shard may need its original
   // owner back to audit writes. No recovery during cleanup counts.
   const urls = await fixture.prepareAudit(run.events);

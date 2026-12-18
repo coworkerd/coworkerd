@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { analyse, firstUse, probeGaps, summarize, transition } from './interruption.mjs';
+import { analyse, firstUse, liveOpening, probeGaps, summarize, transition } from './interruption.mjs';
 
 function* orders(items) {
   if (items.length === 0) yield [];
@@ -229,6 +229,32 @@ test('0.6 restart releases even with an intact directory and loss requires membe
   assert.throws(() => analyse({ ...abrupt, evidence: { ...abrupt.evidence, release: released } }), /release/);
 });
 
+test('live first use needs a new incarnation and separates LIST, log and partner bytes', () => {
+  const previous = { epoch: before.epoch, nodeId: 'a', nodeEpoch: '5' };
+  const next = { ...winner, reason: 'timeout', previous };
+  const term = { ...next, type: 'term', at: 22 };
+  const get = { type: 'read', key: 'x.ltx', start: 31, at: 34, status: 206, bytes: 95, node: 'b' };
+  const events = [term, next, { ...get, node: 'c' }, get, { ...get, list: true, bytes: 8, at: 35 },
+    { ...get, at: 45 }, { type: 'waiting', candidateTerm: term.epoch, at: 27 }];
+  const first = { first: true, id: 'read', kind: 'read', lane: 'target', incarnation: 'new',
+    start: 29, end: 36, expected: 'v', returned: 'v' };
+  const old = { ...first, incarnation: 'old', start: 2, end: 8 };
+  const run = { ...trace, before: { ...before, nodeEpoch: '5', confirmations: 1 }, events,
+    probes: [old, { ...old, start: 12, end: 32 }, first] };
+  const result = liveOpening(run, 30);
+  assert.equal(result.createToOpenMs, 8);
+  assert.equal(result.waiting.length, 1);
+  assert.equal(result.answerCountRequired, 1);
+  assert.deepEqual(result.firstUse, { id: 'read', at: 36, openToReplyMs: 6, firstStoreRequest: 31,
+    storeToReplyMs: 5, bytes: 103, ltxBytes: 95, transferMs: 4, source: 'bucket data observed', reuseProved: false });
+  assert.equal(liveOpening(run, null), null);
+  for (const edit of [{ first: false }, { start: 9 }, { kind: 'write', confirmed: false }]) {
+    assert.equal(liveOpening({ ...run, probes: [old, { ...first, ...edit }] }, 30).firstUse, null);
+  }
+  assert.throws(() => liveOpening({ ...run, events: [{ ...term, previous: {} }, next] }, 30));
+  assert.equal(transition({ ...trace, events: [loss[0], next, { ...loss[1], at: 36 }] }).detectionMs, 25);
+});
+
 test('real HTTP probes audit every confirmed key, including when cleanup brings the shard back', async t => {
   const { createServer } = await import('node:http');
   const { once } = await import('node:events');
@@ -377,4 +403,16 @@ test('store observation joins a winning term, OPEN and release on the measured s
   assert.deepEqual(history([won], shard).map(e => e.type), ['term']);
   assert.throws(() => history([won, { ...start, node: 'b' }], shard), /Expected/);
   assert.throws(() => history([won, start, put('.released', { ...record, nodeEpoch: '8' })], shard), /Expected/);
+});
+
+test('the sole installed holder agrees with the stored owner and its process', async () => {
+  const { checkHolder } = await import('../durable-interruption-live.mjs');
+  const term = { ...before, nodeEpoch: '2' };
+  const state = { membership: { instance: term.instance }, durableShards: { held: { namespaces: {
+    ns: { shards: [{ shard: term.shard, nodeEpoch: '2' }] },
+  } } } };
+  const one = ['a', state];
+  assert.equal(checkHolder([one], term).nodeId, 'a');
+  for (const views of [[], [one, ['b', state]], [['b', state]]]) assert.throws(() => checkHolder(views, term));
+  assert.throws(() => checkHolder([one], { ...term, instance: 'other' }));
 });

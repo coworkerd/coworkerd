@@ -120,7 +120,9 @@ export function transition({ mode, before, stop, until, events }) {
         assert.equal(release, null, 'unexpected release on loss');
         assert.ok(exit != null && lost != null, 'missing membership loss');
         interval(exit, lost);
-        interval(lost, ready);
+        // Bucket membership can exclude the old owner before every
+        // survivor's periodic membership listing has caught up.
+        if (winner.reason !== 'timeout') interval(lost, ready);
       }
     }
   }
@@ -183,19 +185,59 @@ export function firstUse(events, ready) {
   assert.ok(['local', 'bucket', 'empty'].includes(serve.source));
   assert.ok(Number.isSafeInteger(serve.imageBytes) && serve.imageBytes >= 0);
   const verified = attempt.findLast(e => e.type === 'reopen-verified');
-  let transferMs = 0;
-  let through = open.at;
-  for (const read of reads.toSorted((a, b) => a.start - b.start)) {
-    transferMs += Math.max(0, read.at - Math.max(through, read.start));
-    through = Math.max(through, read.at);
-  }
   return {
     source: serve.source, bytes, imageBytes: serve.imageBytes,
     reuseProved: serve.source === 'local' && verified?.ok === true && verified.sameBoot === true &&
       verified.at >= open.at && allBytes < serve.imageBytes,
     demandMs: interval(ready, open.at), openMs: interval(open.at, serve.at),
-    transferMs: reads.length ? transferMs : null,
+    transferMs: transferTime(reads),
   };
+}
+
+function transferTime(reads) {
+  let transferMs = 0;
+  let through = 0;
+  for (const read of reads.toSorted((a, b) => a.start - b.start)) {
+    transferMs += Math.max(0, read.at - Math.max(through, read.start));
+    through = Math.max(through, read.at);
+  }
+  return reads.length ? transferMs : null;
+}
+
+// A live daemon exposes the waiting snapshot, not timestamps for private
+// peer RPCs. Keep the entire term-to-OPEN envelope distinct from those RPCs.
+// Likewise the first observed use includes the client response trip.
+export function liveOpening({ events, probes, before, stop, mode }, ready) {
+  const winner = events.find(e => e.type === 'open' && e.at === ready);
+  if (!winner) return null;
+  const create = events.find(e => e.type === 'term' && e.epoch === winner.epoch);
+  assert.ok(create && create.nodeId === winner.nodeId && create.instance === winner.instance);
+  assert.equal(winner.reason, mode === 'departure' ? 'released' : 'timeout');
+  assert.deepEqual(create.previous, { epoch: before.epoch, nodeId: before.nodeId, nodeEpoch: before.nodeEpoch });
+  const waiting = events.filter(e => e.type === 'waiting' && e.candidateTerm === winner.epoch);
+  const result = {
+    createToOpenMs: interval(create.at, ready), waiting,
+    answerCountRequired: mode === 'departure' ? 0 : before.partners.length - before.confirmations + 1,
+    firstUse: null,
+  };
+  const target = probes.filter(p => p.lane === 'target' && !p.error && p.incarnation);
+  const prior = new Set(target.filter(p => p.end < stop).map(p => p.incarnation));
+  const first = target.filter(p => p.first && p.start >= stop && p.end >= ready &&
+    !prior.has(p.incarnation) && p.returned === p.expected && (p.kind === 'read' || p.confirmed === true))
+    .sort((a, b) => a.end - b.end)[0];
+  if (!first || !prior.size) return result;
+  const reads = events.filter(e => e.type === 'read' && e.node === winner.nodeId &&
+    e.start >= ready && e.at <= first.end);
+  const data = reads.filter(e => !e.list && e.key.endsWith('.ltx') && [200, 206].includes(e.status));
+  const earliest = reads.length ? Math.min(...reads.map(e => e.start)) : null;
+  result.firstUse = {
+    id: first.id, at: first.end, openToReplyMs: interval(ready, first.end),
+    firstStoreRequest: earliest, storeToReplyMs: interval(earliest, first.end),
+    bytes: sumBytes(reads), ltxBytes: sumBytes(data), transferMs: transferTime(reads),
+    // A prior local file or small byte count cannot prove verified reuse.
+    source: data.length ? 'bucket data observed' : 'unknown', reuseProved: false,
+  };
+  return result;
 }
 
 // Before the 0.7 cutover a clean stop drains and releases, including on
@@ -281,7 +323,8 @@ export function analyse(run) {
     assert.ok(p.expected && p.end <= run.until);
     if (p.kind === 'write') assert.equal(p.key, p.id, 'wrong write key');
   }
-  const report = { change, database: legacy ? null : firstUse(run.events, change.ready) };
+  const report = { change, database: legacy ? null : run.protocol === '0.7'
+    ? liveOpening(run, change.ready) : firstUse(run.events, change.ready) };
   for (const lane of ['target', 'control']) {
     const ready = lane === 'target' ? change.ready : run.stop;
     report[lane] = {};

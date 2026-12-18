@@ -11,7 +11,7 @@ node tests/cluster/durable-interruption-measure.mjs /path/to/report.jsonl
 ```
 
 Replay uses the raw observations and readbacks. It ignores stored summaries.
-A partial file can establish only the samples present. Check for 24 groups
+A partial file can establish only the samples present. Check the expected group count for the selected scope
 and the requested repetition count in each before publishing a comparison.
 
 The mutation command first runs the unchanged analyser against the pure
@@ -20,8 +20,8 @@ fail. A broken import, invalid program or timeout fails the check.
 
 ## Comparing with 0.6
 
-Use the manual **Durable acceptance measurement** workflow on the observer
-branch before the cutover. Select `interruption-baseline` explicitly. It
+The 0.6 comparison uses the manual **Durable acceptance measurement**
+workflow at observer `279f4c95` on a pre-cutover branch. Select `interruption-baseline` explicitly. It
 runs on a dedicated Linux runner, outside the default measurement set.
 
 ```sh
@@ -59,80 +59,62 @@ The release operation duration excludes draining. The 0.6 report leaves
 
 ## Running on the integrated candidate
 
-The live adapter depends on [the node cutover](https://github.com/coworkerd/coworkerd/pull/597).
-The isolated first-open probe cannot supply ownership transitions. There
-are no cluster results from the loopback test.
+Use the manual workflow on the observer branch with a clean checkout.
+The [live fixture](durable-interruption-live.mjs) runs only on a dedicated
+Linux host. The default workflow selection skips it.
 
-On a dedicated Linux host build the daemons from the clean candidate,
-set `COWORKERD_CLUSTER_BIN_DIR` to their directory and use the unpacked
-pinned kernel. Run the following from the live fixture with its
-`createFixture` callback and interruption signal. Give each report a
-fresh path outside the checkout.
-
-```js
-import { measure } from './durable-interruption-measure.mjs';
-
-await measure({
-  kernel, report, createFixture, signal, repetitions: 3,
-  cadenceMs: 100, warmupMs: 5000, durationMs: 90000, timeoutMs: 5000,
-});
+```sh
+gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-smoke
+gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption-check
+gh workflow run durable-acceptance-measure.yml --ref "$(git branch --show-current)" -f scope=interruption
 ```
 
-Preserve the build command, host storage and CPU limits, store version,
-candidate revision, timer configuration and JSONL together. Repeat affected
-groups after changes to the candidate. No timer or process limit is adjusted
-by the measurement.
+The first command checks a cold two-node 4 KiB maintenance stop. The second
+checks a hot two-node 4 KiB loss and a cold four-node 8 MiB maintenance stop.
+Both are fixture checks. The last command records three repetitions of each of
+16 cases in `live.jsonl`. Each run starts a new cluster. The first line gives
+the product revision, observer commit, kernel pin, hashes of both kernel
+binaries and of the daemons, and host details for every row in that file.
+Keep the store image digest, timers, payload and actual database sizes with
+the samples. Repeat affected cases when the product paths change.
 
-For each repetition start a fresh cluster of two or four nodes. Deploy
-`worker` with the SQLite class `Record` and Durable Object binding `RECORDS`.
-Use a stable ingress on a surviving node. Select two distinct object names,
-confirm their shard numbers and different owners, and call
-`populate(url, payloadBytes, signal)` for each. The URL ends in the object
-name. Record the actual database length in addition to the requested
-4 KiB or 8 MiB payload. Keep the destination's matching image for the hot
-case and arrange a cache miss for the cold case. Check the observed source
-on first use separately. Never clear an owner's data directory for restart.
-
-The callback receives `({ nodes, payloadBytes, temperature, mode }, signal)`
-and returns the following observations and controls.
-
-- `nodes` lists actual node ids. Supply `storeVersion`, configured `timers`,
-  `databaseBytes` and the running durable process's `kernelHash`.
-- `target` and `control` each have a URL (`url`), the `seed` returned by
-  `populate` and the winning `owner` record. Supply an actual open term
-  with `namespaceId`, `shard`, decimal string `epoch`, `nodeId`, `instance`,
-  `partners` and `start` equal to `open`.
-- `interrupt(mode, observe, signal)` begins the operation immediately. For
-  `restart` protect and restart the owner with the original directory. For
-  `departure` request maintenance release. For `takeover` stop it without
-  notice. Return after issuing the operation even if the shard must wait.
-  Keep delivering observations during traffic.
-- `controlOwner()` reads the control shard again. `prepareAudit()` may
-  restore the original owner after observation ends. Return the reachable
-  `target` and `control` URLs for the independent readback of every confirmed
-  write, including responses that arrived too late to count for recovery.
-  `close()` tears down the fixture.
+SIGTERM requests maintenance. SIGKILL leaves the owner down. Neither
+operation selects [protected restart](../../docs/durable-data-format.md#64-restart-and-leaving)
+in 0.7.0. The hot setup uses the same ownership history as 0.6. It keeps
+the returning node's volume and waits for a partnered term before testing.
+Cold means the successor has never owned this shard in the fresh project.
 
 ## Reading a sample
 
-The client stamps events with its own monotonic clock when observed. Pass
-the following `type` values from the fixture, scoped to the target shard
-and database. Keep the raw events free of credentials and payloads.
+One client uses `performance.now()` for requests, operation boundaries,
+membership samples and arrivals from the [store relay](faults/interruption-store.mjs).
+The relay preserves each node's signed target. It streams request starts,
+completed response sizes and term metadata without credentials or page
+contents. Observation includes transport and scheduling delay. A successful
+conditional term write must have a matching OPEN. The fixture checks the
+predecessor chain, the release marker for maintenance, and the installed
+holder on the nodes. The control may change partners while retaining the
+same node and process.
 
-- Supply `restarting`, `exit`, `membership-lost` and `release` with the
-  original node id and epoch where applicable. Report `launch` and
-  `process-ready` independently of first use. Supply `open` only for a
-  verified winning open term. Include subsequent partner changes.
-- Record `finish-request`, `partner-upload` and `answers-ready` when the
-  request goes out, each partner publishes and enough answers arrive.
-- Group `first-open`, `read`, `reopen-verified` and `serve` by a unique
-  `attempt`. Each completed range includes `start` from the observer's
-  `performance.now()` at dispatch and the actual response `bytes`.
-  Include metadata and retries. Verification carries `ok` and `sameBoot`.
-  Service supplies `source` and `imageBytes`. Transfer time counts the union
-  of the successful attempt's read intervals. Total storage bytes include
-  failed attempts. Local reuse requires positive verification, the same boot,
-  a local source and less than a full image downloaded through first service.
+- `detectionMs` runs from observed exit until every survivor's periodic view
+  has dropped the old node. A fresher bucket listing can permit takeover
+  before this observation. `releaseMs` starts at the stop request.
+- `createToOpenMs` bounds the finish round and includes other work between
+  the winning term and OPEN. Private RPC times are unavailable. The observer
+  samples outstanding answers every 200 ms after exit. A fast round can
+  escape sampling. `uploads` counts successful old-term LTX PUTs by its
+  partners for the measured root. A partner can answer without uploading.
+- `firstUse` identifies the first storage call of a fresh object instance
+  by its reply. Without a matching reply the measurement stays null.
+  The request can be in flight at OPEN. `openToReplyMs` and
+  `storeToReplyMs` include client and queuing time. `transferMs` is the
+  union of observed GET intervals from OPEN to that reply on the successor.
+  `bytes` includes LIST responses and retries scoped to the database,
+  `ltxBytes` counts successful log and snapshot response bodies.
+  `storageBytes` covers all nodes over the full post-stop observation.
+  Compression, ranges and retries mean that byte counts alone cannot
+  establish local reuse. With no verified reuse receipt the live observer
+  leaves `reuseProved` false.
 
 `last` is the last successful completion before interruption. `firstAfterStop`
 is the first success sent after the operation began. For the target,

@@ -5,8 +5,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Cluster, eventually, json, request } from './cluster.mjs';
+import { Cluster, eventually, json, request, waitForDurableMembership } from './cluster.mjs';
 import { selectObject, timers } from './durable-interruption-baseline.mjs';
 import { measure, populate, worker } from './durable-interruption-measure.mjs';
 
@@ -71,6 +72,33 @@ export function history(rows, { namespaceId, shard }) {
   return events;
 }
 
+// Confirm the node installed the stored winner. An owner hint and a
+// successful proposal do not imply it is serving requests.
+export function checkHolder(views, term) {
+  const held = [];
+  for (const [nodeId, { durableShards, membership }] of views) {
+    const space = durableShards.held.namespaces[term.namespaceId];
+    for (const entry of space?.shards ?? []) {
+      if (entry.shard === term.shard) held.push({ nodeId, instance: membership.instance, nodeEpoch: entry.nodeEpoch });
+    }
+  }
+  assert.deepEqual(held, [{ nodeId: term.nodeId, instance: term.instance, nodeEpoch: term.nodeEpoch }]);
+  return held[0];
+}
+
+async function views(cluster, nodes) {
+  return Promise.all(nodes.map(async n => [n, await cluster.state(n)]));
+}
+
+async function readSeed(endpoint, value) {
+  await eventually('read seed', async () => {
+    const reply = await request(endpoint, '', { method: 'POST', body: { id: 'check', key: 'seed' } });
+    assert.equal(json(reply, 200, 'seed').value, value);
+  }, { timeout: 90000 });
+}
+
+const stopNode = (cluster, node) => cluster.compose(['stop', '--timeout', '60', node], { timeout: 90000 });
+
 async function createFixture(kernel, { nodes, payloadBytes, temperature, mode }, signal, report) {
   const directory = await mkdtemp(join(tmpdir(), 'coworkerd-interruption-'));
   const composeOverlay = join(directory, 'observer.yml');
@@ -115,7 +143,8 @@ ${nodes === 2 ? `  node-3:
     const path = '/' + tenant.name + '/measure/';
     const url = (node, object) => cluster.urls[node] + path + object.name;
     const space = await cluster.api(tenant.path + '/workers/measure/namespaces/Record', { token: tenant.token });
-    const target = selectObject(space, cluster.nodes, [owner, ingress]);
+    const hot = temperature === 'hot';
+    const target = selectObject(space, cluster.nodes, hot ? [ingress, owner] : [owner, ingress]);
     const control = selectObject(space, cluster.nodes, [ingress], target.shard);
     const urls = { target: url(ingress, target), control: url(ingress, control) };
     const current = (object, node) => {
@@ -124,6 +153,24 @@ ${nodes === 2 ? `  node-3:
       return open;
     };
     const seed = await populate(urls.target, payloadBytes, signal);
+    if (hot) {
+      // Establish real ownership history before disturbing the measured
+      // owner. The successor keeps its volume, even if it must rebuild.
+      const prior = current(target, ingress);
+      await stopNode(cluster, ingress);
+      await readSeed(url(owner, target), seed.value);
+      assert.ok(history(rows(), target).some(e => e.type === 'release' && e.epoch === prior.epoch));
+      current(target, owner);
+      await cluster.compose(['start', ingress]);
+      await cluster.refreshUrl(ingress);
+      await waitForDurableMembership(cluster);
+      urls.target = url(ingress, target);
+      urls.control = url(ingress, control);
+      await readSeed(urls.target, seed.value);
+      await eventually('owner again has a partner', () => {
+        assert.ok(current(target, owner).partners.length);
+      }, { timeout: 90000 });
+    }
     const controlSeed = await populate(urls.control, payloadBytes, signal);
     const hashes = new Set();
     for (const node of cluster.nodes) {
@@ -134,6 +181,11 @@ ${nodes === 2 ? `  node-3:
     }
     assert.equal(hashes.size, 1);
     const before = current(target, owner);
+    assert.ok(before.partners.length, 'no partner before stop');
+    const survivors = cluster.nodes.filter(n => n !== owner);
+    const initial = await views(cluster, cluster.nodes);
+    checkHolder(initial, before);
+    checkHolder(initial, current(control, ingress));
     const scope = 'do/' + space.namespaceId + '/objects/' + seed.objectId + '/00000000/';
     return {
       protocol: '0.7', nodes: cluster.nodes, timers, storeVersion, kernelHash: [...hashes][0],
@@ -141,27 +193,57 @@ ${nodes === 2 ? `  node-3:
       target: { url: urls.target, owner: before, seed },
       control: { url: urls.control, owner: current(control, ingress), seed: controlSeed },
       async interrupt(mode, observe, signal, deadline) {
-        assert.equal(mode, 'departure');
-        await cluster.compose(['stop', '--timeout', '60', owner], { timeout: 90000 });
+        if (mode === 'departure') await stopNode(cluster, owner);
+        else {
+          assert.equal(mode, 'takeover');
+          await cluster.compose(['kill', '-s', 'SIGKILL', owner]);
+        }
         observe({ type: 'exit', nodeId: owner, epoch: before.epoch });
+        let lost = false;
+        while (performance.now() < deadline) {
+          const states = await Promise.all(survivors.map(node => cluster.state(node)));
+          if (performance.now() >= deadline) break;
+          if (!lost && states.every(s => !s.membership.members.some(m => m.nodeId === owner))) {
+            observe({ type: 'membership-lost', nodeId: owner, epoch: before.epoch });
+            lost = true;
+          }
+          for (const [index, state] of states.entries()) {
+            for (const w of state.durableLog.data.waiting) {
+              if (w.namespaceId === target.namespaceId && w.shard === target.shard) {
+                observe({ type: 'waiting', nodeId: survivors[index], ...w });
+              }
+            }
+          }
+          if (lost && history(rows(), target).some(e => e.type === 'open' && e.at > before.at)) break;
+          await delay(200, undefined, { signal });
+        }
       },
       controlOwner: async () => current(control, ingress),
-      async evidence(events, stop) {
-        await writeFile(report + '.store.json', JSON.stringify(rows()));
-        const targetHistory = history(rows(), target);
+      async evidence(events, stop, until) {
+        const observed = rows().filter(e => e.at <= until);
+        const targetHistory = history(observed, target);
+        assert.equal(targetHistory.findLast(e => e.type === 'open' && e.at < stop).epoch, before.epoch);
         events.push(...targetHistory.filter(e => e.at >= stop));
-        const traffic = rows().filter(e => e.key.startsWith(scope) && e.at >= stop);
+        const final = await views(cluster, survivors);
+        const controlHistory = history(observed, control);
+        checkHolder(final, controlHistory.findLast(e => e.type === 'open'));
+        const successor = events.find(e => e.type === 'open');
+        if (successor) {
+          assert.equal(successor.nodeId, ingress, 'unexpected successor history');
+          checkHolder(final, targetHistory.findLast(e => e.type === 'open'));
+        }
+        const traffic = observed.filter(e => e.key.startsWith(scope) && e.at >= stop);
         events.push(...traffic.filter(e => e.method === 'GET').map(e => ({ ...e, type: 'read' })));
-        return { targetHistory, controlHistory: history(rows(), control), traffic,
+        const suffix = '-' + BigInt(before.epoch).toString(16).padStart(16, '0') + '.ltx';
+        events.push(...traffic.filter(e => e.method === 'PUT' && e.status === 200 &&
+          before.partners.includes(e.node) && e.key.endsWith(suffix)).map(e => ({ ...e, type: 'partner-upload' })));
+        return { targetHistory, controlHistory, traffic,
           controlBytes: controlSeed.databaseBytes };
       },
       async prepareAudit(events) {
         if (!events.some(e => e.type === 'open')) await cluster.compose(['start', owner]);
         for (const [endpoint, value] of [[urls.target, seed.value], [urls.control, controlSeed.value]]) {
-          await eventually('read seed', async () => {
-            const reply = await request(endpoint, '', { method: 'POST', body: { id: 'check', key: 'seed' } });
-            assert.equal(json(reply, 200, 'seed').value, value);
-          }, { timeout: 90000 });
+          await readSeed(endpoint, value);
         }
         return urls;
       },
@@ -177,14 +259,23 @@ ${nodes === 2 ? `  node-3:
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   assert.equal(process.platform, 'linux');
   assert.ok(!process.env.COWORKERD_CLUSTER_RELEASE_IMAGE && !process.env.COWORKERD_CLUSTER_BIN_DIR);
-  const [, , directory, report, productCommit] = process.argv;
+  const [, , directory, report, productCommit, scope = 'interruption-smoke'] = process.argv;
+  assert.ok(['interruption-smoke', 'interruption', 'interruption-check'].includes(scope));
+  const full = scope === 'interruption';
   assert.match(productCommit, /^[a-f0-9]{40}$/);
   const kernel = resolve(directory);
   const controller = new AbortController();
   for (const name of ['SIGTERM', 'SIGINT']) process.once(name, () => controller.abort());
   await measure({
-    kernel, report, productCommit, signal: controller.signal, repetitions: 1,
-    select: s => s.nodes === 2 && s.temperature === 'cold' && s.payloadBytes === 4096 && s.mode === 'departure',
+    kernel, report, productCommit, signal: controller.signal, repetitions: full ? 3 : 1,
+    select: s => {
+      if (full) return s.mode !== 'restart';
+      if (scope === 'interruption-check') {
+        return s.nodes === 2 && s.temperature === 'hot' && s.payloadBytes === 4096 && s.mode === 'takeover' ||
+          s.nodes === 4 && s.temperature === 'cold' && s.payloadBytes === 8388608 && s.mode === 'departure';
+      }
+      return s.nodes === 2 && s.temperature === 'cold' && s.payloadBytes === 4096 && s.mode === 'departure';
+    },
     cadenceMs: 100, warmupMs: 5000, durationMs: 90000, timeoutMs: 5000,
     createFixture: (scenario, signal) => createFixture(kernel, scenario, signal, report),
   });

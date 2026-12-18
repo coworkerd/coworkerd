@@ -8,7 +8,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke]
+        options: [all, wake, cpu, idle, capacity, takeover, threads, interruption-smoke, interruption-check, interruption]
 
 permissions:
   contents: read
@@ -18,7 +18,7 @@ jobs:
     name: Durable acceptance gates on Linux x86-64
     runs-on: ubuntu-24.04
     # Two phases of call-thread turnover take about 35 minutes on top of the build.
-    timeout-minutes: ${{ inputs.scope == 'threads' && 90 || 50 }}
+    timeout-minutes: ${{ inputs.scope == 'interruption' && 330 || inputs.scope == 'threads' && 90 || 50 }}
     env:
       CC: clang-19
       CXX: clang++-19
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ inputs.scope == 'interruption-smoke' && '0' || '1' }}
+          fetch-depth: ${{ startsWith(inputs.scope, 'interruption') && '0' || '1' }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
@@ -48,9 +48,11 @@ jobs:
           printf 'KERNEL_DIR=%s\n' "$kernel" >> "$GITHUB_ENV"
           mkdir -p build/durable-acceptance
           clang-19 --version > build/durable-acceptance/compiler.txt
-      - name: Observe a two-node maintenance release
-        if: inputs.scope == 'interruption-smoke'
+      - name: Observe request interruption on registered shard routes
+        if: startsWith(inputs.scope, 'interruption')
         shell: bash
+        env:
+          SCOPE: ${{ inputs.scope }}
         run: |
           test -z "$(docker ps -q)"
           product=$(git merge-base origin/main HEAD)
@@ -67,10 +69,13 @@ jobs:
           git grep -q 'StopReason::MAINTENANCE' "$product" -- node/data/shard-routes.c++
           out=build/durable-acceptance
           df -h . > "$out/disk.txt"
-          node tests/cluster/durable-interruption-live.mjs "$KERNEL_DIR" "$out/live.jsonl" "$product"
+          node tests/cluster/durable-interruption-live.mjs "$KERNEL_DIR" "$out/live.jsonl" "$product" "$SCOPE"
           node tests/cluster/durable-interruption-measure.mjs "$out/live.jsonl" > "$out/replayed.json"
           node -e "const runs = require('./$out/replayed.json')
-            if (runs.length !== 1 || runs[0].results.length !== 1) process.exit(1)"
+            const scope = process.env.SCOPE
+            const full = scope === 'interruption'
+            const groups = full ? 16 : scope === 'interruption-check' ? 2 : 1
+            if (runs.length !== groups || runs.some(r => r.results.length !== (full ? 3 : 1))) process.exit(1)"
       - name: Measure threaded wake and hibernation
         if: inputs.scope == 'all' || inputs.scope == 'wake'
         run: |
