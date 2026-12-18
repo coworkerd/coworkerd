@@ -130,6 +130,22 @@ struct Catalog final: catalog::TenantAccess {
   }
 };
 
+void rootInstallFailures(kj::TimePoint now) {
+  RootInstallFailures failures;
+  failures.failed("one", now);
+  KJ_REQUIRE(!failures.blocked("one", now));
+  failures.failed("one", now);
+  KJ_REQUIRE(!failures.blocked("two", now));
+  for (int i = 0; i < 10; ++i)
+    KJ_REQUIRE(failures.blocked("one", now + i * 100 * kj::MILLISECONDS));
+  now += kj::SECONDS;
+  KJ_REQUIRE(!failures.blocked("one", now));
+  failures.failed("one", now);
+  KJ_REQUIRE(failures.blocked("one", now));
+  failures.succeeded("one");
+  KJ_REQUIRE(!failures.blocked("one", now));
+}
+
 void facetDispatch() {
   Object object{scope.namespaceId, std::string(64, 'e')};
   Term term{WRITE_GENERATION, 4};
@@ -2882,6 +2898,7 @@ void nodePortTest(std::string_view mode) {
   auto expected = mode == "data-port-holder" ? state::Bucket{xs::FORMAT, {}} : state::newBucket(xs::FORMAT);
   if (!bucket && !boundary) {
     sessionDemand(wait, expected);
+    rootInstallFailures(timer.now());
     facetDispatch();
     writerQuotas();
     reportTenantBytes();
