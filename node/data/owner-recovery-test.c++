@@ -25,6 +25,30 @@ void expect(bool value, const char* reason) {
   if (!value) throw std::runtime_error(reason);
 }
 
+void readLegacyJournals() {
+  // Literal 0.7.0 bytes keep this check independent of the current writer
+  // and of the enum's numeric values. The six lines include the file name.
+  auto check = [](const char* suffix, const char* fields, OwnerEvidence expected) {
+    auto dir = kj::newInMemoryDirectory(kj::systemPreciseCalendarClock());
+    auto name = kj::str("do-", facet.object.namespaceId.c_str(), "-objects-",
+        facet.object.objectId.c_str(), suffix);
+    auto path = kj::Path::parse(name);
+    auto bytes = kj::str(name, "\n", fields);
+    dir->openFile(path, kj::WriteMode::CREATE)->writeAll(bytes.asBytes());
+    auto actual = RecoveryJournal(*dir, expected.database, term).read();
+    expect(actual == expected, "changed interpretation of a 0.7.0 owner journal");
+    expect(dir->openFile(path)->readAllText() == bytes, "reading rewrote a 0.7.0 owner journal");
+  };
+  check("-00000000-1-7.recovery", "1\n9\n7\n0\n0\n",
+      {root, term, true, 9, 7, 0, DeletionBasis::NONE});
+  check("-00000003-1-7.recovery", "1\n9\n7\n9\n1\n",
+      {facet, term, true, 9, 7, 9, DeletionBasis::FACET});
+  check("-00000000-1-7.recovery", "0\n0\n7\n7\n2\n",
+      {root, term, false, 0, 7, 7, DeletionBasis::NAMESPACE});
+  check("-00000000-1-7.recovery", "1\n9\n7\n9\n3\n",
+      {root, term, true, 9, 7, 9, DeletionBasis::REGISTRATION_GONE});
+}
+
 template <class Action>
 void reject(Action action) {
   try { action(); } catch (const kj::Exception&) { return; }
@@ -1237,6 +1261,7 @@ void restartFence(const kj::Directory& dir, kj::WaitScope& wait) {
 int main() {
   kj::EventLoop loop;
   kj::WaitScope wait(loop);
+  readLegacyJournals();
   auto temp = (std::filesystem::temp_directory_path() / "owner-recovery-XXXXXX").string();
   KJ_REQUIRE(::mkdtemp(temp.data()) != nullptr);
   KJ_DEFER({ std::error_code ignored; std::filesystem::remove_all(temp, ignored); });
