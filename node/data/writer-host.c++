@@ -14,6 +14,9 @@
 namespace coworkerd::data {
 
 bool WriterOpening::owns() const {
+  // During a partner change drainOwners() resets the pin's owner.
+  // Its expiry keeps this writer fenced after the prior term leaves
+  // the registry and isRevoked() starts returning false again.
   return start.current() && !owner.expired() && !revocations->isRevoked(winner.shard, term());
 }
 

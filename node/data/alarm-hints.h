@@ -98,6 +98,11 @@ public:
 
   void revokeNamespaceDeleted(const std::string& namespaceId);
   void revokeTerm(const Shard& shard, Term term);
+
+  // Both lookups return false after the entry retires, even if it was
+  // revoked. Rely on a negative answer only while keeping a watch on
+  // that namespace or a hold on that exact term. A pending grant must
+  // check valid() on its original proof, which can outlive the entry.
   bool isNamespaceDeleted(const std::string& namespaceId) const;
   bool isRevoked(const Shard& shard, Term term) const;
 
